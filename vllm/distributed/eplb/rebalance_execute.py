@@ -64,6 +64,8 @@ class AsyncEplbLayerResult:
     thread calls record() after it finishes transferring weights out of the intermediate
     buffer in _move_to_workspace()
     """
+    skip_commit: bool = False
+    """Whether the entire model placement is unchanged and needs no commit."""
 
 
 def get_ep_ranks_with_experts_batch(

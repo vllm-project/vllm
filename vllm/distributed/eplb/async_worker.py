@@ -6,6 +6,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import get_eplb_group
@@ -14,7 +15,11 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbLayerResult,
+    TransferMetadata,
+    transfer_layer,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -178,6 +183,7 @@ def _transfer_cycle(
         # move_to_workspace.
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
+        skipped_zero_load = False
         while layer_idx < num_layers:
             if (
                 state.ft_reset_epoch != reset_epoch
@@ -187,6 +193,17 @@ def _transfer_cycle(
             if state.ft_reset_epoch == reset_epoch:
                 model_state.worker_progress = 2 * layer_idx
             stopping = state.async_worker_stop.is_set()
+            skip_zero_load_cycle = (
+                not is_profile
+                and layer_idx == 0
+                and model_state.eplb_stats is not None
+                and not bool(model_state.eplb_stats.global_expert_load_window.any())
+                and physical_to_logical_map_cpu is not None
+                and new_physical_to_logical_map is not None
+                and torch.equal(
+                    new_physical_to_logical_map, physical_to_logical_map_cpu
+                )
+            )
             flag = torch.tensor(
                 [
                     int(
@@ -196,6 +213,7 @@ def _transfer_cycle(
                         and policy_error is None
                     ),
                     int(policy_error is not None and not stopping),
+                    int(skip_zero_load_cycle and not stopping and policy_error is None),
                 ],
                 dtype=torch.int32,
                 device="cpu",
@@ -224,6 +242,54 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
+            if int(flag[2].item()) == eplb_cpu_group.size():
+                if state.async_worker_stop.is_set():
+                    return
+                if state.ft_reset_epoch == reset_epoch:
+                    final_layer_idx = num_layers - 1
+                    num_local_experts = (
+                        model_state.model.expert_weights[0][0].shape[0]
+                        if model_state.model.expert_weights
+                        and model_state.model.expert_weights[0]
+                        else new_physical_to_logical_map.shape[1] // eplb_group.size()
+                    )
+                    noop_metadata = TransferMetadata(
+                        is_unchanged=np.ones((num_local_experts,), dtype=np.bool_),
+                        is_received_locally=np.ones(
+                            (num_local_experts,), dtype=np.bool_
+                        ),
+                        recv_primary_mask=np.zeros(
+                            (num_local_experts,), dtype=np.bool_
+                        ),
+                        recv_count=0,
+                        recv_expert_ids=np.full(
+                            (num_local_experts,), -1, dtype=np.int64
+                        ),
+                        recv_dst_rows=np.full((num_local_experts,), -1, dtype=np.int32),
+                    )
+                    consumed_event = CpuGpuEvent()
+                    model_state.pending_result = AsyncEplbLayerResult(
+                        layer_idx=final_layer_idx,
+                        new_physical_to_logical_map=new_physical_to_logical_map[
+                            final_layer_idx
+                        ],
+                        transfer_metadata=noop_metadata,
+                        consumed_event=consumed_event,
+                        skip_commit=True,
+                    )
+                    model_state.worker_progress = 2 * final_layer_idx + 1
+                    if state.ft_reset_epoch != reset_epoch:
+                        model_state.pending_result = None
+                    else:
+                        while not consumed_event.wait(stream=stream, timeout=0.1):
+                            if state.async_worker_stop.is_set():
+                                return
+                        if stream is not None:
+                            stream.synchronize()
+                        assert model_state.pending_result is None
+                skipped_zero_load = True
+                break
+
             transfer_metadata = transfer_layer(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                 new_layer_indices=new_physical_to_logical_map[layer_idx],
@@ -284,10 +350,16 @@ def _transfer_cycle(
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
         ):
-            logger.info(
-                "Async EPLB rearranged %d/%d layers of %s in %.2f s.",
-                layer_idx,
-                num_layers,
-                model_state.model_name,
-                time.perf_counter() - t_start,
-            )
+            if skipped_zero_load:
+                logger.info(
+                    "[EPLB] Skip async rearrange for %s (zero-load window).",
+                    model_state.model_name,
+                )
+            else:
+                logger.info(
+                    "Async EPLB rearranged %d/%d layers of %s in %.2f s.",
+                    layer_idx,
+                    num_layers,
+                    model_state.model_name,
+                    time.perf_counter() - t_start,
+                )

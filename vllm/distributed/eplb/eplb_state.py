@@ -332,18 +332,19 @@ class EplbModelState:
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        if not result.skip_commit:
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map,
+                result.layer_idx,
+            )
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -925,11 +926,17 @@ class EplbState:
         should_record_for_log = steps_until_next_log <= self.expert_load_window_size
         return should_record_for_rearrange or should_record_for_log
 
-    def set_batch_phase(self, batch_has_prefill: bool) -> None:
+    def set_batch_phase(
+        self, batch_has_prefill: bool, *, is_dummy: bool = False
+    ) -> None:
         """Select load recording for the target and its draft forwards."""
-        phase = self.parallel_config.eplb_config.load_collection_phase
+        phase = getattr(
+            self.parallel_config.eplb_config, "load_collection_phase", "all"
+        )
+        if not isinstance(phase, str):
+            phase = "all"
         self._load_collection_phase_matched = phase == "all" or (
-            batch_has_prefill == (phase == "prefill")
+            not is_dummy and batch_has_prefill == (phase == "prefill")
         )
         self._update_layer_should_record(
             log_stats=self.parallel_config.eplb_config.log_balancedness
@@ -942,6 +949,7 @@ class EplbState:
         should_record = self._should_record_current_step(log_stats=log_stats) and (
             self._load_collection_phase_matched
         )
+        # The value only flips at window edges; skip the per-step fill kernel.
         if should_record != self._should_record_value:
             self.should_record_tensor.fill_(should_record)
             self._should_record_value = should_record
@@ -1081,7 +1089,14 @@ class EplbState:
                 num_replicas = num_replicas // ep_group.size() * num_gpus
 
             if not is_profile:
-                eplb_model_state.last_expert_load = global_expert_load_window
+                has_load = global_expert_load_window.any(dim=-1, keepdim=True)
+                eplb_model_state.last_expert_load = torch.where(
+                    has_load,
+                    global_expert_load_window.to(
+                        dtype=eplb_model_state.last_expert_load.dtype
+                    ),
+                    eplb_model_state.last_expert_load,
+                )
             if not self.is_async or is_profile:
                 # Get new expert mappings for the model. The policy runs on the
                 # host, so the load window and current map have to come back.
@@ -1101,9 +1116,21 @@ class EplbState:
                     old_physical_to_logical_map,
                 )
 
-                skip_rearrange = False
-                if (
-                    current_platform.is_rocm()
+                skip_rearrange = (
+                    not is_profile
+                    and rank_mapping is None
+                    and torch.equal(
+                        new_physical_to_logical_map, old_physical_to_logical_map
+                    )
+                )
+                if skip_rearrange and is_main_rank and not bool(load_window_cpu.any()):
+                    logger.info(
+                        "[EPLB] Skip rearrange for %s (zero-load window).",
+                        eplb_model_state.model_name,
+                    )
+                elif (
+                    not skip_rearrange
+                    and current_platform.is_rocm()
                     and not is_profile
                     and rank_mapping is None
                     and bool((old_physical_to_logical_map >= 0).all())

@@ -446,6 +446,62 @@ def test_equal_weights():
     )
 
 
+def test_zero_load_window_preserves_old_placement_and_avoids_expert_zero_pileup():
+    """Zero-load windows keep valid placements and spread initial replicas."""
+    policy = DefaultEplbPolicy()
+    num_experts, num_replicas, num_groups, num_nodes, num_gpus = 8, 12, 2, 2, 4
+
+    # Without a previous placement, redundant replicas spread evenly (max 2).
+    cold_phy2log = policy.rebalance_experts(
+        EplbStats(
+            torch.zeros(2, num_experts),
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_gpus,
+        )
+    )
+    _, cold_logcnt = compute_logical_maps(cold_phy2log, num_experts)
+    assert torch.all(cold_logcnt >= 1) and torch.all(cold_logcnt <= 2)
+
+    # With a prior skewed placement, an all-zero window preserves it verbatim.
+    skewed_load = torch.tensor(
+        [
+            [1, 1, 1, 800, 1, 1, 1, 1],
+            [1, 1, 1, 1, 1, 900, 1, 1],
+        ]
+    )
+    balanced_map = policy.rebalance_experts(
+        EplbStats(skewed_load, num_replicas, num_groups, num_nodes, num_gpus)
+    )
+    preserved_map = policy.rebalance_experts(
+        EplbStats(
+            torch.zeros(2, num_experts),
+            num_replicas,
+            num_groups,
+            num_nodes,
+            num_gpus,
+        ),
+        balanced_map,
+    )
+    assert torch.equal(preserved_map, balanced_map)
+
+    # Mixed window: active layer rebalances while zero-load layer stays intact.
+    mixed_load = torch.tensor(
+        [
+            [1, 900, 1, 1, 1, 1, 1, 1],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    mixed_map = policy.rebalance_experts(
+        EplbStats(mixed_load, num_replicas, num_groups, num_nodes, num_gpus),
+        balanced_map,
+    )
+    _, mixed_logcnt = compute_logical_maps(mixed_map, num_experts)
+    assert mixed_logcnt[0, 1] > mixed_logcnt[0, 3]
+    assert torch.equal(mixed_map[1], balanced_map[1])
+
+
 def test_extreme_weight_imbalance():
     """Test extreme weight imbalance case."""
     weight = torch.tensor([[1000, 1, 1, 1, 1, 1, 1, 1]])

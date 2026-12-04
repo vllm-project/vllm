@@ -285,6 +285,18 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             if old_global_expert_indices is not None
             else None
         )
+        zero_load_layers = weight_np.sum(axis=-1) <= 0
+        valid_old_layers = (
+            zero_load_layers & (old_phy2log_np >= 0).all(axis=-1)
+            if old_phy2log_np is not None
+            and old_phy2log_np.shape == (weight_np.shape[0], num_replicas)
+            else np.zeros_like(zero_load_layers)
+        )
+        if valid_old_layers.all():
+            assert old_phy2log_np is not None
+            return torch.from_numpy(old_phy2log_np.copy())
+        if zero_load_layers.any():
+            weight_np = np.where(zero_load_layers[:, None], 1.0, weight_np)
 
         if num_groups % num_nodes == 0:
             # use hierarchical load-balance policy
@@ -306,6 +318,9 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             phy2log_np = self.preserve_intragpu_slots(
                 phy2log_np, num_ranks, old_phy2log_np
             )
+        if valid_old_layers.any():
+            assert old_phy2log_np is not None
+            phy2log_np[valid_old_layers] = old_phy2log_np[valid_old_layers]
 
         phy2log = torch.from_numpy(phy2log_np)
         return phy2log

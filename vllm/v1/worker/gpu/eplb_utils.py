@@ -199,14 +199,22 @@ class EPLBController:
         log_stats = self.parallel_config.eplb_config.log_balancedness
         self.state.step(is_dummy, is_profile, log_stats=log_stats)
 
-    def set_batch_phase(self, batch_has_prefill: bool) -> None:
+    def set_batch_phase(
+        self, batch_has_prefill: bool, *, is_dummy: bool = False
+    ) -> None:
         """Use the target batch's phase for every forward in this iteration."""
+        phase = getattr(
+            getattr(self.parallel_config, "eplb_config", None),
+            "load_collection_phase",
+            "all",
+        )
         if (
             self.state is not None
             and not self.suppressed
-            and self.parallel_config.eplb_config.load_collection_phase != "all"
+            and isinstance(phase, str)
+            and phase != "all"
         ):
-            self.state.set_batch_phase(batch_has_prefill)
+            self.state.set_batch_phase(batch_has_prefill, is_dummy=is_dummy)
 
     def prepare_forward(
         self,
