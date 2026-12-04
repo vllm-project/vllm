@@ -3492,7 +3492,10 @@ class VllmConfig:
                     "Extensible KV cache off: without an IMEX channel, KV transfers "
                     "within a host (e.g. NIXL) would lose NVLink and fall back to "
                     "RDMA or TCP. If transfers only cross hosts, pass "
-                    "--enable-extensible-kv-cache."
+                    "--enable-extensible-kv-cache. Within a host, UCX can pass "
+                    "the KV cache as POSIX file descriptors instead: set "
+                    "UCX_CUDA_IPC_FD_EXCHANGE_DIR to a directory all peers "
+                    "share."
                 )
         elif requested and unsupported is not None:
             raise ValueError(f"enable_extensible_kv_cache: {unsupported}.")
