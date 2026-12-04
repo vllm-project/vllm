@@ -144,3 +144,164 @@ The fork `jsboige/vllm-gguf-plugin` carries `main` + `fix/moe-vec-negative-exper
 | #163 gets a fix PR | timeline of #163 | drop S1, review theirs instead |
 | #159 merges or is reworked | REST `pulls/159` | our TP=2 shape stops mattering, or a comment from us becomes useful |
 | A nightly/release carries Qwen4 + GGUF support | `recipes.vllm.ai` / plugin #167 | the day-0 4-bit path for Qwen4 on our cards |
+
+---
+
+## 7. Integration branch: the pending PRs that merge cleanly, in one tree; two cross-PR breaks found and fixed
+
+**Mandate (user, 2026-12-04 10:33Z, verbatim):** « Ok tu as mon signoff, edite la PR stp. Et puis si
+tu penses que le mainteneur ne fais pas son travail, essaye de voir pour forker et proposer une branche
+qui intègre toutes les PRs en souffrance, et fais les tests chez nous sur la gpu2 avec comparaison des
+perfs avec sglang et llama.cpp. Si tout est clean, on doit pouvoir proposer la version à jour upstream
+dans vllm. » + 11:22Z « Ca serait pas mal si en plus tu peux parvenir à faire tourner le MOE Qwen 4 qui
+nous intéresse, c'est le test et le benchmark avec les deux autres qui mettront tout le monde d'accord ».
+
+### 7.1 What was built
+
+- Clone `D:/vllm/.tmp/gguf/work/vllm-gguf-plugin` (remotes `origin` = vllm-project, `fork` = jsboige).
+- Branch **`integration/pending-prs-20261204`**, pushed to the fork at 16:4xZ, head `4285a3f`. It merges
+  **20 PRs**: the heads of **19 of the 33 open PRs** — #107, #125, #126, #128, #140, #141, #145, #146,
+  #148, #150, #152, #157, #158, #159, #161, #162, #164, #165 and #168 (state re-checked over REST on
+  04/12 ~18:0xZ: all open) — **plus #167**, which its author closed without merge on 04/12.
+  The count is mechanical, not declarative: `git merge-base --is-ancestor pr<N> <branch>` returns 0 for
+  those 19 heads, and `git log --merges` shows the 20 `Merge PR #N` commits.
+  **#167 is closed without merge**; its Qwen4 adapter is the only Qwen4
+  GGUF loader that exists, so the branch carries it - and the body of the upstream PR says so.
+  The branch also carries the author's **later** commits on that closed branch (`b88c3ca` PLE as FP8
+  shards, `a470ff6` "Fix Qwen4 packed tensor and indexer handling" - architecture
+  `Qwen4ExpForCausalLM`, `linear_attn.in_proj_qkvz.weight` naming), so the adapter under test is the
+  author's head, not the state at merge time.
+- **The 14 open PRs left out, each measured against the branch with `git merge-tree` (04/12)**:
+  #81 applies cleanly and is out because it only configures buildkite CI (no code the tests exercise);
+  the other 13 conflict — #21 (15 conflicted files), #70 (4), #160 (3), #12 (3), #15 (4), #90 (1),
+  #111 (2), #113 (3), #115 (5), #117 (5), #118 (1), #119 (1), #121 (4). Five are drafts (#15, #117,
+  #118, #119, #121); the rest are packaging/CI (#12, #160), docs (#90), #21's loader rewrite, #70's
+  second fix for the #164 defect, and model adapters untestable here without their checkpoints (#111,
+  #113, #115). **The branch therefore does not claim "every open PR"** — an earlier draft of the
+  upstream body did, and was corrected before the PR was opened.
+- **#107 was in the tree during every measurement and does not cover the Qwen4 mixed-dtype failure**:
+  it relaxes the mixed-shard check inside `is_layer_skipped_gguf` (which layers are skipped, i.e. kept
+  unquantized), while the failure asserts in the padded-weight container
+  (`quantization/linear.py::_create_padded_weight_param`). Worth stating in the body so the answer is
+  not "try #107".
+  The branch also carries the author's **later** commits on that closed branch (`b88c3ca` PLE as FP8
+  shards, `a470ff6` "Fix Qwen4 packed tensor and indexer handling" - architecture
+  `Qwen4ExpForCausalLM`, `linear_attn.in_proj_qkvz.weight` naming), so the adapter under test is the
+  author's head, not the state at merge time.
+- The build base is upstream `main` **plus #148** (local merge `12a74ac`), because without it the package
+  does not import on vLLM >= 0.32.0 (§1). #148 is still open upstream.
+- Two fixes authored here, both Python-only (the compiled extension is unchanged):
+  - `ecdcab9` — **the -1 expert routes in the upstream MoE path**. vLLM marks padded/skipped routes with
+    expert id `-1` (`VLLM_MOE_SKIP_PADDING`); #168 bounded the id in the *legacy* per-row kernel, but
+    #141 made the *upstream* kernels the default path, where the id is used as an expert offset. The fix
+    clamps the ids and zeroes the weight of the skipped routes
+    (`vllm_gguf_plugin/quantization/fused_moe.py`), device-side, no host sync.
+  - `4285a3f` — **the GGUF path in `EngineArgs.model`** (#164). `get_quant_config` hands
+    `model_config.model` to `snapshot_download` unconditionally
+    (`vllm/model_executor/model_loader/weight_utils.py:367`, called from
+    `vllm/config/vllm.py:887`), so a local GGUF path is rejected as a Hub repo id and the server aborts
+    during config creation (§7.4). `model` now names the config source and the GGUF path is logged
+    (`vllm_gguf_plugin/plugin.py`).
+  - The per-row MMVQ test now pins the legacy kernel mode (`tests/test_kernels.py`): the per-row selector
+    has no upstream counterpart and raises in `auto`/`upstream` mode.
+
+### 7.2 The test suite, before and after the fixes
+
+**Before**: 3 744 tests, 2 602 passed, 576 skipped, **566 failed**, 3 h 12 min on one RTX 4090.
+Classification (`logs/failure_classification.md`, ids in `logs/failing_ids_integ.txt`):
+
+| Count | Origin | Nature |
+|---|---|---|
+| 480 | #168 x #141 | the two fixes above (408 legacy-selector + 72 upstream path) |
+| 68 | **pre-existing on base** | `test_moe[*-dtype2-{4,8}-512-*]`: Triton float32 kernel asks 122 880 B of shared memory, SM89 has 101 376 usable -> `OutOfResources` |
+| 10 | #162 x #141 | `test_legacy_dense_python_route_all_types[*-65-mmq]`: #162 dequantizes at 65 tokens, the matrix test from #141 expects MMQ |
+| 4 | **offline runner x vLLM 0.34.0** (not #164) | `test_plugin`: `EngineArgs.__post_init__` -> `get_model_path` -> `validate_repo_id`, only under `HF_HUB_OFFLINE=1` |
+| 2 | #141 | `test_moe_explicit_kernel_reference_and_graph[8193-*]`: profiler event names |
+| 2 | #141 internal | route limit 1024 vs 1280 in the test; F16 tolerance (1 fp16 ulp) |
+
+**After** (same 566 ids re-run on the fixed branch, `integ default` @ `756ea03`, 14 min):
+**84 failed, 482 passed** — the 480 cross-PR failures are gone. What remains:
+
+| Count | Origin | Nature |
+|---|---|---|
+| 68 | pre-existing on base | Triton float32 MoE vs the SM89 shared-memory budget (serving-irrelevant: the served activations are bf16) |
+| 10 | #162 x #141 | the dense-route matrix at 65 tokens expects MMQ; #162 dequantizes above its per-type threshold. The expectation belongs to #162's author |
+| 4 | offline runner x vLLM 0.34.0 | `test_plugin`. The traceback is `tests/test_plugin.py:301` -> `arg_utils.py:946` (`__post_init__`) -> `repo_utils.py:301` (`get_model_path`) -> `validate_repo_id`, **before any plugin hook**; `get_model_path` resolves `model` only under `HF_HUB_OFFLINE` and rejects a path that does not exist and a `repo:quant` reference alike. **Control on `base`** (no #164, same offline runner): the one of the four that predates this PR fails the same way => **not a #164 regression** (an earlier version of this record blamed #164; corrected) |
+| 1 | #141 internal | `test_moe_float_fallback_avoids_host_blas_for_small_routes[1-640]`: the test's boundary is 1280 routes, the code's `kMmvfMaxRoutes` is 1024 |
+| 1 | #141 internal | `test_float_dense_misaligned_weight_uses_blas`: the method selection passes (BLAS); `assert_close` against `x @ weight.T` then reports a greatest absolute difference of **0.03125** and a greatest relative difference of **0.0326**, against `assert_close`'s default fp16 tolerances (atol 1e-5, rtol 1e-3), 18 of 64 elements. Why the two fp16 results differ that much is **not established** (not investigated) |
+
+The two profiler-event-name failures (`8193-*`) are **not** in the 84: they pass in the re-run.
+
+### 7.3 What serves today
+
+- **OLMoE-1B-7B Q4_K_M under vLLM + the fixed branch**: model loaded (3.94 GiB), CUDA graphs captured
+  (PIECEWISE 7/7, FULL 5/5), KV cache 38 144 tokens at 4 096 context, healthy ~100 s, and it answers
+  (the chat endpoint returns 400 on this base model - no chat template, expected).
+- **The base commit does not serve it at all**: with `--enforce-eager` it dies during warm-up,
+  `_dummy_sampler_run` -> `apply_top_k_top_p_triton` -> `torch.AcceleratorError: CUDA error: an illegal
+  memory access was encountered` (`logs/vllm_server_baseeager_olmoe.log`). CUDA reports an illegal
+  access asynchronously at the next kernel, so the fault may be raised earlier than the frame that
+  reports it; what is measured is that the base commit cannot warm up on this checkpoint on this card
+  while the integration branch does. (An earlier version of this record said "dies at CUDA-graph
+  capture"; the eager run shows the failure is before that.)
+- **SGLang 1.0.0 does not load this GGUF at all**: `ValueError: GGUF model with architecture olmoe is
+  not supported yet` from `transformers/modeling_gguf_pytorch_utils.py:650`
+  (`logs/sglang_server_olmoe.log`). SGLang's `--load-format gguf` resolves the architecture through
+  transformers' GGUF loader, which knows no MoE architecture here. So on this checkpoint the comparison
+  is not "slower", it is "no route".
+- **Qwen4-35B-A3B UD-IQ2_XXS under llama.cpp b12977** (native binary, `-ot per_layer_token_embd=CPU`,
+  lazy mmap, the PLE table in host RAM): **serves, and answers correctly** on the six control prompts
+  (Paris / 391 / 156 / photosynthese / `s[::-1]`).
+
+### 7.4 Two things that do not serve yet
+
+1. **vLLM + plugin, Qwen4 UD-IQ2_XXS**: two failures measured on GPU 2, both *after* the weights load.
+   - First attempt (`--kv-cache-dtype nvfp4`): `NotImplementedError: QSA QAT NVFP4 KV cache requires
+     Qwen4MoeForConditionalGeneration`. The plugin maps Qwen4 GGUF onto `Qwen4ExpForCausalLM`,
+     whose QSA attention does not take an NVFP4 KV cache. **Consequence for us: the GGUF route cannot use
+     the NVFP4 KV our prod runs on.**
+   - Second attempt (KV dtype auto): `AssertionError: Data container has mixed dtypes: {torch.uint8,
+     torch.bfloat16}` in `vllm_gguf_plugin/quantization/linear.py::_create_padded_weight_param`. **The
+     layer is named** (diagnostic print, since reverted):
+     ```
+     shards=[((640, 2048), bfloat16), ((512, 1680), uint8), ((8192, 1680), uint8), ((512, 1680), uint8)]
+     wtype=14  tensor_shape=(9856, 2048)
+     ```
+     640 = the indexer projection fused (q 512 + k 128), in BF16; 8192 = `attn_q`, 512 + 512 = `attn_k`
+     and `attn_v`, all Q6_K (packed, 1 680 B per row). The fusion is **vLLM's own**: in the NVIDIA QSA
+     implementation (`vllm/models/qwen4_exp/nvidia/qsa.py:935-968`) `Qwen4ExpQSAAttention` merges
+     `indexer.index_qk_proj` into `qkv_proj` (shard 3) and deletes the separate module. The GGUF keeps
+     the indexer in BF16 (`blk.N.indexer.{q,k}_proj.weight`) while q/k/v are Q6_K, so the fused
+     parameter holds one unquantized shard and three packed ones - and the plugin's linear method
+     asserts a single dtype per container (`_create_padded_weight_param`).
+
+     **Consequence for the plugin, not for the model**: a GGUF that mixes an unquantized projection
+     into a fused layer is exactly what this Qwen4 checkpoint is. The plugin already has a
+     per-shard-type path (`mixed_types`), so the fix would be to view the unquantized shard as bytes
+     and give it its own weight type - a real change, not a one-liner.
+2. **SGLang legs**: never ran (the loop ended with the vLLM legs). The SGLang script had to be rewritten
+   first - it lost its server log because it ran the server with `--rm`.
+
+### 7.5 Measured performance (RTX 4090, GPU 2 shared with an 8.76 GB container of another workspace)
+
+llama.cpp b12977, native:
+
+| Model | prefill (llama-bench pp512) | pp2048 | tg128 | API decode_c1 | prefill_c1 TTFT | mixed_c8 | mixed_c16 |
+|---|---|---|---|---|---|---|---|
+| OLMoE-1B-7B Q4_K_M | 27 372 ± 5 131 | 28 311 ± 2 379 | 601.0 ± 6.3 | 411.8 tok/s | 235 ms | 934.7 | 1 055.2 |
+| Qwen2.5-1.5B Q4_K_M | 25 523 ± 5 782 | 28 142 ± 2 787 | 454.6 ± 1.9 | 319.6 tok/s | 136 ms | 830.8 | 966.1 |
+| **Qwen4-35B-A3B UD-IQ2_XXS** | 3 346 ± 369 | 3 238 ± 65 | **138.8 ± 0.5** | 124.0 tok/s | 887 ms | 291.9 | 314.4 |
+
+(tok/s; `mixed_cN` = N concurrent streams. The vLLM legs of the small-model matrix still owe their
+numbers - the servers died before the fixes were applied.)
+
+### 7.6 Method notes (learned the hard way)
+
+- **Never `--rm` a bench server**: the container dies with its log. Capture `docker logs` *before* the
+  removal, and skip the client when the server is gone.
+- **A "cannot serve X" claim read from a grep of one image is not a measurement.** The SGLang cookbook
+  documents Qwen4 in BF16/FP8/NVFP4 - what it does not document is a GGUF route, and none of the three
+  documented formats fits a 24 GB SM89 card. State the configuration, not the impossibility.
+- The plugin has **no test job** (`.github/workflows/` = `pre-commit.yml`, `release.yml`): every conflict
+  of §7.1 is invisible upstream, and the CUDA tests need a GPU.
+
