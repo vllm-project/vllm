@@ -881,3 +881,12 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+    def set_weight_version(self, weight_version: str) -> None:
+        """Scheduler side: the engine's model weights now have this version.
+
+        Called when `EngineCore.set_weight_version` commits a new version,
+        so a connector can tag or check the KV it moves by the weights that
+        computed it.
+        """
+        return

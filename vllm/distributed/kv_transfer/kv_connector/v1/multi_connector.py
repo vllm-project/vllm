@@ -845,3 +845,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def reset_cache(self) -> bool:
         results = [c.reset_cache() is not False for c in self._connectors]
         return all(results)
+
+    def set_weight_version(self, weight_version: str) -> None:
+        for c in self._connectors:
+            c.set_weight_version(weight_version)

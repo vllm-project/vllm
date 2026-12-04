@@ -1293,6 +1293,8 @@ class EngineCore:
 
     def set_weight_version(self, weight_version: str) -> None:
         self._weight_version = weight_version
+        if (connector := self.scheduler.get_kv_connector()) is not None:
+            connector.set_weight_version(weight_version)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
