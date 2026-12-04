@@ -1402,18 +1402,13 @@ class SimpleStreamingEventProcessor:
             raw_name = (
                 (tool_call.function.name if tool_call.function else None)
                 or self.tool_call_names.get(tool_call.index)
-                or (self.state.tool_call_name if self.state.tool_call_name else None)
                 or ""
             )
             call_name = resolve_responses_tool_call_name(
                 raw_name,
                 tool_call_name_map=self.tool_call_name_map,
             )
-            call_id = (
-                tool_call.id
-                or self.tool_call_ids.get(tool_call.index)
-                or (self.state.tool_call_id if self.state.tool_call_id else None)
-            )
+            call_id = tool_call.id or self.tool_call_ids.get(tool_call.index)
             resolved_namespace = call_name.namespace or self.tool_call_namespaces.get(
                 tool_call.index
             )
@@ -1454,9 +1449,17 @@ class SimpleStreamingEventProcessor:
             for tc in delta_message.tool_calls:
                 if tc.function is not None:
                     if tc.function.name:
-                        self.tool_call_names[tc.index] = tc.function.name
-                        if not self.state.tool_call_name:
-                            self.state.tool_call_name = tc.function.name
+                        call_name = resolve_responses_tool_call_name(
+                            tc.function.name,
+                            tool_call_name_map=self.tool_call_name_map,
+                        )
+                        if call_name.name:
+                            self.tool_call_names[tc.index] = call_name.name
+                        if call_name.namespace:
+                            self.tool_call_namespaces[tc.index] = call_name.namespace
+                        if not self.state.tool_call_name and call_name.name:
+                            self.state.tool_call_name = call_name.name
+                            self.state.tool_call_namespace = call_name.namespace
                     if tc.function.arguments:
                         combined_args += tc.function.arguments
             if combined_args:
