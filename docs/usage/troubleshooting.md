@@ -63,6 +63,18 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
 
+## Slow completion of long non-streaming chat responses
+
+After generation finishes, long tool calls and reasoning output can still take
+CPU time to parse. Non-streaming `/v1/chat/completions` requests parse outside
+the API event loop, with one parsing job at a time per chat-serving instance.
+Concurrent responses can wait for earlier parsing jobs to finish. Cancelling a
+request cancels its parsing job if it has not started. Already-running parsing
+finishes before another parsing job is admitted. Parsing shares
+the renderer pool; with a single renderer worker, tokenization also waits for
+parsing to finish. Reducing `max_tokens` bounds the generated output that needs
+parsing; adding GPU memory does not accelerate this CPU work.
+
 ## GPU-CPU synchronization errors
 
 Set `VLLM_GPU_SYNC_CHECK=error` before starting vLLM to check for unexpected
