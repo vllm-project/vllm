@@ -2262,6 +2262,18 @@ def muse_qkvg_gemm(
     )  # fmt: skip
 
 
+def muse_skinny_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    workspace: torch.Tensor,
+    config: list[int],
+) -> None:
+    torch.ops._rocm_C.muse_skinny_gemm(out, x, x_scale, w, w_scale, workspace, config)
+
+
 # moe
 def moe_sum(
     input: torch.Tensor,

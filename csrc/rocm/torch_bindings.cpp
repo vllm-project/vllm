@@ -194,6 +194,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor k_scale, Tensor v_scale, int num_heads, int num_kv_heads, "
       "float eps, int[] config) -> ()");
   rocm_ops.impl("muse_qkvg_gemm", torch::kCUDA, &muse_qkvg_gemm);
+
+  // Muse Spark skinny FP8 GEMM (gfx950); see
+  // csrc/muse_spark/skinny_fp8_gemm_rocm.cuh.
+  rocm_ops.def(
+      "muse_skinny_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, int[] config) -> ()");
+  rocm_ops.impl("muse_skinny_gemm", torch::kCUDA, &muse_skinny_gemm);
 #endif  // VLLM_ROCM_MUSE_SPARK
 
 #ifdef VLLM_ROCM_GFX115X

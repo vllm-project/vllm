@@ -150,3 +150,12 @@ void muse_qkvg_gemm(torch::Tensor& out, const torch::Tensor& x,
                     const torch::Tensor& k_scale, const torch::Tensor& v_scale,
                     int64_t num_heads, int64_t num_kv_heads, double eps,
                     const std::vector<int64_t>& config);
+
+// Muse Spark skinny FP8 GEMM (csrc/muse_spark/skinny_fp8_gemm_rocm.cu): out =
+// (x * x_scale) @ (w * w_scale)^T for decode batches on gfx950. `config` is
+// (NT, KT, MB, SX, SW, WM, WN); `workspace` holds the split-K tickets and
+// partials.
+void muse_skinny_gemm(torch::Tensor& out, const torch::Tensor& x,
+                      const torch::Tensor& x_scale, const torch::Tensor& w,
+                      const torch::Tensor& w_scale, torch::Tensor& workspace,
+                      const std::vector<int64_t>& config);

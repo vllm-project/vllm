@@ -1,23 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Main loop of the skinny FP8 GEMMs for gfx950 decode batches (M up to a few
-// hundred rows), (X[M, K] * xs[M]) @ (W[N, K] * ws[N])^T with X and W FP8 e4m3,
-// for kernels that run exactly one workgroup per CU and split K over the
-// workgroups of one XCD (qkvg_gemm_rocm.cuh).
+// Skinny FP8 GEMM for gfx950 decode batches (M up to a few hundred rows):
+//   Y[M, N] (bf16) = (X[M, K] * xs[M]) @ (W[N, K] * ws[N])^T, X and W FP8 e4m3.
 //
-// Per 128-byte K stage: the weight tile (NT rows) and the activation slice
-// (MB * 16 rows) are copied global -> LDS with `buffer_load ... lds` (16 bytes
-// per lane, the 16-byte chunk index of a row XOR-swizzled with (row >> 1) & 7
-// so that fragment reads hit distinct banks) into two rings of SW and SX slots,
-// filled cooperatively by all NWV = WM * WN waves. Wave (wm, wn) owns MB / WM
-// row blocks of X and NT / 16 / WN row blocks of W for the whole K slice, so
-// there is no cross-wave K reduction. One s_barrier per stage publishes a stage
-// and frees the slot read one stage earlier; the fragments of stage s + 1 are
-// read while the MFMAs of stage s run. The MFMA operands are swapped (A = W,
-// B = X): a lane holds 4 consecutive output columns of one row.
+// Grid: exactly one workgroup per CU, (N / NT) * SK workgroups; workgroup g
+// multiplies weight rows [tile * NT, +NT) by K bytes [split * KT, +KT) with
+// tile = (g / 8 / SK) * 8 + g % 8 and split = (g / 8) % SK. Workgroups are
+// dispatched to the XCDs round robin (g on XCD g % 8), so the SK splits of a
+// tile run on one XCD and hand their partials over in that XCD's L2.
 //
-// The device code is built for gfx950 only.
+// Main loop, per 128-byte K stage: the weight tile (NT rows) and the
+// activation slice (MB * 16 rows) are copied global -> LDS with
+// `buffer_load ... lds` (16 bytes per lane, the 16-byte chunk index of a row
+// XOR-swizzled with (row >> 1) & 7 so that fragment reads hit distinct banks)
+// into two rings of SW and SX slots, filled cooperatively by all NWV = WM * WN
+// waves. Wave (wm, wn) owns MB / WM row blocks of X and NT / 16 / WN row blocks
+// of W for the whole K slice, so there is no cross-wave K reduction. One
+// s_barrier per stage publishes a stage and frees the slot read one stage
+// earlier; the fragments of stage s + 1 are read while the MFMAs of stage s
+// run. The MFMA operands are swapped (A = W, B = X): a lane holds 4 consecutive
+// output columns of one row.
+//
+// SK == 1: scale and store through LDS (16-byte stores). SK > 1: every split
+// stores its partial in BF16 in the MFMA lane layout, waits for the stores,
+// and takes a ticket (an L2 atomic on the tile's own 128-byte line); the split
+// that takes the last ticket adds the SK BF16 partials in split order (its own
+// rounded the same way, so the result does not depend on the arrival order),
+// scales, stores and resets the ticket for the next call. All splits of a tile
+// run on one XCD, so the ticket and the partials stay in that XCD's L2.
+//
+// The device code is built for gfx950 only; on other targets the kernel traps.
 
 #pragma once
 
@@ -37,6 +50,19 @@ typedef __attribute__((address_space(3))) void* lds_ptr;
 // The workspace holds MAX_TILES ticket lines of 128 bytes, then the partials,
 // so that calls of any shape can share it.
 constexpr int MAX_TILES = 256;
+
+struct Args {
+  const uint8_t* x;   // [m, k] FP8
+  const float* xs;    // [m]
+  const uint8_t* w;   // [n, k] FP8
+  const float* ws;    // [n]
+  uint16_t* y;        // [m, n] bf16
+  uint32_t* tickets;  // SK > 1: one 128-byte line per N tile, zeroed once
+  uint32_t* part;     // SK > 1: (N / NT) * SK * MB * NT * 32 bytes
+  int m;
+  int n;
+  int k;
+};
 
 #if defined(__gfx950__)
 
@@ -236,6 +262,145 @@ struct MainLoop {
   }
 };
 
+template <int NT, int KT, int MB, int SX, int SW, int SK, int WM, int WN>
+__device__ __forceinline__ void gemm(const Args& a) {
+  using L = MainLoop<NT, MB, SX, SW, WM, WN, KT / 128>;
+  constexpr int NWV = L::NWV, NB = L::NB, MBW = L::MBW, NBW = L::NBW;
+  constexpr int F = MB * NB;
+  constexpr int RS = NT + 4;  // LDS row stride of the C tile
+  constexpr int TILE = SK == 1 ? MB * 16 * RS * 4 : 0;
+  constexpr int LDSB = L::LDS_BYTES > TILE ? L::LDS_BYTES : TILE;
+  static_assert(KT % 128 == 0 && LDSB <= 163840, "LDS");
+  __shared__ __attribute__((aligned(16))) uint8_t lds[LDSB];
+
+  const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+  const int wm = wave / WN, wn = wave % WN;
+  const int r16 = lane % 16, q = lane / 16;
+  const int g = blockIdx.x;
+  const int tile = SK > 1 ? (g / 8 / SK) * 8 + g % 8 : g;
+  const int split = SK > 1 ? (g / 8) % SK : 0;
+  v4f acc[MBW][NBW];
+  #pragma unroll
+  for (int i = 0; i < MBW; i++)
+  #pragma unroll
+    for (int j = 0; j < NBW; j++) acc[i][j] = (v4f){0, 0, 0, 0};
+  L::run(lds, a.w, (uint32_t)a.n * a.k, a.x, a.m, a.k, tile * NT, split * KT,
+         KT / 128, acc, [] {});
+
+  // A lane holds C[m][n .. n + 3] with m = (wm * MBW + i) * 16 + r16 and
+  // n = tile * NT + (wn * NBW + j) * 16 + 4 * q.
+  __syncthreads();  // every wave is done with the rings
+  if constexpr (SK == 1) {
+    // Stage the FP32 tile in LDS, then scale and store 8 columns per lane.
+    float* red = (float*)lds;
+  #pragma unroll
+    for (int i = 0; i < MBW; i++)
+  #pragma unroll
+      for (int j = 0; j < NBW; j++)
+        *(v4f*)&red[((wm * MBW + i) * 16 + r16) * RS + (wn * NBW + j) * 16 +
+                    4 * q] = acc[i][j];
+    __syncthreads();
+    constexpr int UPR = NT / 8;
+    for (int u = tid; u < a.m * UPR; u += 64 * NWV) {
+      const int row = u / UPR, col = tile * NT + (u % UPR) * 8;
+      const float* p = red + row * RS + (u % UPR) * 8;
+      const float xsc = a.xs[row];
+      const v4f lo = *(const v4f*)p * *(const v4f*)&a.ws[col] * xsc;
+      const v4f hi = *(const v4f*)(p + 4) * *(const v4f*)&a.ws[col + 4] * xsc;
+      *(v4i*)&a.y[(size_t)row * a.n + col] =
+          (v4i){(int)bf16x2(lo[0], lo[1]), (int)bf16x2(lo[2], lo[3]),
+                (int)bf16x2(hi[0], hi[1]), (int)bf16x2(hi[2], hi[3])};
+    }
+    return;
+  } else {
+    // Partials: [tile][split][F fragments][64 lanes] x 8 bytes (4 bf16).
+    uint32_t* pt = a.part + (size_t)tile * SK * F * 128;
+    auto pidx = [&](int s2, int i, int j) {
+      return (uint32_t)(((s2 * F + (wm * MBW + i) * NB + wn * NBW + j) * 64 +
+                         lane) *
+                        8);
+    };
+    uint32_t own[MBW][NBW][2];
+  #pragma unroll
+    for (int i = 0; i < MBW; i++)
+  #pragma unroll
+      for (int j = 0; j < NBW; j++) {
+        own[i][j][0] = bf16x2(acc[i][j][0], acc[i][j][1]);
+        own[i][j][1] = bf16x2(acc[i][j][2], acc[i][j][3]);
+        *(v2i*)((uint8_t*)pt + pidx(split, i, j)) =
+            (v2i){(int)own[i][j][0], (int)own[i][j][1]};
+      }
+    v4f wsc[NBW];
+    float xsc[MBW];
+  #pragma unroll
+    for (int j = 0; j < NBW; j++)
+      wsc[j] = *(const v4f*)&a.ws[tile * NT + (wn * NBW + j) * 16 + 4 * q];
+  #pragma unroll
+    for (int i = 0; i < MBW; i++) {
+      const int row = (wm * MBW + i) * 16 + r16;
+      xsc[i] = row < a.m ? a.xs[row] : 0.f;
+    }
+    // The partial stores must reach the L2 before the ticket.
+    wait_vm<0>();
+    __syncthreads();
+    uint32_t* last = (uint32_t*)lds;  // the rings are no longer read
+    if (tid == 0) {
+      // Global atomics execute in the L2, which the tile's splits share.
+      uint32_t* ticket = a.tickets + tile * 32;
+      const uint32_t old = __hip_atomic_fetch_add(ticket, 1u, __ATOMIC_RELAXED,
+                                                  __HIP_MEMORY_SCOPE_WORKGROUP);
+      *last = old == SK - 1;
+      if (old == SK - 1)
+        __hip_atomic_store(ticket, 0u, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_WORKGROUP);
+    }
+    __syncthreads();
+    if (!*last) return;
+    // Non-temporal loads miss the CU's L1 (which may hold a stale copy from an
+    // earlier call) and are served by the XCD's L2. All are issued before the
+    // first is used; the own split's read nothing (OOB).
+    const auto prs = rsrc(uniform(pt), SK * F * 512);
+    v2i part[SK][MBW][NBW];
+  #pragma unroll
+    for (int s2 = 0; s2 < SK; s2++)
+  #pragma unroll
+      for (int i = 0; i < MBW; i++)
+  #pragma unroll
+        for (int j = 0; j < NBW; j++)
+          part[s2][i][j] = __builtin_bit_cast(
+              v2i, __builtin_amdgcn_raw_buffer_load_b64(
+                       prs, s2 != split ? pidx(s2, i, j) : OOB, 0, 2));
+  #pragma unroll
+    for (int i = 0; i < MBW; i++)
+  #pragma unroll
+      for (int j = 0; j < NBW; j++) {
+        v4f t = {0, 0, 0, 0};
+  #pragma unroll
+        for (int s2 = 0; s2 < SK; s2++) {
+          const v2i u = s2 != split
+                            ? part[s2][i][j]
+                            : (v2i){(int)own[i][j][0], (int)own[i][j][1]};
+          t += (v4f){bf_lo(u[0]), bf_hi(u[0]), bf_lo(u[1]), bf_hi(u[1])};
+        }
+        const int row = (wm * MBW + i) * 16 + r16;
+        const int col = tile * NT + (wn * NBW + j) * 16 + 4 * q;
+        t = t * wsc[j] * xsc[i];
+        if (row < a.m)
+          *(v2i*)&a.y[(size_t)row * a.n + col] =
+              (v2i){(int)bf16x2(t[0], t[1]), (int)bf16x2(t[2], t[3])};
+      }
+  }
+}
+
 #endif  // defined(__gfx950__)
+
+template <int NT, int KT, int MB, int SX, int SW, int SK, int WM, int WN>
+__global__ void __launch_bounds__(64 * WM * WN, 1) gemm_kernel(Args a) {
+#if defined(__gfx950__)
+  gemm<NT, KT, MB, SX, SW, SK, WM, WN>(a);
+#else
+  __builtin_trap();
+#endif
+}
 
 }  // namespace vllm::muse_skinny

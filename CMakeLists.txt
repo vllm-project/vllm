@@ -1402,7 +1402,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/muse_spark/fused_allreduce_rocm.cu"
       "csrc/muse_spark/fused_allreduce_w4_rocm.cu"
       "csrc/muse_spark/fused_allreduce_w8_rocm.cu"
-      "csrc/muse_spark/qkvg_gemm_rocm.cu")
+      "csrc/muse_spark/qkvg_gemm_rocm.cu"
+      "csrc/muse_spark/skinny_fp8_gemm_rocm.cu")
   endif()
 
   set(VLLM_ROCM_HAS_GFX115X OFF)

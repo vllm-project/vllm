@@ -459,6 +459,57 @@ def test_qkvg_gemm_falls_back_on_other_kv_cache_layouts(
         assert got is None and not kv.any()
 
 
+def _skinny_buckets() -> list[tuple[tuple[int, int], int]]:
+    from vllm.models.muse_spark.amd.ops import skinny_gemm
+
+    return [
+        (shape, m)
+        for shape, rows in skinny_gemm.TABLE.items()
+        for lo, hi, _ in rows
+        for m in dict.fromkeys((lo, (lo + hi) // 2 + 1, hi))
+    ]
+
+
+@rocm_gfx950
+@pytest.mark.parametrize("shape,m", _skinny_buckets())
+def test_skinny_gemm_buckets_match_the_layer_gemm(
+    dist_init, aiter_enabled, config, shape: tuple[int, int], m: int
+) -> None:
+    """`linear_fp8_input` at the row counts of the skinny
+    GEMM's table, against a float32 GEMM on the dequantized operands and against
+    the layer's own kernel; repeated calls give the same result."""
+    _skip_unless_gfx950()
+    from vllm.models.muse_spark.amd.ops import skinny_gemm
+
+    n, k = shape
+    _, layer = _online_linear(config, n, k, "feed_forward.pooler")
+    weight = fp8_dense.triton_gemm_weight(layer)
+    if weight is None:
+        pytest.skip("the layer does not run AITER's Triton per-token FP8 GEMM")
+    # Non-vacuity: the call below runs the skinny GEMM.
+    assert skinny_gemm.config(weight, m) is not None
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    w = torch.randn(n, k, generator=gen, device="cuda").to(torch.bfloat16)
+    layer.weight.weight_loader(layer.weight, w)
+    w_dq = layer.weight.float() * layer.weight_scale.view(-1, 1)
+    x = torch.randn(m, k, generator=gen, device="cuda").to(torch.bfloat16)
+    xq, xs = usp.quant_rows(x)
+    xs = xs.view(-1)
+    ref = (xq.float() * xs.view(-1, 1)) @ w_dq.t()
+    got = fp8_dense.linear_fp8_input(layer, xq, xs, torch.bfloat16)
+    assert got.shape == (m, n) and got.dtype == torch.bfloat16
+    assert (got.float() - ref).norm() / ref.norm() < 5e-3
+    own = layer(fp8_dense.fp8_input(xq, xs, torch.bfloat16))[0]
+    assert (got.float() - own.float()).norm() / own.float().norm() < 5e-3
+    for _ in range(3):
+        torch.testing.assert_close(
+            fp8_dense.linear_fp8_input(layer, xq, xs, torch.bfloat16),
+            got,
+            rtol=0,
+            atol=0,
+        )
+
+
 def _assert_quant_close(q, qs, ref_q, ref_s) -> None:
     """Per-token FP8 of the same BF16 rows: scales within the BF16 rounding,
     values within one FP8 code."""
