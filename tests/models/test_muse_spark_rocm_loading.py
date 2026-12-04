@@ -305,6 +305,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     layer.impl.num_heads = 1
     layer.impl.num_kv_heads = 1  # type: ignore[attr-defined]
     layer.impl.head_size = 64
+    layer.impl.use_fp8_extend_query = False  # type: ignore[attr-defined]
     layer.impl.alibi_slopes = None  # type: ignore[attr-defined]
     layer.impl.sinks = None  # type: ignore[attr-defined]
     layer.impl._fast_verify = False  # type: ignore[attr-defined]
