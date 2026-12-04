@@ -13,8 +13,8 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import (
-    FLASHINFER_MOE_EP_ARCHITECTURES,
     PASSTHROUGH_ALL2ALL_BACKEND,
+    QWEN4_MEGA_MOE,
     SELF_DISPATCHING_MOE_BACKENDS,
     MoEBackend,
     validate_moe_backend,
@@ -1800,21 +1800,12 @@ class SpeculativeConfig:
     def _draft_moe_backend(self, target_moe_backend: str) -> MoEBackend | None:
         """The draft's MoE backend override, `None` to inherit the target's.
 
-        A self-dispatching target backend is inherited only by drafts of the
-        architectures it is validated with; other drafts (e.g. an FP8 MTP head
-        of an NVFP4 target) select their own backend.
+        qwen4_mega_moe runs only the routed experts of its target model, so a
+        draft of such a target (the FP8 MTP head) selects its own backend.
         """
-        if (
-            self.moe_backend is not None
-            or target_moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
-        ):
-            return self.moe_backend
-        architectures = set(
-            getattr(self.draft_model_config, "architectures", None) or ()
-        )
-        if architectures and architectures <= FLASHINFER_MOE_EP_ARCHITECTURES:
-            return None
-        return "auto"
+        if self.moe_backend is None and target_moe_backend == QWEN4_MEGA_MOE:
+            return "auto"
+        return self.moe_backend
 
     def _verify_draft_eplb_config(self) -> None:
         """Validate EPLB against draft experts and the topology they use."""

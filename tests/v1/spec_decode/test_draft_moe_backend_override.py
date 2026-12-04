@@ -9,7 +9,6 @@ server fails to start rather than falling back.
 """
 
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -57,25 +56,16 @@ class _VllmConfig:
     parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
 
 
-def _config(
-    target_moe: str, draft_moe: str | None, draft_arch: str = "Qwen4ExpMTP"
-) -> _VllmConfig:
+def _config(target_moe: str, draft_moe: str | None) -> _VllmConfig:
     return _VllmConfig(
         kernel_config=_KernelConfig(moe_backend=target_moe),
         cache_config=_CacheConfig(),
-        speculative_config=_SpeculativeConfig(
-            moe_backend=draft_moe,
-            draft_model_config=SimpleNamespace(architectures=[draft_arch]),
-        ),
+        speculative_config=_SpeculativeConfig(moe_backend=draft_moe),
     )
 
 
-def _self_dispatching_config(
-    draft_moe: str | None,
-    draft_arch: str = "Qwen4ExpMTP",
-    target_moe: str = "flashinfer_moe_ep_cutedsl",
-) -> _VllmConfig:
-    cfg = _config(target_moe, draft_moe, draft_arch)
+def _self_dispatching_config(target_moe: str, draft_moe: str | None) -> _VllmConfig:
+    cfg = _config(target_moe, draft_moe)
     cfg.parallel_config.all2all_backend = "passthrough"
     return cfg
 
@@ -118,12 +108,18 @@ def test_override_does_not_mutate_the_target_config():
     assert cfg.kernel_config.moe_backend == "flashinfer_b12x"
 
 
-@pytest.mark.parametrize("target_moe", ["flashinfer_moe_ep_cutedsl", "qwen4_mega_moe"])
-@pytest.mark.parametrize("draft_moe", [None, "flashinfer_trtllm"])
-def test_draft_leaves_self_dispatching_target_backend(draft_moe, target_moe):
-    """A draft not validated with the target's self-dispatching backend (e.g.
-    an FP8 MTP head of an NVFP4 target) needs a regular backend and all2all."""
-    cfg = _self_dispatching_config(draft_moe, target_moe=target_moe)
+@pytest.mark.parametrize(
+    ("target_moe", "draft_moe"),
+    [
+        ("qwen4_mega_moe", None),
+        ("qwen4_mega_moe", "flashinfer_trtllm"),
+        ("flashinfer_moe_ep_cutedsl", "flashinfer_trtllm"),
+    ],
+)
+def test_draft_leaves_self_dispatching_target_backend(target_moe, draft_moe):
+    """A draft on a regular backend gets the regular all2all instead of the
+    target's pass-through; qwen4_mega_moe's draft picks its own backend."""
+    cfg = _self_dispatching_config(target_moe, draft_moe)
     used = _capture_draft_config(cfg)
     assert used.kernel_config.moe_backend == (draft_moe or "auto")
     assert used.parallel_config.all2all_backend == "allgather_reducescatter"
@@ -131,7 +127,11 @@ def test_draft_leaves_self_dispatching_target_backend(draft_moe, target_moe):
     assert cfg.parallel_config.all2all_backend == "passthrough"
 
 
-def test_validated_draft_inherits_self_dispatching_target_backend():
-    used = _capture_draft_config(_self_dispatching_config(None, "DeepSeekV4MTPModel"))
+def test_draft_inherits_flashinfer_moe_ep_target_backend():
+    """Without an override a FlashInfer MoE-EP target's draft keeps its
+    backend and pass-through, as before."""
+    used = _capture_draft_config(
+        _self_dispatching_config("flashinfer_moe_ep_cutedsl", None)
+    )
     assert used.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
     assert used.parallel_config.all2all_backend == "passthrough"
