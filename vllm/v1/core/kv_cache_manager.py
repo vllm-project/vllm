@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -53,10 +53,6 @@ class KVCacheBlocks:
     - an empty tuple for requests without KVCacheBlock
       (a precomputed KVCacheBlocks is in KVCacheManager to avoid GC overhead)
     """
-
-    # Per-group detached Mamba prefill checkpoints allocated by `allocate_slots`:
-    # group_id -> (query_offset, checkpoint_block). Owned by the caller.
-    mamba_prefill_checkpoints: dict[int, tuple[int, KVCacheBlock]] | None = None
 
     def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
         """Adds two KVCacheBlocks instances."""
@@ -683,12 +679,9 @@ class KVCacheManager:
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
 
-        mamba_prefill_checkpoints = {
-            group_id: ckpt
-            for group_id, mgr in enumerate(self.coordinator.single_type_managers)
-            if isinstance(mgr, MambaManager)
-            and (
-                ckpt := mgr.prepare_prefill_checkpoint(
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, MambaManager):
+                mgr.prepare_prefill_checkpoint(
                     request=request,
                     total_computed_tokens=num_local_computed_tokens
                     + num_external_computed_tokens,
@@ -696,9 +689,6 @@ class KVCacheManager:
                     prefill_end=prefill_end,
                     retention_interval=self.coordinator.retention_interval,
                 )
-            )
-            is not None
-        } or None
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -711,9 +701,7 @@ class KVCacheManager:
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
-        return self.create_kv_cache_blocks(
-            new_blocks, mamba_prefill_checkpoints=mamba_prefill_checkpoints
-        )
+        return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
@@ -876,14 +864,10 @@ class KVCacheManager:
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
-        self,
-        blocks: tuple[list[KVCacheBlock], ...],
-        mamba_prefill_checkpoints: dict[int, tuple[int, KVCacheBlock]] | None = None,
+        self, blocks: tuple[list[KVCacheBlock], ...]
     ) -> KVCacheBlocks:
         # Only create new KVCacheBlocks for non-empty blocks
-        if any(blocks) or mamba_prefill_checkpoints:
-            return KVCacheBlocks(blocks, mamba_prefill_checkpoints)
-        return self.empty_kv_cache_blocks
+        return KVCacheBlocks(blocks) if any(blocks) else self.empty_kv_cache_blocks
 
     def truncate_computed_blocks(
         self, blocks: KVCacheBlocks, num_computed_tokens: int
@@ -969,13 +953,25 @@ class KVCacheManager:
             alignment_tokens=self.state_checkpoint_alignment,
         )
 
-    def rollback_mamba_prefill_checkpoints(
-        self, checkpoints: Mapping[int, tuple[int, KVCacheBlock]]
-    ) -> None:
-        """Evict and free detached prefill checkpoints for a rolled-back req."""
-        for _, ckpt_block in checkpoints.values():
-            self.block_pool._maybe_evict_cached_block(ckpt_block)
-            self.block_pool.free_blocks([ckpt_block])
+    def take_mamba_prefill_checkpoints(
+        self,
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+        """Drain pending detached prefill checkpoints and return their retained
+        blocks."""
+        checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        retained_blocks: list[KVCacheBlock] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            if not isinstance(mgr, MambaManager):
+                continue
+            pending = mgr.take_pending_prefill_checkpoints()
+            if not pending:
+                continue
+            checkpoints[group_id] = {
+                req_id: (offset, block.block_id)
+                for req_id, (offset, block) in pending.items()
+            }
+            retained_blocks.extend(block for _, block in pending.values())
+        return checkpoints, retained_blocks
 
     def take_boundary_state_offloads(
         self,

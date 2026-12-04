@@ -257,25 +257,25 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     scheduler.update_from_output(out2, mock_output(out2))
     assert [r.request_id for r in scheduler.running] == ["A", "B"]
 
-    rolled_back: list[dict[int, int]] = []
-    orig_rollback = scheduler.kv_cache_manager.rollback_mamba_prefill_checkpoints
+    allocated_offsets: list[int] = []
+    mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba_mgr, MambaManager)
+    orig_prepare = mamba_mgr.prepare_prefill_checkpoint
 
-    def _spy_rollback(ckpts):
-        rolled_back.append({gid: offset for gid, (offset, _) in ckpts.items()})
-        orig_rollback(ckpts)
+    def _spy_prepare(*args, **kwargs):
+        ckpt = orig_prepare(*args, **kwargs)
+        if ckpt is not None:
+            allocated_offsets.append(ckpt[0])
+        return ckpt
 
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "rollback_mamba_prefill_checkpoints",
-        _spy_rollback,
-    )
+    monkeypatch.setattr(mamba_mgr, "prepare_prefill_checkpoint", _spy_prepare)
 
     # Step 3: A [192, 248) schedules first and allocates a detached checkpoint
     # at 240 (offset 48), leaving 1 free block; B [64, 128) needs 5 blocks and
     # preempts A in the same schedule() call, rolling back A's checkpoint.
     out3 = scheduler.schedule()
 
-    assert rolled_back == [{1: 48}]
+    assert allocated_offsets == [48]
     assert req_a.status == RequestStatus.PREEMPTED
     assert "A" not in out3.num_scheduled_tokens
     assert "B" in out3.num_scheduled_tokens

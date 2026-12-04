@@ -215,6 +215,8 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         manager.new_step_starts()
         assert manager.allocate_slots(producer, scheduled) is not None
         producer.num_computed_tokens += scheduled
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
     manager.free(producer)
     manager.new_step_starts()
 
@@ -566,16 +568,15 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     manager.new_step_starts()
     final_blocks = manager.allocate_slots(replay, 6)
     assert final_blocks is not None
-    assert final_blocks.mamba_prefill_checkpoints is not None
-    offset, checkpoint_block = final_blocks.mamba_prefill_checkpoints[1]
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, checkpoint_block_id = ckpts[1][replay.request_id]
     assert offset == 4
-    checkpoint_block_id = checkpoint_block.block_id
     (running_block_id,) = [b for b in final_blocks.get_block_ids()[1] if b != 0]
     assert len({mamba_cow_block_id, checkpoint_block_id, running_block_id}) == 3
     mamba_blocks = manager.get_blocks(replay.request_id).blocks[1]
     assert mamba_blocks[2].is_null
     assert mamba_blocks[3].block_id == running_block_id
-    manager.block_pool.free_blocks([checkpoint_block])
+    manager.block_pool.free_blocks(retained)
 
 
 def test_internal_checkpoint_uses_partial_hash_lifecycle():
@@ -593,8 +594,10 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     new_blocks = manager.allocate_slots(request, request.num_tokens)
 
     assert new_blocks is not None
-    assert new_blocks.mamba_prefill_checkpoints is not None
-    offset, checkpoint_block = new_blocks.mamba_prefill_checkpoints[1]
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, checkpoint_block_id = ckpts[1][request.request_id]
+    [checkpoint_block] = retained
+    assert checkpoint_block.block_id == checkpoint_block_id
     assert offset == 112
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[2].is_null
@@ -615,7 +618,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
         request.request_id: [(1, checkpoint_block.block_id, 112)]
     }
 
-    manager.block_pool.free_blocks([checkpoint_block])
+    manager.block_pool.free_blocks(retained)
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
@@ -637,6 +640,8 @@ def _resume_mid_block(retention_interval, prompt_len):
     manager.coordinator.retention_interval = retention_interval
     owner = make_request("owner", list(range(100)), 16, sha256)
     assert manager.allocate_slots(owner, 100) is not None
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
     manager.free(owner)
     manager.new_step_starts()
     request = make_request("resume", list(range(prompt_len)), 16, sha256)
@@ -672,17 +677,16 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     assert _mamba_split(request, 54, 96) == 54
     new_blocks = manager.allocate_slots(request, 54, 96, computed_blocks)
     assert new_blocks is not None
-    assert new_blocks.mamba_prefill_checkpoints is not None
-    offset, checkpoint_block = new_blocks.mamba_prefill_checkpoints[1]
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, checkpoint_block_id = ckpts[1][request.request_id]
     assert offset == 48
-    checkpoint_block_id = checkpoint_block.block_id
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
     assert checkpoint_block_id not in [b.block_id for b in mamba_blocks]
     hit = manager.block_pool.get_cached_block(request.block_hashes[144 // 16 - 1], [1])
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
-    manager.block_pool.free_blocks([checkpoint_block])
+    manager.block_pool.free_blocks(retained)
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])
@@ -693,10 +697,9 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     assert _mamba_split(request, 134, 96) == 134
     new_blocks = manager.allocate_slots(request, 134, 96, computed_blocks)
     assert new_blocks is not None
-    assert new_blocks.mamba_prefill_checkpoints is not None
-    offset, checkpoint_block = new_blocks.mamba_prefill_checkpoints[1]
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, checkpoint_block_id = ckpts[1][request.request_id]
     assert offset == 128
-    checkpoint_block_id = checkpoint_block.block_id
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
     assert mamba_blocks[2].is_null
@@ -706,7 +709,7 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     # The stale resumed block must not reach a connector either.
     offloads = drain_boundary_state_offloads(manager).get(request.request_id, [])
     assert offloads == [(1, checkpoint_block_id, 224)]
-    manager.block_pool.free_blocks([checkpoint_block])
+    manager.block_pool.free_blocks(retained)
 
 
 def test_running_request_resuming_mid_block_exports_detached_checkpoint():
@@ -726,16 +729,15 @@ def test_running_request_resuming_mid_block_exports_detached_checkpoint():
     manager.new_step_starts()
     new_blocks = manager.allocate_slots(request, 54)
     assert new_blocks is not None
-    assert new_blocks.mamba_prefill_checkpoints is not None
-    offset, checkpoint_block = new_blocks.mamba_prefill_checkpoints[1]
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, checkpoint_block_id = ckpts[1][request.request_id]
     assert offset == 48
-    checkpoint_block_id = checkpoint_block.block_id
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
     hit = manager.block_pool.get_cached_block(request.block_hashes[144 // 16 - 1], [1])
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
-    manager.block_pool.free_blocks([checkpoint_block])
+    manager.block_pool.free_blocks(retained)
 
 
 @pytest.mark.parametrize(("num_new", "num_accepted"), [(17, 15), (40, 40)])
@@ -845,7 +847,8 @@ def test_intermediate_chunk_leaves_skipped_boundary_and_transient_uncached():
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
     new_blocks = manager.allocate_slots(request, 128, num_computed, computed_blocks)
     assert new_blocks is not None
-    assert not new_blocks.mamba_prefill_checkpoints
+    ckpts, _ = manager.take_mamba_prefill_checkpoints()
+    assert not ckpts
     boundary_hash = request.block_hashes[96 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(boundary_hash, [1]) is None
     transient_hash = request.block_hashes[112 // hash_block_size - 1]
@@ -883,6 +886,8 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
     assert hit is not None
     assert hit[0].block_hash_num_tokens == checkpoint_position
 
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
     manager.free(request)
     replay = make_request("replay", list(range(prompt_len)), hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(replay)
@@ -916,21 +921,22 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
     # exported; under retention_interval=0 no checkpoint block is allocated.
     chunk1 = manager.allocate_slots(request, 128, num_computed, computed_blocks)
     assert chunk1 is not None
-    assert (1 in (chunk1.mamba_prefill_checkpoints or {})) == reserved
+    ckpts1, retained1 = manager.take_mamba_prefill_checkpoints()
+    assert (1 in ckpts1) == reserved
     allocated = free_before - manager.block_pool.get_num_free_blocks()
     assert allocated == 128 // hash_block_size + 1 + int(reserved)
-    if chunk1.mamba_prefill_checkpoints:
-        manager.block_pool.free_blocks([chunk1.mamba_prefill_checkpoints[1][1]])
+    manager.block_pool.free_blocks(retained1)
 
     request.num_computed_tokens = 128
     manager.new_step_starts()
     # Final chunk: the prefill-end checkpoint at 224 is reserved either way.
     chunk2 = manager.allocate_slots(request, 112)
-    assert chunk2 is not None and chunk2.mamba_prefill_checkpoints is not None
-    assert chunk2.mamba_prefill_checkpoints[1][0] == 224 - 128
+    assert chunk2 is not None
+    ckpts2, retained2 = manager.take_mamba_prefill_checkpoints()
+    assert ckpts2[1][request.request_id][0] == 224 - 128
     end_hash = request.block_hashes[224 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(end_hash, [1]) is not None
-    manager.block_pool.free_blocks([chunk2.mamba_prefill_checkpoints[1][1]])
+    manager.block_pool.free_blocks(retained2)
 
 
 def test_hash_aligned_query_end_uses_regular_partial_tail():
@@ -948,7 +954,8 @@ def test_hash_aligned_query_end_uses_regular_partial_tail():
     new_blocks = manager.allocate_slots(request, 14)
 
     assert new_blocks is not None
-    assert not new_blocks.mamba_prefill_checkpoints
+    ckpts, _ = manager.take_mamba_prefill_checkpoints()
+    assert not ckpts
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert sum(not block.is_null for block in mamba_blocks) == 1
 
@@ -2893,10 +2900,10 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
         end = min(start + chunk_blocks * mamba_block_size, num_tokens)
         new_blocks = manager.allocate_slots(request, end - start)
         assert new_blocks is not None
-        group_ckpt = (new_blocks.mamba_prefill_checkpoints or {}).get(1)
+        ckpts, retained = manager.take_mamba_prefill_checkpoints()
+        group_ckpt = ckpts.get(1, {}).get(request.request_id)
         if group_ckpt is not None:
-            offset, ckpt_block = group_ckpt
-            block_id = ckpt_block.block_id
+            offset, block_id = group_ckpt
             position = start + offset
             assert is_mamba_prefill_checkpoint_valid(
                 query_start=start,
@@ -2914,7 +2921,7 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
             assert cached[0].block_hash_num_tokens == position
             if retention_interval == 0:
                 assert position == prompt_checkpoint
-            manager.block_pool.free_blocks([ckpt_block])
+        manager.block_pool.free_blocks(retained)
         request.num_computed_tokens = end
         manager.new_step_starts()
         start = end
@@ -2950,10 +2957,10 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     if resume_from_hit:
         # Populate prefix cache with state@48 via a prior prompt of length 50.
         seed = make_request("seed", tokens[:50], hash_block_size, sha256)
-        seed_blocks = manager.allocate_slots(seed, 50)
-        assert seed_blocks is not None and seed_blocks.mamba_prefill_checkpoints
-        assert seed_blocks.mamba_prefill_checkpoints[1][0] == 48
-        manager.block_pool.free_blocks([seed_blocks.mamba_prefill_checkpoints[1][1]])
+        assert manager.allocate_slots(seed, 50) is not None
+        seed_ckpts, seed_retained = manager.take_mamba_prefill_checkpoints()
+        assert seed_ckpts[1][seed.request_id][0] == 48
+        manager.block_pool.free_blocks(seed_retained)
         manager.free(seed)
         manager.new_step_starts()
 
@@ -2968,8 +2975,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request, 95 - num_hit, num_hit, computed_blocks
     )
     assert step1_blocks is not None
-    ckpts = step1_blocks.mamba_prefill_checkpoints or {}
-    ckpt_retained = [blk for _, blk in ckpts.values()]
+    ckpts, ckpt_retained = manager.take_mamba_prefill_checkpoints()
     _, cow_retained = manager.take_kv_cache_block_copies()
     if resume_from_hit:
         # 48 was already hit, 80 is transient -> no checkpoint exported.
@@ -2977,8 +2983,9 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
     else:
         # Reusable prompt checkpoint at 48 is exported into a detached block;
         # transient position 80 is never exported.
-        assert ckpts[1][0] == 48
-        assert ckpts[1][1].block_id not in manager.get_block_ids(request.request_id)[1]
+        offset, block_id = ckpts[1][request.request_id]
+        assert offset == 48
+        assert block_id not in manager.get_block_ids(request.request_id)[1]
     assert manager.block_pool.get_cached_block(request.block_hashes[4], [1]) is None
     assert manager.block_pool.get_cached_block(request.block_hashes[3], [1]) is None
 
@@ -2989,7 +2996,8 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         manager.new_step_starts()
         decode_blocks = manager.allocate_slots(request, 1)
         assert decode_blocks is not None
-        assert not decode_blocks.mamba_prefill_checkpoints
+        decode_ckpts, _ = manager.take_mamba_prefill_checkpoints()
+        assert not decode_ckpts
         # Step 1 now completes: processed_computed_tokens becomes 95.
         request.num_computed_tokens = 96
         request.num_in_flight_tokens = 1
@@ -3012,9 +3020,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         request2, 95 - num_hit, num_hit, computed_blocks
     )
     assert req2_blocks is not None
-    ckpt_retained = [
-        blk for _, blk in (req2_blocks.mamba_prefill_checkpoints or {}).values()
-    ]
+    _, ckpt_retained = manager.take_mamba_prefill_checkpoints()
     _, cow_retained = manager.take_kv_cache_block_copies()
     manager.block_pool.free_blocks(ckpt_retained + cow_retained)
     request2.num_computed_tokens = 95
@@ -3050,14 +3056,14 @@ def test_first_block_prompt_exports_detached_checkpoint():
     manager.coordinator.retention_interval = 0
 
     request = make_request("short", list(range(50)), hash_block_size, sha256)
-    new_blocks = manager.allocate_slots(request, 50)
-    assert new_blocks is not None and new_blocks.mamba_prefill_checkpoints
-    offset, ckpt_block = new_blocks.mamba_prefill_checkpoints[1]
+    assert manager.allocate_slots(request, 50) is not None
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    offset, ckpt_block_id = ckpts[1][request.request_id]
     assert offset == 48
-    assert ckpt_block.block_id not in manager.get_block_ids(request.request_id)[1]
+    assert ckpt_block_id not in manager.get_block_ids(request.request_id)[1]
     assert manager.estimate_cached_tokens(request) == 48
 
-    manager.block_pool.free_blocks([ckpt_block])
+    manager.block_pool.free_blocks(retained)
     manager.free(request)
     manager.new_step_starts()
 
@@ -3091,12 +3097,9 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
     request.append_output_token_ids(tokens[50:65])
 
     # Chunk 1 stops at 63 (mid-block), leaving state@63 in block 0.
-    chunk1 = manager.allocate_slots(request, 63)
-    assert chunk1 is not None
-    if chunk1.mamba_prefill_checkpoints:
-        manager.block_pool.free_blocks(
-            [blk for _, blk in chunk1.mamba_prefill_checkpoints.values()]
-        )
+    assert manager.allocate_slots(request, 63) is not None
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
     request.num_computed_tokens = 63
     manager.new_step_starts()
 
@@ -3110,10 +3113,10 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
 
 
 def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
-    """Rolling back a same-step detached checkpoint (e.g. PRIORITY preemption)
-    evicts its hash, frees its block, clears its offload/cache tracking on
-    free, and preserves same-step protection for another request sharing that
-    hash."""
+    """Freeing a request before its same-step detached checkpoint is drained
+    (e.g. PRIORITY preemption) evicts its hash, frees its block, clears its
+    offload/cache tracking, omits it from take_mamba_prefill_checkpoints, and
+    preserves same-step protection for another request sharing that hash."""
     hash_block_size = 16
     mamba_block_size = 64
     manager = make_full_mamba_manager(
@@ -3129,18 +3132,16 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     free_before = manager.block_pool.get_num_free_blocks()
     tokens = list(range(120))
     request = make_request("victim", tokens[:50], hash_block_size, sha256)
-    victim_blocks = manager.allocate_slots(request, 50)
-    assert victim_blocks is not None and victim_blocks.mamba_prefill_checkpoints
+    assert manager.allocate_slots(request, 50) is not None
     assert manager.estimate_cached_tokens(request) == 48
     ckpt_hash = request.block_hashes[48 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is not None
 
-    manager.rollback_mamba_prefill_checkpoints(victim_blocks.mamba_prefill_checkpoints)
+    manager.free(request)
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None
     assert manager.estimate_cached_tokens(request) == 0
-
-    manager.free(request)
     assert manager.take_boundary_state_offloads() == {}
+    assert manager.take_mamba_prefill_checkpoints() == ({}, [])
     assert manager.block_pool.get_num_free_blocks() == free_before
     manager.new_step_starts()
 
@@ -3155,11 +3156,8 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     victim2.num_computed_tokens = 64
     manager.new_step_starts()
 
-    peer_blocks = manager.allocate_slots(peer, 56)
-    victim2_blocks = manager.allocate_slots(victim2, 56)
-    assert peer_blocks is not None and peer_blocks.mamba_prefill_checkpoints
-    assert victim2_blocks is not None and victim2_blocks.mamba_prefill_checkpoints
-    manager.rollback_mamba_prefill_checkpoints(victim2_blocks.mamba_prefill_checkpoints)
+    assert manager.allocate_slots(peer, 56) is not None
+    assert manager.allocate_slots(victim2, 56) is not None
     manager.free(victim2)
 
     late = make_request("late", tokens, hash_block_size, sha256)
@@ -3167,7 +3165,7 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert num_hit == 112
     # Must still be deferred because `peer`'s checkpoint block hasn't executed.
     assert manager.allocate_slots(late, 8, num_hit, computed_blocks) is None
-    manager.block_pool.free_blocks(
-        [blk for _, blk in peer_blocks.mamba_prefill_checkpoints.values()]
-    )
+    ckpts, retained = manager.take_mamba_prefill_checkpoints()
+    assert set(ckpts[1]) == {peer.request_id}
+    manager.block_pool.free_blocks(retained)
     manager.free(peer)

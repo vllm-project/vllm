@@ -1957,6 +1957,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval is not None
         )
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
+        self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2506,19 +2507,29 @@ class MambaManager(SingleTypeKVCacheManager):
         if ckpt_pos == 0:
             return None
         block = self.block_pool.get_new_blocks(1)[0]
-        if (
-            request is not None
-            and self.block_pool.cache_partial_block(
-                request=request,
-                block=block,
-                num_tokens=ckpt_pos,
-                kv_cache_group_id=self.kv_cache_group_id,
-                block_size=self.block_size,
-            )
-            is not None
-        ):
-            self._record_cached_boundary(request.request_id, block)
-        return (ckpt_pos - total_computed_tokens, block)
+        offset = ckpt_pos - total_computed_tokens
+        if request is not None:
+            if (
+                self.block_pool.cache_partial_block(
+                    request=request,
+                    block=block,
+                    num_tokens=ckpt_pos,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    block_size=self.block_size,
+                )
+                is not None
+            ):
+                self._record_cached_boundary(request.request_id, block)
+            self._pending_prefill_checkpoints[request.request_id] = (offset, block)
+        return (offset, block)
+
+    def take_pending_prefill_checkpoints(
+        self,
+    ) -> dict[str, tuple[int, KVCacheBlock]]:
+        """Drain pending detached prefill checkpoints for this step."""
+        pending = self._pending_prefill_checkpoints
+        self._pending_prefill_checkpoints = {}
+        return pending
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
@@ -2578,6 +2589,13 @@ class MambaManager(SingleTypeKVCacheManager):
                 for entry in self._pending_boundary_state_offloads
                 if entry[0] != request_id
             ]
+            # Roll back any un-drained detached checkpoint allocated earlier in
+            # this same step (e.g. PRIORITY preemption before step execution).
+            if (
+                pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
+            ) is not None:
+                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
@@ -2749,6 +2767,11 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()
+        if self._pending_prefill_checkpoints:
+            self.block_pool.free_blocks(
+                [blk for _, blk in self._pending_prefill_checkpoints.values()]
+            )
+            self._pending_prefill_checkpoints.clear()
 
     def _cache_partial_tail_block(
         self,
