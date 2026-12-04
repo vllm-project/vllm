@@ -23,16 +23,21 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp4_linear_kernel,
     register_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
+    Rdna4Mxfp4EmulationLinearKernel,
+)
 from vllm.model_executor.layers.quantization.utils import quant_utils
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     quant_dequant_mxfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
     kMxfp4Dynamic,
+    kMxfp4Static,
     kMxfp6E2M3Dynamic,
     kMxfp6E3M2Dynamic,
 )
-from vllm.platforms import PlatformEnum
+from vllm.platforms import PlatformEnum, current_platform
 
 pytestmark = pytest.mark.cpu_test
 
@@ -151,6 +156,24 @@ def test_emulation_kernel_accepts_any_config(activation_quant_key, monkeypatch):
     ):
         can_implement, reason = EmulationMxfp4LinearKernel.can_implement(config)
     assert can_implement, reason
+
+
+def test_emulation_per_token_fp8_requires_rdna4():
+    rdna4 = False
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_rdna4
+
+        rdna4 = on_rdna4()
+    assert not EmulationMxfp4LinearKernel._supports_quant_scheme(
+        kMxfp4Static, kFp8DynamicTokenSym
+    )
+    assert Rdna4Mxfp4EmulationLinearKernel._supports_quant_scheme(
+        kMxfp4Static, kFp8DynamicTokenSym
+    )
+    is_supported, reason = Rdna4Mxfp4EmulationLinearKernel.is_supported()
+    assert is_supported == rdna4, reason
+    if not rdna4:
+        assert reason is not None and "RDNA4" in reason
 
 
 def test_emulation_kernel_derives_quant_dequant_func_from_config(monkeypatch):

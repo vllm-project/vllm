@@ -100,6 +100,9 @@ from vllm.model_executor.kernels.linear.mxfp4.pytorch import (
 from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
     Rdna3W4A8MxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
+    Rdna4Mxfp4EmulationLinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
 )
@@ -416,6 +419,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         EmulationNvFp4LinearKernel,
         EmulationMxfp6LinearKernel,
         EmulationMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
     },
     "xpu": {
         XPUW8A8FP8LinearKernel,
@@ -677,6 +681,7 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         Rdna4Mxfp4LinearKernel,
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.XPU: [
