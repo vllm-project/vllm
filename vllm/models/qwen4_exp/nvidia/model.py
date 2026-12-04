@@ -216,7 +216,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
-        replicate = envs.VLLM_QWEN4EXP_REPLICATE_MIXER
+        replicate = envs.VLLM_KNAPSACK_QWEN4EXP_MIXER
         if replicate:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -229,7 +229,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 require_deterministic_sparse_topk,
             )
 
-            require_deterministic_sparse_topk("VLLM_QWEN4EXP_REPLICATE_MIXER")
+            require_deterministic_sparse_topk("VLLM_KNAPSACK_QWEN4EXP_MIXER")
         pc = vllm_config.parallel_config
         if replicate and (
             self.use_hc_sequence_parallel
@@ -239,7 +239,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ):
             # These turn the TP-synced autotune off: replicated mixers would drift.
             raise NotImplementedError(
-                "VLLM_QWEN4EXP_REPLICATE_MIXER is not supported with expert "
+                "VLLM_KNAPSACK_QWEN4EXP_MIXER is not supported with expert "
                 "parallelism, sequence-parallel HC/MoE or context parallelism."
             )
         self.ple: Qwen4ExpPLELayer | None = None
@@ -274,7 +274,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if not use_qsa:
                 if replicate:
                     raise NotImplementedError(
-                        "VLLM_QWEN4EXP_REPLICATE_MIXER requires QSA attention."
+                        "VLLM_KNAPSACK_QWEN4EXP_MIXER requires QSA attention."
                     )
                 self.self_attn = Qwen3NextAttention(
                     config,
@@ -898,7 +898,7 @@ class Qwen4ExpForCausalLM(
         # Replicated GDN keeps the full recurrent state on every rank.
         tp_size = (
             1
-            if envs.VLLM_QWEN4EXP_REPLICATE_MIXER
+            if envs.VLLM_KNAPSACK_QWEN4EXP_MIXER
             else parallel_config.tensor_parallel_size
         )
         num_spec = (

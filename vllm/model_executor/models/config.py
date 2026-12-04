@@ -1624,9 +1624,9 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         if text_config.hc_count <= 1:
             raise ValueError("Qwen4Exp requires hc_count > 1")
         # The ROCm Qwen4Exp model has no replicated-mixer path.
-        if envs.VLLM_QWEN4EXP_REPLICATE_MIXER and current_platform.is_rocm():
+        if envs.VLLM_KNAPSACK_QWEN4EXP_MIXER and current_platform.is_rocm():
             raise NotImplementedError(
-                "VLLM_QWEN4EXP_REPLICATE_MIXER is not supported on ROCm."
+                "VLLM_KNAPSACK_QWEN4EXP_MIXER is not supported on ROCm."
             )
         parallel_config = vllm_config.parallel_config
         # MoE SP also enables HC SP without the explicit HC flag.

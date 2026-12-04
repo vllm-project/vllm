@@ -69,7 +69,7 @@ def _attn_kv_heads_per_rank(vllm_config: "VllmConfig") -> int:
 
     model_config = vllm_config.model_config
     # Qwen4Exp replicated mixers keep every KV head on every TP rank.
-    if envs.VLLM_QWEN4EXP_REPLICATE_MIXER and model_config.architecture.startswith(
+    if envs.VLLM_KNAPSACK_QWEN4EXP_MIXER and model_config.architecture.startswith(
         "Qwen4Exp"
     ):
         return model_config.get_total_num_kv_heads()
