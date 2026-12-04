@@ -3,7 +3,7 @@
 
 import json
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -12,32 +12,86 @@ from vllm.model_executor.layers.mooncake_engram import (
     MooncakeEngramStorage,
     _head_shard,
     _load_mooncake_config,
+    _lookup_capacity,
+    _node_identity,
+    _remote_runtime,
     close_mooncake_engram_storages,
     collect_mooncake_engram_storages,
     pack_mooncake_rows,
 )
 
 
+def _uninitialized_group():
+    raise AssertionError("group is not initialized")
+
+
 def _config(tmp_path, **updates):
     options = {
-        "local_dir": str(tmp_path / "rows"),
+        "backend": "deepep_rdma",
+        "assignment": "manual",
+        "group_size": 3,
+        "group_id": "engram-test",
         "shard_id": 1,
-        "num_shards": 3,
-        "master_addr": "http://master:5000",
-        "session_id": "test-session",
-        "max_lookup_rows": 128,
-        "num_callers": 4,
-        "rdma_device": "mlx5_{local_rank}",
     }
     options.update(updates)
+    options = {key: value for key, value in options.items() if value is not None}
     path = tmp_path / "engram.json"
     path.write_text(json.dumps(options), encoding="utf-8")
     return path
 
 
+def _runtime():
+    return {
+        "node_id": "node",
+        "model_key": '["model",""]',
+        "caller_id": 2,
+        "num_callers": 4,
+        "max_lookup_rows": 128,
+    }
+
+
+def _install_store(monkeypatch, calls, shard_id=None):
+    class FakeConfig:
+        def __init__(self, **kwargs):
+            calls["config"] = kwargs
+            self.__dict__.update(kwargs)
+
+    class FakeStore:
+        def __init__(self, *, tables, namespace, config):
+            calls["init"] = {
+                "tables": tables,
+                "namespace": namespace,
+                "config": config,
+            }
+            self.config = config
+            self.shard_id = shard_id if shard_id is not None else config.shard_id
+            self.group_size = config.group_size
+            self.group_id = getattr(config, "group_id", None) or "assigned"
+            calls["instance"] = self
+
+        def populate_and_sync(self, local, *, table_owners):
+            calls["local"] = local
+            calls["owners"] = table_owners
+            calls["store"] = self
+
+        def close(self):
+            calls["closed"] = calls.get("closed", 0) + 1
+
+    package = ModuleType("mooncake")
+    module = ModuleType("mooncake.engram")
+    module.EngramStore = FakeStore
+    module.EngramStoreConfig = FakeConfig
+    monkeypatch.setitem(sys.modules, "mooncake", package)
+    monkeypatch.setitem(sys.modules, "mooncake.engram", module)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mooncake_engram._remote_runtime",
+        lambda num_heads: _runtime(),
+    )
+
+
 def test_mooncake_config_and_head_shard_validation(tmp_path):
     path = _config(tmp_path)
-    assert _load_mooncake_config(str(path))["num_shards"] == 3
+    assert _load_mooncake_config(str(path))["group_size"] == 3
     assert _head_shard((2, 3, 5, 7, 11, 13, 17, 19, 23, 29), 3, 2) == (
         6,
         10,
@@ -46,8 +100,21 @@ def test_mooncake_config_and_head_shard_validation(tmp_path):
     )
     with pytest.raises(ValueError, match="More Mooncake node shards"):
         _head_shard((2, 3), 3, 0)
-    with pytest.raises(ValueError, match="timeout must be a positive number"):
+    with pytest.raises(ValueError, match="timeout must be finite and positive"):
         _load_mooncake_config(str(_config(tmp_path, timeout=0)))
+    with pytest.raises(ValueError, match="rdma_device"):
+        _load_mooncake_config(str(_config(tmp_path, rdma_device="mlx5_0")))
+    with pytest.raises(ValueError, match="does not accept group_id"):
+        _load_mooncake_config(
+            str(
+                _config(
+                    tmp_path,
+                    assignment="auto",
+                    group_id="engram-test",
+                    shard_id=1,
+                )
+            )
+        )
 
 
 def test_pack_mooncake_rows_preserves_plane_bytes():
@@ -61,31 +128,9 @@ def test_pack_mooncake_rows_preserves_plane_bytes():
     )
 
 
-def test_initialize_publishes_only_node_owned_heads(tmp_path, monkeypatch):
+def test_initialize_publishes_store_assigned_heads(tmp_path, monkeypatch):
     calls = {}
-
-    class FakeStore:
-        def __init__(self, **kwargs):
-            calls["init"] = kwargs
-
-        def populate_shard_and_sync(self, local, **kwargs):
-            calls["local"] = local
-            calls["remote"] = kwargs
-
-        def close(self):
-            calls["closed"] = True
-
-    package = ModuleType("mooncake")
-    module = ModuleType("mooncake.engram")
-    module.EngramStore = FakeStore
-    monkeypatch.setitem(sys.modules, "mooncake", package)
-    monkeypatch.setitem(sys.modules, "mooncake.engram", module)
-    monkeypatch.setattr(
-        "vllm.distributed.get_world_group",
-        lambda: type("WorldGroup", (), {"local_rank": 2})(),
-    )
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 7)
-
+    _install_store(monkeypatch, calls)
     storage = MooncakeEngramStorage(
         str(_config(tmp_path)),
         namespace="model.layers.1.engram",
@@ -95,10 +140,14 @@ def test_initialize_publishes_only_node_owned_heads(tmp_path, monkeypatch):
     rows = torch.arange(storage.local_rows * 2, dtype=torch.uint8).reshape(-1, 2)
     storage.initialize(rows)
 
+    assert calls["config"]["backend"] == "deepep_rdma"
+    assert calls["config"]["caller_id"] == 2
+    assert "rdma_device" not in calls["config"]
+    assert calls["store"] is calls["instance"]
     assert tuple(calls["local"]) == ("head2", "head3")
     assert torch.equal(calls["local"]["head2"], rows[:5])
     assert torch.equal(calls["local"]["head3"], rows[5:])
-    assert calls["remote"]["table_owners"] == {
+    assert calls["owners"] == {
         "head0": 0,
         "head1": 0,
         "head2": 1,
@@ -106,94 +155,124 @@ def test_initialize_publishes_only_node_owned_heads(tmp_path, monkeypatch):
         "head4": 2,
         "head5": 2,
     }
-    assert calls["remote"]["caller_id"] == 2
-    assert calls["remote"]["rdma_device"] == "mlx5_2"
 
 
-def test_initialize_preserves_explicit_caller_id(tmp_path, monkeypatch):
+def test_auto_placement_uses_store_shard_not_json(tmp_path, monkeypatch):
     calls = {}
-
-    class FakeStore:
-        def __init__(self, **kwargs):
-            pass
-
-        def populate_shard_and_sync(self, local, **kwargs):
-            calls.update(kwargs)
-
-        def close(self):
-            pass
-
-    package = ModuleType("mooncake")
-    module = ModuleType("mooncake.engram")
-    module.EngramStore = FakeStore
-    monkeypatch.setitem(sys.modules, "mooncake", package)
-    monkeypatch.setitem(sys.modules, "mooncake.engram", module)
-    monkeypatch.setattr(
-        "vllm.distributed.get_world_group",
-        lambda: type("WorldGroup", (), {"local_rank": 2})(),
-    )
-
+    _install_store(monkeypatch, calls, shard_id=2)
     storage = MooncakeEngramStorage(
-        str(_config(tmp_path, caller_id=1)),
+        str(
+            _config(
+                tmp_path,
+                assignment="auto",
+                group_id=None,
+                shard_id=None,
+            )
+        ),
         namespace="model.layers.1.engram",
         head_sizes=(2, 3, 5, 7, 11, 13),
         row_bytes=2,
     )
-    rows = torch.zeros((storage.local_rows, 2), dtype=torch.uint8)
-    storage.initialize(rows)
 
-    assert calls["caller_id"] == 1
-    assert calls["rdma_device"] == "mlx5_2"
+    assert storage.head_begin == 4
+    assert storage.head_end == 6
+    assert "shard_id" not in calls["config"]
+    assert calls["config"]["assignment"] == "auto"
 
 
-def test_initialize_rejects_default_caller_outside_num_callers(tmp_path, monkeypatch):
-    class FakeStore:
-        populate_shard_and_sync = object()
-
-    package = ModuleType("mooncake")
-    module = ModuleType("mooncake.engram")
-    module.EngramStore = FakeStore
-    monkeypatch.setitem(sys.modules, "mooncake", package)
-    monkeypatch.setitem(sys.modules, "mooncake.engram", module)
+def test_remote_runtime_uses_local_rank_not_cuda_ordinal(monkeypatch):
+    monkeypatch.setenv("NCCL_CUMEM_ENABLE", "1")
+    monkeypatch.setenv("MOONCAKE_HOST_ID", "host-a")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7")
+    monkeypatch.setattr(
+        "vllm.distributed.get_etp_group",
+        _uninitialized_group,
+    )
+    parallel = SimpleNamespace(
+        pipeline_parallel_size=1,
+        world_size=4,
+        nnodes_within_dp=1,
+        local_world_size=4,
+        node_rank=0,
+        data_parallel_rank=0,
+        data_parallel_size_local=1,
+        tensor_parallel_size=4,
+        assigned_physical_gpu_ids=[0, 1, 2, 3],
+    )
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=8),
+        compilation_config=SimpleNamespace(
+            max_cudagraph_capture_size=16,
+            max_decode_cudagraph_capture_tokens=None,
+            max_prefill_cudagraph_capture_tokens=24,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        model_config=SimpleNamespace(model="org/model", revision="rev"),
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
         "vllm.distributed.get_world_group",
-        lambda: type("WorldGroup", (), {"local_rank": 2})(),
+        lambda: SimpleNamespace(local_rank=2),
     )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 7)
 
-    storage = MooncakeEngramStorage(
-        str(_config(tmp_path, num_callers=2)),
-        namespace="model.layers.1.engram",
-        head_sizes=(2, 3, 5, 7, 11, 13),
-        row_bytes=2,
+    runtime = _remote_runtime(6)
+
+    assert runtime["caller_id"] == 2
+    assert runtime["num_callers"] == 4
+    assert runtime["model_key"] == '["org/model","rev"]'
+    assert runtime["max_lookup_rows"] == 32 * 1 * 6
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert _node_identity(parallel) == runtime["node_id"]
+    parallel.assigned_physical_gpu_ids = None
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    shared = _node_identity(parallel)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    assert _node_identity(parallel) == shared
+
+
+def test_lookup_capacity_includes_gather_and_draft(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.distributed.get_etp_group",
+        _uninitialized_group,
     )
-    rows = torch.zeros((storage.local_rows, 2), dtype=torch.uint8)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
+        compilation_config=SimpleNamespace(
+            max_cudagraph_capture_size=0,
+            max_decode_cudagraph_capture_tokens=0,
+            max_prefill_cudagraph_capture_tokens=0,
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        parallel_config=SimpleNamespace(data_parallel_size_local=2),
+    )
+    assert _lookup_capacity(config, 5) == 16 * 2 * 5
+
+
+def test_runtime_rejects_caller_outside_local_workers(monkeypatch):
+    monkeypatch.setenv("NCCL_CUMEM_ENABLE", "1")
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            world_size=2,
+            nnodes_within_dp=1,
+            local_world_size=2,
+        ),
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(
+        "vllm.distributed.get_world_group",
+        lambda: SimpleNamespace(local_rank=2),
+    )
 
     with pytest.raises(ValueError, match=r"\[0,2\), got 2"):
-        storage.initialize(rows)
+        _remote_runtime(4)
 
 
 def test_collect_and_close_storages_in_namespace_order(tmp_path, monkeypatch):
-    closed = []
-
-    class FakeStore:
-        def __init__(self, *, namespace, **kwargs):
-            self.namespace = namespace
-
-        def populate_shard_and_sync(self, local, **kwargs):
-            pass
-
-        def close(self):
-            closed.append(self.namespace)
-
-    package = ModuleType("mooncake")
-    module = ModuleType("mooncake.engram")
-    module.EngramStore = FakeStore
-    monkeypatch.setitem(sys.modules, "mooncake", package)
-    monkeypatch.setitem(sys.modules, "mooncake.engram", module)
-    monkeypatch.setattr(
-        "vllm.distributed.get_world_group",
-        lambda: type("WorldGroup", (), {"local_rank": 0})(),
-    )
+    calls = {}
+    _install_store(monkeypatch, calls)
 
     def make_storage(namespace):
         storage = MooncakeEngramStorage(
@@ -220,7 +299,7 @@ def test_collect_and_close_storages_in_namespace_order(tmp_path, monkeypatch):
     assert storages == (storage_a, storage_b)
 
     close_mooncake_engram_storages(storages)
-    assert closed == ["model.layers.1.engram", "model.layers.2.engram"]
+    assert calls["closed"] == 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -235,6 +314,7 @@ def test_mooncake_lookup_selects_compute_head_slice_cuda():
 
     storage = MooncakeEngramStorage.__new__(MooncakeEngramStorage)
     storage._store = FakeStore()
+    storage._published = True
     storage.names = ("head0", "head1", "head2", "head3")
     storage.offsets = (0, 11, 24, 41)
     storage.row_bytes = 3

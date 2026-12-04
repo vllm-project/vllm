@@ -179,48 +179,71 @@ node publishes a contiguous range of complete hash heads. Mooncake resolves
 local and remote rows while vLLM preserves each model's existing TP/ETP
 computation ownership, collectives, quantization, and prefetch behavior.
 
-Set `mooncake_config_path` to a JSON file shared by the workers on one node:
+Set `mooncake_config_path` to a JSON file. Automatic placement uses the same
+file on every storage node:
 
 ```bash
+export NCCL_CUMEM_ENABLE=1
+export MOONCAKE_MASTER=master-host:50051
+# Optional. Engram does not set a NIC filter; NCCL uses this when present.
+# export NCCL_IB_HCA=mlx5_0
+
 vllm serve <engram-checkpoint> \
   --engram-config '{"mooncake_config_path":"/mnt/config/engram-node.json"}'
 ```
 
 ```json
 {
-  "local_dir": "/mnt/nvme/mooncake-engram",
-  "shard_id": 0,
-  "num_shards": 2,
-  "master_addr": "http://10.0.0.10:5000",
-  "session_id": "deployment-2026-11-04",
-  "max_lookup_rows": 65536,
-  "rdma_device": "mlx5_{local_rank}",
-  "num_callers": 4
+  "backend": "deepep_rdma",
+  "assignment": "auto",
+  "group_size": 2
 }
 ```
 
-Use a different `shard_id` on each storage node and a new `session_id` for
-each deployment. `local_dir` must be a writable node-local directory; the
-published table itself lives in Mooncake's shared host allocation rather than
-as a file in that directory. The optional `{local_rank}` placeholder selects
-one RDMA device per local GPU caller. Mooncake Engram requires
-`NCCL_CUMEM_ENABLE=1`; vLLM sets it before distributed initialization and
-rejects an explicit `0`.
+`group_size` counts storage nodes, not GPUs. Auto mode does not accept
+`group_id` or `shard_id`; Mooncake Master forms the group as nodes register.
+Manual placement uses one group ID and distinct shard IDs:
 
-`max_lookup_rows` is the maximum number of token/head IDs in one lookup, not
-just the token count. `num_callers` is the number of local GPU workers that
-participate in each layer's deployment. `caller_id` defaults to vLLM's local
-worker rank, which remains dense when each worker sees a different CUDA device;
-set it explicitly only for a nonstandard worker-to-caller mapping.
+```json
+{
+  "backend": "deepep_rdma",
+  "assignment": "manual",
+  "group_size": 2,
+  "group_id": "engram-a",
+  "shard_id": 0
+}
+```
 
-This path requires the node-sharded EngramStore API from
-[Mooncake #5129](https://github.com/kvcache-ai/Mooncake/pull/5129) after the
+`timeout` is the only other user field, in seconds. Master connectivity is
+`MOONCAKE_MASTER`, or `master_server_address` in the JSON file named by
+`MOONCAKE_CONFIG_PATH`. NIC selection follows NCCL, including `NCCL_IB_HCA`
+when it is set. The removed `rdma_device` argument is rejected.
+
+vLLM derives the rest of `EngramStoreConfig` and rejects those fields in JSON.
+`caller_id` is the dense local worker rank, not the CUDA ordinal visible in
+the worker process. `num_callers` is the number of local workers in this
+engine; every storage node must launch the same number. One engine is one
+storage node, so do not colocate independent engines as callers of the same
+node. `node_id` comes from `MOONCAKE_HOST_ID` or the hostname, plus the
+engine's assigned physical GPU IDs when vLLM has them. Set `MOONCAKE_HOST_ID`
+when hostnames are not unique. `max_lookup_rows` is a caller-local bound from
+the scheduler token limit, CUDA graph capture sizes, speculative draft width,
+and the attention-DP gather factor, multiplied by the hash-head count.
+
+Constructing the store joins Master and waits until the group is complete.
+Weight loading then reads `store.shard_id` and `store.group_size`; auto mode
+does not take a shard from the JSON. After loading the owned rows, vLLM calls
+`populate_and_sync(local_tables, table_owners=...)`. All nodes must reach model
+initialization together. `NCCL_CUMEM_ENABLE=1` must already be set; vLLM does
+not override it.
+
+This path requires the EngramStoreConfig API on Mooncake main from
+[Mooncake #5129](https://github.com/kvcache-ai/Mooncake/pull/5129). The separate
 [large-local-table offset fix](https://github.com/magicYang1573/Mooncake/pull/1)
-has landed. The fix is required when one local table exceeds 2 GiB, as Qwen PLE
-tables commonly do. If the Mooncake master requires authentication, provide
-its bearer token through `MC_METADATA_HTTP_TOKEN` on every worker. vLLM
-explicitly coordinates store shutdown after model CUDA graphs have been
-released.
+is still required when one local table
+exceeds 2 GiB, as common Qwen PLE layouts do. Authenticated masters use
+`MC_METADATA_HTTP_TOKEN` on every worker. vLLM closes stores after model CUDA
+graphs have been released.
 
 Mooncake storage is an alternative to `disk_offload`, `dp_shared_memory`,
 `use_thp`, and `embedding_across_dp`. Pipeline parallelism, elastic EP, and

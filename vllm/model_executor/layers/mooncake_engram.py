@@ -5,7 +5,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import math
+import os
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -15,68 +19,67 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
+_REMOTE_FIELDS = {
+    "backend",
+    "assignment",
+    "group_size",
+    "group_id",
+    "shard_id",
+    "timeout",
+}
+_REMOVED_FIELDS = {
+    "local_dir": "remote Engram does not use local_dir",
+    "num_shards": "use group_size",
+    "master_addr": "set MOONCAKE_MASTER or MOONCAKE_CONFIG_PATH",
+    "session_id": "Mooncake assigns the session",
+    "caller_id": "caller_id is the local worker rank",
+    "num_callers": "num_callers is the local worker count",
+    "max_lookup_rows": "lookup capacity is derived from the vLLM runtime",
+    "rdma_device": "select NICs with NCCL_IB_HCA",
+}
+
 
 def _load_mooncake_config(path: str) -> dict[str, Any]:
-    """Load the deployment options accepted by Mooncake EngramStore."""
+    """Load the user options accepted by remote EngramStoreConfig."""
     try:
         options = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid Mooncake Engram config {path!r}") from exc
     if not isinstance(options, dict):
         raise ValueError("Mooncake Engram config must be a JSON object")
-
-    allowed = {
-        "local_dir",
-        "shard_id",
-        "num_shards",
-        "master_addr",
-        "session_id",
-        "caller_id",
-        "max_lookup_rows",
-        "rdma_device",
-        "timeout",
-        "num_callers",
-    }
-    if unknown := options.keys() - allowed:
+    if removed := options.keys() & _REMOVED_FIELDS.keys():
+        details = ", ".join(
+            f"{name} ({_REMOVED_FIELDS[name]})" for name in sorted(removed)
+        )
+        raise ValueError(f"Removed Mooncake Engram options: {details}")
+    if unknown := options.keys() - _REMOTE_FIELDS:
         raise ValueError(f"Unknown Mooncake Engram options: {sorted(unknown)}")
-    required = {
-        "local_dir",
-        "shard_id",
-        "num_shards",
-        "master_addr",
-        "session_id",
-        "max_lookup_rows",
-        "num_callers",
-    }
-    if missing := required - options.keys():
-        raise ValueError(f"Missing Mooncake Engram options: {sorted(missing)}")
-    if not isinstance(options["local_dir"], str) or not options["local_dir"]:
-        raise ValueError("Mooncake Engram local_dir must be a nonempty string")
-    for name in ("shard_id", "num_shards", "max_lookup_rows", "num_callers"):
-        if type(options[name]) is not int:
-            raise ValueError(f"Mooncake Engram {name} must be an integer")
-    if (
-        not 0 <= options["shard_id"] < options["num_shards"]
-        or options["max_lookup_rows"] < 1
-        or options["num_callers"] < 1
+    if options.get("backend") != "deepep_rdma":
+        raise ValueError("Mooncake Engram config requires backend='deepep_rdma'")
+    if options.get("assignment") not in ("auto", "manual"):
+        raise ValueError("Mooncake Engram assignment must be 'auto' or 'manual'")
+    group_size = options.get("group_size")
+    if type(group_size) is not int or not 1 <= group_size <= 64:
+        raise ValueError("Mooncake Engram group_size must be an integer in [1,64]")
+    if options["assignment"] == "auto":
+        if "group_id" in options or "shard_id" in options:
+            raise ValueError("Auto assignment does not accept group_id or shard_id")
+    elif (
+        not isinstance(options.get("group_id"), str)
+        or not options["group_id"]
+        or type(options.get("shard_id")) is not int
+        or not 0 <= options["shard_id"] < group_size
     ):
-        raise ValueError("Invalid Mooncake Engram node shard or lookup capacity")
-    for name in ("master_addr", "session_id"):
-        if not isinstance(options[name], str) or not options[name]:
-            raise ValueError(f"Mooncake Engram {name} must be a nonempty string")
-    if "caller_id" in options and (
-        type(options["caller_id"]) is not int
-        or not 0 <= options["caller_id"] < options["num_callers"]
-    ):
-        raise ValueError("Mooncake Engram caller_id must be in [0,num_callers)")
-    if "rdma_device" in options and (
-        not isinstance(options["rdma_device"], str) or not options["rdma_device"]
-    ):
-        raise ValueError("Mooncake Engram rdma_device must be a nonempty string")
+        raise ValueError(
+            "Manual assignment requires group_id and shard_id in [0,group_size)"
+        )
     if "timeout" in options and (
-        type(options["timeout"]) not in (int, float) or options["timeout"] <= 0
+        isinstance(options["timeout"], bool)
+        or not isinstance(options["timeout"], (int, float))
+        or not math.isfinite(options["timeout"])
+        or options["timeout"] <= 0
     ):
-        raise ValueError("Mooncake Engram timeout must be a positive number")
+        raise ValueError("Mooncake Engram timeout must be finite and positive")
     return options
 
 
@@ -93,6 +96,103 @@ def _head_shard(
     row_begin = sum(head_sizes[:head_begin])
     row_end = sum(head_sizes[:head_end])
     return head_begin, head_end, row_begin, row_end
+
+
+def _gather_factor(parallel: Any) -> int:
+    """Return the largest attention-DP gather this caller can submit."""
+    factor = max(int(getattr(parallel, "data_parallel_size_local", 1) or 1), 1)
+    try:
+        from vllm.distributed import get_etp_group, get_tp_group
+
+        etp = get_etp_group().world_size
+        tp = get_tp_group().world_size
+    except AssertionError:
+        return factor
+    if tp < 1 or etp % tp:
+        return factor
+    return max(factor, etp // tp)
+
+
+def _lookup_capacity(config: Any, num_heads: int) -> int:
+    """Bound caller-local row IDs from scheduler, graph, and gather width."""
+    scheduler = config.scheduler_config
+    tokens = max(
+        int(scheduler.max_num_batched_tokens),
+        int(scheduler.max_num_seqs),
+    )
+    compilation = config.compilation_config
+    for name in (
+        "max_cudagraph_capture_size",
+        "max_decode_cudagraph_capture_tokens",
+        "max_prefill_cudagraph_capture_tokens",
+    ):
+        tokens = max(tokens, int(getattr(compilation, name, 0) or 0))
+    speculative = config.speculative_config
+    draft = 1
+    if speculative is not None and speculative.num_speculative_tokens:
+        draft = int(speculative.num_speculative_tokens)
+    tokens = max(tokens, int(scheduler.max_num_seqs) * (draft + 1))
+    if tokens < 1 or num_heads < 1:
+        raise ValueError("Mooncake Engram lookup capacity must be positive")
+    return tokens * _gather_factor(config.parallel_config) * num_heads
+
+
+def _node_identity(parallel: Any) -> str:
+    """Identify one engine on one host without using a per-worker CUDA view."""
+    host = os.environ.get("MOONCAKE_HOST_ID", "").strip() or socket.gethostname()
+    assigned = getattr(parallel, "assigned_physical_gpu_ids", None)
+    if assigned is None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        visible_count = len([part for part in visible.split(",") if part.strip()])
+        placement: Any = (
+            "" if visible_count == 1 and parallel.local_world_size > 1 else visible
+        )
+    else:
+        placement = list(assigned)
+    payload = json.dumps(
+        [
+            host,
+            placement,
+            int(parallel.node_rank),
+            int(parallel.data_parallel_rank),
+        ],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _remote_runtime(num_heads: int) -> dict[str, Any]:
+    """Build the Engram fields supplied by vLLM rather than user JSON."""
+    if os.environ.get("NCCL_CUMEM_ENABLE") != "1":
+        raise ValueError("deepep_rdma requires NCCL_CUMEM_ENABLE=1 before vLLM launch")
+    from vllm.config import get_current_vllm_config
+    from vllm.distributed import get_world_group
+
+    config = get_current_vllm_config()
+    parallel = config.parallel_config
+    if parallel.pipeline_parallel_size > 1:
+        raise ValueError("Mooncake Engram does not yet support pipeline parallelism")
+    if parallel.world_size % parallel.nnodes_within_dp:
+        raise ValueError("Mooncake Engram requires uniform local worker placement")
+    local_rank = get_world_group().local_rank
+    num_callers = parallel.local_world_size
+    if type(local_rank) is not int or not 0 <= local_rank < num_callers:
+        raise ValueError(
+            "Mooncake Engram caller_id must identify a local worker in "
+            f"[0,{num_callers}), got {local_rank}"
+        )
+    model = config.model_config
+    model_path = getattr(model, "model", None)
+    if not isinstance(model_path, str) or not model_path:
+        raise ValueError("Mooncake Engram requires a model path")
+    revision = getattr(model, "revision", None) or ""
+    return {
+        "node_id": _node_identity(parallel),
+        "model_key": json.dumps([model_path, revision], separators=(",", ":")),
+        "caller_id": local_rank,
+        "num_callers": num_callers,
+        "max_lookup_rows": _lookup_capacity(config, num_heads),
+    }
 
 
 def pack_mooncake_rows(*planes: torch.Tensor) -> torch.Tensor:
@@ -125,34 +225,91 @@ class MooncakeEngramStorage:
         if row_bytes <= 0:
             raise ValueError("Mooncake Engram row_bytes must be positive")
         self.options = _load_mooncake_config(config_path)
+        if self.options["group_size"] > len(head_sizes):
+            raise ValueError("More Mooncake node shards than Engram hash heads")
         self.head_sizes = head_sizes
         self.row_bytes = row_bytes
-        self.head_begin, self.head_end, self.row_begin, self.row_end = _head_shard(
-            head_sizes,
-            self.options["num_shards"],
-            self.options["shard_id"],
-        )
         self.names = tuple(f"head{index}" for index in range(len(head_sizes)))
-        num_shards = self.options["num_shards"]
-        num_heads = len(head_sizes)
+        self.namespace = namespace
+        self._published = False
+        runtime = _remote_runtime(len(head_sizes))
+        try:
+            from mooncake.engram import EngramStore, EngramStoreConfig
+        except ImportError as exc:
+            raise RuntimeError(
+                "Mooncake Engram requires EngramStoreConfig from Mooncake main"
+            ) from exc
+        if not hasattr(EngramStore, "populate_and_sync"):
+            raise RuntimeError(
+                "Mooncake Engram requires populate_and_sync from Mooncake main"
+            )
+        config_kwargs = {
+            "backend": "deepep_rdma",
+            "assignment": self.options["assignment"],
+            "group_size": self.options["group_size"],
+            **runtime,
+        }
+        if "timeout" in self.options:
+            config_kwargs["timeout"] = self.options["timeout"]
+        if self.options["assignment"] == "manual":
+            config_kwargs["group_id"] = self.options["group_id"]
+            config_kwargs["shard_id"] = self.options["shard_id"]
+        store = EngramStore(
+            tables={
+                name: {"num_rows": size, "row_bytes": row_bytes}
+                for name, size in zip(self.names, head_sizes)
+            },
+            namespace=namespace,
+            config=EngramStoreConfig(**config_kwargs),
+        )
+        try:
+            shard, shards = store.shard_id, store.group_size
+            if (
+                type(shard) is not int
+                or type(shards) is not int
+                or shards != self.options["group_size"]
+                or not 0 <= shard < shards
+            ):
+                raise RuntimeError(
+                    "Mooncake Engram placement did not match group_size "
+                    f"{self.options['group_size']}: shard={shard}, group={shards}"
+                )
+            if (
+                self.options["assignment"] == "manual"
+                and shard != self.options["shard_id"]
+            ):
+                raise RuntimeError(
+                    f"Mooncake assigned shard {shard}, not requested "
+                    f"{self.options['shard_id']}"
+                )
+            (
+                self.head_begin,
+                self.head_end,
+                self.row_begin,
+                self.row_end,
+            ) = _head_shard(head_sizes, shards, shard)
+        except BaseException:
+            store.close()
+            raise
         self.owners = {
-            name: ((index + 1) * num_shards - 1) // num_heads
+            name: ((index + 1) * shards - 1) // len(head_sizes)
             for index, name in enumerate(self.names)
         }
         self.offsets = tuple(
             sum(head_sizes[:index]) for index in range(len(head_sizes))
         )
-        self.namespace = namespace
-        self._store: Any | None = None
+        self._store: Any | None = store
 
     @property
     def local_rows(self) -> int:
         return self.row_end - self.row_begin
 
     def initialize(self, rows: torch.Tensor) -> None:
-        """Publish this node's owned heads and connect every storage shard."""
-        if self._store is not None:
+        """Publish owned heads with populate_and_sync and wait for the group."""
+        if self._published:
             raise RuntimeError("Mooncake Engram storage is already initialized")
+        if self._store is None:
+            raise RuntimeError("Mooncake Engram storage is closed")
         if (
             rows.device.type != "cpu"
             or rows.dtype != torch.uint8
@@ -163,58 +320,20 @@ class MooncakeEngramStorage:
                 "Mooncake Engram initialization requires contiguous CPU uint8 "
                 f"[{self.local_rows},{self.row_bytes}] rows"
             )
-
-        try:
-            from mooncake.engram import EngramStore
-        except ImportError as exc:
-            raise RuntimeError(
-                "Mooncake Engram requires the node-sharded API from Mooncake #5129"
-            ) from exc
-        if not hasattr(EngramStore, "populate_shard_and_sync"):
-            raise RuntimeError(
-                "Mooncake Engram requires populate_shard_and_sync from Mooncake #5129"
-            )
-
-        from vllm.distributed import get_world_group
-
-        local_rank = get_world_group().local_rank
-        remote = {
-            key: value for key, value in self.options.items() if key != "local_dir"
-        }
-        remote.setdefault("caller_id", local_rank)
-        caller_id = remote["caller_id"]
-        if not 0 <= caller_id < remote["num_callers"]:
-            raise ValueError(
-                "Mooncake Engram caller_id must identify a local worker in "
-                f"[0,{remote['num_callers']}), got {caller_id}"
-            )
-        if rdma_device := remote.get("rdma_device"):
-            remote["rdma_device"] = rdma_device.format(local_rank=local_rank)
-
-        store = EngramStore(
-            tables={
-                name: {"num_rows": size, "row_bytes": self.row_bytes}
-                for name, size in zip(self.names, self.head_sizes)
-            },
-            namespace=self.namespace,
-            local_dir=self.options["local_dir"],
-            persistent=False,
-        )
         local_tables = {}
         for index in range(self.head_begin, self.head_end):
             start = self.offsets[index] - self.row_begin
             end = start + self.head_sizes[index]
             local_tables[self.names[index]] = rows[start:end]
         try:
-            store.populate_shard_and_sync(
+            self._store.populate_and_sync(
                 local_tables,
                 table_owners=self.owners,
-                **remote,
             )
         except BaseException:
-            store.close()
+            self.close()
             raise
-        self._store = store
+        self._published = True
 
     def lookup(
         self,
@@ -224,7 +343,7 @@ class MooncakeEngramStorage:
         head_start: int = 0,
     ) -> None:
         """Enqueue a token-major lookup for a contiguous compute-head shard."""
-        if self._store is None:
+        if self._store is None or not self._published:
             raise RuntimeError("Initialize Mooncake Engram storage before lookup")
         if (
             ids.ndim != 2
@@ -261,6 +380,7 @@ class MooncakeEngramStorage:
         if self._store is not None:
             self._store.close()
             self._store = None
+        self._published = False
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):

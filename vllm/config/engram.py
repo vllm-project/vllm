@@ -120,9 +120,9 @@ class EngramConfig:
     mooncake_config_path: str | None = None
     """JSON deployment config for node-sharded Mooncake Engram storage.
 
-    The storage shard is independent of TP/DP ranks. Each node publishes only
-    its owned hash heads and every model worker looks up the complete logical
-    table through Mooncake. Defaults to ``VLLM_ENGRAM_MOONCAKE_CONFIG``."""
+    Remote setup uses EngramStoreConfig(backend="deepep_rdma"). Placement comes
+    from the store after the node group forms, and NIC selection follows NCCL,
+    including NCCL_IB_HCA when set. Defaults to ``VLLM_ENGRAM_MOONCAKE_CONFIG``."""
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
@@ -167,9 +167,10 @@ class EngramConfig:
                 raise ValueError(
                     "mooncake_config_path is an alternative to " + ", ".join(enabled)
                 )
-            if os.environ.get("NCCL_CUMEM_ENABLE") == "0":
-                raise ValueError("Mooncake Engram requires NCCL_CUMEM_ENABLE=1")
-            os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
+            if os.environ.get("NCCL_CUMEM_ENABLE") != "1":
+                raise ValueError(
+                    "Mooncake Engram requires NCCL_CUMEM_ENABLE=1 before launch"
+                )
         return self
 
     @property
