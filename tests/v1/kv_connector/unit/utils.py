@@ -627,6 +627,7 @@ def make_nixl_scheduler(
     sched = object.__new__(NixlConnectorScheduler)
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
+    sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )
@@ -707,6 +708,7 @@ def make_nixl_push_scheduler(
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
     sched._has_mamba = has_mamba
     sched._bounded_replay = False
+    sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
         get_state_checkpoint_tokens=lambda num_tokens: 0
     )
