@@ -67,6 +67,12 @@ class XgrammarBackend(StructuredOutputBackend):
             init_xgrammar := getattr(self.tokenizer, "init_xgrammar", None)
         ):
             tokenizer_info, _ = init_xgrammar()
+        elif callable(
+            xgrammar_tokenizer_info := getattr(
+                self.tokenizer, "xgrammar_tokenizer_info", None
+            )
+        ):
+            tokenizer_info = xgrammar_tokenizer_info(self.vocab_size)
         else:
             # tokenizer for structural tags
             # accepts some of the special tokens

@@ -151,6 +151,28 @@
         "lineCount": 1
       }
     ],
+    "tests/distributed/aux_output_connector/test_object_store.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 32,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 23,
+        "lineCount": 1
+      }
+    ],
+    "tests/distributed/sharded_rdt_utils.py": [
+      {
+        "rule": "incompatible-method-override",
+        "startColumn": 8,
+        "endColumn": 37,
+        "lineCount": 1
+      }
+    ],
     "tests/distributed/test_eplb_algo.py": [
       {
         "rule": "missing-attribute",
@@ -178,14 +200,6 @@
         "rule": "missing-attribute",
         "startColumn": 16,
         "endColumn": 40,
-        "lineCount": 1
-      }
-    ],
-    "tests/distributed/test_sharded_rdt_trainer.py": [
-      {
-        "rule": "missing-argument",
-        "startColumn": 12,
-        "endColumn": 43,
         "lineCount": 1
       }
     ],
@@ -857,6 +871,14 @@
         "lineCount": 1
       }
     ],
+    "tests/kernels/moe/test_mori_mxfp8_dispatch.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 17,
+        "lineCount": 1
+      }
+    ],
     "tests/kernels/moe/test_mori_prepare_finalize.py": [
       {
         "rule": "missing-attribute",
@@ -1179,6 +1201,14 @@
         "lineCount": 1
       }
     ],
+    "tests/models/inkling2/test_moe.py": [
+      {
+        "rule": "too-many-positional-arguments",
+        "startColumn": 12,
+        "endColumn": 18,
+        "lineCount": 1
+      }
+    ],
     "tests/models/kimi_k3/amd_specialized_decode/test_numerics.py": [
       {
         "rule": "missing-attribute",
@@ -1457,11 +1487,23 @@
       {
         "rule": "missing-attribute",
         "startColumn": 4,
+        "endColumn": 26,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
         "endColumn": 25,
         "lineCount": 1
       }
     ],
     "tests/models/test_dsv41_mono_layers.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 4,
+        "endColumn": 28,
+        "lineCount": 1
+      },
       {
         "rule": "missing-attribute",
         "startColumn": 16,
@@ -1636,6 +1678,14 @@
         "rule": "abstract-class-instantiation",
         "startColumn": 11,
         "endColumn": 24,
+        "lineCount": 1
+      }
+    ],
+    "tests/multimodal/media/test_connector.py": [
+      {
+        "rule": "lost-keyword-for-regular-parameter",
+        "startColumn": 12,
+        "endColumn": 62,
         "lineCount": 1
       }
     ],
@@ -1883,42 +1933,6 @@
         "lineCount": 1
       },
       {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 19,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 59,
-        "endColumn": 82,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 30,
-        "endColumn": 53,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 30,
-        "endColumn": 53,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 32,
-        "endColumn": 55,
-        "lineCount": 1
-      },
-      {
         "rule": "missing-attribute",
         "startColumn": 36,
         "endColumn": 49,
@@ -2086,6 +2100,14 @@
         "rule": "deprecated",
         "startColumn": 1,
         "endColumn": 15,
+        "lineCount": 1
+      }
+    ],
+    "tests/v1/core/test_aux_objects.py": [
+      {
+        "rule": "not-iterable",
+        "startColumn": 76,
+        "endColumn": 80,
         "lineCount": 1
       }
     ],
@@ -4513,6 +4535,42 @@
         "lineCount": 1
       },
       {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
+        "startColumn": 16,
+        "endColumn": 80,
+        "lineCount": 1
+      },
+      {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 43,
@@ -4600,20 +4658,6 @@
         "rule": "redundant-cast",
         "startColumn": 31,
         "endColumn": 58,
-        "lineCount": 1
-      }
-    ],
-    "vllm/distributed/weight_transfer/sharded_rdt_engine.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 12,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 12,
-        "endColumn": 34,
         "lineCount": 1
       }
     ],
@@ -5055,6 +5099,20 @@
         "lineCount": 1
       }
     ],
+    "vllm/entrypoints/pooling/base/io_processor.py": [
+      {
+        "rule": "invalid-explicit-return",
+        "startColumn": 19,
+        "endColumn": 25,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-explicit-return",
+        "startColumn": 15,
+        "endColumn": 27,
+        "lineCount": 1
+      }
+    ],
     "vllm/entrypoints/pooling/offline.py": [
       {
         "rule": "invalid-argument-type",
@@ -5486,6 +5544,12 @@
         "rule": "invalid-argument-type",
         "startColumn": 8,
         "endColumn": 24,
+        "lineCount": 1
+      },
+      {
+        "rule": "missing-attribute",
+        "startColumn": 48,
+        "endColumn": 75,
         "lineCount": 1
       },
       {
@@ -8413,6 +8477,14 @@
         "lineCount": 1
       }
     ],
+    "vllm/model_executor/models/transformers/causal.py": [
+      {
+        "rule": "deprecated",
+        "startColumn": 1,
+        "endColumn": 15,
+        "lineCount": 1
+      }
+    ],
     "vllm/model_executor/models/transformers/fuser.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -8480,8 +8552,8 @@
       },
       {
         "rule": "truthiness-test-of-iterable",
-        "startColumn": 51,
-        "endColumn": 57,
+        "startColumn": 76,
+        "endColumn": 82,
         "lineCount": 1
       }
     ],
@@ -10046,6 +10118,30 @@
       }
     ],
     "vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py": [
+      {
+        "rule": "not-iterable",
+        "startColumn": 24,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 21,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-iterable",
+        "startColumn": 24,
+        "endColumn": 33,
+        "lineCount": 1
+      },
+      {
+        "rule": "not-subscriptable",
+        "startColumn": 21,
+        "endColumn": 33,
+        "lineCount": 1
+      },
       {
         "rule": "not-iterable",
         "startColumn": 24,
@@ -12516,6 +12612,12 @@
     "vllm/multimodal/media/connector.py": [
       {
         "rule": "invalid-argument-type",
+        "startColumn": 12,
+        "endColumn": 82,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-argument-type",
         "startColumn": 25,
         "endColumn": 46,
         "lineCount": 1
@@ -13146,6 +13248,14 @@
         "rule": "unsupported-base",
         "startColumn": 33,
         "endColumn": 60,
+        "lineCount": 1
+      }
+    ],
+    "vllm/tool_parsers/ergo_engine_tool_parser.py": [
+      {
+        "rule": "unsupported-base",
+        "startColumn": 27,
+        "endColumn": 48,
         "lineCount": 1
       }
     ],
@@ -14124,6 +14234,12 @@
       }
     ],
     "vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py": [
+      {
+        "rule": "missing-attribute",
+        "startColumn": 20,
+        "endColumn": 53,
+        "lineCount": 1
+      },
       {
         "rule": "missing-attribute",
         "startColumn": 20,

@@ -52,6 +52,7 @@ _VLLM_TOKENIZERS = {
     "deepseek_v32": ("deepseek_v32", "DeepseekV32Tokenizer"),
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Tokenizer"),
     "deepseek_v41": ("deepseek_v41", "DeepseekV41Tokenizer"),
+    "ergo": ("ergo", "ErgoTokenizer"),
     "hf": ("hf", "CachedHfTokenizer"),
     "glm5_next": ("hf", "CachedHfTokenizer"),
     "hy_v4": ("hf", "CachedHfTokenizer"),
