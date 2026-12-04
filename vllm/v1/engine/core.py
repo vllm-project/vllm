@@ -1106,6 +1106,11 @@ class EngineCore:
 
         return None
 
+    def _has_incomplete_weight_update(self) -> bool:
+        return self.vllm_config.weight_transfer_config is not None and any(
+            self.collective_rpc("has_incomplete_weight_update")
+        )
+
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
         if not self._checkpoint_state.is_restored:
@@ -1113,9 +1118,7 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
-        if self.vllm_config.weight_transfer_config is not None and any(
-            self.collective_rpc("has_incomplete_weight_update")
-        ):
+        if self._has_incomplete_weight_update():
             raise RuntimeError(
                 "Cannot resume scheduling while a weight update is incomplete. "
                 "Complete or retry the weight update before resuming."
@@ -2798,6 +2801,12 @@ class DPEngineCoreProc(EngineCoreProc):
                 self.output_queue.put_nowait(
                     (-1, EngineCoreOutputs(start_wave=self.current_wave))
                 )
+
+    def _has_incomplete_weight_update(self) -> bool:
+        if self.vllm_config.weight_transfer_config is None:
+            return False
+        local_incomplete = any(self.collective_rpc("has_incomplete_weight_update"))
+        return ParallelConfig.has_unfinished_dp(self.dp_group, local_incomplete)
 
     def resume_scheduler(self):
         if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
