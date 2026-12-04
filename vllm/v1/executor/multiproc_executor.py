@@ -547,6 +547,16 @@ class MultiprocExecutor(Executor):
                         continue
                     received[i] = (status, result)
                     break
+            if (
+                not self.vllm_config.parallel_config.enable_fault_tolerance
+                or self.is_failed
+            ):
+                for r in received:
+                    if r is None:
+                        return False
+                    if r[0] != WorkerProc.ResponseStatus.SUCCESS:
+                        return True
+                return True
             return all(r is not None for r in received)
 
         def get_response():

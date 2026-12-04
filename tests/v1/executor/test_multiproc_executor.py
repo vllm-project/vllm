@@ -438,3 +438,110 @@ def test_collective_rpc_poll_preserves_pending_overflow_read():
         assert time.monotonic() < deadline, "Timed out waiting for second overflow"
         time.sleep(0.005)
     assert fut2.result() == [payload2]
+
+
+@pytest.mark.parametrize("enable_fault_tolerance", [False, True])
+def test_collective_rpc_poll_early_raise_vs_ft_drain(
+    enable_fault_tolerance: bool,
+) -> None:
+    """When fault tolerance is disabled, poll() must return True on the first
+    call as soon as cached replies are sufficient for get_response() to raise
+    (e.g. rank 0 returned a fresh failure while rank 1 only had a stale reply
+    queued). When fault tolerance is enabled, poll() must wait to drain all
+    ranks before completing.
+    """
+    worker_mqs: list[deque[Any]] = [deque(), deque()]
+    deferred_rank1: list[Any] = []
+    state = {"fail_rank0": True, "delay_rank1": False}
+
+    class _PollFakeMQ:
+        def __init__(self, rank: int) -> None:
+            self._q = worker_mqs[rank]
+
+        def enqueue(self, item: Any) -> None:
+            self._q.append(item)
+
+        def readable(self) -> bool:
+            return bool(self._q)
+
+        def dequeue(self, timeout: float | None = None) -> Any:
+            if not self._q:
+                raise TimeoutError
+            return self._q.popleft()
+
+    def _make_worker(rank: int) -> Any:
+        wp: Any = WorkerProc.__new__(WorkerProc)
+        wp.rank = rank
+        wp.use_async_scheduling = False
+        wp.worker_response_mq = _PollFakeMQ(rank)
+
+        def rpc_fn(tag: str) -> str:
+            if rank == 0 and state["fail_rank0"]:
+                raise RuntimeError(f"rank 0 failed on {tag}")
+            return f"ok-{rank}-{tag}"
+
+        wp.worker = SimpleNamespace(rpc_fn=rpc_fn)
+        return wp
+
+    workers = [_make_worker(0), _make_worker(1)]
+    response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
+
+    def broadcast_enqueue(rpc_request: Any) -> None:
+        workers[0]._execute_worker_rpc(rpc_request)
+        if state["delay_rank1"]:
+            deferred_rank1.append(rpc_request)
+        else:
+            workers[1]._execute_worker_rpc(rpc_request)
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=enable_fault_tolerance)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
+    executor.response_mqs = response_mqs
+
+    # 1. Seed a stale reply on rank 1 by failing RPC 1 on rank 0 with FT off.
+    executor.vllm_config.parallel_config.enable_fault_tolerance = False
+    with pytest.raises(RuntimeError, match="rank 0 failed on attempt1"):
+        executor.collective_rpc("rpc_fn", args=("attempt1",))
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 1
+
+    # 2. Configure requested FT mode; retry with rank 0 failing again and rank 1
+    # delayed so rank 1 only has its stale reply from attempt1 in its queue.
+    executor.vllm_config.parallel_config.enable_fault_tolerance = enable_fault_tolerance
+    state["fail_rank0"] = True
+    state["delay_rank1"] = True
+    fut = executor.collective_rpc("rpc_fn", args=("retry2",), non_block=True)
+
+    if not enable_fault_tolerance:
+        # First poll() must return True immediately and surface rank 0's error.
+        assert fut.poll() is True
+        assert fut.done()
+        with pytest.raises(RuntimeError, match="rank 0 failed on retry2"):
+            fut.result()
+        # Rank 1's stale attempt1 reply was drained non-blockingly.
+        assert len(worker_mqs[1]) == 0
+
+        # Deliver rank 1's delayed retry2 reply (now stale for subsequent RPCs)
+        # and verify attempt3 recovers cleanly across both ranks.
+        workers[1]._execute_worker_rpc(deferred_rank1.pop())
+        state["fail_rank0"] = False
+        state["delay_rank1"] = False
+        fut3 = executor.collective_rpc("rpc_fn", args=("attempt3",), non_block=True)
+        assert fut3.poll() is True
+        assert fut3.result() == ["ok-0-attempt3", "ok-1-attempt3"]
+    else:
+        # With FT enabled, poll() drains rank 1's stale reply and waits for
+        # rank 1's fresh reply before raising.
+        assert fut.poll() is False
+        assert not fut.done()
+        assert len(worker_mqs[1]) == 0
+
+        workers[1]._execute_worker_rpc(deferred_rank1.pop())
+        assert fut.poll() is True
+        assert fut.done()
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fut.result()
