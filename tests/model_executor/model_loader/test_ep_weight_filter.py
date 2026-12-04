@@ -232,6 +232,25 @@ class TestComputeEplbLocalExpertIds:
                 union |= ids
             assert union == set(range(num_experts))
 
+    @pytest.mark.parametrize("k_slots", [2, 1])
+    def test_pclb_ranks_load_only_their_own_experts(self, k_slots):
+        # PCLB fills a rank's one or two replica slots with copies of its own
+        # first experts, so each rank loads exactly its home shard; the
+        # periodic layout makes the last rank load other ranks' experts.
+        for num_experts, ep_size in [(256, 8), (384, 8), (8, 2)]:
+            num_redundant = k_slots * ep_size
+            experts_per_rank = num_experts // ep_size
+            for ep_rank in range(ep_size):
+                first = ep_rank * experts_per_rank
+                assert compute_eplb_local_expert_ids(
+                    num_experts, num_redundant, ep_size, ep_rank, mode="pclb"
+                ) == set(range(first, first + experts_per_rank))
+            periodic = compute_eplb_local_expert_ids(
+                num_experts, num_redundant, ep_size, ep_size - 1
+            )
+            assert periodic is not None
+            assert min(periodic) < (ep_size - 1) * experts_per_rank
+
     def test_model_side_forces_linear_placement(self):
         # The filter always splits physical slots linearly under EPLB, which
         # relies on the model refusing round-robin placement there as well.

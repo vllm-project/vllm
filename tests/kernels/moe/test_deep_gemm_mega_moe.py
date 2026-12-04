@@ -10,6 +10,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config.parallel import EPLBConfig, EPLBMode
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
@@ -80,10 +82,11 @@ def skip_mega_moe_support_check(monkeypatch):
     )
 
 
-def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
+def _make_experts(eplb_mode: EPLBMode = "periodic", **kwargs) -> DeepGemmMegaMoEExperts:
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(eplb_config=EPLBConfig(mode=eplb_mode)),
     )
     kwargs.setdefault("activation", MegaMoEActivation())
     kwargs.setdefault("weight_format", MEGA_MOE_MXFP4)
@@ -112,12 +115,11 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
         ),
     )
     experts.capture_fn = None
-    experts.eplb_state = SimpleNamespace(
+    experts.eplb_state = EplbLayerState(
         logical_to_physical_map=torch.empty(1),
         expert_load_view=torch.empty(1),
         logical_replica_count=torch.empty(1),
         should_record_tensor=torch.empty(1),
-        num_unpadded_tokens_tensors=None,
     )
 
     topk_ids = torch.tensor([[1, 2], [3, 4]])
@@ -142,6 +144,70 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     with pytest.raises(StagingReached):
         experts(torch.empty(2, 8), torch.empty(2, 2), topk_ids)
+
+
+def test_deep_gemm_mega_moe_pclb_maps_ids_after_capture(monkeypatch):
+    """Capture sees logical ids; staging receives mapped physical ids."""
+    events: list[str] = []
+    topk_ids = torch.tensor([[1, 2], [3, 0]])
+    physical_ids = torch.tensor([[1, 2], [3, 4]])
+
+    class PclbHandle:
+        def map_ids(self, ids: torch.Tensor) -> torch.Tensor:
+            events.append("map_ids")
+            assert ids is topk_ids
+            return physical_ids
+
+        def after_experts(self) -> None:
+            events.append("after_experts")
+
+    def stage(_h, _w, ids, *_, eplb_state, **__):
+        events.append("stage")
+        assert ids is physical_ids and eplb_state is None
+
+    monkeypatch.setattr(
+        f"{DeepGemmMegaMoEExperts.__module__}.prepare_megamoe_inputs", stage
+    )
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=lambda *_, **__: events.append("kernel")
+        ),
+    )
+    experts = _make_experts(
+        num_experts=4,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=2,
+        hidden_size=128,
+        intermediate_size=128,
+        prefix="model.layers.3.ffn.experts",
+    )
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+    monkeypatch.setattr(
+        experts,
+        "get_symm_buffer",
+        lambda: SimpleNamespace(
+            x=torch.empty(4, 128),
+            x_sf=torch.empty(4, 4),
+            topk_idx=torch.empty(4, 2),
+            topk_weights=torch.empty(4, 2),
+        ),
+    )
+    experts.eplb_state.pclb = PclbHandle()
+    captured: list[tuple[int, torch.Tensor]] = []
+
+    def capture(layer_id: int, ids: torch.Tensor) -> None:
+        events.append("capture")
+        captured.append((layer_id, ids))
+
+    bind_routed_experts_capturer(
+        SimpleNamespace(modules=lambda: [experts]),
+        SimpleNamespace(capture=capture),
+    )
+    experts(torch.zeros(2, 128, dtype=torch.bfloat16), torch.ones(2, 2), topk_ids)
+    assert captured == [(3, topk_ids)]
+    assert events == ["capture", "map_ids", "stage", "kernel", "after_experts"]
 
 
 @requires_sm90_mega_moe_on_sm90
@@ -203,6 +269,37 @@ def test_deep_gemm_mega_moe_weight_loader_uses_ep_expert_ownership():
     assert torch.equal(interleaved[:, 1], w3.view(16, 8, 64))
     assert torch.equal(experts.w2_weight[0].view(torch.uint8), w2)
     assert torch.count_nonzero(experts.w13_weight[1]) == 0
+
+
+@requires_sm90_mega_moe_on_sm90
+@pytest.mark.parametrize(
+    ("eplb_mode", "expected"),
+    [("periodic", [6, 7, 0, 1, 2, 3]), ("pclb", [4, 5, 6, 7, 4, 5])],
+)
+def test_deep_gemm_mega_moe_weight_loader_follows_eplb_layout(eplb_mode, expected):
+    experts = _make_experts(
+        eplb_mode=eplb_mode,
+        num_experts=12,
+        num_local_experts=6,
+        experts_start_idx=6,
+        top_k=2,
+        hidden_size=128,
+        intermediate_size=128,
+        num_logical_experts=8,
+    )
+    for eid in range(8):
+        loaded = experts.weight_loader(
+            experts.w2_weight,
+            torch.full((128, 64), (eid + 1) * 0x11, dtype=torch.uint8),
+            "experts.w2_weight",
+            shard_id="w2",
+            expert_id=eid,
+            return_success=True,
+        )
+        assert bool(loaded) == (eid in expected)
+    assert [
+        int(experts.w2_weight[s].view(torch.uint8).max()) // 0x11 - 1 for s in range(6)
+    ] == expected
 
 
 def _reference_mega_moe_layout(w13, s13, w2, s2):

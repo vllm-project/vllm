@@ -2438,7 +2438,7 @@ def initialize_model_parallel(
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        if config.parallel_config.uses_eplb_group:
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(

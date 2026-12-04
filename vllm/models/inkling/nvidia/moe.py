@@ -34,6 +34,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.utils import set_weight_attrs
@@ -275,6 +276,30 @@ def _inkling_moe_ep_size() -> int:
     return world if world > 1 else 1
 
 
+def _experts_ignored_by_quant(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> bool:
+    """Whether `quant_config` leaves the routed experts of the MoE layer at
+    `prefix` unquantized, as the FP8 checkpoint does for layer 2. Mirrors
+    the quant method choice for `{prefix}.experts`."""
+    if quant_config is None:
+        return False
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptQuantConfigBase,
+    )
+
+    if isinstance(quant_config, ModelOptQuantConfigBase):
+        return quant_config.is_layer_excluded(f"{prefix}.experts")
+    ignore = getattr(quant_config, "ignore", None)
+    if not ignore:
+        return False
+    from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+        should_ignore_layer,
+    )
+
+    return should_ignore_layer(f"{prefix}.experts.0.down_proj", ignore=ignore)
+
+
 class InklingSinkExperts(nn.Module):
     """Shared "sink" experts with per-token gammas, in bf16.
 
@@ -431,11 +456,26 @@ class InklingMoE(nn.Module):
             use_gate_bias=config.use_gate_bias,
         )
 
+        # EPLB moves raw expert bytes, so it skips layers whose experts the
+        # checkpoint leaves unquantized.
+        parallel_config = get_current_vllm_config().parallel_config
+        self.enable_eplb = (
+            parallel_config.enable_eplb
+            and not _experts_ignored_by_quant(quant_config, prefix)
+        )
+        self.n_redundant_experts = (
+            parallel_config.eplb_config.num_redundant_experts if self.enable_eplb else 0
+        )
+        self.eplb_mode = parallel_config.eplb_config.mode
+
         # TRTLLM MoE kernels assume equal, contiguous per-rank expert slabs
         # (local_expert_offset = ep_rank * local_num_experts), so pad the
         # expert count to a multiple of the EP size. A no-op for the usual
-        # power-of-two EP sizes (n_routed is a power of two).
-        num_experts = n_routed + (-n_routed) % _inkling_moe_ep_size()
+        # power-of-two EP sizes (n_routed is a power of two). Under EPLB the
+        # redundant experts align the slabs instead.
+        num_experts = n_routed
+        if not self.enable_eplb:
+            num_experts += (-n_routed) % _inkling_moe_ep_size()
 
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
@@ -448,6 +488,8 @@ class InklingMoE(nn.Module):
             custom_routing_function=self._select_routed,
             router_logits_dtype=torch.float32,
             activation="silu",
+            enable_eplb=self.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
         )
         # The decoder layer reduce-scatters the MoE delta into the sconv
         # stream itself (RS -> shard sconv -> AG); the runner must return the
@@ -533,13 +575,29 @@ class InklingMoE(nn.Module):
 
     # -- weight loading ----------------------------------------------------
 
-    def _local_expert_slots(self) -> dict[int, int]:
-        """Global expert id -> local slot for this rank's expert partition."""
+    def _local_expert_pairs(self) -> list[tuple[int, int]]:
+        """(expert id, local slot) pairs of this rank's expert partition.
+
+        With EPLB redundant experts the slots follow the initial EPLB
+        placement, so an expert can fill several slots.
+        """
         manager = self.experts.routed_experts.expert_map_manager
-        if manager.expert_map is None:
-            return {g: g for g in range(manager.global_num_experts)}
-        emap = manager.expert_map.tolist()
-        return {g: slot for g, slot in enumerate(emap) if slot >= 0}
+        num_physical = manager.global_num_experts
+        physical_to_expert = (
+            EplbState.build_initial_global_physical_to_logical_map(
+                self.n_routed_experts, self.n_redundant_experts, self.eplb_mode
+            )
+            if self.n_redundant_experts > 0
+            else range(num_physical)
+        )
+        slots = (
+            range(num_physical)
+            if manager.expert_map is None
+            else manager.expert_map.tolist()
+        )
+        return [
+            (physical_to_expert[p], slot) for p, slot in enumerate(slots) if slot >= 0
+        ]
 
     def load_expert_weight(self, name: str, weight: torch.Tensor) -> list[str]:
         """Load one checkpoint expert tensor.
@@ -571,9 +629,9 @@ class InklingMoE(nn.Module):
             return [f"experts.routed_experts.{projection}_input_scale"]
 
         param = getattr(experts, key)
-        slots = self._local_expert_slots()
-        gids = sorted(slots)
-        lids = [slots[g] for g in gids]
+        pairs = self._local_expert_pairs()
+        gids = [gid for gid, _ in pairs]
+        lids = [lid for _, lid in pairs]
         tp_rank = experts.moe_config.moe_parallel_config.tp_rank
 
         if key.endswith(("_scale_2", "_global_scale")):
@@ -602,7 +660,7 @@ class InklingMoE(nn.Module):
             # untrimmed tensors pins the mmap pages of the entire checkpoint
             # and OOMs the host) and de-interleave on device.
             half = param.shape[1] // 2
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 slab = weight[gid].narrow(0, tp_rank * 2 * half, 2 * half)
                 slab = slab.to(param.device)
                 param.data[lid, :half].copy_(slab[0::2])
@@ -610,7 +668,7 @@ class InklingMoE(nn.Module):
         else:
             # w2: shard the packed intermediate (last) dim.
             shard = param.shape[2]
-            for gid, lid in slots.items():
+            for gid, lid in pairs:
                 param.data[lid].copy_(weight[gid].narrow(1, tp_rank * shard, shard))
         return [f"experts.routed_experts.{key}"]
 
@@ -620,10 +678,8 @@ class InklingMoE(nn.Module):
         out: list[str] = []
         # Zero the EP-alignment padding experts (if any) so their
         # (never-routed) slots hold defined values.
-        slots = self._local_expert_slots()
-        for gid in range(self.n_routed_experts, experts.global_num_experts):
-            lid = slots.get(gid)
-            if lid is None:
+        for gid, lid in self._local_expert_pairs():
+            if gid < self.n_routed_experts:
                 continue
             for pname in (
                 "w13_weight",

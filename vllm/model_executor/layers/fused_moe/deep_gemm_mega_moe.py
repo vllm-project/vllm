@@ -11,7 +11,7 @@ carry one FP32 scale per 128x128 block.
 """
 
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from inspect import signature
 from typing import Any, ClassVar, Literal
@@ -22,7 +22,7 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
-from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.distributed.eplb.eplb_state import EplbLayerState, EplbState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
@@ -350,6 +350,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.num_logical_experts = (
             num_logical_experts if num_logical_experts is not None else num_experts
         )
+        num_redundant_experts = num_experts - self.num_logical_experts
+        # The EPLB layout the weight loader fills; None without redundancy.
+        self._initial_p2l: Sequence[int] | None = (
+            EplbState.build_initial_global_physical_to_logical_map(
+                self.num_logical_experts,
+                num_redundant_experts,
+                vllm_config.parallel_config.eplb_config.mode,
+            )
+            if num_redundant_experts > 0
+            else None
+        )
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -531,9 +542,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
+        p2l = self._initial_p2l
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
-            if p % self.num_logical_experts == expert_id:
+            logical_id = p2l[p] if p2l is not None else p % self.num_logical_experts
+            if logical_id == expert_id:
                 physical_ids.append(p - self.experts_start_idx)
         return physical_ids
 
@@ -988,6 +1001,13 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
 
+        staging_eplb_state: EplbLayerState | None = self.eplb_state
+        pclb = self.eplb_state.pclb
+        if pclb is not None:
+            # PCLB hands over physical ids, so staging must not remap them.
+            topk_ids = pclb.map_ids(topk_ids)
+            staging_eplb_state = None
+
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
@@ -1024,7 +1044,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 w2_global_scale=self.w2_weight_scale_2,
                 l2_alpha=self._l2_alpha,
                 l2_activation_scale=l2_activation_scale,
-                eplb_state=self.eplb_state,
+                eplb_state=staging_eplb_state,
             )
             kwargs.update(
                 l1_alpha=self.w13_weight_scale_2,
@@ -1046,7 +1066,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared_x_sf=shared_x_sf,
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
-                eplb_state=self.eplb_state,
+                eplb_state=staging_eplb_state,
             )
 
         if self.has_fused_shared_experts:
@@ -1063,6 +1083,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
         if shared_experts is not None:
             y += shared_experts(hidden_states)
+        if pclb is not None:
+            pclb.after_experts()
         return y
 
 

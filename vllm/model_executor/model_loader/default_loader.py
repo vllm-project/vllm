@@ -541,6 +541,7 @@ class DefaultModelLoader(BaseModelLoader):
                 num_redundant_experts,
                 ep_size,
                 ep_rank,
+                mode=parallel_config.eplb_config.mode,
             )
         else:
             self.local_expert_ids = compute_local_expert_ids(

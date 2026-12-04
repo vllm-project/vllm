@@ -291,6 +291,12 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
+| `mode` | `"periodic"` rearranges experts every `step_interval` steps; `"pclb"` re-places 1 or 2 redundant experts per EP rank on every prefill step | `"periodic"` |
+| `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (planner in TP, planner and router in DP) | `128` |
+| `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 256 DP) | `null` |
+| `pclb.swap_cost_floor` | Lower bound of the swap cost | `128` |
+| `pclb.forecast_decay` | Base decay of per-layer forecast (`null`: 0.88 TP, 0.80 DP) | `null` |
+| `pclb.max_balanced_layers` | Balance only the first N MoE layers (`null`: all) | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
@@ -353,6 +359,37 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 ```
 
 For multi-node deployment, add these EPLB flags to each node's command. We recommend setting `--eplb-config '{"num_redundant_experts":32}'` to 32 in large scale use cases so the most popular experts are always available.
+
+### Predict-and-correct load balancing (PCLB)
+
+With `"mode": "pclb"`, each EP rank keeps 1 or 2 redundant expert slots and re-places them every prefill step:
+
+- **Predict**: at the end of each prefill step, an async planner forecasts next-step load per layer, re-places replicas to relieve the busiest rank, and pulls new weights over NVLink.
+- **Correct**: before each balanced MoE layer, a router splits replicated experts' tokens between home and replica slots using the step's exact routing histogram. Decode steps route tokens home via a CUDA-graph-safe lookup.
+
+Requirements: single-node 8-GPU NVLink SM100 (CUDA >= 12.9), `--enable-expert-parallel --enable-eplb`, pure TP=8 (`E=256`) or pure DP=8 (`E∈{256,384}`), and `num_redundant_experts ∈ {8, 16}` (default `16`). PCLB balances steps whose largest per-rank token count is at least 2048 (TP) / 256 (DP), and downgrades `FULL` and `FULL_AND_PIECEWISE` CUDA graph modes to `FULL_DECODE_ONLY` and `PIECEWISE` to `NONE` with a warning. Not supported: monolithic or sequence-parallel MoE, odd `top_k`, speculative decoding, LoRA, sleep mode, or PP/PCP.
+
+Inkling-FP8 (TP=8):
+
+```bash
+vllm serve RedHatAI/Inkling-FP8-block \
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --moe-backend deep_gemm \
+    --language-model-only \
+    --enable-eplb --eplb-config '{"mode":"pclb"}' \
+    --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
+```
+
+DeepSeek-V4.1-Flash (DP=8, first 20 MoE layers balanced):
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel \
+    --moe-backend deep_gemm_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"mode":"pclb","pclb":{"min_move_tokens":32,"swap_cost":48,"swap_cost_floor":24,"max_balanced_layers":20}}' \
+    --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
+```
 
 ## Advanced Configuration
 

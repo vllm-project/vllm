@@ -439,7 +439,7 @@ def dspark_draft_config(request, dist_init):
             prefill_context_parallel_size=1,
             enable_expert_parallel=True,
             enable_eplb=True,
-            eplb_config=SimpleNamespace(num_redundant_experts=4),
+            eplb_config=SimpleNamespace(num_redundant_experts=4, mode="periodic"),
         ),
         attention_config=SimpleNamespace(backend=None),
         cache_config=cache_config,

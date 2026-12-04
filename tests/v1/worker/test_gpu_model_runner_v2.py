@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
@@ -232,6 +233,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     runner.encoder_cache = None
     runner.pooling_runner = None
     runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.eplb = EPLBController(ParallelConfig(), torch.device("cpu"))
     monkeypatch.setattr(runner, "_dummy_run", dummy_run)
 
     runner.profile_run()
@@ -520,6 +522,7 @@ def _make_capture_runner(
     runner.kv_cache_config = object()
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR
+    runner.eplb = EPLBController(ParallelConfig(), torch.device("cpu"))
     return runner
 
 

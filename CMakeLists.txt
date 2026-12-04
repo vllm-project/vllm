@@ -1037,6 +1037,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
 
   list(APPEND VLLM_MOE_EXT_SRC "${VLLM_MOE_WNA16_SRC}")
 
+  # PCLB: predict-and-correct expert load balancing (SM100 family, CUDA >= 12.9).
+  optional_cuda_sources(pclb
+    ARCHS 12.9: 10.0f
+    SRCS
+      "csrc/moe/pclb/planner.cu"
+      "csrc/moe/pclb/router_tp.cu"
+      "csrc/moe/pclb/router_dp.cu"
+    EXT VLLM_MOE_EXT
+  )
+
   # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
   optional_cuda_sources(lut_b_moe
     ARCHS 13.4: 10.7f

@@ -130,6 +130,7 @@ def _transfer_cycle(
     assert state.is_async
     for model_state in state.model_states.values():
         layer_idx = 0
+        assert model_state.communicator is not None
         # Set the async worker's CUDA stream on the communicator
         model_state.communicator.set_stream(stream)
         num_layers = model_state.model.num_moe_layers

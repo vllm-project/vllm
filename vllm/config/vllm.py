@@ -1266,6 +1266,76 @@ class VllmConfig:
                 compilation_config.max_cudagraph_capture_size = 0
                 compilation_config.cudagraph_capture_sizes = []
 
+    def _validate_pclb(self) -> None:
+        """Check the deployment for predict-and-correct EPLB.
+
+        PCLB balances batches with prefill tokens through ops that cannot be
+        captured, so those batches run eagerly; only decode-only FULL CUDA
+        graphs are kept.
+        """
+        parallel_config = self.parallel_config
+        if not (
+            parallel_config.enable_eplb and parallel_config.eplb_config.mode == "pclb"
+        ):
+            return
+
+        if self.speculative_config is not None:
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support speculative decoding."
+            )
+        if self.model_config is not None and self.model_config.enable_sleep_mode:
+            raise ValueError("eplb_config.mode='pclb' does not support sleep mode.")
+        if self.lora_config is not None:
+            raise ValueError("eplb_config.mode='pclb' does not support LoRA.")
+        additional_config = self.additional_config
+        decode_backend = (
+            additional_config.get("decode_backend", "auto")
+            if isinstance(additional_config, dict)
+            else "auto"
+        )
+        if decode_backend not in (None, "auto"):
+            raise ValueError(
+                "eplb_config.mode='pclb' does not support "
+                f"decode_backend={decode_backend!r}."
+            )
+        if not current_platform.is_device_capability_family(100):
+            raise ValueError(
+                "eplb_config.mode='pclb' requires an SM100-family GPU (e.g. B200)."
+            )
+
+        from vllm.distributed.eplb.pclb.settings import pclb_prefill_min_tokens
+
+        min_tokens = pclb_prefill_min_tokens(parallel_config.data_parallel_size)
+        max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
+        if max_num_batched_tokens < min_tokens:
+            logger.warning_once(
+                "eplb_config.mode='pclb' balances only steps of at least %d "
+                "tokens, so it never balances with max_num_batched_tokens=%d. "
+                "Set max_num_batched_tokens to at least %d.",
+                min_tokens,
+                max_num_batched_tokens,
+                min_tokens,
+            )
+
+        compilation_config = self.compilation_config
+        cudagraph_mode = compilation_config.cudagraph_mode
+        if cudagraph_mode.mixed_mode() != CUDAGraphMode.NONE:
+            fallback_mode = (
+                CUDAGraphMode.FULL_DECODE_ONLY
+                if cudagraph_mode.has_full_cudagraphs()
+                else CUDAGraphMode.NONE
+            )
+            logger.warning_once(
+                "eplb_config.mode='pclb' balances mixed batches outside CUDA "
+                "graphs. Overriding cudagraph_mode from %s to %s.",
+                cudagraph_mode,
+                fallback_mode,
+            )
+            compilation_config.cudagraph_mode = fallback_mode
+            if fallback_mode == CUDAGraphMode.NONE:
+                compilation_config.max_cudagraph_capture_size = 0
+                compilation_config.cudagraph_capture_sizes = []
+
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.
 
@@ -2231,6 +2301,7 @@ class VllmConfig:
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
+        self._validate_pclb()
 
         self._resolve_mm_embedding_inputs()
         self._resolve_mm_processor_device()
