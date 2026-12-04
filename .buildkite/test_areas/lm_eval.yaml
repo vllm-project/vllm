@@ -100,6 +100,7 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark.txt
+      - pytest -s -v tests/watermarking/test_watermarking_e2e.py
 
 - label: ":nvidia: (H100) [Nightly] LM Eval Large Models"
   key: lm-eval-large-models-4xh100
@@ -408,6 +409,11 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-watermark-dspark-tp2.txt
+      - >-
+        pytest -s -v
+        tests/watermarking/test_compatibility.py
+        tests/watermarking/test_engine_compatibility.py
+        tests/watermarking/test_parallel_compatibility.py
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Spec Decode"
   key: lm-eval-spec-decode-4xb200
