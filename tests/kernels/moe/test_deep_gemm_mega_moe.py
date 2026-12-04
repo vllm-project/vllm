@@ -339,7 +339,7 @@ def _expected_mega_moe_layout(ckpt, num_local_experts, num_logical_experts):
 def _assert_mega_moe_layout(experts, expected):
     actual = (*experts.l1_weights, *experts.l2_weights)
     for tensor, reference in zip(actual, expected):
-        assert torch.equal(tensor.view(reference.dtype), reference)
+        assert torch.equal(tensor.cpu().view(reference.dtype), reference)
 
 
 @requires_sm90_mega_moe_on_sm90
@@ -370,6 +370,42 @@ def test_deep_gemm_mega_moe_reload_overwrites_kernel_layout_in_place(weight_form
     ckpt = _load_mega_moe_checkpoint_shuffled(experts, 2, seed=1)
     assert [param.data_ptr() for param in experts.parameters()] == data_ptrs
     _assert_mega_moe_layout(experts, _expected_mega_moe_layout(ckpt, 2, 2))
+
+
+def test_deep_gemm_mega_moe_stages_host_shards_through_one_buffer(monkeypatch):
+    """Host shards bound for strided kernel-layout slices pass through one
+    reused device buffer instead of a device temporary per copy, and the buffer
+    is dropped once loading finishes."""
+    # Keep a buffer left by a failed assertion out of later tests.
+    monkeypatch.setattr(DeepGemmMegaMoEExperts, "_load_staging", {})
+
+    def load() -> tuple[DeepGemmMegaMoEExperts, int]:
+        with torch.device("cuda"):
+            experts = _make_mega_moe_experts(4, 4, MEGA_MOE_NVFP4)
+        torch.accelerator.synchronize()
+        before = torch.accelerator.memory_stats()["allocation.all.allocated"]
+        ckpt = _load_mega_moe_checkpoint_shuffled(experts, 4, seed=0)
+        allocations = (
+            torch.accelerator.memory_stats()["allocation.all.allocated"] - before
+        )
+        _assert_mega_moe_layout(experts, _expected_mega_moe_layout(ckpt, 4, 4))
+        return experts, allocations
+
+    experts, staged = load()
+    assert DeepGemmMegaMoEExperts._load_staging
+    finalize_model_weights(experts)
+    assert not DeepGemmMegaMoEExperts._load_staging
+
+    monkeypatch.setattr(
+        DeepGemmMegaMoEExperts,
+        "_stage_on_device",
+        classmethod(lambda cls, src, device: src),
+    )
+    _, unstaged = load()
+    # Per expert, w1 and w3 weights and scales and the w2 scale go to strided
+    # slices: 20 device temporaries without staging. With staging the buffer
+    # only grows, so at most once per distinct shard size (2).
+    assert unstaged - staged >= 4 * 5 - 2
 
 
 @requires_sm90_mega_moe_on_sm90
