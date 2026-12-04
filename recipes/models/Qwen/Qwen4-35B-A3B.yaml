@@ -30,6 +30,16 @@ meta:
     - "Qwen/Qwen3.8-Flash-Next"
     - "Qwen/Qwen3.6-35B-A3B"
 
+notes:
+  - title: "24 GB SM86 cards cannot serve the official Qwen4-35B-A3B checkpoints"
+    when: { hardware: [arch:sm86] }
+    body: |
+      The official FP8 checkpoint is 60.2 GB (39.7 GB model + 20.5 GB N-gram
+      table) and this recipe lists a 48 GB minimum; BF16 is 113.7 GB. There is no
+      INT4/AWQ/GPTQ vLLM checkpoint, and SM86 lacks the native FP8/NVFP4 paths
+      used by the recipe. On 24 GB cards, use a GGUF runtime such as llama.cpp or
+      Ollama instead.
+
 model:
   model_id: "Qwen/Qwen4-35B-A3B"
   docker_image:
