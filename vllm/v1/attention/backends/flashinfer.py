@@ -81,6 +81,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
     get_flashinfer_kv_cache_layouts,
@@ -128,16 +129,21 @@ _MM_PREFIX_READS_SWIZZLED_V_SF = (
 
 def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
     """Whether FlashInfer serves this model's mm-prefix ranges itself; on SM100
-    only when FLASHINFER is selected explicitly."""
+    only when FLASHINFER is selected explicitly, globally or per kind."""
+    if (
+        vllm_config is None
+        or vllm_config.model_config is None
+        or not vllm_config.model_config.is_mm_prefix_lm
+    ):
+        return False
+
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    if vllm_config is None or vllm_config.model_config is None:
-        return False
     model_config = vllm_config.model_config
+    attention_config = vllm_config.attention_config
     return (
-        model_config.is_mm_prefix_lm
         # The DCP prefill's context/new-token split breaks the ranges.
-        and vllm_config.parallel_config.decode_context_parallel_size == 1
+        vllm_config.parallel_config.decode_context_parallel_size == 1
         # The wrapper has no logits soft cap (e.g. Gemma 2 language models).
         and not getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
         and (
@@ -147,7 +153,8 @@ def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
         )
         and (
             not current_platform.is_device_capability_family(100)
-            or vllm_config.attention_config.backend == AttentionBackendEnum.FLASHINFER
+            or AttentionBackendEnum.FLASHINFER
+            in (attention_config.backend, *attention_config.backend_per_kind.values())
         )
     )
 
@@ -440,6 +447,9 @@ class TrtllmDCPContextWrapper:
     _logits_soft_cap = 0.0
     _causal = False
 
+    def __init__(self, backend: str = "trtllm-gen"):
+        self._backend = backend
+
     @staticmethod
     def fits_workspace(qo_indptr_cpu: torch.Tensor, num_qo_heads: int) -> bool:
         # Mirrors the LSE softmax-stats carve-out in FlashInfer's trtllm-gen
@@ -506,6 +516,7 @@ class TrtllmDCPContextWrapper:
                 return_lse=True,
                 lse=lse,
                 out=out,
+                backend=self._backend,
             )
         if self._has_empty_ctx:
             mask_dcp_empty_shards_(lse, self._seq_lens, self._cum_seq_lens_q)
@@ -519,6 +530,7 @@ class BatchDCPPrefillWrapper:
         workspace_buffer: torch.Tensor | None = None,
         dcp_a2a: bool = False,
         use_trtllm_context: bool = False,
+        paged_backend: str = "trtllm-gen",
     ):
         if dcp_a2a:
             self._dcp_combine = partial(dcp_a2a_lse_reduce, is_lse_base_on_e=False)
@@ -527,7 +539,9 @@ class BatchDCPPrefillWrapper:
         self._native_context = BatchPrefillWithPagedKVCacheWrapper(
             workspace_buffer, kv_layout
         )
-        self._trtllm_context = TrtllmDCPContextWrapper() if use_trtllm_context else None
+        self._trtllm_context = (
+            TrtllmDCPContextWrapper(paged_backend) if use_trtllm_context else None
+        )
         # The context-pass wrapper planned for this step.
         self._context: BatchPrefillWithPagedKVCacheWrapper | TrtllmDCPContextWrapper
         self._new_tokens = BatchPrefillWithRaggedKVCacheWrapper(workspace_buffer)
@@ -908,6 +922,14 @@ class FlashInferBackend(AttentionBackend):
         return get_flashinfer_kv_cache_layouts()
 
     forward_includes_kv_cache_update: bool = False
+
+
+class CakeBackend(FlashInferBackend):
+    """`--attention-backend CAKE`: resolved to FLASHINFER by `AttentionConfig`."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "CAKE"
 
 
 @dataclass(slots=True)
@@ -1328,6 +1350,16 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "earlier GPUs."
             )
 
+        layers = vllm_config.compilation_config.static_forward_context
+        self.use_doc_segments = any(
+            getattr(layers.get(name), "doc_range_segments", False)
+            for name in layer_names
+        )
+        native_mm_prefix = _native_mm_prefix(self.vllm_config)
+        if native_mm_prefix and (self.logits_soft_cap or 0) > 0:
+            raise NotImplementedError(
+                "FlashInfer mm-prefix does not support logits_soft_cap"
+            )
         # mm-prefix range rows, sized by scheduled tokens.
         self.mm_prefix_query_ranges = (
             CpuGpuBuffer(
@@ -1337,13 +1369,13 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 device=self.device,
                 pin_memory=False,
             )
-            if _native_mm_prefix(self.vllm_config)
+            if native_mm_prefix and not self.use_doc_segments
             else None
         )
-        if self.mm_prefix_query_ranges is not None and (self.logits_soft_cap or 0) > 0:
-            raise NotImplementedError(
-                "FlashInfer mm-prefix does not support logits_soft_cap"
-            )
+        # Rows of the prefill buffers below: a request, or one of its segments.
+        max_num_rows = (
+            self.max_num_batched_tokens if self.use_doc_segments else max_num_reqs
+        )
         capability = current_platform.get_device_capability()
         arch = f"sm{capability.major}{capability.minor}" if capability else "unknown"
         decode_backend = (
@@ -1362,7 +1394,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         )
         # Preparing persistent buffers
         self.paged_kv_indptr = CpuGpuBuffer(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device, pin_memory=False
+            max_num_rows + 1, dtype=torch.int32, device=self.device, pin_memory=False
         )
         self.paged_kv_indices = torch.zeros(
             max_num_pages, dtype=torch.int32, device=self.device
@@ -1375,11 +1407,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # uniform query length exceeds reorder_batch_threshold) and keeps the
         # address it saw at capture time.
         self.qo_indptr_prefill = torch.zeros(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device
+            max_num_rows + 1, dtype=torch.int32, device=self.device
         )
         # Fixed-address mixed-causal metadata for FULL CUDA graph replay. Only
-        # block-diffusion models send per-request causal flags.
-        mixed_causal = vllm_config.diffusion_config is not None
+        # block-diffusion models and document-range segments send per-row flags.
+        mixed_causal = vllm_config.diffusion_config is not None or self.use_doc_segments
         self.variable_window_bounds_buf = {
             w: torch.zeros(
                 2, self.max_num_batched_tokens, dtype=torch.int32, device=self.device
@@ -1711,6 +1743,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     workspace_buffer=self._get_workspace_buffer(),
                     dcp_a2a=self.dcp_a2a,
                     use_trtllm_context=self.use_trtllm_dcp_prefill,
+                    paged_backend=self.attention_config.flashinfer_paged_backend,
                 )
             else:
                 if self.has_sinks and (
@@ -1866,6 +1899,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         causal = common_attn_metadata.causal
         dynamic_causal = isinstance(causal, torch.Tensor)
         assert not dynamic_causal or self.vllm_config.diffusion_config is not None
+        if self.use_doc_segments and (
+            segments := build_doc_range_segments(common_attn_metadata)
+        ):
+            # Even a single-query segment needs the TRTLLM context path.
+            common_attn_metadata, dynamic_causal = segments, True
+            num_reqs, causal = segments.num_reqs, segments.causal
         # Defensive: no mixed-causal model passes multimodal ranges yet.
         if (
             dynamic_causal
@@ -2594,6 +2633,21 @@ class FlashInferImpl(AttentionImpl):
         self.bmm2_scale: float | None = None
         self.o_sf_scale: float | None = None
 
+        # FlashInfer backend of the paged TRTLLM decode and prefill calls.
+        self._paged_backend = (
+            vllm_config.attention_config.flashinfer_paged_backend
+            if vllm_config is not None
+            else "trtllm-gen"
+        )
+        if (
+            self._paged_backend == "cake"
+            and not current_platform.is_device_capability_family(100)
+        ):
+            raise ValueError(
+                "--attention-backend CAKE needs an SM100-family GPU; FlashInfer's "
+                "Cake FMHA kernels replace only its trtllm-gen calls."
+            )
+
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers
         # the decode query over heads.
         self._multi_ctas_kv_counter_buffer: torch.Tensor | None = None
@@ -3151,10 +3205,12 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     kv_cache_sf=prefill_kv_block_scales,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    backend=self._paged_backend,
                 )
                 run_context(
                     variable_window_token_starts=variable_window_starts,
                     variable_window_token_ends=variable_window_ends,
+                    causal=attn_metadata.causal is not False,
                     out=out,
                 )
                 if token_causal is not None:
@@ -3386,7 +3442,7 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     out=out,
                     kv_layout=get_flashinfer_layout_string(kv_cache_layout),
-                    backend=attn_metadata.decode.kernel.value,
+                    backend=self._paged_backend,
                     q_len_per_req=q_len_per_req,
                     max_q_len=max_q_len,
                     cum_seq_lens_q=q_cu_seq_lens,
