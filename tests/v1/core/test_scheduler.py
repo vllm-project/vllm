@@ -40,7 +40,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
-from vllm.distributed.ec_transfer.ec_events import AllECCleared, ECRemoved, ECStored
+from vllm.distributed.ec_transfer.ec_events import AllECCleared, ECStored
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
     ExampleConnectorMetadata,
 )
@@ -7048,8 +7048,10 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
     )
 
 
-@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
-def test_kv_rejected_external_hit_preserves_encoder_cache(tmp_path, running):
+@pytest.mark.parametrize("case", ["waiting-kv", "running-kv", "full-prefill"])
+def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
+    running = case == "running-kv"
+    full_prefill = case == "full-prefill"
     ec_config = ECTransferConfig(
         ec_connector="ECExampleConnector",
         ec_role="ec_consumer",
@@ -7059,9 +7061,10 @@ def test_kv_rejected_external_hit_preserves_encoder_cache(tmp_path, running):
         model="llava-hf/llava-1.5-7b-hf",
         max_num_seqs=2,
         max_model_len=64,
-        max_num_batched_tokens=32,
+        max_num_batched_tokens=64 if full_prefill else 32,
+        enable_chunked_prefill=not full_prefill,
         long_prefill_token_threshold=16,
-        num_blocks=4 if running else 2,
+        num_blocks=2 if case == "waiting-kv" else 4,
         block_size=16,
         use_ec_connector=ec_config,
     )
@@ -7070,14 +7073,20 @@ def test_kv_rejected_external_hit_preserves_encoder_cache(tmp_path, running):
         manager = EncoderCacheManager(cache_size=2, enable_events=True)
         scheduler.encoder_cache_manager = manager
         image_offset = 16 if running else 0
+        mm_hashes = [["warm"], ["cold"], ["external"]]
+        mm_positions = [
+            [PlaceholderRange(offset=image_offset, length=1)] for _ in range(3)
+        ]
+        if full_prefill:
+            # KV has room, but a later cold input prevents full prefill.
+            mm_hashes[2].append("other-cold")
+            mm_positions[2].append(PlaceholderRange(offset=1, length=1))
         warm, cold, external = create_requests(
             num_requests=3,
             num_tokens=image_offset + 4,
             req_ids=["warm", "cold", "external"],
-            mm_hashes_list=[["warm"], ["cold"], ["external"]],
-            mm_positions=[
-                [PlaceholderRange(offset=image_offset, length=1)] for _ in range(3)
-            ],
+            mm_hashes_list=mm_hashes,
+            mm_positions=mm_positions,
         )
         manager.allocate(warm, 0)
         manager.free(warm)
@@ -10089,8 +10098,8 @@ def test_ec_store_events_published_with_the_step_that_creates_them():
     ]
 
 
-def test_ec_eviction_published_when_no_tokens_are_scheduled():
-    """A rejected request can evict a cached item without running a forward pass."""
+def test_ec_eviction_discarded_when_encoder_input_is_missing():
+    """Rejecting a request with missing input leaves the encoder cache intact."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         max_num_batched_tokens=1024,
@@ -10117,9 +10126,8 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     scheduler.add_request(missing)
     output = scheduler.schedule()
     assert output.total_num_scheduled_tokens == 0
-    assert output.free_encoder_mm_hashes == ["cached"]
+    assert output.free_encoder_mm_hashes == []
+    assert manager.get_cached_num_encoder_embeds(cached, 0) == manager.cache_size
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
-    assert [call.args[0].events for call in publisher.publish.call_args_list] == [
-        [ECRemoved(mm_hashes=["cached"], medium="GPU")]
-    ]
+    publisher.publish.assert_not_called()

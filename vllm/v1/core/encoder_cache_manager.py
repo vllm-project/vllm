@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -238,8 +239,8 @@ class EncoderCacheManager:
                 computed when this method is invoked.
             num_embeds_to_schedule: Number of encoder embeddings already scheduled to be
                 allocated with cache space when this method is invoked.
-            pending_evictions: If provided, record evictions here so the caller
-                can commit or roll them back after trying to allocate KV blocks.
+            pending_evictions: If provided by `plan_evictions`, stage evictions
+                without reporting them to the runner.
 
         Returns:
             True if there's enough capacity to hold the encoder output for this
@@ -267,33 +268,41 @@ class EncoderCacheManager:
             return False
 
         while num_embeds > self.num_free_slots:
-            mm_hash, num_free_embeds = self.freeable.popitem(last=False)
-            del self.cached[mm_hash]
-            del self.num_embeds_by_hash[mm_hash]
-            self.num_free_slots += num_free_embeds
-            if pending_evictions is None:
-                self._record_eviction(mm_hash)
-            else:
+            mm_hash = next(iter(self.freeable))
+            num_free_embeds = self._evict(mm_hash, report=pending_evictions is None)
+            if pending_evictions is not None:
                 pending_evictions.append((mm_hash, num_free_embeds))
         return True
 
-    def _record_eviction(self, mm_hash: str) -> None:
-        self.freed.append(mm_hash)
-        self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
+    def _evict(self, mm_hash: str, *, report: bool) -> int:
+        num_embeds = self.freeable.pop(mm_hash)
+        del self.cached[mm_hash]
+        del self.num_embeds_by_hash[mm_hash]
+        self.num_free_slots += num_embeds
+        if report:
+            self.freed.append(mm_hash)
+            self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
+        return num_embeds
+
+    @contextmanager
+    def plan_evictions(self) -> Iterator[list[tuple[str, int]]]:
+        """Temporarily hide eviction candidates during encoder input planning."""
+        evictions: list[tuple[str, int]] = []
+        try:
+            yield evictions
+        finally:
+            # Put the speculative victims back at the head in FIFO order.
+            for mm_hash, num_embeds in reversed(evictions):
+                self.freeable[mm_hash] = num_embeds
+                self.freeable.move_to_end(mm_hash, last=False)
+                self.cached[mm_hash] = set()
+                self.num_embeds_by_hash[mm_hash] = num_embeds
+                self.num_free_slots -= num_embeds
 
     def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
-        """Report speculative evictions to the runner."""
+        """Evict the planned entries when the encoder allocations are committed."""
         for mm_hash, _ in evictions:
-            self._record_eviction(mm_hash)
-
-    def rollback_evictions(self, evictions: list[tuple[str, int]]) -> None:
-        """Restore freeable entries and their original FIFO order."""
-        for mm_hash, num_embeds in reversed(evictions):
-            self.freeable[mm_hash] = num_embeds
-            self.freeable.move_to_end(mm_hash, last=False)
-            self.cached[mm_hash] = set()
-            self.num_embeds_by_hash[mm_hash] = num_embeds
-            self.num_free_slots -= num_embeds
+            self._evict(mm_hash, report=True)
 
     def allocate(self, request: Request, input_id: int) -> None:
         """Allocate cache space for a multimodal input's encoder output.
