@@ -18,6 +18,7 @@
 # limitations under the License.
 """Gemma 4 model implementation for vLLM."""
 
+import math
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import islice
@@ -29,7 +30,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -57,6 +58,7 @@ from vllm.model_executor.layers.fusion.gelu_nvfp4_gemm_cute_dsl import (
     is_fused_gate_up_gelu_nvfp4_supported,
 )
 from vllm.model_executor.layers.fusion.gemma4_qkv_fusion import (
+    _load_qkv_single_store_launcher,
     is_gemma4_qkv_fusion_supported,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -156,6 +158,140 @@ def _gemma4_layer_weights_mapper(config) -> WeightsMapper:
         },
         orig_to_new_stacked=stacked,
     )
+
+
+# K == V single store (VLLM_GEMMA4_K_EQ_V_SINGLE_STORE) on k_eq_v full-attention
+# layers: one FP8 row of head_dim + 2r bytes per KV head and token, written by
+# the fused QKV kernel. With r = rope_angles, R = the rotated dims (pairs d and
+# d + head_dim / 2 for d < r) and U = the others, V reads the row's first
+# head_dim bytes in P_V = R ++ U order and K its last head_dim bytes in
+# P_K = U ++ R order. Attention therefore takes q in P_K order and returns its
+# output in P_V order, which o_proj's input columns absorb at load.
+K_EQ_V_SINGLE_STORE_HEAD_DIM = 512
+K_EQ_V_SINGLE_STORE_ROPE_ANGLES = 64
+
+
+def k_eq_v_single_store_spans(
+    head_dim: int, rope_angles: int
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    """(P_V, P_K) of the K == V single store as contiguous [start, end) spans of
+    natural head dims."""
+    half = head_dim // 2
+    r = rope_angles
+    rotated = ((0, r), (half, half + r))
+    unrotated = ((r, half), (half + r, head_dim))
+    return rotated + unrotated, unrotated + rotated
+
+
+def permute_head_dims(
+    x: torch.Tensor, head_dim: int, spans: tuple[tuple[int, int], ...]
+) -> torch.Tensor:
+    """Reorder each head_dim-wide group of x's last dim by `spans`."""
+    heads = x.unflatten(-1, (-1, head_dim))
+    out = torch.cat([heads[..., start:end] for start, end in spans], dim=-1)
+    return out.flatten(-2)
+
+
+def check_k_eq_v_single_store_layout() -> None:
+    """The 640-byte row only saves memory when blocks pack layers of different
+    page sizes (BLHNC); LBHNC pads it back to the sliding layers' page."""
+    if envs.VLLM_KV_CACHE_LAYOUT != "BLHNC":
+        raise ValueError(
+            "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=1 needs VLLM_KV_CACHE_LAYOUT=BLHNC, "
+            f"got {envs.VLLM_KV_CACHE_LAYOUT}."
+        )
+
+
+def permute_o_proj_inputs_on_load(
+    o_proj: RowParallelLinear, head_dim: int, rope_angles: int
+) -> None:
+    """Load o_proj with its input columns in P_V order per head, so it takes
+    the attention output of a K == V single-store layer as is.
+
+    Permutes the checkpoint tensor before TP sharding and quantization
+    processing; each TP rank holds whole heads. Only weights whose scales do
+    not vary along the input dim are supported.
+    """
+    p_v, _ = k_eq_v_single_store_spans(head_dim, rope_angles)
+    prefix = o_proj.prefix
+    weight = o_proj.weight
+    load = weight.weight_loader
+    if getattr(getattr(o_proj, "quant_method", None), "uses_meta_device", False) or (
+        getattr(load, "__name__", None) == "online_process_loader"
+    ):
+        raise NotImplementedError(
+            f"{prefix}: online quantization is not supported with "
+            "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE."
+        )
+    for name, param in o_proj.named_parameters():
+        if name != "weight" and getattr(param, "input_dim", None) is not None:
+            raise NotImplementedError(
+                f"{prefix}.{name} varies along the input dim; the K == V "
+                "single store permutes o_proj's input columns only."
+            )
+    if getattr(weight, "packed_dim", None) is not None:
+        raise NotImplementedError(
+            f"{prefix}.weight is packed; the K == V single store "
+            "permutes unpacked input columns only."
+        )
+    input_size = o_proj.input_size
+    if input_size % head_dim or o_proj.input_size_per_partition % head_dim:
+        raise ValueError(
+            f"{prefix}: input size {input_size} is not whole heads of "
+            f"{head_dim} on every TP rank."
+        )
+
+    def load_permuted(param, loaded_weight: torch.Tensor, *args, **kwargs):
+        if loaded_weight.shape[-1] != input_size:
+            raise ValueError(
+                f"{prefix}.weight: expected {input_size} input columns, "
+                f"got {tuple(loaded_weight.shape)}."
+            )
+        if loaded_weight.element_size() == 1 and loaded_weight.is_floating_point():
+            permuted = permute_head_dims(
+                loaded_weight.view(torch.uint8), head_dim, p_v
+            ).view(loaded_weight.dtype)
+        else:
+            permuted = permute_head_dims(loaded_weight, head_dim, p_v)
+        return load(param, permuted, *args, **kwargs)
+
+    weight.weight_loader = load_permuted
+
+
+def fold_k_norm_into_k_scale(
+    attn: Attention, k_norm_weight: torch.Tensor, dummy_weights: bool
+) -> float:
+    """Set a K == V single-store layer's k_scale to its k_norm weight g, which
+    the row stores unapplied; returns g. g must be one finite value for every
+    dim."""
+    w = k_norm_weight.data
+    if dummy_weights:
+        # Random dummy weights: give k_norm one value so the layer is consistent.
+        w.fill_(w.float().mean().item())
+    g = float(w.reshape(-1)[0].item())
+    if not math.isfinite(g) or not torch.equal(w, torch.full_like(w, g)):
+        raise ValueError(
+            f"{attn.layer_name}: the K == V single store needs a finite k_norm "
+            "weight with one value for every dim (it becomes the layer's "
+            f"k_scale); this checkpoint's ranges from {w.min().item()} to "
+            f"{w.max().item()}."
+        )
+    prev_folded_g = getattr(attn, "_k_eq_v_folded_g", None)
+    allowed_k = (1.0, g) if prev_folded_g is None else (1.0, g, prev_folded_g)
+    if attn._v_scale_float != 1.0 or attn._k_scale_float not in allowed_k:
+        raise ValueError(
+            f"{attn.layer_name}: the K == V single store writes K and V at scale "
+            f"1.0, but the checkpoint sets k_scale={attn._k_scale_float} and "
+            f"v_scale={attn._v_scale_float}."
+        )
+    attn._k_scale.fill_(g)
+    attn._k_scale_float = g
+    attn._k_scale_cpu.fill_(g)
+    attn._k_eq_v_folded_g = g
+    impl = getattr(attn, "impl", None)
+    if impl is not None and hasattr(impl, "bmm1_scale"):
+        impl.bmm1_scale = None
+    return g
 
 
 @triton.jit
@@ -663,6 +799,54 @@ class Gemma4Attention(nn.Module):
             and getattr(self.attn.impl, "supports_quant_query_input", False)
         )
         self._encoded_attn_layer_name = _encode_layer_name(self.attn.layer_name)
+        self.k_eq_v_single_store = (
+            envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE and not self.is_sliding
+        )
+        if self.k_eq_v_single_store:
+            self._init_k_eq_v_single_store(prefix)
+
+    def _init_k_eq_v_single_store(self, prefix: str) -> None:
+        check_k_eq_v_single_store_layout()
+        vllm_config = get_current_vllm_config()
+        load_format = str(vllm_config.load_config.load_format)
+        missing = []
+        if self.is_kv_shared_layer or not self.is_k_eq_v:
+            missing.append("an attention_k_eq_v layer with num_kv_heads >= TP size")
+        if self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM:
+            missing.append(f"head_dim {K_EQ_V_SINGLE_STORE_HEAD_DIM}")
+        if self._rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES:
+            missing.append(f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims")
+        if self.attn.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+            missing.append("an FP8 E4M3 KV cache")
+        if self.attn.attn_backend.get_name() != "FLASHINFER":
+            missing.append("the FlashInfer attention backend")
+        if not self._use_fused_qkv:
+            missing.append("the fused QKV kernel (SM100 with nvcc)")
+        if not self._q_out_fp8:
+            missing.append("FP8 query quantization with TRTLLM FlashInfer")
+        if vllm_config.parallel_config.decode_context_parallel_size != 1:
+            missing.append("decode_context_parallel_size == 1")
+        if vllm_config.lora_config is not None:
+            missing.append("LoRA disabled")
+        if load_format == "sharded_state":
+            missing.append("a load format other than sharded_state")
+        if missing:
+            raise ValueError(
+                f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs "
+                + ", ".join(missing)
+                + "."
+            )
+        _load_qkv_single_store_launcher()
+        self.attn.k_eq_v_row_bytes = self.head_dim + 2 * self._rope_angles
+        permute_o_proj_inputs_on_load(self.o_proj, self.head_dim, self._rope_angles)
+        self._k_eq_v_dummy_weights = load_format == "dummy"
+
+    def process_weights_after_loading(self) -> None:
+        if self.k_eq_v_single_store:
+            g = fold_k_norm_into_k_scale(
+                self.attn, self.k_norm.weight, self._k_eq_v_dummy_weights
+            )
+            logger.debug("%s: K == V single store, k_scale %s", self.attn.layer_name, g)
 
     def forward(
         self,
@@ -729,9 +913,16 @@ class Gemma4Attention(nn.Module):
                 self.is_k_eq_v,
                 self._q_out_fp8,
                 self.q_norm.variance_epsilon,
+                self.k_eq_v_single_store,
             )
             return q_out, None, None, kv_dep
 
+        if self.k_eq_v_single_store:
+            raise RuntimeError(
+                f"{self.attn.layer_name}: the K == V single store is written only "
+                "by the fused QKV kernel, which takes a contiguous BF16 qkv; got "
+                f"{qkv.dtype}, contiguous={qkv.is_contiguous()}."
+            )
         if self.is_k_eq_v:
             q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
             v = k

@@ -253,6 +253,11 @@ class Attention(nn.Module, AttentionLayerBase):
     3. Return the output tensor.
     """
 
+    k_eq_v_row_bytes: int | None = None
+    """Set by the model for a K == V single-store layer: bytes of the one FP8
+    row each KV head and token keeps, with V = row[:head_size] and
+    K = row[-head_size:]. None keeps separate K and V rows."""
+
     def __init__(
         self,
         num_heads: int,
@@ -711,6 +716,21 @@ class Attention(nn.Module, AttentionLayerBase):
                 page_size_padded=shared_page,
             )
         else:
+            state_content_bytes = None
+            if self.k_eq_v_row_bytes is not None:
+                if not (
+                    self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                    and self.kv_cache_torch_dtype.itemsize == 1
+                    and self.head_size == self.head_size_v
+                    and self.head_size < self.k_eq_v_row_bytes < 2 * self.head_size
+                ):
+                    raise ValueError(
+                        f"{self.layer_name}: a {self.k_eq_v_row_bytes}-byte K == V "
+                        "row needs an FP8 E4M3 KV cache and equal K and V head "
+                        f"sizes below it, got {self.kv_cache_dtype} and "
+                        f"{self.head_size}/{self.head_size_v}."
+                    )
+                state_content_bytes = self.k_eq_v_row_bytes
             return FullAttentionSpec(
                 block_size=block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -718,6 +738,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
+                state_content_bytes=state_content_bytes,
             )
 
 

@@ -2248,7 +2248,10 @@ class FlashInferImpl(AttentionImpl):
         return query
 
     def _get_kv_cache_views(
-        self, kv_cache: torch.Tensor, layout: KVCacheLayout
+        self,
+        kv_cache: torch.Tensor,
+        layout: KVCacheLayout,
+        k_eq_v_row_bytes: int | None = None,
     ) -> _KVCacheViews:
         views = self._kv_cache_views
         if views is not None and views.source is kv_cache and views.layout is layout:
@@ -2296,6 +2299,19 @@ class FlashInferImpl(AttentionImpl):
             )
             nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
                 kv_cache, self.num_kv_heads
+            )
+        elif k_eq_v_row_bytes is not None:
+            # K == V single store (Attention.k_eq_v_row_bytes): one row per KV
+            # head and token, V = row[:head_size] and K = row[-head_size:].
+            row = kv_cache_permute.shape[-1]
+            if row != k_eq_v_row_bytes or not self.head_size < row < 2 * self.head_size:
+                raise ValueError(
+                    f"Expected {k_eq_v_row_bytes}-byte K == V rows for head size "
+                    f"{self.head_size}, got {tuple(kv_cache_permute.shape)}."
+                )
+            kv_cache_tuple = (
+                kv_cache_permute[..., row - self.head_size :],
+                kv_cache_permute[..., : self.head_size],
             )
         else:
             k_cache, v_cache = kv_cache_permute.split(self.head_size, dim=-1)
@@ -2434,7 +2450,11 @@ class FlashInferImpl(AttentionImpl):
         # performance to make sure it does not introduce any overhead.
 
         num_actual_tokens = attn_metadata.num_actual_tokens
-        kv_views = self._get_kv_cache_views(kv_cache, attn_metadata.kv_cache_layout)
+        kv_views = self._get_kv_cache_views(
+            kv_cache,
+            attn_metadata.kv_cache_layout,
+            getattr(layer, "k_eq_v_row_bytes", None),
+        )
         kv_cache_permute = kv_views.permute
         kv_cache_tuple = kv_views.kv
         nvfp4_kv_data = kv_views.nvfp4_data
@@ -2474,6 +2494,10 @@ class FlashInferImpl(AttentionImpl):
             )
 
             if not prefill_use_trtllm:
+                if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+                    raise NotImplementedError(
+                        "K == V single-store layers require TRTLLM FlashInfer prefill."
+                    )
                 assert isinstance(attn_metadata.prefill, FIPrefill)
                 prefill_wrapper = attn_metadata.prefill.wrapper
                 assert prefill_wrapper is not None
@@ -2622,6 +2646,12 @@ class FlashInferImpl(AttentionImpl):
                         "KV cache inner dims (block_size, head_size) must be "
                         f"contiguous, got strides {kv_cache_permute.stride()}"
                     )
+                    if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+                        raise NotImplementedError(
+                            "The BF16-query prefill path dequantizes separate K "
+                            "and V rows; a K == V single-store layer needs an "
+                            "FP8 query."
+                        )
                     # fp8 uses (B, H, N, 2*hs); reshape to (B, 2, H, N, hs)
                     # for the dequant kernel — zero-copy view. The dequant
                     # kernel handles the interleaved K/V block stride.
@@ -2682,6 +2712,10 @@ class FlashInferImpl(AttentionImpl):
             )
 
             if not decode_with_flashinfer_trtllm_api:
+                if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+                    raise NotImplementedError(
+                        "K == V single-store layers require TRTLLM FlashInfer decode."
+                    )
                 assert isinstance(attn_metadata.decode, FIDecode)
                 decode_wrapper = attn_metadata.decode.wrapper
                 assert decode_wrapper is not None
@@ -2904,6 +2938,11 @@ class FlashInferImpl(AttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if getattr(layer, "k_eq_v_row_bytes", None) is not None:
+            raise NotImplementedError(
+                "A K == V single-store layer is written by the fused Gemma 4 QKV "
+                "kernel, not by do_kv_cache_update."
+            )
         if self.kv_sharing_target_layer_name is None:
             # Reshape the input keys and values and store them in the cache.
             # Skip this if sharing KV cache with an earlier attention layer.

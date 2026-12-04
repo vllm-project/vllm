@@ -11,6 +11,16 @@
 //
 // Also supports optional scratch K/V output (FP8 E4M3) for tree-tail tokens
 // in [tree_token_start, tree_token_end), matching the paged FP8 KV cache bit-for-bit.
+//
+// Single-store mode (k_eq_v layers, head_dim 512, launch_..._single_store_v1):
+// with r = rope_angles, R = {0..r-1, 256..256+r-1} the rotated dims and U the
+// other 512 - 2r, each KV head and token is one FP8 row of 512 + 2r bytes, all
+// at scale 1.0:
+//   [u[R] | u[U] | RoPE(u)[R]],  u = bf16(x * inv_rms)
+// V reads row[0:512] = u[P_V] with P_V = R ++ U, and K reads row[2r:512+2r] =
+// RoPE(u)[P_K] with P_K = U ++ R; the layer's k_norm weight, constant per
+// layer, is applied as the attention's k_scale instead. Q is stored in P_K
+// order so q.k is unchanged. Scratch K/V get the K and V views of that row.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -35,7 +45,8 @@ __device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float 
     return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
 }
 
-template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool COS_SIN_FP32>
+template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool COS_SIN_FP32,
+          bool SINGLE_STORE = false>
 __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
     const __nv_bfloat16* __restrict__ qkv_ptr,
     const int64_t* __restrict__ positions_ptr,
@@ -221,6 +232,43 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
         }
     };
 
+    // One lane's P contiguous values, stored at dst.
+    auto store_fp8_chunk = [&](uint8_t* dst, const float y[P], float inv_sc) {
+        if constexpr (P == 4) {
+            *reinterpret_cast<uint32_t*>(dst) =
+                pack_fp8x4(y[0] * inv_sc, y[1] * inv_sc, y[2] * inv_sc, y[3] * inv_sc);
+        } else {
+            *reinterpret_cast<uint2*>(dst) = make_uint2(
+                pack_fp8x4(y[0] * inv_sc, y[1] * inv_sc, y[2] * inv_sc, y[3] * inv_sc),
+                pack_fp8x4(y[4] * inv_sc, y[5] * inv_sc, y[6] * inv_sc, y[7] * inv_sc));
+        }
+    };
+
+    auto store_bf16_chunk = [&](__nv_bfloat16* dst, const float y[P]) {
+        uint32_t w[P / 2];
+#pragma unroll
+        for (int i = 0; i < P / 2; ++i) {
+            __nv_bfloat162 pr = __floats2bfloat162_rn(y[2 * i], y[2 * i + 1]);
+            w[i] = *reinterpret_cast<const uint32_t*>(&pr);
+        }
+        if constexpr (P == 4) {
+            *reinterpret_cast<uint2*>(dst) = make_uint2(w[0], w[1]);
+        } else {
+            *reinterpret_cast<uint4*>(dst) = make_uint4(w[0], w[1], w[2], w[3]);
+        }
+    };
+
+    // Single-store lanes: lane dims [c, c+P) and [HALF+c, HALF+c+P) are rotated
+    // when c < r. Positions of those two chunks in P_K (q, K view) and in the
+    // row (u). Every boundary is a multiple of P, so each chunk stays whole.
+    const bool rot_lane = col_base < rope_angles;
+    const int q0_pos = rot_lane ? HEAD_DIM - 2 * rope_angles + col_base
+                                : col_base - rope_angles;
+    const int q1_pos = rot_lane ? HEAD_DIM - rope_angles + col_base
+                                : HALF - 2 * rope_angles + col_base;
+    const int u0_byte = rot_lane ? col_base : rope_angles + col_base;
+    const int u1_byte = rot_lane ? rope_angles + col_base : HALF + col_base;
+
     // Case 1: Q head
     if (head_global < num_q_heads) {
         float w0[P], w1[P];
@@ -247,6 +295,19 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
             }
         }
         const int64_t q_off = (tok * num_q_heads + head_global) * HEAD_DIM;
+        if constexpr (SINGLE_STORE) {
+            if constexpr (Q_OUT_FP8) {
+                const float inv_q_scale = 1.0f / __ldg(q_scale_ptr);
+                uint8_t* q_dst = reinterpret_cast<uint8_t*>(q_out_ptr) + q_off;
+                store_fp8_chunk(q_dst + q0_pos, y0, inv_q_scale);
+                store_fp8_chunk(q_dst + q1_pos, y1, inv_q_scale);
+            } else {
+                __nv_bfloat16* q_dst = reinterpret_cast<__nv_bfloat16*>(q_out_ptr) + q_off;
+                store_bf16_chunk(q_dst + q0_pos, y0);
+                store_bf16_chunk(q_dst + q1_pos, y1);
+            }
+            return;
+        }
         if constexpr (Q_OUT_FP8) {
             const float inv_q_scale = 1.0f / __ldg(q_scale_ptr);
             store_fp8_halves(reinterpret_cast<uint8_t*>(q_out_ptr) + q_off, y0, y1, inv_q_scale);
@@ -282,6 +343,51 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
             v1[p] = x1[p] * inv_rms;
             v0_bf[p] = __bfloat162float(__float2bfloat16(v0[p]));
             v1_bf[p] = __bfloat162float(__float2bfloat16(v1[p]));
+        }
+
+        if constexpr (SINGLE_STORE) {
+            // RoPE(u) on the rotated lanes, with the same bf16 rounding as K.
+            float r0[P], r1[P];
+            if (rot_lane) {
+                int64_t pos = __ldg(positions_ptr + tok);
+                if (pos < 0) pos = 0;
+                float cos_v[P], sin_v[P];
+                load_cos_sin(pos, cos_v, sin_v);
+#pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    const float a = v0_bf[p];
+                    const float b = v1_bf[p];
+                    r0[p] = __bfloat162float(__float2bfloat16(a * cos_v[p] - b * sin_v[p]));
+                    r1[p] = __bfloat162float(__float2bfloat16(b * cos_v[p] + a * sin_v[p]));
+                }
+            }
+            if (write_cache) {
+                const int64_t block_idx = slot / block_size;
+                const int64_t block_off = slot - block_idx * block_size;
+                uint8_t* row = kv_cache_ptr + block_idx * kv_stride_block
+                             + static_cast<int64_t>(kv_head) * kv_stride_head
+                             + block_off * kv_stride_tok;
+                store_fp8_chunk(row + u0_byte, v0_bf, 1.0f);
+                store_fp8_chunk(row + u1_byte, v1_bf, 1.0f);
+                if (rot_lane) {
+                    store_fp8_chunk(row + HEAD_DIM + col_base, r0, 1.0f);
+                    store_fp8_chunk(row + HEAD_DIM + rope_angles + col_base, r1, 1.0f);
+                }
+            }
+            if (write_scratch) {
+                // V scratch = row[0:HEAD_DIM]; K scratch = row[2r:2r+HEAD_DIM].
+                const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
+                store_fp8_chunk(v_scratch_ptr + sc_off + u0_byte, v0_bf, 1.0f);
+                store_fp8_chunk(v_scratch_ptr + sc_off + u1_byte, v1_bf, 1.0f);
+                if (rot_lane) {
+                    store_fp8_chunk(k_scratch_ptr + sc_off + q0_pos, r0, 1.0f);
+                    store_fp8_chunk(k_scratch_ptr + sc_off + q1_pos, r1, 1.0f);
+                } else {
+                    store_fp8_chunk(k_scratch_ptr + sc_off + q0_pos, v0_bf, 1.0f);
+                    store_fp8_chunk(k_scratch_ptr + sc_off + q1_pos, v1_bf, 1.0f);
+                }
+            }
+            return;
         }
 
         // Compute K: multiply by k_norm_w + partial RoPE
@@ -381,7 +487,7 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
     }
 }
 
-template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8>
+template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool SINGLE_STORE = false>
 void dispatch_cs(
     const void* qkv_ptr,
     const int64_t* positions_ptr,
@@ -417,7 +523,7 @@ void dispatch_cs(
                     static_cast<unsigned int>(num_tokens),
                     1);
     if (cos_sin_is_fp32) {
-        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, true>
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, true, SINGLE_STORE>
             <<<grid, block, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
                 positions_ptr,
@@ -445,7 +551,7 @@ void dispatch_cs(
                 kv_stride_tok,
                 eps);
     } else {
-        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, false>
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, false, SINGLE_STORE>
             <<<grid, block, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
                 positions_ptr,
@@ -609,4 +715,73 @@ extern "C" int launch_gemma4_qkv_norm_rope_kv_scatter(
         return 0;
     }
     return -1;
+}
+
+// Single-store k_eq_v mode (see the header): same arguments as
+// launch_gemma4_qkv_norm_rope_kv_scatter, for head_dim 512 and k_eq_v layers
+// only. kv_cache rows are 512 + 2 * rope_angles bytes; k/v scales are not
+// applied (every byte is stored at scale 1.0). Returns -1 on unsupported
+// arguments.
+extern "C" int launch_gemma4_qkv_norm_rope_kv_single_store_v1(
+    const void* qkv_ptr,
+    const int64_t* positions_ptr,
+    const void* cos_sin_ptr,
+    int cos_sin_is_fp32,
+    const void* q_norm_w_ptr,
+    const void* k_norm_w_ptr,
+    const int64_t* slot_mapping_ptr,
+    const float* q_scale_ptr,
+    const float* k_scale_ptr,
+    const float* v_scale_ptr,
+    void* q_out_ptr,
+    void* kv_cache_ptr,
+    void* k_scratch_ptr,
+    void* v_scratch_ptr,
+    int64_t num_tokens,
+    int64_t num_slot_tokens,
+    int64_t tree_token_start,
+    int64_t tree_token_end,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rope_angles,
+    int k_eq_v,
+    int q_out_fp8,
+    int block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_head,
+    int64_t kv_stride_tok,
+    float eps,
+    void* stream_ptr) {
+    // Lane chunks are 8 dims wide (head_dim 512), so r must be a multiple of 8.
+    if (head_dim != 512 || !k_eq_v || rope_angles <= 0 || rope_angles >= 256
+        || rope_angles % 8 != 0) {
+        return -1;
+    }
+    if (num_tokens <= 0) {
+        return 0;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (q_out_fp8) {
+        dispatch_cs<512, true, true, true>(
+            qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+            q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+            q_scale_ptr, k_scale_ptr, v_scale_ptr,
+            q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+            num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+            num_q_heads, num_kv_heads,
+            rope_angles, block_size, kv_stride_block, kv_stride_head,
+            kv_stride_tok, eps, stream);
+    } else {
+        dispatch_cs<512, true, false, true>(
+            qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+            q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+            q_scale_ptr, k_scale_ptr, v_scale_ptr,
+            q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+            num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+            num_q_heads, num_kv_heads,
+            rope_angles, block_size, kv_stride_block, kv_stride_head,
+            kv_stride_tok, eps, stream);
+    }
+    return 0;
 }

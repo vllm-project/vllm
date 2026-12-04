@@ -24,6 +24,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
+_SINGLE_STORE_SYMBOL = "launch_gemma4_qkv_norm_rope_kv_single_store_v1"
+
 
 def _find_nvcc() -> str | None:
     nvcc = shutil.which("nvcc")
@@ -144,6 +146,29 @@ def _load_qkv_cuda_launcher():
     return fn
 
 
+@functools.lru_cache(maxsize=1)
+def _load_qkv_single_store_launcher():
+    """The k_eq_v single-store entry point (VLLM_GEMMA4_K_EQ_V_SINGLE_STORE),
+    from the same library and with the same arguments as the default one."""
+    base_fn = _load_qkv_cuda_launcher()
+    cap = current_platform.get_device_capability()
+    so_path = None if cap is None else _resolve_qkv_cuda_so(cap.major, cap.minor)
+    if base_fn is None or so_path is None:
+        raise RuntimeError(
+            "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE needs the fused Gemma 4 QKV kernel, "
+            "which is not available on this device."
+        )
+    fn = getattr(ctypes.CDLL(str(so_path)), _SINGLE_STORE_SYMBOL, None)
+    if fn is None:
+        raise RuntimeError(
+            f"{so_path} has no {_SINGLE_STORE_SYMBOL}; rebuild it from "
+            "gemma4_qkv_norm_rope_kv_scatter.cu."
+        )
+    fn.argtypes = base_fn.argtypes
+    fn.restype = ctypes.c_int
+    return fn
+
+
 def is_gemma4_qkv_fusion_supported(
     head_dim: int,
     kv_cache_dtype: str,
@@ -174,6 +199,7 @@ def _gemma4_qkv_norm_rope_kv_scatter(
     k_eq_v: bool,
     q_out_fp8: bool,
     eps: float,
+    k_eq_v_single_store: bool = False,
 ) -> torch.Tensor:
     resolved_name = _resolve_layer_name(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
@@ -183,7 +209,10 @@ def _gemma4_qkv_norm_rope_kv_scatter(
     if num_tokens == 0:
         return q_out.new_empty(0)
 
-    cuda_fn = _load_qkv_cuda_launcher()
+    if k_eq_v_single_store:
+        cuda_fn = _load_qkv_single_store_launcher()
+    else:
+        cuda_fn = _load_qkv_cuda_launcher()
     assert cuda_fn is not None
 
     k_scratch_ptr = 0
@@ -208,6 +237,13 @@ def _gemma4_qkv_norm_rope_kv_scatter(
         # LBHNC / HND per-layer view:
         # [num_blocks, num_kv_heads, block_size, 2 * head_dim]
         block_size = int(kv_cache.shape[2])
+        if k_eq_v_single_store:
+            row_bytes = head_dim + 2 * rope_angles
+            if kv_cache.shape[1] != num_kv_heads or kv_cache.shape[3] != row_bytes:
+                raise ValueError(
+                    "K == V single store needs [num_blocks, num_kv_heads, "
+                    f"block_size, {row_bytes}] rows, got {tuple(kv_cache.shape)}."
+                )
         s0, s1, s2 = (
             int(kv_cache.stride(0)),
             int(kv_cache.stride(1)),
@@ -266,6 +302,7 @@ def _gemma4_qkv_norm_rope_kv_scatter_fake(
     k_eq_v: bool,
     q_out_fp8: bool,
     eps: float,
+    k_eq_v_single_store: bool = False,
 ) -> torch.Tensor:
     return torch.empty(0, device=q_out.device, dtype=q_out.dtype)
 

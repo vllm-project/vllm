@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
     VLLM_GEMMA4_LAST_LAYER_SKIP: bool = False
     VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = False
+    VLLM_GEMMA4_K_EQ_V_SINGLE_STORE: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1579,6 +1580,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dev-mode worker method `set_draft_row_skip` switches it at runtime.
     "VLLM_GEMMA4_DRAFT_ROW_SKIP": lambda: bool(
         int(os.getenv("VLLM_GEMMA4_DRAFT_ROW_SKIP", "0"))
+    ),
+    # If set, Gemma 4's attention_k_eq_v full-attention layers store K and V as
+    # one 640-byte FP8 row per KV head and token instead of two 512-byte rows:
+    # [u_R | u_U | RoPE(u)_R], with R the 128 rotated dims, V = bytes 0..511
+    # and K = bytes 128..639 (K's k_norm scale goes to the layer's k_scale).
+    # Needs VLLM_KV_CACHE_LAYOUT=BLHNC, FlashInfer and the fused QKV kernel.
+    "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE": lambda: bool(
+        int(os.getenv("VLLM_GEMMA4_K_EQ_V_SINGLE_STORE", "0"))
     ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the

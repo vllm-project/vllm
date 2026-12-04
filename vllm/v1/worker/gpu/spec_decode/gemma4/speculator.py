@@ -468,6 +468,14 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             target_attn = self.vllm_config.compilation_config.static_forward_context[
                 target_layer_name
             ]
+            draft_row_bytes = getattr(attn, "k_eq_v_row_bytes", None)
+            target_row_bytes = getattr(target_attn, "k_eq_v_row_bytes", None)
+            if draft_row_bytes != target_row_bytes:
+                raise ValueError(
+                    f"Gemma4 MTP draft layer {draft_idx} has k_eq_v_row_bytes="
+                    f"{draft_row_bytes}, but target {target_layer_name} has "
+                    f"{target_row_bytes}."
+                )
             _copy_target_kv_scales(attn, target_attn)
 
             logger.info(

@@ -66,8 +66,8 @@ class Gemma4DSparkAttention(Gemma4MTPAttention):
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
             prefix=prefix,
+            is_kv_shared_layer=False,
         )
-        self.is_kv_shared_layer = False
         self.causal = _dflash_layer_causal(config, layer_idx)
         self.kv_size = self.num_kv_heads * self.head_dim
         attn_bias = getattr(config, "attention_bias", False)
