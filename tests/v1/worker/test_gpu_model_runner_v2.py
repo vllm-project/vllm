@@ -233,6 +233,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     runner.encoder_cache = None
     runner.pooling_runner = None
     runner.ec_connector = NO_OP_EC_CONNECTOR
+    runner.eplb = EPLBController(ParallelConfig(), torch.device("cpu"))
     monkeypatch.setattr(runner, "_dummy_run", dummy_run)
 
     runner.profile_run()
