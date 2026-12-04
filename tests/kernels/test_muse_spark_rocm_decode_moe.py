@@ -712,6 +712,162 @@ def test_decode_moe_with_replicas_matches_the_owners(
     assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
 
 
+def _prefill_split_tokens() -> list[int]:
+    from vllm.models.muse_spark.amd.expert_replicas import PREFILL_SPLIT_MIN_TOKENS
+
+    return [PREFILL_SPLIT_MIN_TOKENS, 2 * PREFILL_SPLIT_MIN_TOKENS]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires a ROCm GPU")
+@pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
+@pytest.mark.parametrize("num_tokens", _prefill_split_tokens())
+@pytest.mark.parametrize("routing", ["random", "skewed"])
+@torch.inference_mode()
+def test_prefill_replica_split_computes_every_route_once(
+    ranks: int, replicas: int, num_tokens: int, routing: str
+) -> None:
+    """Every rank renumbers the step's routes identically; each route is held
+    by exactly one rank (its owner, or a planned copy of its expert in the
+    planned slot); the busiest rank's route count is no higher than with owners
+    only; and skewed routing moves routes to copies and lowers it."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+    from vllm.models.muse_spark.amd.ops.prefill_replicas import split_routes
+
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    load = _expert_load(ranks)
+    plan = er.plan_layer(load, ranks, replicas)
+    storage = torch.empty((local + replicas, 1), dtype=torch.uint8, device=device)
+    layers = [
+        er.layer_replicas(plan, r, ranks, NUM_EXPERTS, replicas, (storage,) * 4)
+        for r in range(ranks)
+    ]
+    topk_ids = _skewed_routes(num_tokens, load, routing == "skewed", device)
+    split = [split_routes(layer.split, topk_ids) for layer in layers]
+    for other in split[1:]:
+        assert torch.equal(other, split[0])
+    phys = split[0].long()
+    held = torch.stack([layer.mask[phys] for layer in layers])
+    assert bool((held.sum(0) == 1).all()), "a route has no holder or several"
+    # The logical expert of every physical id (-1: unused slot).
+    logical = torch.full(
+        (NUM_EXPERTS + ranks * replicas,), -1, dtype=torch.long, device=device
+    )
+    logical[:NUM_EXPERTS] = torch.arange(NUM_EXPERTS, device=device)
+    for e, c, s in plan:
+        logical[NUM_EXPERTS + c * replicas + s] = e
+    assert torch.equal(logical[phys], topk_ids.long())
+    holder = held.int().argmax(0).cpu().numpy().ravel()
+    before = np.bincount(topk_ids.cpu().numpy().ravel() // local, minlength=ranks)
+    after = np.bincount(holder, minlength=ranks)
+    assert after.max() <= before.max()
+    if routing == "skewed":
+        assert bool((phys >= NUM_EXPERTS).any()), "no route went to a copy"
+        assert after.max() < before.max()
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
+@pytest.mark.parametrize("stages", ["native", "declined"])
+@torch.inference_mode()
+def test_prefill_replica_split_matches_the_owners(
+    rocm_aiter_moe, monkeypatch, ranks: int, replicas: int, stages: str
+) -> None:
+    """Pre-quantized prefill rows through the experts and their finalize: the
+    ranks' outputs with the routes split as the layer decides
+    (`prequant_split_replicas`) sum to the owners-only sum, also when the
+    native-routes stages decline the call and the experts fall back to the
+    owners."""
+    from aiter.ops.quant import per_1x32_f4_quant_hip
+
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        make_mxfp4_moe_quant_config,
+    )
+    from vllm.models.muse_spark.amd import decode_moe
+    from vllm.models.muse_spark.amd import expert_replicas as er
+    from vllm.models.muse_spark.amd.ops.prefill_replicas import split_routes
+
+    num_tokens = _prefill_split_tokens()[0]
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    if decode_moe._stage_kernels(num_tokens, TOP_K, local, HIDDEN, HIDDEN) is None:
+        pytest.skip("AITER lacks the native-routes stages for this shape")
+    if stages == "declined":
+        monkeypatch.setattr(decode_moe, "_stage_kernels", lambda *args: None)
+    experts = _random_mxfp4_experts(device)
+    load = _expert_load(ranks)
+    plan = er.plan_layer(load, ranks, replicas)
+    topk_ids = _skewed_routes(num_tokens, load, True, device)
+    topk_weights = torch.softmax(torch.randn(num_tokens, TOP_K, device=device), -1)
+    rows = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    a1, a1_scale = per_1x32_f4_quant_hip(rows, shuffle=False)
+    config = _moe_config(
+        parallel_config=_parallel_config(ep_size=ranks),
+        num_experts=NUM_EXPERTS,
+        top_k=TOP_K,
+        hidden_size=HIDDEN,
+        intermediate_size=HIDDEN,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+
+    def rank_output(own, mask, ids, layer) -> torch.Tensor:
+        w13, w2, s13, s2 = own
+        base_config = make_mxfp4_moe_quant_config(
+            mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4, w1_scale=s13, w2_scale=s2
+        )
+        assert base_config is not None
+        quant_config = MuseSparkQuarkOCPMXMoEQuantConfig(
+            **vars(base_config), post_expert_norm_fn=_rms_norm
+        )
+        moe_experts = MuseSparkAiterMxfp4Experts(config, quant_config)
+        route_buffer, launch = _route_launcher(
+            moe_experts,
+            rows,
+            w13,
+            w2,
+            topk_weights,
+            ids,
+            intermediate_size=HIDDEN,
+            num_experts=NUM_EXPERTS,
+            num_local_experts=local,
+            expert_map=mask,
+        )
+        usp.attach_prequant(rows, a1, a1_scale, layer)
+        launch()
+        assert usp.take_prequant(rows) is None, "the experts did not take the rows"
+        out = torch.empty_like(rows)
+        return (
+            moe_experts.finalize_weight_and_reduce_impl()
+            .apply(out, route_buffer, topk_weights, ids, False)
+            .float()
+        )
+
+    owners = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device=device)
+    with_split = torch.zeros_like(owners)
+    moved = 0
+    for r in range(ranks):
+        layer, own = _rank_replicas(experts, plan, r, ranks, replicas)
+        mask = torch.zeros(NUM_EXPERTS + 1, dtype=torch.int32, device=device)
+        mask[r * local : (r + 1) * local] = 1
+        owners += rank_output(own, mask, topk_ids, None)
+        split = decode_moe.prequant_split_replicas(
+            layer, num_tokens, TOP_K, own[0], HIDDEN, mask
+        )
+        ids = topk_ids if split is None else split_routes(split.split, topk_ids)
+        with_split += rank_output(own, mask, ids, split)
+        if split is not None:
+            moved += int((split.local_index[ids.long()] >= local).sum())
+    # Not vacuous: the routing is skewed toward the replicated experts.
+    assert (moved > 0) == (stages == "native")
+    assert torch.isfinite(with_split).all()
+    rel = (with_split - owners).norm() / owners.norm().clamp_min(1e-30)
+    assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
+
+
 def _replica_vllm_config(num_replicas: int, profile: str | None, **overrides):
     from vllm.config import ExpertReplicaConfig
 
