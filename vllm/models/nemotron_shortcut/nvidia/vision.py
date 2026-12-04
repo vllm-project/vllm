@@ -557,22 +557,20 @@ def video_prompt_token_ids(
 
 
 @lru_cache(maxsize=8)
-def _markers_are_single_tokens(processor: ProcessorMixin) -> bool:
-    """Whether the tokenizer keeps the image markers as single tokens in every
-    pair of adjacent markers in a grid: image-image, image-break, break-image
-    and image-end."""
-    image, image_break, image_end = (
-        processor.image_token,
-        processor.image_break_token,
-        processor.image_end_token,
+def _markers_are_added_tokens(processor: ProcessorMixin) -> bool:
+    """Whether the image markers are added tokens with the processor's IDs.
+
+    The tokenizer splits added tokens out before its model runs, so a marker
+    always encodes as its own ID, whatever its neighbors."""
+    added = processor.tokenizer.get_added_vocab()
+    return all(
+        added.get(token) == token_id
+        for token, token_id in (
+            (processor.image_token, processor.image_token_id),
+            (processor.image_break_token, processor.image_break_token_id),
+            (processor.image_end_token, processor.image_end_token_id),
+        )
     )
-    probe = image + image + image_break + image + image_end
-    expected = [processor.image_token_id] * 2 + [
-        processor.image_break_token_id,
-        processor.image_token_id,
-        processor.image_end_token_id,
-    ]
-    return processor.tokenizer.encode(probe, add_special_tokens=False) == expected
 
 
 def image_grid_token_ids(
@@ -581,15 +579,12 @@ def image_grid_token_ids(
     """Token IDs of `processor.replace_image_token` for one image, without
     building and tokenizing its text: one image token per merged patch, an
     image break after each row, and an image end in place of the last break."""
-    if not _markers_are_single_tokens(processor):
-        # The tokenizer does not keep the markers as single tokens: tokenize the text.
+    if not _markers_are_added_tokens(processor):
         text = processor.replace_image_token({"image_sizes": [(height, width)]}, 0)
         return processor.tokenizer.encode(text, add_special_tokens=False)
     multiple = processor.patch_size * processor.spatial_merge_size
-    cols = width // multiple
-    tokens = ([processor.image_token_id] * cols + [processor.image_break_token_id]) * (
-        height // multiple
-    )
+    row = [processor.image_token_id] * (width // multiple)
+    tokens = (row + [processor.image_break_token_id]) * (height // multiple)
     tokens[-1] = processor.image_end_token_id
     return tokens
 
