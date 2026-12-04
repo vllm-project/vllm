@@ -1158,6 +1158,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         self.softmax_scale = scale
         if self.kv_per_tensor:
             self.supports_quant_query_input = True
+        # SP ShardQ hooks for the shared MLA layers. Only this impl has the
+        # attribute, so no other backend enters them.
+        self.sp_shardq = sp_shardq if envs.VLLM_K3_SP_SHARDQ else None
         if self.dcp_world_size > 1 and (
             (self.kv_cache_dtype != "fp8_ds_mla" and not self.kv_per_tensor)
             or sinks is not None
