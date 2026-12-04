@@ -991,9 +991,17 @@ def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
         destination addresses and sizes in bytes.
 
     """
-    shape, strides = list(blocks.shape[1:]), list(blocks.stride()[1:])
+    # Walk the dims in memory order so that a view whose dims are permuted
+    # against memory (e.g. [H, N, C] over an LBNHC page) still merges into
+    # whole pages. The set of copied bytes does not depend on the order.
+    dims = sorted(
+        (dim for dim in zip(blocks.shape[1:], blocks.stride()[1:]) if dim[0] != 1),
+        key=lambda dim: dim[1],
+        reverse=True,
+    )
+    shape, strides = [size for size, _ in dims], [stride for _, stride in dims]
     run_len = 1
-    while shape and (shape[-1] == 1 or strides[-1] == run_len):
+    while shape and strides[-1] == run_len:
         run_len *= shape.pop()
         strides.pop()
     offsets = np.zeros(1, dtype=np.int64)
