@@ -155,15 +155,15 @@ _PER_HEAD_KEYS = (
     "n_mamba_heads",
     "mamba_d_state",
     "ssm_state_size",
+    "state_size",
     "use_head_wise_attn_gate",
     "gating",
 )
 
 
 def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
-    """Whether every `*intermediate_size`, the attention and GDN widths split into
-    whole 128 blocks per TP shard, which the block FP8 checkpoint methods need.
-    Absent widths are skipped; unreadable ones (not ints or int lists) do not fit."""
+    """Whether the config's MLP, attention and GDN widths split into whole 128
+    blocks per TP shard (block FP8 checkpoint methods); unreadable ones do not."""
     get = partial(getattr, hf_config)
     try:
         heads, kv_heads = get("num_attention_heads", 0), get("num_key_value_heads", 0)
@@ -173,13 +173,13 @@ def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
         # GDN merges per-head b/a projections (linear_num_value_heads wide)
         gdn = get("linear_num_value_heads", 0)
         widths = [*mlp, heads * head_dim, kv_heads * head_dim, gdn]
-        if tp_size > 1 and any(hasattr(hf_config, k) for k in _PER_HEAD_KEYS):
+        if tp_size > 1 and any(getattr(hf_config, k, None) for k in _PER_HEAD_KEYS):
             return False  # mamba in_proj and per-head gates shard to heads / tp
         if (get("q_lora_rank", None) or 0) % 128:  # MLA's fused q/kv-a, not split
             return False
         flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
         return all(w % (128 * tp_size) == 0 for w in flat if w)
-    except (AttributeError, TypeError, ValueError):
+    except Exception:  # remote-code configs may raise anything
         return False
 
 

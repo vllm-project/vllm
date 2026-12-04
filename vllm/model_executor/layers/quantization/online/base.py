@@ -501,10 +501,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
         )
 
     def _quantizes_on_load(self) -> bool:
-        """Under `VLLM_RELOAD_MODE=auto`, whether this model's online layers
-        take checkpoint methods that quantize on load (direct reload). Decided
-        for the whole model from the config: layerwise reload cannot run
-        those loaders."""
+        """Under `auto`, whether this model's online layers take checkpoint
+        methods that quantize on load; decided per model from the config."""
         from vllm.config import get_current_vllm_config_or_none
         from vllm.model_executor.model_loader.reload.direct import (
             direct_reload_enabled,
