@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from enum import IntEnum
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -606,6 +607,23 @@ def rocm_aiter_relu2_mxfp4_routes(
 
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
+    # Optionally execute the split ReLU² experts and their route finalizer together.
+    fused_relu2_post_gemm2: (
+        Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+            bool,
+        ]
+        | None
+    ) = None
 
     @staticmethod
     def prepare_fp8_weights(
@@ -747,10 +765,22 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         if hooked and self._splits_relu2_routes(
             hidden_states, activation, a1q_scale, num_local_tokens
         ):
-            logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
             w1_scale = self.quant_config.w1_scale
             w2_scale = self.quant_config.w2_scale
             assert w1_scale is not None and w2_scale is not None
+            fused = self.fused_relu2_post_gemm2
+            if fused is not None and fused(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+            ):
+                return
+            logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
             routes = rocm_aiter_relu2_mxfp4_routes(
                 hidden_states,
                 w1,

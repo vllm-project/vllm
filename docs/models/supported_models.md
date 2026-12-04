@@ -530,6 +530,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
     For DP8+EP8, replace `--tensor-parallel-size 8` with `--data-parallel-size 8` and keep `--enable-expert-parallel`. Both layouts use the same AITER expert backend.
 
+    ROCm builds that include the Ergo FlyDSL kernel from `amd-kernels` use it for compatible calls with up to 1,024 input rows per rank. The kernel quantizes BF16 inputs to MXFP8 and fuses expert-output RMSNorm with the expert computation. Other calls use the staged AITER experts.
+
 !!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
