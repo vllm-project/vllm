@@ -134,9 +134,7 @@ def test_stage_kernel_token_counts_cover_every_call_size(
 
 
 def _assert_close_to_per_route(actual: torch.Tensor, per_route: torch.Tensor) -> None:
-    """The per-route path may take other AITER kernels for its repeated rows, e.g.
-    a fused-quant stage 1 whose MXFP4 requantization rounds blocks differently;
-    wrong routes or weights would be off by far more."""
+    """Allow for rounding discrepancies"""
     error = (actual.float() - per_route.float()).norm()
     assert error <= 5e-2 * per_route.float().norm()
 
