@@ -146,18 +146,36 @@ def select_new(items, last_number, max_items):
     return fresh[:max_items], max(0, len(fresh) - max_items)
 
 
-def task_data(item):
-    """Titre en tête (c'est lui qui classe), corps borné ensuite."""
+STRICT_INSTR = ("Consigne : ligne_cle doit être une phrase recopiée du CORPS du ticket, "
+                "jamais la ligne de titre ni le titre lui-même.")
+MIN_BODY_FOR_PROOF = 40
+
+
+def body_text(item):
+    return re.sub(r"\s+", " ", (item.get("body") or "").strip())
+
+
+def task_data(item, strict=False):
+    """Titre en tête (c'est lui qui classe), corps borné ensuite.
+
+    `strict` place une consigne AVANT le texte. Mesuré le 04/12 sur 18 tickets
+    réels (A/B appairé, 3 bras, `X-Voltron-Probe: 1`) : preuve prise dans le corps
+    11/18 sans consigne, **17/18** consigne en tête, 15/18 consigne en pied. La
+    consigne en tête déplace la classe sur 3 des 18 tickets — d'où son usage en
+    reprise ciblée (uniquement quand la preuve initiale n'est que le titre), et
+    jamais comme forme par défaut.
+    """
     title = (item.get("title") or "").strip()
-    body = re.sub(r"\s+", " ", (item.get("body") or "").strip())[:BODY_CHARS]
+    body = body_text(item)[:BODY_CHARS]
     kind = "PR" if item.get("is_pr") else "issue"
-    return "%s #%s : %s\n%s" % (kind, item.get("number"), title, body)
+    data = "%s #%s : %s\n%s" % (kind, item.get("number"), title, body)
+    return STRICT_INSTR + "\n" + data if strict else data
 
 
-def payload_for(item):
+def payload_for(item, strict=False):
     return {
         "type": "classify",
-        "data": task_data(item),
+        "data": task_data(item, strict=strict),
         "classes": CLASSES,
         "class_definitions": CLASS_DEFINITIONS,
     }
@@ -201,7 +219,8 @@ def proof_quality(ligne, item):
     title = re.sub(r"\s+", " ", (item.get("title") or "").strip())
     # écho de la ligne de titre, ou du titre seul recopié sans son préfixe
     if lg in re.sub(r"\s+", " ", header_line(item)) or (title and title in lg):
-        return "titre"
+        # sans corps il n'y a rien d'autre à recopier : ce n'est pas une faiblesse du modèle
+        return "titre" if len(body_text(item)) >= MIN_BODY_FOR_PROOF else "vide"
     return "corps"
 
 
@@ -211,6 +230,9 @@ def render_markdown(records, meta):
     unrelated = [r for r in records if r["classe"] == "unrelated"]
     failed = [r for r in records if not r["classe"]]
     weak = [r for r in relevant if r.get("preuve") == "titre"]
+    empty = [r for r in relevant if r.get("preuve") == "vide"]
+    MARKS = {"titre": " ⟨preuve = titre, à confirmer⟩",
+             "vide": " ⟨corps vide : le titre est la seule preuve possible⟩"}
     lines = ["### Veille amont vLLM — %d ticket(s) classé(s), %d retenu(s) pour notre pile"
              % (len(records), len(relevant))]
     if relevant:
@@ -223,7 +245,7 @@ def render_markdown(records, meta):
             lines.append("")
             lines.append("**%s** (%d)" % (cls, len(by[cls])))
             for r in by[cls]:
-                mark = " ⟨preuve = titre, à confirmer⟩" if r.get("preuve") == "titre" else ""
+                mark = MARKS.get(r.get("preuve"), "")
                 lines.append("- %s#%d %s — preuve : « %s »%s"
                              % ("PR" if r["is_pr"] else "issue", r["number"],
                                 r["title"][:110], r["ligne"][:110], mark))
@@ -232,18 +254,27 @@ def render_markdown(records, meta):
                  "**et** preuve recopiée mot pour mot depuis le texte ; justesse non mesurée "
                  "(liste de candidats, pas un verdict)." % (len(unrelated), len(failed)))
     if weak:
-        lines.append("Preuves faibles : **%d sur %d** ne recopient que la ligne de titre — le "
-                     "gate les accepte, elles ne prouvent rien du corps." % (len(weak), len(relevant)))
+        lines.append("Preuves faibles : **%d sur %d** ne recopient que la ligne de titre même "
+                     "après reprise — le gate les accepte, elles ne prouvent rien du corps."
+                     % (len(weak), len(relevant)))
+    if empty:
+        lines.append("Corps vide : **%d sur %d** — rien d'autre à recopier que le titre."
+                     % (len(empty), len(relevant)))
+    redone = sum(1 for r in records if r.get("reprise"))
+    if redone:
+        lines.append("Reprises (consigne en tête, sur preuve faible uniquement) : **%d** — "
+                     "la classe peut avoir changé à la reprise." % redone)
     if failed:
         for r in failed[:5]:
             lines.append("- non classé : %s#%d — %s (%s)"
                          % ("PR" if r["is_pr"] else "issue", r["number"],
                             r["title"][:80], r["stage"]))
     lines.append("")
-    lines.append("_Service `voltron_upstream_watch` · appelant `%s` · passage %s · compteur "
-                 "d'adoption non touché (ce n'est pas une sonde, c'est du travail, compté "
-                 "sous son propre nom)._"
-                 % (CALLER, meta.get("run_at", "")))
+    lines.append("_Service `voltron_upstream_watch` · appelant `%s` · passage %s · %s_"
+                 % (CALLER, meta.get("run_at", ""),
+                    "PASSAGE DE VALIDATION, hors compteur d'adoption"
+                    if meta.get("probe") else
+                    "travail interne compté sous son propre nom, à part de l'adoption externe"))
     return "\n".join(lines)
 
 
@@ -261,6 +292,8 @@ def main(argv=None):
     ap.add_argument("--out-dir", default=OUT_DEFAULT)
     ap.add_argument("--max-items", type=int, default=MAX_ITEMS_DEFAULT)
     ap.add_argument("--dry-run", action="store_true", help="aucun appel moteur, aucune écriture")
+    ap.add_argument("--probe", action="store_true",
+                    help="passage de VALIDATION : en-tête X-Voltron-Probe, hors compteur")
     ap.add_argument("--render-only", action="store_true",
                     help="re-rend latest.md depuis digest.jsonl, sans gh ni moteur")
     ap.add_argument("--reset-bootstrap", action="store_true",
@@ -345,32 +378,57 @@ def main(argv=None):
 
     usage0 = usage_total(args.base, key)
     records, done_number = [], int(state.get("last_number", 0))
-    for it in selected:
-        status, raw, dt = http_json("POST", args.base + "/v1/task", payload_for(it),
-                                    {"X-Voltron-Caller": CALLER}, timeout=180, key=key)
+
+    def attempt(item, strict=False):
+        headers = {"X-Voltron-Caller": CALLER}
+        if args.probe:
+            headers["X-Voltron-Probe"] = "1"
+        status, raw, dt = http_json("POST", args.base + "/v1/task",
+                                    payload_for(item, strict=strict),
+                                    headers, timeout=180, key=key)
         try:
             resp = json.loads(raw)
         except Exception:
             resp = {"ok": False, "stage": "http-%d" % status, "detail": raw[:200]}
-        classe, ligne, stage, detail = parse_result(resp)
+        return parse_result(resp) + (round(dt, 2),)
+
+    for it in selected:
+        classe, ligne, stage, detail, dt_s = attempt(it)
         rec = {"number": int(it.get("number", 0)), "title": (it.get("title") or "")[:160],
                "is_pr": bool(it.get("is_pr")), "url": it.get("html_url", ""),
                "created_at": it.get("created_at", ""), "classe": classe,
                "ligne": ligne, "preuve": proof_quality(ligne, it),
-               "stage": stage, "detail": detail, "dt_s": round(dt, 2)}
+               "stage": stage, "detail": detail, "dt_s": dt_s}
+        # reprise ciblée : la première réponse n'a recopié que la ligne de titre, alors
+        # qu'un corps existe. Un seul essai, consigne en tête (mesuré +6/7 le 04/12).
+        if (classe and rec["preuve"] == "titre"
+                and len(body_text(it)) >= MIN_BODY_FOR_PROOF
+                and stage not in ("engine-down", "engine-error")):
+            c2, l2, s2, d2, dt2 = attempt(it, strict=True)
+            if c2 and proof_quality(l2, it) == "corps":
+                rec.update({"classe": c2, "ligne": l2, "stage": s2, "detail": d2,
+                            "preuve": "corps", "reprise": True, "dt_reprise": dt2,
+                            "classe_avant_reprise": classe})
+                line = "  ↳ reprise #%d : %s → preuve du corps (%.2fs)" % (
+                    rec["number"], c2, dt2)
+                print(line)
+            elif s2 in ("engine-down", "engine-error"):
+                rec["detail"] = "reprise impossible : %s" % s2
         records.append(rec)
         print("  %s#%-7d %-12s %5.2fs  %s" % ("PR" if rec["is_pr"] else "issue",
-                                              rec["number"], classe or "non-classé",
+                                              rec["number"], rec["classe"] or "non-classé",
                                               rec["dt_s"], rec["title"][:70]))
-        if stage in ("engine-down", "engine-error"):
+        if rec["stage"] in ("engine-down", "engine-error"):
             print("PANNE moteur (%s) — état laissé à #%d, le reste sera repris"
-                  % (stage, done_number))
+                  % (rec["stage"], done_number))
             break
         done_number = rec["number"]
 
     run_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     usage1 = usage_total(args.base, key)
-    meta = {"run_at": run_at, "caller": CALLER, "tasks_delta": (usage1 - usage0)
+    meta = {"run_at": run_at, "caller": CALLER,
+            "probe": bool(args.probe),
+            "tasks_delta": (usage1 - usage0)
             if None not in (usage0, usage1) else None}
     md = render_markdown(records, meta)
     if records:
@@ -384,8 +442,9 @@ def main(argv=None):
     write_atomic(state_path, json.dumps(state, indent=1, sort_keys=True))
 
     ok = sum(1 for r in records if r["classe"])
-    print("\ntraites=%d ok=%d non_classes=%d tasks_delta=%s"
-          % (len(records), ok, len(records) - ok, meta["tasks_delta"]))
+    print("\ntraites=%d ok=%d non_classes=%d reprises=%d tasks_delta=%s"
+          % (len(records), ok, len(records) - ok,
+             sum(1 for r in records if r.get("reprise")), meta["tasks_delta"]))
     print("latest=%s" % os.path.join(args.out_dir, "latest.md"))
     return 0
 

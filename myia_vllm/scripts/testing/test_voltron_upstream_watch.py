@@ -133,15 +133,26 @@ def test_render_with_nothing_relevant_still_says_so():
 
 def test_proof_quality_flags_a_title_echo():
     it = item(71826, title="Implement async repair execution behind the startup guard",
-              is_pr=True)
+              body="The repair worker runs behind a startup guard so no request observes a "
+                   "half-initialised engine.", is_pr=True)
     assert M.proof_quality("PR #71826 : Implement async repair execution behind the "
                            "startup guard", it) == "titre"
 
 
 def test_proof_quality_flags_a_bare_title_echo_too():
-    it = item(71827, title="Support disjoint regions in selective KV repair")
+    it = item(71827, title="Support disjoint regions in selective KV repair",
+              body="Two disjoint regions can be repaired in one pass without invalidating "
+                   "the other.")
     assert M.proof_quality("[Scheduler] Support disjoint regions in selective KV repair",
                            it) == "titre"
+
+
+def test_proof_quality_says_vide_when_the_body_is_empty():
+    # rien d'autre à recopier que le titre : ce n'est pas une faiblesse du modèle
+    it = item(71833, title="Withdrawn", body="", is_pr=True)
+    assert M.proof_quality("PR #71833 : Withdrawn", it) == "vide"
+    assert M.proof_quality("PR #71834 : [ROCm] Decide split-KV",
+                           item(71834, title="[ROCm] Decide split-KV", is_pr=True)) == "vide"
 
 
 def test_proof_quality_accepts_a_body_quote():
@@ -161,6 +172,112 @@ def test_render_counts_weak_proofs_instead_of_hiding_them():
     md = M.render_markdown([weak], {"run_at": "X"})
     assert "⟨preuve = titre, à confirmer⟩" in md
     assert "**1 sur 1** ne recopient que la ligne de titre" in md
+
+
+def test_render_marks_empty_body_proofs_separately_from_weak_ones():
+    empty = _rec(6, "kv-cache", ligne="")
+    empty["preuve"] = "vide"
+    md = M.render_markdown([empty], {"run_at": "X"})
+    assert "⟨corps vide : le titre est la seule preuve possible⟩" in md
+    assert "Corps vide : **1 sur 1**" in md
+    assert "Preuves faibles" not in md          # pas accusé à tort
+
+
+def test_render_announces_reprises_and_the_class_they_may_change():
+    r = _rec(7, "kv-cache", ligne="the scheduler now pins chunks during the step")
+    r["preuve"] = "corps"
+    r["reprise"] = True
+    r["classe_avant_reprise"] = "unrelated"
+    md = M.render_markdown([r], {"run_at": "X"})
+    assert "Reprises (consigne en tête, sur preuve faible uniquement) : **1**" in md
+    assert "la classe peut avoir changé à la reprise" in md
+
+
+# --- reprise ciblée sur preuve faible (A/B mesuré 04/12 : +6/7) -----------
+
+def test_task_data_strict_puts_the_instruction_first():
+    it = item(11, title="Crash on AWQ load", body="y" * 120, is_pr=True)
+    assert M.task_data(it, strict=True).startswith(M.STRICT_INSTR)
+    assert M.task_data(it, strict=False) == M.task_data(it)
+    assert M.STRICT_INSTR not in M.task_data(it)
+
+
+def test_strict_retry_is_kept_when_the_proof_moves_to_the_body():
+    calls = []
+    BODY = "the runtime compresses activations before the KV write each step"
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 1}), 0.0
+        calls.append(body["data"])
+        echo = "issue #11 : Crash on AWQ load" if len(calls) == 1 else BODY
+        return 200, json.dumps({"ok": True, "stage": "a",
+                                "answer": json.dumps({"classe": "wsl2",
+                                                      "ligne_cle": echo})}), 0.1
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body=BODY)]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
+        assert rc == 0
+        assert len(calls) == 2                       # première + reprise
+        assert calls[1].startswith(M.STRICT_INSTR)   # la reprise porte la consigne
+        assert not calls[0].startswith(M.STRICT_INSTR)
+        rec = json.loads(io.open(os.path.join(d, "digest.jsonl"), encoding="utf-8")
+                         .read().strip().split("\n")[0])
+        assert rec["preuve"] == "corps" and rec["reprise"] is True
+        assert rec["classe_avant_reprise"] == "wsl2"
+        assert rec["ligne"] == BODY
+
+
+def test_strict_retry_is_dropped_when_it_still_echoes_the_title():
+    calls = []
+    BODY = "the runtime compresses activations before the KV write each step"
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 1}), 0.0
+        calls.append(1)
+        return 200, json.dumps({"ok": True, "stage": "a",
+                                "answer": json.dumps(
+                                    {"classe": "wsl2",
+                                     "ligne_cle": "issue #11 : Crash on AWQ load"})}), 0.1
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body=BODY)]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
+        assert rc == 0
+        assert len(calls) == 2                       # la reprise a bien été tentée
+        rec = json.loads(io.open(os.path.join(d, "digest.jsonl"), encoding="utf-8")
+                         .read().strip().split("\n")[0])
+        assert rec["preuve"] == "titre" and "reprise" not in rec
+
+
+def test_no_retry_when_the_body_is_empty():
+    calls = []
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 1}), 0.0
+        calls.append(1)
+        return 200, json.dumps({"ok": True, "stage": "a",
+                                "answer": json.dumps(
+                                    {"classe": "wsl2",
+                                     "ligne_cle": "issue #11 : Crash"})}), 0.1
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda limit=100: [item(11, title="Crash on AWQ load", body="")]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env")])
+        assert rc == 0
+        assert len(calls) == 1                       # rien à recopier : pas de reprise
 
 
 # --- disque ---------------------------------------------------------------
@@ -246,6 +363,30 @@ def test_a_real_pass_counts_work_and_advances_the_cursor():
         assert "2 ticket(s) classé(s), 2 retenu(s)" in md
         lines = io.open(os.path.join(d, "digest.jsonl"), encoding="utf-8").read().strip().split("\n")
         assert len(lines) == 2
+
+
+def test_probe_flag_marks_validation_calls_out_of_the_counter():
+    calls = []
+
+    def fake_http(method, url, body=None, headers=None, timeout=120, key=""):
+        if url.endswith("/v1/usage"):
+            return 200, json.dumps({"tasks_total": 7}), 0.0
+        calls.append(headers)
+        return 200, json.dumps({"ok": True, "stage": "a",
+                                "answer": '{"classe": "wsl2", "ligne_cle": "WSL2"}'}), 0.1
+
+    with tempfile.TemporaryDirectory() as d:
+        io.open(os.path.join(d, "state.json"), "w", encoding="utf-8").write(
+            json.dumps({"last_number": 10}))
+        M.gh_items = lambda limit=100: [item(11, title="WSL2 UVA")]
+        M.http_json = fake_http
+        rc = M.main(["--out-dir", d, "--env-file", os.path.join(d, "absent.env"),
+                     "--probe"])
+        assert rc == 0
+        assert all(h.get("X-Voltron-Probe") == "1" for h in calls)   # hors compteur
+        assert all(h.get("X-Voltron-Caller") == M.CALLER for h in calls)
+        md = io.open(os.path.join(d, "latest.md"), encoding="utf-8").read()
+        assert "PASSAGE DE VALIDATION, hors compteur" in md
 
 
 def test_engine_down_stops_without_advancing_past_the_failure():
