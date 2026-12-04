@@ -411,12 +411,13 @@ def _target_replay_layers(monkeypatch, run, events):
 def _draft_forward(monkeypatch, run, events):
     from vllm.models.deepseek_v41.amd import dspark
 
-    monkeypatch.setattr(dspark, "mhc_post_torch", _logged(events, "mhc_post"))
     monkeypatch.setattr(
         dspark.DeepseekV4DecoderLayer, "_hc_collapse", lambda x, pre_mix: x
     )
+    layers = _layers(events, 1)
+    layers[-1].mhc_post = _logged(events, "mhc_post")
     model = SimpleNamespace(
-        layers=_layers(events, 1),
+        layers=layers,
         use_sequence_parallel=False,
         hc_mult=4,
         _mono_linked=True,
@@ -500,7 +501,10 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
     backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
-        mxfp4_backend=backend, process_weights_after_loading=lambda layer: None
+        mxfp4_backend=backend,
+        weight_dtype="mxfp4",
+        activation_key=None,
+        process_weights_after_loading=lambda layer: None,
     )
     ffn = SimpleNamespace(
         experts=SimpleNamespace(
@@ -688,6 +692,26 @@ def _other_backend():
     return layer
 
 
+def _fp8_experts():
+    """A Quark FP8 checkpoint, as `weight_dtype` names it on its MoE method."""
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.weight_dtype = "fp8"
+    return layer
+
+
+def _mxfp4_activation_experts():
+    """An MXFP4 checkpoint that asks for MXFP4 activations."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+    )
+
+    layer = _decoder_layer()
+    qm = layer.ffn.experts.routed_experts.quant_method
+    qm.activation_key = kMxfp4Dynamic
+    return layer
+
+
 @pytest.mark.parametrize(
     "case, match",
     [
@@ -697,13 +721,30 @@ def _other_backend():
         (dict(a4w4=True), "A8W4"),
         (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
         (dict(cus=128), "256 compute units"),
+        (
+            dict(cdna=3, layer=_fp8_experts),
+            "MXFP4 routed experts, not 'fp8'",
+        ),
+        (
+            dict(cdna=3, layer=_mxfp4_activation_experts),
+            "needs an MXFP8 MoE activation",
+        ),
     ],
-    ids=["expert-parallel", "data-parallel", "eplb", "a4w4", "moe-backend", "cus"],
+    ids=[
+        "expert-parallel",
+        "data-parallel",
+        "eplb",
+        "a4w4",
+        "moe-backend",
+        "cus",
+        "fp8-experts",
+        "mxfp4-activation",
+    ],
 )
 def test_opt_in_outside_the_kernels_moe_raises(monkeypatch, case, match):
     """The kernels read all 384 experts on each rank in AITER's A8W4 layout, with
     all 256 CTAs resident: any other deployment is an error, not garbage."""
-    _deployment(monkeypatch, cus=case.get("cus", 256))
+    _deployment(monkeypatch, cdna=case.get("cdna", 4), cus=case.get("cus", 256))
     if case.get("a4w4"):
         monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", "1")
     layer = case.get("layer", _decoder_layer)()
