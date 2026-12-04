@@ -59,13 +59,20 @@ _PARTIAL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+)>(.*)$", re.DOTALL)
 _PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
 
 
-def _trim_wrapping_newlines(value: str) -> str:
-    """Strip one leading and one trailing newline (the Qwen3 template markup)."""
-    if value.startswith("\n"):
-        value = value[1:]
-    if value.endswith("\n"):
-        value = value[:-1]
-    return value
+def _split_value_newlines(
+    value: str, *, allow_crlf: bool, at_start: bool = True, partial: bool = False
+) -> tuple[str, str]:
+    """Separate a trailing LF, CRLF or pending CR after trimming the opening newline."""
+    if at_start:
+        if allow_crlf and value.startswith("\r\n"):
+            value = value[2:]
+        else:
+            value = value.removeprefix("\n")
+    if allow_crlf and value.endswith("\r\n"):
+        return value[:-2], "\r\n"
+    if value.endswith("\n") or (allow_crlf and partial and value.endswith("\r")):
+        return value[:-1], value[-1]
+    return value, ""
 
 
 class _ClosedParams:
@@ -85,7 +92,11 @@ class _ClosedParams:
 
 
 def _qwen3_parse_params(
-    raw_args: str, partial: bool, closed: _ClosedParams | None = None
+    raw_args: str,
+    partial: bool,
+    closed: _ClosedParams | None = None,
+    *,
+    allow_crlf: bool = False,
 ) -> tuple[dict[str, str], re.Match | None]:
     """Return the closed parameters, trimmed, and the open trailing one."""
     params: dict[str, str] = {}
@@ -99,7 +110,9 @@ def _qwen3_parse_params(
 
     for match in _PARAM_RE.finditer(raw_args, pos):
         outside.append(raw_args[pos : match.start()])
-        params[match.group(1)] = _trim_wrapping_newlines(match.group(2))
+        params[match.group(1)], _ = _split_value_newlines(
+            match.group(2), allow_crlf=allow_crlf
+        )
         pos = match.end()
 
     if closed is not None and pos > start:
@@ -117,11 +130,19 @@ def _qwen3_parse_params(
 
 
 def _qwen3_arg_converter(
-    raw_args: str, partial: bool, closed: _ClosedParams | None = None
+    raw_args: str,
+    partial: bool,
+    closed: _ClosedParams | None = None,
+    *,
+    allow_crlf: bool = False,
 ) -> str:
-    params, open_param = _qwen3_parse_params(raw_args, partial, closed)
+    params, open_param = _qwen3_parse_params(
+        raw_args, partial, closed, allow_crlf=allow_crlf
+    )
     if open_param is not None and open_param.group(1):
-        params[open_param.group(1)] = _trim_wrapping_newlines(open_param.group(2))
+        params[open_param.group(1)], _ = _split_value_newlines(
+            open_param.group(2), allow_crlf=allow_crlf, partial=True
+        )
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -140,15 +161,20 @@ def _param_value_end_window(text: str) -> str:
 
 
 def _param_value_extender(
-    raw_args: str, trim_newlines: bool, closed: _ClosedParams | None = None
+    raw_args: str,
+    trim_newlines: bool,
+    closed: _ClosedParams | None = None,
+    *,
+    allow_crlf: bool = False,
 ) -> ArgValueExtender | None:
     """Extend the open trailing `<parameter=...>` value of *raw_args*.
 
     The extender streams exactly what the converter would for the same text.
-    With *trim_newlines* it follows `_trim_wrapping_newlines`: it drops a
-    leading newline of the value and holds back a trailing one.
+    With *trim_newlines* a trailing line break is held until it becomes interior.
     """
-    closed_params, match = _qwen3_parse_params(raw_args, True, closed)
+    closed_params, match = _qwen3_parse_params(
+        raw_args, True, closed, allow_crlf=allow_crlf
+    )
     if match is None:
         return None
     name, value = match.group(1), match.group(2)
@@ -157,22 +183,27 @@ def _param_value_extender(
         return None
 
     window = _param_value_end_window(value)
-    started = bool(value)
-    held = "\n" if trim_newlines and value.endswith("\n") and value != "\n" else ""
+    at_start = not value or (allow_crlf and value == "\r")
+    held = (
+        _split_value_newlines(value, allow_crlf=allow_crlf, partial=True)[1]
+        if trim_newlines
+        else ""
+    )
 
     def extend(delta: str) -> str | None:
-        nonlocal window, started, held
+        nonlocal window, at_start, held
         text = window + delta
         if _PARAM_VALUE_END_RE.search(text):
             return None
         window = _param_value_end_window(text)
         if trim_newlines:
             text = held + delta
-            if not started and text:
-                started = True
-                text = text.removeprefix("\n")
-            held = "\n" if text.endswith("\n") else ""
-            text = text[: len(text) - len(held)]
+            # A first CR can still become the opening CRLF in the next delta.
+            pending_start = at_start and (not text or (allow_crlf and text == "\r"))
+            text, held = _split_value_newlines(
+                text, allow_crlf=allow_crlf, at_start=at_start, partial=True
+            )
+            at_start = pending_start
         else:
             text = delta
         return json.dumps(text, ensure_ascii=False)[1:-1]
@@ -343,6 +374,7 @@ class Qwen3Parser(ParserEngine):
     """
 
     CONFIG_NAME = "qwen3"
+    _xml_arg_converters = (_qwen3_arg_converter, _qwen3_arg_value_extender)
     THINK_START = THINK_START
     THINK_END = THINK_END
     TOOL_START = TOOL_CALL_START
@@ -375,12 +407,11 @@ class Qwen3Parser(ParserEngine):
             **kwargs,
         )
         # Each streaming conversion resumes after the last closed parameter.
-        if self._arg_converter is _qwen3_arg_converter:
+        converter, extender = self._xml_arg_converters
+        if self._arg_converter is converter:
             closed = _ClosedParams()
-            self._arg_converter = functools.partial(_qwen3_arg_converter, closed=closed)
-            self._arg_value_extender = functools.partial(
-                _qwen3_arg_value_extender, closed=closed
-            )
+            self._arg_converter = functools.partial(converter, closed=closed)
+            self._arg_value_extender = functools.partial(extender, closed=closed)
 
     def extract_reasoning(
         self,
