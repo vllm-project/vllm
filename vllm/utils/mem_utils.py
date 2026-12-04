@@ -262,6 +262,11 @@ class PeakTracker:
     def peak(self) -> int:
         return max(self.excluded_floor, self.allocated_peak())
 
+    def take_excluded_floor(self) -> int:
+        """Return the peak carried over excluded steps and clear it."""
+        floor, self.excluded_floor = self.excluded_floor, 0
+        return floor
+
 
 # Set while a measurement window is open, e.g. by memory_profiling().
 active_peak_tracker: ContextVar[PeakTracker | None] = ContextVar(

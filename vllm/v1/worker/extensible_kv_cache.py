@@ -277,8 +277,7 @@ class ExtensibleKVCache:
         peak = stats.get("allocated_bytes.all.peak", 0)
         if (tracker := active_peak_tracker.get()) is not None:
             # A compile excluded from the window reset the allocator peak.
-            peak = max(peak, tracker.excluded_floor)
-            tracker.excluded_floor = 0
+            peak = max(peak, tracker.take_excluded_floor())
         self.reserved_headroom_bytes = max(
             self.reserved_headroom_bytes,
             peak - stats.get("allocated_bytes.all.current", 0),
