@@ -24,10 +24,8 @@ def _triton_max_tokens(capability: int) -> int:
     """Largest batch, in tokens, that runs on Triton rather than CUTLASS."""
     if envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS is not None:
         return envs.VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS
-    # The SM12x MoE GEMMs stay bandwidth-bound past decode sizes, where Triton
-    # is faster. On RTX 5090 the crossover is 384-1024 tokens depending on the
-    # shape and on whether Triton has a tuned config; DGX Spark (SM121) has
-    # much less memory bandwidth and crosses over later.
+    # SM12x MoE GEMMs stay bandwidth-bound past decode sizes, where Triton is
+    # faster; DGX Spark (SM121) has much less bandwidth and crosses over later.
     if capability == 121:
         return 8192
     if capability // 10 == 12:
