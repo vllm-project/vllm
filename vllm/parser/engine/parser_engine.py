@@ -968,12 +968,12 @@ class ParserEngine(Parser):
             stripped = content_str.strip()
             if stripped:
                 self._content_has_nonws = True
-            elif self._tool_slots:
-                if self._drop_ws_only_content_before_tools:
+            elif self._drop_ws_only_content_before_tools:
+                if self._tool_slots:
                     content_str = ""
-            elif not finished:
-                self._deferred_content = content_str
-                content_str = ""
+                elif not finished:
+                    self._deferred_content = content_str
+                    content_str = ""
 
         content = content_str or None
         reasoning = "".join(reasoning_parts) or None

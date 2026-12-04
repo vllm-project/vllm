@@ -34,6 +34,7 @@ from vllm.parser.engine.registered_adapters import (
     DeepSeekV4Parser,
     DeepSeekV32Parser,
     DeepSeekV41Parser,
+    ErgoParser,
     Gemma4Parser,
     Glm47MoeParser,
     GraniteParser,
@@ -52,6 +53,7 @@ from vllm.parser.engine.registered_adapters import (
     Step3p5Parser,
     ZayaParser,
 )
+from vllm.tokenizers import ergo as ergo_tokens
 
 # ── Data structures ──────────────────────────────────────────────────
 
@@ -1462,12 +1464,71 @@ _GRANITE_SCENARIOS: list[Scenario] = [
 ]
 
 
+# ── Ergo (<ctrl1>/<ctrl2> reasoning, <ctrl3> JSON <ctrl4> tools) ─────
+
+_ERGO_VOCAB: dict[str, int] = {
+    ergo_tokens.INTERACTION_START: 50,
+    ergo_tokens.REASONING_START: 51,
+    ergo_tokens.REASONING_END: 52,
+    ergo_tokens.FUNCTION_START: 53,
+    ergo_tokens.FUNCTION_END: 54,
+    ergo_tokens.INTERACTION_END: 55,
+}
+
+
+def _ergo_tool_segments(tc: ToolCallSpec) -> list[tuple[str, bool]]:
+    payload = json.dumps(
+        {"name": tc.name, "arguments": tc.arguments},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return [
+        (ergo_tokens.FUNCTION_START, True),
+        (payload, False),
+        (ergo_tokens.FUNCTION_END, True),
+    ]
+
+
+def _ergo_segments(scenario: Scenario) -> list[tuple[str, bool]]:
+    segs: list[tuple[str, bool]] = []
+    if scenario.reasoning is not None:
+        segs.append((scenario.reasoning, False))
+    if scenario.content is not None or scenario.tool_calls is not None:
+        segs.append((ergo_tokens.REASONING_END, True))
+    if scenario.tool_calls is not None and not scenario.tool_calls:
+        segs.append((ergo_tokens.FUNCTION_START, True))
+        segs.append((ergo_tokens.FUNCTION_END, True))
+    if scenario.content is not None:
+        segs.append((scenario.content, False))
+    if scenario.tool_calls:
+        for tc in scenario.tool_calls:
+            segs.extend(_ergo_tool_segments(tc))
+    return segs
+
+
+def _build_ergo(scenario: Scenario, validate: bool = True) -> Sample:
+    sample = _make_sample(
+        sample_id=f"ergo-{scenario.id}",
+        description=scenario.description,
+        vocab=_ERGO_VOCAB,
+        segments=_ergo_segments(scenario),
+        expected_reasoning=scenario.reasoning if scenario.reasoning is not None else "",
+        expected_content=scenario.content,
+        expected_tool_calls=_expected_tc(scenario),
+        tools=_expected_tools(scenario),
+    )
+    if validate:
+        _validate_sample(sample, ErgoParser)
+    return sample
+
+
 # ── Registry and public API ──────────────────────────────────────────
 
 _BUILDERS: dict[str, Any] = {
     "deepseek_v32": _build_deepseek_v32,
     "deepseek_v4": _build_deepseek_v4,
     "deepseek_v41": functools.partial(_build_deepseek_v4, v41=True),
+    "ergo": _build_ergo,
     "gemma4": _build_gemma4,
     "granite": _build_granite,
     "minimax_m2": _build_minimax_m2,
