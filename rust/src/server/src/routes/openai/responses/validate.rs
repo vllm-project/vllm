@@ -42,6 +42,10 @@ pub(super) fn validate_request(request: &ResponsesRequest) -> Result<(), ApiErro
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError> {
+    if request.reproducible == Some(true) {
+        bail_invalid_request!(param = "reproducible", "reproducible is not supported.");
+    }
+
     if request.background.unwrap_or(false) {
         bail_invalid_request!(
             param = "background",

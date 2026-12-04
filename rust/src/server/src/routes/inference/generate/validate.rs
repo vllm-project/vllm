@@ -110,6 +110,9 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
             "trace_decode_token_ids is not supported."
         );
     }
+    if request.sampling_params.reproducible == Some(true) {
+        bail_invalid_request!(param = "reproducible", "reproducible is not supported.");
+    }
 
     Ok(())
 }
@@ -174,6 +177,26 @@ mod tests {
                 validate_request(&request).is_ok(),
                 accepted,
                 "{output_mode} {detokenize}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_reproducible() {
+        for (reproducible, accepted) in [
+            (json!(null), true),
+            (json!(false), true),
+            (json!(true), false),
+        ] {
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "token_ids": [11, 22],
+                "sampling_params": {"reproducible": reproducible},
+            }))
+            .expect("parse request");
+            assert_eq!(
+                validate_request(&request).is_ok(),
+                accepted,
+                "{reproducible}"
             );
         }
     }

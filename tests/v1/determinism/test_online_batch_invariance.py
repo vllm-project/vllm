@@ -172,3 +172,74 @@ def test_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
             client=client,
             model_name=TEST_MODEL,
         )
+
+
+@skip_unsupported
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_reproducible_request_needs_batch_invariant_server(batch_invariant: bool):
+    """`reproducible=True` gets a 400 naming the field from a default server
+    and is served by a batch-invariant one on every OpenAI route that takes
+    it; a sampled reproducible request also needs a seed and no top_p."""
+    model = "Qwen/Qwen3-0.6B"
+    env = {"VLLM_BATCH_INVARIANT": "1" if batch_invariant else "0"}
+    # Without the model's generation config, sampled requests default to top_p=1.
+    args = ["--max-model-len", "1024", "--enforce-eager", "--generation-config", "vllm"]
+    with RemoteOpenAIServer(model, args, env_dict=env) as server:
+        client = server.get_client()
+        extra = {"reproducible": True}
+        calls = [
+            lambda: client.completions.create(
+                model=model,
+                prompt="hi",
+                max_tokens=4,
+                temperature=0.0,
+                extra_body=extra,
+            ),
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=4,
+                temperature=0.0,
+                extra_body=extra,
+            ),
+            lambda: client.responses.create(
+                model=model,
+                input="hi",
+                max_output_tokens=16,
+                temperature=0.0,
+                extra_body=extra,
+            ),
+        ]
+        for call in calls:
+            if batch_invariant:
+                call()
+            else:
+                with pytest.raises(openai.BadRequestError, match="reproducible"):
+                    call()
+        if batch_invariant:
+            with pytest.raises(openai.BadRequestError, match="requires a seed"):
+                client.completions.create(
+                    model=model,
+                    prompt="hi",
+                    max_tokens=4,
+                    temperature=0.7,
+                    extra_body=extra,
+                )
+            client.completions.create(
+                model=model,
+                prompt="hi",
+                max_tokens=4,
+                temperature=0.7,
+                seed=1,
+                extra_body=extra,
+            )
+            with pytest.raises(openai.BadRequestError, match="top_p or top_k"):
+                client.completions.create(
+                    model=model,
+                    prompt="hi",
+                    max_tokens=4,
+                    temperature=0.7,
+                    seed=1,
+                    top_p=0.9,
+                    extra_body=extra,
+                )

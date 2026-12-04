@@ -2997,6 +2997,40 @@ async fn chat_and_completions_reject_response_format_with_structured_outputs() {
         /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
+/// This frontend does not forward `reproducible` to the engine yet, so
+/// `reproducible: true` is a 400 naming it instead of an answer without the
+/// guarantee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn reproducible_requests_are_rejected() {
+    let (mut app, engine_task) = test_app().await;
+
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (route, body) in [
+        (
+            "/v1/completions",
+            json!({"model": model, "prompt": "hi", "reproducible": true}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "reproducible": true,
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "input": "hi", "reproducible": true}),
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {json}");
+        assert_eq!(json["error"]["param"], "reproducible", "{route}: {json}");
+    }
+    engine_task.abort_and_join().await;
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

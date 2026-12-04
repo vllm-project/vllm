@@ -252,6 +252,16 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    reproducible: bool = Field(
+        default=False,
+        description=(
+            "Require output bits that do not depend on the other requests "
+            "batched with this one. Rejected unless the server runs "
+            "batch-invariant; sampling with temperature > 0 also requires a "
+            "`seed`."
+        ),
+    )
+
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
@@ -416,6 +426,7 @@ class CompletionRequest(OpenAIBaseModel):
             **sampling_params,
             watermarking=self.watermarking,
             seed=self.seed,
+            reproducible=self.reproducible,
             stop=self.stop,
             stop_token_ids=stop_token_ids,
             logprobs=None if self.logprob_token_ids else self.logprobs,

@@ -1047,6 +1047,9 @@ steps:
     - vllm/model_executor/determinism
     - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
+    - vllm/entrypoints/openai/
+    - vllm/sampling_params.py
+    - vllm/v1/engine/input_processor.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
