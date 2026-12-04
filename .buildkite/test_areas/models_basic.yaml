@@ -306,7 +306,7 @@ steps:
   timeout_in_minutes: 40
   dind: false
   device: mi355_1
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -315,7 +315,7 @@ steps:
   - vllm/platforms/rocm.py
   - tests/models/inkling2/
   commands:
-  - pytest -v -s models/inkling2
+  - pytest -v -s tests/models/inkling2
 
 - label: ":amd: (MI300) Inkling 2"
   key: inkling2-unit-tests-mi300
@@ -323,7 +323,7 @@ steps:
   timeout_in_minutes: 40
   dind: false
   device: mi300_1
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -332,7 +332,7 @@ steps:
   - vllm/platforms/rocm.py
   - tests/models/inkling2/
   commands:
-  - pytest -v -s models/inkling2
+  - pytest -v -s tests/models/inkling2
 
 # Disabled until the gguf installation is locked.
 # - label: ":nvidia: (B200) Flint"
