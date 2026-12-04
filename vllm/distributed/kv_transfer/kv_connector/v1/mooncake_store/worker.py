@@ -1941,8 +1941,6 @@ class MooncakeStoreWorker:
         fallback_reason: str | None = None
         if requested_store_tp_size is None:
             fallback_reason = "invalid Store TP configuration"
-        elif self._kv_cache_config.hisparse_host_num_blocks is not None:
-            fallback_reason = "HiSparse is enabled"
         elif hybrid_store_requested and prefix_match_unit is None:
             fallback_reason = "Hybrid Store TP sharing requires prefix_match_unit"
         elif store_chunk_requested and self.requested_store_chunk_size is None:
@@ -2374,12 +2372,8 @@ class MooncakeStoreWorker:
                 )
             group_tensors = [cache for _, views in group_views for cache in views]
             for cache in group_tensors:
-                # A host cache is registered as its own view of the host pool.
-                if group.host_resident:
-                    addr, length = cache.data_ptr(), cache.nbytes
-                else:
-                    storage = cache.untyped_storage()
-                    addr, length = storage.data_ptr(), storage.nbytes()
+                storage = cache.untyped_storage()
+                addr, length = storage.data_ptr(), storage.nbytes()
                 if addr in regions:
                     continue
                 regions[addr] = group.host_resident

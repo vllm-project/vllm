@@ -5927,7 +5927,8 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
     ],
 )
 def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
-    """Derived GPU caches must not change host-source transfer addresses."""
+    """Host-source transfers address the host pool's blocks, with or without
+    Store TP, whatever GPU caches are derived from them."""
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
         KVCacheGroupRole,
@@ -5938,7 +5939,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     gpu_num_blocks = 2
     page_size = 32
     source_spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
+        block_size=16, num_kv_heads=2, head_size=1, dtype=torch.float16
     )
     indexer_spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
@@ -5954,14 +5955,15 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         enable_kv_transfer=False,
         role=KVCacheGroupRole.HISPARSE_INDEXER,
     )
+    host_bytes = host_num_blocks * source_spec.page_size_bytes
     config = KVCacheConfig(
         num_blocks=gpu_num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=host_num_blocks * page_size,
+                size=host_bytes,
                 layers=["source"],
-                layer_stride=host_num_blocks * page_size,
-                block_stride=page_size,
+                layer_stride=host_bytes,
+                block_stride=source_spec.page_size_bytes,
                 host_resident=True,
             ),
             KVCacheTensor(
@@ -5979,21 +5981,26 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     worker._kv_cache_groups = list(config.transfer_groups)
     worker.cache_config.prefix_match_unit = None
     assert isinstance(worker.cache_config.get_resolved_kv_cache_layout, MagicMock)
-    worker.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBHNC
+    worker.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.BLNHC
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )
-    worker.store_tp_size, store_format, plans = worker._select_store_layout(
-        extra_config
-    )
+    worker.store_tp_size, _, plans = worker._select_store_layout(extra_config)
     worker.token_dbs = worker._build_token_databases(
         KeyMetadata("test-model", 0, 0, 0, (0, 2)), plans
     )
-    assert worker.store_tp_size is None
-    assert isinstance(worker.token_dbs[0].store_layout, RankLocalStoreLayout)
+    layout = worker.token_dbs[0].store_layout
     if extra_config:
-        assert store_format.startswith("rank_local_tp1")
-    source = torch.zeros(host_num_blocks, page_size, dtype=torch.uint8)
+        assert worker.store_tp_size == 2
+        assert isinstance(layout, TokenMajorStoreLayout)
+    else:
+        assert worker.store_tp_size is None
+        assert isinstance(layout, RankLocalStoreLayout)
+    # HiSparse keeps its host source layer by layer.
+    raw = torch.zeros(host_bytes, dtype=torch.int8)
+    (source,) = dense_kv_cache_views(
+        raw, source_spec, host_num_blocks, 1, KVCacheLayout.LBNHC
+    )
     indexer = torch.zeros(gpu_num_blocks, page_size, dtype=torch.uint8)
 
     _register_with_mocked_threads(
@@ -6001,15 +6008,18 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         {"source": source, "indexer": indexer},
     )
 
-    # The last host block lies beyond the GPU pool.
-    addrs, sizes, _ = worker.token_dbs[0].store_layout.prepare_values(
-        [(0, 16)], [host_num_blocks - 1], [0]
-    )
-    assert addrs == [[source[host_num_blocks - 1].data_ptr()]]
-    assert sizes == [[page_size]]
-    worker.store.register_buffer.assert_called_once_with(
-        source.data_ptr(), source.nbytes
-    )
+    # The last host block lies beyond the GPU pool; its shards tile it.
+    last = host_num_blocks - 1
+    segments: list[tuple[int, int]] = []
+    for shard in layout.local_shard_ids:
+        addrs, sizes, _ = layout.prepare_values([(0, 16)], [last], [shard])
+        segments += zip(addrs[0], sizes[0])
+    end = source[last].data_ptr()
+    for addr, size in sorted(segments):
+        assert addr == end
+        end += size
+    assert end == source[last].data_ptr() + source_spec.page_size_bytes
+    worker.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
 
 
 def test_register_kv_caches_excludes_nonprefix_cacheable_layers():
