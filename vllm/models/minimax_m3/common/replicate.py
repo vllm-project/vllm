@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Replicated attention for MiniMax-M3 (VLLM_MINIMAX_M3_REPLICATE_ATTN).
+"""Replicated attention for MiniMax-M3 (VLLM_KNAPSACK_MINIMAX_M3_ATTN).
 
 Layout decisions shared by the decoder layers and the attention metadata builders,
 kept free of kernel imports so they can be checked on their own.
@@ -13,7 +13,7 @@ import vllm.envs as envs
 
 def attention_tp_size(tensor_parallel_size: int) -> int:
     """TP degree attention layers are built with: 1 when every rank holds all heads."""
-    return 1 if envs.VLLM_MINIMAX_M3_REPLICATE_ATTN else tensor_parallel_size
+    return 1 if envs.VLLM_KNAPSACK_MINIMAX_M3_ATTN else tensor_parallel_size
 
 
 def unsupported_layout(parallel_config: Any) -> str | None:

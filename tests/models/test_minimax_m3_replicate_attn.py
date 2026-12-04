@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MiniMax-M3 replicated attention (VLLM_MINIMAX_M3_REPLICATE_ATTN): layout checks.
+"""MiniMax-M3 replicated attention (VLLM_KNAPSACK_MINIMAX_M3_ATTN): layout checks.
 
 CPU-only: the head count attention metadata builders size for, and the parallel
 layouts the switch refuses because they turn the TP-synced Triton autotune off.
@@ -19,9 +19,7 @@ from vllm.models.minimax_m3.common.replicate import (
 
 @pytest.mark.parametrize("replicate, expected", [(False, 4), (True, 1)])
 def test_attention_tp_size(monkeypatch: pytest.MonkeyPatch, replicate, expected):
-    monkeypatch.setattr(
-        envs, "VLLM_MINIMAX_M3_REPLICATE_ATTN", replicate, raising=False
-    )
+    monkeypatch.setattr(envs, "VLLM_KNAPSACK_MINIMAX_M3_ATTN", replicate, raising=False)
     assert attention_tp_size(4) == expected
     # MiniMax-M3.1-Flash: 64 query heads, all of them on every rank when replicated.
     assert 64 // attention_tp_size(4) == (64 if replicate else 16)

@@ -259,7 +259,7 @@ class MiniMaxM3IndexerMetadataBuilder(
         # Replicated attention keeps every index head on every rank.
         tp_size = (
             1
-            if envs.VLLM_MINIMAX_M3_REPLICATE_ATTN
+            if envs.VLLM_KNAPSACK_MINIMAX_M3_ATTN
             else get_tensor_model_parallel_world_size()
         )
         if total_index_heads >= tp_size:

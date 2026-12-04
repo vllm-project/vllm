@@ -1252,7 +1252,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.use_sequence_parallel = (
             _use_sequence_parallel(vllm_config) and not is_mtp_block
         )
-        self.replicate_attn = envs.VLLM_MINIMAX_M3_REPLICATE_ATTN
+        self.replicate_attn = envs.VLLM_KNAPSACK_MINIMAX_M3_ATTN
         if self.replicate_attn:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -1265,7 +1265,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         if unsupported:
             raise NotImplementedError(
-                f"VLLM_MINIMAX_M3_REPLICATE_ATTN is not supported with {unsupported}."
+                f"VLLM_KNAPSACK_MINIMAX_M3_ATTN is not supported with {unsupported}."
             )
         if is_mtp_block:
             assert vllm_config.speculative_config is not None
@@ -1479,7 +1479,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         if _sparse_attention_layer_ids(config):
             tp_size = (
                 1
-                if envs.VLLM_MINIMAX_M3_REPLICATE_ATTN
+                if envs.VLLM_KNAPSACK_MINIMAX_M3_ATTN
                 else get_tensor_model_parallel_world_size()
             )
             num_index_heads = max(1, config.index_n_heads // tp_size)
