@@ -33,6 +33,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.speculative import _QWEN3_OMNI_DSPARK_ARCHITECTURE
 from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
@@ -46,7 +47,6 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
@@ -94,13 +94,32 @@ class DSparkSpeculator(DFlashSpeculator):
         query_len = num_steps + int(not self.sample_from_anchor)
         self._anchor_idx = self._anchor_idx_by_width[query_len]
 
+    def _get_decode_query_lens(self) -> dict[int, int]:
+        """Maximum batch size for each physical draft query length."""
+        # A DSpark subclass may require a fixed block size.
+        if (
+            not self.speculative_config.uses_dynamic_speculative_decoding()
+            or type(self) is not DSparkSpeculator
+            or _QWEN3_OMNI_DSPARK_ARCHITECTURE in self.draft_model_config.architectures
+            or self.vllm_config.kernel_config.monokernel
+            or callable(getattr(self.model, "sample_sequential", None))
+            or callable(getattr(self.model, "sample_markov_chain", None))
+        ):
+            return {self.num_query_per_req: self.max_num_reqs}
+        # Target verification queries K + 1 positions. An anchor-first draft
+        # queries only K. K=0 stores context without a draft forward.
+        target_lens = self.vllm_config.get_decode_cudagraph_query_lens(
+            self.num_speculative_steps + 1
+        )
+        return {
+            q - int(self.sample_from_anchor): max_reqs
+            for q, max_reqs in target_lens.items()
+            if q > 1
+        } or {self.num_query_per_req: 0}
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        config = self.speculative_config.speculator_config
-        if isinstance(config, DSparkSpeculatorConfig):
-            self.decode_query_lens = config.get_draft_decode_query_lens(
-                self.vllm_config, self.model
-            )
+        self.decode_query_lens = self._get_decode_query_lens()
         self.narrow_draft_block = any(
             q != self.num_query_per_req for q in self.decode_query_lens
         )

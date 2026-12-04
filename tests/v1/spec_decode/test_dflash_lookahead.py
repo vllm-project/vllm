@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -18,6 +20,8 @@ from vllm.config import (
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
+from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
+from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
@@ -29,6 +33,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 DFLASH_TARGET_DIR = "Qwen/Qwen3-8B"
 DFLASH_DRAFT_DIR = "z-lab/Qwen3-8B-DFlash-b16"
@@ -52,6 +57,84 @@ def _dflash_speculative_config(
         num_speculative_tokens=num_speculative_tokens,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("from_anchor", [False, True])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "dynamic",
+        "fixed",
+        "sample_sequential",
+        "sample_markov_chain",
+        "omni",
+        "monokernel",
+        "inkling",
+        "all_zero",
+    ],
+)
+def test_dspark_draft_graphs_follow_scheduled_width(
+    tmp_path: Path, from_anchor: bool, path: str
+) -> None:
+    DeepseekV41Config(
+        architectures=["DeepseekV4ForCausalLM"],
+        text_config={
+            "hidden_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "max_position_embeddings": 4096,
+            "dspark_noise_token_id": 255,
+            "target_layer_ids": [0],
+        },
+    ).save_pretrained(tmp_path)
+    target = ModelConfig(model=str(tmp_path), tokenizer_mode="skip", max_model_len=128)
+    schedule = [(1, 2, 7), (3, 4, 0), (5, 8, 1)]
+    if path == "all_zero":
+        schedule = [(1, 8, 0)]
+    spec = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=7,
+        num_speculative_tokens_per_batch_size=None if path == "fixed" else schedule,
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+    )
+    spec.draft_model_config.hf_config.sample_from_anchor = from_anchor
+    config = VllmConfig(
+        model_config=target,
+        speculative_config=spec,
+        scheduler_config=SchedulerConfig.default_factory(max_num_seqs=8),
+    )
+    if path == "omni":
+        spec.draft_model_config.model_arch_config.architectures = [
+            "Qwen3OmniDSparkModel"
+        ]
+    elif path == "monokernel":
+        config.kernel_config.monokernel = True
+
+    device = torch.device("cpu")
+    speculator: DSparkSpeculator
+    if path == "inkling" and from_anchor:
+        # Inkling2 checkpoints use fill-in. Initialize only the DSpark base to
+        # test that the subclass guard also takes precedence for anchor-first.
+        speculator = Inkling2DSparkSpeculator.__new__(Inkling2DSparkSpeculator)
+        DSparkSpeculator.__init__(speculator, config, device)
+    elif path == "inkling":
+        speculator = Inkling2DSparkSpeculator(config, device)
+    else:
+        speculator = DSparkSpeculator(config, device)
+    speculator.model = torch.nn.Module()
+    if path in ("sample_sequential", "sample_markov_chain"):
+        setattr(speculator.model, path, torch.nn.Identity())
+
+    offset = int(not from_anchor)
+    expected = {7 + offset: 8}
+    if path == "dynamic":
+        expected = {1 + offset: 8, 7 + offset: 2}
+    elif path == "all_zero":
+        expected = {7 + offset: 0}
+    assert speculator._get_decode_query_lens() == expected
 
 
 def test_dflash_graph_context_overflow_writes_each_slot_once():
