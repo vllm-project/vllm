@@ -148,10 +148,7 @@ class PPTransportWorker:
                 chain = NcclTransport(pp_group, persistent)
             else:
                 engines = CopyEngineTransport(
-                    _config(tp_size),
-                    pp_group,
-                    None if persistent is None else persistent.tensors,
-                    BROADCASTS,
+                    _config(tp_size), pp_group, persistent, BROADCASTS
                 )
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines

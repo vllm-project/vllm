@@ -625,7 +625,9 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     monkeypatch.setattr(gpu_worker, "get_pp_group", lambda: pp_group)
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace())
     transport = NcclTransport.__new__(NcclTransport)
-    transport.send_specs = {"hidden_states": IntermediateTensorSpec(torch.float32, ())}
+    transport.send_specs = {
+        "hidden_states": IntermediateTensorSpec(torch.float32, (), False)
+    }
     transport.send_all_gather = {}
     transport.send_work = [previous_tensor_send]
 

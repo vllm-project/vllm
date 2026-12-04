@@ -30,8 +30,23 @@ class IntermediateTensorSpec:
     parallel) instead of held whole by each of them."""
 
     dtype: torch.dtype
-    shape: tuple[int, ...]
-    sequence_parallel: bool = False
+    row_shape: tuple[int, ...]
+    sequence_parallel: bool
+
+
+def intermediate_tensor_specs(
+    persistent: "IntermediateTensors | None",
+) -> dict[str, IntermediateTensorSpec]:
+    """The specs of a stage's persistent intermediate tensors (none on the first
+    stage)."""
+    if persistent is None:
+        return {}
+    return {
+        k: IntermediateTensorSpec(
+            t.dtype, tuple(t.shape[1:]), k in persistent.sequence_parallel
+        )
+        for k, t in persistent.items()
+    }
 
 
 def check_intermediate_tensors(
@@ -42,7 +57,7 @@ def check_intermediate_tensors(
     Otherwise the copy into them would silently drop, cast or broadcast
     values."""
     actual = {k: (t.dtype, tuple(t.shape[1:])) for k, t in tensors.items()}
-    if actual != {k: (s.dtype, s.shape) for k, s in expected.items()}:
+    if actual != {k: (s.dtype, s.row_shape) for k, s in expected.items()}:
         raise RuntimeError(
             f"PP intermediate tensors {actual} do not match the receiving "
             f"stage's {dict(expected)}. Declare them in the model's "
@@ -74,30 +89,19 @@ class NcclTransport(PPTransport):
         self, pp_group: "GroupCoordinator", persistent: "IntermediateTensors | None"
     ):
         # Every stage's intermediate tensors, as its model declares them.
-        specs: list[dict[str, IntermediateTensorSpec] | None] = [None] * (
-            pp_group.world_size
-        )
+        specs: list[dict[str, IntermediateTensorSpec]] = [{}] * pp_group.world_size
         torch.distributed.all_gather_object(
-            specs,
-            None
-            if persistent is None
-            else {
-                k: IntermediateTensorSpec(
-                    t.dtype, tuple(t.shape[1:]), k in persistent.sequence_parallel
-                )
-                for k, t in persistent.items()
-            },
-            group=pp_group.cpu_group,
+            specs, intermediate_tensor_specs(persistent), group=pp_group.cpu_group
         )
         rank = pp_group.rank_in_group
-        self.send_specs = {} if pp_group.is_last_rank else specs[rank + 1] or {}
+        self.send_specs = {} if pp_group.is_last_rank else specs[rank + 1]
         # Sequence-parallel tensors go between matching TP ranks whole.
         self.send_all_gather = {
             k: False for k, s in self.send_specs.items() if s.sequence_parallel
         }
-        self.recv_all_gather = dict.fromkeys(
-            persistent.sequence_parallel if persistent is not None else (), False
-        )
+        self.recv_all_gather = {
+            k: False for k, s in specs[rank].items() if s.sequence_parallel
+        }
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
         self.send_work: list[Handle] = []
@@ -218,7 +222,7 @@ def create_pp_transport(
         transport = CopyEngineTransport(
             vllm_config,
             pp_group,
-            None if persistent is None else persistent.tensors,
+            persistent,
             # The standalone CPU runner's PP handler has no broadcasts.
             getattr(pp_handler, "broadcast_specs", {}),
         )

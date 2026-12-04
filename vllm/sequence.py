@@ -14,8 +14,10 @@ class IntermediateTensors:
     states and residuals to be sent to the next stage. This data structure
     contains the hidden states and residuals for a request.
 
-    The tensors named in `sequence_parallel` hold only this tensor-parallel
-    rank's `cdiv(num_tokens, tp_size)` rows of the padded batch.
+    `sequence_parallel` is the layout a model declares for its persistent
+    intermediate tensors in `make_empty_intermediate_tensors`: the tensors it
+    names are sharded across tensor-parallel ranks, each holding
+    `cdiv(num_tokens, tp_size)` rows of a padded batch. Slices do not carry it.
     """
 
     tensors: dict[str, torch.Tensor]
