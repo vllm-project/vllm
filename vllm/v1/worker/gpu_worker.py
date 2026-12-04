@@ -108,6 +108,8 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import (
     MemoryProfilingResult,
     MemorySnapshot,
+    PeakTracker,
+    active_peak_tracker,
     format_gib,
     memory_profiling,
 )
@@ -1083,8 +1085,9 @@ class Worker(WorkerBase):
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
             # does not, and `measure_kv_cache_blocks` keeps that peak free.
-            # One-off autotuning is excluded by kernel_warmup.
-            torch.accelerator.reset_peak_memory_stats(self.device)
+            # One-off autotuning is excluded by kernel_warmup, and a compile
+            # by the tracker.
+            peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
         warmup_sizes: list[int] = []
 
         if (
@@ -1152,6 +1155,7 @@ class Worker(WorkerBase):
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
+            active_peak_tracker.reset(peak_tracker_token)
             if not self.model_config.enforce_eager:
                 # Warmup's blocks hold garbage and capture addresses only the
                 # null block: release them so the graphs fit (encoder graphs

@@ -149,6 +149,14 @@ def test_memory_profiling_excludes_compilation_peak(
     # discarding the peak outright instead would report the 256 MiB forward.
     assert result.torch_peak_increase == expected_mib * 1024 * 1024
 
+    # Outside the window the allocator peak is someone else's, e.g. the
+    # extensible KV cache warmup, and a compile must leave it alone.
+    peak = torch.accelerator.memory_stats()["allocated_bytes.all.peak"]
+    assert peak > torch.accelerator.memory_allocated()
+    with monitor_torch_compile(vllm_config):
+        pass
+    assert torch.accelerator.memory_stats()["allocated_bytes.all.peak"] == peak
+
     del weights
 
 

@@ -4,6 +4,7 @@ import contextlib
 import gc
 import time
 from collections.abc import Generator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache
 
@@ -241,6 +242,33 @@ class MemoryProfilingResult:
         )
 
 
+class PeakTracker:
+    """Allocator peak of a measurement window, without the steps it excludes."""
+
+    def __init__(self, device: torch.types.Device) -> None:
+        self.device = device
+        self.excluded_floor = 0
+        torch.accelerator.reset_peak_memory_stats(device)
+
+    def allocated_peak(self) -> int:
+        stats = torch.accelerator.memory_stats(self.device)
+        return stats.get("allocated_bytes.all.peak", 0)
+
+    def exclude_since(self, peak_before: int) -> None:
+        """Drop the peak reached since `peak_before` was read."""
+        self.excluded_floor = max(self.excluded_floor, peak_before)
+        torch.accelerator.reset_peak_memory_stats(self.device)
+
+    def peak(self) -> int:
+        return max(self.excluded_floor, self.allocated_peak())
+
+
+# Set while a measurement window is open, e.g. by memory_profiling().
+active_peak_tracker: ContextVar[PeakTracker | None] = ContextVar(
+    "active_peak_tracker", default=None
+)
+
+
 @contextlib.contextmanager
 def memory_profiling(
     baseline_snapshot: MemorySnapshot,
@@ -296,12 +324,9 @@ def memory_profiling(
     The increase of `non_torch_memory` from creating the current vLLM instance
     until after profiling to get (c.).
     """
-    from vllm.compilation import monitor as compilation_monitor
-
     gc.collect()
     torch.accelerator.empty_cache()
-    torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
-    compilation_monitor.peak_memory_before_compile = 0
+    tracker = PeakTracker(baseline_snapshot.device_)
 
     result = MemoryProfilingResult(
         before_create=baseline_snapshot,
@@ -311,19 +336,19 @@ def memory_profiling(
 
     result.before_profile.measure()
 
-    yield result
+    token = active_peak_tracker.set(tracker)
+    try:
+        yield result
+    finally:
+        active_peak_tracker.reset(token)
 
     gc.collect()
     torch.accelerator.empty_cache()
 
     result.after_profile.measure()
-
-    # The compile peak was reset when compilation finished. Add back the peak
-    # from before compilation, such as a multimodal encoder pass.
-    result.after_profile.torch_peak = max(
-        result.after_profile.torch_peak,
-        compilation_monitor.peak_memory_before_compile,
-    )
+    # Excluding a step resets the allocator peak; the tracker keeps the peak
+    # from before it, such as a multimodal encoder pass.
+    result.after_profile.torch_peak = tracker.peak()
 
     diff_profile = result.after_profile - result.before_profile
     diff_from_create = result.after_profile - result.before_create

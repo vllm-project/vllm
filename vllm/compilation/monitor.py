@@ -5,44 +5,14 @@ import contextlib
 import time
 from collections.abc import Generator
 
-import torch
-
 from vllm.config import CompilationMode, VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.mem_utils import active_peak_tracker
 
 logger = init_logger(__name__)
 
 # Shared global so backends.py can read the start time for Dynamo timing.
 torch_compile_start_time: float = 0.0
-
-# Allocator peak from before compilation. memory_profiling() adds it back
-# after the compile peak is reset, so the KV cache size ignores the compile.
-peak_memory_before_compile: int = 0
-
-
-def _peak_allocated_bytes() -> int:
-    from vllm.platforms import current_platform
-
-    if not current_platform.is_cuda_alike():
-        return 0
-
-    device = torch.device(current_platform.current_device())
-    return torch.accelerator.memory_stats(device).get("allocated_bytes.all.peak", 0)
-
-
-def _discard_compilation_peak(peak_before_compile: int) -> None:
-    """Drop the high-water mark left by compilation, keeping any earlier peak."""
-    global peak_memory_before_compile
-
-    from vllm.platforms import current_platform
-
-    if not current_platform.is_cuda_alike():
-        return
-
-    peak_memory_before_compile = max(peak_memory_before_compile, peak_before_compile)
-    torch.accelerator.reset_peak_memory_stats(
-        torch.device(current_platform.current_device())
-    )
 
 
 @contextlib.contextmanager
@@ -61,12 +31,16 @@ def monitor_torch_compile(
 
     `announce_start=False` suppresses the "Starting torch.compile" line;
     used by the AOT-load probe so a failed load attempt doesn't announce a
-    compile it didn't perform. `discard_peak=False` keeps the allocator peak,
-    for blocks that also run a real forward.
+    compile it didn't perform. Inside a measurement window such as
+    `memory_profiling()` the compile peak is excluded; `discard_peak=False`
+    keeps it, for blocks that also run a real forward.
     """
     global torch_compile_start_time
     torch_compile_start_time = time.perf_counter()
-    peak_before_compile = _peak_allocated_bytes()
+    # Only a measurement window excludes the compile peak; outside one the
+    # allocator peak belongs to someone else and is left alone.
+    tracker = active_peak_tracker.get() if discard_peak else None
+    peak_before_compile = tracker.allocated_peak() if tracker else 0
 
     compilation_config = vllm_config.compilation_config
     log_prefix = f"[{tag}] " if tag else ""
@@ -87,8 +61,8 @@ def monitor_torch_compile(
     except Exception:
         raise
     else:
-        if discard_peak:
-            _discard_compilation_peak(peak_before_compile)
+        if tracker is not None:
+            tracker.exclude_since(peak_before_compile)
         total_compile_time = time.perf_counter() - torch_compile_start_time
         if compilation_config.mode == CompilationMode.VLLM_COMPILE:
             if is_encoder:
