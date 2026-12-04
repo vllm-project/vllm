@@ -683,7 +683,9 @@ class Worker(WorkerBase):
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            self._pp_transport = create_pp_transport(
+                self.vllm_config, persistent, self.model_runner.pp_handler
+            )
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
