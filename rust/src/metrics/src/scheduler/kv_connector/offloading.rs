@@ -599,9 +599,9 @@ impl OffloadingMetrics {
             let labels = engine_labels(engine)
                 .chain([("transfer_type".to_string(), transfer_type.to_string())])
                 .collect();
-            self.total_bytes.get_or_create(&labels);
-            self.total_time.get_or_create(&labels);
-            self.size.get_or_create(&labels);
+            let _ = self.total_bytes.get_or_create(&labels);
+            let _ = self.total_time.get_or_create(&labels);
+            let _ = self.size.get_or_create(&labels);
         }
     }
 
