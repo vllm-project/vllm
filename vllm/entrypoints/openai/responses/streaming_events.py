@@ -80,8 +80,11 @@ from vllm.entrypoints.openai.responses.utils import (
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
     extend_custom_tool_input_prefix,
+    make_tool_search_call,
     resolve_responses_tool_call_name,
+    tool_search_names,
 )
+from vllm.logprobs import LogprobsOnePosition
 from vllm.outputs import CompletionOutput
 from vllm.parser.harmony import Segment
 from vllm.renderers.chat_utils import make_tool_call_id
@@ -108,7 +111,7 @@ def _resolve_mcp_name_label(recipient: str) -> tuple[str, str]:
     return recipient, TOOL_NAME_TO_MCP_SERVER_LABEL.get(recipient, recipient)
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamingState:
     """Mutable state for streaming event processing."""
 
@@ -118,6 +121,11 @@ class StreamingState:
     current_call_id: str = ""
     sent_output_item_added: bool = False
     is_first_function_call_delta: bool = False
+    # (token_id, logprobs) of output text tokens not yet sent on a delta,
+    # e.g. part of a multi-byte character whose delta is still empty.
+    pending_logprobs: list[tuple[int, LogprobsOnePosition]] = field(
+        default_factory=list
+    )
 
     def reset_for_new_item(self) -> None:
         """Reset state when expecting a new output item."""
@@ -126,6 +134,7 @@ class StreamingState:
         self.sent_output_item_added = False
         self.is_first_function_call_delta = False
         self.current_call_id = ""
+        self.pending_logprobs = []
 
 
 def is_mcp_tool_by_namespace(
@@ -150,6 +159,7 @@ def is_mcp_tool_by_namespace(
 def emit_text_delta_events(
     delta: str,
     state: StreamingState,
+    logprobs: list[response_output_text.Logprob] | None = None,
 ) -> list[StreamingResponsesResponse]:
     """Emit events for text content delta streaming."""
     events: list[StreamingResponsesResponse] = []
@@ -194,8 +204,7 @@ def emit_text_delta_events(
             output_index=state.current_output_index,
             item_id=state.current_item_id,
             delta=delta,
-            # TODO, use logprobs from ctx.last_request_output
-            logprobs=[],
+            logprobs=_to_stream_logprobs(logprobs or []),
         )
     )
     return events
@@ -385,12 +394,14 @@ def emit_code_interpreter_delta_events(
 def emit_text_output_done_events(
     text: str,
     state: StreamingState,
+    logprobs: list[response_output_text.Logprob] | None = None,
 ) -> list[StreamingResponsesResponse]:
     """Emit events when a final text output item completes."""
     text_content = ResponseOutputText(
         type="output_text",
         text=text,
         annotations=[],
+        logprobs=logprobs,
     )
     events: list[StreamingResponsesResponse] = []
     events.append(
@@ -570,6 +581,7 @@ def emit_content_delta_events(
     segment: Segment,
     state: StreamingState,
     function_tool_names: frozenset[str] | None = None,
+    logprobs: list[response_output_text.Logprob] | None = None,
 ) -> list[StreamingResponsesResponse]:
     """Emit events for content delta streaming based on channel type.
 
@@ -586,7 +598,7 @@ def emit_content_delta_events(
     if channel in ("final", "commentary") and recipient is None:
         # Preambles (commentary with no recipient) and final messages
         # are both user-visible text.
-        return emit_text_delta_events(delta, state)
+        return emit_text_delta_events(delta, state, logprobs)
     elif channel == "analysis" and recipient is None:
         return emit_reasoning_delta_events(delta, state)
     elif recipient is not None:
@@ -608,6 +620,7 @@ def emit_previous_item_done_events(
     previous_item: HarmonyMessage,
     state: StreamingState,
     function_tool_names: frozenset[str] | None = None,
+    logprobs: list[response_output_text.Logprob] | None = None,
 ) -> list[StreamingResponsesResponse]:
     """Emit done events for the previous item when expecting a new start.
 
@@ -639,7 +652,7 @@ def emit_previous_item_done_events(
     elif previous_item.channel in ("commentary", "final"):
         # Preambles (commentary with no recipient) and final messages
         # are both user-visible text.
-        return emit_text_output_done_events(text, state)
+        return emit_text_output_done_events(text, state, logprobs)
     return []
 
 
@@ -815,7 +828,7 @@ class _StateType(Enum):
     TOOL_CALL = auto()
 
 
-@dataclass
+@dataclass(slots=True)
 class SimpleStreamingState:
     output_index: int = 0
     current_item_id: str = ""
@@ -829,6 +842,7 @@ class SimpleStreamingState:
     tool_call_namespace: str | None = None
     tool_call_index: int | None = None
     tool_call_is_custom: bool = False
+    tool_call_is_tool_search: bool = False
     tool_call_payload: str = ""
     # End of the custom-tool arguments decoded into tool_call_payload, or -1
     # once they need a full decode.
@@ -1055,21 +1069,30 @@ def emit_simple_tool_call_open(
     namespace: str | None = None,
     is_custom: bool = False,
     call_id: str | None = None,
+    is_tool_search: bool = False,
 ) -> list[StreamingResponsesResponse]:
     state.current_state = _StateType.TOOL_CALL
-    state.current_item_id = (
-        f"ctc_{random_uuid()}" if is_custom else f"fc_{random_uuid()}"
-    )
+    if is_tool_search:
+        state.current_item_id = f"tsc_{random_uuid()}"
+    elif is_custom:
+        state.current_item_id = f"ctc_{random_uuid()}"
+    else:
+        state.current_item_id = f"fc_{random_uuid()}"
     state.tool_call_id = call_id or make_tool_call_id()
     state.tool_call_name = name
     state.tool_call_namespace = namespace
     state.tool_call_index = index
     state.tool_call_is_custom = is_custom
+    state.tool_call_is_tool_search = is_tool_search
     state.tool_call_payload = ""
     state.tool_call_payload_end = 0
     state.accumulated_text = ""
     item: ResponseOutputItem
-    if is_custom:
+    if is_tool_search:
+        item = make_tool_search_call(
+            state.tool_call_id, "", "in_progress", item_id=state.current_item_id
+        )
+    elif is_custom:
         item = ResponseCustomToolCall(
             type="custom_tool_call",
             id=state.current_item_id,
@@ -1138,6 +1161,10 @@ def emit_simple_tool_call_delta(
     delta: str,
 ) -> list[StreamingResponsesResponse]:
     state.accumulated_text += delta
+    if state.tool_call_is_tool_search:
+        # There is no delta event for tool_search_call arguments; they are
+        # sent in full with the item's done event.
+        return []
     if state.tool_call_is_custom:
         return _emit_custom_tool_input_delta(state, _custom_tool_input_prefix(state))
     return [
@@ -1157,7 +1184,15 @@ def emit_simple_tool_call_done(
 ) -> list[StreamingResponsesResponse]:
     events: list[StreamingResponsesResponse]
     item: ResponseOutputItem
-    if state.tool_call_is_custom:
+    if state.tool_call_is_tool_search:
+        events = []
+        item = make_tool_search_call(
+            state.tool_call_id,
+            state.accumulated_text,
+            status,
+            item_id=state.current_item_id,
+        )
+    elif state.tool_call_is_custom:
         payload = decode_custom_tool_input(state.accumulated_text)
         events = _emit_custom_tool_input_delta(state, payload)
         events.append(
@@ -1207,6 +1242,7 @@ def emit_simple_tool_call_done(
     state.output_index += 1
     state.tool_call_namespace = None
     state.tool_call_is_custom = False
+    state.tool_call_is_tool_search = False
     state.current_state = _StateType.NONE
     return events
 
@@ -1291,6 +1327,7 @@ class SimpleStreamingEventProcessor:
         self.state = state or SimpleStreamingState()
         self.tool_call_name_map = build_responses_tool_call_name_map(tools)
         self.custom_tool_names = custom_tool_names(tools)
+        self.tool_search_names = tool_search_names(tools)
         self.output_items: list[ResponseOutputItem] = []
 
     def resolve_target_state(
@@ -1365,6 +1402,7 @@ class SimpleStreamingEventProcessor:
                 call_name.namespace,
                 call_name.name in self.custom_tool_names,
                 tool_call.id,
+                tool_call.function.name in self.tool_search_names,
             )
         return handlers.open_fn(self.state)
 

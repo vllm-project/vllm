@@ -509,12 +509,19 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
         SUPPORTED_W_A = [
-            (kFp8Static128BlockSym, kFp8Dynamic128Sym),
+            (kFp8Static128BlockSym, None),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
 
@@ -703,6 +710,7 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
             RoutingMethodType.DeepseekV4,
         ]
 
@@ -917,10 +925,13 @@ class CPUExpertsInt4(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
@@ -1104,10 +1115,13 @@ class CPUExpertsInt8(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
@@ -1589,10 +1603,13 @@ class ZenCPUExpertsInt8(mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
+        # Routing is done by CPURouter before apply(), so the scoring doesn't
+        # matter here.
         return routing_method in [
             RoutingMethodType.Default,
             RoutingMethodType.Renormalize,
             RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
         ]
 
     @staticmethod
