@@ -9,7 +9,7 @@ use thiserror_ext::AsReport;
 
 use super::DeepSeekV32ChatRenderer;
 use crate::EffortValue;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 use crate::request::{
@@ -319,8 +319,9 @@ fn tool_results_require_matching_tool_call_ids() {
 
     let error = render_result(&request).unwrap_err();
 
-    expect!["chat template error: invalid DeepSeek V3.2 tool message: unknown tool_call_id `call-unknown`"]
+    expect!["invalid DeepSeek V3.2 tool message: unknown tool_call_id `call-unknown`"]
         .assert_eq(&error.to_report_string());
+    assert_eq!(error.kind(), ErrorKind::invalid_param("messages"));
 }
 
 #[test]
@@ -332,8 +333,9 @@ fn assistant_after_last_user_requires_reasoning_or_tool_calls() {
 
     let error = render_result(&request).unwrap_err();
 
-    expect!["chat template error: invalid DeepSeek V3.2 assistant message after last user message: expected reasoning or tool calls"]
+    expect!["invalid DeepSeek V3.2 assistant message after last user message: expected reasoning or tool calls"]
         .assert_eq(&error.to_report_string());
+    assert_eq!(error.kind(), ErrorKind::invalid_param("messages"));
 }
 
 #[test]
@@ -389,6 +391,55 @@ fn continue_final_assistant_omits_final_eos() {
 
     expect!["<｜begin▁of▁sentence｜><｜User｜>write<｜Assistant｜></think>partial answer"]
         .assert_eq(&rendered);
+}
+
+/// In thinking mode a continued final turn renders like a complete one without
+/// the EOS; a reasoning-only turn also leaves `</think>` off so the model keeps
+/// reasoning, and a content-only turn is rejected like a complete one.
+#[test]
+fn continue_final_assistant_in_thinking_mode() {
+    let render = |content: Vec<AssistantContentBlock>| {
+        let mut request = thinking_request(vec![
+            ChatMessage::user("Explain."),
+            ChatMessage::assistant_blocks(content),
+        ]);
+        request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+        render_result(&request)
+    };
+    let reasoning = || AssistantContentBlock::Reasoning {
+        text: "Let me consider ".to_string(),
+    };
+    let text = || AssistantContentBlock::Text {
+        text: "The answer is ".to_string(),
+    };
+
+    expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider "]
+        .assert_eq(&render(vec![reasoning()]).unwrap());
+    expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider </think>The answer is "]
+        .assert_eq(&render(vec![reasoning(), text()]).unwrap());
+    assert_eq!(
+        render(vec![text()]).unwrap_err().kind(),
+        ErrorKind::invalid_param("messages")
+    );
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider </think>
+
+        <｜DSML｜function_calls>
+        <｜DSML｜invoke name="weather">
+        <｜DSML｜parameter name="city" string="true">Hangzhou</｜DSML｜parameter>
+        </｜DSML｜invoke>
+        </｜DSML｜function_calls>"#]]
+    .assert_eq(
+        &render(vec![
+            reasoning(),
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: "call-weather".to_string(),
+                name: "weather".to_string(),
+                arguments: "{\"city\":\"Hangzhou\"}".to_string(),
+            }),
+        ])
+        .unwrap(),
+    );
 }
 
 /// Text parts of every role are joined like Python's `string` content format:
