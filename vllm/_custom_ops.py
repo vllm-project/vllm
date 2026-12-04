@@ -2176,6 +2176,35 @@ def muse_fused_allreduce_fill(ptr: int, nbytes: int, pattern: int, device: int) 
     torch.ops._rocm_C.muse_fused_allreduce_fill(ptr, nbytes, pattern, device)
 
 
+def muse_xcc_ids(out: torch.Tensor) -> None:
+    torch.ops._rocm_C.muse_xcc_ids(out)
+
+
+def muse_qkvg_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    workspace: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
+    slot_mapping: torch.Tensor,
+    kv_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    config: list[int],
+) -> None:
+    torch.ops._rocm_C.muse_qkvg_gemm(
+        out, x, x_scale, w, w_scale, workspace, positions, cos_sin_cache,
+        slot_mapping, kv_cache, k_scale, v_scale, num_heads, num_kv_heads, eps,
+        config,
+    )  # fmt: skip
+
+
 # moe
 def moe_sum(
     input: torch.Tensor,

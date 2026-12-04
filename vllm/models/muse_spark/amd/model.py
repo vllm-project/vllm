@@ -12,7 +12,7 @@ from torch import nn
 
 from vllm import envs
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -90,7 +90,7 @@ from .muse_moe_runner import (
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
-from .ops import fused_allreduce
+from .ops import fused_allreduce, qkvg_gemm
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
 from .ops.router_bf16x3 import (
@@ -774,8 +774,7 @@ class MuseSparkAttention(nn.Module):
             reduce_results=not defer_reduce,
             prefix=f"{prefix}.o_proj",
         )
-        if not is_draft:
-            fp8_dense.use_online_fp8(self.qkv_proj, quant_config)
+        qkv_fp8 = not is_draft and fp8_dense.use_online_fp8(self.qkv_proj, quant_config)
 
         # GPT-J style: rotates interleaved adjacent channel pairs.
         self.rotary_emb: RotaryEmbedding | None = None
@@ -850,6 +849,14 @@ class MuseSparkAttention(nn.Module):
             and supports_fused_kv_insert(self.attn)
         )
         self.attn.kv_cache_update_bypass = self.fused_qk_norm_rope_kv_insert
+        # The qkv GEMM with that epilogue, on FP8 decode batches.
+        self.qkvg_epilogue = (
+            qkv_fp8
+            and self.fused_qk_norm_rope_kv_insert
+            and qkvg_gemm.available(
+                get_current_vllm_config().parallel_config.use_ubatching
+            )
+        )
 
     @staticmethod
     def compute_attn_temperature_scale(
@@ -869,6 +876,18 @@ class MuseSparkAttention(nn.Module):
             self.attn_temperature_tuning_floor_scale,
             self.attn_temperature_tuning_q_scale,
         )
+
+    def _split_qkvg(
+        self, qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`(q, k, v, o_gate)` views of `qkv`; Ulysses steps pass `[q|k|v]` rows
+        without the o-gate."""
+        qkv_size = self.q_size + 2 * self.kv_size
+        q, k, v = qkv[:, :qkv_size].split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        )
+        og = qkv[:, qkv_size:] if self.use_o_gate and qkv.shape[1] > qkv_size else None
+        return q, k, v, og
 
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor
@@ -897,12 +916,7 @@ class MuseSparkAttention(nn.Module):
                 self.rms_norm_eps,
             )
 
-        # Ulysses steps pass [q|k|v] rows without the o-gate.
-        qkv_size = self.q_size + 2 * self.kv_size
-        q, k, v = qkv[:, :qkv_size].split(
-            [self.q_size, self.kv_size, self.kv_size], dim=-1
-        )
-        og = qkv[:, qkv_size:] if self.use_o_gate and qkv.shape[1] > qkv_size else None
+        q, k, v, og = self._split_qkvg(qkv)
         if self.fused_qk_norm_rope_kv_insert:
             return q, k, v, og
 
@@ -963,8 +977,28 @@ class MuseSparkAttention(nn.Module):
         if shard is not None:
             xq = usp.gather_bytes(xq, shard)
             xs = shard.gather(xs)
-        qkv, _ = self.qkv_proj(fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype))
-        q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
+        qkv = None
+        if self.qkvg_epilogue:
+            qkv = qkvg_gemm.qkvg_norm_rope_kv(
+                xq,
+                xs,
+                self.qkv_proj,
+                positions,
+                self.rotary_emb.cos_sin_cache
+                if self.use_rope and self.rotary_emb
+                else None,
+                self.attn.layer_name,
+                self.num_heads,
+                self.num_kv_heads,
+                self.rms_norm_eps,
+            )
+        if qkv is not None:
+            q, k, v, og = self._split_qkvg(qkv)
+        else:
+            qkv, _ = self.qkv_proj(
+                fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype)
+            )
+            q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
         if self.fused_qk_norm_rope_kv_insert:
             attn_output = self.attn(q, None, None)
         else:

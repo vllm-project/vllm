@@ -167,6 +167,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "muse_fused_allreduce_fill(int ptr, int nbytes, int pattern, int device) "
       "-> ()",
       &muse_fused_allreduce_fill);
+
+  // Muse Spark qkv GEMM with the QK-norm / RoPE / KV insert epilogue (gfx950);
+  // see csrc/muse_spark/qkvg_gemm_rocm.cuh.
+  rocm_ops.def("muse_xcc_ids(Tensor! out) -> ()");
+  rocm_ops.impl("muse_xcc_ids", torch::kCUDA, &muse_xcc_ids);
+  rocm_ops.def(
+      "muse_qkvg_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, Tensor positions, "
+      "Tensor? cos_sin_cache, Tensor slot_mapping, Tensor! kv_cache, "
+      "Tensor k_scale, Tensor v_scale, int num_heads, int num_kv_heads, "
+      "float eps, int[] config) -> ()");
+  rocm_ops.impl("muse_qkvg_gemm", torch::kCUDA, &muse_qkvg_gemm);
 #endif  // VLLM_ROCM_MUSE_SPARK
 
 #ifdef VLLM_ROCM_GFX115X
