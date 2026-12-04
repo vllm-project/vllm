@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Tree verification on the FlashInfer attention backend."""
+
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import torch
+
+from vllm.config import get_current_vllm_config
+from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (
+    _TREE_ATTENTION_WINDOW_KERNEL,
+)
+from vllm.v1.attention.backends.flashinfer import (
+    FlashInferBackend,
+    FlashInferDecodeKernel,
+    FlashInferImpl,
+    FlashInferMetadata,
+    FlashInferTrtllmAPIDecode,
+)
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
+
+
+class TreeVerifyFlashInferImpl(FlashInferImpl):
+    """FlashInfer attention that can verify the rows of a decode step as a tree.
+
+    A tree step verifies `N` rows of one request behind `P` committed tokens;
+    row `j` is tree node `j` and must attend to the committed context and to
+    the nodes on its own root path only. The trtllm-gen decode kernel offers a
+    causal mask only, so the attention of a row is taken in two parts:
+
+    1. The stock decode call with the tree's `prefix_lens` (`max(P, N)`) as
+       `seq_lens` and an LSE buffer: row `j` sees the positions
+       `0 .. P - N + j` and no tree node.
+    2. One launch of `TreeAttentionWindowKernel`, which adds the at most
+       `2 * N - 1` keys per row that part 1 left out and merges in place.
+
+    With `P < N` the result of part 1 is not used.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.tree: TreeState | None = None
+        vllm_config = get_current_vllm_config()
+        attention_config = vllm_config.attention_config
+        # The model builds this backend whatever the server selects for full
+        # attention (a sliding window is refused below).
+        selected_backend = attention_config.backend_per_kind.get(
+            KVCacheSpecKind.FULL_ATTENTION.value, attention_config.backend
+        )
+        requirements = {
+            "the FlashInfer attention backend (--attention-backend)": (
+                selected_backend in (None, AttentionBackendEnum.FLASHINFER)
+            ),
+            "an fp8 KV cache on every attention layer (--kv-cache-dtype fp8)": (
+                self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            ),
+            "fp8 queries, i.e. trtllm-gen decode on compute capability 10.x": (
+                self.supports_quant_query_input
+            ),
+            # The merge reads and writes the output rows as bf16.
+            "no fused attention output quantization (pass_config.fuse_attn_quant)": (
+                not vllm_config.compilation_config.pass_config.fuse_attn_quant
+            ),
+            "no sliding window": self.window_left == -1,
+            "no attention sinks": self.sinks is None,
+            "no decode context parallelism": self.dcp_world_size == 1,
+        }
+        if unmet := [name for name, met in requirements.items() if not met]:
+            raise ValueError(f"tree verification requires {'; '.join(unmet)}")
+        # The rows of a tree step: the root and one per speculative token.
+        self.num_nodes = vllm_config.num_speculative_tokens + 1
+        _TREE_ATTENTION_WINDOW_KERNEL.register_warmup(
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_size=self.head_size,
+            num_nodes=self.num_nodes,
+        )
+
+    def bind_tree(self, tree: "TreeState") -> None:
+        """Attach the tree whose `active`, `ancestors` (int32 `[1, N]`) and
+        `prefix_lens` (int32 `[1]`) tree steps read."""
+        num_reqs = tree.ancestors.shape[0]
+        if tree.num_nodes != self.num_nodes or num_reqs != 1:
+            raise ValueError(
+                f"tree verification requires a tree of {self.num_nodes} nodes "
+                "(num_speculative_tokens + 1) of one request for the attention "
+                f"tree kernel, got {tree.num_nodes} nodes of {num_reqs} requests"
+            )
+        self.tree = tree
+        # Base-2 log-sum-exp of the prefix call, per row and query head.
+        self.prefix_lse = torch.zeros(
+            (tree.num_nodes, self.num_heads),
+            dtype=torch.float32,
+            device=tree.ancestors.device,
+        )
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: torch.Tensor,
+        attn_metadata: FlashInferMetadata,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tree = self.tree
+        if tree is None or not tree.active or attn_metadata is None:
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
+
+        decode = attn_metadata.decode
+        num_rows = self.prefix_lse.shape[0]
+        assert (
+            isinstance(decode, FlashInferTrtllmAPIDecode)
+            and decode.kernel == FlashInferDecodeKernel.TRTLLM_GEN
+        ), "A tree step requires the trtllm-gen decode kernel"
+        assert (
+            decode.q_cu_seq_lens is None
+            and attn_metadata.num_decodes == 1
+            and attn_metadata.num_decode_tokens == num_rows
+            and attn_metadata.num_prefill_tokens == 0
+        ), f"A tree step is a uniform decode of {num_rows} rows of one request"
+        assert (
+            query.dtype == torch.float8_e4m3fn
+            and output.dtype == torch.bfloat16
+            and output_scale is None
+        ), "A tree step requires fp8 queries and bf16 output rows"
+
+        # The step's metadata is shared by the layers of its cache group, so
+        # the prefix call gets a copy.
+        prefix_metadata = replace(
+            attn_metadata,
+            decode=replace(decode, seq_lens=tree.prefix_lens, lse=self.prefix_lse),
+        )
+        super().forward(
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            prefix_metadata,
+            output,
+            output_scale,
+            output_block_scale,
+        )
+        assert self.bmm1_scale is not None and self.bmm2_scale is not None
+        _TREE_ATTENTION_WINDOW_KERNEL(
+            query=query,
+            kv_cache=kv_cache.view(torch.float8_e4m3fn),
+            block_tables=decode.block_tables,
+            seq_lens=decode.seq_lens,
+            ancestors=tree.ancestors,
+            prefix_lse=self.prefix_lse,
+            output=output,
+            bmm1_scale=self.bmm1_scale,
+            bmm2_scale=self.bmm2_scale,
+        )
+        return output
+
+
+class TreeVerifyFlashInferBackend(FlashInferBackend):
+    """FlashInfer backend whose attention layers can verify a draft tree."""
+
+    @staticmethod
+    def get_impl_cls() -> type[TreeVerifyFlashInferImpl]:
+        return TreeVerifyFlashInferImpl

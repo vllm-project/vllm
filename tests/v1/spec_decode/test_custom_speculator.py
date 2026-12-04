@@ -316,6 +316,16 @@ def test_speculator_config_selection(method, declared, multi_module, expected):
     assert config_cls.__name__ == expected
 
 
+def test_speculator_config_selection_litetree():
+    # A LiLiCorr draft checkpoint that ships a tree head selects LiteTree.
+    spec = _checkpoint_spec("dflash", "org/draft", _LILICORR)
+    spec.draft_model_config.hf_config.dflash_config = {"litetree_enabled": True}
+
+    config_cls = speculator_config_module.get_speculator_config_class(spec)
+
+    assert config_cls.__name__ == "LiteTreeSpeculatorConfig"
+
+
 @pytest.mark.parametrize(
     ("architecture", "expected"),
     [
