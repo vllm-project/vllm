@@ -44,6 +44,7 @@ from vllm.config import (
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
+    SpeculativeConfig,
     VllmConfig,
     WeightTransferConfig,
 )
@@ -55,7 +56,6 @@ from vllm.config.kernel import (
     bind_passthrough_all2all_backend,
 )
 from vllm.config.parallel import _is_gb200_gb300_or_vr200
-from vllm.config.utils import replace
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -496,21 +496,35 @@ def test_explicit_megakernel_names_every_unmet_requirement(qwen4_model_config):
         validate_qwen4_mega_moe_deployment(vllm_config)
 
 
-def _resolved(model_config: ModelConfig, moe_backend: str, **parallel) -> VllmConfig:
+def _resolved(
+    model_config: ModelConfig,
+    moe_backend: str,
+    draft_moe_backend: str | None = None,
+    mtp: bool = False,
+    **parallel,
+) -> VllmConfig:
+    parallel_config = ParallelConfig(enable_expert_parallel=True, **parallel)
+    speculative_config = None
+    if mtp:
+        speculative_config = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            moe_backend=draft_moe_backend,
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+        )
     return VllmConfig(
         model_config=copy.deepcopy(model_config),
         load_config=LoadConfig(load_format="dummy"),
-        parallel_config=ParallelConfig(enable_expert_parallel=True, **parallel),
+        parallel_config=parallel_config,
         kernel_config=KernelConfig(moe_backend=moe_backend),
+        speculative_config=speculative_config,
     )
 
 
 @requires_sm100
 def test_auto_resolves_to_the_explicit_config(qwen4_model_config):
-    """On DEP4 `auto` yields the config of an explicit qwen4_mega_moe; when
-    the MTP draft rebuilds it with `auto` (as
-    `SpeculativeConfig.apply_draft_overrides` does), the draft keeps the
-    regular backend and all2all."""
+    """On DEP4 `auto` yields the config of an explicit qwen4_mega_moe."""
     for moe_backend in ("auto", QWEN4_MEGA_MOE):
         vllm_config = _resolved(
             qwen4_model_config,
@@ -523,15 +537,30 @@ def test_auto_resolves_to_the_explicit_config(qwen4_model_config):
             PASSTHROUGH_ALL2ALL_BACKEND
         )
 
-    parallel_config = copy.copy(vllm_config.parallel_config)
-    parallel_config.all2all_backend = "allgather_reducescatter"
-    draft = replace(
-        vllm_config,
-        kernel_config=replace(vllm_config.kernel_config, moe_backend="auto"),
-        parallel_config=parallel_config,
+
+@requires_sm100
+@pytest.mark.parametrize("draft_moe_backend", [None, "flashinfer_trtllm"])
+def test_mtp_draft_leaves_the_megakernel(qwen4_model_config, draft_moe_backend):
+    """The MTP head, whose experts the megakernel cannot run, gets `auto` (or
+    keeps its explicit backend) with the regular all2all, on the target's DP
+    port."""
+    vllm_config = _resolved(
+        qwen4_model_config,
+        "auto",
+        draft_moe_backend,
+        mtp=True,
+        data_parallel_size=4,
+        data_parallel_size_local=4,
     )
-    assert draft.kernel_config.moe_backend == "auto"
+    assert vllm_config.kernel_config.moe_backend == QWEN4_MEGA_MOE
+    assert vllm_config.speculative_config is not None
+    draft = vllm_config.speculative_config.apply_draft_overrides(vllm_config)
+    assert draft.kernel_config.moe_backend == (draft_moe_backend or "auto")
     assert draft.parallel_config.all2all_backend == "allgather_reducescatter"
+    assert draft.parallel_config.data_parallel_master_port == (
+        vllm_config.parallel_config.data_parallel_master_port
+    )
+    assert vllm_config.parallel_config.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
 
 
 @requires_sm100

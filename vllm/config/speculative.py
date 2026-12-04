@@ -14,7 +14,6 @@ from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
 from vllm.config.kernel import (
     PASSTHROUGH_ALL2ALL_BACKEND,
-    QWEN4_MEGA_MOE,
     SELF_DISPATCHING_MOE_BACKENDS,
     MoEBackend,
     validate_moe_backend,
@@ -1797,16 +1796,6 @@ class SpeculativeConfig:
 
         return draft_parallel_config
 
-    def _draft_moe_backend(self, target_moe_backend: str) -> MoEBackend | None:
-        """The draft's MoE backend override, `None` to inherit the target's.
-
-        qwen4_mega_moe runs only the routed experts of its target model, so a
-        draft of such a target (the FP8 MTP head) selects its own backend.
-        """
-        if self.moe_backend is None and target_moe_backend == QWEN4_MEGA_MOE:
-            return "auto"
-        return self.moe_backend
-
     def _verify_draft_eplb_config(self) -> None:
         """Validate EPLB against draft experts and the topology they use."""
         draft_model_config = self.draft_model_config
@@ -1962,19 +1951,16 @@ class SpeculativeConfig:
         applied separately, including the draft-specific redundant-expert count
         from eplb_config.
         """
-        target_moe_backend = vllm_config.kernel_config.moe_backend
-        moe_backend = self._draft_moe_backend(target_moe_backend)
         overrides: dict[str, Any] = {}
         for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
-            value = moe_backend if src == "moe_backend" else getattr(self, src)
-            if value is not None:
+            if (value := getattr(self, src)) is not None:
                 overrides[config_name] = replace(
                     getattr(vllm_config, config_name), **{dst: value}
                 )
         if (
-            moe_backend is not None
-            and moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
-            and target_moe_backend in SELF_DISPATCHING_MOE_BACKENDS
+            self.moe_backend is not None
+            and self.moe_backend not in SELF_DISPATCHING_MOE_BACKENDS
+            and vllm_config.kernel_config.moe_backend in SELF_DISPATCHING_MOE_BACKENDS
             and vllm_config.parallel_config.all2all_backend
             == PASSTHROUGH_ALL2ALL_BACKEND
         ):

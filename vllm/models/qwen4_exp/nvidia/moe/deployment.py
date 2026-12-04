@@ -190,6 +190,11 @@ def maybe_select_qwen4_mega_moe(vllm_config: "VllmConfig") -> None:
         vllm_config.parallel_config.data_parallel_size,
     )
     kernel_config.moe_backend = QWEN4_MEGA_MOE
+    # The megakernel runs only the target's routed experts; the MTP head
+    # (FP8 experts) picks its own backend.
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is not None and speculative_config.moe_backend is None:
+        speculative_config.moe_backend = "auto"
 
 
 def validate_qwen4_mega_moe_deployment(vllm_config: "VllmConfig") -> None:

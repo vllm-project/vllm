@@ -37,7 +37,6 @@ class _SpeculativeConfig:
     draft_model_config: object = None
     draft_load_config: object = None
 
-    _draft_moe_backend = SpeculativeConfig._draft_moe_backend
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
 
@@ -111,17 +110,17 @@ def test_override_does_not_mutate_the_target_config():
 @pytest.mark.parametrize(
     ("target_moe", "draft_moe"),
     [
-        ("qwen4_mega_moe", None),
+        ("qwen4_mega_moe", "auto"),
         ("qwen4_mega_moe", "flashinfer_trtllm"),
         ("flashinfer_moe_ep_cutedsl", "flashinfer_trtllm"),
     ],
 )
 def test_draft_leaves_self_dispatching_target_backend(target_moe, draft_moe):
     """A draft on a regular backend gets the regular all2all instead of the
-    target's pass-through; qwen4_mega_moe's draft picks its own backend."""
+    target's pass-through (`auto` is what qwen4_mega_moe sets for its draft)."""
     cfg = _self_dispatching_config(target_moe, draft_moe)
     used = _capture_draft_config(cfg)
-    assert used.kernel_config.moe_backend == (draft_moe or "auto")
+    assert used.kernel_config.moe_backend == draft_moe
     assert used.parallel_config.all2all_backend == "allgather_reducescatter"
     assert cfg.kernel_config.moe_backend == target_moe
     assert cfg.parallel_config.all2all_backend == "passthrough"
