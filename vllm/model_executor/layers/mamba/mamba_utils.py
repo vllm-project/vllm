@@ -4,7 +4,7 @@
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import torch
 
@@ -20,17 +20,9 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
-
 logger = init_logger(__name__)
 
 ConvStateLayoutType = Literal["SD", "DS"]
-
-
-def mamba_state_alignment(vllm_config: "VllmConfig") -> int:
-    # FlashInfer loads state and ring caches with 16-byte cp.async instructions.
-    return 16 if vllm_config.use_flashinfer_replayssm else 1
 
 
 @functools.lru_cache
@@ -69,17 +61,6 @@ class MambaStateDtypeCalculator:
         return (state_dtype,)
 
     @classmethod
-    def mamba1_state_dtype(
-        cls,
-        model_dtype: ModelDType | torch.dtype,
-        mamba_cache_dtype: MambaDType,
-        mamba_ssm_cache_dtype: MambaDType,
-    ) -> tuple[torch.dtype, ...]:
-        return cls._mamba_state_dtype(
-            model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
-        )
-
-    @classmethod
     def mamba2_state_dtype(
         cls,
         model_dtype: ModelDType | torch.dtype,
@@ -97,10 +78,17 @@ class MambaStateDtypeCalculator:
         model_dtype: ModelDType | torch.dtype,
     ) -> tuple[torch.dtype, ...]:
         """Append the ReplaySSM ring dtypes to a base `(conv, ssm)` tuple:
-        `(x_cache, dt_cache, B_cache)` = `(activation, fp32, activation)`.
+        `(x_cache, B_cache, dt_cache, trackers)` =
+        `(activation, activation, fp32, int32)`.
         """
         activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
-        return (*base_dtypes, activation_dtype, torch.float32, activation_dtype)
+        return (
+            *base_dtypes,
+            activation_dtype,
+            activation_dtype,
+            torch.float32,
+            torch.int32,
+        )
 
     @classmethod
     def _mamba_state_dtype(
@@ -132,10 +120,23 @@ class MambaStateDtypeCalculator:
         model_dtype: ModelDType | torch.dtype,
         mamba_cache_dtype: MambaDType,
         mamba_ssm_cache_dtype: MambaDType = "auto",
-    ) -> tuple[torch.dtype, torch.dtype]:
-        return cls._mamba_state_dtype(
+        use_replayssm: bool = False,
+    ) -> tuple[torch.dtype, ...]:
+        """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
+        ring trackers when enabled.
+
+        The `d`/`k` rings use fp16 for bf16 activations; `g` is float32.
+        """
+        base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
+        if not use_replayssm:
+            return base_dtypes
+        activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
+        ring_dtype = (
+            torch.float16 if activation_dtype == torch.bfloat16 else activation_dtype
+        )
+        return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
 
     @classmethod
     def kda_state_dtype(
@@ -174,21 +175,6 @@ class MambaStateShapeCalculator:
         if is_conv_state_dim_first():
             return (dim, state_len)
         return (state_len, dim)
-
-    @classmethod
-    def mamba1_state_shape(
-        cls,
-        tp_world_size: int,
-        intermediate_size: int,
-        state_size: int,
-        conv_kernel: int,
-    ) -> tuple[tuple[int, int], tuple[int, int]]:
-        conv_dim = divide(intermediate_size, tp_world_size)
-        conv_state_shape = cls._orient_conv_shape(conv_dim, conv_kernel - 1)
-
-        temporal_state_shape = (divide(intermediate_size, tp_world_size), state_size)
-
-        return conv_state_shape, temporal_state_shape
 
     @classmethod
     def mamba2_state_shape(
@@ -231,10 +217,18 @@ class MambaStateShapeCalculator:
         tuple[int, int],
         tuple[int, int, int],
         tuple[int, int, int],
-        tuple[int, int],
         tuple[int, int, int],
+        tuple[int, int],
+        tuple[int],
     ]:
-        """Append the physical ReplaySSM ring shapes.
+        """Append the physical ReplaySSM ring shapes `(x, B, dt)` and the
+        per-slot ring trackers `(ring_start, num_committed)`.
+
+        The fp32 dt ring goes after the x and B rings: FlashInfer reads the
+        state and the x and B rings with 16-byte copies, while dt and the
+        trackers need only 4-byte alignment. With dt after them, every
+        16-byte-sensitive state starts at a multiple of 16 bytes for the
+        supported head_dim / d_state values, without padding.
 
         `base_shapes[1]` is `(nheads // tp, head_dim, state_size)`;
         B_cache extends `n_groups` for head shards as in `mamba2_state_shape`.
@@ -249,8 +243,9 @@ class MambaStateShapeCalculator:
         return (
             *base_shapes,
             (local_nheads, ring_buffer_len, head_dim),
-            (local_nheads, ring_buffer_len),
             (local_ngroups, ring_buffer_len, state_size),
+            (local_nheads, ring_buffer_len),
+            (2,),
         )
 
     @classmethod
@@ -286,19 +281,29 @@ class MambaStateShapeCalculator:
         head_v_dim: int,
         conv_kernel_size: int,
         num_spec: int = 0,
+        replayssm_buffer_len: int | None = None,
     ):
+        """Append the ReplaySSM `(d, k, g)` rings of length
+        `replayssm_buffer_len` and the per-slot ring trackers
+        `(ring_start, num_committed)` when it is set."""
         conv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads
         conv_state_shape = cls._orient_conv_shape(
             divide(conv_dim, tp_world_size),
             conv_kernel_size - 1 + num_spec,
         )
 
-        temporal_state_shape = (
-            divide(num_v_heads, tp_world_size),
-            head_v_dim,
-            head_k_dim,
+        local_v_heads = divide(num_v_heads, tp_world_size)
+        temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
+        if replayssm_buffer_len is None:
+            return conv_state_shape, temporal_state_shape
+        return (
+            conv_state_shape,
+            temporal_state_shape,
+            (local_v_heads, replayssm_buffer_len, head_v_dim),
+            (divide(num_k_heads, tp_world_size), replayssm_buffer_len, head_k_dim),
+            (local_v_heads, replayssm_buffer_len),
+            (2,),
         )
-        return conv_state_shape, temporal_state_shape
 
     @classmethod
     def kda_state_shape(
@@ -327,10 +332,10 @@ class MambaStateShapeCalculator:
         return (conv_state_shape, recurrent_state_shape)
 
 
-@dataclass
+@dataclass(slots=True)
 class MambaCopySpec:
     """Data class specifying the memory-copy parameters for Mamba states used for
-    prefix caching in align mode.
+    prefix caching.
 
     Attributes:
         start_addr (int): Starting address for the memory copy operation.
@@ -406,10 +411,6 @@ class MambaStateCopyFuncCalculator:
     @classmethod
     def linear_attention_state_copy_func(cls):
         return (get_temporal_copy_spec,)
-
-    @classmethod
-    def mamba1_state_copy_func(cls):
-        return (get_conv_copy_spec, get_temporal_copy_spec)
 
     @classmethod
     def mamba2_state_copy_func(cls):

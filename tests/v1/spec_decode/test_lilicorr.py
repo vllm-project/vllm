@@ -589,7 +589,7 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
 ):
     from vllm.model_executor.models.lilicorr import LiLiCorr, LiLiCorrForCausalLM
 
-    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)  # type: ignore[type-abstract]
+    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)
     nn.Module.__init__(wrapper)
     wrapper.model = LiLiCorr.__new__(LiLiCorr)
     nn.Module.__init__(wrapper.model)
@@ -716,6 +716,7 @@ def owned_head_model(monkeypatch):
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
+                apply_draft_eplb_overrides=lambda draft_config: draft_config,
             ),
             model_config=SimpleNamespace(
                 get_total_num_hidden_layers=lambda: 0,

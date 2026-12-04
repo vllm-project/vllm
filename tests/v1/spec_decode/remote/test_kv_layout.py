@@ -70,9 +70,9 @@ def test_dense_own_kv_layers_and_blocks_never_alias(kind, layout_name):
     caches = allocate_kv_cache(config, torch.device("cpu"), layout)
     assert config.num_blocks == 5
     group = config.kv_cache_groups[0]
+    assert group.layer_names == names
     assert all(value is spec for value in group.kv_cache_specs.values())
     assert group.manager_config == layer_config.manager_config
-    assert group.is_eagle_group
     for layer, cache in enumerate(caches.values()):
         assert cache.shape == (
             5,
@@ -206,6 +206,7 @@ def test_compressed_packed_padded_and_quantized_pages_are_rejected(spec):
         ({"model_version": "deepseek_v4"}, None),
         ({"is_index_group_leader": True}, None),
         ({"cache_role": SparseCacheRole.INDEXER}, None),
+        ({"cache_role": SparseCacheRole.SPARSE}, None),
         ({}, CrossAttentionManager.config()),
         ({}, SlidingWindowManager.config(sliding_window=8)),
         ({"head_size_v": 3}, None),

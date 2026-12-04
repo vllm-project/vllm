@@ -353,7 +353,7 @@ def test_target_feature_contract_rejects_nested_or_multistream_state(field, valu
 
 def test_mrope_is_not_silently_encoded_as_scalar_positions():
     config = _config()
-    config.model_config.hf_config.rope_scaling = {"mrope_section": [2, 2, 4]}
+    config.model_config.hf_config.rope_parameters = {"mrope_section": [2, 2, 4]}
     with pytest.raises(ValueError, match="scalar positions and text features"):
         create_runtime_contract(config)
 

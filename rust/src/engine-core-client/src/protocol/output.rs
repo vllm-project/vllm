@@ -154,6 +154,10 @@ pub struct EngineCoreOutput {
     /// engine has a `watermark_config`.
     #[serde(default)]
     pub watermarking: Option<bool>,
+    /// Object listing `(key, start, end)` of the request's auxiliary outputs,
+    /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
+    #[serde(default)]
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -208,6 +212,12 @@ pub struct RequestSpecDecodeMetrics {
     /// Proposed draft count per verify step; empty unless `detailed`.
     #[serde(default)]
     pub per_step_drafted: Vec<u64>,
+    /// Total draft tokens the target model ran a forward pass on.
+    #[serde(default)]
+    pub num_verified_tokens: u64,
+    /// Verified draft count per verify step; empty unless `detailed`.
+    #[serde(default)]
+    pub per_step_verified: Vec<u64>,
 }
 
 impl EngineCoreOutput {
@@ -652,6 +662,7 @@ mod tests {
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,
+                            aux_objects: None,
                         },
                     ],
                     scheduler_stats: None,

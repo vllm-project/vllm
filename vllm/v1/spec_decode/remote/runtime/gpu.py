@@ -312,6 +312,7 @@ class GPUDraftStepExecutor(DraftStepExecutor):
                 self.block_tables,
                 self.input_buffers,
                 self.attn_groups,
+                kernel_sizes,
             )
             self.speculator.init_cudagraph_manager(CUDAGraphMode.NONE)
             self.kv_caches = init_kv_cache(

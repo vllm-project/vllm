@@ -86,11 +86,7 @@ def _validate_mtp_contract(target: Any, spec: Any) -> None:
         raise ValueError(f"{architecture} supports exactly one speculative token")
     for model in (target, draft):
         hf_config = model.hf_config
-        rope = (
-            getattr(hf_config, "rope_parameters", None)
-            or getattr(hf_config, "rope_scaling", None)
-            or {}
-        )
+        rope = getattr(hf_config, "rope_parameters", None) or {}
         if (
             getattr(model, "is_multimodal_model", False)
             or getattr(model, "uses_mrope", False)
