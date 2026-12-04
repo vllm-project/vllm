@@ -333,7 +333,18 @@ def select_unquantized_moe_backend(
 
     # Handle explicit AITER FP8 configuration.
     if envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE"):
-        skip_aiter_moe = not rocm_aiter_ops.is_fused_moe_enabled()
+        # Importing vllm.platforms.rocm probes the GPU arch, so only do it on ROCm.
+        aiter_moe_unsupported_arch = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1250
+
+            aiter_moe_unsupported_arch = on_gfx1250()
+
+        skip_aiter_moe = (
+            not rocm_aiter_ops.is_fused_moe_enabled()
+            # aiter has no unquantized (bf16/fp16) MoE kernel on gfx1250; use triton
+            or aiter_moe_unsupported_arch
+        )
         if skip_aiter_moe:
             if UnquantizedMoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.AITER)
