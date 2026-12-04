@@ -171,7 +171,7 @@ def test_moe_loads_compressed_tensors_global_scale(
     )
     layer = SimpleNamespace(
         experts=SimpleNamespace(routed_experts=experts),
-        _local_expert_slots=lambda: {0: 0, 1: 1, 2: 2},
+        _local_expert_pairs=lambda: [(0, 0), (1, 1), (2, 2)],
     )
     checkpoint_scale = torch.tensor([[1.0], [2.0], [3.0]])
 
@@ -199,7 +199,7 @@ def test_moe_loads_channelwise_scale_for_tp(
     )
     layer = SimpleNamespace(
         experts=SimpleNamespace(routed_experts=experts),
-        _local_expert_slots=lambda: {0: 0, 2: 1},
+        _local_expert_pairs=lambda: [(0, 0), (2, 1)],
     )
     checkpoint_scale = torch.arange(3 * checkpoint_rows).reshape(3, checkpoint_rows, 1)
 

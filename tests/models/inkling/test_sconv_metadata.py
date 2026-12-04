@@ -8,12 +8,19 @@ tokens must match the searchsorted-based reference, while CUDA graph padding
 must be initialized to safe zero values.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadataBuilder
+from vllm.models.inkling.nvidia.sconv_swa_attn import (
+    InklingConvState,
+    InklingSconvMetadataBuilder,
+)
 from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 CASES = [
     # (query_lens, extra_pad_tokens)
@@ -124,3 +131,27 @@ def test_sconv_metadata_reuses_padded_static_buffers():
     assert torch.count_nonzero(second.seq_idx[5:]) == 0
     assert torch.count_nonzero(second.query_start[5:]) == 0
     assert torch.all(second.slot_mapping[5:] == -1)
+
+
+def test_conv_state_block_size_follows_unified_page(default_vllm_config, dist_init):
+    """unify_kv_cache_spec_page_size scales the conv block up to the attention
+    page, so the conv kernels must index the bound cache with the scaled size."""
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    owner = InklingConvState(
+        num_kv_heads=4, head_dim=64, hidden_size=1024, kernel_size=4, prefix="conv"
+    )
+    conv_spec = owner.get_kv_cache_spec(default_vllm_config)
+    attn_spec = FullAttentionSpec(
+        block_size=64, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    unified = unify_kv_cache_spec_page_size({"conv": conv_spec, "attn": attn_spec})
+    block_size = unified["conv"].block_size
+    assert block_size > conv_spec.block_size
+
+    owner.bind_kv_cache(
+        torch.empty(
+            2, owner.num_kv_heads, block_size, owner.head_size, dtype=torch.bfloat16
+        )
+    )
+
+    assert owner.block_size == block_size
