@@ -216,8 +216,6 @@ def flashinfer_moe_ep_unsupported_reasons(
         or (weight_format == "mxfp4" and capability == _SM90_CAPABILITY)
     ):
         unsupported.append("EPLB")
-    elif is_sm107_device() and vllm_config.parallel_config.enable_eplb:
-        unsupported.append("EPLB on SM107")
     return tuple(unsupported)
 
 
