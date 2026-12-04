@@ -111,7 +111,8 @@ def test_block_fp8_activation_quant_config_is_block_quantized():
     assert qc.quant_dtype == current_platform.fp8_dtype()
 
 
-def test_default_activation_quant_config_defers_to_humming():
+@pytest.mark.parametrize("opaque_dtype", [False, True], ids=["native", "opaque"])
+def test_default_activation_quant_config_defers_to_humming(opaque_dtype):
     """Without a block activation shape the config stays per-token (the deferred
     path): Humming quantizes internally, preserving pre-existing behavior for
     every non-block-FP8 scheme."""
@@ -121,12 +122,15 @@ def test_default_activation_quant_config_defers_to_humming():
     from vllm.platforms import current_platform
 
     qc = make_humming_moe_quant_config(
-        quant_dtype=current_platform.fp8_dtype(),
+        quant_dtype="float8e4m3" if opaque_dtype else current_platform.fp8_dtype(),
         weight_dtype="float4e2m1",
         humming_configs=_PLACEHOLDER_HUMMING_CONFIGS,
     )
     assert not qc.is_block_quantized
     assert qc.per_act_token_quant
+    assert qc.is_quantized
+    assert qc.scale_shape(32, 128) == (32, 1)
+    assert qc.batched_scale_shape(8, 32, 128) == (8, 32, 1)
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")

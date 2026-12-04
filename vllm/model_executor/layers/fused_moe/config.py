@@ -20,10 +20,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP4_DTYPE,
     FP8_DTYPE,
     INT4_DTYPE,
+    INT8_DTYPE,
     MXFP_SCALE_DTYPE,
     GroupShape,
     QuantKey,
     ScaleDesc,
+    kInt4Static32GroupScale,
+    kInt4StaticGroupScale,
+    kInt8StaticGroupScale,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
@@ -447,7 +451,7 @@ class FusedMoEQuantSchema:
         max_tokens: int,
         hidden_dim: int,
     ) -> tuple[int, int] | None:
-        if not self.is_quantized:
+        if not self.is_quantized and self.a1.legacy_dtype_override is None:
             return None
         if self.is_block_quantized:
             assert self.block_shape is not None
@@ -463,11 +467,8 @@ class FusedMoEQuantSchema:
         max_tokens: int,
         hidden_dim: int,
     ) -> tuple[int, int, int] | None:
-        if not self.is_quantized:
-            return None
         scale_shape = self.scale_shape(max_tokens, hidden_dim)
-        assert scale_shape is not None
-        return (num_experts, *scale_shape)
+        return (num_experts, *scale_shape) if scale_shape is not None else None
 
 
 def _is_fp4_key(key: QuantKey | None) -> bool:
@@ -513,12 +514,13 @@ def _legacy_quant_dtype(key: QuantKey | None) -> torch.dtype | str | None:
     if isinstance(dtype, ScalarType):
         if dtype in (INT4_DTYPE, scalar_types.uint4):
             return "int4"
+        if dtype in (INT8_DTYPE, scalar_types.uint8):
+            return torch.int8
         if dtype == scalar_types.float6_e3m2f:
             return "mxfp6_e3m2"
         if dtype == scalar_types.float6_e2m3f:
             return "mxfp6_e2m3"
-    if dtype == INT4_DTYPE:
-        return "int4"
+        return str(dtype)
     return dtype
 
 
@@ -551,6 +553,13 @@ def _static_quant_key(
 
     static = not is_activation or isinstance(desc.scale, torch.Tensor)
     symmetric = desc.zp is None
+    # WNA16 carries its tuning group size as [0, group_size]. The oracle uses
+    # the packed weight dtype and canonical scale descriptors for selection.
+    wna16_group_size = (
+        shape.col
+        if not is_activation and shape is not None and shape.row == 0
+        else None
+    )
 
     if isinstance(dtype, str):
         if dtype == "nvfp4":
@@ -585,17 +594,20 @@ def _static_quant_key(
                 symmetric=symmetric,
             )
         if dtype == "int4":
-            group_shape = shape or GroupShape(1, -1)
-            int4_dtype = scalar_types.uint4 if desc.zp is not None else INT4_DTYPE
-            return QuantKey(
-                int4_dtype,
-                ScaleDesc(
+            int4_dtype = INT4_DTYPE if symmetric else scalar_types.uint4
+            if wna16_group_size is None:
+                scale = ScaleDesc(
                     _tensor_scale_dtype(desc, torch.float16),
                     static,
-                    group_shape,
-                ),
-                symmetric=symmetric,
-            )
+                    shape or GroupShape.PER_TOKEN,
+                )
+            else:
+                scale = (
+                    kInt4Static32GroupScale
+                    if wna16_group_size == 32
+                    else kInt4StaticGroupScale
+                )
+            return QuantKey(int4_dtype, scale, symmetric=symmetric)
         if dtype != "fp8":
             # Opaque checkpoint codecs cannot be represented by QuantKey yet.
             return None
@@ -614,6 +626,9 @@ def _static_quant_key(
             symmetric=symmetric,
         )
     if key_dtype == torch.int8:
+        if wna16_group_size is not None:
+            int8_dtype = INT8_DTYPE if symmetric else scalar_types.uint8
+            return QuantKey(int8_dtype, kInt8StaticGroupScale, symmetric=symmetric)
         if shape is not None:
             group_shape = (
                 GroupShape.PER_CHANNEL
@@ -1208,6 +1223,7 @@ def gptq_marlin_moe_quant_config(
     a_shape = w_shape  # Same as weight shape for alignment
 
     # Determine weight dtype
+    weight_dtype: torch.dtype | str
     if weight_bits == 4:
         weight_dtype = "int4"
     elif weight_bits == 8:

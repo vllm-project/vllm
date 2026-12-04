@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
     Int4EmulationTritonExperts,
 )
+from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+    make_wna16_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     make_mxfp4_moe_quant_config,
@@ -41,10 +44,16 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    QuantKey,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
+    kInt4Static,
+    kInt4Static32,
+    kInt4Static32Asym,
+    kInt4StaticAsym,
+    kInt8Static,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
@@ -371,6 +380,31 @@ def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
     assert config.block_shape == [128, 128]
     assert config.quant_schema.w1.legacy_group_shape is None
     assert config.quant_schema.w2.legacy_group_shape is None
+
+
+@pytest.mark.parametrize(
+    ("num_bits", "group_size", "expected_key"),
+    [
+        (4, 32, kInt4Static32),
+        (4, 32, kInt4Static32Asym),
+        (4, 128, kInt4Static),
+        (4, 128, kInt4StaticAsym),
+        (8, 128, kInt8Static),
+    ],
+)
+def test_wna16_weight_keys_match_oracle(
+    num_bits: int, group_size: int, expected_key: QuantKey
+) -> None:
+    scale = torch.ones(1, dtype=torch.float16)
+    zp = None if expected_key.symmetric else torch.zeros(1, dtype=torch.int32)
+    config = make_wna16_moe_quant_config(
+        scale, scale, group_size, num_bits, w1_zp=zp, w2_zp=zp
+    )
+
+    assert config.quant_schema.weight_key == expected_key
+    assert config.quant_schema.w1.legacy_group_shape == GroupShape(0, group_size)
+    assert config.block_shape == [0, group_size]
+    assert config.weight_quant_dtype == ("int4" if num_bits == 4 else torch.int8)
 
 
 def test_int4_emulation_uses_bf16_tuning_config() -> None:
