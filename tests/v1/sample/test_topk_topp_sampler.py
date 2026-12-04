@@ -1118,26 +1118,42 @@ class TestTritonTopkTopp:
         apply_top_k_top_p_triton(logits, k, None)
         _assert_exact_filter(source, logits, k, None)
 
-    def test_batch_invariant_rows_match_alone(self, monkeypatch: pytest.MonkeyPatch):
-        """Under VLLM_BATCH_INVARIANT=1 a row's top-p mask must not depend on how many
-        rows share the call. The split counts follow the row count otherwise: they set
-        how the top-p mass is summed, which moves cuts at nearly tied masses."""
+    @pytest.mark.parametrize("use_k", [False, True], ids=["top_p", "top_k_top_p"])
+    def test_batch_invariant_rows_match_alone(
+        self, monkeypatch: pytest.MonkeyPatch, use_k: bool
+    ):
+        """Under VLLM_BATCH_INVARIANT=1 a row's mask must not depend on how many rows
+        share the call. The split counts follow the row count otherwise: they set how
+        the top-p mass and the masses above histogram cuts are summed, which moves cuts
+        at nearly tied masses."""
         from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
 
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-        # Alone, a row is split 32 ways; 600 rows are not split on up to 150 SMs.
         batch, vocab = 600, 151936
         scale = torch.linspace(0.5, 2.0, batch)[:, None]
         source = torch.randn(batch, vocab, generator=self.generator) * scale
         p = torch.rand(batch, generator=self.generator) * 0.5 + 0.49
-        batched = apply_top_k_top_p_triton(source.clone(), None, p)
-        differ = []
-        for row in range(batch):
-            one = slice(row, row + 1)
-            alone = apply_top_k_top_p_triton(source[one].clone(), None, p[one])
-            if not torch.equal(alone, batched[one]):
-                differ.append(row)
-        assert not differ, f"{len(differ)}/{batch} rows differ from alone: {differ}"
+        # Rows with k > 256 are cut on the histogram path too.
+        k = torch.randint(1, 2000, (batch,), generator=self.generator)
+
+        def masks(size: int) -> torch.Tensor:
+            """All rows, masked in calls of `size` rows."""
+            parts = []
+            for start in range(0, batch, size):
+                rows = slice(start, start + size)
+                k_rows = k[rows] if use_k else None
+                logits = source[rows].clone()
+                parts.append(apply_top_k_top_p_triton(logits, k_rows, p[rows]))
+            return torch.cat(parts)
+
+        # Alone, a row is split 32 ways; 600 rows are not split on up to 150 SMs.
+        alone = masks(1)
+        differ = {
+            n: (masks(n) != alone).any(-1).sum().item() for n in (7, 64, 256, 600)
+        }
+        assert not any(differ.values()), (
+            f"rows differing from alone by call size: {differ}"
+        )
 
     def test_single_token_vocab(self):
         """The kernel does not compile for a vocab of 1: PyTorch takes it."""
