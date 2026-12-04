@@ -209,11 +209,12 @@ def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
     [(512, 1), (512,), (1, 512)],
     ids=["2d_col", "1d_modelopt", "2d_row"],
 )
+@pytest.mark.parametrize("weight_shape", [(512, 4096), (512, 4128), (512, 4112)])
 def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
     enable_hipb_mm_kernel,
     scale_shape: tuple[int, ...],
+    weight_shape: tuple[int, int],
 ):
-    weight_shape = (512, 4096)
     kernel = AiterHipbMMPerTokenFp8ScaledMMLinearKernel(
         _make_config(weight_shape=weight_shape),
         layer_param_names=("weight", "weight_scale", "input_scale", "input_scale_ub"),
@@ -240,9 +241,11 @@ def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
     # to live in _rocm_aiter_hipb_mm_fp8_impl, so the stored weight is the
     # shuffled tensor with a trailing `.t()` view, and the stored weight scale
     # is its transposed-contiguous form.
+    k_pad = -weight_shape[1] % 64
     expected_weight = rocm_aiter_ops.shuffle_weight(
-        original_weight.t().contiguous()
+        torch.nn.functional.pad(original_weight.t().contiguous(), (0, k_pad))
     ).t()
+    assert layer.weight.shape == (weight_shape[1] + k_pad, weight_shape[0])
     torch.testing.assert_close(layer.weight, expected_weight)
 
     assert layer.weight_scale.shape == (1, weight_shape[0])
@@ -334,6 +337,7 @@ def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel, k: int):
     fp8 per-token / per-channel quantization noise."""
     weight_shape = (512, k)  # (N, K)
     num_tokens = 32
+    # Probe at K % 64 == 0: the probe shuffles an unpadded weight.
     _check_bpreshuffle_runtime_support((512, 4096), num_tokens=num_tokens)
 
     fp8_dtype = current_platform.fp8_dtype()
@@ -374,7 +378,7 @@ def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel, k: int):
     expected = _ptpc_fp8_reference(x, w_dequant, bias, fp8_dtype, fp8_max)
 
     assert out.shape == (num_tokens, weight_shape[0])
-    # K=4096 fp8 reduction leaves room for accumulation order drift and
+    # The fp8 reduction over K leaves room for accumulation order drift and
     # catastrophic cancellation on near-zero outputs; tolerances are loose
     # enough to absorb that but tight enough to catch wrong layouts, missing
     # bias, swapped scales, etc.
