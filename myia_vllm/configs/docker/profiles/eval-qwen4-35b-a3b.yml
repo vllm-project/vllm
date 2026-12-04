@@ -40,7 +40,10 @@
 #   GPU_UTIL_QWEN4      0.90  — 12.6 GB of weights per GPU at TP=2; if the
 #                              startup free-memory check refuses, lower to 0.85
 #   MAXLEN_QWEN4       131072 — raise only once KV is read from the boot log
-#   KV_DTYPE_QWEN4      nvfp4 — 'auto' or 'fp8' if the QSA KV path rejects it
+#   KV_DTYPE_QWEN4      fp8 — nvfp4 is refused by the QSA path on anything but
+#                       Qwen4MoeForConditionalGeneration (measured 04/12:
+#                       "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"),
+#                       and the GGUF route loads a different class.
 #   VLLM_SPEC_CONFIG_QWEN4    null — the recipe proposes MTP k=3; the spec-dec
 #                              family is 0/5 here, so it stays OFF by default
 #
@@ -123,7 +126,7 @@ services:
           --dtype auto \
           --gpu-memory-utilization ${GPU_UTIL_QWEN4:-0.90} \
           --max-model-len ${MAXLEN_QWEN4:-131072} \
-          --kv-cache-dtype ${KV_DTYPE_QWEN4:-nvfp4} \
+          --kv-cache-dtype ${KV_DTYPE_QWEN4:-fp8} \
           --attention-config.indexer_kv_dtype fp8 \
           --no-enable-extensible-kv-cache \
           --no-enable-flashinfer-autotune \
