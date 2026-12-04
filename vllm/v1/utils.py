@@ -336,7 +336,7 @@ def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
     generates = getattr(model_config, "runner_type", None) == "generate"
     tasks = (strategy.task,) if generates == (strategy.task == "generate") else ()
     try:
-        select_read_strategy(model_config, tasks)
+        strategy = select_read_strategy(model_config, tasks)
     except ValueError:
         return None
     return strategy.__name__
