@@ -791,10 +791,7 @@ class EplbState:
         is_profile: bool = False,
         log_stats: bool = False,
     ) -> None:
-        """Step the EPLB state.
-
-        In PCLB mode, which rebalances inside the forward pass, this only logs
-        the PCLB counters when `log_stats` is set.
+        """Step the EPLB state (no-op in PCLB mode, which balances in forward).
 
         Args:
             is_dummy (bool): If `True`, this is a dummy step and the load
@@ -814,9 +811,6 @@ class EplbState:
 
         """
         if self._pclb_runtimes:
-            if log_stats:
-                for pclb in self._pclb_runtimes:
-                    pclb.log_stats()
             return
         ep_group = get_ep_group().device_group
         if is_dummy:
