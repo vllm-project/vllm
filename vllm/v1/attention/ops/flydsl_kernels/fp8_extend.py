@@ -366,12 +366,17 @@ def _launcher(
 
         # loader: wave w fills rows 16 (2 w + n) .. + 15 of a tile's K and V; lane ->
         # row 16 n + lane // 4, physical chunk lane % 4 holding logical chunk
-        # (lane % 4) ^ swizzle(row)
+        # (lane % 4) ^ swizzle(row). K rows use the swz_k formula of the K reads below,
+        # V rows swizzle for the transposed V reads.
         swz_w = ((lane // 8) + 2 * (lane // 32)) % 4
         lc_w = fx.Int32(arith.xori(_to_raw(lane % 4), _to_raw(swz_w)))
+        row_w = lane // 4
+        swz_wk = (row_w + row_w // 4) % 4
+        lc_wk = fx.Int32(arith.xori(_to_raw(lane % 4), _to_raw(swz_wk)))
         # The head offset goes into the descriptor base: in the cache layout the head
         # stride exceeds the row stride, and the per-block bound covers rows only.
         voff_b = ((lane // 4) * s1w + lc_w * 4) * 4
+        voff_bk = ((lane // 4) * s1w + lc_wk * 4) * 4
         h_off = fx.Int64(h) * fx.Int64(kv_sh)
 
         def pages(tile):
@@ -440,14 +445,15 @@ def _launcher(
                             rs,
                             fx.to_llvm_ptr(lptr + fx.Int64(dst)),
                             _i32c(16),
-                            _to_raw(voff_b + PLANE * pl),
+                            _to_raw((voff_bk if ui == 0 else voff_b) + PLANE * pl),
                             _i32c(0),
                             _i32c(0),
                             **_scope_kw(sc),
                         )
 
-        # K reads: lane (col, hl) reads key 32 mt + col, logical chunks 2 hl, 2 hl + 1
-        swz_k = ((col // 2) + 2 * ((col // 8) % 2)) % 4
+        # K reads: lane (col, hl) reads key 32 mt + col, logical chunks 2 hl, 2 hl + 1;
+        # swz_k(row) = (row + row // 4) % 4, as the loader's swz_wk
+        swz_k = (col + col // 4) % 4
         k_rd = [
             col * PLANE
             + fx.Int32(arith.xori(_to_raw(fx.Int32(2) * hl + u), _to_raw(swz_k))) * 16
