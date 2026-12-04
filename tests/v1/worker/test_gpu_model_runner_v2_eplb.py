@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CompilationConfig, CompilationMode
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
@@ -37,6 +37,8 @@ class FakeEplbState:
         self.async_stopped = 0
         self.is_async = True
         self.update_mapping_calls: list[tuple[Any, torch.Tensor]] = []
+        self.prepare_forward_calls: list[dict[str, Any]] = []
+        self.quiesce_calls = 0
         FakeEplbState.instances.append(self)
 
     def add_model(
@@ -59,6 +61,28 @@ class FakeEplbState:
 
     def update_mapping(self, model_config: Any, mapping: torch.Tensor) -> None:
         self.update_mapping_calls.append((model_config, mapping))
+
+    def prepare_forward(
+        self,
+        model_config: Any,
+        num_unpadded_tokens: int,
+        ubatch_slices: list | None = None,
+        *,
+        num_tokens_across_dp: torch.Tensor | None = None,
+        cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        self.prepare_forward_calls.append(
+            {
+                "model_config": model_config,
+                "num_unpadded_tokens": num_unpadded_tokens,
+                "ubatch_slices": ubatch_slices,
+                "num_tokens_across_dp": num_tokens_across_dp,
+                "cudagraph_mode": cudagraph_mode,
+            }
+        )
+
+    def quiesce(self) -> None:
+        self.quiesce_calls += 1
 
 
 def _make_runner(**overrides: Any) -> Any:
@@ -298,6 +322,43 @@ def test_v2_sample_tokens_runs_eplb_on_non_last_pp_rank(monkeypatch):
     output = mrv2.GPUModelRunner.sample_tokens(runner, None)
     assert output in (EMPTY_MODEL_RUNNER_OUTPUT, None)
     assert events == ["receive", "postprocess_num_computed_tokens", "eplb"]
+
+
+def test_v2_eplb_prepare_forward_passes_step_info_to_state():
+    """PCLB classifies each forward pass by the token counts the DP ranks
+    agreed on and the CUDA graph mode."""
+    runner = _make_runner()
+    state = FakeEplbState(runner.parallel_config, runner.device)
+    runner.eplb.state = state
+    num_tokens_across_dp = torch.tensor([4096, 1024])
+
+    runner.eplb.prepare_forward(
+        runner.model_config,
+        4096,
+        None,
+        num_tokens_across_dp=num_tokens_across_dp,
+        cudagraph_mode=CUDAGraphMode.FULL,
+    )
+
+    [call] = state.prepare_forward_calls
+    assert call["model_config"] is runner.model_config
+    assert call["num_unpadded_tokens"] == 4096
+    assert call["ubatch_slices"] is None
+    assert call["num_tokens_across_dp"] is num_tokens_across_dp
+    assert call["cudagraph_mode"] == CUDAGraphMode.FULL
+
+
+def test_v2_eplb_quiesce_reaches_state():
+    """The runner quiesces EPLB before it synchronizes the device or frees
+    cached memory, so in-flight PCLB expert copies finish first."""
+    runner = _make_runner()
+    runner.eplb.quiesce()
+
+    state = FakeEplbState(runner.parallel_config, runner.device)
+    runner.eplb.state = state
+    runner.eplb.quiesce()
+
+    assert state.quiesce_calls == 1
 
 
 def test_v2_shutdown_and_prepare_load_stop_eplb_async_loop(monkeypatch):
