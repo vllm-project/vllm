@@ -411,8 +411,8 @@ class MsgpackDecoder:
         if not buffer.nbytes:  # torch.frombuffer doesn't like empty buffers
             assert 0 in shape
             return torch.empty(shape, dtype=torch_dtype)
-        # Create uint8 array
-        arr = torch.frombuffer(buffer, dtype=torch.uint8)
+        # Create tensor directly with the target dtype.
+        arr = torch.frombuffer(buffer, dtype=torch_dtype)
         # Clone ensures tensor is backed by pytorch-owned memory for safe
         # future async CPU->GPU transfer.
         # Pin larger tensors for more efficient CPU->GPU transfer.
@@ -420,8 +420,8 @@ class MsgpackDecoder:
             arr = arr.clone()
         elif not self.share_mem:
             arr = arr.pin_memory() if self.pin_tensors else arr.clone()
-        # Convert back to proper shape & type
-        return arr.view(torch_dtype).view(shape)
+        # Restore the original shape.
+        return arr.view(shape)
 
     def _decode_mm_items(self, obj: dict[str, Any]) -> MultiModalKwargsItems:
         return MultiModalKwargsItems(
