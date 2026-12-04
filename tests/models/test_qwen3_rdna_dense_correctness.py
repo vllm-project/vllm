@@ -40,7 +40,7 @@ from typing import Any
 import torch
 
 MODEL = "Qwen/Qwen3-1.7B"
-PROMPT_TOKEN_IDS = list(range(1000, 1032))
+PROMPT_TOKEN_IDS = list(range(1000, 1033))
 MAX_OUTPUT_TOKENS = 5
 MAX_MODEL_LEN = 64
 BLOCK_SIZE = 16
@@ -169,6 +169,7 @@ def _build_llm(*, monokernel: bool):
         max_model_len=MAX_MODEL_LEN,
         block_size=BLOCK_SIZE,
         enable_prefix_caching=False,
+        enable_extensible_kv_cache=False,
         max_num_seqs=1,
         enforce_eager=True,
         enable_chunked_prefill=False,
