@@ -250,6 +250,13 @@ class Platform:
 
         return cumem_available
 
+    def defer_lora_linear_bias(self) -> bool:
+        """Whether row-parallel LoRA adds bias after the TP all-reduce.
+
+        Platforms that require matching GEMM graphs across TP ranks can opt in.
+        """
+        return False
+
     @classmethod
     def is_confidential_compute(cls) -> bool:
         """Whether the device runs in a confidential-computing mode that makes
@@ -392,8 +399,11 @@ class Platform:
         Platforms whose Triton kernels need replacement implementations
         override this method and call
         `vllm.triton_utils.dispatcher.register_kernels`
-        with their overrides. It runs during model runner init, before any
-        kernel launch. The default implementation does nothing.
+        with their overrides. Platforms that only need other launch values
+        (e.g. block sizes) call
+        `vllm.triton_utils.dispatcher.override_kernel_heuristics`.
+        It runs during model runner init, before any kernel launch. The
+        default implementation does nothing.
         """
         return
 
@@ -988,7 +998,6 @@ class Platform:
         from vllm.model_executor.layers.mamba.abstract import (
             get_mamba_prefill_checkpoint_alignment,
         )
-        from vllm.model_executor.layers.mamba.mamba_utils import mamba_state_alignment
         from vllm.model_executor.models import ModelRegistry
         from vllm.utils.math_utils import cdiv
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -1135,7 +1144,6 @@ class Platform:
             mamba_page_size = MambaSpec(
                 shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
                 dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
-                state_alignment=mamba_state_alignment(vllm_config),
                 block_size=-1,
             ).page_size_bytes
 
@@ -1543,6 +1551,11 @@ class Platform:
     def get_static_graph_wrapper_cls(cls) -> str:
         """Get static graph wrapper class for static graph."""
         return "vllm.compilation.base_static_graph.AbstractStaticGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        """Return whether the current accelerator stream is capturing a graph."""
+        return False
 
     @classmethod
     def stateless_init_device_torch_dist_pg(
