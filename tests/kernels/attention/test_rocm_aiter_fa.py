@@ -1990,9 +1990,7 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
     # Two steps of the same batch shape with different context lengths.
     steps = [
         BatchSpec(seq_lens=[query_len, 63, 64, 257, 1500], query_lens=[query_len] * 5),
-        BatchSpec(
-            seq_lens=[1200, query_len + 1, 130, 64, 700], query_lens=[query_len] * 5
-        ),
+        BatchSpec(seq_lens=[1200, 65, 130, 64, 700], query_lens=[query_len] * 5),
     ]
     num_decodes = steps[0].batch_size
     # The batch fits a CUDA graph capture size, so its plan is cached.
@@ -2048,10 +2046,12 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
         layer.kv_cache = kv_cache
         layer._k_scale.fill_(k_scale)
         layer._v_scale.fill_(v_scale)
-        key = torch.randn(
+        # AITER's FlyDSL decode tests use this range: the kernel's FP8 rounding
+        # of Q and P gives an error proportional to |V|.
+        key = torch.empty(
             num_blocks * block_size, num_kv_heads, head_size, dtype=torch.bfloat16
-        )
-        value = torch.randn_like(key)
+        ).uniform_(-0.5, 0.5)
+        value = torch.empty_like(key).uniform_(-0.5, 0.5)
         impl.do_kv_cache_update(
             layer,
             key,
@@ -2081,12 +2081,12 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
             assert plan is None or decode.flydsl_plan is plan
             plan = decode.flydsl_plan
 
-            query = torch.randn(
+            query = torch.empty(
                 batch_spec.compute_num_tokens(),
                 num_q_heads,
                 head_size,
                 dtype=torch.bfloat16,
-            )
+            ).uniform_(-0.5, 0.5)
             output = torch.empty_like(query)
             calls = 0
             impl.forward(layer, query, None, None, kv_cache, metadata, output)
@@ -2100,9 +2100,7 @@ def test_aiter_fa_flydsl_pa_decode_matches_reference(monkeypatch, num_heads, que
                 common.block_table_tensor,
                 scale,
             )
-            # The kernel also quantizes Q and P to FP8; use the FP8 decode
-            # tolerance.
-            torch.testing.assert_close(output, expected, atol=6e-2, rtol=1e-1)
+            torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
 
         # A batch larger than every capture size never replays a graph, so it
         # gets a fresh plan instead of growing the cache.
