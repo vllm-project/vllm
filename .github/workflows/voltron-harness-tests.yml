@@ -16,11 +16,13 @@ on:
       # real_task_bench, voltron_harness imports quality_bench_po2025.
       - "myia_vllm/scripts/testing/real_task_bench.py"
       - "myia_vllm/scripts/testing/quality_bench_po2025.py"
+      - "myia_vllm/scripts/testing/bench_*_contracts.py"
       - ".github/workflows/voltron-harness-tests.yml"
   pull_request:
     paths:
       - "myia_vllm/scripts/testing/voltron_*"
       - "myia_vllm/scripts/testing/test_voltron_*"
+      - "myia_vllm/scripts/testing/bench_*_contracts.py"
       - "myia_vllm/scripts/testing/real_task_bench.py"
       - "myia_vllm/scripts/testing/quality_bench_po2025.py"
       - ".github/workflows/voltron-harness-tests.yml"
