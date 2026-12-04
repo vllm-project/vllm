@@ -135,6 +135,10 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_state_after_alloc(request, index)
 
+    def cancel_pending_load(self, identifier: str) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.cancel_pending_load(identifier)
+
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:

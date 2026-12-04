@@ -334,6 +334,10 @@ class ECConnectorBase(ABC):
         """Notify the connector that an encoder cache entry was released."""
         return
 
+    def cancel_pending_load(self, identifier: str) -> bool:
+        """Cancel an external load queued for this step, before worker dispatch."""
+        return False
+
     @abstractmethod
     def update_state_after_alloc(self, request: "Request", index: int):
         """Update ECConnector state to decide allocate cache for requests.

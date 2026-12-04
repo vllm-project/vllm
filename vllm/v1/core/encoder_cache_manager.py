@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -116,10 +116,15 @@ class EncoderCacheManager:
         if self.enable_events:
             self.events.append(event)
 
-    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
+    def has_other_references(self, request: Request, mm_hash: str) -> bool:
+        return any(req_id != request.request_id for req_id in self.cached[mm_hash])
+
+    def try_rollback_allocations(
+        self, request: Request, input_ids: list[int], *, invalidate: bool = True
+    ) -> bool:
         """Undo unexecuted allocations if no other request depends on them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
-        if any(len(self.cached[mm_hash]) > 1 for mm_hash in cancelled):
+        if any(self.has_other_references(request, mm_hash) for mm_hash in cancelled):
             return False
 
         for input_id in list(self.get_cached_input_ids(request)):
@@ -130,21 +135,26 @@ class EncoderCacheManager:
             del self.cached[mm_hash]
             del self.num_embeds_by_hash[mm_hash]
             # Also invalidate any connector state created by the allocation.
-            if mm_hash not in self.freed:
+            if invalidate and mm_hash not in self.freed:
                 self.freed.append(mm_hash)
 
+        self._discard_events(ECStored, cancelled.keys())
+        return True
+
+    def _discard_events(
+        self, event_type: type[ECStored] | type[ECRemoved], hashes: Collection[str]
+    ) -> None:
         if self.enable_events:
-            cancelled_stores = {(mm_hash,) for mm_hash in cancelled}
             self.events = [
                 event
                 for event in self.events
                 if not (
-                    isinstance(event, ECStored)
+                    isinstance(event, event_type)
                     and event.medium == MEDIUM_GPU
-                    and tuple(event.mm_hashes) in cancelled_stores
+                    and len(event.mm_hashes) == 1
+                    and event.mm_hashes[0] in hashes
                 )
             ]
-        return True
 
     def take_events(self) -> list[ECCacheEvent]:
         """Take the encoder cache events collected since the last call.
@@ -293,16 +303,37 @@ class EncoderCacheManager:
         finally:
             # Put the speculative victims back at the head in FIFO order.
             for mm_hash, num_embeds in reversed(evictions):
-                self.freeable[mm_hash] = num_embeds
-                self.freeable.move_to_end(mm_hash, last=False)
-                self.cached[mm_hash] = set()
-                self.num_embeds_by_hash[mm_hash] = num_embeds
-                self.num_free_slots -= num_embeds
+                self._restore_evicted_entry(mm_hash, num_embeds)
+
+    def _restore_evicted_entry(self, mm_hash: str, num_embeds: int) -> None:
+        self.freeable[mm_hash] = num_embeds
+        self.freeable.move_to_end(mm_hash, last=False)
+        self.cached[mm_hash] = set()
+        self.num_embeds_by_hash[mm_hash] = num_embeds
+        self.num_free_slots -= num_embeds
 
     def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
         """Evict the planned entries when the encoder allocations are committed."""
         for mm_hash, _ in evictions:
             self._evict(mm_hash, report=True)
+
+    def restore_unused_evictions(self, evictions: dict[str, int]) -> None:
+        """Restore victims of rolled-back allocations if the final batch has room."""
+        if not evictions:
+            return
+        restored: set[str] = set()
+        for mm_hash in reversed(self.freed):
+            num_embeds = evictions.get(mm_hash)
+            if (
+                num_embeds is not None
+                and mm_hash not in self.cached
+                and num_embeds <= self.num_free_slots
+            ):
+                self._restore_evicted_entry(mm_hash, num_embeds)
+                restored.add(mm_hash)
+        if restored:
+            self.freed = [mm_hash for mm_hash in self.freed if mm_hash not in restored]
+            self._discard_events(ECRemoved, restored)
 
     def allocate(self, request: Request, input_id: int) -> None:
         """Allocate cache space for a multimodal input's encoder output.

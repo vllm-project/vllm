@@ -254,6 +254,23 @@ def test_repeated_reload_same_step_loads_once(monkeypatch):
     s.shutdown()
 
 
+def test_cancel_pending_load_unpins_cache_before_dispatch(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    try:
+        _seed_cached(s, "a", n_blocks=2)
+        s.update_state_after_alloc(_Request([_Feature("a")]), 0)
+
+        assert s.cancel_pending_load("a")
+        assert not s.cancel_pending_load("a")
+        s.update_state_after_alloc(_Request([_Feature("b", length=2)]), 0)
+        meta = s.build_connector_meta(scheduler_output=None)
+
+        assert not meta.loads
+        assert "b" in meta.saves
+    finally:
+        s.shutdown()
+
+
 def test_load_not_emitted_for_uncached_entry(monkeypatch):
     """A feature that was never saved must not appear in meta.loads."""
     s = _make_scheduler(monkeypatch)

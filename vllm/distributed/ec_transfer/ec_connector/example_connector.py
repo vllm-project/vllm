@@ -149,6 +149,9 @@ class ECExampleConnector(ECConnectorBase):
         num_encoder_token = request.get_num_encoder_embeds(index)
         self._mm_datas_need_loads[mm_hash] = num_encoder_token
 
+    def cancel_pending_load(self, identifier: str) -> bool:
+        return self._mm_datas_need_loads.pop(identifier, None) is not None
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,

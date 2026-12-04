@@ -633,6 +633,15 @@ class ECCPUScheduler:
                 )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
 
+    def cancel_pending_load(self, identifier: str) -> bool:
+        load = self._pending_loads.pop(identifier, None)
+        if load is None:
+            return False
+        transfer_id, _, _ = load
+        del self._load_acks[transfer_id]
+        self._cache.unpin(identifier)
+        return True
+
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
         freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
         for request, candidates in self._republish_candidates.items():

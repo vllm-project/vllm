@@ -7115,6 +7115,90 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
+def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
+    num_blocks = {"restore": 8, "reuse-capacity": 9, "shared-load": 10}[case]
+    ec_config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=num_blocks,
+        scheduling_policy="priority",
+        use_ec_connector=ec_config,
+    )
+    try:
+        scheduler.max_num_encoder_input_tokens = 1
+        manager = EncoderCacheManager(cache_size=2, enable_events=True)
+        scheduler.encoder_cache_manager = manager
+        warm, cold, victim, urgent = create_requests(
+            4,
+            num_tokens=36,
+            req_ids=["warm", "cold", "victim", "urgent"],
+            mm_hashes_list=[["warm"], ["cold"], ["external"], []],
+            mm_positions=[[PlaceholderRange(offset=32, length=1)]] * 3 + [[]],
+        )
+        victim.priority = 10
+        manager.allocate(warm, 0)
+        manager.free(warm)
+        manager.take_events()
+        for identifier in ("external", "later"):
+            folder = tmp_path / identifier
+            folder.mkdir()
+            (folder / "encoder_cache.safetensors").touch()
+
+        scheduler.add_request(cold)
+        scheduler.add_request(victim)
+        assert scheduler.schedule().num_scheduled_tokens == {"cold": 16, "victim": 16}
+
+        next_requests = [urgent]
+        if case != "restore":
+            later_hash = "external" if case == "shared-load" else "later"
+            (later,) = create_requests(
+                1,
+                num_tokens=36,
+                req_ids=["later"],
+                mm_hashes_list=[[later_hash]],
+                mm_positions=[[PlaceholderRange(offset=16, length=1)]],
+            )
+            if case == "shared-load":
+                next_requests.insert(0, later)
+            else:
+                next_requests.append(later)
+        for request in next_requests:
+            scheduler.add_request(request)
+        assert scheduler.schedule().num_scheduled_tokens == {
+            request.request_id: 16 for request in [cold, victim, *next_requests]
+        }
+
+        output = scheduler.schedule()
+        assert output.preempted_req_ids == {"victim"}
+        assert output.num_scheduled_tokens == {
+            "cold": 4,
+            **{request.request_id: 16 for request in next_requests},
+        }
+        assert output.scheduled_encoder_inputs == {"cold": [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECExampleConnectorMetadata)
+        expected_loads = {
+            "restore": [],
+            "reuse-capacity": ["later"],
+            "shared-load": ["external"],
+        }[case]
+        assert [item.mm_hash for item in meta.mm_datas] == expected_loads
+        assert output.free_encoder_mm_hashes == ([] if case == "restore" else ["warm"])
+        if case == "restore":
+            assert output.encoder_cache_events == [ECStored(["cold"], "GPU")]
+            assert manager.get_cached_num_encoder_embeds(warm, 0) == 1
+    finally:
+        scheduler.shutdown()
+
+
 # ==============================================================================
 # EPD (Encoder-Prefill-Decode) Encoder-cache-specific tests end
 # ==============================================================================
