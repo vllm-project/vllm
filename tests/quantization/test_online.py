@@ -2292,7 +2292,13 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             {"moe": {"weight": "mxfp4", "activation": None}},
             Mxfp4OnlineLinearMethod,
             Mxfp4OnlineMoEMethod,
-            {},
+            # AITER_MXFP4_BF16 experts compute with MXFP8 activations and reject
+            # a BF16 request; the Triton W4A16 kernel computes in BF16.
+            (
+                {"moe_backend": "aiter_triton_mxfp4_bf16"}
+                if current_platform.is_rocm()
+                else {}
+            ),
             id="mxfp4_null_activation_override",
         ),
         pytest.param(
