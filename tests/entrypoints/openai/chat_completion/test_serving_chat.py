@@ -3213,17 +3213,39 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         )
 
 
-def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
+def _build_harmony_online_renderer(
+    kv_connector: str | None, *, enable_prompt_token_ids: bool = False
+) -> OnlineRenderer:
+    engine = MockEngine()
+    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
+    engine.renderer.config.kv_transfer_config = (
+        KVTransferConfig(kv_connector=kv_connector, kv_role="kv_both")
+        if kv_connector
+        else None
+    )
+    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
+    online_renderer = _build_online_renderer(
+        engine, models.registry, enable_prompt_token_ids=enable_prompt_token_ids
+    )
+    assert online_renderer.use_harmony
+    return online_renderer
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "enable_prompt_token_ids"),
+    [("NixlConnector", False), (None, True)],
+)
+def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids(
+    kv_connector, enable_prompt_token_ids
+):
     """The Harmony reuse branch honors ids forwarded in kv_transfer_params.
 
     A GPT-OSS server is impractical to stand up here, so this exercises the
     branch directly on a harmony-configured renderer.
     """
-    engine = MockEngine()
-    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
-    online_renderer = _build_online_renderer(engine, models.registry)
-    assert online_renderer.use_harmony
+    online_renderer = _build_harmony_online_renderer(
+        kv_connector, enable_prompt_token_ids=enable_prompt_token_ids
+    )
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -3244,12 +3266,30 @@ def test_make_request_with_harmony_reuses_kv_transfer_prompt_token_ids():
     assert request.kv_transfer_params == {"do_remote_prefill": True}
 
 
+@pytest.mark.parametrize("kv_connector", [None, "OffloadingConnector"])
+def test_make_request_with_harmony_ignores_untrusted_kv_transfer_prompt_token_ids(
+    kv_connector,
+):
+    online_renderer = _build_harmony_online_renderer(kv_connector)
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "do_remote_prefill": True,
+        },
+    )
+    conversation, engine_inputs = online_renderer._make_request_with_harmony(request)
+
+    assert conversation
+    assert engine_inputs[0]["prompt_token_ids"] != [10, 20, 30]
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
 @pytest.mark.parametrize("ids", [[-1], [1.5]])
 def test_make_request_with_harmony_rejects_invalid_kv_transfer_prompt_token_ids(ids):
-    engine = MockEngine()
-    engine.model_config.hf_config = MockHFConfig(model_type="gpt_oss")
-    models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
-    online_renderer = _build_online_renderer(engine, models.registry)
+    online_renderer = _build_harmony_online_renderer("NixlConnector")
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
