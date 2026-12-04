@@ -70,6 +70,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -111,9 +112,11 @@ PATCH_MERGE = "patch_merge"
 
 
 def _use_vit_kernels() -> bool:
-    """Whether the encoder runs eagerly, so it uses vLLM's kernels in place of
-    the native ops that only Inductor would fuse."""
-    return not should_torch_compile_mm_encoder(get_current_vllm_config())
+    """Whether the encoder runs eagerly on CUDA, so it uses vLLM's kernels in
+    place of the native ops that only Inductor would fuse."""
+    return current_platform.is_cuda() and not should_torch_compile_mm_encoder(
+        get_current_vllm_config()
+    )
 
 
 def _with_vllm_c(priority: list[str]) -> list[str]:
@@ -1681,7 +1684,10 @@ class PixtralHFMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = maybe_fused_act_quant(self.act_and_mul, gate_up, self.down_proj)
+        # The SiLU kernel needs packed rows; some linear backends return padded ones.
+        x = maybe_fused_act_quant(
+            self.act_and_mul, gate_up.contiguous(), self.down_proj
+        )
         x, _ = self.down_proj(x)
         return x
 

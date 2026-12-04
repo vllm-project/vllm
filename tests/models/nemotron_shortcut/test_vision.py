@@ -57,6 +57,11 @@ def test_eager_kernels_match_native_ops() -> None:
             for layer in native.transformer.layers:
                 # `get_act_and_mul_fn` returns a cached instance: use a native one.
                 layer.feed_forward.act_and_mul = SiluAndMul(compile_native=False)
+    for model in (tower, native):
+        # Unit norms, so the attention and MLP outputs are not lost in the residual.
+        for name, param in model.named_parameters():
+            if "norm" in name:
+                param.data.fill_(1.0)
     assert tower.transformer.use_vit_kernels
     assert not native.transformer.use_vit_kernels
 
