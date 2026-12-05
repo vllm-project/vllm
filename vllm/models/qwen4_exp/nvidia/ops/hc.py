@@ -7,6 +7,7 @@ from typing import TypeAlias
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -435,7 +436,11 @@ def _hc_combine_kernel(
 
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
-    block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
+    block = tl.load(
+        block_ptr + row * stride_block + offs_inner,
+        mask_inner,
+        other=0.0,
+    )
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
     if shared_ptr is not None:
         shared = tl.load(
@@ -537,17 +542,11 @@ def _hc_combine_norm_kernel(
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
-    HC_PAD: tl.constexpr = triton.next_power_of_2(HC)
-    NUM_TILES: tl.constexpr = triton.cdiv(HC_DIM, BLOCK_SIZE)
-    NUM_TILES_PAD: tl.constexpr = triton.next_power_of_2(NUM_TILES)
-
+    # One program per (row, stream), one tile per stream.
     pid = tl.program_id(0)
     row = (pid // HC).to(tl.int64)
     stream = pid % HC
-    offs_hc = tl.arange(0, HC_PAD)
-    mask_hc = offs_hc < HC
-    tile_ids = tl.arange(0, NUM_TILES_PAD)
-    offs_inner = tile_ids[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
+    offs_inner = tl.arange(0, BLOCK_SIZE)
     mask_inner = offs_inner < HC_DIM
     offs = stream * HC_DIM + offs_inner
     # Shared norm weights repeat across streams; per-branch weights use the
@@ -563,7 +562,7 @@ def _hc_combine_norm_kernel(
     # loads before consuming any of them.
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     if inj_ptr is not None:
-        inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
+        inj = tl.load(inj_ptr + row * stride_inj + stream)
     block = tl.load(
         block_ptr + row * stride_block + offs_inner,
         mask_inner,
@@ -577,8 +576,7 @@ def _hc_combine_norm_kernel(
         # FP32, without the BF16 roundings of the unfused tail.
         block = block.to(tl.float32) + gate * shared.to(tl.float32)
     if inj_ptr is not None:
-        inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
-        block = block.to(tl.float32) * tl.sum(tl.where(offs_hc == stream, inj, 0.0))
+        block = block.to(tl.float32) * (2.0 * tl.sigmoid(inj.to(tl.float32) / HC))
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
     out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
@@ -587,8 +585,7 @@ def _hc_combine_norm_kernel(
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)
-    sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
-    rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
+    rrms = tl.rsqrt(tl.sum(out * out) / HC_DIM + EPS)
 
     if inj_ptr is not None:
         # Loading the weight earlier helps decode but keeps the tile live across
@@ -624,7 +621,15 @@ def hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = triton.next_power_of_2(hc_dim)
+    # Up to 64 tokens, ~8 elements per thread is fastest (H=2048: 8 warps;
+    # H=2560 pads to 4096 lanes: 16 warps); with 4 warps the padded H=2560
+    # tile is slower than 512-wide tiles. 8 warps win up to 128 tokens and
+    # 4 above. The warp count changes the RMS reduction order, so batch
+    # invariance pins it.
+    num_warps = 4
+    if N <= 128 and not envs.VLLM_BATCH_INVARIANT:
+        num_warps = min(max(BLOCK_SIZE // 256, 4), 16 if N <= 64 else 8)
     _hc_combine_norm_kernel[(N * hc_count,)](
         block_output,
         residual,
@@ -646,6 +651,7 @@ def hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=num_warps,
     )
     return out, y
 

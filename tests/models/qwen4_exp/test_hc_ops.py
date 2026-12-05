@@ -109,30 +109,55 @@ def test_hc_combine_unit_injection() -> None:
     assert torch.equal(actual, expected.flatten(-2))
 
 
-def test_hc_combine_norm() -> None:
-    torch.manual_seed(0)
-    block_output = torch.randn(2, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda")
-    residual = torch.randn(2, HYPER_HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda")
-    injection = torch.randn(2, HC, dtype=torch.bfloat16, device="cuda")
-    weight = torch.randn(HYPER_HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda")
+@pytest.mark.parametrize("hidden", [2560, 2048])
+# 64 -> 65 and 128 -> 129 cross num_warps switches.
+@pytest.mark.parametrize("num_tokens", [1, 64, 65, 129])
+def test_hc_combine_norm(hidden: int, num_tokens: int) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    block_output = torch.randn(num_tokens, hidden, **kwargs)
+    residual = torch.randn(num_tokens, HC * hidden, **kwargs)
+    injection = torch.randn(num_tokens, HC, **kwargs)
+    weight = torch.randn(HC * hidden, **kwargs)
 
     actual, actual_norm = hc_combine_norm(
         residual, block_output, injection, weight, EPS, HC
     )
 
     injection_weight = 2.0 * torch.sigmoid(injection.float() / HC)
-    expected = residual.float().unflatten(-1, (HC, HIDDEN_SIZE))
+    expected = residual.float().unflatten(-1, (HC, hidden))
     expected = expected + block_output.float().unsqueeze(
         -2
     ) * injection_weight.unsqueeze(-1)
     expected = expected.flatten(-2).to(residual.dtype)
-    grouped = expected.float().unflatten(-1, (HC, HIDDEN_SIZE))
+    grouped = expected.float().unflatten(-1, (HC, hidden))
     variance = grouped.square().mean(-1, keepdim=True)
     expected_norm = grouped * torch.rsqrt(variance + EPS)
     expected_norm = expected_norm.flatten(-2) * (1.0 + weight.float())
 
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(actual_norm, expected_norm.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("hidden", [2560, 2048])
+def test_hc_combine_norm_batch_invariant(
+    hidden: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 64 -> 65 tokens crosses a num_warps switch outside batch-invariant mode.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    block_output = torch.randn(65, hidden, **kwargs)
+    residual = torch.randn(65, HC * hidden, **kwargs)
+    injection = torch.randn(65, HC, **kwargs)
+    weight = torch.randn(HC * hidden, **kwargs)
+
+    full = hc_combine_norm(residual, block_output, injection, weight, EPS, HC)
+    part = hc_combine_norm(
+        residual[:64], block_output[:64], injection[:64], weight, EPS, HC
+    )
+    for f, p in zip(full, part):
+        assert torch.equal(f[:64], p)
 
 
 @pytest.mark.parametrize("num_tokens", [1, 17, 2048])
