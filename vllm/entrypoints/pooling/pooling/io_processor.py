@@ -12,7 +12,6 @@ from ..types import (
     AnyOfflineInputsContext,
     AnyRenderParam,
     EncodeCMPLRenderParams,
-    OfflineEncodeInputsContext,
     OfflineOutputsContext,
     OfflinePluginInputsContext,
     PoolingServeContext,
@@ -161,17 +160,7 @@ class PluginWithIOProcessorPlugins(PoolingIOProcessor):
                 p.task = "plugin"
 
         return super().get_request_factory_offline(
-            OfflineEncodeInputsContext(
-                prompts=prompts_seq,
-                pooling_params=params_seq,
-                pooling_task="plugin",
-                tokenization_kwargs=ctx.tokenization_kwargs,
-                lora_request=ctx.lora_request,
-                priorities=ctx.priorities,
-                cache_salt=ctx.cache_salt,
-                media_io_kwargs=ctx.media_io_kwargs,
-                mm_processor_kwargs=ctx.mm_processor_kwargs,
-            )
+            ctx.to_encode_context(prompts=prompts_seq, pooling_params=params_seq)
         )
 
     def post_process_offline(
