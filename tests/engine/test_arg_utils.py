@@ -720,6 +720,15 @@ def test_multi_node_world_size_includes_pcp():
     assert vllm_config.parallel_config.world_size == 2
 
 
+def test_encoder_only_pooling_rejects_explicit_prefix_caching():
+    engine_args = EngineArgs(
+        model="BAAI/bge-small-en-v1.5",
+        enable_prefix_caching=True,
+    )
+    with pytest.raises(ValueError, match="not supported for pooling models"):
+        engine_args.create_engine_config()
+
+
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
