@@ -176,3 +176,77 @@ def test_w4a4_dispatches_to_emulation_with_moe_backend(mxfp4_oracle_config):
     )
     assert backend == Mxfp4MoeBackend.EMULATION
     assert experts_cls is not None
+
+
+def _make_deepseek_v4_moe_config(moe_backend: MoEBackend = "auto") -> FusedMoEConfig:
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    return FusedMoEConfig(
+        num_experts=384,
+        experts_per_token=6,
+        hidden_dim=5120,
+        intermediate_size=1152,
+        num_local_experts=384,
+        num_logical_experts=384,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=RoutingMethodType.DeepseekV4,
+        moe_backend=moe_backend,
+    )
+
+
+@pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
+def test_deepseek_v4_batch_invariant_falls_back_to_emulation(
+    mxfp4_oracle_config,
+    enable_rocm_aiter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """DeepSeek-V4's ROCm list keeps a backend under VLLM_BATCH_INVARIANT=1.
+
+    Neither AITER nor Triton-unfused reports itself batch invariant, so without
+    emulation in the list the engine has nothing to fall back to and the model
+    cannot start at all.
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_deepseek_v4_mxfp4_moe_backend,
+    )
+
+    config = _make_deepseek_v4_moe_config()
+
+    backend, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
+    assert backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    backend, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
+    assert backend == Mxfp4MoeBackend.EMULATION
+    assert experts_cls is not None
+
+
+@pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
+def test_pinned_backend_reports_every_variant_it_rejected(
+    mxfp4_oracle_config,
+    enable_rocm_aiter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`moe_backend='aiter'` names five variants; a failure names all five.
+
+    Reporting only the last one hands the user a gfx1250 device message for a
+    rejection that has nothing to do with the device.
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_deepseek_v4_mxfp4_moe_backend,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    config = _make_deepseek_v4_moe_config(moe_backend="aiter")
+
+    with pytest.raises(ValueError) as excinfo:
+        select_deepseek_v4_mxfp4_moe_backend(config)
+
+    message = str(excinfo.value)
+    assert "AITER_MXFP4_BF16" in message
+    assert "batch invariance" in message
