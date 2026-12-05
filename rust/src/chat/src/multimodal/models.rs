@@ -33,7 +33,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
         .alias_model_type("kimi_k31", "kimi_k3")
         // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
-        .alias_model_type("qwen4_moe", "qwen4_exp");
+        .alias_model_type("qwen4_moe", "qwen4_exp")
+        // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
+        // differences are model-side.
+        .alias_model_type("qwen2_5_vl", "qwen2_vl");
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves.
