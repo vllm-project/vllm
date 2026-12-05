@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end smoke test of a tiny random-weight Inkling2 model (TP=1)."""
+"""End-to-end smoke test of a tiny random-weight Inkling2 model."""
 
 import json
 import logging
@@ -419,6 +419,48 @@ def test_tiny_model_generates(
         )
         assert drafted > 0
         assert 0 <= accepted <= drafted
+
+
+def test_tiny_model_dspark_with_trtllm_allreduce(tmp_path, monkeypatch):
+    """The drafter must work when the TP workspace is TRTLLM, not MNNVL."""
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("needs 2 GPUs for tensor parallelism")
+    monkeypatch.setenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1")
+    monkeypatch.setenv("VLLM_FLASHINFER_ALLREDUCE_BACKEND", "trtllm")
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        tensor_parallel_size=2,
+        gpu_memory_utilization=0.035,
+        max_num_batched_tokens=256,
+        max_model_len=512,
+        max_num_seqs=4,
+        limit_mm_per_prompt={"image": 0},
+        disable_log_stats=False,
+        speculative_config={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "probabilistic",
+        },
+    )
+    output = llm.generate(
+        [{"prompt_token_ids": list(range(2, 40))}],
+        SamplingParams(
+            max_tokens=24, temperature=0.8, seed=7, ignore_eos=True, detokenize=False
+        ),
+    )[0]
+    assert len(output.outputs[0].token_ids) == 24
+    assert all(0 <= token < 1000 for token in output.outputs[0].token_ids)
+
+    from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
+
+    metrics = llm.get_metrics()
+    assert (
+        get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_draft_tokens") > 0
+    )
 
 
 def _record_moe_routing(model: torch.nn.Module) -> None:

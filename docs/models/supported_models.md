@@ -674,6 +674,15 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Inkling 2 DSpark on NVIDIA GPU groups without multicast"
+
+    Inkling 2's DSpark drafter fuses tensor-parallel all-reduce with residual
+    addition and RMSNorm only when the active FlashInfer workspace uses MNNVL
+    and admits the batch. Otherwise it uses the standard tensor-parallel
+    all-reduce followed by fused residual addition and RMSNorm. This path
+    does not require NVSwitch multicast. The selected collective and its
+    performance depend on the GPU topology and batch size.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on
