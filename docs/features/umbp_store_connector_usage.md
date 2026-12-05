@@ -145,6 +145,28 @@ examples above. An object can be evicted between lookup and load; the default
 
 With `kv_role: "kv_consumer"` the connector only restores and never stores.
 
+## Restore metrics
+
+`vllm:umbp_restore_failed_jobs_total{reason}` counts a terminally failed
+restore once per worker job. A batch with two failed objects adds two to
+`vllm:umbp_transfer_failed_total{operation="load"}` and one to the job
+counter. Each tensor-parallel worker reports its own jobs.
+
+| Reason | What the worker observed |
+| --- | --- |
+| `backend_failure` | The backend reported failure for at least one object. |
+| `invalid_response` | The backend returned a different number of results than requested. |
+| `backend_timeout` | The backend operation ended with a timeout exception. |
+| `not_attempted` | A blocked standalone transfer prevented this job from starting. |
+| `other` | The job failed without a more specific cause. |
+
+`vllm:umbp_restore_deadline_exceeded_jobs_total` counts a restore job once
+when the worker observes a deadline while the transfer is still active.
+The job can subsequently complete successfully. Preemption and cancellation
+alone leave the failure counter unchanged. Both metrics are available from
+the Python and Rust frontends. A worker that exits during a failed step
+can lose its final reporting interval.
+
 ## DeepSeek-V4 on ROCm
 
 By default DeepSeek-V4 stores every cache group, including the sliding-window

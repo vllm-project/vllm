@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     KVRange,
     KVRegion,
     RankTopology,
+    TransferFailureReason,
     TransferJobState,
     TransferJobStatus,
     UMBPConnectorMetadata,
@@ -348,8 +349,11 @@ def test_transfer_queued_behind_a_blocked_store_fails(
     assert queued.status is TransferJobStatus.FAILED
     assert queued.failed_keys == {"queued"}
     assert queued.error.startswith(TRANSFER_NOT_ATTEMPTED)
+    assert queued.failure_reason is TransferFailureReason.NOT_ATTEMPTED
+    assert not queued.deadline_observed
     assert id(queued) not in worker._futures
     assert worker.poll(stalled) is None
+    assert stalled.deadline_observed
 
 
 def test_waiting_on_a_blocked_running_store_raises(stalled_shared_store):
@@ -371,6 +375,8 @@ def test_preempting_a_blocked_store_leaves_it_running(stalled_shared_store):
     assert worker.cancel(stalled) is stalled
     assert stalled.status is TransferJobStatus.RUNNING
     assert worker.cancel(queued).status is TransferJobStatus.CANCELLED
+    assert queued.failure_reason is None
+    assert not queued.deadline_observed
     assert id(queued) not in worker._futures
 
 
@@ -411,10 +417,14 @@ def test_async_load_past_its_deadline_stays_pending(monkeypatch, tmp_path):
         clock.now += 2
 
         assert worker.get_finished(set()) == (None, None)
+        assert job.deadline_observed
+        assert job.failure_reason is None
         refused = handle.store([BlockTransferPlan("next", 2)])
         assert refused.status is TransferJobStatus.FAILED
         assert refused.error is not None
         assert refused.error.startswith(TRANSFER_NOT_ATTEMPTED)
+        assert refused.failure_reason is TransferFailureReason.NOT_ATTEMPTED
+        assert not refused.deadline_observed
 
         release.set()
         assert finished.wait(5)
