@@ -163,8 +163,8 @@ class AttentionConfig:
     DCP). On ROCm, models that opt in (currently HY4) shard on
     `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
-    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
-    indexer prefill this way and all-gathers the top-k back, with its
+    local heads (e.g. HY4 at TP8). DeepSeek-V4 and V4.1 on ROCm shard only
+    their indexer prefill this way and all-gather the top-k back, with their
     attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
@@ -194,6 +194,25 @@ class AttentionConfig:
     or "bf16") runs the Triton CP indexer, an fp8 e4m3 one the AITER MSA CP
     indexer on gfx950. This shards indexer *work* and not the KV cache, so it
     is not `decode_context_parallel_size` and requires that to be 1."""
+
+    dsv4_seq_parallel: bool = False
+    """DeepSeek-V4 on ROCm gfx950 at TP8: run prefill steps of at least 1024
+    rows sequence-parallel (INT4 reduce-scatter, mHC on 1/8 of the rows, fp8
+    all-gather), and run their MoE on each rank's own rows (router shard, fp8
+    codes, full shared expert at about 3.8 GiB per GPU, slot reduce folded into
+    the reduce-scatter). Ignored, with the reasons logged, where it cannot
+    engage."""
+
+    dsv4_rowlocal_attention: bool = False
+    """With `dsv4_seq_parallel`: each rank runs all attention heads on its own
+    rows on sequence-parallel steps. Costs about 15 GiB of KV cache per GPU
+    (full wq_b, wo_a, wo_b copies). With the FP8 indexer cache
+    (`indexer_kv_dtype="fp8"`) it also runs each compressor window once on its
+    owner rank and skips the layer-input gather."""
+
+    dsv4_sp_self_check: bool = False
+    """Debug only: one-time bitwise checks of the `dsv4_seq_parallel` fast
+    paths against the unfused path."""
 
     hisparse_config: HiSparseConfig | None = None
     """HiSparse host-resident KV configuration. Setting this enables experimental

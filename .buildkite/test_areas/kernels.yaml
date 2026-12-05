@@ -272,6 +272,9 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - tests/models/test_deepseek_v4_rocm_sequence_parallel.py
+      - tests/models/test_deepseek_v4_rocm_compressor_shard_plan.py
+      - tests/models/test_deepseek_v4_rocm_comp_rows_xfer.py
       - vllm/models/deepseek_v4/amd/
       - vllm/models/deepseek_v4/common/
       - vllm/model_executor/layers/fused_moe/
@@ -288,6 +291,8 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - pytest -v -s tests/models/test_deepseek_v4_rocm_sequence_parallel.py
+      - pytest -v -s tests/models/test_deepseek_v4_rocm_compressor_shard_plan.py tests/models/test_deepseek_v4_rocm_comp_rows_xfer.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
 # ptxas override.
@@ -517,6 +522,9 @@ steps:
       - vllm/model_executor/layers/attention
       - tests/kernels/attention
       - tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
+      - vllm/models/deepseek_v4/attention.py
+      - vllm/models/deepseek_v4/amd/rocm.py
+      - vllm/models/deepseek_v41/amd/rocm.py
       - vllm/models/minimax_m3/common/indexer.py
       - vllm/models/minimax_m3/amd/ops/sparse_pa.py
       - vllm/_aiter_ops.py

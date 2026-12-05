@@ -355,6 +355,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
+        if worker.vllm_config.attention_config.dsv4_rowlocal_attention:
+            from vllm.models.deepseek_v4.amd.seq_parallel_seam import (
+                sp_compressor_shard_warmup,
+            )
+
+            sp_compressor_shard_warmup(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
         ):

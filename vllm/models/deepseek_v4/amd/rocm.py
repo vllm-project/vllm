@@ -3,14 +3,17 @@
 
 import functools
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 
 from vllm import envs
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
@@ -31,12 +34,34 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     triton_kernel_dispatcher_with_warmup,
 )
+from vllm.models.deepseek_v4.amd.seq_parallel_seam import (
+    SP_COMPRESSOR_SHARD_LABEL,
+    CacheRows,
+    CompressorShardPlan,
+    SeqParallelStep,
+    fp8_1x128_dequant,
+    fp8_1x128_quant_pack,
+    sp_all_gather_rows,
+    sp_config_disable_reasons,
+    sp_fp8_form,
+    sp_fp8_handoff_check,
+    sp_fp8_handoff_clear,
+    sp_self_check_enabled,
+)
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
     DeepseekV4Indexer,
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v4.common.ops import dequantize_and_gather_k_cache
+from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
+    _pick_compress_num_splits,
+    compress_norm_rope_store_triton,
+    compress_norm_rope_store_two_stage_triton,
+)
+from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+    _SAVE_PARTIAL_STATES_KERNEL,
+)
 from vllm.models.deepseek_v4.compressor import CompressorMetadata, DeepseekCompressor
 from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
@@ -131,6 +156,18 @@ def _trust_dsv4_extra_cache_nan_free(
         and kv_cache_dtype == "fp8_ds_mla"
         and not has_kv_transfer
         and has_extra_cache
+    )
+
+
+def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
+    parallel = vllm_config.parallel_config
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        vllm_config.attention_config.sparse_mla_shard_q
+        and parallel.tensor_parallel_size > 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
     )
 
 
@@ -926,10 +963,147 @@ class DeepseekV4ROCMAiterMLASparseBackend(DeepseekV4SparseMLABackend):
         return DeepseekV4ROCMAiterMLASparseMetadataBuilder
 
 
+# dsv4_rowlocal_attention: full (all-head) wq_b / wo_a / wo_b / attn_sink. The
+# wq_b and wo_a TP shards become row views of them; wo_b's full copy is extra.
+ATTN_ROWLOCAL_LABEL = "dsv4_rowlocal_attention"
+# One dispatch line per rank.
+_ATTN_ROWLOCAL_LOGGED = [False]
+# Compress ratios whose row-local sparse MLA variants are compiled.
+_ROWLOCAL_WARMED: set[int] = set()
+# Compress ratios whose windowed prefill top-k stream was logged.
+_ROWLOCAL_RAGGED_WINDOW_LOGGED: set[int] = set()
+
+# Row-local input: no layer-input gather; ranks exchange only the rows their
+# compressor windows read, then all-gather their per-row projection results.
+ROWLOCAL_INPUT_LABEL = "rowlocal_input"
+_ROWLOCAL_INPUT_LOGGED = [False]
+_ROWLOCAL_INPUT_CHECKED: set[int] = set()
+# compress ratio -> whether its layers take the compressor shard.
+_SP_COMP_SHARD_DECIDED: dict[int, bool] = {}
+# One dispatch line per rank for the compressor shard.
+_SP_COMP_SHARD_LOGGED = [False]
+
+
+def _sp_save_states(c, cmd, part, positions, plan, which) -> None:
+    """save_partial_states of the plan's slice ('s') or replicated ('r') rows."""
+    kv, score = part.split([c.coff * c.head_dim, c.coff * c.head_dim], dim=-1)
+    state_cache = c.state_cache.kv_cache
+    _SAVE_PARTIAL_STATES_KERNEL(
+        kv=kv,
+        score=score,
+        ape=c.ape,
+        positions=plan.sub(positions, which),
+        state_cache=state_cache,
+        slot_mapping=plan.sub(cmd.slot_mapping, which),
+        block_size=cmd.block_size,
+        state_width=state_cache.shape[-1] // 2,
+        compress_ratio=c.compress_ratio,
+        pdl_kwargs={},
+    )
+
+
+def _sp_compress_rows(c, cmd, positions, rot, attn_metadata, plan) -> None:
+    """DeepseekCompressor._compress_norm_rope_store on the plan's compress list
+    only."""
+    state_cache = c.state_cache.kv_cache
+    kmd = cast(Any, attn_metadata[c.k_cache_prefix])
+    kw: dict[str, Any] = dict(
+        state_cache=state_cache,
+        num_actual=plan.n_c,
+        token_to_req_indices=plan.sub(cmd.token_to_req_indices, "c"),
+        positions=plan.sub(positions, "c"),
+        slot_mapping=plan.sub(cmd.slot_mapping, "c"),
+        block_table=cmd.block_table,
+        block_size=cmd.block_size,
+        state_width=state_cache.shape[-1] // 2,
+        cos_sin_cache=rot.cos_sin_cache,
+        kv_cache=c._static_forward_context[c.k_cache_prefix].kv_cache,
+        k_cache_metadata=SimpleNamespace(slot_mapping=plan.sub(kmd.slot_mapping, "c")),
+        pdl_kwargs={},
+        head_dim=c.head_dim,
+        rope_head_dim=c.rope_head_dim,
+        compress_ratio=c.compress_ratio,
+        overlap=c.overlap,
+        use_fp4_cache=c.use_fp4_cache,
+        rms_norm_weight=c.norm.weight,
+        rms_norm_eps=c.rms_norm_eps,
+        quant_block=c._quant_block,
+        token_stride=c._token_stride,
+        scale_dim=c._scale_dim,
+    )
+    if c._use_two_stage_fused_compressor:
+        # Pin the full step's kernel choice and stage-1 split.
+        n_all = cmd.slot_mapping.shape[0]
+        nd = min(max(cmd.num_decode_tokens or 0, 0), n_all)
+        compress_norm_rope_store_two_stage_triton(
+            **kw,
+            num_decode_tokens=int(np.searchsorted(plan.c_idx_np, nd)),
+            compress_scratch=c._compress_scratch,
+            num_splits=_pick_compress_num_splits(
+                n_all - nd, c.compress_ratio, c.head_dim
+            ),
+        )
+    else:
+        compress_norm_rope_store_triton(**kw)
+
+
+def sp_compressor_shard_run(
+    x, positions, plan, weight, split, mods, attn_metadata, comm
+) -> None:
+    """One layer's compressor shard: slice and replicated GEMMs, state saves,
+    compress and row exchange. x [M, H] needs only the rows the plan reads."""
+    fs = (
+        torch.mm(x[plan.s_lo : plan.s_hi], weight.T, out_dtype=torch.float32)
+        if plan.s_hi > plan.s_lo
+        else None
+    )
+    fr = (
+        torch.mm(x.index_select(0, plan.r_idx), weight.T, out_dtype=torch.float32)
+        if plan.n_r
+        else None
+    )
+    parts_s = fs.split(split, dim=-1) if fs is not None and split else (fs,)
+    parts_r = fr.split(split, dim=-1) if fr is not None and split else (fr,)
+    for k, (c, cmd, rot) in enumerate(mods):
+        # The slice first, the replicated rows last (they win where both write).
+        if fs is not None:
+            _sp_save_states(c, cmd, parts_s[k], positions, plan, "s")
+        if fr is not None:
+            _sp_save_states(c, cmd, parts_r[k], positions, plan, "r")
+        if plan.n_c:
+            _sp_compress_rows(c, cmd, positions, rot, attn_metadata, plan)
+    rows = []
+    for c, _, _ in mods:
+        kmd = cast(Any, attn_metadata[c.k_cache_prefix])
+        kv = c._static_forward_context[c.k_cache_prefix].kv_cache
+        rows.append((CacheRows(kv, c._token_stride, c._scale_dim), kmd.slot_mapping))
+    plan.exchange(comm, rows[0], rows[1] if len(rows) > 1 else None)
+
+
+def _bytes_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Same shape, stride, dtype and bytes."""
+    return (
+        a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+        and torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    )
+
+
 class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
     """ROCm sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4ROCMAiterMLASparseBackend
+    # Set around an SP step: return wo_b's partial sum for the reduce-scatter.
+    _sp_defer_reduce = False
+    # Set around a row-local SP step: return this rank's rows, already reduced.
+    _sp_rowlocal: SeqParallelStep | None = None
+    # The current SP step, set by the decoder layer for the compressor shard.
+    _sp_step: SeqParallelStep | None = None
+    # forward receives this rank's own input rows instead of all M rows.
+    _sp_input_rows = False
+    # Row-local input armed for this layer.
+    _sp_rowlocal_input = False
 
     def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
         if dsa_indexer_uses_fp4(vllm_config):
@@ -941,6 +1115,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
         self._has_foreign_kv_writer = kv_connector_may_load_foreign_kv(vllm_config)
+        self._sp_vllm_config = vllm_config
+        self._sp_comp_shard: bool | None = None
         # Block scale for the preshuffled weight; None = not preshuffled.
         self._wqa_wkv_scale: torch.Tensor | None = None
         self._wo_b_scale: torch.Tensor | None = None
@@ -961,6 +1137,13 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         else:
             # Disable indexer inner overlap.
             self.indexer.aux_stream = None
+            if _indexer_shardq_enabled(vllm_config):
+                # The indexer scores this rank's ShardQ tokens, then gathers
+                # the top-k back into token order: attention stays head-sharded.
+                k_cache = self.indexer.k_cache
+                k_cache.use_shardq = k_cache.gather_shardq_topk = True
+                # The MXFP4 op gathers the full query itself.
+                self.indexer.shardq_compact_query = not self.indexer.use_fp4_kv
         self._use_aiter_sparse_mla_decode = _aiter_sparse_mla_enabled(
             self._has_foreign_kv_writer
         )
@@ -970,6 +1153,139 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         )
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla_decode)
+        # dsv4_rowlocal_attention: the full-head weights (unset unless loaded).
+        self._rowlocal_full = False
+        self._rowlocal_ok: bool | None = None
+        self._rowlocal_added_bytes = 0
+        self._wo_b_full_scale: torch.Tensor | None = None
+        self._wo_a_full_fp8_weight: torch.Tensor | None = None
+        self._wo_a_full_e8m0_scale: torch.Tensor | None = None
+        if vllm_config.attention_config.dsv4_rowlocal_attention:
+            self._init_rowlocal_full(vllm_config)
+        # Row-local input rides on row-local attention. With the MXFP4 indexer
+        # cache only the C128 layers could take it, which costs more than it saves.
+        if self._rowlocal_full and not dsa_indexer_uses_fp4(vllm_config):
+            self._sp_rowlocal_input = True
+
+    def _init_rowlocal_full(self, vllm_config: VllmConfig) -> None:
+        """Register a backbone layer's full wq_b / wo_a / wo_b / attn_sink, only
+        if row-local attention can engage (about 15 GiB per GPU)."""
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+        from vllm.model_executor.model_loader.weight_utils import (
+            default_weight_loader,
+        )
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        config = vllm_config.model_config.hf_config
+        if (
+            get_tensor_model_parallel_world_size() == 1
+            or self.compress_ratio <= 1
+            or extract_layer_index(self.prefix) >= config.num_hidden_layers
+        ):
+            return
+        if not vllm_config.attention_config.dsv4_seq_parallel:
+            reasons = ["needs dsv4_seq_parallel"]
+        else:
+            reasons = sp_config_disable_reasons(vllm_config)
+        if not (
+            self._use_aiter_sparse_mla_decode and self._use_aiter_sparse_mla_prefill
+        ):
+            reasons.append("the AITER sparse MLA kernel is off")
+        if self._plain_fp8_kv:
+            reasons.append("--kv-cache-dtype fp8_e4m3")
+        if not (_ON_GFX950 and envs.VLLM_ROCM_USE_AITER_FP8BMM):
+            reasons.append("no gfx950 FP8 wo_a BMM (VLLM_ROCM_USE_AITER_FP8BMM)")
+        if reasons:
+            logger.warning_once(
+                "%s ignored, full attention weights not loaded: %s",
+                ATTN_ROWLOCAL_LABEL,
+                ", ".join(reasons),
+            )
+            return
+        quant_config = vllm_config.quant_config
+        self.wq_b_full = ReplicatedLinear(
+            self.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{self.prefix}.wq_b_full",
+        )
+        self.wo_a_full = ReplicatedLinear(
+            self.n_heads * self.head_dim // self.n_groups,
+            self.n_groups * self.o_lora_rank,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{self.prefix}.wo_a_full",
+        )
+        self.wo_a_full.is_bmm = True
+        self.wo_a_full.bmm_batch_size = self.n_groups
+        self.wo_b_full = ReplicatedLinear(
+            self.n_groups * self.o_lora_rank,
+            self.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{self.prefix}.wo_b_full",
+        )
+        sink = torch.nn.Parameter(
+            torch.full((self.n_heads,), -float("inf"), dtype=torch.float32),
+            requires_grad=False,
+        )
+        sink.weight_loader = default_weight_loader
+        self.attn_sink_full = sink
+        self._rowlocal_full = True
+
+    def _prepare_rowlocal_full(self) -> int:
+        """Rebind the TP wq_b / wo_a shards as checked row views of the full
+        weights; check wo_b. Returns the bytes added."""
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            get_fp8_block_weight_scale,
+        )
+
+        rank = get_tensor_model_parallel_rank()
+        tp = get_tensor_model_parallel_world_size()
+        added = 0
+        for name in ("wq_b", "wo_a"):
+            part, full = getattr(self, name), getattr(self, f"{name}_full")
+            pw, fw = part.weight, full.weight
+            ps, fs = get_fp8_block_weight_scale(part), get_fp8_block_weight_scale(full)
+            assert ps is not None and fs is not None
+            n, ns = pw.shape[0], ps.shape[0]
+            assert fw.shape[0] == n * tp and fs.shape[0] == ns * tp
+            vw = fw.data[rank * n : (rank + 1) * n]
+            vs = fs.data[rank * ns : (rank + 1) * ns]
+            if not (_bytes_equal(pw.data, vw) and _bytes_equal(ps.data, vs)):
+                raise RuntimeError(
+                    f"{ATTN_ROWLOCAL_LABEL}: {self.prefix}.{name} TP shard differs "
+                    f"from the full weight's rows on rank {rank}"
+                )
+            # Rebind (replace_parameter would copy into the shard's storage).
+            pw.data = vw
+            ps.data = vs
+            added += (fw.numel() - vw.numel()) * fw.element_size()
+            added += (fs.numel() - vs.numel()) * fs.element_size()
+        pw, fw = self.wo_b.weight, self.wo_b_full.weight
+        ps = get_fp8_block_weight_scale(self.wo_b)
+        fs = get_fp8_block_weight_scale(self.wo_b_full)
+        assert ps is not None and fs is not None
+        # Shuffled weights: a column slice is not the shard's layout.
+        if not is_weights_pre_processed():
+            k, ks = pw.shape[1], ps.shape[1]
+            if not (
+                torch.equal(
+                    pw.data.view(torch.uint8),
+                    fw.data[:, rank * k : (rank + 1) * k].view(torch.uint8),
+                )
+                and torch.equal(ps.data, fs.data[:, rank * ks : (rank + 1) * ks])
+            ):
+                raise RuntimeError(
+                    f"{ATTN_ROWLOCAL_LABEL}: {self.prefix}.wo_b TP shard differs "
+                    f"from the full weight's columns on rank {rank}"
+                )
+        added += fw.numel() * fw.element_size() + fs.numel() * fs.element_size()
+        return added
 
     def _uses_fp8_ds_mla_layout(self) -> bool:
         return get_current_vllm_config().cache_config.cache_dtype != "fp8_e4m3"
@@ -985,7 +1301,7 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self.aux_stream_list = None
         try:
             qr_kv, kv_score, indexer_kv_score, indexer_weights = (
-                self._run_parallel_input_projections(hidden_states)
+                self._input_projections_sp(hidden_states, positions)
             )
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
             self._prepare_and_attn(
@@ -1008,6 +1324,13 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        sp_rowlocal = self._sp_rowlocal
+        if sp_rowlocal is not None:
+            if self._sp_input_rows:
+                return self._forward_rowlocal_input(
+                    positions, hidden_states, sp_rowlocal
+                )
+            return self._forward_rowlocal(positions, hidden_states, sp_rowlocal)
         # Pre-allocate attention output with FlashMLA-padded head count.
         # The op writes into `o_padded`; we slice to n_local_heads after.
         num_tokens = hidden_states.shape[0]
@@ -1040,6 +1363,789 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
         return self._o_proj(o, positions)
+
+    def _input_projections_sp(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """_run_parallel_input_projections; compressor scores are None on steps
+        the compressor shard runs."""
+        sp = self._sp_step
+        if sp is None or not self._sp_compressor_shard(hidden_states, positions, sp):
+            return self._run_parallel_input_projections(hidden_states)
+        qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
+        indexer_weights = None
+        if self.indexer is not None:
+            indexer_weights, _ = self.indexer.weights_proj(hidden_states)
+        return qr_kv, None, None, indexer_weights
+
+    def _sp_comp_shard_supported(self) -> bool:
+        """Whether this layer's compressors can be window-sharded (cached)."""
+        ok = self._sp_comp_shard
+        if ok is not None:
+            return ok
+        comp, idx = self.compressor, self.indexer
+        ok = (
+            self._sp_rowlocal_input
+            and comp is not None
+            and type(comp) is DeepseekCompressor
+            and comp.head_dim == 512
+        )
+        if ok and idx is None:
+            # HCA layer: C128 main compressor, ROCm two-stage compress.
+            ok = comp.compress_ratio == 128 and comp._use_two_stage_fused_compressor
+        elif ok:
+            # CSA layer: C4 main and C4 indexer compressors, one fused GEMM.
+            ic = idx.compressor
+            ok = (
+                comp.compress_ratio == 4
+                and type(ic) is DeepseekCompressor
+                and ic.compress_ratio == 4
+                and ic.head_dim == 128
+                and not ic.use_fp4_cache
+                and self._fused_compressor_weight is not None
+                and self._fused_compressor_split_sizes is not None
+            )
+        if ok:
+            # Prefix-cache hits must land on compress-ratio multiples, and no KV
+            # connector may resume rows elsewhere.
+            cfg = self._sp_vllm_config
+            ok = (
+                int(cfg.cache_config.block_size) % comp.compress_ratio == 0
+                and cfg.kv_transfer_config is None
+            )
+        if ok:
+            # fp8_ds_mla paged rows, bound after the memory-profile run.
+            kv = comp._static_forward_context[comp.k_cache_prefix].kv_cache
+            if not torch.is_tensor(kv) or kv.numel() == 0:
+                return False
+            ok = kv.dim() == 3 and kv.dtype == torch.uint8
+            if ok and idx is not None:
+                ikv = idx.compressor._static_forward_context[
+                    idx.compressor.k_cache_prefix
+                ].kv_cache
+                ok = ikv.dim() == 3 and ikv.dtype == torch.uint8
+        self._sp_comp_shard = ok
+        if self._sp_rowlocal_input and comp is not None:
+            ratio = comp.compress_ratio
+            if ratio not in _SP_COMP_SHARD_DECIDED:
+                _SP_COMP_SHARD_DECIDED[ratio] = ok
+                logger.info(
+                    "%s: C%d layers %s on rank %d",
+                    ROWLOCAL_INPUT_LABEL,
+                    ratio,
+                    "take the compressor shard and row-local input"
+                    if ok
+                    else "keep the gathered layer input and TP compressors",
+                    get_tensor_model_parallel_rank(),
+                )
+        return ok
+
+    def _sp_comp_mods(self, attn_metadata: dict[str, Any]):
+        """(GEMM weight, split, [(compressor, metadata, rotary)])."""
+        comp = self.compressor
+        assert comp is not None
+        smd = cast(CompressorMetadata, attn_metadata[comp.state_cache.prefix])
+        if self.indexer is None:
+            return comp.fused_wkv_wgate.weight, None, [(comp, smd, self.rotary_emb)]
+        ic = self.indexer.compressor
+        imd = cast(CompressorMetadata, attn_metadata[ic.state_cache.prefix])
+        return (
+            self._fused_compressor_weight,
+            self._fused_compressor_split_sizes,
+            [(comp, smd, self.rotary_emb), (ic, imd, self.indexer_rotary_emb)],
+        )
+
+    def _sp_comp_plan(
+        self, sp: SeqParallelStep, smd: CompressorMetadata, device, sp_aligned: bool
+    ) -> CompressorShardPlan:
+        """This step's plan for this compress ratio, shared by its layers."""
+        comp = self.compressor
+        assert comp is not None
+        ratio = comp.compress_ratio
+        plans = sp.__dict__.setdefault("_comp_plans", {})
+        plan = plans.get((ratio, sp_aligned))
+        if plan is None:
+            cfg = self._sp_vllm_config
+            spec = cfg.speculative_config
+            max_dec_q = 1 + ((spec.num_speculative_tokens or 0) if spec else 0)
+            align = int(cfg.cache_config.block_size)
+            assert smd.query_start_loc_cpu is not None
+            assert smd.seq_lens_cpu_upper_bound is not None
+            qsl = smd.query_start_loc_cpu.numpy()
+            ub = smd.seq_lens_cpu_upper_bound.numpy()[: len(qsl) - 1]
+            plan = CompressorShardPlan(
+                sp, ratio, qsl, ub, sp.m, max_dec_q, align, device, sp_aligned
+            )
+            plans[(ratio, sp_aligned)] = plan
+            if not _SP_COMP_SHARD_LOGGED[0]:
+                _SP_COMP_SHARD_LOGGED[0] = True
+                logger.info(
+                    "%s: compressor window-sharded on rank %d (%s, C%d: %d rows, "
+                    "%d replicated, slice [%d, %d), %d of %d prefill boundaries "
+                    "owned, hit alignment %d)",
+                    SP_COMPRESSOR_SHARD_LABEL,
+                    sp.comm.rank,
+                    comp.prefix,
+                    ratio,
+                    sp.m,
+                    plan.n_r,
+                    plan.s_lo,
+                    plan.s_hi,
+                    plan.n_own,
+                    plan.n_bnd,
+                    align,
+                )
+        return plan
+
+    def _sp_comp_metadata_ok(self, attn_metadata) -> bool:
+        if not isinstance(attn_metadata, dict) or not self._sp_comp_shard_supported():
+            return False
+        comp = self.compressor
+        assert comp is not None
+        smd = cast(CompressorMetadata, attn_metadata[comp.state_cache.prefix])
+        return (
+            smd.query_start_loc_cpu is not None
+            and smd.seq_lens_cpu_upper_bound is not None
+        )
+
+    def _sp_compressor_shard(
+        self, x: torch.Tensor, positions: torch.Tensor, sp: SeqParallelStep
+    ) -> bool:
+        """Run the compressor shard on a gathered SP step; False when not
+        eligible (the TP compressors run)."""
+        attn_metadata = get_forward_context().attn_metadata
+        if not self._sp_comp_metadata_ok(attn_metadata):
+            return False
+        weight, split, mods = self._sp_comp_mods(attn_metadata)
+        plan = self._sp_comp_plan(sp, mods[0][1], x.device, sp_aligned=False)
+        sp_compressor_shard_run(
+            x, positions, plan, weight, split, mods, attn_metadata, sp.comm
+        )
+        return True
+
+    # dsv4_rowlocal_attention: from wq_b on, each rank runs all heads on its own
+    # rows; caches and top-k lists still cover every row.
+    def rowlocal_ready(self) -> bool:
+        """Whether this layer runs row-local on the current sequence-parallel
+        step. The same answer on every rank."""
+        ok = self._rowlocal_ok
+        if ok is None:
+            ok = (
+                self._rowlocal_full
+                and self.compressor is not None
+                and self._use_aiter_sparse_mla_decode
+                and self._use_aiter_sparse_mla_prefill
+                and self._wo_a_fp8_weight is not None
+                and self._wo_a_full_fp8_weight is not None
+                and self._wo_a_full_e8m0_scale is not None
+                and self._wo_b_full_scale is not None
+                and self._wq_b_uses_aiter_block_scaled
+                and self.n_heads % 64 == 0
+            )
+            if ok:
+                # The SWA cache is bound after profiling; cache only a settled answer.
+                cache = self.swa_cache_layer.kv_cache
+                if not torch.is_tensor(cache) or cache.numel() == 0:
+                    return False
+                ok = cache.dtype == torch.uint8
+            self._rowlocal_ok = ok
+        # Dummy runs carry no attention metadata; they take the TP path.
+        return ok and isinstance(get_forward_context().attn_metadata, dict)
+
+    def _forward_rowlocal(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        sp: SeqParallelStep,
+    ) -> torch.Tensor:
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        m = hidden_states.shape[0]
+        a = min(sp.start, m)
+        b = min(sp.start + sp.s, m)
+        n = b - a
+        # The input side of _run_sequential_pipeline, streams off.
+        aux_streams = self.aux_stream_list
+        self.aux_stream_list = None
+        try:
+            qr_kv, kv_score, indexer_kv_score, indexer_weights = (
+                self._input_projections_sp(hidden_states, positions)
+            )
+            qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+            assert qr_scale is not None, "row-local attention needs the fp8 qr"
+            q = None
+            if n > 0:
+                q = apply_pre_quantized_block_scaled_mm(
+                    self.wq_b_full, qr[a:b], qr_scale[a:b]
+                ).view(n, self.n_heads, self.head_dim)
+            q = self._rowlocal_qnorm_rope_kv_insert(
+                q, kv, positions, a, b, attn_metadata
+            )
+            index_q = index_q_scale = index_weights = None
+            if self.indexer is not None:
+                assert indexer_weights is not None
+                index_q, index_q_scale, index_weights = self.indexer(
+                    hidden_states,
+                    qr,
+                    indexer_kv_score,
+                    indexer_weights,
+                    positions,
+                    self.indexer_rotary_emb,
+                    qr_scale,
+                )
+            assert self.compressor is not None
+            self.compressor(kv_score, positions, self.rotary_emb)
+            if self.indexer is not None and index_q is not None:
+                assert index_weights is not None
+                q_quant = (
+                    (index_q, index_q_scale) if index_q_scale is not None else index_q
+                )
+                # Fills the top-k rows of every token; this rank reads [a, b).
+                self.indexer.indexer_op(hidden_states, q_quant, None, index_weights)
+        finally:
+            self.aux_stream_list = aux_streams
+        out = hidden_states.new_zeros((sp.s, self.hidden_size)) if n < sp.s else None
+        if q is not None:
+            y = self._rowlocal_attn_out(q, a, b, attn_metadata, positions)
+            if out is None:
+                out = y
+            else:
+                out[:n].copy_(y)
+        assert out is not None
+        if not _ATTN_ROWLOCAL_LOGGED[0]:
+            _ATTN_ROWLOCAL_LOGGED[0] = True
+            logger.info(
+                "%s: row-local attention dispatched on rank %d (%s: rows [%d, %d) "
+                "of %d, %d heads, full wq_b/wo_a/wo_b, no attention "
+                "reduce-scatter)",
+                ATTN_ROWLOCAL_LABEL,
+                get_tensor_model_parallel_rank(),
+                self.prefix,
+                a,
+                b,
+                m,
+                self.n_heads,
+            )
+        return out
+
+    def rowlocal_input_ready(self) -> bool:
+        """Whether this layer takes its own input rows on this step (host state,
+        the same on every rank)."""
+        if not self._sp_rowlocal_input:
+            return False
+        return self._sp_comp_metadata_ok(get_forward_context().attn_metadata)
+
+    def _forward_rowlocal_input(
+        self,
+        positions: torch.Tensor,
+        xs: torch.Tensor,
+        sp: SeqParallelStep,
+    ) -> torch.Tensor:
+        """Row-local attention from this rank's normed input rows xs [Mp/8, H]."""
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        comm = sp.comm
+        m = sp.m
+        hdim = xs.shape[1]
+        a = min(sp.start, m)
+        b = min(sp.start + sp.s, m)
+        n = b - a
+        weight, split, mods = self._sp_comp_mods(attn_metadata)
+        plan = self._sp_comp_plan(sp, mods[0][1], xs.device, sp_aligned=True)
+        check = sp_self_check_enabled() and (
+            self.compress_ratio not in _ROWLOCAL_INPUT_CHECKED
+        )
+        # Own rows go through the gather's fp8 round trip, as gathered rows do.
+        packed = fp8_1x128_quant_pack(xs.contiguous())
+        if check:
+            x_full = xs.new_full((m, hdim), float("nan"))
+        else:
+            x_full = xs.new_empty((m, hdim))
+        if n > 0:
+            fp8_1x128_dequant(packed[:n], hdim, out=x_full[a:b])
+        plan.gather_needed(comm, packed, x_full)
+        indexer = self.indexer
+        aux_streams = self.aux_stream_list
+        self.aux_stream_list = None
+        try:
+            # Per-row projection results travel in one all-gather.
+            fp8 = current_platform.fp8_dtype()
+            parts: list[tuple[int, torch.dtype]] = [(self.head_dim, xs.dtype)]
+            if indexer is not None:
+                parts += [
+                    (self.q_lora_rank, fp8),
+                    (self.q_lora_rank // 128, torch.float32),
+                    (indexer.n_head, indexer.weights_proj.weight.dtype),
+                ]
+            widths = [w * torch.empty(0, dtype=t).element_size() for w, t in parts]
+            row_w = (sum(widths) + 15) // 16 * 16
+            own = torch.zeros((sp.s, row_w), dtype=torch.uint8, device=xs.device)
+            q = qr = qr_scale = None
+            if n > 0:
+                x_l = x_full[a:b]
+                qr, qr_scale, kv = self._split_qkv_and_norm(
+                    self._fused_wqa_wkv_gemm(x_l)
+                )
+                assert qr_scale is not None, "row-local input needs the fp8 qr"
+                local = [kv]
+                if indexer is not None:
+                    weights, _ = indexer.weights_proj(x_l)
+                    local += [qr, qr_scale, weights]
+                off = 0
+                for t, (w, dt), nb in zip(local, parts, widths):
+                    assert t.dtype == dt and t.shape == (n, w), (t.shape, t.dtype)
+                    own[:n, off : off + nb] = t.contiguous().view(torch.uint8)
+                    off += nb
+                q = apply_pre_quantized_block_scaled_mm(
+                    self.wq_b_full, qr, qr_scale
+                ).view(n, self.n_heads, self.head_dim)
+            g = sp_all_gather_rows(comm, own)[:m]
+            gathered = []
+            off = 0
+            for (_, dt), nb in zip(parts, widths):
+                gathered.append(g[:, off : off + nb].contiguous().view(dt))
+                off += nb
+            kv_all = gathered[0]
+            if check:
+                self._rowlocal_input_check(sp, xs, x_full, plan, a, b, gathered)
+            sp_compressor_shard_run(
+                x_full, positions, plan, weight, split, mods, attn_metadata, comm
+            )
+            q = self._rowlocal_qnorm_rope_kv_insert(
+                q, kv_all, positions, a, b, attn_metadata
+            )
+            if indexer is not None:
+                _, qr_all, qr_scale_all, weights_all = gathered
+                # x_full only gives the op the step's row count.
+                index_q, index_q_scale, index_weights = indexer(
+                    x_full,
+                    qr_all,
+                    None,
+                    weights_all,
+                    positions,
+                    self.indexer_rotary_emb,
+                    qr_scale_all,
+                )
+                if index_q is not None:
+                    assert index_weights is not None
+                    q_quant = (
+                        (index_q, index_q_scale)
+                        if index_q_scale is not None
+                        else index_q
+                    )
+                    indexer.indexer_op(x_full, q_quant, None, index_weights)
+        finally:
+            self.aux_stream_list = aux_streams
+        out = xs.new_zeros((sp.s, self.hidden_size)) if n < sp.s else None
+        if q is not None:
+            y = self._rowlocal_attn_out(q, a, b, attn_metadata, positions)
+            if out is None:
+                out = y
+            else:
+                out[:n].copy_(y)
+        assert out is not None
+        if not _ROWLOCAL_INPUT_LOGGED[0]:
+            _ROWLOCAL_INPUT_LOGGED[0] = True
+            logger.info(
+                "%s: row-local layer input dispatched on rank %d (%s, C%d: own "
+                "rows [%d, %d) of %d; received %d hidden rows, sent %d; "
+                "%d-byte per-row results all-gathered; no layer-input gather)",
+                ROWLOCAL_INPUT_LABEL,
+                comm.rank,
+                self.prefix,
+                self.compress_ratio,
+                a,
+                b,
+                m,
+                plan.n_recv,
+                plan.n_send,
+                row_w,
+            )
+        return out
+
+    def _rowlocal_input_check(
+        self,
+        sp: SeqParallelStep,
+        xs: torch.Tensor,
+        x_full: torch.Tensor,
+        plan: CompressorShardPlan,
+        a: int,
+        b: int,
+        gathered: list[torch.Tensor],
+    ) -> None:
+        """Debug self-check, once per compress ratio: input rows bitwise equal to
+        the gathered input, per-row results equal to the TP path."""
+        ratio = self.compress_ratio
+        _ROWLOCAL_INPUT_CHECKED.add(ratio)
+        ref = sp.gather(xs).clone()
+        sp_fp8_handoff_clear()
+        dev = xs.device
+        idx = torch.unique(
+            torch.cat(
+                [
+                    torch.arange(a, b, device=dev),
+                    plan.recv_dst,
+                    plan.r_idx,
+                    torch.arange(plan.s_lo, plan.s_hi, device=dev),
+                ]
+            )
+        )
+        rows = x_full.index_select(0, idx)
+        present = bool(torch.isfinite(rows).all().item())
+        equal = bool(torch.equal(rows, ref.index_select(0, idx)))
+        qr_ref, _, kv_ref = self._split_qkv_and_norm(self._fused_wqa_wkv_gemm(ref))
+        kv_all = gathered[0]
+        kv_err = float((kv_all.float() - kv_ref.float()).abs().max().item())
+        kv_mag = float(kv_ref.float().abs().max().item())
+        qr_eq = 1.0
+        if self.indexer is not None:
+            qr_eq = float(
+                (gathered[1].view(torch.uint8) == qr_ref.view(torch.uint8))
+                .float()
+                .mean()
+                .item()
+            )
+        logger.info(
+            "%s self-check on rank %d (%s, C%d: own rows [%d, %d) of %d): input "
+            "rows read present %s, bitwise equal to the gathered input %s over "
+            "%d rows; gathered kv vs the TP path max abs %.3g (max |kv| %.3g), "
+            "q latent fp8 codes equal %.4f",
+            ROWLOCAL_INPUT_LABEL,
+            sp.comm.rank,
+            self.prefix,
+            ratio,
+            a,
+            b,
+            sp.m,
+            present,
+            equal,
+            idx.numel(),
+            kv_err,
+            kv_mag,
+            qr_eq,
+        )
+        # Another M may pick another GEMM kernel: allow bf16 rounding.
+        if not (present and equal) or kv_err > kv_mag * 2.0**-6:
+            raise RuntimeError(
+                f"{ROWLOCAL_INPUT_LABEL}: row-local layer input differs from the "
+                f"gathered input (present {present}, bitwise {equal}, kv max abs "
+                f"{kv_err})"
+            )
+
+    def _rowlocal_qnorm_rope_kv_insert(
+        self,
+        q: torch.Tensor | None,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        a: int,
+        b: int,
+        attn_metadata: dict[str, Any],
+    ) -> torch.Tensor | None:
+        """KV insert for all M rows, q norm + RoPE for rows [a, b) only; cache
+        bytes match the TP path."""
+        swa_metadata = attn_metadata.get(self.swa_cache_layer.prefix)
+        assert swa_metadata is not None
+        assert positions.dtype == torch.int64
+        cache = self.swa_cache_layer.kv_cache
+        cache_2d = cache.view(cache.shape[0], -1)
+        slot = swa_metadata.slot_mapping
+        cos_sin = self.rotary_emb.cos_sin_cache
+        bs = swa_metadata.block_size
+        op = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
+        m = kv.shape[0]
+        qo = None
+        if q is not None:
+            qo = op(
+                q,
+                kv[a:b],
+                cache_2d,
+                slot[a:b],
+                positions[a:b],
+                cos_sin,
+                self.n_heads,
+                self.eps,
+                bs,
+            )
+        for lo, hi in ((0, a), (b, m)):
+            if hi > lo:
+                no_q = kv.new_empty((hi - lo, 0, self.head_dim))
+                op(
+                    no_q,
+                    kv[lo:hi],
+                    cache_2d,
+                    slot[lo:hi],
+                    positions[lo:hi],
+                    cos_sin,
+                    0,
+                    self.eps,
+                    bs,
+                )
+        return qo
+
+    def _rowlocal_sparse(
+        self,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        swa_idx: torch.Tensor,
+        swa_ptr: torch.Tensor,
+        k_cache: torch.Tensor,
+        tk_idx: torch.Tensor,
+        tk_ptr: torch.Tensor,
+    ) -> None:
+        """64-head sparse MLA launches for one decode or prefill row range."""
+        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+
+        swa_cache = self.swa_cache_layer.kv_cache
+        # Aligned copies keep Triton to the pointer specializations warmup compiled.
+        swa_ptr = swa_ptr.clone()
+        tk_ptr = tk_ptr.clone()
+        if self.compress_ratio not in _ROWLOCAL_WARMED:
+            _ROWLOCAL_WARMED.add(self.compress_ratio)
+            self._rowlocal_warmup(swa_cache, k_cache)
+        # Two 64-head launches (one 128-head launch falls back to small programs);
+        # one fixed split, as warmed up.
+        for h0 in range(0, self.n_heads, 64):
+            sparse_mla_fwd(
+                q[:, h0 : h0 + 64],
+                swa_cache,
+                swa_ptr,
+                swa_idx,
+                self.scale,
+                kv_splits=1,
+                has_invalid=True,
+                out=o[:, h0 : h0 + 64],
+                attn_sink=self.attn_sink_full[h0 : h0 + 64],
+                extra_kv=k_cache,
+                extra_indptr=tk_ptr,
+                extra_indices=tk_idx,
+            )
+
+    def _rowlocal_warmup(self, swa_cache: torch.Tensor, k_cache: torch.Tensor) -> None:
+        """Compile the 64-head, one-split sparse MLA variants for every row count
+        up to a rank's largest share of a step."""
+        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+
+        dev = swa_cache.device
+        max_rows = (self.max_num_batched_tokens + 7) // 8 + 128
+        q = torch.zeros((max_rows, 64, self.head_dim), dtype=torch.bfloat16, device=dev)
+        o = torch.empty_like(q)
+        sink = self.attn_sink_full[:64]
+        for per_row in (32, 192, 1024):
+            swa_per_row = min(per_row, 128)
+            idx = torch.zeros(max_rows * per_row, dtype=torch.int32, device=dev)
+            ptr = torch.arange(max_rows + 1, dtype=torch.int32, device=dev) * per_row
+            sidx = torch.zeros(max_rows * swa_per_row, dtype=torch.int32, device=dev)
+            sptr = (
+                torch.arange(max_rows + 1, dtype=torch.int32, device=dev) * swa_per_row
+            )
+            for n in range(1, max_rows + 1):
+                sparse_mla_fwd(
+                    q[:n],
+                    swa_cache,
+                    sptr[: n + 1],
+                    sidx[: n * swa_per_row],
+                    self.scale,
+                    kv_splits=1,
+                    has_invalid=True,
+                    out=o[:n],
+                    attn_sink=sink,
+                    extra_kv=k_cache,
+                    extra_indptr=ptr[: n + 1],
+                    extra_indices=idx[: n * per_row],
+                )
+        torch.accelerator.synchronize(dev)
+        logger.info(
+            "%s: row-local sparse MLA variants warmed on rank %d (C%d caches, "
+            "1..%d rows)",
+            ATTN_ROWLOCAL_LABEL,
+            get_tensor_model_parallel_rank(),
+            self.compress_ratio,
+            max_rows,
+        )
+
+    def _rowlocal_prefill_topk_window(
+        self,
+        rocm_metadata: DeepseekV4ROCMAiterMLASparseMetadata,
+        swa_metadata: DeepseekV4ROCMAiterSparseSWAMetadata,
+        k_cache: torch.Tensor,
+        d: int,
+        r0: int,
+        r1: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prefill top-k ragged stream for rows [r0, r1); C128's is built once
+        per step."""
+        assert swa_metadata.token_to_req_indices is not None
+        assert swa_metadata.query_start_loc is not None
+        assert swa_metadata.seq_lens is not None
+        assert swa_metadata.is_valid_token is not None
+        num_rows = k_cache.shape[0] * k_cache.shape[1]
+        block_size = rocm_metadata.block_size // self.compress_ratio
+        num_compressed = (
+            self.max_model_len + self.compress_ratio - 1
+        ) // self.compress_ratio
+        key = None
+        if self.compress_ratio == 4:
+            assert self.topk_indices_buffer is not None
+            topk_indices = self.topk_indices_buffer[d + r0 : d + r1]
+        else:
+            assert rocm_metadata.c128a_prefill_topk_indices is not None
+            topk_indices = rocm_metadata.c128a_prefill_topk_indices[r0:r1]
+            # Fresh per step and shared by its C128 layers.
+            key = (self.compress_ratio, d, r0, r1, num_rows, block_size, num_compressed)
+            hit = rocm_metadata.__dict__.get("_rowlocal_topk_window")
+            if hit is not None and hit[0] == key:
+                return hit[1], hit[2]
+        tk_idx, tk_ptr = build_prefill_topk_ragged_indices(
+            topk_indices,
+            swa_metadata.token_to_req_indices,
+            swa_metadata.query_start_loc,
+            swa_metadata.seq_lens,
+            swa_metadata.is_valid_token,
+            rocm_metadata.block_table,
+            block_size=block_size,
+            compress_ratio=self.compress_ratio,
+            num_compressed=num_compressed,
+            token_offset=d + r0,
+            num_rows=num_rows,
+        )
+        if key is not None:
+            rocm_metadata.__dict__["_rowlocal_topk_window"] = (key, tk_idx, tk_ptr)
+        if self.compress_ratio not in _ROWLOCAL_RAGGED_WINDOW_LOGGED:
+            _ROWLOCAL_RAGGED_WINDOW_LOGGED.add(self.compress_ratio)
+            logger.info(
+                "%s: prefill top-k ragged stream built for the rank's rows only "
+                "(C%d%s) on rank %d",
+                ATTN_ROWLOCAL_LABEL,
+                self.compress_ratio,
+                ", once per step" if key is not None else "",
+                get_tensor_model_parallel_rank(),
+            )
+        return tk_idx, tk_ptr
+
+    def _rowlocal_mqa(
+        self,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        a: int,
+        b: int,
+        attn_metadata: dict[str, Any],
+    ) -> None:
+        """Sparse MLA for rows [a, b), reading slices of the TP decode lists and
+        this rank's prefill top-k stream."""
+        rocm_metadata = cast(
+            DeepseekV4ROCMAiterMLASparseMetadata | None,
+            attn_metadata.get(self.prefix),
+        )
+        swa_metadata = cast(
+            DeepseekV4ROCMAiterSparseSWAMetadata | None,
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        assert swa_metadata is not None and rocm_metadata is not None
+        k_cache = self.kv_cache
+        d = swa_metadata.num_decode_tokens
+        p = swa_metadata.num_prefill_tokens
+        covered_lo, covered_hi = a, a
+        dlo, dhi = a, min(b, d)
+        if dhi > dlo:
+            assert swa_metadata.decode_swa_ragged_indices is not None
+            assert swa_metadata.decode_swa_ragged_indptr is not None
+            if self.compress_ratio == 4:
+                assert self.topk_indices_buffer is not None
+                assert swa_metadata.token_to_req_indices is not None
+                assert swa_metadata.is_valid_token is not None
+                tk_idx, tk_ptr, _ = compute_global_topk_ragged_indices_and_indptr(
+                    self.topk_indices_buffer[:d],
+                    swa_metadata.token_to_req_indices,
+                    rocm_metadata.block_table[: swa_metadata.num_decodes],
+                    rocm_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[:d],
+                )
+            else:
+                assert rocm_metadata.c128a_decode_topk_ragged_indices is not None
+                assert rocm_metadata.c128a_decode_topk_ragged_indptr is not None
+                tk_idx = rocm_metadata.c128a_decode_topk_ragged_indices
+                tk_ptr = rocm_metadata.c128a_decode_topk_ragged_indptr
+            self._rowlocal_sparse(
+                q[dlo - a : dhi - a],
+                o[dlo - a : dhi - a],
+                swa_metadata.decode_swa_ragged_indices,
+                swa_metadata.decode_swa_ragged_indptr[dlo : dhi + 1],
+                k_cache,
+                tk_idx,
+                tk_ptr[dlo : dhi + 1],
+            )
+            covered_hi = dhi
+        plo, phi = max(a, d), min(b, d + p)
+        if phi > plo:
+            assert swa_metadata.prefill_swa_ragged_indices is not None
+            assert swa_metadata.prefill_swa_ragged_indptr is not None
+            r0, r1 = plo - d, phi - d
+            tk_idx, tk_ptr = self._rowlocal_prefill_topk_window(
+                rocm_metadata, swa_metadata, k_cache, d, r0, r1
+            )
+            self._rowlocal_sparse(
+                q[plo - a : phi - a],
+                o[plo - a : phi - a],
+                swa_metadata.prefill_swa_ragged_indices,
+                swa_metadata.prefill_swa_ragged_indptr[r0 : r1 + 1],
+                k_cache,
+                tk_idx,
+                tk_ptr,
+            )
+            covered_lo = a if dhi > dlo else plo
+            covered_hi = phi
+        # Rows with no attention (past the scheduled tokens) stay zero.
+        for lo, hi in ((0, covered_lo - a), (covered_hi - a, b - a)):
+            if hi > lo:
+                o[lo:hi].zero_()
+
+    def _rowlocal_attn_out(
+        self,
+        q: torch.Tensor,
+        a: int,
+        b: int,
+        attn_metadata: dict[str, Any],
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Sparse MLA on rows [a, b) and the output projection (row-local)."""
+        o = torch.empty_like(q)
+        self._rowlocal_mqa(q, o, a, b, attn_metadata)
+        return self._rowlocal_o_proj(o, positions[a:b])
+
+    def _rowlocal_o_proj(
+        self, o: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """_o_proj's fp8 wo_a route on all heads, then the full-K wo_b with no
+        reduce."""
+        from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale
+        from aiter.ops.inverse_rope_group_quant import inverse_rope_group_quant
+
+        assert self._wo_a_cos_cache is not None
+        assert self._wo_a_sin_cache is not None
+        assert self._wo_b_full_scale is not None
+        o_fp8, o_scale = inverse_rope_group_quant(
+            o,
+            positions.to(torch.int64),
+            self._wo_a_cos_cache,
+            self._wo_a_sin_cache,
+            num_groups=self.n_groups,
+            quant_group_size=128,
+        )
+        zf = batched_gemm_a8w8_mxscale(
+            o_fp8,
+            self._wo_a_full_fp8_weight,
+            o_scale,
+            self._wo_a_full_e8m0_scale,
+            dtype=o.dtype,
+        ).flatten(1)
+        return self._bpre_attn_gemm(
+            self.wo_b_full.weight, self._wo_b_full_scale, zf, False
+        )
 
     def _prepare_and_attn(
         self,
@@ -1180,6 +2286,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         # _fused_wqa_wkv_gemm and _o_proj both fall back to the standard linear path
         if on_gfx1250():
             return
+        # Before _prep shuffles wo_b and wo_b_full.
+        rowlocal_bytes = self._prepare_rowlocal_full() if self._rowlocal_full else 0
         from vllm.model_executor.layers.quantization.utils.fp8_utils import (
             _upcast_e8m0_to_fp32,
             get_fp8_block_weight_scale,
@@ -1215,8 +2323,43 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         # Refilled in place on reloads: captured CUDA graphs read them.
         refill_derived(self, "_wqa_wkv_scale", _prep(self.fused_wqa_wkv))
         refill_derived(self, "_wo_b_scale", _prep(self.wo_b))
+        if self._rowlocal_full:
+            refill_derived(self, "_wo_b_full_scale", _prep(self.wo_b_full))
         if _ON_GFX950 and envs.VLLM_ROCM_USE_AITER_FP8BMM:
             self._prepare_fp8_wo_a()
+            if self._rowlocal_full and self._wo_a_fp8_weight is not None:
+                self._prepare_rowlocal_fp8_wo_a()
+        self._rowlocal_added_bytes = rowlocal_bytes
+
+    def _prepare_rowlocal_fp8_wo_a(self) -> None:
+        """The full wo_a as fp8 groups in _prepare_fp8_wo_a's layout."""
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            get_fp8_block_weight_scale,
+        )
+
+        weight = self.wo_a_full.weight
+        scale = get_fp8_block_weight_scale(self.wo_a_full)
+        if scale is None:
+            scale = getattr(self.wo_a_full, "weight_scale", None)
+        if scale is None:
+            return
+        out_features, in_features = weight.shape
+        groups, per = self.n_groups, self.o_lora_rank
+        if out_features != groups * per or scale.shape != (
+            out_features // 128,
+            in_features // 128,
+        ):
+            return
+        e8m0 = _wo_a_block_scale_to_e8m0(scale)
+        if e8m0 is None:
+            return
+        self._wo_a_full_fp8_weight = weight.view(groups, per, in_features)
+        # Refilled in place on reloads, like the TP shard's.
+        refill_derived(
+            self,
+            "_wo_a_full_e8m0_scale",
+            e8m0.view(groups, per // 128, in_features // 128),
+        )
 
     def _prepare_fp8_wo_a(self) -> None:
         try:
@@ -1365,6 +2508,27 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._wqa_wkv_scale is not None and hidden_states.dim() == 2:
+            form = sp_fp8_form(hidden_states)
+            if form is not None:
+                # The gather's fp8 codes, bitwise what _bpre_attn_gemm requantizes.
+                from vllm._aiter_ops import rocm_aiter_ops
+
+                out = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+                    form[0],
+                    self.fused_wqa_wkv.weight,
+                    form[1],
+                    self._wqa_wkv_scale,
+                    output_dtype=hidden_states.dtype,
+                )
+                sp_fp8_handoff_check(
+                    "fused_wqa_wkv",
+                    hidden_states,
+                    out,
+                    lambda x: self._bpre_attn_gemm(
+                        self.fused_wqa_wkv.weight, self._wqa_wkv_scale, x, False
+                    ),
+                )
+                return out
             return self._bpre_attn_gemm(
                 self.fused_wqa_wkv.weight, self._wqa_wkv_scale, hidden_states, False
             )
@@ -1502,8 +2666,14 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
                 inverse_rope=False,
             )
             zf = z.flatten(1)
+        # Sequence-parallel steps reduce-scatter the partial sum themselves.
+        reduce_tp = not self._sp_defer_reduce
         if self._wo_b_scale is not None and zf.dim() == 2:
-            return self._bpre_attn_gemm(self.wo_b.weight, self._wo_b_scale, zf, True)
+            return self._bpre_attn_gemm(
+                self.wo_b.weight, self._wo_b_scale, zf, reduce_tp
+            )
+        if not reduce_tp:
+            raise RuntimeError("sequence-parallel attention needs the preshuffled wo_b")
         return self.wo_b(zf)
 
     def forward_mqa(
