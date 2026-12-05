@@ -124,6 +124,14 @@ def test_watermark_config_cli_reads_key_file(tmp_path):
     assert config.key == 1234567890
 
 
+def test_create_logging_config_rejects_non_logging_config():
+    """A dict logging_config must fail here, not later as AttributeError."""
+    args = EngineArgs(model="test", logging_config={"log_level": "DEBUG"})
+
+    with pytest.raises(TypeError, match="logging_config must be a LoggingConfig"):
+        args.create_logging_config()
+
+
 @pytest.mark.parametrize(
     "option",
     ["--gpu-memory-utilization", "--device-memory-utilization"],

@@ -2290,6 +2290,13 @@ class EngineArgs:
         )
 
     def create_logging_config(self) -> LoggingConfig:
+        if self.logging_config is not None and not isinstance(
+            self.logging_config, LoggingConfig
+        ):
+            raise TypeError(
+                "logging_config must be a LoggingConfig or None, got "
+                f"{type(self.logging_config).__name__}."
+            )
         config = self.logging_config or LoggingConfig()
         if self.log_level is not None:
             config = dataclasses.replace(config, log_level=self.log_level)
