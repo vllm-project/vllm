@@ -2,16 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Abstract base for filesystem-backed offloading workers."""
 
+import contextlib
+import os
 import time
+import uuid
 from abc import abstractmethod
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCaches,
     DevicePointers,
     IOCompletion,
     LoadStoreSpec,
@@ -53,6 +60,10 @@ class FSOffloadingWorker(OffloadingWorker):
     tracking.  Subclasses control how I/O is dispatched by implementing
     submit_io().
     """
+
+    # How the backend reaches the device KV cache; see
+    # KVConnectorBase_V1.kv_cache_access.
+    kv_cache_access = KVCacheAccess.IN_PROCESS
 
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
@@ -272,6 +283,175 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
+
+
+def open_direct(path: str, flags: int) -> int:
+    """Open a file with O_DIRECT. Returns the fd."""
+    return os.open(path, flags | getattr(os, "O_DIRECT", 0), 0o644)
+
+
+class DirectIOFSWorker(ThreadPoolFSWorker):
+    """ThreadPoolFSWorker for libraries that move data directly between device
+    memory and files (cuFile, hipFile), through the hooks below.
+
+    All file syscalls (open, handle registration, I/O, close) run inside pool
+    threads to keep the scheduler thread free of blocking operations.  The
+    driver is opened and closed on the caller's thread at init/shutdown.
+
+    open_driver() must leave the library with no POSIX fallback through bounce
+    buffers: at init the worker round-trips one KV block through root_dir, so
+    that success proves the direct path works on that mount.
+    """
+
+    # Prefix of the library's calls, e.g. "cuFile".
+    api_name: str
+    # Appended to the error raised when the direct-path probe fails.
+    probe_hint: str
+
+    def __init__(
+        self,
+        file_mapper: FileMapper,
+        blocks_per_file: int,
+        device: torch.device,
+        kv_caches: CanonicalKVCaches,
+        root_dir: str,
+        max_io_threads: int,
+    ):
+        super().__init__(
+            file_mapper=file_mapper,
+            blocks_per_file=blocks_per_file,
+            device=device,
+            max_io_threads=max_io_threads,
+        )
+        self._driver_open = False
+        try:
+            self.open_driver()
+            self._driver_open = True
+            self._probe_direct_path(device, kv_caches, root_dir)
+        except Exception:
+            self.shutdown_dispatch()
+            self.shutdown_backend()
+            raise
+
+    @abstractmethod
+    def open_driver(self) -> None:
+        """Disable the library's POSIX fallback, then open its driver."""
+
+    @abstractmethod
+    def close_driver(self) -> None:
+        """Close the driver. Raises RuntimeError on failure."""
+
+    @abstractmethod
+    def register_handle(self, fd: int) -> Any:
+        """Register an open file with the library. Returns its handle."""
+
+    @abstractmethod
+    def deregister_handle(self, handle: Any) -> None: ...
+
+    @abstractmethod
+    def write_op(self, handle: Any, op: FileOp) -> int:
+        """Write device memory to the file. Returns bytes written."""
+
+    @abstractmethod
+    def read_op(self, handle: Any, op: FileOp) -> int:
+        """Read the file into device memory. Returns bytes read."""
+
+    @contextlib.contextmanager
+    def _open(self, path: str, flags: int) -> Iterator[Any]:
+        fd = open_direct(path, flags)
+        try:
+            handle = self.register_handle(fd)
+            try:
+                yield handle
+            finally:
+                self.deregister_handle(handle)
+        finally:
+            os.close(fd)
+
+    def _write(self, path: str, ops: list[FileOp]) -> None:
+        with self._open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as handle:
+            for op in ops:
+                ret = self.write_op(handle, op)
+                if ret != op.size_bytes:
+                    raise RuntimeError(
+                        f"{self.api_name}Write short write: {ret}/{op.size_bytes}"
+                    )
+
+    def _probe_direct_path(
+        self, device: torch.device, kv_caches: CanonicalKVCaches, root_dir: str
+    ) -> None:
+        """Round-trip one KV block (block 0 of the first KV tensor) through a
+        temp file under root_dir.
+
+        The data is not checked, only that both transfers complete.  This runs
+        before the KV cache holds any data, so the read may overwrite the
+        block freely.
+        """
+        kv = kv_caches.tensors[0]
+        ops = [FileOp(kv.tensor.data_ptr(), kv.page_size_bytes, 0)]
+
+        os.makedirs(root_dir, exist_ok=True)
+        path = os.path.join(root_dir, f".direct_io_probe_{uuid.uuid4().hex}.tmp")
+        with torch.accelerator.device_index(device.index):
+            try:
+                self._write(path, ops)
+                self.read_block(path, ops)
+            except Exception as e:
+                raise RuntimeError(
+                    f"{self.api_name} direct-path probe failed under "
+                    f"root_dir={root_dir!r} with compat mode disabled: {e}. "
+                    f"{self.probe_hint}"
+                ) from e
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+        logger.info("%s: direct path verified (compat disabled)", self.api_name)
+
+    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
+        """Write to a temp file, then atomically rename it into place, so
+        readers never see a partially written file."""
+        # File names are content hashes: an existing file holds this block.
+        if os.path.exists(file_path):
+            return
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
+        try:
+            self._write(tmp_path, ops)
+            try:
+                os.replace(tmp_path, file_path)
+            except FileExistsError:
+                # Some shared filesystems fail the rename with EEXIST instead
+                # of replacing; another writer already published this block.
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_path)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
+                )
+            raise
+
+    def read_block(self, file_path: str, ops: list[FileOp]) -> None:
+        with self._open(file_path, os.O_RDONLY) as handle:
+            for op in ops:
+                ret = self.read_op(handle, op)
+                if ret != op.size_bytes:
+                    raise RuntimeError(
+                        f"{self.api_name}Read short read: {ret}/{op.size_bytes}"
+                    )
+
+    def shutdown_backend(self) -> None:
+        if self._driver_open:
+            self._driver_open = False
+            try:
+                self.close_driver()
+            except RuntimeError as e:
+                logger.warning("%sDriverClose failed: %s", self.api_name, e)
+        logger.info("%s worker shut down", self.api_name)
 
 
 class StreamCompletion:

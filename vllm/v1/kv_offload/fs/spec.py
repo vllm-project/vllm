@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Spec for direct device <-> filesystem offloading."""
 
+from collections.abc import Mapping
+from typing import Any
+
 from typing_extensions import override
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingManager,
@@ -19,6 +23,11 @@ from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManage
 class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
+
+    @classmethod
+    @override
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        return FSWorkerFactory.get_worker_cls(extra_config).kv_cache_access
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)

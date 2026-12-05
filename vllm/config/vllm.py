@@ -3514,9 +3514,10 @@ class VllmConfig:
             # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
             # hsa_amd_portable_export_dmabuf accepts VMM ranges.
             unsupported = (
-                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
-                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
-                "MoRIIO, UMBP) require"
+                "on ROCm, UCX, RDMA and hipFile cannot yet register driver-mapped "
+                "memory, which connectors that register the KV cache (e.g. NIXL, "
+                "Mooncake, MoRIIO, UMBP, OffloadingConnector's hipfile backend) "
+                "require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
