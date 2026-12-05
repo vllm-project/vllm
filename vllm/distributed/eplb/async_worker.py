@@ -93,20 +93,27 @@ def transfer_run_periodically(
 ) -> None:
     rank = get_eplb_group().device_group.rank()
     while not state.async_worker_stop.is_set():
+        reset_epoch = None
         try:
             if not state.rearrange_event.wait(stream=stream, timeout=0.1):
                 continue
             if state.async_worker_stop.is_set():
                 return
+            reset_epoch = state.ft_reset_epoch
             _transfer_cycle(state, stream, is_profile)
         except Exception as exc:
             if state.async_worker_stop.is_set():
                 return
-            if isinstance(exc, EplbPolicyProcessError) or not (
+            fatal = isinstance(exc, EplbPolicyProcessError) or not (
                 state.parallel_config.enable_fault_tolerance
-            ):
+            )
+            # step() raises this on every rank. FT recovery does not wait for
+            # a running cycle, so the error of a cycle it interrupted is stale.
+            with state.async_worker_error_lock:
+                if fatal or reset_epoch in (None, state.ft_reset_epoch):
+                    state.async_worker_error = exc
+            if fatal:
                 raise
-            # FT keeps the thread alive so EPLB can resume after a retry.
             logger.exception(
                 "async loop error (Rank %d); continuing under fault tolerance",
                 rank,

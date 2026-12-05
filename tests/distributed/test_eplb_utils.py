@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import queue
+import threading
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -17,20 +19,23 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb import async_worker, eplb_state
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
 )
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import GroupCoordinator, get_ep_group
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
+from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 
 @pytest.mark.parametrize(
@@ -586,6 +591,228 @@ def test_commit_eplb_maps_for_layer_does_not_sync_host():
         model_state._commit_eplb_maps_for_layer(new_phy2log, layer=0)
     finally:
         torch.cuda.set_sync_debug_mode(prev_mode)
+
+
+class _WorkerProbe:
+    """Reports each point where the async worker blocks, so a test can advance
+    in lockstep with it instead of sleeping or polling. The tests then do not
+    depend on thread timing, which keeps them from being flaky.
+
+    The worker reports "idle" before waiting for a rearrange signal and
+    "published" before waiting for the main thread to consume a layer result.
+    Everything the worker did before a report happens-before the test reads it.
+    """
+
+    # Only turns a deadlock into a failure; a healthy run never waits this long.
+    HANG_TIMEOUT_S = 60
+
+    def __init__(self) -> None:
+        self._reports: queue.Queue[str] = queue.Queue()
+
+    def event(self, report: str) -> CpuGpuEvent:
+        probe = self
+
+        class _ReportingEvent(CpuGpuEvent):
+            _reported = False
+
+            def wait(
+                self, stream: torch.Stream | None = None, timeout: float | None = None
+            ) -> bool:
+                # The worker polls; report once per blocking point.
+                if not self._reported:
+                    self._reported = True
+                    probe._reports.put(report)
+                recorded = super().wait(stream, timeout)
+                self._reported = not recorded
+                return recorded
+
+        return _ReportingEvent()
+
+    def expect(self, report: str) -> None:
+        assert self._reports.get(timeout=self.HANG_TIMEOUT_S) == report
+        assert self._reports.empty()
+
+
+@pytest.fixture
+def ft_async_eplb(dist_init, monkeypatch):
+    """Start single-rank async EPLB under fault tolerance whose first layer
+    transfer raises. On one rank the EP group stands in
+    for the EPLB group. Yields once the worker is waiting for a signal.
+    """
+    num_layers, num_experts, window = 2, 4, 2
+    device = torch.device(current_platform.device_type)
+    probe = _WorkerProbe()
+    monkeypatch.setattr(async_worker, "get_eplb_group", get_ep_group)
+    # run_rebalance_experts is replaced, so no policy subprocess is needed.
+    monkeypatch.setattr(async_worker, "EplbPolicyProcess", Mock())
+    monkeypatch.setattr(
+        async_worker,
+        "run_rebalance_experts",
+        lambda model_state, eplb_state, phy2log_cpu, stream: phy2log_cpu.clone(),
+    )
+    monkeypatch.setattr(async_worker, "CpuGpuEvent", lambda: probe.event("published"))
+    failure = RuntimeError("injected transfer failure")
+    monkeypatch.setattr(
+        async_worker,
+        "transfer_layer",
+        Mock(side_effect=[failure] + [None] * num_layers),
+    )
+    applied: list[int] = []
+    monkeypatch.setattr(
+        eplb_state,
+        "move_from_buffer",
+        lambda *, expert_weights, **kwargs: applied.append(expert_weights),
+    )
+
+    phy2log = torch.arange(num_experts, device=device).repeat(num_layers, 1)
+    model_state = _make_model_state(
+        phy2log=phy2log,
+        log2phy=phy2log.unsqueeze(-1),
+        logcnt=torch.ones(num_layers, num_experts, dtype=torch.long, device=device),
+    )
+    model_state.model.num_moe_layers = num_layers
+    model_state.model.num_logical_experts = num_experts
+    model_state.model.num_physical_experts = num_experts
+    model_state.model.num_expert_groups = 1
+    model_state.model.expert_weights = list(range(num_layers))
+    model_state.rebalanced = False
+    model_state.pending_result = None
+    model_state.expert_load_pass = torch.zeros(
+        num_layers, num_experts, dtype=torch.int32, device=device
+    )
+    model_state.expert_load_window = torch.zeros(
+        window, num_layers, num_experts, dtype=torch.int32, device=device
+    )
+
+    parallel_config = ParallelConfig()
+    parallel_config.enable_fault_tolerance = True
+    state = EplbState(parallel_config, device)
+    if state.device_index is None:
+        pytest.skip("async EPLB needs a CUDA or XPU device")
+    state.is_async = True
+    state.expert_load_window_size = window
+    # Large enough that consuming layer results never triggers another
+    # rearrangement; tests trigger one explicitly with _signal_rearrangement.
+    state.expert_rearrangement_step_interval = 1000
+    state.model_states = {"m": model_state}
+    state.rearrange_event = probe.event("idle")
+    state.start_async_loop()
+    probe.expect("idle")
+    yield SimpleNamespace(
+        state=state,
+        model_state=model_state,
+        probe=probe,
+        failure=failure,
+        applied=applied,
+    )
+    state.stop_async_loop()
+
+
+def _signal_rearrangement(state: EplbState) -> None:
+    """Run the step that starts a rearrangement and signals the worker."""
+    state.expert_rearrangement_step = state.expert_rearrangement_step_interval - 1
+    state.step()
+    assert state.model_states["m"].rebalanced
+
+
+def _complete_rearrangement(run: SimpleNamespace) -> None:
+    """Signal a rearrangement and apply every layer of it."""
+    _signal_rearrangement(run.state)
+    num_layers = run.model_state.model.num_moe_layers
+    for _ in range(num_layers):
+        run.probe.expect("published")
+        run.state.step()
+    run.probe.expect("idle")
+    assert run.applied == list(range(num_layers))
+    assert not run.model_state.rebalanced
+
+
+def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb):
+    """Under fault tolerance a worker failure must reach step(), or EPLB stalls
+    silently with every rank waiting for the failed layer. The worker thread
+    survives, so after the FT reset the next rearrangement runs to completion.
+    """
+    run = ft_async_eplb
+    _signal_rearrangement(run.state)
+    run.probe.expect("idle")
+    with pytest.raises(RuntimeError) as exc_info:
+        run.state.step()
+    assert exc_info.value.__cause__ is run.failure
+    assert run.state.async_worker.is_alive()
+
+    reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
+    assert not run.model_state.rebalanced
+
+    _complete_rearrangement(run)
+
+
+def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycle(
+    ft_async_eplb, monkeypatch
+):
+    """FT recovery does not wait for a transfer cycle blocked on a failed peer.
+    The cycle ends after the reset with an error, which must not fault the
+    recovered engine at its next rearrangement.
+    """
+    run = ft_async_eplb
+    blocked, release = threading.Event(), threading.Event()
+    failing_transfer = async_worker.transfer_layer
+
+    def blocked_transfer(**kwargs) -> None:
+        blocked.set()
+        release.wait()
+        failing_transfer(**kwargs)
+
+    monkeypatch.setattr(async_worker, "transfer_layer", blocked_transfer)
+    _signal_rearrangement(run.state)
+    try:
+        assert blocked.wait(_WorkerProbe.HANG_TIMEOUT_S)
+        reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
+    finally:
+        release.set()
+    run.probe.expect("idle")
+
+    _complete_rearrangement(run)
+
+
+@pytest.mark.parametrize("worker_exited", [True, False])
+def test_fault_tolerance_reset_keeps_the_error_of_a_failed_policy_process(
+    ft_async_eplb, monkeypatch, worker_exited
+):
+    """A policy process failure ends the worker thread even under fault
+    tolerance, and nothing restarts it. Every FT reset must keep the error, so
+    step() raises it at each rearrangement instead of reporting a healthy EPLB
+    with no worker. The thread is still alive while it closes the policy
+    process.
+    """
+    run = ft_async_eplb
+    worker = run.state.async_worker
+    failure = EplbPolicyProcessError("injected policy failure")
+    monkeypatch.setattr(
+        async_worker, "run_rebalance_experts", Mock(side_effect=failure)
+    )
+    closing, release = threading.Event(), threading.Event()
+
+    def blocked_close() -> None:
+        closing.set()
+        release.wait()
+
+    run.state.policy_process.close.side_effect = blocked_close
+    runner = SimpleNamespace(eplb_state=run.state)
+    try:
+        for _ in range(2):
+            _signal_rearrangement(run.state)
+            assert closing.wait(_WorkerProbe.HANG_TIMEOUT_S)
+            if worker_exited:
+                release.set()
+                worker.join(_WorkerProbe.HANG_TIMEOUT_S)
+            assert worker.is_alive() != worker_exited
+            with pytest.raises(RuntimeError) as exc_info:
+                run.state.step()
+            assert exc_info.value.__cause__.__cause__ is failure
+
+            reset_eplb_async_state(runner)
+    finally:
+        release.set()
 
 
 def test_rank_load_imbalance_is_per_layer():

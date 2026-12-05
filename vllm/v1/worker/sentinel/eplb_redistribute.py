@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
@@ -270,11 +271,24 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
     if eplb_state is None:
         return
 
-    # Increment the epoch first, so an async worker that publishes a result
-    # after this point sees the change and discards it.
-    eplb_state.ft_reset_epoch += 1
+    # Stop first, so a cycle that starts after the epoch change transfers
+    # nothing.
     for ms in eplb_state.model_states.values():
         ms.rebalanced = False
+    # Increment the epoch before the sweep, so an async worker that publishes
+    # a result or fails after this point sees the change and discards it.
+    with eplb_state.async_worker_error_lock:
+        eplb_state.ft_reset_epoch += 1
+        # A policy process failure ends the worker thread, and nothing
+        # restarts it, so its error stays and step() keeps raising it. The
+        # thread is still alive while it closes the policy process.
+        worker = eplb_state.async_worker
+        if not (
+            isinstance(eplb_state.async_worker_error, EplbPolicyProcessError)
+            or (worker is not None and not worker.is_alive())
+        ):
+            eplb_state.async_worker_error = None
+    for ms in eplb_state.model_states.values():
         result = ms.pending_result
         ms.pending_result = None
         if result is not None:

@@ -431,7 +431,14 @@ class EplbState:
         self.async_worker_stop = threading.Event()
         self.async_worker_error: Exception | None = None
         """
-        Exception that stopped the async worker thread, if any.
+        Exception raised by the async worker, if any. Under fault tolerance
+        the thread keeps running and FT recovery clears it, except after a
+        policy process failure, which ends the thread.
+        """
+        self.async_worker_error_lock = threading.Lock()
+        """
+        Guards `async_worker_error` together with `ft_reset_epoch`, so the
+        worker never sets the error of a cycle FT recovery already interrupted.
         """
         self.device_index: int | None = None
         """
