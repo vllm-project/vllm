@@ -72,12 +72,13 @@ def fused_recurrent_kda_fwd(
         a_log = a_log.reshape(-1).contiguous()
         g_bias = g_bias.reshape(-1).contiguous()
 
+    # The kernel writes value-shaped outputs (HV heads of width V) in k's dtype.
     if out is None:
-        o = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+        o = torch.empty(v.shape, dtype=k.dtype, device=k.device)
     else:
         # Caller-provided output buffer; must be layout-compatible with the
-        # tensor the kernel indexes (contiguous, same shape/dtype as k).
-        assert out.shape == k.shape and out.dtype == k.dtype
+        # tensor the kernel indexes (contiguous, v's shape, k's dtype).
+        assert out.shape == v.shape and out.dtype == k.dtype
         assert out.is_contiguous()
         o = out
     if inplace_final_state:
