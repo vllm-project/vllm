@@ -3272,3 +3272,46 @@ def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(nvfp4_reader_inputs) -> None
     rows = cache.transpose(1, 2).reshape(96, 2, 288)
     # 20 padded entries leave 20 slots untouched in both heads.
     assert (rows == 0xFF).all(-1).sum() == 20 * 2
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes and reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) -> None:
+    """The default reader matches the decoded cache of NaN, Inf and tiny blocks."""
+    data = dict(nvfp4_reader_inputs)
+    key, value = data["key"].clone(), data["value"].clone()
+    residue = torch.arange(key.shape[0], device="cuda") % 4
+    # One kind of special block per slot residue, spread over all selected rows.
+    key[residue == 0, 0, 3] = torch.nan
+    key[residue == 1, 1, 20] = torch.inf
+    value[residue == 2, 0, 40] = -torch.inf
+    key[residue == 3, 1, 64:80] = 2**-12
+    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
+        data["k"], data["v"], data["slots"], key, value
+    )
+    data["decoded_k"] = _dequantize_nvfp4_rows(data["k"])
+    data["decoded_v"] = _dequantize_nvfp4_rows(data["v"])
+    assert data["decoded_k"].isfinite().all()
+    assert data["decoded_v"].isfinite().all()
+    out = torch.empty_like(data["q"])
+    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+        data["q"],
+        data["k"],
+        data["v"],
+        data["blocks"],
+        data["table"],
+        data["token_to_req"],
+        data["positions"],
+        4,
+        False,
+        out,
+        data["gate"],
+    )
+    assert out.isfinite().all()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
