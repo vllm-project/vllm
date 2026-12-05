@@ -49,6 +49,8 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     loads: list[ECMooncakeLoadSpec] = field(default_factory=list)
     pushes: list[ECMooncakePushSpec] = field(default_factory=list)
     freed: list[str] | None = None
+    # Loaded for requests that finished unscheduled; the worker drops them.
+    dropped: list[str] = field(default_factory=list)
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
 
 

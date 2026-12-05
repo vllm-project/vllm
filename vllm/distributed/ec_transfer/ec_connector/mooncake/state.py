@@ -299,6 +299,15 @@ class SchedulerTransferTable:
             else:
                 self._transition(record, SchedulerTransferState.EXPIRED, now=now)
 
+    def expire_loaded(self, mm_hash: str, now: float) -> None:
+        """The worker is dropping this hash; no request may count on it."""
+        for record in self.records_for_hash(
+            mm_hash,
+            (SchedulerTransferState.READY, SchedulerTransferState.LOADING),
+        ):
+            self._loads_to_dispatch.pop(record.transfer_id, None)
+            self._transition(record, SchedulerTransferState.EXPIRED, now=now)
+
     def mark_unavailable(self, transfer_id: str, now: float) -> None:
         record = self._records[transfer_id]
         self._transition(record, SchedulerTransferState.UNAVAILABLE, now=now)

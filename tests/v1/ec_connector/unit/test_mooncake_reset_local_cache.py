@@ -94,6 +94,9 @@ def _consumer_scheduler() -> ECMooncakeScheduler:
     conn._is_consumer = True
     conn._local_cache = set()
     conn._failed_saves = set()
+    conn._needed_by = {}
+    conn._needs = {}
+    conn._dropped = []
     conn._store_candidates = []
     conn._cross_encoder_cache = False
     conn._pushes_to_prepare = {}
