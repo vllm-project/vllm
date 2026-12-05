@@ -520,6 +520,7 @@ class EngineArgs:
     numa_bind: bool | None = ParallelConfig.numa_bind
     numa_bind_nodes: list[int] | None = ParallelConfig.numa_bind_nodes
     numa_bind_cpus: list[str] | None = ParallelConfig.numa_bind_cpus
+    engine_core_cpus: list[str] | None = ParallelConfig.engine_core_cpus
     device_ids: list[int | str] | None = None
     tensor_parallel_size: int = ParallelConfig.tensor_parallel_size
     prefill_context_parallel_size: int = ParallelConfig.prefill_context_parallel_size
@@ -1201,6 +1202,9 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--numa-bind-cpus", **parallel_kwargs["numa_bind_cpus"]
+        )
+        parallel_group.add_argument(
+            "--engine-core-cpus", **parallel_kwargs["engine_core_cpus"]
         )
         parallel_group.add_argument(
             "--device-ids",
@@ -2686,6 +2690,7 @@ class EngineArgs:
             numa_bind=self.numa_bind,
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
+            engine_core_cpus=self.engine_core_cpus,
         )
         if (
             envs.VLLM_PP_LAYER_PARTITION is not None

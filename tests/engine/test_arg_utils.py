@@ -901,6 +901,13 @@ def test_numa_bind_args():
     assert EngineArgs.from_cli_args(args=args).numa_bind is False
 
 
+def test_engine_core_cpus_args():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    assert EngineArgs.from_cli_args(args=parser.parse_args([])).engine_core_cpus is None
+    args = parser.parse_args(["--engine-core-cpus", "8-11", "12,13"])
+    assert EngineArgs.from_cli_args(args=args).engine_core_cpus == ["8-11", "12,13"]
+
+
 def test_ir_op_priority():
     from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
 

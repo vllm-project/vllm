@@ -36,6 +36,31 @@ logger = init_logger(__name__)
 _NUMACTL_CPUSET_PATTERN = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 
 
+def _validate_cpu_lists(name: str, value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    if not value:
+        raise ValueError(f"{name} must not be empty.")
+
+    for cpuset in value:
+        if not cpuset:
+            raise ValueError(f"{name} entries must not be empty.")
+        if not _NUMACTL_CPUSET_PATTERN.fullmatch(cpuset):
+            raise ValueError(
+                f"{name} entries must use numactl CPU list syntax, "
+                "for example '0-3' or '0,2,4-7'."
+            )
+        for part in cpuset.split(","):
+            if "-" not in part:
+                continue
+            start_str, end_str = part.split("-", 1)
+            if int(start_str) > int(end_str):
+                raise ValueError(
+                    f"{name} ranges must be ascending, but got '{cpuset}'."
+                )
+    return value
+
+
 def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int:
     """Return the minimum R that makes the expert count divisible by EP size."""
     return (-num_logical_experts) % ep_size
@@ -520,6 +545,21 @@ class ParallelConfig:
     Each entry must use `numactl --physcpubind` CPU-list syntax, for example
     `"0-3"` or `"0,2,4-7"`.
     """
+    engine_core_cpus: list[str] | None = None
+    """CPU lists for the threads of each local EngineCore process.
+
+    Specify one CPU list per local data parallel rank (a single list without
+    data parallelism), for example `["8-11", "12-15"]`, in the same syntax as
+    `numa_bind_cpus`. The engine's busy-loop thread is pinned to the first CPU
+    of its list and has that physical core to itself. All other threads of the
+    EngineCore process, such as request input/output and KV connector threads,
+    run on the remaining CPUs of the list.
+
+    The affinity is set per thread after the engine has started its workers,
+    so it does not change worker binding; choose CPUs that workers do not use.
+    Linux only, and only for engines that the multiprocessing launcher starts
+    in their own process.
+    """
     assigned_physical_gpu_ids: list[int] | None = None
     """Mapping from vLLM-local logical GPU IDs to physical GPU IDs.
 
@@ -663,28 +703,12 @@ class ParallelConfig:
     @field_validator("numa_bind_cpus")
     @classmethod
     def _validate_numa_bind_cpus(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        if not value:
-            raise ValueError("numa_bind_cpus must not be empty.")
+        return _validate_cpu_lists("numa_bind_cpus", value)
 
-        for cpuset in value:
-            if not cpuset:
-                raise ValueError("numa_bind_cpus entries must not be empty.")
-            if not _NUMACTL_CPUSET_PATTERN.fullmatch(cpuset):
-                raise ValueError(
-                    "numa_bind_cpus entries must use numactl CPU list syntax, "
-                    "for example '0-3' or '0,2,4-7'."
-                )
-            for part in cpuset.split(","):
-                if "-" not in part:
-                    continue
-                start_str, end_str = part.split("-", 1)
-                if int(start_str) > int(end_str):
-                    raise ValueError(
-                        f"numa_bind_cpus ranges must be ascending, but got '{cpuset}'."
-                    )
-        return value
+    @field_validator("engine_core_cpus")
+    @classmethod
+    def _validate_engine_core_cpus(cls, value: list[str] | None) -> list[str] | None:
+        return _validate_cpu_lists("engine_core_cpus", value)
 
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
@@ -726,6 +750,19 @@ class ParallelConfig:
                     "NUMA binding lists cannot be combined with numa_bind=False."
                 )
             self.numa_bind = True
+
+        if self.engine_core_cpus is not None:
+            if self.data_parallel_backend == "ray":
+                raise ValueError(
+                    "engine_core_cpus is not supported with the Ray data "
+                    "parallel backend."
+                )
+            if len(self.engine_core_cpus) < self.data_parallel_size_local:
+                raise ValueError(
+                    f"engine_core_cpus has {len(self.engine_core_cpus)} entries "
+                    f"but there are {self.data_parallel_size_local} local data "
+                    "parallel ranks. Provide one CPU list per local rank."
+                )
 
         if self.enable_eplb:
             if not current_platform.supports_eplb():
@@ -1210,6 +1247,7 @@ class ParallelConfig:
             "_all2all_backend_auto_one_sided",
             "numa_bind_nodes",
             "numa_bind_cpus",
+            "engine_core_cpus",
             "assigned_physical_gpu_ids",
         }
 

@@ -56,6 +56,7 @@ from vllm.utils.gc_utils import (
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
+from vllm.utils.thread_affinity import pin_engine_core_threads
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_utils
@@ -1810,6 +1811,7 @@ class EngineCoreProc(EngineCore):
             signal_callback = SignalCallback(wakeup_engine)
 
             start_watch_dog(f"engine_{dp_rank}", vllm_config.watchdog_config, logger)
+            pin_engine_core_threads(parallel_config.engine_core_cpus, local_dp_rank)
             engine_core.run_busy_loop()
 
         except SystemExit as e:
