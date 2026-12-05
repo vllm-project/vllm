@@ -953,7 +953,7 @@ steps:
     - pytest -v -s tests/kernels/attention/test_flashinfer_mla_decode.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
-    - pip install --no-deps "flashtopk @ git+https://github.com/Tencent-Hunyuan/FlashTopK.git@a5c9a277262876f236a3c133dc1f738835c2fa62"
+    - pip install --no-deps flashtopk==0.1.0
     - VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
