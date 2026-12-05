@@ -192,6 +192,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template dispatches on message role.
+    filters_by_role: bool,
 }
 
 /// How a template's content format is chosen.
@@ -216,6 +218,7 @@ impl CompiledChatTemplate {
         probe: &ProbeContext<'_>,
     ) -> Result<Self> {
         let template = rewrite_generation_blocks(template)?;
+        let filters_by_role = super::dropped_roles::template_filters_by_role(&template);
         let mut env = build_environment(template)?;
         env.set_fuel(fuel);
         let content_format = match content_format {
@@ -238,6 +241,7 @@ impl CompiledChatTemplate {
             env,
             content_format,
             developer_role,
+            filters_by_role,
         })
     }
 
@@ -258,6 +262,14 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template dispatches on message role.
+    ///
+    /// Decided once at compile time, from the source after the
+    /// `{% generation %}` rewrite.
+    pub(super) fn filters_by_role(&self) -> bool {
+        self.filters_by_role
     }
 }
 
