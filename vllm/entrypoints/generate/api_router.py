@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -124,10 +125,14 @@ async def init_generate_state(
         if "generate" in supported_tasks
         else None
     )
+    # These handlers share the renderer's executor, so parser admission must
+    # be shared across them as well.
+    parse_semaphore = asyncio.Semaphore(1)
     _chat_kwargs = dict(
         engine_client=engine_client,
         models=state.openai_serving_models,
         response_role=args.response_role,
+        parse_semaphore=parse_semaphore,
         online_renderer=state.online_renderer,
         request_logger=request_logger,
         chat_template=resolved_chat_template,
@@ -191,6 +196,7 @@ async def init_generate_state(
             default_chat_template_kwargs=default_chat_template_kwargs,
             disabled_thinking_effort=args.anthropic_disabled_thinking_effort,
             max_tokenize_tokens=args.max_tokenize_tokens,
+            parse_semaphore=parse_semaphore,
         )
         if "generate" in supported_tasks
         else None
@@ -215,6 +221,7 @@ async def init_generate_state(
             enable_log_deltas=args.enable_log_deltas,
             default_chat_template_kwargs=default_chat_template_kwargs,
             is_reasoning_model=args.cohere_is_reasoning_model,
+            parse_semaphore=parse_semaphore,
         )
         if CohereServingChatV2 is not None and "generate" in supported_tasks
         else None

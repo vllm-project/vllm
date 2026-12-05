@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 
 import pytest
 
@@ -87,8 +87,10 @@ async def test_cancelled_worker_keeps_capacity_until_finished(worker_raises, wor
         return first
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        run = make_async_with_semaphore(work, executor, max_concurrency=1)
-        first = asyncio.ensure_future(run(True))
+        semaphore = asyncio.Semaphore(1)
+        run_first = make_async_with_semaphore(work, executor, semaphore=semaphore)
+        run_next = make_async_with_semaphore(work, executor, semaphore=semaphore)
+        first = asyncio.ensure_future(run_first(True))
         second = None
         try:
             await asyncio.wait_for(started.wait(), 5)
@@ -100,7 +102,7 @@ async def test_cancelled_worker_keeps_capacity_until_finished(worker_raises, wor
 
             async def next_parse() -> bool:
                 entered.set()
-                return await run(False)
+                return await run_next(False)
 
             second = asyncio.create_task(next_parse())
             await asyncio.wait_for(entered.wait(), 5)
@@ -230,7 +232,158 @@ async def test_semaphore_worker_error_releases_capacity():
 @pytest.mark.asyncio
 async def test_semaphore_submission_error_releases_capacity():
     with ThreadPoolExecutor(max_workers=1) as executor:
-        run = make_async_with_semaphore(lambda: None, executor)
+        semaphore = asyncio.Semaphore(1)
+        run = make_async_with_semaphore(lambda: None, executor, semaphore=semaphore)
     for _ in range(2):
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             await asyncio.wait_for(run(), 5)
+
+
+@pytest.mark.asyncio
+async def test_shared_semaphore_limits_jobs_across_wrappers():
+    """A parser permit is shared even when handlers have separate wrappers."""
+    loop = asyncio.get_running_loop()
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+    second_requested = asyncio.Event()
+    release_first = Event()
+    active_lock = Lock()
+    active = 0
+    max_active = 0
+
+    def parse(name: str) -> str:
+        nonlocal active, max_active
+        with active_lock:
+            active += 1
+            max_active = max(max_active, active)
+        if name == "first":
+            loop.call_soon_threadsafe(first_started.set)
+            assert release_first.wait(5), "First parser was not released"
+        else:
+            loop.call_soon_threadsafe(second_started.set)
+        with active_lock:
+            active -= 1
+        return name
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        semaphore = asyncio.Semaphore(1)
+        first_parse = make_async_with_semaphore(parse, executor, semaphore=semaphore)
+        second_parse = make_async_with_semaphore(parse, executor, semaphore=semaphore)
+        first: asyncio.Task[str] = asyncio.create_task(first_parse("first"))
+        second = None
+        renderer_job = None
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+
+            async def parse_from_second_handler() -> str:
+                second_requested.set()
+                return await second_parse("second")
+
+            second = asyncio.create_task(parse_from_second_handler())
+            await asyncio.wait_for(second_requested.wait(), 5)
+
+            # The first parse owns one worker. The second handler waits before
+            # submitting its parse, leaving the other worker for tokenization.
+            renderer_job = executor.submit(lambda: "tokenized")
+            assert (
+                await asyncio.wait_for(asyncio.wrap_future(renderer_job), 5)
+                == "tokenized"
+            )
+            assert not second_started.is_set()
+
+            release_first.set()
+            assert await asyncio.wait_for(first, 5) == "first"
+            assert await asyncio.wait_for(second, 5) == "second"
+            assert max_active == 1
+        finally:
+            release_first.set()
+            first.cancel()
+            if second is not None:
+                second.cancel()
+            await asyncio.gather(
+                first,
+                *([second] if second is not None else []),
+                return_exceptions=True,
+            )
+            if renderer_job is not None:
+                await asyncio.wrap_future(renderer_job)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_shared_semaphore_waiter_does_not_block_next_handler():
+    """Cancelling a waiter from one handler preserves the shared permit."""
+    loop = asyncio.get_running_loop()
+    first_started = asyncio.Event()
+    cancelled_started = asyncio.Event()
+    release_first = Event()
+    calls = []
+
+    def first_parse() -> str:
+        loop.call_soon_threadsafe(first_started.set)
+        assert release_first.wait(5), "First parser was not released"
+        calls.append("first")
+        return "first"
+
+    def other_parse(value: str) -> str:
+        calls.append(value)
+        if value == "cancelled":
+            loop.call_soon_threadsafe(cancelled_started.set)
+        return value
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        semaphore = asyncio.Semaphore(1)
+        first_run = make_async_with_semaphore(
+            first_parse, executor, semaphore=semaphore
+        )
+        other_run = make_async_with_semaphore(
+            other_parse, executor, semaphore=semaphore
+        )
+        first: asyncio.Task[str] = asyncio.create_task(first_run())
+        waiter = None
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            entered = asyncio.Event()
+
+            async def queued_parse() -> str:
+                entered.set()
+                return await other_run("cancelled")
+
+            waiter = asyncio.create_task(queued_parse())
+            await asyncio.wait_for(entered.wait(), 5)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+
+            release_first.set()
+            assert await asyncio.wait_for(first, 5) == "first"
+            assert await asyncio.wait_for(other_run("live"), 5) == "live"
+            assert not cancelled_started.is_set()
+            assert calls == ["first", "live"]
+        finally:
+            release_first.set()
+            first.cancel()
+            if waiter is not None:
+                waiter.cancel()
+            await asyncio.gather(
+                first,
+                *([waiter] if waiter is not None else []),
+                return_exceptions=True,
+            )
+
+
+@pytest.mark.asyncio
+async def test_shared_semaphore_worker_error_releases_other_wrapper():
+    """A failed parser releases admission for every handler using it."""
+
+    def fail() -> None:
+        raise ValueError("Parser failed")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        semaphore = asyncio.Semaphore(1)
+        failing_parse = make_async_with_semaphore(fail, executor, semaphore=semaphore)
+        next_parse = make_async_with_semaphore(
+            lambda: "parsed", executor, semaphore=semaphore
+        )
+        with pytest.raises(ValueError, match="Parser failed"):
+            await failing_parse()
+        assert await asyncio.wait_for(next_parse(), 5) == "parsed"

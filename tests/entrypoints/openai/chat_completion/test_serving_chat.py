@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from threading import Event, Thread
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from openai import OpenAI
 from starlette.requests import Request
 
@@ -23,6 +26,7 @@ from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
+    FunctionCall,
     RequestResponseMetadata,
 )
 from vllm.entrypoints.generate.base.serving import build_per_request_timing_metrics
@@ -691,6 +695,114 @@ async def _single_request_output(
     yield request_output
 
 
+@pytest.mark.asyncio
+async def test_nonstreaming_parser_does_not_block_other_api_operations():
+    """A held final parse must leave the event loop free for another request."""
+    parse_started = Event()
+    release_parse = Event()
+    health_completed = Event()
+    watchdog_released_parse = Event()
+
+    engine = _build_mock_engine()
+    serving_chat = _build_serving_chat(engine, reasoning_parser="qwen3")
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test prompt"}],
+        max_tokens=8,
+        stream=False,
+    )
+    tokenizer = serving_chat.renderer.tokenizer
+    from vllm.parser.abstract_parser import Parser
+
+    class EventControlledParser(Parser):
+        def parse(
+            self,
+            model_output: str,
+            request: Any,
+            enable_auto_tools: bool = False,
+            model_output_token_ids: Sequence[int] = (),
+        ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
+            parse_started.set()
+            assert release_parse.wait(10), "Held parser was not released"
+            return "reasoning", model_output, []
+
+        def is_reasoning_end(self, input_ids: list[int]) -> bool:
+            return False
+
+        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+            return 1
+
+    parser = EventControlledParser(
+        tokenizer, request.tools, model_config=serving_chat.model_config
+    )
+    request_output = _make_metrics_request_output()
+    app = FastAPI()
+
+    @app.post("/chat")
+    async def chat():
+        response = await serving_chat.chat_completion_full_generator(
+            request=request,
+            result_generator=_single_request_output(request_output),
+            request_id="chatcmpl-test-id",
+            model_name=MODEL_NAME,
+            conversation=request.messages,
+            tokenizer=tokenizer,
+            request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+            parser=parser,
+        )
+        assert isinstance(response, ChatCompletionResponse)
+        return response.model_dump()
+
+    @app.get("/health")
+    async def health():
+        health_completed.set()
+        return {"ok": True}
+
+    def release_if_event_loop_is_blocked() -> None:
+        if parse_started.wait(10) and not health_completed.wait(5):
+            watchdog_released_parse.set()
+            release_parse.set()
+
+    watchdog = Thread(target=release_if_event_loop_is_blocked, daemon=True)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    )
+    chat_task = None
+    watchdog.start()
+    try:
+        chat_task = asyncio.create_task(client.post("/chat"))
+        assert await asyncio.wait_for(
+            asyncio.to_thread(parse_started.wait, 10), timeout=11
+        )
+
+        health_response = await client.get("/health")
+        assert health_response.status_code == 200
+        assert health_response.json() == {"ok": True}
+        assert not watchdog_released_parse.is_set(), (
+            "The independent API operation only ran after parsing was released"
+        )
+
+        release_parse.set()
+        chat_response = await asyncio.wait_for(chat_task, 5)
+        assert chat_response.status_code == 200
+        assert chat_response.json()["choices"][0]["message"]["content"] == "Hello"
+        assert chat_response.json()["choices"][0]["message"]["reasoning"] == (
+            "reasoning"
+        )
+    finally:
+        release_parse.set()
+        health_completed.set()
+        parse_started.set()
+        if chat_task is not None:
+            await asyncio.gather(chat_task, return_exceptions=True)
+        await client.aclose()
+        watchdog.join(timeout=1)
+        serving_chat.renderer._executor.shutdown(wait=True)
+
+
 async def _stream_request_outputs(
     *request_outputs: RequestOutput,
 ) -> AsyncIterator[RequestOutput]:
@@ -860,7 +972,7 @@ async def test_streaming_errors_preserve_envelope(
     ]
     if raw:
         assert all(
-            isinstance(chunk, (ChatCompletionStreamResponse, ErrorResponse))
+            isinstance(chunk, ChatCompletionStreamResponse | ErrorResponse)
             for chunk in chunks
         )
         assert isinstance(chunks[-1], ErrorResponse)
