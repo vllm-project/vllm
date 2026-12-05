@@ -390,6 +390,55 @@ def test_wmma_prefill_matches_fdot2(E, K, N_inter, top_k, group_size, M):
 
 
 @gfx1100_only
+@pytest.mark.parametrize("E, K, N_inter, top_k, group_size", MODEL_CONFIGS)
+@pytest.mark.parametrize("M", [1, 4, 24])
+def test_decode_silu_on_load_matches_activation(E, K, N_inter, top_k, group_size, M):
+    """The decode chain of Rdna3WNA16Experts.apply (identity routing, GEMM-2
+    applying SiLU-and-mul as it loads [gate | up]) matches the aligned
+    routing with a separate silu_and_mul."""
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
+        _identity_routing,
+    )
+
+    dtype = torch.float16
+    torch.manual_seed(11)
+    x = torch.randn(M, K, dtype=dtype, device=device)
+    w13 = _make_packed_weights(E, K, 2 * N_inter)
+    w13_s = _make_scales(E, K // group_size, 2 * N_inter, dtype)
+    w13_z = _make_qzeros(E, K // group_size, 2 * N_inter)
+    w2 = _make_packed_weights(E, N_inter, K)
+    w2_s = _make_scales(E, N_inter // group_size, K, dtype)
+    w2_z = _make_qzeros(E, N_inter // group_size, K)
+    topk_ids = torch.randint(0, E, (M, top_k), device=device, dtype=torch.int32)
+    topk_w = torch.softmax(torch.randn(M, top_k, device=device), dim=-1)
+    no_weights = torch.empty(0, device=device)
+
+    def chain(si, ei, ntp, fuse_act):
+        gate_up = torch.zeros(M * top_k, 2 * N_inter, dtype=dtype, device=device)
+        ops.moe_gptq_gemm_rdna3(
+            x, gate_up, w13, w13_s, w13_z, no_weights, si, ei, ntp, top_k, 1,
+            False, 0,
+        )  # fmt: skip
+        if fuse_act:
+            a = gate_up
+        else:
+            a = torch.empty(M * top_k, N_inter, dtype=dtype, device=device)
+            apply_moe_activation(MoEActivation.SILU, a, gate_up)
+        out = torch.zeros(M, K, dtype=dtype, device=device)
+        ops.moe_gptq_gemm_rdna3(
+            a, out, w2, w2_s, w2_z, topk_w.view(-1), si, ei, ntp, 1, 1, True,
+            top_k,
+        )  # fmt: skip
+        return out
+
+    si, ntp = _identity_routing(M * top_k, x.device)
+    fused = chain(si, topk_ids.view(-1), ntp, fuse_act=True)
+    ref = chain(*moe_align_block_size(topk_ids, 1, E), fuse_act=False)
+    rel_l2 = (torch.norm(fused.float() - ref.float()) / torch.norm(ref.float())).item()
+    assert rel_l2 < 2e-3, f"rel L2 = {rel_l2:.2e}"
+
+
+@gfx1100_only
 def test_expert_id_minus_one():
     """Kernel handles expert_id == -1 (expert parallelism) without crash."""
     # Qwen3-30B-A3B dims (E capped for memory)
