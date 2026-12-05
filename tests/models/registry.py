@@ -1570,6 +1570,16 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         is_available_online=False,
         use_original_num_layers=True,
     ),
+    "DFlash2T1ResidualDraftModel": _HfExamplesInfo(
+        "Qwen/Qwen3.6-27B",
+        speculative_model="Piggy12/Qwen3.6-27B-DMTP",
+        speculative_method="dmtp",
+        num_speculative_tokens=7,
+        is_available_online=False,
+        use_original_num_layers=True,
+        max_model_len=3072,
+        max_num_seqs=16,
+    ),
     "DFlashLagunaForCausalLM": _HfExamplesInfo(
         "poolside/Laguna-XS-2.1-NVFP4",
         speculative_model="poolside/Laguna-XS-2.1-DFlash-NVFP4",
