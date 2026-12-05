@@ -230,7 +230,6 @@ When loading images with transparency (including RGBA images and PNGs with a tRN
 !!! note
     - The `rgba_background_color` accepts RGB values as a list `[R, G, B]` or tuple `(R, G, B)` where each value is 0-255
     - This setting affects images with transparency, including RGB PNGs with a transparent color; opaque RGB images are unchanged
-    - In-memory images (PIL images, NumPy arrays, or CPU uint8 tensors) are normalized to RGB the same way, so every input path sees the same channel layout
     - If not specified, the default white background `(255, 255, 255)` is used for backward compatibility
 
 #### Moondream3 Prompt Recipes { #moondream3-prompt-recipes }
