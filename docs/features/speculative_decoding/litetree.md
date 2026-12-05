@@ -188,8 +188,9 @@ reveal the next.
   CAKE kernels (`--attention-backend CAKE`); no sliding-window attention and
   no fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
-  bfloat16 Mamba conv and SSM states (the default for a bfloat16 model), no
-  Mamba cache stochastic rounding and no ReplaySSM.
+  a bfloat16 Mamba conv state (the default for a bfloat16 model), a bfloat16
+  or float32 Mamba SSM state (`--mamba-ssm-cache-dtype`; a float32 state is
+  stored unrounded), no Mamba cache stochastic rounding and no ReplaySSM.
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the
   default) or `FULL_DECODE_ONLY`, with the attention ops among

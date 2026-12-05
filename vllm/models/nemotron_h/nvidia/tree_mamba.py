@@ -57,6 +57,7 @@ class TreeMambaMixer2(MambaMixer2):
             num_groups=self.n_groups // self.tp_size,
             num_nodes=self.num_nodes,
             num_carry_slots=self.num_carry_slots,
+            state_dtype=self.get_state_dtype()[1],
         )
 
     def _check_tree_requirements(self) -> None:
@@ -74,14 +75,14 @@ class TreeMambaMixer2(MambaMixer2):
             "the default Mamba SSU algorithm (--mamba-ssu-algorithm auto)": (
                 mamba_config.ssu_algorithm in (None, "auto")
             ),
-            # Activations, conv lines and SSM states are bfloat16, rounded to
-            # nearest even.
+            # Activations and conv lines are bfloat16, rounded to nearest
+            # even; SSM states are bfloat16, so rounded, or float32.
             "a bfloat16 model": self.model_config.dtype == torch.bfloat16,
             "a bfloat16 Mamba conv state (--mamba-cache-dtype)": (
                 conv_state_dtype == torch.bfloat16
             ),
-            "a bfloat16 Mamba SSM state (--mamba-ssm-cache-dtype)": (
-                ssm_state_dtype == torch.bfloat16
+            "a bfloat16 or float32 Mamba SSM state (--mamba-ssm-cache-dtype)": (
+                ssm_state_dtype in (torch.bfloat16, torch.float32)
             ),
             "no Mamba cache stochastic rounding": (
                 not mamba_config.enable_stochastic_rounding

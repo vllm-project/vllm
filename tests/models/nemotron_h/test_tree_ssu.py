@@ -5,7 +5,8 @@
 The reference for a node is FlashInfer's `selective_state_update` run as a
 chain on the rows of its root path. Both evaluate one fp32 recurrence with
 their own `exp` and `log`: within bf16 rounding, with at most 2e-3 of an output
-row and 1e-3 of a stored state in other bits (4.9e-4 and 1.3e-4 on these inputs).
+row and 1e-3 of a stored bf16 state in other bits (4.9e-4 and 1.3e-4 on these
+inputs). An fp32 state is stored unrounded: within fp32 rounding.
 """
 
 import pytest
@@ -55,6 +56,9 @@ STATE_SIZE = HF_CONFIG.ssm_state_size
 NUM_GROUPS = HF_CONFIG.n_groups
 OUTPUT_MAX_DIFFERING = 2e-3
 STATE_MAX_DIFFERING = 1e-3
+# Bounds of an fp32 state against the stock kernel's: of the value, and of the
+# rms of the state.
+FP32_STATE_RTOL, FP32_STATE_ATOL = 1e-4, 1e-5
 
 # `selective_state_update` as the decode branch of `MambaMixer2` reaches it
 # with `--mamba-backend flashinfer`.
@@ -72,7 +76,11 @@ class TreeStep:
     fixed addresses."""
 
     def __init__(
-        self, num_nodes: int, num_reqs: int = 1, num_blocks: int | None = None
+        self,
+        num_nodes: int,
+        num_reqs: int = 1,
+        num_blocks: int | None = None,
+        state_dtype: torch.dtype = DTYPE,
     ) -> None:
         self.num_nodes = num_nodes
         rows = num_reqs * num_nodes
@@ -86,7 +94,7 @@ class TreeStep:
             NUM_HEADS,
             HEAD_DIM,
             STATE_SIZE,
-            dtype=DTYPE,
+            dtype=state_dtype,
             device=DEVICE,
         )
         self.x = empty(rows, NUM_HEADS, HEAD_DIM)
@@ -171,9 +179,7 @@ def _chain(
     starts on the null block (`start` is None) stores none.
     """
     num_rows, num_nodes = len(rows), step.num_nodes
-    state = torch.zeros(
-        1 + num_nodes, NUM_HEADS, HEAD_DIM, STATE_SIZE, dtype=DTYPE, device=DEVICE
-    )
+    state = step.state.new_zeros(1 + num_nodes, NUM_HEADS, HEAD_DIM, STATE_SIZE)
     blocks = [NULL_BLOCK_ID] * num_nodes
     if start is not None:
         blocks = list(range(1, num_nodes + 1))
@@ -215,9 +221,17 @@ def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
             )
             if step.start[request] is not None:
                 slot = state_indices[request][state_col[request][node]]
-                assert_within_bf16_rounding(
-                    step.state[slot], chain_states[-1], STATE_MAX_DIFFERING
-                )
+                _assert_state_matches(step.state[slot], chain_states[-1])
+
+
+def _assert_state_matches(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """A bf16 state within bf16 rounding; an fp32 state, never rounded, within
+    the fp32 rounding of the two kernels' `exp`, `log` and sums."""
+    if actual.dtype == torch.bfloat16:
+        assert_within_bf16_rounding(actual, expected, STATE_MAX_DIFFERING)
+    else:
+        atol = FP32_STATE_ATOL * expected.square().mean().sqrt().item()
+        torch.testing.assert_close(actual, expected, rtol=FP32_STATE_RTOL, atol=atol)
 
 
 @pytest.mark.parametrize(
@@ -252,6 +266,22 @@ def test_tree_matches_chain_on_every_root_path(
     # Other operands for every start slot.
     slots = state_slots(len(parent))
     step.load([parent], [num_accepted], [slots], seed=num_accepted)
+    step.run()
+    _assert_matches_chain(step, [parent])
+
+
+@pytest.mark.parametrize(
+    "parent",
+    [
+        pytest.param(FOUR_CARRIES, id="four_carries"),
+        *(pytest.param(tree, id=name) for name, tree in OTHER_SIZE_TREES.items()),
+    ],
+)
+def test_fp32_state_matches_chain_on_every_root_path(parent: tuple[int, ...]):
+    """A pool of fp32 SSM states: each node starts from its parent's state and
+    stores its own state unrounded."""
+    step = TreeStep(len(parent), state_dtype=torch.float32)
+    step.load([parent], [3], [state_slots(len(parent))], seed=3)
     step.run()
     _assert_matches_chain(step, [parent])
 
