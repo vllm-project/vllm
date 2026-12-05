@@ -3,9 +3,11 @@
 
 import pytest
 import torch
+from PIL import Image
 
 from tests.models.utils import check_logprobs_close
 from vllm import LLM, SamplingParams
+from vllm.outputs import RequestOutput
 
 MODEL = "vllm/tiny-random-LlamaForCausalLM"
 PROMPT = "Hello my name is Robert and I"
@@ -39,6 +41,7 @@ def test_prefix_cache_stats_is_recorded(llm):
     assert outputs[0].num_cached_tokens == 16
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 @pytest.mark.parametrize(
     "model,tp,pp,ep",
@@ -49,7 +52,7 @@ def test_prefix_cache_stats_is_recorded(llm):
     ],
 )
 def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
-    vllm_runner, monkeypatch, model, tp, pp, ep, enforce_eager
+    vllm_runner, monkeypatch, model, tp, pp, ep, enforce_eager, async_scheduling
 ):
     """Queued PP preserves greedy tokens and logprobs while prefills overlap."""
     if torch.accelerator.device_count() < tp * pp:
@@ -70,13 +73,14 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
         enable_expert_parallel=ep,
         distributed_executor_backend="mp",
         num_layer_groups=2,
-        async_scheduling=False,
+        async_scheduling=async_scheduling,
         enable_chunked_prefill=True,
         enable_prefix_caching=False,
         enforce_eager=enforce_eager,
         skip_tokenizer_init=True,
         dtype="bfloat16",
-        max_num_batched_tokens=64,
+        # Keep both prefill rows together with room for in-flight decode.
+        max_num_batched_tokens=66,
         max_num_seqs=4,
         max_model_len=128,
         gpu_memory_utilization=0.8,
@@ -93,9 +97,8 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
         engine = runner.llm.llm_engine
         core = engine.engine_core.engine_core
         scheduler = core.scheduler
-        # Layered prefill pipelines like plain PP: one batch per PP stage.
-        assert core.batch_queue_size == pp
-        assert (core.batch_queue is None) == (pp == 1)
+        assert core.batch_queue_size == pp + int(async_scheduling)
+        assert (core.batch_queue is None) == (core.batch_queue_size == 1)
         plans = []
         original_schedule = scheduler.schedule
 
@@ -106,7 +109,7 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
 
         monkeypatch.setattr(scheduler, "schedule", schedule)
         engine.add_request("decode", prompt, params)
-        for _ in range(steps + pp + 2):
+        for _ in range(steps + core.batch_queue_size + 2):
             outputs = engine.step()
             if outputs:
                 break
@@ -162,3 +165,53 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
                 >= {"prefill-a", "prefill-b"}
                 for p in layered
             )
+
+
+def test_layered_prefill_pp_can_abort_one_image_in_a_mixed_batch(
+    vllm_runner,
+    monkeypatch,
+):
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Requires 2 GPUs")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        distributed_executor_backend="mp",
+        pipeline_parallel_size=2,
+        num_layer_groups=2,
+        async_scheduling=True,
+        max_model_len=512,
+        max_num_batched_tokens=512,
+        max_num_seqs=4,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.25,
+        enable_chunked_prefill=True,
+        skip_mm_profiling=True,
+        kv_cache_memory_bytes=256 * 1024**2,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+    ) as runner:
+        engine = runner.llm.llm_engine
+        params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+        prompt = "The capital of France is"
+        reference = runner.llm.generate(prompt, params, use_tqdm=False)[0]
+        engine.add_request(
+            "image",
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe it.",
+                "multi_modal_data": {"image": Image.new("RGB", (64, 64), "red")},
+            },
+            params,
+        )
+        engine.add_request("text", prompt, params)
+        engine.step()
+        engine.abort_request(["image"])
+        results: dict[str, RequestOutput] = {}
+        for _ in range(32):
+            results.update((output.request_id, output) for output in engine.step())
+            if not engine.has_unfinished_requests():
+                break
+
+        assert not engine.has_unfinished_requests()
+        assert set(results) == {"text"}
+        assert results["text"].outputs[0].token_ids == reference.outputs[0].token_ids
