@@ -549,6 +549,22 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     )
 
 
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec):
+    """Each checkpoint row carries the 64-token chunk its checkpoint starts."""
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, prefix_match_unit=None, checkpoint_offset=64
+    )
+    builder.gdn_prefill_backend = "triton"
+    assert builder.build(0, common, **kwargs).checkpoint_chunk_indices is None
+    builder.gdn_prefill_backend = "aiter_flydsl"
+
+    actual = builder.build(0, common, **kwargs).checkpoint_chunk_indices
+
+    assert actual is not None and actual.dtype == torch.int32
+    assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
+
+
 def _create_replayssm_gdn_builder(
     enable_prefix_caching: bool = False,
     full_cuda_graph: bool = False,
