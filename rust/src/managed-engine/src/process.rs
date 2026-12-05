@@ -93,6 +93,9 @@ impl ManagedEngineConfig {
             command.arg("--headless-client-handshake-address").arg(client_handshake_address);
         }
         command.args(&self.python_args);
+        // This alias belongs to the Rust CLI. A strict Python engine rejects
+        // unrecognized VLLM_* variables inherited from the frontend.
+        command.env_remove("VLLM_ENGINE_READY_TIMEOUT_SECS");
         command.envs(Self::rust_frontend_envs());
         command
     }
@@ -332,6 +335,10 @@ mod tests {
         let envs = command.get_envs().collect::<Vec<_>>();
         expect![[r#"
             [
+                (
+                    "VLLM_ENGINE_READY_TIMEOUT_SECS",
+                    None,
+                ),
                 (
                     "VLLM_USE_RUST_FRONTEND",
                     Some(

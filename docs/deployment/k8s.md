@@ -453,6 +453,8 @@ You can also verify the health service manually with `grpcurl`:
 grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 ```
 
+When starting the Rust frontend directly with `vllm-rs serve`, the engine readiness timeout defaults to 1800 seconds to allow for cold kernel autotuning. Set `--engine-ready-timeout-secs` to override it. The CLI also reads `VLLM_ENGINE_READY_TIMEOUT_S` or, if unset, `VLLM_ENGINE_READY_TIMEOUT_SECS`. An explicit flag takes precedence. Set your startup probe budget separately.
+
 ### Rust frontend gRPC health checks
 
 The Rust frontend is a separate server from `--grpc` above. Start it with `VLLM_USE_RUST_FRONTEND=1 vllm serve <model> --grpc-port 50051` or `vllm-rs serve <model> --grpc-port 50051`. Its gRPC port serves `grpc.health.v1.Health` and reports engine liveness and inference readiness under separate service names, so a paused engine can leave the load balancer without being restarted:

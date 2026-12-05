@@ -432,7 +432,7 @@ pub struct SharedRuntimeArgs {
     /// frontend transport.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
+        env = engine_ready_timeout_env(),
         default_value_t = default_engine_ready_timeout_secs()
     )]
     #[serde(default = "default_engine_ready_timeout_secs")]
@@ -1401,8 +1401,17 @@ pub enum FingerprintModeArg {
     None,
 }
 
+// Keep the Python spelling authoritative when both variables are set.
+fn engine_ready_timeout_env() -> &'static str {
+    if std::env::var_os("VLLM_ENGINE_READY_TIMEOUT_S").is_some() {
+        "VLLM_ENGINE_READY_TIMEOUT_S"
+    } else {
+        "VLLM_ENGINE_READY_TIMEOUT_SECS"
+    }
+}
+
 fn default_engine_ready_timeout_secs() -> u64 {
-    600
+    1800
 }
 
 fn default_enable_log_deltas() -> bool {
