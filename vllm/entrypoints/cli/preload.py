@@ -282,7 +282,7 @@ class PreloadSubcommand(CLISubcommand):
             "warmup caches (e.g. 'mooncake', connected via "
             "MOONCAKE_CONFIG_PATH). The local disk cache is always the "
             "first tier; these add shared tiers that reads fall back to "
-            "and tuned tables are published to.",
+            "and tuned tables and compiled caches are published to.",
         )
 
     @staticmethod

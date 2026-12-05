@@ -232,19 +232,22 @@ source, the per-node `--weight-cache-seed` addresses below also provide
 per-node warmup cache sources. The Store options in these examples enable
 compiled-cache reuse; autotune-only D2D seeding does not require them.
 
-Compiled-cache reuse requires a live D2D source and the same Store
-configuration on source and target. After warmup, the source publishes a
-content-addressed compiled bundle as
-`vllm-warmup-cache/compile_cache/<bundle-sha256>/bundle.tar`. Its authenticated
-D2D response carries the bundle key, byte length and SHA256 digest, not the
-bundle itself. The target fetches the bundle from the Store, verifies its length and digest, and installs it before model loading. A Store
-miss or error, an invalid or incompatible bundle, or a D2D failure falls back
-to local compilation. A Store without a source cannot provide a compiled-cache
-cold start.
+Compiled-cache reuse requires the same Store configuration on source and
+target. After warmup, a daemon that did not adopt a bundle publishes its own as
+`vllm-warmup-cache/compile_cache/<config-hash>/bundle.tar`. A target first
+looks up its own key in the Store, which needs no live source (see
+[Sharing warmup caches through Mooncake](#sharing-warmup-caches-through-mooncake-optional)).
+On a miss it asks the D2D source, whose authenticated response carries the
+bundle key, byte length and SHA256 digest, not the bundle itself; the target
+fetches that bundle from the Store and verifies its length and digest. Either
+way the bundle is installed before model loading. A Store miss or error, an
+invalid or incompatible bundle, or a D2D failure falls back to local
+compilation.
 
-The source scans compiled caches only when a shared Store is configured. If
+A daemon bundles compiled caches only when a shared Store is configured and a
+cache root variable is set. If
 collecting or publishing the bundle fails, for example because the cache exceeds
-the 8 GiB limit, the source logs a warning and continues serving model weights.
+the 8 GiB limit, the daemon logs a warning and continues serving model weights.
 It advertises no compiled bundle, so targets use local compilation. Invalid
 Store configuration and Store initialization errors remain startup errors.
 
@@ -361,8 +364,9 @@ Mooncake RDMA and requires `--seed-token`.
 
 ## Sharing warmup caches through Mooncake (optional)
 
-For autotune tables, pluggable shared stores are an alternative to D2D seeding
-and let a new node fetch them even when no source replica is online.
+Pluggable shared stores are an alternative to D2D seeding for autotune tables
+and compiled caches, and let a new node fetch them even when no source replica
+is online.
 `--warmup-cache-stores` takes a comma-separated list of store backends; the
 `mooncake` backend uses a
 [Mooncake](https://github.com/kvcache-ai/Mooncake) distributed store. Point
@@ -393,9 +397,40 @@ usual. A misspelled store name or a store that cannot be configured fails
 daemon startup immediately; at runtime, store operations are best-effort and
 never block warmup.
 
+Compiled caches travel the same way. After warmup a daemon bundles the cache
+roots the deployment sets through `FLASHINFER_CUBIN_DIR` and
+`FLASHINFER_WORKSPACE_BASE`, plus `TRITON_CACHE_DIR` on ROCm, and publishes the
+bundle under a key derived from its configuration, rank, device and PyTorch
+version. A later daemon with the same key installs the bundle before model
+loading, with no source daemon online. A root whose variable is unset is not
+shared. The first bundle published under a key stays until the store drops it.
+
+On ROCm, the daemon also runs the AITER GEMM warmup before bundling when
+`enable_rocm_aiter_gemm_warmup` (off by default) and `TRITON_CACHE_DIR` are
+set, so the Triton kernels AITER compiles are shared. Over an adopted bundle
+the warmup finds them already compiled. Point `TRITON_CACHE_DIR` at the same
+directory for the daemon and its engines:
+
+```bash
+MOONCAKE_CONFIG_PATH=/path/to/mooncake_config.json \
+TRITON_CACHE_DIR=/path/to/triton_cache VLLM_ROCM_USE_AITER=1 \
+vllm preload --model /path/to/model \
+    --kernel-config '{"enable_rocm_aiter_gemm_warmup": true}' \
+    --warmup-cache-stores mooncake
+```
+
+The bundle is a snapshot of the cache roots, so it holds whatever is in
+`TRITON_CACHE_DIR` when the daemon bundles: its own warmup's kernels, and any
+an engine sharing the directory compiled earlier. The daemon never compiles
+the kernels only an engine runs, such as attention (it has no KV cache) and
+sampling, so a first bundle does not hold those. AITER's own JIT modules
+(`AITER_JIT_DIR`) ship with the installation and are not shared.
+
 Prefer the `standalone-store` topology for this use case. In `embedded` mode
 every daemon contributes `global_segment_size` of host memory to the pool,
-which is hard to justify for kilobyte-sized JSON artifacts. Note that the
+which is hard to justify for kilobyte-sized JSON artifacts. Compiled bundles
+are far larger (tens of MiB for a Triton cache), so size the store for them
+when a cache root is set. Note that the
 store is a trust boundary: any writer in the Mooncake cluster can influence
 the autotune tables and compiled bundles other nodes load, so only point
 daemons at a trusted deployment.
@@ -536,11 +571,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   tunes and fills the cache instead.
 - **Cache seeding**: autotune seeding supports only the v1 per-rank FlashInfer
   cache; single-rank daemons use FlashInfer's managed v2 store and always tune
-  in place. Compiled-cache seeding additionally requires a live D2D source and
-  matching Store configuration on source and target; a Store alone cannot
-  cold-start compiled caches. Seeding requires a trusted network — the TCP
-  channel is authenticated by a shared token but unencrypted. Shared stores
-  can serve autotune tables without a live source. Cache misses and errors
+  in place. Compiled-cache seeding additionally requires matching Store
+  configuration on source and target. Seeding requires a trusted network — the
+  TCP channel is authenticated by a shared token but unencrypted. Shared stores
+  can serve autotune tables and compiled caches without a live source. Cache
+  misses and errors
   fall back to local tuning or compilation.
 - **Weight seeding**: `peer_ipc` cannot cross hosts, because local sharing
   handles are node-local; `rdma` requires Mooncake on both sides. A mirror

@@ -7,6 +7,7 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
+import gc
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -22,6 +23,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
+    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
     from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
         StorageRecord,
         TensorKind,
@@ -178,6 +180,29 @@ def build_warmup_runner(
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
         return GPUModelRunner(vllm_config, device)
+
+
+@contextmanager
+def warmup_runner(
+    daemon: "WeightCacheDaemon",
+) -> Generator["GPUModelRunner", None, None]:
+    """A model runner over the daemon's weights for warmup dummy runs."""
+    vllm_config = daemon.vllm_config
+    try:
+        current_platform.update_block_size_for_backend(vllm_config)
+        runner = build_warmup_runner(
+            vllm_config,
+            daemon.device_index,
+            is_draft=daemon.is_draft,
+            model_config=daemon.model_config,
+        )
+        assert daemon.model is not None, "warmup ran before load_model"
+        runner.load_model(model=daemon.model)
+        yield runner
+    finally:
+        # Free the runner and activations; the daemon's weights are untouched.
+        gc.collect()
+        torch.accelerator.empty_cache()
 
 
 def collect_tensors(

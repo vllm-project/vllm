@@ -1290,6 +1290,110 @@ def test_mooncake_warmup_cache_store_e2e(vllm_runner, tmp_path, monkeypatch):
     assert gen2_outputs == baseline_outputs
 
 
+def _cache_files(root: Path, pattern: str = "*") -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob(pattern) if p.is_file()}
+
+
+@create_new_process_for_each_test()
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AITER requires ROCm")
+@pytest.mark.skipif(
+    not has_mooncake(), reason="The warmup cache store requires Mooncake"
+)
+def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatch):
+    """AITER kernels published to a Mooncake store let a fresh daemon
+    generation skip compiling them with no source daemon online.
+
+    The ROCm counterpart of `test_mooncake_warmup_cache_store_e2e`: ROCm has
+    no FlashInfer autotune table, so the warmup artifact is the Triton cache
+    the AITER GEMM warmup compiles into. The first generation uses GPU 0; the second
+    generation and the engines use GPU 1.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    _wait_for_previous_engines()
+    _set_visible_devices(monkeypatch, "1")
+
+    kernel_config = {"enable_rocm_aiter_gemm_warmup": True}
+    # A small token budget keeps the warmup short.
+    case = replace(
+        QWEN_CASE,
+        llm_kwargs={
+            **QWEN_CASE.llm_kwargs,
+            "kernel_config": kernel_config,
+            "max_model_len": 1024,
+            "max_num_batched_tokens": 256,
+        },
+        daemon_args=[
+            *QWEN_CASE.daemon_args,
+            "--kernel-config",
+            json.dumps(kernel_config),
+            "--max-model-len",
+            "1024",
+            "--max-num-batched-tokens",
+            "256",
+            "--warmup-cache-stores",
+            "mooncake",
+        ],
+    )
+    # The baseline engine compiles from scratch in its own empty cache root.
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "engine_baseline"))
+    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
+    assert all(text for _, texts in baseline_outputs for text in texts)
+
+    log_dir = os.environ.get("D2D_E2E_LOG_DIR")
+    log_file = (
+        (lambda name: os.path.join(log_dir, name)) if log_dir else lambda name: None
+    )
+    gen1_cache, gen2_cache = tmp_path / "gen1", tmp_path / "gen2"
+    # The compiled bundle is tens of MiB; the defaults fit JSON tables only.
+    with MooncakeCluster(
+        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
+    ):
+        with WeightCacheDaemon(
+            case.model,
+            tp_size=1,
+            extra_args=case.daemon_args,
+            env_extra={**_visibility_env("0"), "TRITON_CACHE_DIR": str(gen1_cache)},
+            log_file=log_file("mooncake-rocm-gen1.log"),
+        ) as gen1:
+            gen1.wait_until_ready()
+            # The store started empty, so the first generation compiled in place.
+            assert "Warmed up AITER GEMMs" in gen1.logs
+            assert "Published the compile cache" in gen1.logs
+            compiled = _cache_files(gen1_cache)
+            assert compiled
+
+        # gen1 is fully stopped: only the Mooncake store can serve the bundle.
+        gen2_start = time.time()
+        with WeightCacheDaemon(
+            case.model,
+            tp_size=1,
+            extra_args=case.daemon_args,
+            env_extra={**_visibility_env("1"), "TRITON_CACHE_DIR": str(gen2_cache)},
+            log_file=log_file("mooncake-rocm-gen2.log"),
+        ) as gen2:
+            gen2.wait_until_ready()
+            assert "Adopted the compile cache from a shared store" in gen2.logs
+            # Installed kernels keep gen1's mtime; gen2 compiled none itself.
+            assert _cache_files(gen2_cache) == compiled
+            assert all(
+                (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
+            ), "gen2 recompiled instead of adopting the store's bundle"
+
+            monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
+            gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
+            # A cold engine compiles every kernel the daemon shipped under the
+            # same keys, and this engine wrote the rest into the adopted root.
+            assert compiled <= _cache_files(tmp_path / "engine_baseline")
+            assert _cache_files(gen2_cache) > compiled
+
+    assert gen2_outputs == baseline_outputs
+
+
 def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capfd=None):
     # Baseline: plain disk loading with the default loader.
     baseline_outputs = generate(
@@ -2542,6 +2646,16 @@ def test_compile_cache_payload_rejects_oversized_bundle():
         cache.validate_payload(payload)
 
 
+_BUNDLE_KEY = artifact_key("compile_cache", "0" * 64, "bundle.tar")
+
+
+def _set_compile_cache_dir(monkeypatch, path: Path) -> None:
+    """Make `path` the only compiled-cache root, whatever the job exports."""
+    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(path))
+    monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+
+
 class _MemoryArtifactStore:
     name = "memory"
 
@@ -2569,21 +2683,49 @@ def test_compile_cache_shared_store_round_trip(tmp_path, monkeypatch):
     source_dir = tmp_path / "source"
     source_dir.mkdir()
     (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+    _set_compile_cache_dir(monkeypatch, source_dir)
     source = CompileArtifactWarmupCache(store_names=[store.name])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     payload = source.resolve({"version": 1})
     assert payload is not None
-    assert payload["key"] == artifact_key(
-        "compile_cache", payload["sha256"], "bundle.tar"
-    )
-    assert payload["bundle_size"] == len(store.get(payload["key"]))
+    assert payload["key"] == _BUNDLE_KEY
+    assert payload["bundle_size"] == len(store.get(_BUNDLE_KEY))
 
     target_dir = tmp_path / "target"
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+    _set_compile_cache_dir(monkeypatch, target_dir)
     target = CompileArtifactWarmupCache(store_names=[store.name])
     target.install(None, target.validate_payload(payload))
     assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+
+def test_compile_cache_store_adoption_needs_no_source(tmp_path, monkeypatch):
+    """A cache installs the bundle a shared store holds under its key without
+    a source's descriptor, and can then serve that bundle to D2D targets."""
+    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
+        STORE_BACKENDS,
+    )
+    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
+        CompileArtifactWarmupCache,
+    )
+
+    store = _MemoryArtifactStore()
+    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+    _set_compile_cache_dir(monkeypatch, source_dir)
+    source = CompileArtifactWarmupCache(store_names=[store.name])
+    source.prepare(_BUNDLE_KEY)
+
+    target_dir = tmp_path / "target"
+    _set_compile_cache_dir(monkeypatch, target_dir)
+    target = CompileArtifactWarmupCache(store_names=[store.name])
+    other_key = artifact_key("compile_cache", "1" * 64, "bundle.tar")
+    assert not target.adopt_from_stores(other_key)
+    assert target.resolve({"version": 1}) is None
+    assert target.adopt_from_stores(_BUNDLE_KEY)
+    assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+    assert target.resolve({"version": 1}) == source.resolve({"version": 1})
 
 
 def test_compile_cache_resolve_without_stores_is_a_miss(tmp_path, monkeypatch):
@@ -2593,9 +2735,9 @@ def test_compile_cache_resolve_without_stores_is_a_miss(tmp_path, monkeypatch):
         CompileArtifactWarmupCache,
     )
 
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(_oversized_compile_cache(tmp_path)))
+    _set_compile_cache_dir(monkeypatch, _oversized_compile_cache(tmp_path))
     source = CompileArtifactWarmupCache()
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     assert source.resolve({"version": 1}) is None
 
 
@@ -2623,9 +2765,9 @@ def test_compile_cache_publish_failure_is_a_miss(tmp_path, monkeypatch, failure)
     monkeypatch.setitem(
         STORE_BACKENDS, "disk", lambda: DiskArtifactStore("compile_cache", store_root)
     )
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(cache_dir))
+    _set_compile_cache_dir(monkeypatch, cache_dir)
     source = CompileArtifactWarmupCache(store_names=["disk"])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     assert source.resolve({"version": 1}) is None
 
 
@@ -2644,9 +2786,9 @@ def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     source_dir = tmp_path / "source"
     source_dir.mkdir()
     (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+    _set_compile_cache_dir(monkeypatch, source_dir)
     source = CompileArtifactWarmupCache(store_names=[store.name])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     payload = source.resolve({"version": 1})
     assert payload is not None
     if failure == "miss":
@@ -2657,7 +2799,7 @@ def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
         store.put(payload["key"], bytes(bundle))
 
     target_dir = tmp_path / "target"
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+    _set_compile_cache_dir(monkeypatch, target_dir)
     target = CompileArtifactWarmupCache(store_names=[store.name])
     with pytest.raises((RuntimeError, ValueError)):
         target.install(None, target.validate_payload(payload))
@@ -2679,9 +2821,19 @@ def _mooncake_peer(key: str, payload: bytes, mode: str) -> None:
 class MooncakeCluster:
     """A real mooncake master plus a standalone-store segment owner."""
 
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(
+        self,
+        tmp_path,
+        monkeypatch,
+        local_buffer_size: str = "16MB",
+        segment_size: str = "256MB",
+    ):
         self._tmp_path = tmp_path
         self._monkeypatch = monkeypatch
+        # Kilobyte-sized JSON artifacts need no more than the defaults; a
+        # caller publishing compiled bundles asks for room to hold one.
+        self._local_buffer_size = local_buffer_size
+        self._segment_size = segment_size
         self._procs: list[subprocess.Popen] = []
         self._log_chunks: list[str] = []
 
@@ -2728,7 +2880,7 @@ class MooncakeCluster:
             "protocol": "tcp",
             "mode": "standalone-store",
             "global_segment_size": 0,
-            "local_buffer_size": "16MB",
+            "local_buffer_size": self._local_buffer_size,
         }
         config_path = self._tmp_path / "mooncake.json"
         config_path.write_text(json.dumps(config))
@@ -2748,7 +2900,7 @@ class MooncakeCluster:
                 "-protocol",
                 "tcp",
                 "-global_segment_size",
-                "256MB",
+                self._segment_size,
             ]
         )
 
@@ -2831,14 +2983,14 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         source_dir = tmp_path / "compiled_source"
         source_dir.mkdir()
         (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-        monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+        _set_compile_cache_dir(monkeypatch, source_dir)
         source = CompileArtifactWarmupCache(store_names=["mooncake"])
-        source.prepare()
+        source.prepare(_BUNDLE_KEY)
         payload = source.resolve({"version": 1})
         assert payload is not None
 
         target_dir = tmp_path / "compiled_target"
-        monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+        _set_compile_cache_dir(monkeypatch, target_dir)
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"

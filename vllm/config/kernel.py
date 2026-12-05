@@ -329,7 +329,9 @@ class KernelConfig:
     """If True, run a dummy forward at every AITER tuned-GEMM token bucket up to
     `max_num_batched_tokens` during kernel warmup on ROCm, so AITER builds those
     kernels at startup instead of stalling the first requests that hit each
-    bucket. Costs one dummy forward per bucket (164 at 8192 tokens)."""
+    bucket. Costs one dummy forward per bucket (164 at 8192 tokens). A
+    `vllm preload` daemon with a warmup cache store and `TRITON_CACHE_DIR` set
+    runs it too, to share the compiled kernels."""
 
     # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
     # to the shared JIT warmup infrastructure.
