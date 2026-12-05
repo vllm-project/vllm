@@ -1,0 +1,47 @@
+{
+    "16": {
+        "tile_m": 64,
+        "tile_n": 16,
+        "split_k": 1
+    },
+    "32": {
+        "tile_m": 64,
+        "tile_n": 32,
+        "split_k": 1
+    },
+    "64": {
+        "tile_m": 64,
+        "tile_n": 64,
+        "split_k": 1
+    },
+    "96": {
+        "tile_m": 128,
+        "tile_n": 128,
+        "split_k": 1
+    },
+    "128": {
+        "tile_m": 64,
+        "tile_n": 128,
+        "split_k": 1
+    },
+    "192": {
+        "tile_m": 128,
+        "tile_n": 256,
+        "split_k": 1
+    },
+    "256": {
+        "tile_m": 64,
+        "tile_n": 256,
+        "split_k": 1
+    },
+    "384": {
+        "tile_m": 128,
+        "tile_n": 192,
+        "split_k": 1
+    },
+    "8192": {
+        "tile_m": 128,
+        "tile_n": 256,
+        "split_k": 1
+    }
+}
