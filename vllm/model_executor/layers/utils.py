@@ -564,12 +564,18 @@ def rocm_unquantized_gemm_impl(
         on_gfx11() and weight.stride(1) == 1
     )
 
+    # On RDNA4 (gfx1201), weights with m * k <= 4096 * 4096 (<=32 MiB BF16) fit
+    # inside the 64 MiB Infinity Cache where F.linear takes ~25-27 us vs 57-59 us
+    # for wvSplitK (2.18x-2.30x regression across n=1..5).
+    rdna4_wvsplitk_ok = not (on_rdna4() and m * k <= 4096 * 4096)
+
     use_wvsplitk = (
         skinny_gemm_enabled
         and weight_ok_for_wvsplitk
         and (bias is None or bias.is_contiguous())
         and (m == 1 or m > 8)
         and 0 < n <= 5
+        and rdna4_wvsplitk_ok
         and lmhead_skinny_guard_permits(weight, n)
     )
 
