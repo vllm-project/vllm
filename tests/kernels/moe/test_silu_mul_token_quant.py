@@ -26,10 +26,19 @@ pytestmark = pytest.mark.skipif(
 
 FP8 = torch.finfo(current_platform.fp8_dtype())
 
-# `TritonExperts` takes the fused kernel on ROCm only. On sm_89, Triton casts fp32 to
-# FP8 through fp16, which rounds twice and cannot match `scaled_fp8_quant` bit for bit.
-rocm_only = pytest.mark.skipif(
-    not current_platform.is_rocm(), reason="the fused kernel runs on ROCm only"
+# `TritonExperts` takes the fused kernel on ROCm and on CUDA sm_90+. On sm_89, Triton
+# casts fp32 to FP8 through fp16, which rounds twice and cannot match
+# `scaled_fp8_quant` bit for bit.
+fused_platforms_only = pytest.mark.skipif(
+    not (
+        current_platform.is_rocm()
+        or (current_platform.is_cuda() and current_platform.has_device_capability(90))
+    ),
+    reason="the fused kernel runs on ROCm and CUDA sm_90+ only",
+)
+cuda_only = pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+    reason="bit-exact with the unfused path on CUDA sm_90+",
 )
 
 
@@ -77,7 +86,7 @@ CASES = {
 }
 
 
-@rocm_only
+@fused_platforms_only
 @pytest.mark.parametrize("overrides", CASES.values(), ids=CASES.keys())
 def test_silu_mul_token_quant(overrides):
     tokens, hidden, num_experts, top_k, ep_size, dtype = {**BASE, **overrides}.values()
@@ -111,7 +120,7 @@ def test_silu_mul_token_quant(overrides):
     _assert_matches(q[keep], s[keep], ref_q[keep], ref_s[keep])
 
 
-@rocm_only
+@fused_platforms_only
 def test_silu_mul_token_quant_skips_out_of_range_ids():
     """Ids outside [0, num_experts) are dropped like `moe_align_block_size` does,
     without reading `expert_map` past `num_experts` (for example fused shared-expert
@@ -140,7 +149,7 @@ def test_silu_mul_token_quant_skips_out_of_range_ids():
     _assert_matches(q[written], s[written], ref_q[written], ref_s[written])
 
 
-@rocm_only
+@fused_platforms_only
 @pytest.mark.parametrize("use_ep", [False, True])
 @torch.inference_mode()
 def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
@@ -234,3 +243,72 @@ def test_triton_experts_takes_fused_path(monkeypatch, use_ep):
     out_unfused = run()
     assert len(calls) == 2
     torch.testing.assert_close(out_fused, out_unfused, rtol=0, atol=0)
+
+
+def _make_signed_zero_input(rows: int, hidden: int) -> torch.Tensor:
+    x = (torch.randn((rows, 2 * hidden), device="cuda") * 4).to(torch.bfloat16)
+    # Signed zeros in the gate and in up, and an all-zero row (min scale).
+    x[1, :hidden] = 0.0
+    x[2, hidden:] = -0.0
+    x[3, ::7] = -0.0
+    x[4] = 0.0
+    return x
+
+
+def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.dtype == expected.dtype
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (
+        f"{(actual.view(torch.uint8) != expected.view(torch.uint8)).sum()} of "
+        f"{actual.numel()} values differ"
+    )
+
+
+@cuda_only
+@pytest.mark.parametrize("rows", [8, 333])
+@pytest.mark.parametrize("hidden", [128, 768, 1536, 2048])
+def test_silu_mul_token_quant_bitwise_on_cuda(rows, hidden):
+    """On CUDA the fused kernel divides with IEEE round-to-nearest like
+    `silu_and_mul` and `dynamic_per_token_scaled_fp8_quant`, so it matches them bit
+    for bit, including signed zeros and the minimum scale."""
+    set_random_seed(0)
+    x = _make_signed_zero_input(rows, hidden)
+
+    q, s = silu_mul_token_quant(x)
+    ref_q, ref_s = _reference(x)
+
+    _assert_bitwise_equal(q, ref_q)
+    _assert_bitwise_equal(s, ref_s)
+
+
+@cuda_only
+@pytest.mark.parametrize("hidden", [768, 1536])
+def test_silu_mul_token_quant_masked_bitwise_on_cuda(hidden):
+    """Rows of local experts match the unfused path bit for bit, the rest of the
+    output is left untouched."""
+    set_random_seed(0)
+    num_experts, num_local_experts, rows = 16, 4, 256
+    x = _make_signed_zero_input(rows, hidden)
+    # Experts [0, num_local_experts) are local. -1 and ids >= num_experts are
+    # invalid routes.
+    expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+    expert_map[:num_local_experts] = torch.arange(
+        num_local_experts, dtype=torch.int32, device="cuda"
+    )
+    topk_ids = torch.arange(rows, dtype=torch.int32, device="cuda") % 20 - 1
+    q = torch.full((rows, hidden), 7, dtype=torch.uint8, device="cuda")
+    s = torch.full((rows, 1), -1.0, dtype=torch.float32, device="cuda")
+
+    silu_mul_token_quant(
+        x,
+        topk_ids,
+        expert_map,
+        num_experts,
+        out=(q.view(current_platform.fp8_dtype()), s),
+    )
+
+    local = (topk_ids >= 0) & (topk_ids < num_local_experts)
+    ref_q, ref_s = _reference(x[local])
+    assert torch.equal(q[local], ref_q.view(torch.uint8))
+    _assert_bitwise_equal(s[local], ref_s)
+    assert (q[~local] == 7).all()
+    assert (s[~local] == -1.0).all()

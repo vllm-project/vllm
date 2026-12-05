@@ -14,7 +14,7 @@ import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 # The scale floor of `dynamic_per_token_scaled_fp8_quant`, so the scales match the
 # unfused path. Defined here so that changes to `QuantFP8` do not move this kernel.
@@ -35,6 +35,7 @@ def _silu_mul_token_quant_kernel(
     fp8_max,
     min_scale,
     HAS_MASK: tl.constexpr,
+    MATCH_CUDA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -57,11 +58,23 @@ def _silu_mul_token_quant_kernel(
     # `silu_and_mul` divides), and a product past the fp16 range saturates instead
     # of becoming inf.
     dt = x_ptr.dtype.element_ty
-    silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
-    act = (silu * up).to(dt).to(tl.float32)
-    amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
-    scale = tl.maximum(amax / fp8_max, min_scale)
-    q = tl.clamp(act / scale, -fp8_max, fp8_max)
+    if MATCH_CUDA:
+        # The CUDA `silu_and_mul` and `dynamic_per_token_scaled_fp8_quant` divide
+        # with IEEE round-to-nearest, while Triton lowers `/` (and `tl.sigmoid`) to
+        # the approximate `div.full.f32` on NVIDIA, which moves about half of the
+        # scales by one ulp. So all three divisions are `tl.div_rn`, and the SiLU
+        # is `x / (1 + expf(-x))` times `up + 0.0` (-0.0 becomes +0.0), as there.
+        silu = tl.div_rn(gate, 1.0 + tldevice.exp(-gate)).to(dt).to(tl.float32)
+        act = (silu * (up + 0.0)).to(dt).to(tl.float32)
+        amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
+        scale = tl.maximum(tl.div_rn(amax, fp8_max), min_scale)
+        q = tl.clamp(tl.div_rn(act, scale), -fp8_max, fp8_max)
+    else:
+        silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+        act = (silu * up).to(dt).to(tl.float32)
+        amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
+        scale = tl.maximum(amax / fp8_max, min_scale)
+        q = tl.clamp(act / scale, -fp8_max, fp8_max)
     tl.store(q_ptr + row * stride_q + offs, q.to(q_ptr.dtype.element_ty), mask=m)
     tl.store(scale_ptr + row, scale)
 
@@ -116,6 +129,7 @@ def silu_mul_token_quant(
         fp8_max,
         _FP8_MIN_SCALING_FACTOR,
         HAS_MASK=has_mask,
+        MATCH_CUDA=current_platform.is_cuda(),
         BLOCK=triton.next_power_of_2(H),
         num_warps=4 if H <= 1024 else 8,
     )
