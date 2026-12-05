@@ -14,6 +14,36 @@ class TestAdaptivePrefill(unittest.TestCase):
         b.refund("a")
         self.assertEqual(b.limit("b", 1000, 0), 100)
 
+    def test_prefill_only_reservation_is_carried_into_first_mixed_step(self):
+        controller = AdaptivePrefillController(target_ms=10, token_ms=1)
+        budget = controller.begin(0, 0, 100, {"a"})
+        controller.commit(1, budget, {"a": 10}, {"a": 0}, 0, 0)
+
+        following = controller.begin(0, 1, 100, {"a"})
+
+        self.assertEqual(following.limit_ms, 0)
+
+    def test_mixed_steps_get_separate_allowances_with_a_two_step_bound(self):
+        controller = AdaptivePrefillController(target_ms=10, token_ms=1)
+        first = controller.begin(0, 1, 100, {"a"})
+        controller.commit(1, first, {"a": 9}, {"a": 0}, 1, 0)
+
+        second = controller.begin(0, 1, 100, {"a"})
+        self.assertEqual(second.limit_ms, first.limit_ms)
+        controller.commit(2, second, {"a": 9}, {"a": 0}, 1, 0)
+
+        self.assertEqual(controller.begin(0, 1, 100, {"a"}).limit_ms, 0)
+
+    def test_tiny_prefill_timings_do_not_set_marginal_cost(self):
+        controller = AdaptivePrefillController(target_ms=40)
+        for step in range(4):
+            budget = controller.begin(0, 1, 100, {"a"})
+            actual = {"a": 1} if step else {}
+            controller.commit(step, budget, actual, {"a": 0}, 1, 0)
+            controller.complete(step, 20.0 if step else 1.0)
+
+        self.assertEqual(controller.token_ms, 0.02)
+
     def test_context_and_token_limit(self):
         b = PrefillBudget(10, 0.1, 80)
         self.assertEqual(b.limit("a", 1000, 0), 80)
