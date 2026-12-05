@@ -723,6 +723,7 @@ steps:
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
   - tests/models/transformers/test_layer_registry.py
+  - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
@@ -752,6 +753,7 @@ steps:
       tests/models/test_gemma4_slot.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
+      tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
