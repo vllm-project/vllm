@@ -131,6 +131,18 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    devices_per_rank = len(child_args.device_ids)
+    start = local_rank * devices_per_rank
+    stop = start + devices_per_rank
+    for name in ("numa_bind_nodes", "numa_bind_cpus"):
+        bindings = getattr(args, name, None)
+        if bindings is not None:
+            if stop > len(bindings):
+                raise ValueError(
+                    f"--{name.replace('_', '-')} has {len(bindings)} entries, "
+                    f"but DP rank {local_rank} needs devices [{start}, {stop})"
+                )
+            setattr(child_args, name, bindings[start:stop])
     return child_args
 
 
