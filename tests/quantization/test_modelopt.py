@@ -34,8 +34,11 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
+    WEIGHT,
+    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -2082,3 +2085,103 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
             "w2",
             0,
         )
+
+
+def _nvfp4_fused_layer(scales: list[float], strict: bool) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    layer.prefix = "model.layers.0.self_attn.qkv_proj"
+    for name, value in (
+        ("weight_scale", torch.ones(4, 1).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor(scales)),
+    ):
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    if strict:
+        layer.requires_shared_weight_global_scale = True
+    return layer
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_nvfp4_fused_shards_with_a_shared_global_scale_load(monkeypatch, strict):
+    warn = Mock()
+    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
+    layer = _nvfp4_fused_layer([0.5, 0.5, 0.5], strict)
+    KNvfp4Static().process(layer, WEIGHT)
+    assert layer.weight_global_scale.item() == 0.5
+    warn.assert_not_called()
+
+
+def test_nvfp4_fused_shards_with_different_global_scales_warn(monkeypatch):
+    # Existing fused checkpoints keep loading with the max scale, as before.
+    warn, debug = Mock(), Mock()
+    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
+    monkeypatch.setattr(modelopt.logger, "debug", debug)
+    layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=False)
+    KNvfp4Static().process(layer, WEIGHT)
+    assert layer.weight_global_scale.item() == 1.0
+    warn.assert_called_once()
+    (message,), _ = debug.call_args
+    assert "model.layers.0.self_attn.qkv_proj" in message
+    assert "50.00%" in message
+
+
+def test_nvfp4_strict_fused_shards_reject_different_global_scales():
+    layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=True)
+    with pytest.raises(ValueError, match=r"qkv_proj.*differ by up to 50\.00%"):
+        KNvfp4Static().process(layer, WEIGHT)
+
+
+QKV = "model.layers.0.self_attn.qkv_proj"
+GATE_UP = "model.layers.0.mlp.gate_up_proj"
+ALL_SHARDS = ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"]
+
+
+def _nvfp4_config_with_fused_layers(exclude_modules: list[str]) -> ModelOptNvFp4Config:
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=exclude_modules,
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    return config
+
+
+@pytest.mark.parametrize(
+    ("exclude_modules", "excluded"),
+    [
+        # Wildcards that cover every shard exclude the fused layer (on main the
+        # fused layer was quantized, and loading its BF16 shards failed).
+        ([f"*.{shard}" for shard in ALL_SHARDS], True),
+        (["*.self_attn.[qkv]_proj", "*.mlp.gate_proj", "*.mlp.up_proj"], True),
+        # Wildcards that cover some shards leave the fused layer quantized, as on
+        # main.
+        (["*.q_proj", "*.gate_proj"], False),
+        (["*.self_attn.v_proj", "*.mlp.up_proj"], False),
+        # Rules main already had: exact shard names, the fused name, a wildcard
+        # matching the fused name, and a substring of it.
+        (
+            [f"model.layers.0.self_attn.{shard}" for shard in ALL_SHARDS[:3]]
+            + [f"model.layers.0.mlp.{shard}" for shard in ALL_SHARDS[3:]],
+            True,
+        ),
+        ([QKV, GATE_UP], True),
+        (["*qkv_proj", "*gate_up_proj"], True),
+        (["layers.0"], True),
+        (["lm_head"], False),
+    ],
+)
+def test_modelopt_exclusions_of_non_mamba_fused_layers(exclude_modules, excluded):
+    config = _nvfp4_config_with_fused_layers(exclude_modules)
+    for prefix in (QKV, GATE_UP):
+        assert config.is_layer_excluded(prefix) is excluded
+        assert config.get_linear_format(prefix) == (
+            None if excluded else config.quant_method
+        )
+
+
+def test_modelopt_exact_partial_fused_layer_exclusion_still_raises():
+    config = _nvfp4_config_with_fused_layers(["model.layers.0.self_attn.q_proj"])
+    with pytest.raises(ValueError, match="some but not all shards"):
+        config.is_layer_excluded(QKV)

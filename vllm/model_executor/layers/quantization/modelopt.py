@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 from fnmatch import fnmatch
@@ -265,7 +265,16 @@ class ModelOptQuantConfigBase(QuantizationConfig):
             if fnmatch(prefix, wildcard_pattern):
                 return True
 
-        return False
+        # A fused layer is excluded when the wildcards exclude all of its shards.
+        base, _, proj_name = prefix.rpartition(".")
+        shards = self.packed_modules_mapping.get(proj_name, [])
+        return bool(shards) and all(
+            any(fnmatch(f"{base}.{shard}", pattern) for pattern in self.exclude_modules)
+            for shard in shards
+        )
+
+    def get_linear_format(self, prefix: str) -> Hashable:
+        return None if self.is_layer_excluded(prefix) else self.quant_method
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -2279,6 +2288,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             mxfp8_config=mxfp8_config,
         )
 
+    def get_linear_format(self, prefix: str) -> Hashable:
+        """The layer's `quantized_layers` entry; None for unquantized layers."""
+        if self.is_layer_excluded(prefix):
+            return None
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            if candidate in self.quantized_layers:
+                info = self.quantized_layers[candidate]
+                return tuple(sorted((key, str(value)) for key, value in info.items()))
+        return None
+
     def _resolve_quant_algo(self, prefix: str) -> str | None:
         """Look up the upper-cased quant_algo for a vLLM-side layer prefix, or
         *None* if the prefix is not found."""
@@ -2607,6 +2626,43 @@ class QuantKeyScheme:
         layer.register_parameter(name, p)
 
 
+# Relative spread of the shards' weight_scale_2 tolerated in one fused NVFP4 GEMM.
+NVFP4_GLOBAL_SCALE_RTOL = 1e-6
+
+
+def check_shared_nvfp4_weight_global_scale(
+    layer: torch.nn.Module, weight_global_scale: torch.Tensor
+) -> None:
+    """A fused NVFP4 GEMM applies one global weight scale, the max over its shards.
+    A shard quantized with a smaller global scale then runs with its weights
+    scaled up by max / its own scale, so exporters must share the amax (and so
+    weight_scale_2) across the shards of a fused layer. Existing fused checkpoints
+    keep loading with a warning; layers that set
+    `requires_shared_weight_global_scale` (the Mamba2 in_proj format groups, which
+    have no such checkpoints) reject the mismatch."""
+    scales = layer.weight_scale_2.float()
+    spread = ((weight_global_scale - scales.min()) / weight_global_scale).item()
+    if not spread > NVFP4_GLOBAL_SCALE_RTOL:
+        return
+    name = getattr(layer, "prefix", "") or type(layer).__name__
+    message = (
+        f"NVFP4 layer {name!r} fuses shards whose global weight scales "
+        f"(weight_scale_2) differ by up to {spread:.2%}. The fused GEMM uses their "
+        "max, which scales up the weights of the other shards. Export the shards "
+        "of a fused layer with a shared amax."
+    )
+    if getattr(layer, "requires_shared_weight_global_scale", False):
+        raise ValueError(message)
+    # warning_once dedupes by text, so keep the per-layer details at debug level.
+    logger.warning_once(
+        "NVFP4 fused layers have shards with different global weight scales "
+        "(weight_scale_2). The fused GEMM uses their max, which scales up the "
+        "weights of the other shards. Export the shards of a fused layer with a "
+        "shared amax."
+    )
+    logger.debug(message)
+
+
 class KNvfp4Static(QuantKeyScheme):
     """NVFP4 weight scheme (W4A4 and W4A16 share it). Weight-role only today."""
 
@@ -2630,7 +2686,8 @@ class KNvfp4Static(QuantKeyScheme):
             input_dim=1,
             output_dim=0,
         )
-        # Per-tensor global weight scale.
+        # Per-tensor global weight scale. Dummy loads use one positive value, as
+        # a real fused checkpoint does, so the shared-scale check below passes.
         self.register_params(
             layer,
             "weight_scale_2",
@@ -2639,6 +2696,7 @@ class KNvfp4Static(QuantKeyScheme):
             PerTensorScaleParameter,
             wl,
         )
+        set_weight_attrs(layer.weight_scale_2, {"dummy_weight_value": 1e-3})
         # Per-block (group_size) weight scale. Initialized to NaN (rather than
         # left as torch.empty garbage) so an unloaded scale is unambiguously
         # detectable in process() below, matching the sentinel pattern in #45320.
@@ -2674,15 +2732,9 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
-        if torch.unique(layer.weight_scale_2).numel() != 1:
-            logger.warning_once(
-                "In NVFP4 linear, the global weight scale differs across "
-                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
-                "likely reduce accuracy. Consider a checkpoint with the same "
-                "global NVFP4 scale for fused weights."
-            )
         # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
         weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
+        check_shared_nvfp4_weight_global_scale(layer, weight_global_scale)
         replace_parameter(layer, "weight_global_scale", weight_global_scale)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")
