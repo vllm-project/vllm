@@ -3354,16 +3354,25 @@ const RENDER_EOS_TOKEN_ID: u32 = 0xF010;
 struct FakeRenderBackend {
     tool_call_parser: ParserSelection,
     reasoning_parser: ParserSelection,
+    sampling_hints: SamplingHints,
+    bos_token: bool,
 }
 
 impl TextBackend for FakeRenderBackend {
     fn tokenizer(&self) -> DynTokenizer {
-        Arc::new(
-            TestTokenizer::new()
-                .with_regular_token("<think>", 0xF001)
-                .with_regular_token("</think>", 0xF002)
-                .with_special_token("<|im_end|>", RENDER_EOS_TOKEN_ID),
-        )
+        let tokenizer = TestTokenizer::new()
+            .with_regular_token("<think>", 0xF001)
+            .with_regular_token("</think>", 0xF002)
+            .with_special_token("<|im_end|>", RENDER_EOS_TOKEN_ID);
+        Arc::new(if self.bos_token {
+            tokenizer.with_bos_token("<bos>", 0xF003)
+        } else {
+            tokenizer
+        })
+    }
+
+    fn sampling_hints(&self) -> vllm_text::Result<SamplingHints> {
+        Ok(self.sampling_hints.clone())
     }
 
     fn model_id(&self) -> &str {
@@ -3567,6 +3576,7 @@ async fn render_chat_echoes_structured_output_without_parsers() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
     let chat = pb::ChatRequest {
         tools: Vec::new(),
@@ -3978,6 +3988,7 @@ async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
 
     let status = service
@@ -3994,11 +4005,23 @@ async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
 async fn render_raw<S: crate::render::RenderContext>(
     service: &RenderServiceImpl<S>,
     request: pb::RenderRequest,
-) -> Result<pb::RenderResponse, tonic::Status> {
-    service
-        .render(tonic::Request::new(request))
-        .await
-        .map(tonic::Response::into_inner)
+) -> Result<pb::GenerateRequest, tonic::Status> {
+    let response = service.render(tonic::Request::new(request)).await?.into_inner();
+    Ok(response.generate_request.expect("generate_request"))
+}
+
+fn prompt_token_ids(request: &pb::GenerateRequest) -> Vec<u32> {
+    let Some(pb::generate_request::Prompt::TokenIds(token_ids)) = &request.prompt else {
+        panic!("expected token_ids: {:?}", request.prompt);
+    };
+    token_ids.ids.clone()
+}
+
+fn structured_output(request: &pb::GenerateRequest) -> Option<pb::StructuredOutput> {
+    request
+        .decoding
+        .as_ref()
+        .and_then(|decoding| decoding.structured_output.clone())
 }
 
 #[tokio::test]
@@ -4016,15 +4039,271 @@ async fn render_raw_chat_returns_rendered_prompt_token_ids_and_reasoning_gate() 
     let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
 
     assert_eq!(
-        rendered.prompt_token_ids,
+        prompt_token_ids(&rendered),
         render_token_ids("user: Weather in Paris?\nassistant:")
     );
-    assert_eq!(rendered.structured_output, None);
+    assert_eq!(structured_output(&rendered), None);
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
         gate_chat_template_kwargs(gate),
         serde_json::json!({"enable_thinking": true})
     );
+}
+
+/// Completions tokenize plain text, including BOS and truncation, without a
+/// chat template. Compare the complete token IDs with the HTTP render route.
+#[tokio::test]
+async fn render_raw_completion_matches_http_prompt_rendering() {
+    for (fields, expected) in [
+        (
+            serde_json::json!({}),
+            vec![0xF003, 97, 98, 99, 100, 101, 102],
+        ),
+        (
+            serde_json::json!({"add_special_tokens": false}),
+            vec![97, 98, 99, 100, 101, 102],
+        ),
+        (
+            serde_json::json!({"truncate_prompt_tokens": 4}),
+            vec![99, 100, 101, 102],
+        ),
+        (
+            serde_json::json!({"truncate_prompt_tokens": 4, "truncation_side": "right"}),
+            vec![0xF003, 97, 98, 99],
+        ),
+        (serde_json::json!({"prompt": ""}), vec![0xF003]),
+    ] {
+        let state = Arc::new(render_state_with(FakeRenderBackend {
+            bos_token: true,
+            ..Default::default()
+        }));
+        let mut body = serde_json::json!({"model": "render-model", "prompt": "abcdef"});
+        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let body = serde_json::to_vec(&body).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(crate::render::serve_render_grpc(
+            state.clone(),
+            MaybeTlsListener::plain(Listener::Tcp(listener)),
+            shutdown.clone(),
+        ));
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = pb::render_client::RenderClient::new(channel);
+        let rendered = client
+            .render(pb::RenderRequest {
+                api: pb::Api::Completions as i32,
+                body: body.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("render completion over gRPC")
+            .into_inner()
+            .generate_request
+            .unwrap();
+        shutdown.cancel();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server drains")
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompt_token_ids(&rendered), expected);
+        assert!(rendered.media.is_empty());
+        assert!(rendered.engine_reasoning_gate.is_none());
+
+        let response = crate::routes::render::build_router(state)
+            .oneshot(
+                axum::http::Request::post("/v1/completions/render")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let http: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(http[0]["token_ids"], serde_json::json!(expected));
+    }
+}
+
+/// Round-trip the renderer's message through the worker and compare the
+/// engine sampling parameters and decode options with the HTTP completion path.
+#[tokio::test]
+async fn render_raw_completion_preserves_generation_settings() {
+    for fields in [
+        serde_json::json!({}),
+        serde_json::json!({
+            "n": 2, "temperature": 0.0, "top_p": 0.9, "top_k": -1,
+            "min_p": 0.05, "seed": 7, "max_tokens": 64, "min_tokens": 2,
+            "presence_penalty": 0.5, "frequency_penalty": 0.25, "repetition_penalty": 1.1,
+            "logit_bias": {"3": 1.5}, "allowed_token_ids": [1, 2, 3], "bad_words": ["Paris"],
+            "stop": ["END"], "include_stop_str_in_output": true, "stop_token_ids": [5],
+            "ignore_eos": true, "skip_special_tokens": false, "logprobs": 3,
+            "prompt_logprobs": 2, "watermarking": false, "priority": 2,
+            "cache_salt": "tenant-a", "session_id": "session-a",
+            "kv_transfer_params": {"do_remote_decode": true},
+            "response_format": {"type": "json_object"}
+        }),
+    ] {
+        let state = Arc::new(render_state_with(FakeRenderBackend {
+            sampling_hints: SamplingHints {
+                default_temperature: Some(0.6),
+                default_skip_special_tokens: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let mut body = serde_json::json!({"model": "render-model", "prompt": "Weather in Paris?"});
+        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let resolution =
+            crate::render::RenderContext::resolve_model(state.as_ref(), Some("render-model")).await;
+        let expected = crate::routes::openai::lower_completion_request(
+            serde_json::from_value(body.clone()).unwrap(),
+            &resolution,
+            crate::utils::resolve_request_context(&axum::http::HeaderMap::new(), "cmpl-", None)
+                .unwrap(),
+            state.as_ref(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let expected = state.text.prepare(expected).unwrap();
+        let mut rendered = render_raw(
+            &RenderServiceImpl::new(state.clone()),
+            pb::RenderRequest {
+                api: pb::Api::Completions as i32,
+                body: serde_json::to_vec(&body).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render completion");
+        if fields.as_object().unwrap().is_empty() {
+            assert!(rendered.temperature.is_none());
+            assert!(
+                rendered
+                    .response
+                    .as_ref()
+                    .is_none_or(|options| options.skip_special_tokens.is_none())
+            );
+            assert_eq!(rendered.stopping.as_ref().unwrap().max_new_tokens, 16);
+        } else {
+            assert_eq!(rendered.sampling.as_ref().unwrap().num_sequences, 2);
+            // The gateway fans out n; Inference.Generate currently accepts one sequence.
+            rendered.sampling.as_mut().unwrap().num_sequences = 0;
+        }
+        let actual =
+            super::convert::to_text_request(rendered, false, &state.served_model_names).unwrap();
+        let actual = state.text.prepare(actual).unwrap();
+        assert_eq!(
+            actual.generate_request.sampling_params,
+            expected.generate_request.sampling_params
+        );
+        assert_eq!(
+            actual.text_request.decode_options,
+            expected.text_request.decode_options
+        );
+        assert_eq!(
+            actual.generate_request.priority,
+            expected.generate_request.priority
+        );
+        assert_eq!(
+            actual.generate_request.cache_salt,
+            expected.generate_request.cache_salt
+        );
+        assert_eq!(
+            actual.generate_request.session_id,
+            expected.generate_request.session_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn render_raw_completion_rejects_invalid_or_unrepresentable_requests() {
+    for (fields, code, message) in [
+        (
+            serde_json::json!({"prompt": [1, 2]}),
+            tonic::Code::InvalidArgument,
+            "prompt",
+        ),
+        (
+            serde_json::json!({"prompt": ["one", "two"]}),
+            tonic::Code::InvalidArgument,
+            "prompt",
+        ),
+        (
+            serde_json::json!({"prompt": null}),
+            tonic::Code::InvalidArgument,
+            "prompt",
+        ),
+        (
+            serde_json::json!({"prompt": "", "add_special_tokens": false}),
+            tonic::Code::InvalidArgument,
+            "token",
+        ),
+        (
+            serde_json::json!({"max_tokens": 1025}),
+            tonic::Code::InvalidArgument,
+            "max_tokens",
+        ),
+        (
+            serde_json::json!({"temperature": -1}),
+            tonic::Code::InvalidArgument,
+            "temperature",
+        ),
+        (
+            serde_json::json!({"stop": [""]}),
+            tonic::Code::InvalidArgument,
+            "stop",
+        ),
+        (
+            serde_json::json!({"repetition_detection": {"max_pattern_size": 4, "min_count": 2}}),
+            tonic::Code::InvalidArgument,
+            "repetition_detection",
+        ),
+        (
+            serde_json::json!({"vllm_xargs": {"custom": 1}}),
+            tonic::Code::InvalidArgument,
+            "vllm_xargs",
+        ),
+        (
+            serde_json::json!({"model": "unknown"}),
+            tonic::Code::NotFound,
+            "model",
+        ),
+    ] {
+        let mut body = serde_json::json!({"model": "render-model", "prompt": "hello"});
+        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let status = render_raw(
+            &render_service(),
+            pb::RenderRequest {
+                api: pb::Api::Completions as i32,
+                body: serde_json::to_vec(&body).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("invalid completion");
+        assert_eq!(status.code(), code, "{fields}: {status:?}");
+        assert!(status.message().contains(message), "{fields}: {status:?}");
+    }
+    let status = render_raw(
+        &render_service(),
+        pb::RenderRequest {
+            api: pb::Api::Completions as i32,
+            body: b"{invalid".to_vec(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
 /// Exercise the actual HTTP route, including JSON validation and lowering.
@@ -4076,12 +4355,12 @@ async fn render_raw_chat_parity_with_http_render_route() {
             .iter()
             .map(|id| id.as_u64().expect("token id u64") as u32)
             .collect();
-        assert_eq!(raw.prompt_token_ids, http_token_ids);
-        let structured_output: Option<StructuredOutputsParams> =
+        assert_eq!(prompt_token_ids(&raw), http_token_ids);
+        let http_structured_output: Option<StructuredOutputsParams> =
             serde_json::from_value(http["sampling_params"]["structured_outputs"].clone()).unwrap();
         assert_eq!(
-            raw.structured_output,
-            structured_output.as_ref().map(super::convert::structured_output_to_proto)
+            structured_output(&raw),
+            http_structured_output.as_ref().map(super::convert::structured_output_to_proto)
         );
         let gate = raw.engine_reasoning_gate.expect("reasoning gate");
         assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());
@@ -4144,11 +4423,6 @@ async fn render_raw_chat_rejects_unsupported_api() {
             pb::Api::Unspecified as i32,
             tonic::Code::InvalidArgument,
             "api is required",
-        ),
-        (
-            pb::Api::Completions as i32,
-            tonic::Code::Unimplemented,
-            "api `API_COMPLETIONS` is not supported",
         ),
         (
             pb::Api::AnthropicMessages as i32,
@@ -4222,27 +4496,235 @@ async fn render_raw_chat_enforces_validation_parity() {
 }
 
 #[tokio::test]
-async fn render_raw_chat_accepts_lora_adapter_model() {
+async fn render_raw_accepts_lora_adapter_model() {
     let service = RenderServiceImpl::new(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
         ..render_state()
     }));
+    for (api, body, prompt) in [
+        (
+            pb::Api::Chat,
+            serde_json::json!({
+                "model": "adapter-a",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "chat_template_kwargs": {"enable_thinking": true}
+            }),
+            "user: Weather in Paris?\nassistant:",
+        ),
+        (
+            pb::Api::Completions,
+            serde_json::json!({
+                "model": "adapter-a", "prompt": "Weather in Paris?"
+            }),
+            "Weather in Paris?",
+        ),
+    ] {
+        let rendered = render_raw(
+            &service,
+            pb::RenderRequest {
+                api: api as i32,
+                body: serde_json::to_vec(&body).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render raw request with lora");
+        assert_eq!(prompt_token_ids(&rendered), render_token_ids(prompt));
+        assert_eq!(rendered.lora_name, "adapter-a");
+        assert_eq!(rendered.model, "");
+    }
+}
+
+/// The returned `GenerateRequest` gives the engine the sampling params of the
+/// chat route, and the worker its decode options.
+#[tokio::test]
+async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
+    for selection in [
+        serde_json::json!({
+            "logprobs": true,
+            "top_logprobs": 3,
+            "kv_transfer_params": {"do_remote_decode": true}
+        }),
+        serde_json::json!({
+            "logprobs": true,
+            "logprob_token_ids": [1, 2],
+            "prompt_logprobs": 2,
+            "ec_transfer_params": {"do_remote_encode": true}
+        }),
+    ] {
+        let state = Arc::new(render_state());
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "n": 2,
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "top_k": 40,
+            "min_p": 0.05,
+            "seed": 7,
+            "max_completion_tokens": 64,
+            "min_tokens": 2,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25,
+            "repetition_penalty": 1.1,
+            "logit_bias": {"3": 1.5},
+            "allowed_token_ids": [1, 2, 3],
+            "bad_words": ["Paris"],
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "stop_token_ids": [5],
+            "ignore_eos": true,
+            "skip_special_tokens": false,
+            "thinking_token_budget": 16,
+            "watermarking": false,
+            "priority": 2,
+            "cache_salt": "tenant-a",
+            "session_id": "session-a"
+        });
+        body.as_object_mut().unwrap().extend(selection.as_object().unwrap().clone());
+        let body = serde_json::to_vec(&body).unwrap();
+
+        let chat_request = crate::routes::render::lower_chat_render_request(
+            state.as_ref(),
+            serde_json::from_slice(&body).unwrap(),
+            &axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("lower chat request")
+        .chat_request;
+        let text_request = (state.chat)
+            .prepare(chat_request, std::num::NonZeroU32::MIN, &state.text)
+            .await
+            .expect("prepare chat request")
+            .text_request;
+        let expected = state.text.prepare(text_request).expect("prepare text request");
+
+        let mut generate_request = render_raw(
+            &RenderServiceImpl::new(state.clone()),
+            pb::RenderRequest {
+                api: pb::Api::Chat as i32,
+                body,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render raw chat");
+        let sampling = generate_request.sampling.as_mut().expect("sampling");
+        assert_eq!(sampling.num_sequences, 2);
+        // Inference.Generate does not fan out `n` yet.
+        sampling.num_sequences = 0;
+        let text_request =
+            super::convert::to_text_request(generate_request, false, &state.served_model_names)
+                .expect("generate request");
+        let actual = state.text.prepare(text_request).expect("prepare generate request");
+
+        assert_eq!(
+            actual.generate_request.sampling_params,
+            expected.generate_request.sampling_params
+        );
+        assert_eq!(
+            actual.text_request.decode_options,
+            expected.text_request.decode_options
+        );
+        assert_eq!(actual.generate_request.priority, 2);
+        assert_eq!(
+            actual.generate_request.cache_salt.as_deref(),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            actual.generate_request.session_id.as_deref(),
+            Some("session-a")
+        );
+    }
+}
+
+/// The worker resolves a setting the body omits from its own model defaults,
+/// which can differ from the defaults of the render side.
+#[tokio::test]
+async fn render_raw_chat_leaves_omitted_generation_settings_unset() {
+    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
+        sampling_hints: SamplingHints {
+            default_temperature: Some(0.6),
+            default_skip_special_tokens: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    })));
     let body = serde_json::json!({
-        "model": "adapter-a",
-        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-        "chat_template_kwargs": {"enable_thinking": true}
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}]
     });
     let request = pb::RenderRequest {
         api: pb::Api::Chat as i32,
         body: serde_json::to_vec(&body).unwrap(),
         ..Default::default()
     };
-    let rendered = render_raw(&service, request).await.expect("render raw chat lora");
+    let rendered = render_raw(&service, request).await.expect("render raw chat");
 
     assert_eq!(
-        rendered.prompt_token_ids,
-        render_token_ids("user: Weather in Paris?\nassistant:")
+        rendered,
+        pb::GenerateRequest {
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: render_token_ids("user: Weather in Paris?\nassistant:"),
+            })),
+            ..Default::default()
+        }
     );
+}
+
+/// The OpenAI routes read `vllm_xargs.session_id` as the session ID, so it is
+/// not an unknown `vllm_xargs` key.
+#[tokio::test]
+async fn render_raw_reads_the_session_id_from_vllm_xargs() {
+    for api in [pb::Api::Chat, pb::Api::Completions] {
+        let body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "prompt": "Weather in Paris?",
+            "vllm_xargs": {"session_id": "session-a"}
+        });
+        let rendered = render_raw(
+            &render_service(),
+            pb::RenderRequest {
+                api: api as i32,
+                body: serde_json::to_vec(&body).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render raw request");
+        assert_eq!(rendered.session_id.as_deref(), Some("session-a"));
+    }
+}
+
+/// A setting that `GenerateRequest` cannot carry fails instead of being
+/// dropped.
+#[tokio::test]
+async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
+    for (field, value) in [
+        (
+            "repetition_detection",
+            serde_json::json!({"max_pattern_size": 4, "min_count": 2}),
+        ),
+        ("vllm_xargs", serde_json::json!({"custom": 1})),
+        ("stream_interval", serde_json::json!(4)),
+        ("routed_experts_prompt_start", serde_json::json!(1)),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}]
+        });
+        body[field] = value;
+        let request = pb::RenderRequest {
+            api: pb::Api::Chat as i32,
+            body: serde_json::to_vec(&body).unwrap(),
+            ..Default::default()
+        };
+        let status = render_raw(&render_service(), request).await.expect_err(field);
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(status.message().contains(field), "{status:?}");
+    }
 }
 
 #[tokio::test]
@@ -4269,11 +4751,11 @@ async fn render_raw_chat_returns_parser_grammar_for_required_tool_choice() {
 
     let Some(pb::StructuredOutput {
         kind: Some(pb::structured_output::Kind::StructuralTag(structural_tag)),
-    }) = rendered.structured_output
+    }) = structured_output(&rendered)
     else {
         panic!(
             "expected a structural tag: {:?}",
-            rendered.structured_output
+            structured_output(&rendered)
         );
     };
     assert!(structural_tag.contains("get_weather"), "{structural_tag}");
@@ -4318,7 +4800,7 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
         assert_eq!(features.kwargs.is_some(), includes_kwargs, "{mode:?}");
         assert!(features.mm_hash.is_some());
         let identity = (
-            rendered.prompt_token_ids.clone(),
+            prompt_token_ids(&rendered),
             features.mm_hash.clone(),
             features.offset,
             features.length,
@@ -4332,12 +4814,17 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
 }
 
 #[tokio::test]
-async fn render_raw_chat_rejects_unknown_mm_payload() {
-    for mm_payload in [3, 999] {
+async fn render_raw_rejects_unknown_mm_payload() {
+    for (api, mm_payload) in [
+        (pb::Api::Chat, 3),
+        (pb::Api::Chat, 999),
+        (pb::Api::Completions, 3),
+        (pb::Api::Completions, 999),
+    ] {
         let status = render_raw(
             &render_service(),
             pb::RenderRequest {
-                api: pb::Api::Chat as i32,
+                api: api as i32,
                 body: br#"{"messages":[{"role":"user","content":"Hi"}]}"#.to_vec(),
                 mm_payload,
             },

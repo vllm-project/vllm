@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! gRPC `Render` service: engine-free chat rendering, the gRPC
+//! gRPC `Render` service: engine-free chat and completion rendering, the gRPC
 //! counterpart of the HTTP render API.
 
 use std::collections::BTreeMap;
@@ -22,7 +22,9 @@ use vllm_chat::{
     SamplingParams,
 };
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_text::{PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide};
+use vllm_text::{
+    Prompt, PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide,
+};
 
 use super::convert;
 use super::inference::{chat_error_to_status, text_error_to_status};
@@ -32,8 +34,11 @@ use super::pb::engine_reasoning_gate::ChatTemplateKwargsEncoding;
 use super::pb::render_server::{Render, RenderServer};
 use crate::error::ApiError;
 use crate::render::RenderContext;
-use crate::routes::openai::ChatCompletionRequest;
-use crate::routes::render::{LoweredChatRender, lower_chat_render_request};
+use crate::routes::openai::{ChatCompletionRequest, CompletionPrompt, CompletionRequest};
+use crate::routes::render::{
+    LoweredChatRender, LoweredCompletionRender, lower_chat_render_request,
+    lower_completion_render_request,
+};
 
 pub(crate) type RenderGrpcService<S> = RenderServer<RenderServiceImpl<S>>;
 
@@ -99,7 +104,7 @@ async fn render(
 ) -> Result<pb::RenderResponse, Status> {
     let api = enum_from_proto::<pb::Api>(request.api, "api")?;
     match api {
-        pb::Api::Chat => {}
+        pb::Api::Chat | pb::Api::Completions => {}
         pb::Api::Unspecified => return Err(Status::invalid_argument("api is required")),
         other => {
             return Err(Status::unimplemented(format!(
@@ -115,29 +120,122 @@ async fn render(
             pb::MmPayload::None => true,
         };
 
+    let generate_request = if api == pb::Api::Completions {
+        render_completion_body(state, &request.body).await?
+    } else {
+        render_chat_body(state, &request.body, omit_media_kwargs).await?
+    };
+    Ok(pb::RenderResponse {
+        generate_request: Some(generate_request),
+    })
+}
+
+async fn render_chat_body(
+    state: &impl RenderContext,
+    body: &[u8],
+    omit_media_kwargs: bool,
+) -> Result<pb::GenerateRequest, Status> {
     // Parse exactly as the HTTP extractor does, so a body gets the same result
     // and error on both protocols.
-    let Json(body) = Json::<ChatCompletionRequest>::from_bytes(&request.body)
+    let Json(body) = Json::<ChatCompletionRequest>::from_bytes(body)
         .map_err(|rejection| api_error_to_status(rejection.into()))?;
+    let n = body.n;
 
-    let LoweredChatRender { chat_request, .. } =
-        lower_chat_render_request(state, body, &HeaderMap::new())
-            .await
-            .map_err(api_error_to_status)?;
+    let LoweredChatRender {
+        chat_request,
+        lora_name,
+        ..
+    } = lower_chat_render_request(state, body, &HeaderMap::new())
+        .await
+        .map_err(api_error_to_status)?;
 
     let RenderedChat {
         prompt_token_ids,
-        structured_output,
+        // Carried in `generation.decoding`.
+        structured_output: _,
         engine_reasoning_gate,
         media,
+        generation,
     } = prepare_and_render_chat(state, chat_request, None, omit_media_kwargs).await?;
-
-    Ok(pb::RenderResponse {
-        prompt_token_ids,
-        structured_output,
+    let mut generate_request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: prompt_token_ids,
+        })),
         engine_reasoning_gate,
         media,
-    })
+        lora_name: lora_name.unwrap_or_default(),
+        ..generation
+    };
+    if let Some(n) = n {
+        generate_request.sampling.get_or_insert_default().num_sequences = n;
+    }
+
+    Ok(generate_request)
+}
+
+async fn render_completion_body(
+    state: &impl RenderContext,
+    body: &[u8],
+) -> Result<pb::GenerateRequest, Status> {
+    let Json(body) = Json::<CompletionRequest>::from_bytes(body)
+        .map_err(|rejection| api_error_to_status(rejection.into()))?;
+    // RenderResponse carries one GenerateRequest. Token-ID inputs already
+    // bypass rendering; batched prompts require a separate response contract.
+    if !matches!(
+        &body.prompt,
+        Some(CompletionPrompt::Single(Prompt::Text(_)))
+    ) {
+        return Err(Status::invalid_argument(
+            "API_COMPLETIONS requires a single string prompt",
+        ));
+    }
+    let n = body.n;
+    let LoweredCompletionRender {
+        text_requests,
+        lora_name,
+        ..
+    } = lower_completion_render_request(state, body, &HeaderMap::new())
+        .await
+        .map_err(api_error_to_status)?;
+    let text_request = text_requests
+        .into_iter()
+        .exactly_one()
+        .map_err(|_| Status::internal("expected one lowered completion prompt"))?;
+    let skip_special_tokens = text_request.decode_options.skip_special_tokens;
+    let prepared = state.text_processor().prepare(text_request).map_err(text_error_to_status)?;
+    if prepared.generate_request.prompt_token_ids.is_empty() {
+        return Err(Status::invalid_argument(
+            "token_ids must contain at least one token ID.",
+        ));
+    }
+    let text_request = prepared.text_request;
+    let structured_output = text_request
+        .sampling_params
+        .structured_outputs
+        .as_ref()
+        .map(convert::structured_output_to_proto);
+    let mut generate_request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: prepared.generate_request.prompt_token_ids,
+        })),
+        priority: text_request.priority,
+        session_id: text_request.session_id,
+        lora_name: lora_name.unwrap_or_default(),
+        ..convert::generation_to_proto(
+            text_request.sampling_params,
+            TextDecodeOptions {
+                skip_special_tokens,
+                ..text_request.decode_options
+            },
+            text_request.cache_salt,
+            prepared.generate_request.sampling_params.bad_words_token_ids,
+            structured_output,
+        )?
+    };
+    if let Some(n) = n {
+        generate_request.sampling.get_or_insert_default().num_sequences = n;
+    }
+    Ok(generate_request)
 }
 
 async fn render_chat(
@@ -154,6 +252,7 @@ async fn render_chat(
         structured_output,
         engine_reasoning_gate,
         media,
+        generation: _,
     } = prepare_and_render_chat(
         state,
         chat_request,
@@ -175,6 +274,9 @@ struct RenderedChat {
     structured_output: Option<pb::StructuredOutput>,
     engine_reasoning_gate: Option<pb::EngineReasoningGate>,
     media: Vec<pb::MediaItem>,
+    /// The request's generation settings, in the `GenerateRequest` fields that
+    /// carry them.
+    generation: pb::GenerateRequest,
 }
 
 async fn prepare_and_render_chat(
@@ -191,13 +293,16 @@ async fn prepare_and_render_chat(
         .await
         .map_err(chat_error_to_status)?
         .text_request;
+    // Preparing resolves an unset value from this side's generation config;
+    // the worker resolves it from its own.
+    let skip_special_tokens = text_request.decode_options.skip_special_tokens;
     let prepared = state.text_processor().prepare(text_request).map_err(text_error_to_status)?;
     if prepared.generate_request.prompt_token_ids.is_empty() {
         return Err(Status::invalid_argument(
             "token_ids must contain at least one token ID.",
         ));
     }
-    let text_request = prepared.text_request;
+    let mut text_request = prepared.text_request;
     let media: Vec<pb::MediaItem> = (prepared.generate_request.mm_features.into_iter().flatten())
         .map(|feature| media::feature_to_proto(feature, !omit_media_kwargs))
         .try_collect()?;
@@ -215,7 +320,7 @@ async fn prepare_and_render_chat(
 
     // A parser-built output grammar replaces the request's constraint. Echo an
     // unchanged constraint as sent, so a JSON schema keeps its exact text.
-    let structured_output = match text_request.sampling_params.structured_outputs {
+    let structured_output = match text_request.sampling_params.structured_outputs.take() {
         Some(params) if Some(&params) != structured_outputs.as_ref() => {
             Some(convert::structured_output_to_proto(&params))
         }
@@ -238,12 +343,27 @@ async fn prepare_and_render_chat(
             )
         }),
     });
+    let generation = pb::GenerateRequest {
+        priority: text_request.priority,
+        session_id: text_request.session_id,
+        ..convert::generation_to_proto(
+            text_request.sampling_params,
+            TextDecodeOptions {
+                skip_special_tokens,
+                ..text_request.decode_options
+            },
+            text_request.cache_salt,
+            prepared.generate_request.sampling_params.bad_words_token_ids,
+            structured_output.clone(),
+        )?
+    };
 
     Ok(RenderedChat {
         prompt_token_ids: prepared.generate_request.prompt_token_ids,
         structured_output,
         engine_reasoning_gate,
         media,
+        generation,
     })
 }
 

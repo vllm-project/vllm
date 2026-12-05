@@ -220,13 +220,19 @@ curl http://127.0.0.1:8000/v1/chat/completions/render \
 
 Pass `--grpc-port` to also serve the `vllm.Render` gRPC service on `--host`.
 `Render.RenderChat` accepts a typed chat request; `Render.Render` accepts a raw
-JSON body with `API_CHAT`. The raw RPC's `mm_payload` enum alone controls media
+JSON body with `API_CHAT` or `API_COMPLETIONS`. Completions accept a single string
+`prompt`, tokenize it without a chat template, and honor `add_special_tokens`
+and prompt truncation. Batched and token-array prompts are not supported by this
+RPC. An omitted Completions `max_tokens` defaults to 16, as on HTTP.
+The raw RPC's `mm_payload` enum alone controls media
 output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
 `MM_PAYLOAD_NONE` retains hashes and placeholder ranges only. JSON
 `mm_payload` and `return_mm_kwargs` do not select the gRPC output mode.
 
-The response includes prompt token IDs, the structured-output constraint,
-reasoning gate, and preprocessed media.
+`Render.Render` returns the `GenerateRequest` to send to `Inference.Generate`:
+prompt token IDs, the structured-output constraint, reasoning gate,
+preprocessed media, and the sampling and stopping settings of the body.
+`Render.RenderChat` returns the first four as separate fields.
 See [the renderer documentation](../docs/serving/online_serving/renderer.md#rust-raw-json-grpc-rendering)
 and [`render.proto`](proto/render.proto) for the contract.
 

@@ -28,7 +28,7 @@ use vllm_text::{
 };
 
 use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request};
-pub(crate) use self::types::CompletionRequest;
+pub(crate) use self::types::{CompletionPrompt, CompletionRequest};
 use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
     prompt_logprobs_to_maps, text_end_offset, text_len,
