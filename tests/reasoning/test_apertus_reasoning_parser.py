@@ -14,13 +14,10 @@ from vllm.parser import ParserManager
 from vllm.reasoning.apertus_reasoning_parser import (
     INNER_PREFIX,
     INNER_SUFFIX,
-    THINKING_END,
-    THINKING_START,
     ApertusReasoningParser,
 )
 
 INNER = (INNER_PREFIX, INNER_SUFFIX)
-THINK = (THINKING_START, THINKING_END)
 ASSISTANT_START = "<|assistant_start|>"
 TOOLS_START, TOOLS_END = "<|tools_prefix|>", "<|tools_suffix|>"
 TOOL_PAYLOAD = '[{"get_weather": {"city": "Bern"}}]'
@@ -37,21 +34,16 @@ def make_tokenizer(markers: tuple[str, ...]) -> TokenizersBackend:
 
 @pytest.fixture
 def apertus_tokenizer() -> TokenizersBackend:
-    return make_tokenizer(INNER + THINK)
+    return make_tokenizer(INNER)
 
 
-@pytest.mark.parametrize(
-    "active, inactive, streaming",
-    [
-        pytest.param(INNER, THINK, True, id="inner-stream"),
-        pytest.param(THINK, INNER, False, id="think-full"),
-    ],
-)
-def test_emitted_delimiters(active, inactive, streaming):
-    tokenizer = make_tokenizer(active + inactive)
+@pytest.mark.parametrize("streaming", [True, False])
+def test_think_tags_do_not_delimit_reasoning(streaming):
+    # `<think>` gets the lower ids here, as in the Apertus 1 base vocabulary.
+    tokenizer = make_tokenizer(("<think>", "</think>", *INNER))
     parser = ApertusReasoningParser(tokenizer)
-    answer = f"{inactive[0]}Answer{inactive[1]}"
-    output = [active[0], "Thought", active[1], answer]
+    answer = "<think>Answer</think>"
+    output = [INNER_PREFIX, "Thought", INNER_SUFFIX, answer]
 
     assert run_reasoning_extraction(parser, output, streaming=streaming) == (
         "Thought",
@@ -64,7 +56,7 @@ def test_emitted_delimiters(active, inactive, streaming):
     completed_reasoning_ids = tokenizer.encode("".join(output[:3]))
     if streaming:
         assert parser.is_reasoning_end_streaming(
-            completed_reasoning_ids, tokenizer.encode(active[1])
+            completed_reasoning_ids, tokenizer.encode(INNER_SUFFIX)
         )
     else:
         assert parser.is_reasoning_end(completed_reasoning_ids)
@@ -218,3 +210,74 @@ def test_streaming_answer_after_tool_result(apertus_tokenizer, prompt):
             content.append(delta.content)
 
     assert "".join(content) == "It is sunny"
+
+
+@pytest.mark.parametrize(
+    "chat_template_kwargs, prompt, expected",
+    [
+        pytest.param({"enable_thinking": False}, ASSISTANT_START, True, id="off"),
+        pytest.param({}, ASSISTANT_START, True, id="template-default"),
+        pytest.param(
+            {"enable_thinking": False},
+            ASSISTANT_START + INNER[0],
+            False,
+            id="off-prompt-open",
+        ),
+        pytest.param({"enable_thinking": True}, ASSISTANT_START, False, id="on"),
+        pytest.param(None, ASSISTANT_START, False, id="unknown"),
+    ],
+)
+def test_thinking_off_ends_reasoning_at_turn_boundary(
+    apertus_tokenizer, chat_template_kwargs, prompt, expected
+):
+    """Structured output applies from the first token when thinking is off."""
+    kwargs = {}
+    if chat_template_kwargs is not None:
+        kwargs["chat_template_kwargs"] = chat_template_kwargs
+    parser = ApertusReasoningParser(apertus_tokenizer, **kwargs)
+    prompt_ids = apertus_tokenizer.encode(prompt, add_special_tokens=False)
+
+    assert parser.is_reasoning_end(prompt_ids) is expected
+
+
+@pytest.mark.parametrize(
+    "tool_choice, call",
+    [
+        pytest.param(
+            "required",
+            '[{"name": "get_weather", "parameters": {"city": "Bern"}}]',
+            id="required",
+        ),
+        pytest.param(
+            {"type": "function", "function": {"name": "get_weather"}},
+            '{"city": "Bern"}',
+            id="named",
+        ),
+    ],
+)
+def test_forced_tool_call_content_is_json(apertus_tokenizer, tool_choice, call):
+    parser_cls = ParserManager.get_parser(
+        reasoning_parser_name="apertus",
+        tool_parser_name="apertus",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        tool_choice=tool_choice,
+    )
+    parser = parser_cls(apertus_tokenizer, tools=request.tools)
+    output = INNER[0] + "Thought" + TOOLS_START + call
+
+    reasoning, content, tool_calls = parser.parse(
+        output, request, enable_auto_tools=True
+    )
+
+    assert reasoning == "Thought"
+    assert content is None
+    assert tool_calls is not None
+    assert [(c.name, json.loads(c.arguments)) for c in tool_calls] == [
+        ("get_weather", {"city": "Bern"})
+    ]
