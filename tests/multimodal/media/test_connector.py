@@ -19,8 +19,11 @@ import pytest
 import requests
 import torch
 from PIL import Image, ImageChops
+from urllib3.response import HTTPResponse
 
+import vllm.envs as envs
 from vllm.assets.base import VLLM_S3_BUCKET_URL
+from vllm.connections import HTTPConnection, MediaRequestDownloadBudget
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
 from vllm.multimodal.inputs import PlaceholderRange
@@ -70,6 +73,55 @@ async def test_fetch_image_http(image_url: str):
     image_sync = connector.fetch_image(image_url)
     image_async = await connector.fetch_image_async(image_url)
     assert _image_equals(image_sync, image_async)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("follow_redirects", [True, False])
+def test_fetch_image_http_redirect(
+    monkeypatch: pytest.MonkeyPatch, follow_redirects: bool
+) -> None:
+    def image_buffer(color: str) -> BytesIO:
+        buffer = BytesIO()
+        Image.new("RGB", (1, 1), color).save(buffer, "PNG")
+        buffer.seek(0)
+        return buffer
+
+    redirect_url = "https://example.com/redirect"
+    image_url = "https://example.com/image.png"
+    redirect_body = image_buffer("red")
+    image_body = image_buffer("blue")
+    redirect_size = redirect_body.getbuffer().nbytes
+    image_size = image_body.getbuffer().nbytes
+    redirect = HTTPResponse(
+        body=redirect_body,
+        headers={"Location": "/image.png"},
+        status=302,
+        preload_content=False,
+    )
+    final = HTTPResponse(body=image_body, status=200, preload_content=False)
+    responses = {redirect_url: redirect, image_url: final}
+
+    def send(adapter, request, **kwargs):
+        return adapter.build_response(request, responses.pop(request.url))
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setitem(vars(envs), "VLLM_MEDIA_CACHE", "")
+    monkeypatch.setitem(vars(envs), "VLLM_MEDIA_URL_ALLOW_REDIRECTS", follow_redirects)
+    monkeypatch.setitem(vars(envs), "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB", 1)
+    budget = MediaRequestDownloadBudget()
+    connector = MediaConnector(connection=HTTPConnection(), download_budget=budget)
+    image = connector.fetch_image(redirect_url)
+
+    assert redirect.closed
+    if follow_redirects:
+        assert redirect.tell() == 0
+        assert budget.used == image_size
+        assert image.getpixel((0, 0)) == (0, 0, 255)
+    else:
+        assert image_url in responses
+        assert budget.used == redirect_size
+        assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 @pytest.mark.asyncio

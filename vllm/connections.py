@@ -510,20 +510,24 @@ class HTTPConnection:
         extra_headers: Mapping[str, str] | None = None,
         allow_redirects: bool = True,
         deadline: float | None = None,
+        response_hook: Callable[..., None] | None = None,
     ):
         self._validate_http_url(url)
 
         client = self.get_sync_client()
         extra_headers = extra_headers or {}
-        # Requests can consume redirect bodies before returning the response.
-        hooks = None
+        response_hooks: list[Callable[..., None]] = []
         if deadline is not None:
-            hooks = {
-                "response": [
-                    functools.partial(_set_body_read_deadline, deadline=deadline),
-                    *client.hooks.get("response", ()),
-                ]
-            }
+            response_hooks.append(
+                functools.partial(_set_body_read_deadline, deadline=deadline)
+            )
+        if response_hook is not None:
+            response_hooks.append(response_hook)
+        hooks = (
+            {"response": [*response_hooks, *client.hooks.get("response", ())]}
+            if response_hooks
+            else None
+        )
 
         return client.get(
             url,
@@ -565,15 +569,36 @@ class HTTPConnection:
         request_budget: MediaRequestDownloadBudget | None = None,
         deadline: float | None = None,
     ) -> bytes:
+        redirect_body: bytes | None = None
+
+        def handle_redirect(response: requests.Response, **_: Any) -> None:
+            nonlocal redirect_body
+            if not response.is_redirect or not response.headers.get("Location"):
+                return
+
+            # Requests accesses .content when following redirects and when
+            # preparing Response.next. Provide it before either path can read.
+            with response:
+                body = b""
+                if not allow_redirects:
+                    body = _read_response_bytes(
+                        response, max_bytes, request_budget, deadline
+                    )
+                    redirect_body = body
+            response._content = body
+
         with self.get_response(
             url,
             stream=True,
             timeout=timeout,
             allow_redirects=allow_redirects,
             deadline=deadline,
+            response_hook=handle_redirect,
         ) as r:
             r.raise_for_status()
 
+            if redirect_body is not None:
+                return redirect_body
             return _read_response_bytes(r, max_bytes, request_budget, deadline)
 
     @_async_retry

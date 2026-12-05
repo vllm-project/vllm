@@ -7,7 +7,7 @@ import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import aiohttp
 import pytest
@@ -166,6 +166,7 @@ def test_get_bytes_with_limit_streams_instead_of_materializing() -> None:
         timeout=None,
         allow_redirects=True,
         deadline=None,
+        response_hook=ANY,
     )
     assert response.content_accessed is False
     assert response.iterated == 2

@@ -46,6 +46,13 @@ def gzip_image_server() -> Iterator[str]:
 
     class ImageHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            if self.path.endswith("/redirect"):
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "image.png")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Encoding", "gzip")
@@ -136,11 +143,12 @@ def _request_image_embedding(
 
 
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
+@pytest.mark.parametrize("path", ["image.png", "redirect"])
 def test_chat_gzip_image_url_request(
-    server: RemoteOpenAIServer, model_name: str, gzip_image_server: str
+    server: RemoteOpenAIServer, model_name: str, gzip_image_server: str, path: str
 ):
     response = _request_image_embedding(
-        server, model_name, f"{gzip_image_server}/image.png"
+        server, model_name, f"{gzip_image_server}/{path}"
     )
     response.raise_for_status()
 
