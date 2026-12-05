@@ -4,12 +4,11 @@
 use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
-use tool_parser::parsers::Glm4MoeParser as ExternalGlm4MoeParser;
 use vllm_parser::tool::test_utils::{split_by_chars, test_tools};
 use vllm_parser::tool::{Glm45MoeToolParser, Glm47MoeToolParser, Tool, ToolParser};
 
 mod utils;
-use utils::{feed_external_parser, feed_parser, openai_tools, test_tokenizer};
+use utils::{feed_parser, test_tokenizer};
 
 const GLM45_PARSER_NAME: &str = "glm45";
 const GLM47_PARSER_NAME: &str = "glm47";
@@ -84,14 +83,6 @@ fn native_parser(name: &str, tools: &[Tool]) -> Box<dyn ToolParser> {
     .expect("GLM MoE parser should initialize")
 }
 
-fn external_parser(name: &str) -> ExternalGlm4MoeParser {
-    match name {
-        GLM45_PARSER_NAME => ExternalGlm4MoeParser::glm45(),
-        GLM47_PARSER_NAME => ExternalGlm4MoeParser::glm47(),
-        _ => unreachable!("unexpected GLM parser name"),
-    }
-}
-
 fn run_stream_group(
     c: &mut Criterion,
     name: &str,
@@ -103,7 +94,6 @@ fn run_stream_group(
     expected_native_calls_len: usize,
 ) {
     let chunks = split_by_chars(text, chunk_chars);
-    let openai_tools = openai_tools(tools);
 
     let mut group = c.benchmark_group(name);
     group.sample_size(50);
@@ -128,27 +118,6 @@ fn run_stream_group(
                 let result = feed_parser(&mut *parser, black_box(&chunks));
                 debug_assert_eq!(result.0, expected_normal_text);
                 debug_assert_eq!(result.1, expected_native_calls_len);
-                black_box(result);
-            },
-            BatchSize::SmallInput,
-        )
-    });
-
-    group.bench_function("external_reuse_parser", |b| {
-        let mut parser = external_parser(parser_name);
-        b.iter(|| {
-            let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
-            debug_assert_eq!(result.0, expected_normal_text);
-            black_box(result);
-        })
-    });
-
-    group.bench_function("external_create_parser", |b| {
-        b.iter_batched(
-            || external_parser(parser_name),
-            |mut parser| {
-                let result = feed_external_parser(&mut parser, &openai_tools, black_box(&chunks));
-                debug_assert_eq!(result.0, expected_normal_text);
                 black_box(result);
             },
             BatchSize::SmallInput,
