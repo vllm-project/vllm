@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end smoke test of a tiny random-weight Inkling2 model (TP=1)."""
 
+import copy
 import json
 import logging
 from typing import Any
@@ -10,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm import LLM, SamplingParams
+from vllm import LLM, SamplingParams, envs
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.models.inkling2.configs import (
@@ -30,6 +31,20 @@ _HOPPER_OR_BLACKWELL = (
 requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
     reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
+)
+
+
+def _supports_batch_invariance() -> bool:
+    if not current_platform.is_cuda():
+        return False
+    from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
+
+    return supports_batch_invariance()
+
+
+requires_batch_invariance = pytest.mark.skipif(
+    not _supports_batch_invariance(),
+    reason="Inkling2 batch invariance is validated on A100, SM86, SM89, H100, B200",
 )
 
 NUM_LAYERS = 2
@@ -268,6 +283,169 @@ def test_loop_shared_cache_warning(
         if record.levelno == logging.WARNING and record.getMessage().startswith(prefix)
     ]
     assert len(warnings) == int(warns)
+
+
+def _redraw_loop_controllers(model: torch.nn.Module) -> None:
+    """Unit-scale loop message controllers (dummy ones leave every pass
+    alike)."""
+    from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    for module in model.modules():
+        if isinstance(module, Inkling2LoopDecoderLayer):
+            down, gain_forget = module.controller_down, module.controller_gain_forget
+            down.normal_(std=down.shape[-1] ** -0.5, generator=generator)
+            gain_forget.normal_(std=gain_forget.shape[-1] ** -0.5, generator=generator)
+
+
+def _redraw_attention(model: torch.nn.Module) -> None:
+    """Unit-scale attention inputs, projections and query scales, and logits
+    (dummy weights give every key about the same score and every token about
+    the same logit, which hides the order of the softmax over keys)."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    for name, param in model.named_parameters():
+        if name.endswith(("attn_norm.weight", "attn.q_scale", "model.norm.weight")):
+            param.fill_(1.0)
+        elif name.endswith(("attn.qkvr.weight", "lm_head.weight")):
+            param.normal_(std=param.shape[-1] ** -0.5, generator=generator)
+
+
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@requires_batch_invariance
+def test_tiny_looped_model_batch_invariant(
+    tmp_path, monkeypatch, enable_pickle, prefix_caching, tensor_parallel_size
+):
+    """With VLLM_BATCH_INVARIANT=1 a request gets the same tokens and logprob
+    bits alone and next to other requests, through decode-only steps and
+    steps shared with prefill chunks of thousands of tokens (the attention,
+    q/r prologue, AttnRes and GEMM kernels otherwise pick their split or
+    tiling from the batch). With prefix caching, a request whose prompt is
+    cached prefills only its last few tokens, and its attention must still
+    sum the keys in the order of a full prefill. At TP=2 the fused all-reduce
+    + conv + mix kernels would pick their path by the step's token count."""
+    if torch.accelerator.device_count() < tensor_parallel_size:
+        pytest.skip(f"needs {tensor_parallel_size} GPUs")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        gpu_memory_utilization=0.10,
+        max_num_batched_tokens=4096,
+        max_model_len=2048,
+        max_num_seqs=16,
+        enable_prefix_caching=prefix_caching,
+        limit_mm_per_prompt={"image": 0},
+        tensor_parallel_size=tensor_parallel_size,
+    )
+    llm.apply_model(_redraw_loop_controllers)
+    llm.apply_model(_redraw_attention)
+    targets = [[7, 8, 9], list(range(2, 202)), [5] * 40, list(range(300, 900))]
+    # Seven requests: decode-only steps replay the 8-request CUDA graph, whose
+    # padding request has no keys.
+    fillers = [[2 + (7 * j + i) % 990 for j in range(1500)] for i in range(3)]
+    params = SamplingParams(
+        max_tokens=24, temperature=0, logprobs=0, ignore_eos=True, detokenize=False
+    )
+
+    def steps(output) -> tuple[list[int], list[float]]:
+        out = output.outputs[0]
+        assert out.logprobs is not None
+        return list(out.token_ids), [
+            lp[token].logprob for token, lp in zip(out.token_ids, out.logprobs)
+        ]
+
+    alone = [steps(llm.generate([{"prompt_token_ids": p}], params)[0]) for p in targets]
+    batched = llm.generate([{"prompt_token_ids": p} for p in targets + fillers], params)
+    for i, target in enumerate(alone):
+        assert steps(batched[i]) == target, f"target {i} changed with the batch"
+    if prefix_caching:
+        again = [llm.generate([{"prompt_token_ids": p}], params)[0] for p in targets]
+        # The 200-token target reuses its full cached blocks (64 tokens at
+        # TP=1, 128 at TP=2) and prefills the rest.
+        assert again[1].num_cached_tokens == {1: 192, 2: 128}[tensor_parallel_size]
+        for i, target in enumerate(alone):
+            assert steps(again[i]) == target, f"target {i} changed with a cache hit"
+
+
+@requires_hopper_or_blackwell
+def test_batch_invariant_rejects_verify_wider_than_decode_kernel(tmp_path, monkeypatch):
+    """Batch-invariant mode on SM100 hands FA4 only the requests after the
+    decodes (position-aligned tiles), so it refuses a speculative config
+    whose verify requests the decode kernel can't take (here 12 query heads
+    per KV head: at most 5 queries, 8 with 7 draft tokens)."""
+    from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
+
+    if not use_sm100_kernels():
+        pytest.skip("aligned FA4 tiles are SM100-only")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    # In-process engine, so the model's error reaches the caller.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = copy.deepcopy(TINY_CONFIG)
+    config["text_config"]["num_attention_heads"] = 24
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="requests of up to 5 tokens"):
+        LLM(
+            speculative_config={"method": "dspark", "num_speculative_tokens": 7},
+            model=str(tmp_path),
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            gpu_memory_utilization=0.035,
+            max_num_batched_tokens=256,
+            max_model_len=2048,
+            max_num_seqs=4,
+            limit_mm_per_prompt={"image": 0},
+        )
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@requires_batch_invariance
+def test_batch_invariant_rejects_shared_loop_cache(tmp_path, monkeypatch):
+    """With one KV cache shared by the loop passes, tokens cached in earlier
+    steps keep the last pass's K/V, so a request's outputs follow chunked
+    prefill splits and prefix-cache hits; batch-invariant mode refuses it."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    # In-process engine, so the model's error reaches the caller.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(ValueError, match="not support Inkling2 loop_share_cache"):
+        _tiny_looped_llm(tmp_path, {"loop_share_cache": True})
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize(
+    ("capability", "supported"),
+    [
+        ((8, 0), True),
+        ((8, 6), True),
+        ((8, 7), False),
+        ((8, 9), True),
+        ((9, 0), True),
+        ((10, 0), True),
+        ((10, 3), False),
+        ((12, 0), False),
+    ],
+)
+def test_batch_invariance_capabilities(monkeypatch, capability, supported):
+    """The batch-invariant GPUs: SM80, SM86, SM89, SM90 and SM100; Jetson Orin
+    (SM87), B300 (SM103) and SM120 are not validated."""
+    from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(*capability)),
+    )
+    assert supports_batch_invariance() is supported
 
 
 @requires_hopper_or_blackwell
