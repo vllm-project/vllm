@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -688,7 +689,7 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
             or parallel.is_sequence_parallel
             or parallel.enable_eplb
             or self.expert_placement_strategy != "linear"
-            or parallel.all2all_backend != "allgather_reducescatter"
+            or parallel.all2all_backend not in AG_RS_ALL2ALL_BACKENDS
         ):
             raise NotImplementedError(
                 "Nemotron Shortcut expert parallelism needs linear placement, the "

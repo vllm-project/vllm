@@ -7,6 +7,7 @@ from typing import Any
 import torch
 from torch.distributed import ProcessGroup
 
+from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
 from vllm.distributed.utils import pickle
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -56,7 +57,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
         if self.use_all2all:
             if self.all2all_backend not in (
                 "naive",
-                "allgather_reducescatter",
+                *AG_RS_ALL2ALL_BACKENDS,
             ):  # type: ignore[has-type]
                 logger.warning(
                     "`%s` all2all manager is not supported on CPU. "

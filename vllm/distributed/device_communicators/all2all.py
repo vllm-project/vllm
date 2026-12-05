@@ -57,11 +57,36 @@ class PassThroughAll2AllManager(All2AllManagerBase):
 class AgRsAll2AllManager(All2AllManagerBase):
     """An implementation of all2all communication based on
     all-gather (dispatch) and reduce-scatter (combine).
+
+    With `oneshot`, the calls that the one-shot NVLink collectives of
+    `ep_oneshot` support run on them instead of NCCL.
     """
 
-    def __init__(self, cpu_group, tcp_store_group=None):
+    def __init__(self, cpu_group, tcp_store_group=None, oneshot: bool = False):
         super().__init__(cpu_group, tcp_store_group)
         self.use_ep = get_current_vllm_config().parallel_config.enable_expert_parallel
+        self.oneshot = None
+        if oneshot:
+            from .ep_oneshot import EpOneShotCollectives
+
+            self.oneshot = EpOneShotCollectives(
+                get_current_vllm_config(), not self.internode
+            )
+
+    def _oneshot_channel(self, dist_group: Any, sizes: list[int]) -> Any:
+        """The one-shot channel for this call, or None to use NCCL."""
+        if self.oneshot is None or any(size != sizes[0] for size in sizes):
+            return None
+        return self.oneshot.channel(dist_group)
+
+    def _all_gatherv(
+        self, dist_group: Any, tensors: list[torch.Tensor], sizes: list[int]
+    ) -> list[torch.Tensor]:
+        channel = self._oneshot_channel(dist_group, sizes)
+        gathered = channel.all_gather(tensors) if channel is not None else None
+        if gathered is None:
+            gathered = dist_group.all_gatherv(tensors, dim=0, sizes=sizes)
+        return gathered
 
     def _get_comm_group(self, is_sequence_parallel: bool) -> Any:
         if is_sequence_parallel:
@@ -105,11 +130,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
-        gathered_tensors = dist_group.all_gatherv(
-            tensors_to_gather,
-            dim=0,
-            sizes=sizes,
-        )
+        gathered_tensors = self._all_gatherv(dist_group, tensors_to_gather, sizes)
 
         if extra_tensors is not None:
             return (gathered_tensors[0], gathered_tensors[1], gathered_tensors[2:])
@@ -135,11 +156,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
-        gathered_tensors = dist_group.all_gatherv(
-            tensors_to_gather,
-            dim=0,
-            sizes=sizes,
-        )
+        gathered_tensors = self._all_gatherv(dist_group, tensors_to_gather, sizes)
 
         hidden_states = gathered_tensors[0]
         topk_weights = gathered_tensors[1]
@@ -159,6 +176,11 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        channel = self._oneshot_channel(dist_group, sizes)
+        if channel is not None:
+            out = channel.reduce_scatter(hidden_states)
+            if out is not None:
+                return out
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -191,6 +213,11 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        channel = self._oneshot_channel(dist_group, sizes)
+        if channel is not None:
+            out = channel.reduce_scatter(hidden_states, output)
+            if out is not None:
+                return out
         return dist_group.reduce_scatterv_into_output(
             hidden_states,
             output,
@@ -199,7 +226,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         )
 
     def destroy(self):
-        pass
+        self.oneshot = None
 
 
 class DeepEPAll2AllManagerBase(All2AllManagerBase):

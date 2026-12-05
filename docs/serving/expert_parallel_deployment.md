@@ -37,6 +37,7 @@ vLLM provides multiple communication backends for EP. Use `--all2all-backend` to
 | ------- | -------- | -------- | -------- |
 | `auto` | Default | Picks `flashinfer_nvlink_one_sided` for EP without elastic EP, on any GB200/GB300/VR200 topology or on a single HGX B200/B300 node launched by vLLM (serving fits on that one node, any parallel layout), for BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models without LoRA or a MoE-EP backend; `allgather_reducescatter` otherwise | Most deployments |
 | `allgather_reducescatter` | General purpose | Standard all2all using allgather/reducescatter primitives | Works with any EP+DP configuration |
+| `allgather_reducescatter_oneshot` | 4 EP ranks on one node | `allgather_reducescatter` with one-shot NVLink all-gather/reduce-scatter kernels over symmetric memory, bit-identical to NCCL; NCCL for other group sizes, multiple nodes or compute capability below 9.0 | Latency-bound decode and mixed batches |
 | `deepep_high_throughput` | Multi-node prefill | Grouped GEMM with continuous layout, optimized for prefill | Prefill-dominated workloads, high-throughput scenarios |
 | `deepep_low_latency` | Multi-node decode | CUDA graph support, masked layout, optimized for decode | Decode-dominated workloads, low-latency scenarios |
 | `mooncake_ep` | CUDA decode | Mooncake EP low-latency kernels, elastic buffers, BF16 and blockwise FP8 dispatch | Decode workloads on NVLink or RDMA |

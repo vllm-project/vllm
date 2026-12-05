@@ -9,6 +9,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import ParallelConfig, SchedulerConfig
 from vllm.config.kernel import MoEBackend
+from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
 from vllm.distributed import get_dp_group, get_pcp_group, get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -1131,8 +1132,7 @@ class FusedMoEParallelConfig:
     @property
     def use_ag_rs_all2all_kernels(self):
         return (
-            self.use_all2all_kernels
-            and self.all2all_backend == "allgather_reducescatter"
+            self.use_all2all_kernels and self.all2all_backend in AG_RS_ALL2ALL_BACKENDS
         )
 
     @property
