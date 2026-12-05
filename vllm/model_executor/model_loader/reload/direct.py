@@ -303,15 +303,17 @@ def _owned(model: torch.nn.Module, t: torch.Tensor) -> bool:
 def _checkpoint_views(
     model: torch.nn.Module,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """(tensor, view of its storage in its checkpoint layout) for every
-    tensor post-load processing re-laid out; raises if a storage cannot
-    hold its checkpoint layout."""
+    """Plan checkpoint views for tensors with retained storage or a new layout.
+
+    Reject invalid views before modifying any tensor.
+    """
     views: list[tuple[torch.Tensor, torch.Tensor]] = []
     for name, t in loadable_tensors(model):
         ckpt = getattr(t, "_ckpt", None)
         if ckpt is None:
             continue  # no layout: created by post-load processing, derived
-        if _layout(t) == ckpt[1]:
+        kept = getattr(t, "_ckpt_storage", None)
+        if kept is None and _layout(t) == ckpt[1]:
             continue
         if ckpt[0] is not model._ckpt_owner:
             # shared from another model (a target lm_head in a draft): this
@@ -321,9 +323,17 @@ def _checkpoint_views(
                 "post-load processing changed its layout"
             )
         shape, stride, dtype, offset = ckpt[1]
-        storage = t.untyped_storage()
-        if storage.data_ptr() != ckpt[3]:  # moved, e.g. `set_` into a fused buffer
-            offset = t.storage_offset()
+        if kept is not None:
+            storage, offset = kept
+            if storage.device != t.device:
+                raise RuntimeError(
+                    f"direct reload: {name} checkpoint storage is on {storage.device}, "
+                    f"but its runtime tensor is on {t.device}"
+                )
+        else:
+            storage = t.untyped_storage()
+            if storage.data_ptr() != ckpt[3]:  # moved into a fused buffer
+                offset = t.storage_offset()
         span = 0 if 0 in shape else 1 + sum((n - 1) * s for n, s in zip(shape, stride))
         need = (offset + span) * dtype.itemsize
         if need > storage.nbytes():

@@ -42,12 +42,37 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, retire_parameter
+from vllm.model_executor.utils import (
+    replace_parameter,
+    retain_checkpoint_storage,
+    retire_parameter,
+)
 
 _MODEL_CONFIG = SimpleNamespace(
     word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
 )
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def test_reload_writes_to_retained_checkpoint_storage():
+    model = torch.nn.Linear(3, 2)
+    checkpoint = torch.zeros(9)[3:].view_as(model.weight)
+    model.weight.data = checkpoint
+    record_checkpoint_layout(model)
+    retain_checkpoint_storage(model.weight)
+    # Same logical layout, including the offset, in a different allocation.
+    runtime = torch.zeros(9)[3:].view_as(model.weight)
+    model.weight.data = runtime
+    bias_ptr = model.bias.data_ptr()
+
+    begin_direct_reload(model)
+
+    assert model.weight.data_ptr() == checkpoint.data_ptr()
+    assert model.bias.data_ptr() == bias_ptr
+    updated = torch.ones_like(checkpoint)
+    default_weight_loader(model.weight, updated)
+    torch.testing.assert_close(checkpoint, updated)
+    torch.testing.assert_close(runtime, torch.zeros_like(runtime))
 
 
 def test_output_padding_reload_keeps_unpadded_parameters_and_addresses(dist_init):
