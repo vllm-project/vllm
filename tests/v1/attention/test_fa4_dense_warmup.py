@@ -103,3 +103,59 @@ def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
     assert new == set()
     unsplit = flash_attn_varlen_func(**args, num_splits=1)
     torch.testing.assert_close(split, unsplit, atol=1e-2, rtol=1e-2)
+
+
+def test_warmup_covers_sm90_fp8_kv_prefill(tmp_path):
+    """A causal BF16 query over a paged FP8 cache hits the warmed forward."""
+    from transformers import LlamaConfig
+
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+    from vllm.v1.attention.backends.flash_attn import _FA4_DENSE_ATTENTION_KERNEL
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+    if not is_fa_version_supported(4):
+        pytest.skip("FA4 is not available")
+    from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    config = create_vllm_config(model_name=str(tmp_path), dtype=torch.bfloat16)
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    cache = _flash_attn_fwd.compile_cache.cache
+    saved = dict(cache)
+    try:
+        cache.clear()
+        _FA4_DENSE_ATTENTION_KERNEL.warmup(
+            vllm_config=config,
+            kv_cache_spec=spec,
+            num_qo_heads=8,
+            window_size=(-1, -1),
+        )
+        compiled = set(cache)
+        kv = torch.zeros((1, 64, 1, 1024), device="cuda", dtype=torch.uint8)
+        k, v = kv.view(torch.float8_e4m3fn).split(512, dim=-1)
+        q = torch.ones((32, 8, 512), device="cuda", dtype=torch.bfloat16)
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=torch.tensor([0, 32], device="cuda", dtype=torch.int32),
+            seqused_k=torch.tensor([32], device="cuda", dtype=torch.int32),
+            block_table=torch.zeros((1, 1), device="cuda", dtype=torch.int32),
+            max_seqlen_q=32,
+            max_seqlen_k=32,
+            causal=True,
+            fa_version=4,
+        )
+        torch.accelerator.synchronize()
+        assert not set(cache) - compiled
+    finally:
+        cache.clear()
+        cache.update(saved)
