@@ -483,20 +483,16 @@ def test_paths_that_cannot_export_stay_opted_out(attr, value) -> None:
     assert _checkpoint_alignment_for(**{attr: value}) is None
 
 
-def test_gluon_backend_keeps_the_checkpoint() -> None:
-    # AITER's chunk_kda cannot export the snapshot, but the steps that carry
-    # one run on the fused kernel, which this module already requires.
-    alignment = _checkpoint_alignment_for(kda_prefill_backend="gluon")
-
-    assert alignment == KDA_CHECKPOINT_ALIGNMENT
-
-
-def test_gluon_backend_opts_out_without_the_fused_kernel(monkeypatch) -> None:
+def test_gluon_backend_keeps_the_checkpoint_without_the_fused_kernel(
+    monkeypatch,
+) -> None:
     import vllm.models.kimi_k3.amd.kda as kda
 
     monkeypatch.setattr(kda, "is_fused_kda_chunk_supported", lambda: False)
 
-    assert _checkpoint_alignment_for(kda_prefill_backend="gluon") is None
+    assert _checkpoint_alignment_for(kda_prefill_backend="gluon") == (
+        KDA_CHECKPOINT_ALIGNMENT
+    )
 
 
 def test_speculative_decoding_does_not_opt_out() -> None:
