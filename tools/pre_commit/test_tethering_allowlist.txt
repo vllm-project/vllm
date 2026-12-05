@@ -38,9 +38,6 @@ tests/distributed/test_weight_transfer_nccl_uid.py  # sibling test_weight_transf
 # tests/entrypoints/cli/
 tests/entrypoints/cli/test_serve.py  # added by #53124 (2026-09-15); no job collects tests/entrypoints/cli/
 
-# tests/jit_monitor/
-tests/jit_monitor/test_no_runtime_jit.py  # unconditional module-level skip until kernel warmup coverage completes (#49349)
-
 # tests/kernels/
 tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with no follow-up job
 
