@@ -62,7 +62,7 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
 class PPHandler:
     """Runs the PP sampled-token broadcast/recv on a side stream so the
     default stream isn't gated by the matching peer call. Step T's recv is
-    consumed at step T+pp_size via `get_prev_sampled_outputs`.
+    consumed at step T+ring_depth via `get_prev_sampled_outputs`.
 
     The broadcasts (`broadcast_specs`) use the PP transport when it carries
     them, and otherwise a dedicated NCCL communicator (sibling of the PP
@@ -71,7 +71,10 @@ class PPHandler:
     """
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
@@ -82,10 +85,16 @@ class PPHandler:
         self.broadcast_stream = torch.cuda.Stream(device)
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
-        # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
-        # with pp_size None placeholders so the first pp_size consumes are no-ops.
-        # None means no postprocess is pending for that step (broadcast skipped).
-        # Only XPU can disable microbatching via VLLM_XPU_PP_MICROBATCH.
+        # pushed by step T's `receive` is consumed ring_depth steps later.
+        # Pre-seeded with ring_depth None placeholders so the first ring_depth
+        # consumes are no-ops. None means no postprocess is pending for that step
+        # (broadcast skipped).
+        #
+        # ring_depth is the number of engine steps a sampled batch stays in the
+        # pipeline before the first rank decodes it again: the number of batches
+        # in flight, which is pp_size under pipelined PP. Layered prefill is
+        # pipelined too, so it uses the same depth. Only XPU can otherwise
+        # disable microbatching via VLLM_XPU_PP_MICROBATCH.
         ring_depth = get_pp_group().world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
@@ -256,7 +265,7 @@ class PPHandler:
         return hidden_states, aux_hidden_states
 
     def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
-        """Consume the entry from pp_size steps ago and wait for its recv event,
+        """Consume the entry from ring_depth steps ago and wait for its recv event,
         then filter out entries whose request was freed since `receive`.
         """
         if not self.queue:

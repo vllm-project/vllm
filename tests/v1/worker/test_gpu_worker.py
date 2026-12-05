@@ -4,6 +4,7 @@
 import gc
 import json
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -606,6 +607,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     import torch
 
     from vllm.sequence import IntermediateTensors
+    from vllm.v1.worker.gpu.layered_prefill import LayeredPrefillRunner
 
     log: list[str] = []
     previous_tensor_send = _OrderedHandle(log, "prev-tensor")
@@ -641,14 +643,29 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         _pp_send_work=[previous_tensor_send],
         _pp_transport=None,
     )
-    scheduler_output = SimpleNamespace(
-        total_num_scheduled_tokens=4, num_scheduled_tokens={"r0": 4}
+
+    worker._layered_prefill_runner = LayeredPrefillRunner(worker.model_runner, 2)
+    worker._layered_prefill_runner.activations["cancelled-prefill"] = (
+        IntermediateTensors({"hidden_states": torch.ones(1)})
     )
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=4,
+        num_scheduled_tokens={"r0": 4},
+        finished_req_ids={"cancelled-prefill"},
+        preempted_req_ids=set(),
+        layered_prefill_outputs=None,
+        layered_decode_output=None,
+    )
+
+    # execute_model dispatches to _execute_model, which the layered runner also
+    # calls directly for decode-only batches.
+    worker._execute_model = partial(gpu_worker.Worker._execute_model, worker)
 
     assert gpu_worker.Worker.execute_model(worker, scheduler_output) is None
 
     assert log == ["wait:prev-tensor", "forward", "isend"]
     assert worker._pp_send_work == [tensor_handle]
+    assert not worker._layered_prefill_runner.activations
 
 
 @pytest.mark.parametrize("is_last_rank", [False, True])
@@ -1209,3 +1226,30 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+def test_layered_continuations_reuse_capture_addresses_and_clear_padding():
+    from vllm.sequence import IntermediateTensors
+    from vllm.v1.worker.gpu.layered_prefill import stage_layered_intermediates
+
+    captured = IntermediateTensors(
+        {key: torch.empty(4, 4) for key in ("hidden_states", "residual")}
+    )
+    incoming = {
+        req_id: IntermediateTensors(
+            {key: torch.full((size, 4), value) for key in captured.tensors}
+        )
+        for req_id, size, value in (("a", 2, 3.0), ("b", 1, 5.0))
+    }
+    for req_ids in (["a", "b"], ["b", "a"], ["b"]):
+        batch = SimpleNamespace(
+            req_ids=req_ids,
+            num_tokens=sum(len(incoming[r]["hidden_states"]) for r in req_ids),
+            num_tokens_after_padding=4,
+        )
+        staged = stage_layered_intermediates(captured, batch, incoming)
+        for key, buffer in staged.items():
+            expected = torch.cat([incoming[req_id][key] for req_id in req_ids])
+            assert buffer.data_ptr() == captured[key].data_ptr()
+            torch.testing.assert_close(buffer[: len(expected)], expected)
+            assert not buffer[len(expected) :].count_nonzero()

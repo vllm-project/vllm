@@ -3,11 +3,11 @@
 from collections import deque
 from concurrent.futures import Future
 from functools import partial
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine.core import EngineCore
 
 
@@ -32,11 +32,9 @@ def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
     core.deferred_step = None
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
     core.scheduler.should_schedule.side_effect = [True, should_schedule]
-    core.scheduler.schedule.return_value = SimpleNamespace(
-        total_num_scheduled_tokens=num_tokens,
-        pending_structured_output_tokens=False,
-        has_structured_output_spec_decode=False,
-    )
+    output = SchedulerOutput.make_empty()
+    output.total_num_scheduled_tokens = num_tokens
+    core.scheduler.schedule.return_value = output
     core.model_executor.execute_model.return_value = Future()
     core.model_executor.sample_tokens.return_value = Future()
     # A request arrives while waiting on the oldest batch.

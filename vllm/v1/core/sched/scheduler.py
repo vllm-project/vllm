@@ -416,9 +416,14 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
-        # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
+        # PP+async (not DP, whose busy loop runs a dummy batch on idle steps).
+        # Sync PP leaves skip_idle_steps off: only AsyncScheduler stamps
+        # next_decode_eligible_step, so sync PP relies on batch_queue staying
+        # pp_size deep to match PPHandler's ring_depth == pp_size.
         self.skip_idle_steps = (
-            self.use_pp and self.parallel_config.data_parallel_size == 1
+            self.use_pp
+            and self.parallel_config.data_parallel_size == 1
+            and self.scheduler_config.async_scheduling
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
@@ -925,6 +930,7 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        delay_cache_blocks=self.scheduler_config.num_layer_groups > 1,
                     )
 
                     if new_blocks is not None:
@@ -1543,7 +1549,9 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    delay_cache_blocks=(
+                        load_kv_async or self.scheduler_config.num_layer_groups > 1
+                    ),
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None

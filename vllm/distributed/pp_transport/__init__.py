@@ -125,6 +125,13 @@ def create_pp_transport(
     pp_group = get_pp_group()
     if pp_group.world_size == 1:
         return None
+    if vllm_config.scheduler_config.num_layer_groups > 1:
+        # Layered prefill sends group activations itself so it can receive at the
+        # producer's terminal group rather than at the next forward's start; the
+        # copy-engine transport has no hook for that, so layered stays on NCCL
+        # whatever VLLM_PP_TRANSPORT says.
+        logger.info_once("PP transport: NCCL (layered prefill)")
+        return None
     mode = envs.VLLM_PP_TRANSPORT
     assert mode in ("auto", "copy_engine")
     from vllm.distributed.pp_transport.copy_engine import (

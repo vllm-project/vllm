@@ -444,6 +444,54 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+# Encoder features injected at decoder layers: the field name differs per
+# family, and some models declare a count instead of an index list.
+_PER_LAYER_EMBEDDING_FIELDS = ("ple_layer_ids", "engram_layer_ids")
+
+_DEEPSTACK_INDEX_FIELDS = (
+    "deepstack_visual_indexes",
+    "deepstack_encoder_layer_indexes",
+)
+
+
+def _layer_injection_depth(model_config) -> int:
+    """Leading decoder layers that a special layer must stay inside.
+
+    Two shapes exist, and both are boundary sensitive for the same reason: the
+    layer-group handoff carries activations only, so whatever the layer adds to
+    the stream has to be produced inside the group that runs it.
+
+    * deepstack injects encoder features into a prefix of the decoder layers
+    * per-layer embedding layers (PLE / n-gram) sit at specific layer indexes
+
+    PP encodes the same fact as `start_layer >= len(deepstack_visual_indexes)`;
+    for groups it becomes `first_group_width >= depth`.
+    """
+    depth = 0
+    text = getattr(model_config, "hf_text_config", None)
+    for cfg in (
+        model_config.hf_config,
+        getattr(model_config.hf_config, "vision_config", None),
+        text,
+    ):
+        if cfg is None:
+            continue
+        depth = max(depth, int(getattr(cfg, "deepstack_num_inject_layers", 0) or 0))
+        for field in _DEEPSTACK_INDEX_FIELDS:
+            depth = max(depth, len(getattr(cfg, field, None) or ()))
+        for field in _PER_LAYER_EMBEDDING_FIELDS:
+            layer_ids = getattr(cfg, field, None) or ()
+            if layer_ids:
+                depth = max(depth, max(layer_ids) + 1)
+    return depth
+
+
+def _uses_layered_prefill(config: "VllmConfig") -> bool:
+    # Partial configs (e.g. in tests) may omit the scheduler config.
+    scheduler_config = getattr(config, "scheduler_config", None)
+    return getattr(scheduler_config, "num_layer_groups", 1) > 1
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -876,6 +924,9 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None:
             return False
+
+        if _uses_layered_prefill(self) and not model_config.enforce_eager:
+            return True
 
         architectures = set(model_config.architectures)
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
@@ -1649,6 +1700,80 @@ class VllmConfig:
                 )
         logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))
 
+    def _validate_layered_prefill(self) -> None:
+        scheduler = self.scheduler_config
+        parallel = self.parallel_config
+        if scheduler.scheduler_cls is not None:
+            raise ValueError("Layered prefill requires the built-in scheduler.")
+        if envs.VLLM_PP_TRANSPORT == "copy_engine":
+            # create_pp_transport would silently fall back to NCCL; an explicit
+            # opt-in to copy engines is a configuration error, not a surprise.
+            raise ValueError(
+                "Layered prefill does not support VLLM_PP_TRANSPORT=copy_engine."
+            )
+        unsupported = {
+            "speculative decoding": self.speculative_config is not None,
+            "KV transfer": self.kv_transfer_config is not None,
+            "encoder transfer": self.ec_transfer_config is not None,
+            "data parallelism": parallel.data_parallel_size > 1,
+            "context parallelism": parallel.decode_context_parallel_size > 1
+            or parallel.prefill_context_parallel_size > 1,
+            "DBO": parallel.enable_dbo,
+            "EPLB": parallel.enable_eplb,
+            "HiSparse": self.attention_config.hisparse_config is not None,
+            # A group forward would run the logits-only batch while the runner
+            # still expects activations for every row.
+            "KV-sharing fast prefill": self.cache_config.kv_sharing_fast_prefill,
+        }
+        for feature, enabled in unsupported.items():
+            if enabled:
+                raise ValueError(f"Layered prefill does not yet support {feature}.")
+        model = self.model_config
+        if model is None:
+            return
+        if model.runner_type != "generate":
+            raise ValueError("Layered prefill requires text generation.")
+        if model.is_encoder_decoder:
+            # Layer groups re-scope the decoder's PP view only, and encoder
+            # decoder configs disable the chunked prefill accounting layered
+            # relies on.
+            raise ValueError("Layered prefill does not support encoder-decoder models.")
+        if model.is_attention_free:
+            raise ValueError(
+                "Layered prefill does not yet support attention-free models."
+            )
+        from vllm.distributed.utils import get_pp_indices
+        from vllm.model_executor.layered_prefill import get_layer_group_range
+
+        depth = _layer_injection_depth(model)
+        for rank in range(parallel.pipeline_parallel_size):
+            start, end = get_pp_indices(
+                model.hf_text_config.num_hidden_layers,
+                rank,
+                parallel.pipeline_parallel_size,
+            )
+            if end - start < scheduler.num_layer_groups:
+                raise ValueError(
+                    "num_layer_groups must not exceed the layer count on any PP rank."
+                )
+            if rank == 0 and depth:
+                _, group_end = get_layer_group_range(
+                    start, end, 0, scheduler.num_layer_groups
+                )
+                group_width = group_end - start
+                if group_width < depth:
+                    raise ValueError(
+                        f"num_layer_groups={scheduler.num_layer_groups} gives a "
+                        f"{group_width}-layer first group, but decoder layer "
+                        f"{depth - 1} must run inside the first group "
+                        "(deepstack injection or per-layer embedding). "
+                        "Use fewer layer groups or disable layered prefill."
+                    )
+        # Layer selection is Python control flow. Capture each group directly
+        # instead of tracing a single full-depth torch.compile graph.
+        self.compilation_config.mode = CompilationMode.NONE
+        logger.info("Layered prefill runs without torch.compile.")
+
     def _reject_mismatched_float_kv_cache(self) -> None:
         """Reject an explicit float16/bfloat16 KV dtype that differs from the model."""
         cache_dtype = self.cache_config.cache_dtype
@@ -1694,6 +1819,9 @@ class VllmConfig:
             return
 
         self._resolve_specialized_decode_switch()
+        if self.scheduler_config.num_layer_groups > 1:
+            self._validate_layered_prefill()
+
         self._resolve_mm_encoder_only()
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
@@ -1838,6 +1966,11 @@ class VllmConfig:
 
         executor_backend = self.parallel_config.distributed_executor_backend
         executor_class = Executor.get_class(self)
+        if self.scheduler_config.num_layer_groups > 1 and executor_backend not in (
+            "mp",
+            "uni",
+        ):
+            raise ValueError("Layered prefill requires the mp or uni executor.")
         executor_supports_async_sched = executor_class.supports_async_scheduling()
         uses_rocm_deepep_ht_dbo = (
             current_platform.is_rocm()
