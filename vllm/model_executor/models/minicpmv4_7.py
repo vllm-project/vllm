@@ -90,6 +90,8 @@ class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
         image_idx: int = 0,
         downsample_mode: str | None = None,
         max_slice_nums: int | None = None,
+        image_processor: Any = None,
+        use_image_id: bool | None = None,
     ) -> str:
         info = self.info
         assert isinstance(info, MiniCPMV4_6ProcessingInfo)
@@ -99,7 +101,9 @@ class MiniCPMV4_7MultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
             image_size,
             image_idx=image_idx,
             max_slice_nums=max_slice_nums,
+            use_image_id=use_image_id,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
 
 
