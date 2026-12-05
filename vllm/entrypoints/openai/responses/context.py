@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Final, Union
+from typing import TYPE_CHECKING, Any, Union
 
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
 from openai.types.responses.response_function_tool_call_output_item import (
@@ -44,9 +44,6 @@ from vllm.entrypoints.serve.utils.tool_calls_utils import (
 from vllm.logprobs import LogprobsOnePosition, SampleLogprobs
 from vllm.outputs import RequestOutput
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
 from vllm.utils.gc_utils import untracked_list
@@ -325,8 +322,6 @@ class ParsableContext(ConversationContext):
         parser_cls: type[Parser] | None,
         request: ResponsesRequest,
         available_tools: list[str] | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         response_parser: Parser | None = None,
         enable_auto_tools: bool = False,
     ):
@@ -357,8 +352,6 @@ class ParsableContext(ConversationContext):
         self.tool_dicts = construct_tool_dicts(
             request.template_tools(), request.tool_choice
         )
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
 
         self.input_messages: list[ResponseRawMessageAndToken] = []
         self.output_messages: list[ResponseRawMessageAndToken] = []
