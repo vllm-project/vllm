@@ -309,12 +309,26 @@ def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
 
 
+def _d2h_on_current_stream() -> bool:
+    # On RDNA4, a stream holding a pending wait on the busy stream adds ~17 us to
+    # every kernel on it (https://github.com/ROCm/TheRock/issues/9297). The copies
+    # are tiny, so they cost less in order on the producer stream.
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_rdna4
+
+    return on_rdna4()
+
+
 def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     """Create a stream for non_blocking D2H copies.
 
     It must only carry copies: compute anything it copies on the producer stream
-    first (see `conf_compute_utils.new_external_d2h_stream()`).
+    first (see `conf_compute_utils.new_external_d2h_stream()`). On RDNA4 the
+    current stream is returned instead, so no other stream waits on it.
     """
+    if _d2h_on_current_stream():
+        return torch.cuda.current_stream(device)
     if not current_platform.is_confidential_compute():
         return torch.Stream(device)
     from vllm.v1.conf_compute_utils import new_external_d2h_stream
