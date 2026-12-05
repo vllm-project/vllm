@@ -64,6 +64,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64
 
+from . import compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -2377,7 +2378,7 @@ def build(key: Build):
             nrows,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = (launch_a, launch_b)
+    _BUILDS[key] = (compiled_once(launch_a), compiled_once(launch_b))
     return _BUILDS[key]
 
 
