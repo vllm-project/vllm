@@ -20,7 +20,7 @@ use crate::error::{
 };
 use crate::event::{AssistantContentBlock, AssistantMessage};
 use crate::multimodal::InputAudioFormat;
-use crate::{AssistantMessageExt, EffortValue};
+use crate::{AssistantMessageExt, EffortValue, ReasoningHistory};
 
 /// One RAG document for the chat template, such as its `title` and `text`.
 /// Values are strings, as Python's `dict[str, str]` requires, and keys keep
@@ -495,6 +495,10 @@ pub struct ChatOptions {
     /// are validated by the selected renderer or HF template.
     pub reasoning_effort: Option<EffortValue>,
 
+    /// Explicit reasoning-history policy, validated against renderer support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_history: Option<ReasoningHistory>,
+
     /// Standard response format available to model-specific renderers.
     #[serde(default)]
     pub response_format: Option<Value>,
@@ -509,6 +513,7 @@ impl Default for ChatOptions {
             generation_prompt_mode: GenerationPromptMode::StartNewAssistant,
             chat_template: None,
             reasoning_effort: None,
+            reasoning_history: None,
             response_format: None,
             template_kwargs: HashMap::new(),
         }
