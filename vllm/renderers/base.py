@@ -49,6 +49,7 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
+from vllm.multimodal.video_decoders.base import warn_if_cuda_mps_inactive
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
@@ -214,6 +215,8 @@ class BaseRenderer(ABC, Generic[_T]):
                     mm_config.mm_ipc_gpu_memory_gb,
                     config.parallel_config._api_process_count,
                 )
+                if mm_config.use_gpu_video_backend():
+                    warn_if_cuda_mps_inactive()
 
             with set_default_torch_num_threads():
                 self.mm_processor = mm_registry.create_processor(

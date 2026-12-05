@@ -27,6 +27,7 @@ from vllm.multimodal.video import (
     VIDEO_LOADER_REGISTRY,
     VideoLoader,
 )
+from vllm.multimodal.video_decoders.base import warn_if_cuda_mps_inactive
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PyNvVideoCodecVideoBackendMixin,
     _pynvvc_frames_to_nhwc,
@@ -512,6 +513,29 @@ def test_pynvvideocodec_unrelated_error_propagates(
         )
 
     assert exc_info.value is original_error
+
+
+@pytest.mark.parametrize("mps_enabled", [0, 1])
+def test_warns_when_cuda_mps_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog_vllm,
+    disable_log_dedup,
+    mps_enabled: int,
+):
+    """Without CUDA MPS, GPU video decoding time-slices the GPU with the engine;
+    the driver's MPS attribute (read in a forked probe) must surface that."""
+    driver = SimpleNamespace(
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0),
+        CUdevice_attribute=SimpleNamespace(CU_DEVICE_ATTRIBUTE_MPS_ENABLED=133),
+        cuInit=lambda flags: (0,),
+        cuDeviceGet=lambda ordinal: (0, ordinal),
+        cuDeviceGetAttribute=lambda attr, dev: (0, mps_enabled),
+    )
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(driver=driver))
+
+    warn_if_cuda_mps_inactive()
+
+    assert ("CUDA MPS is not active" in caplog_vllm.text) is not bool(mps_enabled)
 
 
 # ---------------------------------------------------------------------------
