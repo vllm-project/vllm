@@ -324,3 +324,206 @@ def test_all_padding_batch_without_mrope():
     )
     assert (indices[:, :count] == -1).all()
     assert (indices[:, count:] == -7).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
+@pytest.mark.parametrize("record", [288, 528, 584])
+@pytest.mark.parametrize("large_offset", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+def test_dsv41_context_excludes_rejected_and_inactive_tokens(
+    record, large_offset, replay
+):
+    """Read accepted KV across pages, including byte offsets beyond int32.
+
+    Scratch previously belonged to other requests. Invalid top-k, rejected
+    positions and inactive rows must overwrite it, and leave target KV intact.
+    """
+    from vllm.models.deepseek_v41.common.ops.cache_utils import (
+        quantize_and_insert_k_cache,
+    )
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import gather_dfly_context
+
+    device = "cuda"
+    block_size = 16
+    stride = (2**31 if large_offset else 0) + block_size * record + 128
+    storage = torch.empty(
+        stride + block_size * record, device=device, dtype=torch.uint8
+    )
+    cache = storage.as_strided((2, block_size, record), (stride, record, 1))
+    torch.manual_seed(42)
+    if record == 288:
+        # NVFP4 is only written fused with compression: fill raw e2m1 bytes and
+        # finite e4m3 scales.
+        cache.copy_(torch.randint(256, cache.shape, device=device, dtype=torch.uint8))
+        cache[..., 256:] = torch.randint_like(cache[..., 256:], 0x20, 0x50)
+    else:
+        latent = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
+        quantize_and_insert_k_cache(
+            latent,
+            cache,
+            torch.arange(32, device=device),
+            block_size=block_size,
+            bytes_per_token=record,
+        )
+    before = cache.clone()
+    # Decode each record format independently of the gather kernel.
+    if record == 288:
+        e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+        packed = before[:, :, :256].long()
+        nibbles = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
+        values = e2m1[nibbles & 7] * (1 - 2 * (nibbles >> 3))
+        scales = before[:, :, 256:].contiguous().view(torch.float8_e4m3fn).float()
+        expected = (values * scales.repeat_interleave(16, -1)).to(torch.bfloat16)
+        expected = expected.reshape(32, 512)
+    elif record == 528:
+        fp8 = before[:, :, :512].contiguous().view(torch.float8_e4m3fn).float()
+        scales = torch.exp2(before[:, :, 512:].float() - 127).repeat_interleave(32, -1)
+        expected = (fp8 * scales).to(torch.bfloat16).reshape(32, 512)
+    else:
+        pages = before.reshape(2, -1)
+        data = pages[:, : block_size * 576].reshape(2, block_size, 576)
+        fp8 = data[:, :, :448].contiguous().view(torch.float8_e4m3fn).float()
+        scales = pages[:, block_size * 576 :].reshape(2, block_size, 8)[:, :, :7]
+        scales = torch.exp2(scales.float() - 127).repeat_interleave(64, -1)
+        tail = data[:, :, 448:].contiguous().view(torch.bfloat16)
+        expected = torch.cat(((fp8 * scales).to(torch.bfloat16), tail), -1).reshape(
+            32, 512
+        )
+    # Offset views and strided tables exercise the same contracts as batch buffers.
+    tables = torch.tensor(
+        [[9, 9, 9], [1, 0, 9], [0, 1, 9], [0, 1, 9]], device=device, dtype=torch.int32
+    )[1:, :2]
+    topk = torch.tensor(
+        [[9, 9, 9, 9], [0, 15, 16, 18], [2, -1, 32, 3]],
+        device=device,
+        dtype=torch.int32,
+    )
+    rows = torch.tensor([99, 1, 2, 100], device=device)[1:]
+    replay_rows = None
+    if replay:
+        rows = torch.tensor([37, 108, 100], device=device)
+        replay_rows = torch.tensor([30, 37, 108], device=device)
+    anchors = torch.tensor([18, 3, 16], device=device)
+    active = torch.tensor([True, True, False], device=device)
+    output = torch.full((3, 10, 512), 17, device=device, dtype=torch.bfloat16)
+    indices = torch.full((3, 128), 17, device=device, dtype=torch.int32)
+    for offset, window in ((0, False), (4, True)):
+        gather_dfly_context(
+            cache,
+            tables,
+            block_size,
+            topk,
+            rows,
+            anchors,
+            active,
+            output,
+            indices,
+            offset=offset,
+            width=4,
+            window=window,
+            replay_rows=replay_rows,
+        )
+    expected_positions = [
+        [16, 31, 0, -1, 30, 31, 0, 1],
+        [2, -1, -1, -1, -1, 0, 1, 2],
+        [-1] * 8,
+    ]
+    expected_output = torch.zeros_like(output[:, :8])
+    expected_indices = torch.full_like(indices[:, :8], -1)
+    for request, positions in enumerate(expected_positions):
+        for col, physical in enumerate(positions):
+            if physical >= 0:
+                expected_output[request, col] = expected[physical]
+                expected_indices[request, col] = request * 10 + col
+    torch.testing.assert_close(output[:, :8], expected_output, rtol=0, atol=0)
+    torch.testing.assert_close(indices[:, :8], expected_indices, rtol=0, atol=0)
+    torch.testing.assert_close(cache, before, rtol=0, atol=0)
+    assert (output[:, 8:] == 17).all()
+    assert (indices[:, 8:] == 17).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 KV layout")
+@pytest.mark.parametrize("record", [288, 528, 584])
+def test_dsv41_window_initializes_query_indices_and_graph_padding(record):
+    """The fused window setup clears stale indices without reading padded tables."""
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import gather_dfly_context
+
+    device = "cuda"
+    cache = torch.zeros(2, 16, record, device=device, dtype=torch.uint8)
+    tables = torch.tensor([[0, 1], [0, 1], [0, 1]], device=device, dtype=torch.int32)
+    topk = torch.zeros(4, 4, device=device, dtype=torch.int32)
+    rows = torch.arange(4, device=device)
+    anchors = torch.tensor([18, 3, 16, 7], device=device)
+    active = torch.tensor([True, True, False, True], device=device)
+    output = torch.full((4, 10, 512), 17, device=device, dtype=torch.bfloat16)
+    indices = torch.full((4, 128), 17, device=device, dtype=torch.int32)
+    gather_dfly_context(
+        cache,
+        tables,
+        16,
+        topk,
+        rows,
+        anchors,
+        active,
+        output,
+        indices,
+        offset=0,
+        width=4,
+        window=True,
+        query_width=6,
+    )
+    expected = torch.full_like(indices, -1)
+    expected[0, :10] = torch.arange(10, device=device)
+    expected[1, 1:10] = torch.arange(11, 20, device=device)
+    torch.testing.assert_close(indices, expected, atol=0, rtol=0)
+    assert (output[:, :4] == 0).all()
+    assert (output[:, 4:] == 17).all()
+    assert (cache == 0).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gather_dfly_context(
+            cache,
+            tables,
+            16,
+            topk,
+            rows,
+            anchors,
+            active,
+            output,
+            indices,
+            offset=0,
+            width=4,
+            window=True,
+            query_width=6,
+        )
+    # A new batch reuses the captured addresses with a different active row,
+    # anchor and block table. Neither old indices nor invalid pages may survive.
+    active.copy_(torch.tensor([False, False, True, False], device=device))
+    anchors[2] = 3
+    tables[2, 0] = -1
+    indices.fill_(17)
+    output.fill_(17)
+    graph.replay()
+    expected.fill_(-1)
+    expected[2, 4:10] = torch.arange(24, 30, device=device)
+    torch.testing.assert_close(indices, expected, atol=0, rtol=0)
+    assert (output[:, :4] == 0).all()
+    assert (cache == 0).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA DFly2 replay")
+@pytest.mark.parametrize("count", [0, 1, 3, 2048])
+def test_dsv41_replay_mapping_rejects_missing_target_rows(count):
+    from vllm.models.deepseek_v41.nvidia.ops.dfly import map_dfly_replay_rows
+
+    replay = torch.arange(count * 3, device="cuda", dtype=torch.int64)[::3].contiguous()
+    source = torch.tensor(
+        [99, -1, 0, 0, 1, 2, 3, 6, count * 3 - 3, count * 3, count * 3 + 1],
+        device="cuda",
+    )[1:]
+    actual = map_dfly_replay_rows(source, replay)
+    expected = torch.where(
+        (source >= 0) & (source < count * 3) & (source % 3 == 0), source // 3, -1
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
