@@ -9,6 +9,9 @@ import regex as re
 import torch
 
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -157,7 +160,7 @@ def is_layer_gptq_quantized(
     if proj_name in fused_mapping:
         shard_prefixes = [
             prefix.replace(proj_name, shard_proj_name)
-            for shard_proj_name in fused_mapping[proj_name]
+            for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
         ]
 
         is_quantized = None

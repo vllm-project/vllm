@@ -14,9 +14,11 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    hc_down_silu_fp8,
     hc_down_silu_sm100,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix_fp8,
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_triton,
 )
@@ -321,3 +323,117 @@ def test_hc_padding_shard_is_not_expected_from_checkpoints(dist_init) -> None:
     assert (linear.weight[: hc.hc_lowrank + hc.hc_count] == 2).all()
     assert not linear.weight[hc.hc_lowrank + hc.hc_count :].any()
     assert linear.pop_missing_shards() == []
+
+
+requires_fp8 = pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="FP8 HC weights require SM89+",
+)
+
+
+def quantize_hc_weight_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-row E4M3, as in a channel-wise FP8 checkpoint."""
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    w = weight.float()
+    scale = (w.abs().amax(dim=1) / fp8_max).clamp(min=torch.finfo(torch.float32).tiny)
+    q = (w / scale[:, None]).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    return q.contiguous(), scale.contiguous()
+
+
+def _dequant(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return (weight.float() * scale[:, None]).to(torch.bfloat16)
+
+
+@requires_fp8
+@pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("num_tokens", [1, 2, 7, 16, 33, 64, 65, 1000])
+def test_hc_down_silu_fp8(hidden: int, rank: int, num_tokens: int) -> None:
+    hd = HC * hidden
+    down_n = rank + HC + (-(rank + HC)) % 16
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    xn = torch.randn(num_tokens, hd, **kwargs)
+    w_down = torch.randn(down_n, hd, **kwargs) * hd**-0.5
+    q, scale = quantize_hc_weight_fp8(w_down)
+    # The padding rows must never contribute to the outputs.
+    q[rank + HC :] = float("nan")
+
+    actual_lr, actual_inj = hc_down_silu_fp8(xn, q, scale, rank, HC)
+
+    down_ref = F.linear(
+        xn.float(), _dequant(q[: rank + HC], scale[: rank + HC]).float()
+    )
+    down_ref = down_ref.bfloat16()
+    torch.testing.assert_close(
+        actual_lr, hc_silu(down_ref[:, :rank], HC), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(actual_inj, down_ref[:, rank:], atol=1e-2, rtol=1e-2)
+
+
+@requires_fp8
+@pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("num_tokens", [1, 9, 16, 17, 64, 65, 1000])
+def test_hc_up_gate_mix_fp8(hidden: int, rank: int, num_tokens: int) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    lowrank = torch.randn(num_tokens, rank + 16, **kwargs)[:, :rank]
+    xn = torch.randn(num_tokens, HC * hidden, **kwargs)
+    w_up = torch.randn(HC * hidden, rank, **kwargs) * rank**-0.5
+    q, scale = quantize_hc_weight_fp8(w_up)
+
+    actual = hc_up_gate_mix_fp8(lowrank, xn, q, scale)
+    expected = hc_gate_mix(xn, F.linear(lowrank, _dequant(q, scale)), HC)
+
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def _as_checkpoint_fp8(linear: torch.nn.Module, transposed: bool) -> None:
+    """Store `linear` as channel-wise FP8, laid out the way FP8 quant methods
+    leave it after loading: N x K, or a (K, N) view of it."""
+    q, scale = quantize_hc_weight_fp8(linear.weight.data)
+    linear.weight = torch.nn.Parameter(q.t() if transposed else q, requires_grad=False)
+    linear.weight_scale = torch.nn.Parameter(scale[:, None], requires_grad=False)
+
+
+@requires_fp8
+@pytest.mark.parametrize("transposed", [False, True])
+def test_gated_residual_uses_fp8_kernels_for_fp8_weights(
+    dist_init, transposed: bool
+) -> None:
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    torch.manual_seed(0)
+    hc = GatedResidual(HyperConnectionConfig(hidden_size=2048, hc_lowrank=256)).cuda()
+    up, down = hc.input_mix_weight_up, hc.input_mix_weight_down_block_inject
+    with torch.no_grad():
+        for linear in (up, down):
+            linear.weight.normal_(std=linear.weight.shape[1] ** -0.5)
+
+    hc.process_weights_after_loading()
+    assert not hc._use_hc_fp8  # BF16 weights keep the BF16 kernels
+
+    _as_checkpoint_fp8(up, transposed)
+    _as_checkpoint_fp8(down, transposed)
+    hc.process_weights_after_loading()
+    assert hc._use_hc_fp8
+    assert not (hc._use_hc_down_silu or hc._use_hc_up_gate_mix_small_m)
+
+    def dequant(linear: torch.nn.Module) -> torch.Tensor:
+        weight = linear.weight.t() if transposed else linear.weight
+        return _dequant(weight, linear.weight_scale.reshape(-1))
+
+    rank = hc.hc_lowrank
+    xn = torch.randn(5, hc.hyper_hidden_size, dtype=torch.bfloat16, device="cuda")
+    lowrank, injection = hc._down_and_inject(xn)
+    down_ref = F.linear(xn, dequant(down))
+    torch.testing.assert_close(
+        lowrank, hc_silu(down_ref[:, :rank], HC), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        injection, down_ref[:, rank : rank + HC], atol=1e-2, rtol=1e-2
+    )
+    expected = hc_gate_mix(xn, F.linear(lowrank, dequant(up)), HC)
+    torch.testing.assert_close(
+        hc._up_gate_mix(lowrank, xn), expected, atol=1e-2, rtol=1e-2
+    )
