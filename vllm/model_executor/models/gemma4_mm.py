@@ -814,6 +814,8 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 )
 
                 # Convert frames to PIL images
+                if isinstance(video_array, torch.Tensor):
+                    video_array = video_array.cpu().numpy()
                 if isinstance(video_array, np.ndarray):
                     frames = [
                         PILImage.fromarray(video_array[i])
