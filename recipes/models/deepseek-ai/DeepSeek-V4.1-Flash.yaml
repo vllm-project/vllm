@@ -1849,7 +1849,11 @@ presets:
       **Image.** `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`, as in
       [AgentX DP](#preset-mi355x_agentx_dp): the decode's `amd_kernels` routes, MegaMoE and
       the S49 expert placement need it, and fail at startup on main or nightly images.
-      Its Mooncake transfer engine is the ROCm build.
+      Its Mooncake transfer engine is the ROCm build. The upstream PR for the `amd_kernels`
+      routes is [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415),
+      which replaces #69097. The decode's `expert_perm` and `serving_transient_gib` keys
+      exist only in the pinned image, not yet in #69415 or main, which accept `enabled`,
+      `disabled_routes`, `indexer_max_ctx` and `prefill_warmup`.
 
       ### Worker layout
 
