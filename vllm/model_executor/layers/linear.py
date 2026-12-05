@@ -24,6 +24,10 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.determinism.tp_invariant import (
+    row_parallel_tp_invariant,
+    validate_tp_invariant_geometry,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
@@ -1774,6 +1778,15 @@ class RowParallelLinear(LinearBase):
         # Divide the weight matrix along the first dimension.
         self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
         self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self._use_tp_invariant = envs.VLLM_TP_INVARIANT
+        if self._use_tp_invariant:
+            validate_tp_invariant_geometry(self.tp_size, input_size)
+            if quant_config is not None:
+                raise ValueError(
+                    "VLLM_TP_INVARIANT: requires an unquantized linear method"
+                )
+            if not reduce_results:
+                raise ValueError("VLLM_TP_INVARIANT: requires reduce_results=True")
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1792,6 +1805,13 @@ class RowParallelLinear(LinearBase):
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
+        if self._use_tp_invariant:
+            if type(self.quant_method) is not UnquantizedLinearMethod:
+                raise ValueError(
+                    "VLLM_TP_INVARIANT: requires an unquantized linear method"
+                )
+            if self.params_dtype != torch.bfloat16:
+                raise ValueError("VLLM_TP_INVARIANT: requires BF16 weights")
 
         from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
@@ -1821,6 +1841,8 @@ class RowParallelLinear(LinearBase):
                 "When not reduce the results, adding bias to the "
                 "results can lead to incorrect results"
             )
+        if self._use_tp_invariant and self.weight.dtype != torch.bfloat16:
+            raise ValueError("VLLM_TP_INVARIANT: requires BF16 weights")
 
         if bias:
             self.bias = Parameter(
@@ -1869,6 +1891,8 @@ class RowParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if self._use_tp_invariant and not isinstance(input_, torch.Tensor):
+            raise ValueError("VLLM_TP_INVARIANT: requires a dense activation tensor")
         if self.input_is_parallel:
             input_parallel = input_
         else:
@@ -1877,17 +1901,19 @@ class RowParallelLinear(LinearBase):
             )
             input_parallel = split_input[self.tp_rank].contiguous()
 
-        # Matrix multiply.
-        # Only fuse bias add into GEMM for rank 0 (this ensures that
-        # bias will not get added more than once in TP>1 case)
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        apply = partial(self.quant_method.apply, self, bias=bias_)
-        output_parallel = apply_flattened(apply, input_parallel)
-
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+        if self._use_tp_invariant:
+            output = row_parallel_tp_invariant(
+                input_parallel, self.weight, self.tp_size
+            )
+            if self.bias is not None and not self.skip_bias_add:
+                output = output + self.bias
         else:
-            output = output_parallel
+            # Fuse bias on rank 0 so it is added only once in the reduction.
+            bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+            apply = partial(self.quant_method.apply, self, bias=bias_)
+            output = apply_flattened(apply, input_parallel)
+            if self.reduce_results and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
 
         if not self.return_bias:
             return output
