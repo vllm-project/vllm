@@ -14,8 +14,9 @@ class WatchdogConfig:
     """Configuration for the stack-dump watchdog.
 
     The watchdog runs a background thread that periodically checks whether the
-    main thread has fed it in time. If not, it dumps the stack traces of all
-    threads to a dump file for debugging.
+    main thread has fed it in time. On timeout, it dumps all thread stacks to a
+    file if a dump directory is configured. Fatal timeouts write to stderr when
+    no dump directory is configured.
     """
 
     timeout: int = Field(default=_DEFAULT_TIMEOUT, gt=0)
@@ -26,5 +27,9 @@ class WatchdogConfig:
     """Interval in seconds at which the watchdog checks for feed timeouts."""
 
     dump_dir: str = ""
-    """Directory to save stack dump files. Empty string disables the watchdog
-    feature."""
+    """Directory to save stack dump files. If empty, fatal timeout diagnostics
+    go to stderr."""
+
+    abort_on_timeout: bool = False
+    """If True, terminate the stalled process after dumping its stacks. The
+    watchdog is disabled only when `dump_dir` is empty and this flag is False."""
