@@ -910,6 +910,20 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub max_n_sequences: Option<i64>,
 
+    /// Maximum number of tokens allowed for /tokenize and /detokenize
+    /// requests. Defaults to max(max_model_len * 2, 131072); set <= 0 to
+    /// disable. The --max-tokenize-tokens CLI flag takes precedence.
+    #[arg(
+        long,
+        env = "VLLM_MAX_TOKENIZE_TOKENS",
+        value_parser = parse_optional_int,
+        hide_default_value = true,
+        default_value = "",
+        allow_negative_numbers = true
+    )]
+    #[serde(default)]
+    pub max_tokenize_tokens: OptionalInt,
+
     /// Upper bound on the prompts in one completions request (default 1024).
     /// Like Python, it is set only through `VLLM_MAX_COMPLETION_PROMPTS`.
     #[arg(long, hide = true, env = "VLLM_MAX_COMPLETION_PROMPTS", value_parser = parse_int)]
@@ -1322,6 +1336,7 @@ impl SharedRuntimeArgs {
                 Some(limit) => Some(limit),
             },
             max_n_sequences: self.max_n_sequences.unwrap_or(DEFAULT_MAX_N_SEQUENCES),
+            max_tokenize_tokens: self.max_tokenize_tokens,
             max_completion_prompts: self
                 .max_completion_prompts
                 .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
@@ -1518,6 +1533,16 @@ impl FromStr for LogStatsInterval {
 /// decimal integers in the `i64` range.
 fn parse_int(value: &str) -> Result<i64, String> {
     value.trim().parse().map_err(|_| format!("`{value}` is not an integer"))
+}
+
+/// Parse an optional integer environment variable, treating empty or
+/// whitespace-only strings as unset (`None`).
+type OptionalInt = Option<i64>;
+fn parse_optional_int(value: &str) -> Result<Option<i64>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_int(value).map(Some)
 }
 
 /// Parse an integer flag environment variable as Python's `bool(int(value))`,

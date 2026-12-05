@@ -116,6 +116,7 @@ pub struct ApiServerOptions {
     /// Upper bound on a request's `n` (`VLLM_MAX_N_SEQUENCES`, default 16384).
     #[educe(Default(expression = DEFAULT_MAX_N_SEQUENCES))]
     pub max_n_sequences: i64,
+    pub max_tokenize_tokens: Option<i64>,
     /// Upper bound on the prompts in one completions request
     /// (`VLLM_MAX_COMPLETION_PROMPTS`, default 1024).
     #[educe(Default(expression = DEFAULT_MAX_COMPLETION_PROMPTS))]
