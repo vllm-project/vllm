@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.fa_utils import (
     get_flash_attn_version,
     is_fa_version_supported,
     is_flash_attn_varlen_func_available,
+    requested_flash_attn_version_unsupported_reason,
 )
 from vllm.v1.attention.backends.utils import (
     build_doc_range_segments,
@@ -582,6 +583,13 @@ class FlashAttentionBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        fa_version_reason = requested_flash_attn_version_unsupported_reason(
+            head_size=head_size,
+            head_size_v=getattr(cls, "head_size_v", None),
+            has_sinks=has_sink,
+        )
+        if fa_version_reason is not None:
+            return fa_version_reason
         if (
             device_capability == DeviceCapability(9, 0)
             and kv_cache_dtype is not None
