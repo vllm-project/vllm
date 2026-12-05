@@ -57,6 +57,14 @@ class TestDefaultExtraVars:
         result = get_env_vars_to_copy()
         assert "PYTHONHASHSEED" in result
 
+    @patch.dict(os.environ, {"CUDA_DISABLE_PERF_BOOST": "1"}, clear=False)
+    def test_cuda_disable_perf_boost_in_result(self):
+        """The NVIDIA driver reads CUDA_DISABLE_PERF_BOOST when CUDA starts in
+        each process, so Ray actors must receive it at launch; otherwise idle
+        GPUs on remote nodes stay at boost clocks."""
+        result = get_env_vars_to_copy()
+        assert "CUDA_DISABLE_PERF_BOOST" in result
+
 
 # ---------------------------------------------------------------------------
 # User-supplied extensions
