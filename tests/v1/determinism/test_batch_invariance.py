@@ -13,6 +13,7 @@ from utils import (
     _extract_step_logprobs,
     _prompt_with_tokens,
     _random_prompt,
+    skip_if_not_cuda,
     skip_if_not_cuda_alike,
     skip_unsupported,
 )
@@ -949,6 +950,39 @@ def test_decode_logprobs_match_prefill_logprobs(
     else:
         print("✓ SUCCESS: All decode logprobs match prefill logprobs bitwise!")
         print(f"{'=' * 80}\n")
+
+
+@skip_if_not_cuda
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "BAAI/bge-small-en-v1.5",  # CLS pooling
+        "Qwen/Qwen3-Embedding-0.6B",  # last-token pooling
+    ],
+)
+def test_embeddings_bitwise_alone_vs_batch(model: str):
+    """A text must get the same embedding bits alone and in a mixed batch."""
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    words = ["gpu", "kernel", "batch", "cache", "matmul", "tile", "warp", "token"]
+    texts = [" ".join(rng.choices(words, k=rng.randint(8, 300))) for _ in range(32)]
+    llm = LLM(
+        model=model,
+        runner="pooling",
+        dtype="bfloat16",
+        max_model_len=512,
+        gpu_memory_utilization=0.4,
+        enable_prefix_caching=False,
+    )
+    try:
+        alone = [llm.embed([t], use_tqdm=False)[0].outputs.embedding for t in texts]
+        batched = [o.outputs.embedding for o in llm.embed(texts, use_tqdm=False)]
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+    mismatched = [i for i, (a, b) in enumerate(zip(alone, batched)) if a != b]
+    assert not mismatched, f"Embeddings differ alone vs batched for texts {mismatched}"
 
 
 def _supports_online_fp8() -> bool:
