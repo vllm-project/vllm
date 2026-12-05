@@ -705,6 +705,16 @@ class SpeculativeConfig:
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
     which must list `"speculator_options"` in its `supported_options`."""
 
+    vocab_sharded_verification: bool = False
+    """With tensor parallelism, verify drafts without gathering the target
+    logits: each TP rank reduces its share of the vocabulary to its top
+    candidates and draft-logit partials, and the ranks all-gather those
+    instead. Applies to steps whose requests sample greedily or with top-k up
+    to 128 and use no other logits processing. Steps with a larger or no
+    top-k, min_p, top_p, penalties, logit bias, logprobs, structured output
+    or other logits processors use the gathered logits as usual. Needs a
+    target model that implements `compute_logits_local`."""
+
     fly_window_size: int | None = Field(default=None, ge=1)
     """Number of subsequent native acceptance decisions checked by FLy.
     If unset, defaults to `min(6, num_speculative_tokens - 1)`."""
@@ -757,6 +767,7 @@ class SpeculativeConfig:
             "draft_sample_method",
             "dspark_draft_topk",
             "xpress_topc",
+            "vocab_sharded_verification",
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
