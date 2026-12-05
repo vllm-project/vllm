@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Deployment qualification for the Qwen3 RDNA dense specialized decode."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from vllm.config import VllmConfig
+from vllm.platforms import current_platform
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeConfig:
+    hidden_size: int = 2048
+    intermediate_size: int = 6144
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    rms_norm_eps: float = 1e-6
+    qk_norm: bool = True
+    supported_batch_sizes: tuple[int, ...] = (1,)
+
+
+def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
+    if not vllm_config.kernel_config.monokernel:
+        return None
+
+    from vllm.platforms.rocm import on_gfx1151
+
+    model = vllm_config.model_config
+    parallel = vllm_config.parallel_config
+    cache = vllm_config.cache_config
+    scheduler = vllm_config.scheduler_config
+    offload = getattr(vllm_config, "offload_config", None)
+    config = model.hf_config.get_text_config()
+    decode_config = DecodeConfig()
+    reasons: list[str] = []
+
+    if not current_platform.is_rocm():
+        reasons.append("requires ROCm")
+    elif not on_gfx1151():
+        reasons.append("requires gfx1151")
+
+    exact_model_requirements = {
+        "hidden_size": decode_config.hidden_size,
+        "intermediate_size": decode_config.intermediate_size,
+        "num_hidden_layers": decode_config.num_hidden_layers,
+        "num_attention_heads": decode_config.num_attention_heads,
+        "num_key_value_heads": decode_config.num_key_value_heads,
+    }
+    for name, expected in exact_model_requirements.items():
+        if getattr(config, name, None) != expected:
+            reasons.append(f"requires {name}={expected}")
+
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    if head_dim != decode_config.head_dim:
+        reasons.append(f"requires head_dim={decode_config.head_dim}")
+
+    if parallel.tensor_parallel_size != 1:
+        reasons.append("requires tensor parallel size 1")
+    if parallel.pipeline_parallel_size != 1:
+        reasons.append("requires pipeline parallel size 1")
+    if parallel.data_parallel_size != 1:
+        reasons.append("requires data parallel size 1")
+    if parallel.decode_context_parallel_size != 1:
+        reasons.append("requires decode context parallel size 1")
+    if parallel.prefill_context_parallel_size != 1:
+        reasons.append("requires prefill context parallel size 1")
+    if parallel.use_ubatching or parallel.enable_dbo:
+        reasons.append("does not support DBO or ubatching")
+    if parallel.enable_expert_parallel or parallel.enable_eplb:
+        reasons.append("does not support expert parallelism or EPLB")
+    if scheduler.async_scheduling:
+        reasons.append("does not support async scheduling")
+
+    if model.dtype != torch.bfloat16:
+        reasons.append("requires BF16 weights and activations")
+    if not getattr(model, "enforce_eager", False):
+        reasons.append("currently supports eager-only execution")
+    if vllm_config.quant_config is not None:
+        reasons.append("does not support quantized weights")
+    if cache.cache_dtype not in ("auto", "bfloat16"):
+        reasons.append("requires BF16 KV cache")
+    if getattr(cache, "enable_prefix_caching", False):
+        reasons.append("does not support prefix caching")
+    if bool(getattr(cache, "enable_extensible_kv_cache", False)):
+        reasons.append("does not support extensible KV cache")
+    if bool(getattr(cache, "kv_offloading_size", 0)):
+        reasons.append("does not support KV offloading")
+    if getattr(cache, "use_replayssm", False) or getattr(
+        cache, "kv_sharing_fast_prefill", False
+    ):
+        reasons.append("does not support alternate KV execution paths")
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        reasons.append("does not support KV transfer or rebinding")
+    if getattr(vllm_config, "weight_transfer_config", None) is not None:
+        reasons.append("does not support external weight transfer")
+    if offload is not None:
+        if getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0) > 0:
+            reasons.append("does not support weight offloading")
+        if getattr(getattr(offload, "prefetch", None), "offload_group_size", 0) > 0:
+            reasons.append("does not support weight offloading")
+    if vllm_config.speculative_config is not None:
+        reasons.append("does not support speculative decoding")
+    if vllm_config.lora_config is not None:
+        reasons.append("does not support LoRA")
+    if model.enable_sleep_mode:
+        reasons.append("does not support sleep mode")
+
+    if getattr(config, "qk_norm", True) is not decode_config.qk_norm:
+        reasons.append("requires qk_norm=True")
+    if getattr(config, "attention_bias", False):
+        reasons.append("requires bias-free attention projections")
+    if getattr(config, "hidden_act", None) != "silu":
+        reasons.append("requires SiLU activation")
+    if getattr(config, "is_causal", True) is not True:
+        reasons.append("requires causal attention")
+    if getattr(config, "use_sliding_window", False):
+        reasons.append("does not support sliding-window attention")
+
+    if reasons:
+        raise ValueError(
+            "Qwen3 RDNA dense specialized decode unsupported: " + "; ".join(reasons)
+        )
+    return decode_config

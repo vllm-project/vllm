@@ -1286,6 +1286,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/attention_dispatch.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
+  set(VLLM_ROCM_HAS_QWEN3_DENSE OFF)
+  if("gfx1151" IN_LIST VLLM_GPU_ARCHES)
+    set(VLLM_ROCM_HAS_QWEN3_DENSE ON)
+  endif()
+
   # Compress the offloaded device binaries. The 9-arch release build packs
   # ~2 GiB of .hip_fatbin into _rocm_C.abi3.so, which pushes the module past
   # the 2 GiB reach of the 32-bit PC-relative relocations in crtbegin's .text
@@ -1364,6 +1369,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     SOURCES ${VLLM_ROCM_EXT_SRC}
     COMPILE_FLAGS ${VLLM_ROCM_EXT_FLAGS}
     ARCHITECTURES ${VLLM_GPU_ARCHES}
+    INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}
     USE_SABI 3
     WITH_SOABI)
   
@@ -1371,6 +1377,28 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_link_libraries(_rocm_C PRIVATE _rocm_C_skinny)
   else()
     target_compile_definitions(_rocm_C PRIVATE VLLM_SKIP_SKINNY_GEMMS)
+  endif()
+  if(VLLM_ROCM_HAS_QWEN3_DENSE)
+    message(STATUS "Building qwen3 dense decode for archs: gfx1151")
+    hipify_sources_target(VLLM_QWEN3_DENSE_HIP_SRCS _rocm_C_qwen3_dense
+      "csrc/rocm/qwen3_dense_decode.cu")
+    unset(_VLLM_LAST_HIPIFY_TARGET)
+    add_library(_rocm_C_qwen3_dense OBJECT ${VLLM_QWEN3_DENSE_HIP_SRCS})
+    add_dependencies(_rocm_C_qwen3_dense hipify_all)
+    set_source_files_properties(${VLLM_QWEN3_DENSE_HIP_SRCS} PROPERTIES
+      LANGUAGE ${VLLM_GPU_LANG})
+    set_target_properties(_rocm_C_qwen3_dense PROPERTIES
+      ${VLLM_GPU_LANG}_ARCHITECTURES "gfx1151"
+      POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(_rocm_C_qwen3_dense PRIVATE
+      ${CMAKE_CURRENT_BINARY_DIR}/csrc
+      ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(_rocm_C_qwen3_dense PRIVATE
+      $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_ROCM_EXT_FLAGS}>)
+    target_compile_definitions(_rocm_C_qwen3_dense PRIVATE
+      "-DTORCH_EXTENSION_NAME=_rocm_C")
+    target_link_libraries(_rocm_C_qwen3_dense PRIVATE torch)
+    target_link_libraries(_rocm_C PRIVATE _rocm_C_qwen3_dense)
   endif()
 
   # The paged attention units are identical whatever the arch list is; whether the
@@ -1400,6 +1428,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_QWEN3_DENSE)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_QWEN3_DENSE)
   endif()
 endif()
 
