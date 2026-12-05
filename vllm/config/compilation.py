@@ -1333,7 +1333,10 @@ class CompilationConfig:
             assert self.cudagraph_capture_sizes[-1] == self.max_cudagraph_capture_size
 
     def set_splitting_ops_for_v1(
-        self, all2all_backend: str, data_parallel_size: int = 1
+        self,
+        all2all_backend: str,
+        data_parallel_size: int = 1,
+        offload_backend: str = "auto",
     ):
         # To compatible with OOT hardware plugin platform (for example vllm-ascend)
         # which currently only supports sequence parallelism in eager mode.
@@ -1411,6 +1414,21 @@ class CompilationConfig:
                     )
                     self.cudagraph_mode = CUDAGraphMode.FULL
                 self.splitting_ops = []
+
+        if (
+            offload_backend == "hybrid_moe"
+            and self.mode == CompilationMode.VLLM_COMPILE
+        ):
+            from vllm.model_executor.layers.fused_moe.cpu_moe_worker import (
+                ensure_cpu_moe_loaded,
+            )
+
+            if ensure_cpu_moe_loaded():
+                if self.splitting_ops is None:
+                    self.splitting_ops = []
+                for op_name in ("_C_cpu_moe::submit", "_C_cpu_moe::sync_add"):
+                    if op_name not in self.splitting_ops:
+                        self.splitting_ops.append(op_name)
 
         # Disable CUDA graphs for DeepEP high-throughput since its not CG compatible
         if (

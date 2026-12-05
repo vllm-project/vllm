@@ -2114,6 +2114,25 @@ class VllmConfig:
 
         self._set_max_num_scheduled_tokens()
 
+        if self.offload_config.offload_backend == "hybrid_moe":
+            if self.parallel_config.enable_dbo:
+                raise ValueError(
+                    "offload_backend='hybrid_moe' is incompatible with --enable-dbo"
+                )
+            if self.parallel_config.enable_expert_parallel:
+                raise ValueError(
+                    "offload_backend='hybrid_moe' is incompatible "
+                    "with --enable-expert-parallel"
+                )
+            if self.parallel_config.enable_eplb:
+                raise ValueError(
+                    "offload_backend='hybrid_moe' is incompatible with --enable-eplb"
+                )
+            if self.lora_config is not None:
+                raise ValueError(
+                    "offload_backend='hybrid_moe' is incompatible with --enable-lora"
+                )
+
         if current_platform.support_static_graph_mode():
             # if cudagraph_mode has full cudagraphs, we need to check support
             if model_config := self.model_config:
@@ -2166,6 +2185,18 @@ class VllmConfig:
                         self.compilation_config.cudagraph_mode.name,
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
+            if (
+                self.offload_config.offload_backend == "hybrid_moe"
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            ):
+                logger.warning_once(
+                    "offload_backend='hybrid_moe' requires PIECEWISE CUDA graph "
+                    "mode due to async CPU-GPU MoE dispatch. Overriding "
+                    "cudagraph_mode from %s to PIECEWISE.",
+                    self.compilation_config.cudagraph_mode.name,
+                )
+                self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
             # disable cudagraph when enforce eager execution
             if self.model_config is not None and self.model_config.enforce_eager:
@@ -2337,6 +2368,7 @@ class VllmConfig:
         self.compilation_config.set_splitting_ops_for_v1(
             all2all_backend=self.parallel_config.all2all_backend,
             data_parallel_size=effective_dp_size,
+            offload_backend=self.offload_config.offload_backend,
         )
 
         # final check of cudagraph mode after all possible updates

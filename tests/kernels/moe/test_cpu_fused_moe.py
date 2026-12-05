@@ -758,3 +758,228 @@ def test_cpu_quantized_experts_accept_deepseekv3_routing(experts_cls):
     assert experts_cls._supports_routing_method(
         RoutingMethodType.DeepSeekV3, None, None
     )
+
+
+@pytest.mark.parametrize("batch_size", [1, 7, 32])
+@pytest.mark.parametrize("isa", ISA)
+def test_cpu_fused_moe_hybrid_expert_map_split(
+    default_vllm_config,
+    batch_size: int,
+    isa: str,
+):
+    """Splitting experts via expert_map (-1 for GPU subset) + summing partial
+    outputs must match full unsplit MoE when router weights are pre-normalized."""
+    set_random_seed(42)
+    expert_num, gpu_experts, topk_num = 8, 3, 4
+    hidden_size, intermediate_size = 128, 128
+    dtype = torch.bfloat16
+    act = MoEActivation.SILU
+
+    x = torch.randn((batch_size, hidden_size), dtype=dtype) / (0.5 * hidden_size**0.5)
+    w13 = torch.randn((expert_num, 2 * intermediate_size, hidden_size), dtype=dtype) / (
+        0.5 * hidden_size**0.5
+    )
+    w2 = torch.randn((expert_num, hidden_size, intermediate_size), dtype=dtype) / (
+        0.5 * intermediate_size**0.5
+    )
+    router_logits = torch.randn((batch_size, expert_num), dtype=dtype)
+    topk_weights, topk_ids = _softmax_topk(router_logits, topk_num, True)
+
+    full_ref = ref_fused_moe(x, w13, w2, None, None, topk_weights, topk_ids, act)
+
+    gpu_map = torch.tensor(
+        [i if i < gpu_experts else -1 for i in range(expert_num)], dtype=torch.int32
+    )
+    cpu_map = torch.tensor(
+        [-1 if i < gpu_experts else i - gpu_experts for i in range(expert_num)],
+        dtype=torch.int32,
+    )
+
+    packed_gpu_w13 = cpu_prepack_moe_weight(w13[:gpu_experts].contiguous(), isa)
+    packed_gpu_w2 = cpu_prepack_moe_weight(w2[:gpu_experts].contiguous(), isa)
+    packed_cpu_w13 = cpu_prepack_moe_weight(w13[gpu_experts:].contiguous(), isa)
+    packed_cpu_w2 = cpu_prepack_moe_weight(w2[gpu_experts:].contiguous(), isa)
+
+    out_gpu = torch.empty_like(x)
+    out_cpu = torch.empty_like(x)
+    cpu_fused_moe(
+        out_gpu,
+        x,
+        packed_gpu_w13,
+        packed_gpu_w2,
+        None,
+        None,
+        topk_weights,
+        gpu_map[topk_ids.long()],
+        act.value,
+        isa,
+    )
+    cpu_fused_moe(
+        out_cpu,
+        x,
+        packed_cpu_w13,
+        packed_cpu_w2,
+        None,
+        None,
+        topk_weights,
+        cpu_map[topk_ids.long()],
+        act.value,
+        isa,
+    )
+
+    atol, rtol = get_default_atol(full_ref), get_default_rtol(full_ref)
+    torch.testing.assert_close(
+        out_gpu + out_cpu, full_ref, atol=2 * atol, rtol=2 * rtol
+    )
+
+    all_neg_one = torch.full_like(topk_ids, -1)
+    out_zero = torch.ones_like(x)
+    cpu_fused_moe(
+        out_zero,
+        x,
+        packed_cpu_w13,
+        packed_cpu_w2,
+        None,
+        None,
+        topk_weights,
+        all_neg_one,
+        act.value,
+        isa,
+    )
+    assert torch.count_nonzero(out_zero) == 0
+
+
+@pytest.mark.skipif(
+    not getattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)(),
+    reason="CPUExpertsMxfp4 requires AVX-512_BF16",
+)
+@pytest.mark.parametrize("batch_size", [2, 16])
+def test_sgl_mxfp4_masked_topk_and_non_amx(batch_size: int):
+    from vllm._cpu_ops import CPUActMethod, CPUQuantMethod, fused_experts_cpu
+    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
+        CPUExpertsMxfp4,
+        prepare_mxfp4_moe_layer_for_cpu,
+    )
+
+    assert CPUExpertsMxfp4.supports_host_cpu()
+    set_random_seed(0)
+    E, H, N, topk = 6, 128, 128, 4
+    x = torch.randn((batch_size, H), dtype=torch.bfloat16) * 0.1
+    w13_raw = torch.randint(0, 256, (E, 2 * N, H // 2), dtype=torch.uint8)
+    w2_raw = torch.randint(0, 256, (E, H, N // 2), dtype=torch.uint8)
+    w13_s = torch.full((E, 2 * N, H // 32), 127, dtype=torch.uint8)
+    w2_s = torch.full((E, H, N // 32), 127, dtype=torch.uint8)
+
+    pw13, pw2, pw13_s, pw2_s = prepare_mxfp4_moe_layer_for_cpu(
+        w13_raw, w2_raw, w13_s, w2_s
+    )
+    pw13_sub, pw2_sub, pw13_s_sub, pw2_s_sub = prepare_mxfp4_moe_layer_for_cpu(
+        w13_raw[2:].contiguous(),
+        w2_raw[2:].contiguous(),
+        w13_s[2:].contiguous(),
+        w2_s[2:].contiguous(),
+    )
+
+    logits = torch.randn((batch_size, E), dtype=torch.bfloat16)
+    topk_w, topk_ids = _softmax_topk(logits, topk, True)
+
+    full_out = torch.empty_like(x)
+    fused_experts_cpu(
+        full_out,
+        x,
+        pw13,
+        pw2,
+        topk_w,
+        topk_ids,
+        CPUQuantMethod.MXFP4,
+        pw13_s,
+        pw2_s,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        None,
+        CPUActMethod.SILU_AND_MUL,
+    )
+
+    ids_a = torch.where(topk_ids < 2, topk_ids, -1).to(torch.int32)
+    ids_b = torch.where(topk_ids >= 2, topk_ids - 2, -1).to(torch.int32)
+    pw13_a, pw2_a, pw13_sa, pw2_sa = prepare_mxfp4_moe_layer_for_cpu(
+        w13_raw[:2].contiguous(),
+        w2_raw[:2].contiguous(),
+        w13_s[:2].contiguous(),
+        w2_s[:2].contiguous(),
+    )
+    out_a = torch.empty_like(x)
+    fused_experts_cpu(
+        out_a,
+        x,
+        pw13_a,
+        pw2_a,
+        topk_w,
+        ids_a,
+        CPUQuantMethod.MXFP4,
+        pw13_sa,
+        pw2_sa,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        None,
+        CPUActMethod.SILU_AND_MUL,
+    )
+    out_b = torch.empty_like(x)
+    fused_experts_cpu(
+        out_b,
+        x,
+        pw13_sub,
+        pw2_sub,
+        topk_w,
+        ids_b,
+        CPUQuantMethod.MXFP4,
+        pw13_s_sub,
+        pw2_s_sub,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        None,
+        CPUActMethod.SILU_AND_MUL,
+    )
+    torch.testing.assert_close(out_a + out_b, full_out, atol=2e-2, rtol=2e-2)
+
+    zero_out = torch.ones_like(x)
+    fused_experts_cpu(
+        zero_out,
+        x,
+        pw13_sub,
+        pw2_sub,
+        topk_w,
+        torch.full_like(topk_ids, -1),
+        CPUQuantMethod.MXFP4,
+        pw13_s_sub,
+        pw2_s_sub,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        True,
+        None,
+        CPUActMethod.SILU_AND_MUL,
+    )
+    assert torch.count_nonzero(zero_out) == 0
