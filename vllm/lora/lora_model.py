@@ -3,7 +3,6 @@
 
 import os
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 import safetensors
 import torch
@@ -18,24 +17,10 @@ from vllm.lora.utils import (
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.utils.torch_utils import PIN_MEMORY
 
-
-@dataclass(frozen=True, slots=True)
-class MoEEPLoadSpec:
-    """Per-expert-parallel slicing metadata for one FusedMoEFactory LoRA module.
-
-    Threaded into the LoRA loader so per-expert weights from EP ranks
-    other than this one can be skipped before they ever hit CPU memory.
-    """
-
-    ep_rank: int
-    local_num_experts: int
-    global_num_experts: int
-
-
 _EXPERTS_SEPARATOR = ".experts."
 
 
-def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
+def _is_remote_expert_key(raw_name: str, spec: range) -> bool:
     """Decide whether a checkpoint key belongs to a non-local expert."""
     pos = raw_name.find(_EXPERTS_SEPARATOR)
     if pos < 0:
@@ -48,8 +33,7 @@ def _is_remote_expert_key(raw_name: str, spec: "MoEEPLoadSpec") -> bool:
     if not idx_str.isdigit():
         return False
     expert_idx = int(idx_str)
-    local_start = spec.ep_rank * spec.local_num_experts
-    return not (local_start <= expert_idx < local_start + spec.local_num_experts)
+    return expert_idx not in spec
 
 
 class LoRAModel:
@@ -174,7 +158,7 @@ class LoRAModel:
         *,
         expected_lora_modules: set[str] | None = None,
         unsupported_lora_modules: set[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
+        moe_ep_spec: range | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
         if expected_lora_modules is not None:
@@ -267,7 +251,7 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
-        moe_ep_spec: MoEEPLoadSpec | None = None,
+        moe_ep_spec: range | None = None,
         unsupported_lora_modules: set[str] | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a local checkpoint.
@@ -289,8 +273,8 @@ class LoRAModel:
                 Models can define this to skip modules not used in inference
                 (e.g., MTP layers). Format: ["mtp."]
             moe_ep_spec: When 2D FusedMoEFactory LoRA modules are present with
-                expert parallelism enabled, the (ep_rank, local, global)
-                slicing metadata shared across all MoE layers. Non-local
+                expert parallelism enabled, the local range of expert IDs
+                shared across all MoE layers. Non-local
                 expert weights are skipped at read time instead of being
                 loaded and discarded later.
             unsupported_lora_modules: Full names of model layers that match
