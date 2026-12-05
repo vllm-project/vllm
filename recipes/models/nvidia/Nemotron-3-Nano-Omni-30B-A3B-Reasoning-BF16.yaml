@@ -18,6 +18,7 @@ meta:
 
 model:
   model_id: "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
+  rust_frontend: unsupported
   min_vllm_version: "0.20.0"
   install:
     pip:
@@ -190,6 +191,8 @@ guide: |
     --num-warmups 20 --ignore-eos \
     --max-concurrency 1024 --num-prompts 2048
   ```
+
+  The Rust frontend rejects the recipe's `--media-io-kwargs` flag.
 
   ## References
 

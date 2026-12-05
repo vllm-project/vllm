@@ -21,6 +21,7 @@ meta:
 
 model:
   model_id: "dots-studio/dots3-note-prev"
+  rust_frontend: unsupported
   min_vllm_version: "0.28.0"
   architecture: moe
   parameter_count: "288B"
@@ -295,6 +296,8 @@ guide: |
     decoding with the same prompt/output distribution before production deployment.
   - `--tool-call-parser dots` supports the model's XML invoke/parameter format and its
     JSON fallback format, including multiple tool calls in one response.
+
+  The Rust frontend has no registration for the recipe's `--tool-call-parser dots`.
 
   ## References
 

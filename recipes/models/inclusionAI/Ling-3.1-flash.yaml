@@ -15,6 +15,7 @@ meta:
 
 model:
   model_id: "inclusionAI/Ling-3.1-flash"
+  rust_frontend: unsupported
   min_vllm_version: "0.33.0"
   architecture: moe
   parameter_count: "560B"
@@ -155,6 +156,8 @@ guide: |
 
   `--reasoning-parser ling3` separates thinking traces from the final answer.
   Keep the prompt and requested output within the configured context limit.
+
+  The Rust frontend has no registration for the recipe's `--reasoning-parser ling3` or `--tool-call-parser ling3`.
 
   ## References
 
