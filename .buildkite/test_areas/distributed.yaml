@@ -459,12 +459,17 @@ steps:
       - vllm/model_executor/kernels/linear/scaled_mm/aiter.py
       - vllm/models/muse_spark/amd/ulysses_sp.py
       - vllm/models/muse_spark/amd/model.py
+      - vllm/models/muse_spark/amd/decode_moe.py
+      - vllm/models/muse_spark/amd/ops/fused_allreduce.py
+      - csrc/muse_spark/fused_allreduce
+      - tests/distributed/test_muse_spark_fused_allreduce.py
       commands:
       - pytest -v -s tests/distributed/test_pynccl.py
       - pytest -v -s tests/distributed/test_events.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
+      - pytest -v -s tests/distributed/test_muse_spark_fused_allreduce.py -m 'distributed(num_gpus=4)'
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
   key: distributed-tests-8xh100
@@ -510,6 +515,11 @@ steps:
       - vllm/v1/executor/uniproc_executor.py
       - vllm/v1/worker/gpu_worker.py
       - vllm/platforms/rocm.py
+      - vllm/models/muse_spark/amd/model.py
+      - vllm/models/muse_spark/amd/decode_moe.py
+      - vllm/models/muse_spark/amd/ops/fused_allreduce.py
+      - csrc/muse_spark/fused_allreduce
+      - tests/distributed/test_muse_spark_fused_allreduce.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -518,6 +528,7 @@ steps:
       # Logs each process group's teardown, to locate the exit-time abort.
       - export TORCH_CPP_LOG_LEVEL=INFO
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
+      - pytest -v -s tests/distributed/test_muse_spark_fused_allreduce.py -m 'distributed(num_gpus=8)'
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ':amd: (MI355) Distributed'

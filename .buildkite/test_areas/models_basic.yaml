@@ -176,6 +176,7 @@ steps:
       - tests/models/hy_v4/test_flash_decode_bench_config.py
       - tests/models/hy_v4/test_flash_dp_config.py
       - vllm/models/muse_spark/
+      - csrc/muse_spark/qkvg_gemm
       - vllm/model_executor/layers/quantization/online/fp8.py
       - vllm/model_executor/layers/quantization/online/lm_head.py
       - vllm/model_executor/kernels/linear/__init__.py

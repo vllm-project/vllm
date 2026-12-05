@@ -133,6 +133,19 @@ def takes_fp8_input(layer: torch.nn.Module | None) -> bool:
     return layer is not None and get_input_quant_key(layer) == kFp8DynamicTokenSym
 
 
+def triton_gemm_weight(layer: torch.nn.Module | None) -> torch.Tensor | None:
+    """`layer`'s `[N, K]` FP8 weight where its GEMM is AITER's Triton per-token
+    FP8 GEMM, which reads it as stored; else None."""
+    kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
+    if (
+        not isinstance(kernel, AiterPerTokenFp8ScaledMMLinearKernel)
+        or not kernel.use_triton
+        or getattr(layer, "bias", None) is not None
+    ):
+        return None
+    return layer.weight  # type: ignore[union-attr]
+
+
 def fp8_input(
     xq: torch.Tensor, xs: torch.Tensor, dtype: torch.dtype
 ) -> QuantizedActivation:

@@ -2175,6 +2175,93 @@ def swmmac_gemm(
     return torch.ops._rocm_C.swmmacGEMM(a, b, bias, logical_m, cu_count)
 
 
+def muse_fused_allreduce_finalize(
+    routes: torch.Tensor,
+    weight: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor,
+    out: torch.Tensor | None,
+    q: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    eps: float,
+    gain: float,
+    inboxes: list[int],
+    state: torch.Tensor,
+    rank: int,
+    max_rows: int,
+    mode: int,
+    read_all: bool,
+) -> None:
+    torch.ops._rocm_C.muse_fused_allreduce_finalize(
+        routes, weight, topk_weights, topk_ids, expert_map, out, q, q_scale,
+        eps, gain, inboxes, state, rank, max_rows, mode, read_all,
+    )  # fmt: skip
+
+
+def muse_fused_allreduce_boundary(
+    partial: torch.Tensor,
+    stream: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    new_stream: torch.Tensor,
+    out: torch.Tensor | None,
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+    post_gain: float,
+    pre_gain: float,
+    post_input_scale: bool,
+    pre_input_scale: bool,
+    inboxes: list[int],
+    state: torch.Tensor,
+    rank: int,
+    max_rows: int,
+    mode: int,
+) -> None:
+    torch.ops._rocm_C.muse_fused_allreduce_boundary(
+        partial, stream, alpha, beta, post_weight, pre_weight, new_stream, out,
+        q, q_scale, post_eps, pre_eps, post_gain, pre_gain, post_input_scale,
+        pre_input_scale, inboxes, state, rank, max_rows, mode,
+    )  # fmt: skip
+
+
+def muse_fused_allreduce_fill(ptr: int, nbytes: int, pattern: int, device: int) -> None:
+    torch.ops._rocm_C.muse_fused_allreduce_fill(ptr, nbytes, pattern, device)
+
+
+def muse_xcc_ids(out: torch.Tensor) -> None:
+    torch.ops._rocm_C.muse_xcc_ids(out)
+
+
+def muse_qkvg_gemm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    x_scale: torch.Tensor,
+    w: torch.Tensor,
+    w_scale: torch.Tensor,
+    workspace: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
+    slot_mapping: torch.Tensor,
+    kv_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    config: list[int],
+) -> None:
+    torch.ops._rocm_C.muse_qkvg_gemm(
+        out, x, x_scale, w, w_scale, workspace, positions, cos_sin_cache,
+        slot_mapping, kv_cache, k_scale, v_scale, num_heads, num_kv_heads, eps,
+        config,
+    )  # fmt: skip
+
+
 # moe
 def moe_sum(
     input: torch.Tensor,
