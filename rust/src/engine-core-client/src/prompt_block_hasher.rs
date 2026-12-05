@@ -47,7 +47,7 @@ enum ExtraKey<'a> {
 /// The request-level inputs to `generate_block_hash_extra_keys` that this
 /// frontend encodes.
 struct RequestExtraKeys<'a> {
-    /// `("lora", lora_name, lora_path)`, on every block.
+    /// Adapter name, path, and optional content digest, on every block.
     lora: Option<ExtraKey<'a>>,
     /// A non-empty cache salt, keyed on the first block only.
     cache_salt: Option<&'a str>,
@@ -120,17 +120,22 @@ impl PromptBlockHasher {
         let cache_salt = request.cache_salt.as_deref().filter(|salt| !salt.is_empty());
         let strings = (lora.into_iter())
             .flat_map(|lora| [lora.lora_name.as_str(), lora.lora_path.as_str()])
+            .chain(lora.and_then(|lora| lora.lora_cache_key.as_deref()))
             .chain(cache_salt);
         if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
             return None;
         }
         let keys = RequestExtraKeys {
             lora: lora.map(|lora| {
-                ExtraKey::Tuple(vec![
+                let mut fields = vec![
                     ExtraKey::Str("lora"),
                     ExtraKey::Str(&lora.lora_name),
                     ExtraKey::Str(&lora.lora_path),
-                ])
+                ];
+                if let Some(digest) = &lora.lora_cache_key {
+                    fields.push(ExtraKey::Str(digest));
+                }
+                ExtraKey::Tuple(fields)
             }),
             cache_salt,
         };
@@ -392,6 +397,7 @@ mod tests {
             base_model_name: None,
             load_inplace: false,
             is_3d_lora_weight: false,
+            lora_cache_key: None,
         }
     }
 
@@ -422,6 +428,7 @@ mod tests {
     struct VectorLora {
         name: String,
         path: String,
+        digest: Option<String>,
     }
 
     /// Plain, LoRA, cache-salt and lookahead requests at several block sizes,
@@ -436,7 +443,10 @@ mod tests {
         assert!(!vectors.cases.is_empty());
         for case in vectors.cases {
             let request = EngineCoreRequest {
-                lora_request: case.lora.map(|lora| lora_request(&lora.name, &lora.path)),
+                lora_request: case.lora.map(|lora| LoraRequest {
+                    lora_cache_key: lora.digest,
+                    ..lora_request(&lora.name, &lora.path)
+                }),
                 cache_salt: case.cache_salt,
                 ..request(case.prompt_token_ids)
             };

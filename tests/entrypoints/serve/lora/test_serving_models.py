@@ -127,6 +127,42 @@ async def test_load_lora_adapter_base_model_name(load_inplace: bool):
 
 
 @pytest.mark.asyncio
+async def test_load_lora_adapter_inplace_reload_updates_cache_key(tmp_path):
+    serving_models = await _async_serving_models_init()
+    adapter = tmp_path / "tenant-adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text("{}")
+    weights = adapter / "adapter_model.safetensors"
+
+    weights.write_bytes(b"ADAPTER_A")
+    await serving_models.load_lora_adapter(
+        LoadLoRAAdapterRequest(lora_name="adapter1", lora_path=str(adapter))
+    )
+    first_lora = serving_models.lora_requests["adapter1"]
+
+    weights.write_bytes(b"ADAPTER_B")
+    await serving_models.load_lora_adapter(
+        LoadLoRAAdapterRequest(
+            lora_name="adapter1", lora_path=str(adapter), load_inplace=True
+        )
+    )
+    second_lora = serving_models.lora_requests["adapter1"]
+
+    assert second_lora.lora_int_id == first_lora.lora_int_id
+    assert second_lora.lora_path == first_lora.lora_path
+    assert second_lora.lora_cache_key != first_lora.lora_cache_key
+
+    weights.write_bytes(b"ADAPTER_A")
+    await serving_models.load_lora_adapter(
+        LoadLoRAAdapterRequest(
+            lora_name="adapter1", lora_path=str(adapter), load_inplace=True
+        )
+    )
+    third_lora = serving_models.lora_requests["adapter1"]
+    assert third_lora.lora_cache_key == first_lora.lora_cache_key
+
+
+@pytest.mark.asyncio
 async def test_unload_lora_adapter_success():
     serving_models = await _async_serving_models_init()
     request = LoadLoRAAdapterRequest(

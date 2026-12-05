@@ -119,6 +119,7 @@ impl LoadedLora {
             base_model_name: self.base_model_name.clone(),
             load_inplace: false,
             is_3d_lora_weight: self.is_3d_lora_weight,
+            lora_cache_key: None,
         }
     }
 }

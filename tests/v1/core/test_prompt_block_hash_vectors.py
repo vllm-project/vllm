@@ -72,6 +72,21 @@ def _case_inputs() -> list[dict[str, Any]]:
         ("lora_salt", ("adapter-é", "/m/é"), "s" * 300),
     ]
     for hash_algo in HASH_FNS:
+        cases.append(
+            {
+                "name": "lora_content_digest",
+                "hash_algo": hash_algo,
+                "block_size": 3,
+                "num_lookahead_tokens": 0,
+                "lora": {
+                    "name": "adapter-a",
+                    "path": "/models/adapter-a",
+                    "digest": "ab" * 32,
+                },
+                "cache_salt": None,
+                "prompt_token_ids": [0, 1, 2, 3, 4, 5],
+            }
+        )
         for block_size, prompt in plain_prompts:
             cases.append(
                 {
@@ -116,7 +131,10 @@ def _engine_block_hashes(case: dict[str, Any]) -> list[str]:
             None
             if lora is None
             else LoRARequest(
-                lora_name=lora["name"], lora_int_id=1, lora_path=lora["path"]
+                lora_name=lora["name"],
+                lora_int_id=1,
+                lora_path=lora["path"],
+                lora_cache_key=lora.get("digest"),
             )
         ),
         cache_salt=case["cache_salt"],

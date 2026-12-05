@@ -365,3 +365,68 @@ async def test_beam_search_with_lora_adapters(
         )
 
     await asyncio.gather(*lora_tasks)
+
+
+def test_same_path_reload_misses_old_prefix(
+    qwen3_meowing_lora_files, qwen3_woofing_lora_files, tmp_path
+):
+    args = [
+        "--enable-lora",
+        "--max-lora-rank",
+        "64",
+        "--max-model-len",
+        "512",
+        "--max-num-seqs",
+        "4",
+        "--enforce-eager",
+        "--enable-prefix-caching",
+        "--enable-prompt-tokens-details",
+    ]
+    with (
+        RemoteOpenAIServer(
+            MODEL_NAME,
+            args,
+            env_dict={
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+                "VLLM_USE_RUST_FRONTEND": "0",
+            },
+        ) as server,
+        server.get_client() as client,
+    ):
+        path = shutil.copytree(qwen3_meowing_lora_files, tmp_path / "adapter")
+        name = "same-path-reload"
+
+        def load(adapter_name, inplace=False):
+            client.post(
+                "load_lora_adapter",
+                cast_to=str,
+                body={
+                    "lora_name": adapter_name,
+                    "lora_path": str(path),
+                    "load_inplace": inplace,
+                },
+            )
+
+        def complete(adapter_name):
+            response = client.completions.create(
+                model=adapter_name, prompt=[100, 101] * 128, temperature=0, max_tokens=8
+            )
+            return response.usage.prompt_tokens_details.cached_tokens, response.choices[
+                0
+            ].text
+
+        load(name)
+        complete(name)
+        warm_hits, _ = complete(name)
+        assert warm_hits > 0
+
+        shutil.copytree(qwen3_woofing_lora_files, path, dirs_exist_ok=True)
+        load(name, inplace=True)
+        hits, updated = complete(name)
+        assert hits == 0
+
+        cold_name = "same-path-cold-reference"
+        load(cold_name)
+        cold_hits, reference = complete(cold_name)
+        assert cold_hits == 0
+        assert updated == reference
