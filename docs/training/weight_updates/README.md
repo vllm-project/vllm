@@ -54,6 +54,7 @@ applies, else [layerwise reload](layerwise.md).
 | [nccl_m2n](engines/m2n.md) | NCCL M2N reshard | Trainer and inference use different sharding layouts |
 | [ModelExpress](engines/modelexpress.md) | ModelExpress version-based transfer | Install immutable published weight versions, including object-storage checkpoints and deltas |
 | [Connex](engines/connex.md) | One-sided RDMA reads with tree fan-out | Elastic rollout pools where engines join, leave or fail during updates |
+| [Mooncake](engines/mooncake.md) | Cross-platform one-sided RDMA/TCP reads | Multi-version peer replica pull and trainer CPU offload across CUDA, ROCm, and NPU without external registry servers |
 
 ## Quickstart
 

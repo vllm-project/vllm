@@ -243,6 +243,12 @@ WeightTransferEngineFactory.register_engine(
     "ConnexWeightTransferEngine",
 )
 
+WeightTransferEngineFactory.register_engine(
+    "mooncake",
+    "vllm.distributed.weight_transfer.mooncake_engine",
+    "MooncakeWeightTransferEngine",
+)
+
 
 # Trainer-side engines, parallel to the worker registry above.
 WeightTransferTrainerFactory.register_engine(
@@ -285,4 +291,10 @@ WeightTransferTrainerFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "mooncake",
+    "vllm.distributed.weight_transfer.mooncake_engine",
+    "MooncakeTrainerWeightTransferEngine",
 )
