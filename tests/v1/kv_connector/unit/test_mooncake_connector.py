@@ -2772,20 +2772,24 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
     assert "region counts" in count_err
 
 
+# A nonzero tail is the ROCm page padding of the shared allocation; it must not
+# change the registered layout, or P and D ranks can disagree on it.
+@pytest.mark.parametrize("tail", [0, 512])
 @pytest.mark.parametrize(
     ("num_groups", "expected_group_index"),
     [(1, 0), (2, _SHARED_REGION_GROUP_ID)],
 )
 def test_register_kv_caches_collapses_shared_mla_storage(
-    num_groups, expected_group_index
+    num_groups, expected_group_index, tail
 ):
     """Shared backing collapses to one packed region; two groups mark it -1."""
     num_blocks = 4
-    packed_row = 256
+    packed_row = 1024
     with mooncake_register_worker(
         _make_packed_mla_kv_cache_config(num_blocks, num_groups=num_groups)
     ) as (worker, reg):
-        backing = torch.zeros((num_blocks, packed_row), dtype=torch.uint8)
+        raw = torch.zeros(num_blocks * packed_row + tail, dtype=torch.uint8)
+        backing = raw[: num_blocks * packed_row].view(num_blocks, packed_row)
         worker.register_kv_caches(
             {
                 "model.layers.0.mla_attn": backing,

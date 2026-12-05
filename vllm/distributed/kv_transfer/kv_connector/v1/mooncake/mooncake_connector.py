@@ -2610,10 +2610,10 @@ class MooncakeConnectorWorker:
                     storage_is_block_major = False
             else:
                 block_stride = cache.stride(0) * cache.element_size()
-                storage_is_block_major = (
-                    tensor_blocks > 0
-                    and tensor_blocks * block_stride == storage.nbytes()
-                )
+                # Like NIXL, tolerate a sub-block tail: ROCm pads the shared
+                # allocation to a page boundary.
+                tail = storage.nbytes() - tensor_blocks * block_stride
+                storage_is_block_major = tensor_blocks > 0 and 0 <= tail < block_stride
                 hnc_contiguous = (
                     cache.ndim == 4
                     and cache.stride(2) == cache.shape[3]
