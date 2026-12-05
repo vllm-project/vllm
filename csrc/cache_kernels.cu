@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <cassert>
 #include <cstdlib>
 
@@ -70,9 +71,21 @@ void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
   const int64_t* bm_ptr = block_mapping.const_data_ptr<int64_t>();
   const int64_t bm_stride0 = block_mapping.stride(0);
   const int64_t bm_stride1 = block_mapping.stride(1);
+  // block_mapping is enforced CPU above, so these bounds checks add no
+  // device sync. Out-of-range ids would memcpy outside the tensors
+  // (issue #70761).
+  STD_TORCH_CHECK(block_size_in_bytes > 0, "block_size_in_bytes must be > 0");
+  const int64_t src_num_blocks = src.nbytes() / block_size_in_bytes;
+  const int64_t dst_num_blocks = dst.nbytes() / block_size_in_bytes;
   for (size_t i = 0; i < num_blocks; i++) {
     int64_t src_block_number = bm_ptr[i * bm_stride0];
     int64_t dst_block_number = bm_ptr[i * bm_stride0 + bm_stride1];
+    STD_TORCH_CHECK(
+        src_block_number >= 0 && src_block_number < src_num_blocks &&
+            dst_block_number >= 0 && dst_block_number < dst_num_blocks,
+        "swap_blocks: block_mapping row ", i, " maps ", src_block_number,
+        " -> ", dst_block_number, ", but src has ", src_num_blocks,
+        " blocks and dst has ", dst_num_blocks);
     int64_t src_offset = src_block_number * block_size_in_bytes;
     int64_t dst_offset = dst_block_number * block_size_in_bytes;
     cudaMemcpyAsync(dst_ptr + dst_offset, src_ptr + src_offset,
@@ -271,12 +284,17 @@ __global__ void reshape_and_cache_kernel(
     cache_t* __restrict__ value_cache,   // [num_blocks, num_heads, head_size,
                                          // block_size]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int key_stride, const int value_stride, const int num_heads,
     const int head_size, const int block_size, const int x,
     const float* k_scale, const float* v_scale, const bool interleaved_v) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
 
@@ -339,6 +357,7 @@ __global__ void reshape_and_cache_flash_kernel(
     cache_t* __restrict__ key_cache,     // NHD or HND, shape see comments below
     cache_t* __restrict__ value_cache,   // same above
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int64_t block_stride, const int64_t page_stride,
     const int64_t head_stride, const int64_t key_stride,
     const int64_t value_stride, const int num_heads, const int head_size,
@@ -346,8 +365,11 @@ __global__ void reshape_and_cache_flash_kernel(
     const int kv_scale_stride) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -433,6 +455,7 @@ __global__ void reshape_and_cache_flash_kernel_asym(
     cache_t* __restrict__ key_cache,
     cache_t* __restrict__ value_cache,         // same, with v_head_size
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int64_t block_stride, const int64_t page_stride,
     const int64_t head_stride, const int64_t key_stride,
     const int64_t value_stride, const int num_heads, const int head_size,
@@ -440,8 +463,11 @@ __global__ void reshape_and_cache_flash_kernel_asym(
     const float* v_scale, const int kv_scale_stride) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -495,6 +521,7 @@ __global__ void concat_and_cache_mla_kernel(
     cache_t* __restrict__ kv_cache,  // [num_blocks, block_size, (kv_lora_rank
                                      // + pe_dim)]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int block_stride,                    //
     const int entry_stride,                    //
     const int kv_c_stride,                     //
@@ -506,8 +533,11 @@ __global__ void concat_and_cache_mla_kernel(
 ) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -547,6 +577,7 @@ __global__ void concat_and_cache_mla_grouped_kernel(
     const int64_t* __restrict__ kv_cache_ptrs,  // [num_layers]
     const float* __restrict__ kv_scales,        // [num_layers] or nullptr
     const int64_t* __restrict__ slot_mapping,   // [num_layers, num_tokens]
+    const int64_t num_slots,                    // upper bound of valid slots
     const int64_t kv_c_layer_stride, const int64_t kv_c_token_stride,
     const int64_t k_pe_layer_stride, const int64_t k_pe_token_stride,
     const int64_t slot_layer_stride, const int64_t block_stride,
@@ -556,8 +587,11 @@ __global__ void concat_and_cache_mla_grouped_kernel(
   const int64_t layer_idx = blockIdx.y;
   const int64_t slot_idx =
       slot_mapping[layer_idx * slot_layer_stride + token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -600,6 +634,7 @@ __global__ void concat_and_cache_ds_mla_kernel(
     cache_t* __restrict__ kv_cache,  // [num_blocks, block_size, (kv_lora_rank
                                      // + pe_dim)]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int block_stride,                    //
     const int entry_stride,                    //
     const int kv_c_stride,                     //
@@ -612,8 +647,11 @@ __global__ void concat_and_cache_ds_mla_kernel(
 ) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensors: a silent out-of-bounds write
+  // (issue #70761). Skip those tokens like padding; a host-side value
+  // check would need a device sync on this hot path.
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -707,6 +745,7 @@ __global__ void indexer_k_quant_and_cache_kernel(
     const scalar_t* __restrict__ k,  // [num_tokens, head_dim]
     cache_t* __restrict__ kv_cache,  // [num_blocks, block_size, cache_stride]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t num_slots,                   // upper bound of valid slots
     const int head_dim,                        // dimension of each head
     const int quant_block_size,                // quantization block size
     const int cache_block_size,                // cache block size
@@ -724,8 +763,9 @@ __global__ void indexer_k_quant_and_cache_kernel(
   const int64_t block_idx = slot_idx / cache_block_size;
   const int64_t block_offset = slot_idx % cache_block_size;
 
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0 || (head_dim_idx >= head_dim)) {
+  // NOTE: slot_idx can be -1 if the token is padded. slot_idx >= num_slots
+  // would write outside the cache tensor (issue #70761); skip like padding.
+  if (slot_idx < 0 || slot_idx >= num_slots || (head_dim_idx >= head_dim)) {
     return;
   }
 
@@ -787,6 +827,7 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
     const int64_t block_stride,           // stride for each block in kv_cache
     const int64_t cache_token_stride,     // stride for each token in kv_cache
     const int64_t cache_block_size,  // num_tokens for each block in kv_cache
+    const int64_t num_cache_blocks,  // number of blocks in kv_cache
     const int num_blocks,            // number of blocks
     const int num_tokens,            // number of tokens
     const int quant_block_size       // quantization block size
@@ -824,6 +865,11 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
   const int inbatch_seq_idx = token_idx - cu_seq_lens[batch];
   const int block_idx =
       block_table[batch * num_blocks + inbatch_seq_idx / cache_block_size];
+  // An out-of-range page id would read past the cache buffer (issue
+  // #70761). Skip the token instead of reading OOB memory.
+  if (block_idx < 0 || block_idx >= num_cache_blocks) {
+    return;
+  }
   const int64_t src_block_offset = block_idx * block_stride;
   const int64_t cache_inblock_offset =
       (inbatch_seq_idx % cache_block_size) * head_dim + head_idx;
@@ -847,16 +893,16 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)                     \
-  vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>                   \
-      <<<grid, block, 0, stream>>>(                                         \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                          \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                        \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                 \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),               \
-          slot_mapping.const_data_ptr<int64_t>(), key_stride, value_stride, \
-          num_heads, head_size, block_size, x,                              \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),               \
+#define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)                  \
+  vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>                \
+      <<<grid, block, 0, stream>>>(                                      \
+          reinterpret_cast<KV_T*>(key.data_ptr()),                       \
+          reinterpret_cast<KV_T*>(value.data_ptr()),                     \
+          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),              \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),            \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, key_stride, \
+          value_stride, num_heads, head_size, block_size, x,             \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),            \
           reinterpret_cast<const float*>(v_scale.data_ptr()), interleaved_v);
 
 void reshape_and_cache(
@@ -875,6 +921,7 @@ void reshape_and_cache(
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int block_size = key_cache.size(3);
+  int64_t num_slots = key_cache.size(0) * block_size;
   int x = key_cache.size(4);
 
   int key_stride = key.stride(0);
@@ -894,31 +941,32 @@ void reshape_and_cache(
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE_FLASH_ASYM(KV_T, CACHE_T, KV_DTYPE)           \
-  vllm::reshape_and_cache_flash_kernel_asym<KV_T, CACHE_T, KV_DTYPE>         \
-      <<<grid, block, 0, stream>>>(                                          \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                         \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          v_head_size, block_size,                                           \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),                \
-          reinterpret_cast<const float*>(v_scale.data_ptr()),                \
+#define CALL_RESHAPE_AND_CACHE_FLASH_ASYM(KV_T, CACHE_T, KV_DTYPE)         \
+  vllm::reshape_and_cache_flash_kernel_asym<KV_T, CACHE_T, KV_DTYPE>       \
+      <<<grid, block, 0, stream>>>(                                        \
+          reinterpret_cast<KV_T*>(key.data_ptr()),                         \
+          reinterpret_cast<KV_T*>(value.data_ptr()),                       \
+          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),              \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, block_stride, \
+          page_stride, head_stride, key_stride, value_stride, num_heads,   \
+          head_size, v_head_size, block_size,                              \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),              \
+          reinterpret_cast<const float*>(v_scale.data_ptr()),              \
           kv_scale_stride);
 
-#define CALL_RESHAPE_AND_CACHE_FLASH(KV_T, CACHE_T, KV_DTYPE)                \
-  vllm::reshape_and_cache_flash_kernel<KV_T, CACHE_T, KV_DTYPE>              \
-      <<<grid, block, 0, stream>>>(                                          \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                         \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          block_size, reinterpret_cast<const float*>(k_scale.data_ptr()),    \
-          reinterpret_cast<const float*>(v_scale.data_ptr()),                \
+#define CALL_RESHAPE_AND_CACHE_FLASH(KV_T, CACHE_T, KV_DTYPE)              \
+  vllm::reshape_and_cache_flash_kernel<KV_T, CACHE_T, KV_DTYPE>            \
+      <<<grid, block, 0, stream>>>(                                        \
+          reinterpret_cast<KV_T*>(key.data_ptr()),                         \
+          reinterpret_cast<KV_T*>(value.data_ptr()),                       \
+          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),              \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, block_stride, \
+          page_stride, head_stride, key_stride, value_stride, num_heads,   \
+          head_size, block_size,                                           \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),              \
+          reinterpret_cast<const float*>(v_scale.data_ptr()),              \
           kv_scale_stride);
 
 void reshape_and_cache_flash(
@@ -973,6 +1021,7 @@ void reshape_and_cache_flash(
 
   // Original FP8/auto path.
   int block_size = key_cache.size(1);
+  int64_t num_slots = key_cache.size(0) * block_size;
 
   int64_t key_stride = key.stride(0);
   int64_t value_stride = value.stride(0);
@@ -1018,15 +1067,15 @@ void reshape_and_cache_flash(
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define LAUNCH_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE)      \
-  vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE>      \
-      <<<grid, block, 0, stream>>>(                                           \
-          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                           \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                    \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, entry_stride, \
-          kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, block_size,         \
-          reinterpret_cast<const float*>(scale.data_ptr()));
+#define LAUNCH_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE)   \
+  vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE>   \
+      <<<grid, block, 0, stream>>>(                                        \
+          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                        \
+          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                        \
+          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                 \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, block_stride, \
+          entry_stride, kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim,    \
+          block_size, reinterpret_cast<const float*>(scale.data_ptr()));
 
 #define CALL_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE)      \
   if (skip_scale) {                                             \
@@ -1037,15 +1086,16 @@ void reshape_and_cache_flash(
 
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
-#define CALL_CONCAT_AND_CACHE_DS_MLA(KV_T, CACHE_T, KV_DTYPE)                 \
-  vllm::concat_and_cache_ds_mla_kernel<KV_T, CACHE_T, KV_DTYPE>               \
-      <<<grid, block, 0, stream>>>(                                           \
-          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                           \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                    \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, entry_stride, \
-          kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, block_size,         \
-          has_rope_tail, reinterpret_cast<const float*>(scale.data_ptr()));
+#define CALL_CONCAT_AND_CACHE_DS_MLA(KV_T, CACHE_T, KV_DTYPE)              \
+  vllm::concat_and_cache_ds_mla_kernel<KV_T, CACHE_T, KV_DTYPE>            \
+      <<<grid, block, 0, stream>>>(                                        \
+          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                        \
+          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                        \
+          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                 \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, block_stride, \
+          entry_stride, kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim,    \
+          block_size, has_rope_tail,                                       \
+          reinterpret_cast<const float*>(scale.data_ptr()));
 
 void concat_and_cache_mla(
     torch::stable::Tensor& kv_c,      // [num_tokens, kv_lora_rank]
@@ -1069,6 +1119,7 @@ void concat_and_cache_mla(
   int kv_lora_rank = kv_c.size(1);
   int pe_dim = k_pe.size(1);
   int block_size = kv_cache.size(1);
+  int64_t num_slots = kv_cache.size(0) * block_size;
   const int64_t row_bytes = kv_cache.size(2) * kv_cache.element_size();
   const bool has_rope_tail = row_bytes == 656;
 
@@ -1159,7 +1210,8 @@ void concat_and_cache_mla_grouped(
     torch::stable::Tensor& slot_mapping,   // [num_layers, num_tokens] int64
     int64_t block_size, int64_t block_stride, int64_t entry_stride,
     std::optional<torch::stable::Tensor> kv_scales,  // [num_layers] or None
-    const std::string& kv_cache_dtype) {
+    const std::string& kv_cache_dtype,
+    int64_t num_slots) {  // per-layer slot bound; < 0 disables check
   const bool use_fp8 = kv_cache_dtype == "fp8" ||
                        kv_cache_dtype == "fp8_e4m3" ||
                        kv_cache_dtype == "fp8_e5m2";
@@ -1221,6 +1273,7 @@ void concat_and_cache_mla_grouped(
       kv_c.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
 
+  const int64_t num_slots_checked = (num_slots >= 0) ? num_slots : INT64_MAX;
   const dim3 grid(num_tokens, num_layers);
   const dim3 block(std::min(kv_lora_rank, 512));
 
@@ -1231,23 +1284,23 @@ void concat_and_cache_mla_grouped(
             reinterpret_cast<const uint16_t*>(kv_c.data_ptr()),
             reinterpret_cast<const uint16_t*>(k_pe.data_ptr()),
             kv_cache_ptrs.const_data_ptr<int64_t>(), nullptr,
-            slot_mapping.const_data_ptr<int64_t>(), kv_c_layer_stride,
-            kv_c_token_stride, k_pe_layer_stride, k_pe_token_stride,
-            slot_layer_stride, block_stride, entry_stride, kv_lora_rank, pe_dim,
-            block_size);
+            slot_mapping.const_data_ptr<int64_t>(), num_slots_checked,
+            kv_c_layer_stride, kv_c_token_stride, k_pe_layer_stride,
+            k_pe_token_stride, slot_layer_stride, block_stride, entry_stride,
+            kv_lora_rank, pe_dim, block_size);
     return;
   }
 
-#define LAUNCH_GROUPED_FP8(KV_DTYPE)                                           \
-  vllm::concat_and_cache_mla_grouped_kernel<__nv_bfloat16, uint8_t, KV_DTYPE>  \
-      <<<grid, block, 0, stream>>>(                                            \
-          reinterpret_cast<const __nv_bfloat16*>(kv_c.data_ptr()),             \
-          reinterpret_cast<const __nv_bfloat16*>(k_pe.data_ptr()),             \
-          kv_cache_ptrs.const_data_ptr<int64_t>(), kv_scales_ptr,              \
-          slot_mapping.const_data_ptr<int64_t>(), kv_c_layer_stride,           \
-          kv_c_token_stride, k_pe_layer_stride, k_pe_token_stride,             \
-          slot_layer_stride, block_stride, entry_stride, kv_lora_rank, pe_dim, \
-          block_size)
+#define LAUNCH_GROUPED_FP8(KV_DTYPE)                                          \
+  vllm::concat_and_cache_mla_grouped_kernel<__nv_bfloat16, uint8_t, KV_DTYPE> \
+      <<<grid, block, 0, stream>>>(                                           \
+          reinterpret_cast<const __nv_bfloat16*>(kv_c.data_ptr()),            \
+          reinterpret_cast<const __nv_bfloat16*>(k_pe.data_ptr()),            \
+          kv_cache_ptrs.const_data_ptr<int64_t>(), kv_scales_ptr,             \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots_checked,          \
+          kv_c_layer_stride, kv_c_token_stride, k_pe_layer_stride,            \
+          k_pe_token_stride, slot_layer_stride, block_stride, entry_stride,   \
+          kv_lora_rank, pe_dim, block_size)
 
   if (kv_cache_dtype == "fp8_e5m2") {
     LAUNCH_GROUPED_FP8(vllm::Fp8KVCacheDataType::kFp8E5M2);
@@ -1396,7 +1449,8 @@ __global__ void gather_and_maybe_dequant_cache_page(
     const int32_t num_tokens, const int32_t block_size,
     const int64_t block_table_stride, const int64_t cache_block_stride,
     const int64_t cache_entry_stride, const int64_t dst_entry_stride,
-    const float* __restrict__ scale, const int32_t* __restrict__ seq_starts) {
+    const int32_t num_cache_blocks, const float* __restrict__ scale,
+    const int32_t* __restrict__ seq_starts) {
   constexpr int32_t vec_size = sizeof(float4) / sizeof(scalar_t);
   constexpr int32_t vec_iter_cnt = ENTRY_SIZE / vec_size;
   static_assert(ENTRY_SIZE % vec_size == 0);
@@ -1424,6 +1478,9 @@ __global__ void gather_and_maybe_dequant_cache_page(
     if (copy_task) {
       physical_block =
           block_table[page.req_id * block_table_stride + page.logical_block];
+      // An out-of-range page id would read past the cache buffer (issue
+      // #70761). Skip the copy instead of gathering OOB memory.
+      copy_task = physical_block >= 0 && physical_block < num_cache_blocks;
     }
   }
   __syncthreads();
@@ -1467,17 +1524,18 @@ __global__ void gather_and_maybe_dequant_cache_page(
 // SCALAR_T is the data type of the destination tensor.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, ENTRY_SZ)            \
-  vllm::gather_and_maybe_dequant_cache_page<SCALAR_T, CACHE_T, KV_DTYPE,    \
-                                            ENTRY_SZ>                       \
-      <<<grid, block, 0, stream>>>(                                         \
-          reinterpret_cast<CACHE_T*>(src_cache.data_ptr()),                 \
-          reinterpret_cast<SCALAR_T*>(dst.data_ptr()),                      \
-          block_table.const_data_ptr<int32_t>(),                            \
-          cu_seq_lens.const_data_ptr<int32_t>(), num_reqs,                  \
-          static_cast<int32_t>(num_tokens), block_size, block_table_stride, \
-          cache_block_stride, cache_entry_stride, dst_entry_stride,         \
-          reinterpret_cast<const float*>(scale.data_ptr()), seq_starts_ptr)
+#define CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, ENTRY_SZ)              \
+  vllm::gather_and_maybe_dequant_cache_page<SCALAR_T, CACHE_T, KV_DTYPE,      \
+                                            ENTRY_SZ>                         \
+      <<<grid, block, 0, stream>>>(                                           \
+          reinterpret_cast<CACHE_T*>(src_cache.data_ptr()),                   \
+          reinterpret_cast<SCALAR_T*>(dst.data_ptr()),                        \
+          block_table.const_data_ptr<int32_t>(),                              \
+          cu_seq_lens.const_data_ptr<int32_t>(), num_reqs,                    \
+          static_cast<int32_t>(num_tokens), block_size, block_table_stride,   \
+          cache_block_stride, cache_entry_stride, dst_entry_stride,           \
+          num_cache_blocks, reinterpret_cast<const float*>(scale.data_ptr()), \
+          seq_starts_ptr)
 
 #define CALL_GATHER_CACHE_576(SCALAR_T, CACHE_T, KV_DTYPE) \
   CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, 576)
@@ -1509,6 +1567,7 @@ void gather_and_maybe_dequant_cache(
   (void)token_to_seq;
 
   int32_t block_size = src_cache.size(1);
+  const int32_t num_cache_blocks = static_cast<int32_t>(src_cache.size(0));
   int32_t head_dim = dst.size(-1);
 
   STD_TORCH_CHECK(
@@ -1604,7 +1663,7 @@ __global__ void cp_gather_and_upconvert_fp8_kv_cache_page(
     const int32_t block_size, const int32_t total_tokens,
     const int64_t block_table_stride, const int64_t cache_block_stride,
     const int64_t cache_entry_stride, const int64_t dst_entry_stride,
-    const int32_t* __restrict__ seq_starts,
+    const int32_t num_cache_blocks, const int32_t* __restrict__ seq_starts,
     const uint8_t* __restrict__ host_cache,
     const int32_t* __restrict__ host_row_ids,
     const int32_t* __restrict__ device_row_ids,
@@ -1621,6 +1680,9 @@ __global__ void cp_gather_and_upconvert_fp8_kv_cache_page(
     if (has_task) {
       physical_block =
           block_table[page.req_id * block_table_stride + page.logical_block];
+      // An out-of-range page id would read past the cache buffer (issue
+      // #70761). Skip the page instead of gathering OOB memory.
+      has_task = physical_block >= 0 && physical_block < num_cache_blocks;
     }
   }
   __syncthreads();
@@ -1666,7 +1728,7 @@ __global__ void cp_gather_cache_page(
     const int32_t entry_size_bytes, const int32_t total_tokens,
     const int64_t block_table_stride, const int64_t cache_block_stride,
     const int64_t cache_entry_stride, const int64_t dst_entry_stride,
-    const int32_t* __restrict__ seq_starts) {
+    const int32_t num_cache_blocks, const int32_t* __restrict__ seq_starts) {
   constexpr int32_t threads_per_token = 32;
   constexpr int32_t tokens_per_cta = 256 / threads_per_token;
   __shared__ GatherPageTask page;
@@ -1680,6 +1742,9 @@ __global__ void cp_gather_cache_page(
     if (has_task) {
       physical_block =
           block_table[page.req_id * block_table_stride + page.logical_block];
+      // An out-of-range page id would read past the cache buffer (issue
+      // #70761). Skip the page instead of gathering OOB memory.
+      has_task = physical_block >= 0 && physical_block < num_cache_blocks;
     }
   }
   __syncthreads();
@@ -1761,6 +1826,7 @@ void cp_gather_cache(
   const cudaStream_t stream = get_current_cuda_stream();
 
   int32_t block_size = src_cache.size(1);
+  const int32_t num_cache_blocks = static_cast<int32_t>(src_cache.size(0));
   int32_t entry_size = torch::stable::flatten(src_cache, 2, -1).size(2);
 
   STD_TORCH_CHECK(
@@ -1837,7 +1903,7 @@ void cp_gather_cache(
           cu_seq_lens.const_data_ptr<int32_t>(), num_reqs, block_size, \
           entry_size_bytes, total_tokens, block_table_stride,          \
           cache_block_stride, cache_entry_stride, dst_entry_stride,    \
-          seq_starts_ptr)
+          num_cache_blocks, seq_starts_ptr)
 
   if (contiguous_entries && vectorized) {
     CALL_CP_GATHER_CACHE(true, true);
@@ -1867,6 +1933,7 @@ void cp_gather_and_upconvert_fp8_kv_cache(
   const cudaStream_t stream = get_current_cuda_stream();
 
   int32_t block_size = src_cache.size(1);
+  const int32_t num_cache_blocks = static_cast<int32_t>(src_cache.size(0));
   int32_t head_dim = dst.size(1);
 
   STD_TORCH_CHECK(
@@ -1978,8 +2045,8 @@ void cp_gather_and_upconvert_fp8_kv_cache(
       workspace_starts.const_data_ptr<int32_t>(),
       static_cast<int32_t>(batch_size), block_size, total_tokens,
       block_table_stride, cache_block_stride, cache_entry_stride,
-      dst_entry_stride, seq_starts_ptr, host_cache_ptr, host_row_ids_ptr,
-      device_row_ids_ptr, host_entry_stride);
+      dst_entry_stride, num_cache_blocks, seq_starts_ptr, host_cache_ptr,
+      host_row_ids_ptr, device_row_ids_ptr, host_entry_stride);
 }
 
 void cp_gather_and_upconvert_nvfp4_kv_cache(
@@ -2058,13 +2125,14 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
 }
 
 // Macro to dispatch the kernel based on the data type.
-#define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)               \
-  vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>             \
-      <<<grid, block, 0, stream>>>(                                           \
-          reinterpret_cast<KV_T*>(k.data_ptr()),                              \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                    \
-          slot_mapping.const_data_ptr<int64_t>(), head_dim, quant_block_size, \
-          cache_block_size, cache_block_stride, use_ue8m0, use_mx_scale);
+#define CALL_INDEXER_K_QUANT_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)              \
+  vllm::indexer_k_quant_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>            \
+      <<<grid, block, 0, stream>>>(                                          \
+          reinterpret_cast<KV_T*>(k.data_ptr()),                             \
+          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                   \
+          slot_mapping.const_data_ptr<int64_t>(), num_slots, head_dim,       \
+          quant_block_size, cache_block_size, cache_block_stride, use_ue8m0, \
+          use_mx_scale);
 
 void indexer_k_quant_and_cache(
     torch::stable::Tensor& k,         // [num_tokens, head_dim]
@@ -2075,6 +2143,7 @@ void indexer_k_quant_and_cache(
   int num_tokens = k.size(0);
   int head_dim = k.size(1);
   int cache_block_size = kv_cache.size(1);
+  int64_t num_slots = kv_cache.size(0) * cache_block_size;
   int64_t cache_block_stride = kv_cache.stride(0);
   // "mxfp8" stores the ue8m0 scale as four packed UE8M0 bytes, the MX scales
   // DeepGEMM's SM100 MQA logits kernels read.
@@ -2104,18 +2173,18 @@ void indexer_k_quant_and_cache(
 }
 
 // Macro to dispatch the kernel based on the data amount.
-#define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)                    \
-  vllm::cp_gather_indexer_k_quant_cache_kernel<BLOCK_Y_SIZE>                  \
-      <<<dim3((num_tokens + BLOCK_Y_SIZE - 1) / BLOCK_Y_SIZE,                 \
-              (head_dim + 8 * vec_size - 1) / (8 * vec_size)),                \
-         dim3(8, BLOCK_Y_SIZE), 0, stream>>>(                                 \
-          reinterpret_cast<char*>(kv_cache.data_ptr()),                       \
-          reinterpret_cast<char*>(dst_k.data_ptr()),                          \
-          reinterpret_cast<char*>(dst_scale.data_ptr()),                      \
-          block_table.const_data_ptr<int32_t>(),                              \
-          cu_seq_lens.const_data_ptr<int32_t>(), batch_size, dst_k.stride(0), \
-          dst_k.size(1), kv_cache.stride(0), kv_cache.stride(1),              \
-          kv_cache.size(1), block_table.size(1), num_tokens,                  \
+#define CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(BLOCK_Y_SIZE)                     \
+  vllm::cp_gather_indexer_k_quant_cache_kernel<BLOCK_Y_SIZE>                   \
+      <<<dim3((num_tokens + BLOCK_Y_SIZE - 1) / BLOCK_Y_SIZE,                  \
+              (head_dim + 8 * vec_size - 1) / (8 * vec_size)),                 \
+         dim3(8, BLOCK_Y_SIZE), 0, stream>>>(                                  \
+          reinterpret_cast<char*>(kv_cache.data_ptr()),                        \
+          reinterpret_cast<char*>(dst_k.data_ptr()),                           \
+          reinterpret_cast<char*>(dst_scale.data_ptr()),                       \
+          block_table.const_data_ptr<int32_t>(),                               \
+          cu_seq_lens.const_data_ptr<int32_t>(), batch_size, dst_k.stride(0),  \
+          dst_k.size(1), kv_cache.stride(0), kv_cache.stride(1),               \
+          kv_cache.size(1), kv_cache.size(0), block_table.size(1), num_tokens, \
           quant_block_size);
 
 void cp_gather_indexer_k_quant_cache(
