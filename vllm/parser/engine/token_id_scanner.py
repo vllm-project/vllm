@@ -79,7 +79,7 @@ class TokenIDScanner:
 
     @staticmethod
     def _match_prefix(expected: str, actual: str) -> tuple[int, int] | None:
-        """Align *expected* and *actual* from index 0, tolerating spaces
+        """Align expected and actual from index 0, tolerating spaces
         inserted by context-dependent (e.g. Metaspace) detokenization."""
         i = 0
         j = 0
