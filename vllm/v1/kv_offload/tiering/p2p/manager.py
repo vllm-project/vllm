@@ -526,7 +526,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         decoder are the same node; that session is then finished once per
         distinct kv_request_id.
         """
-        self._fetching.pop(req_context.req_id, None)
+        request = self._fetching.pop(req_context.req_id, None)
         source = _parse_source(req_context.kv_transfer_params)
         dest = _parse_dest(req_context.kv_transfer_params)
         source_id = source.kv_request_id if source is not None else None
@@ -546,7 +546,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 # consumers send their terminal via ClientRole.finish.
                 source_session.finish_request(
                     source.kv_request_id,
-                    notify_peer=not source.do_probe and not source.pd_fetch_submitted,
+                    notify_peer=not source.do_probe
+                    and not (request is not None and request.pd_fetch_submitted),
                 )
 
         if dest_id is not None:

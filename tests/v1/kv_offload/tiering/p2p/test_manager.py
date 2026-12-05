@@ -997,6 +997,7 @@ class TestOnRequestFinished:
         mgr._sessions[peer_id] = session
         ctx = _req_context(kv_params=_remote_prefiller_kv_params(kv_request_id="req-1"))
         job = _job_metadata(1, kv_params=ctx.kv_transfer_params)
+        mgr.on_new_request(job.req_context)
         mgr.submit_load(job)
         mgr.on_request_finished(job.req_context)
         assert session.finishes == ["req-1"]
