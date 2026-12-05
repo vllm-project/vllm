@@ -305,9 +305,20 @@ class TestShouldSkipWeight:
             "model.layers.0.mlp.experts.200.gate_proj.weight_packed", self.local_ids
         )
 
-    def test_remote_expert_scale_not_skipped(self):
+    def test_local_qweight_expert_not_skipped(self):
         assert not should_skip_weight(
-            "model.layers.0.mlp.experts.200.gate_proj.weight_scale", self.local_ids
+            "model.layers.0.mlp.experts.10.gate_proj.qweight", self.local_ids
+        )
+
+    def test_remote_qweight_expert_skipped(self):
+        assert should_skip_weight(
+            "model.layers.0.mlp.experts.200.gate_proj.qweight", self.local_ids
+        )
+
+    @pytest.mark.parametrize("suffix", ["weight_scale", "scales", "qzeros", "g_idx"])
+    def test_remote_expert_scale_not_skipped(self, suffix: str):
+        assert not should_skip_weight(
+            f"model.layers.0.mlp.experts.200.gate_proj.{suffix}", self.local_ids
         )
 
     def test_boundary_expert(self):
