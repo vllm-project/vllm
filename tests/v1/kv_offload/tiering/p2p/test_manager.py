@@ -1378,6 +1378,7 @@ class TestHasPendingWork:
             connector = object.__new__(OffloadingConnector)
             connector.connector_scheduler = connector_scheduler
             scheduler = object.__new__(Scheduler)
+            scheduler.ple_connector = None
             scheduler._pause_state = PauseState.PAUSED_NEW
             scheduler.running = []
             scheduler.waiting = []
@@ -1443,6 +1444,7 @@ class TestHasPendingWork:
             connector = object.__new__(OffloadingConnector)
             connector.connector_scheduler = connector_scheduler
             scheduler = object.__new__(Scheduler)
+            scheduler.ple_connector = None
             scheduler._pause_state = PauseState.PAUSED_NEW
             scheduler.running = []
             scheduler.waiting = []

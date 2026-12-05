@@ -85,6 +85,7 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.ple.adapter import PLEStagingTarget
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import (
@@ -95,8 +96,10 @@ from .hyperconnection import (
 )
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
+from .ngram_embedding import Qwen4ExpPLEStagedEmbedding
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
+from .ple_lookup import PLE_TABLE_SHARD, build_ple_lookup, ple_layer_index
 from .qsa import Qwen4ExpQSAAttention
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
@@ -159,6 +162,12 @@ _QWEN4_EXP_IGNORED_MISSING_SUFFIXES = [
     "_weight_scale",
     "_input_scale",
 ]
+
+
+def _is_ple_table_shard(name: str) -> bool:
+    suffix = name.rpartition(".ple_embedding.")[2]
+    return PLE_TABLE_SHARD.fullmatch(suffix) is not None
+
 
 # The checkpoint stores these projections separately; runtime packs each group
 # into adjacent logical shards of a MergedColumnParallelLinear.
@@ -842,6 +851,12 @@ class Qwen4ExpForCausalLM(
         self.quant_config = vllm_config.quant_config
         self.config = config
         self.scheduler_config = vllm_config.scheduler_config
+        engram = vllm_config.engram_config
+        if engram is not None and engram.prefill_ple_enabled:
+            self._ple_layer_index = ple_layer_index(
+                config.ple_layer_ids, config.num_hidden_layers
+            )
+            self.is_unused_checkpoint_weight = _is_ple_table_shard
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
@@ -871,6 +886,8 @@ class Qwen4ExpForCausalLM(
                 self.config.hc_count,
                 self.config.hidden_size * self.config.hc_count,
             )
+
+    build_ple_lookup = staticmethod(build_ple_lookup)
 
     @staticmethod
     def get_model_state_cls():
@@ -1028,6 +1045,12 @@ class Qwen4ExpForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_ple_staging_targets(self) -> tuple[PLEStagingTarget, ...]:
+        layer = self.model.layers[self._ple_layer_index]
+        embedding = layer.ple.ple_embedding.ngram_embedding
+        assert isinstance(embedding, Qwen4ExpPLEStagedEmbedding)
+        return (PLEStagingTarget(embedding.rows, embedding.rows_ready),)
+
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.model._mtp_hidden_buffer
 
@@ -1069,6 +1092,9 @@ class Qwen4ExpForConditionalGeneration(
 ):
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
 
+    def get_ple_staging_targets(self) -> tuple[PLEStagingTarget, ...]:
+        return self.language_model.get_ple_staging_targets()
+
     requires_raw_input_tokens = True
 
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
@@ -1080,6 +1106,8 @@ class Qwen4ExpForConditionalGeneration(
             "_input_mix_padding",
         ],
     }
+
+    build_ple_lookup = staticmethod(build_ple_lookup)
 
     @staticmethod
     def get_model_state_cls():
@@ -1151,6 +1179,9 @@ class Qwen4ExpForConditionalGeneration(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        self.is_unused_checkpoint_weight = getattr(
+            self.language_model, "is_unused_checkpoint_weight", None
+        )
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors

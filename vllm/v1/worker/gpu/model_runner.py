@@ -93,6 +93,9 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.ple.adapter import PLEModelAdapter
+from vllm.v1.ple.reader import PLEReader
+from vllm.v1.ple.types import PLEReaderConfig
 from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -228,6 +231,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
+        self.ple_reader: PLEReader | None = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -1264,6 +1268,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
+    def initialize_ple_reader(self, config: PLEReaderConfig, rank: int) -> None:
+        if self.ple_reader is not None:
+            raise RuntimeError("PLE reader is already initialized")
+        model = self.get_model()
+        if not isinstance(model, PLEModelAdapter):
+            raise ValueError(
+                f"{type(model).__name__} does not implement PLEModelAdapter"
+            )
+        self.ple_reader = PLEReader(config, model.get_ple_staging_targets(), rank=rank)
+
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
@@ -1857,14 +1871,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
 
-    def _merge_ec_connector_no_forward(
-        self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
+    def _no_forward(
+        self, scheduler_output: SchedulerOutput, ple_consumed: set[str]
     ) -> ModelRunnerOutput:
-        """Let the EC connector send/recv on a step with no work to run."""
-        return ModelRunnerOutput.with_ec_conn_output(
-            output,
-            self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+        """Collect connector results on a step with no model forward."""
+        output = self.kv_connector.no_forward(scheduler_output)
+        output = ModelRunnerOutput.with_ec_conn_output(
+            output, self.ec_connector.no_forward(scheduler_output).ec_connector_output
         )
+        if ple_consumed:
+            return replace(output, ple_consumed_result_ids=ple_consumed)
+        return output
 
     @torch.inference_mode()
     def execute_model(
@@ -1878,6 +1895,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        ple_consumed = (
+            self.ple_reader.release(scheduler_output.ple_retire_ids)
+            if self.ple_reader is not None and not dummy_run
+            else set()
+        )
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -1898,10 +1920,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
-                empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._merge_ec_connector_no_forward(
-                    scheduler_output, empty_output
-                )
+                return self._no_forward(scheduler_output, ple_consumed)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1955,8 +1974,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
-            empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            return self._no_forward(scheduler_output, ple_consumed)
 
         cudagraph_stats = None
         if not dummy_run:
@@ -1968,6 +1986,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            if self.ple_reader is not None:
+                self.ple_reader.stage(input_batch, scheduler_output.ple_results)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
@@ -2232,6 +2252,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
 
+        if self.ple_reader is not None:
+            self.ple_reader.finish_forward()
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2261,6 +2283,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else scheduler_output.skip_drafts
         )
         self.execute_model_state = ExecuteModelState(
+            ple_consumed_result_ids=ple_consumed,
             input_batch=input_batch,
             attn_metadata=attn_metadata,
             slot_mappings_by_layer=slot_mappings_by_layer,
@@ -2307,6 +2330,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        ple_consumed = self.execute_model_state.ple_consumed_result_ids
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2380,6 +2404,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
         )
+        if ple_consumed:
+            model_runner_output.ple_consumed_result_ids = ple_consumed
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
@@ -2570,6 +2596,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()
+        if self.ple_reader is not None:
+            self.ple_reader.close()
+            self.ple_reader = None
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018
@@ -2660,6 +2689,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    ple_consumed_result_ids: set[str] | None = None
 
 
 class BatchReqState(NamedTuple):

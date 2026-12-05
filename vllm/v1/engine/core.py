@@ -118,6 +118,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.ple.connector import PLEConnector
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -143,6 +144,7 @@ class EngineCore:
         include_finished_set: bool = False,
     ):
         # Process checkpoint lifecycle (prepare/restore).
+        self.ple_connector: PLEConnector | None = None
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
         # Whether the workers' extensible KV cache holds nothing to keep.
@@ -214,6 +216,7 @@ class EngineCore:
             hash_block_size=hash_block_size,
         )
         self._initialize_effective_attention_block_size()
+        self._initialize_ple_connector()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
@@ -709,12 +712,29 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
+    def _initialize_ple_connector(self) -> None:
+        engram = self.vllm_config.engram_config
+        if engram is None or not engram.prefill_ple_enabled:
+            return
+        from vllm.v1.core.sched.scheduler import Scheduler
+        from vllm.v1.ple.factory import create_ple_connector
+
+        if not isinstance(self.scheduler, Scheduler):
+            raise ValueError("Scheduler-side PLE requires the V1 scheduler")
+        ple_connector = create_ple_connector(self.vllm_config)
+        self.ple_connector = self.scheduler.ple_connector = ple_connector
+        self.model_executor.initialize_ple_readers(ple_connector)
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
         """
+        # Drain finished PLE releases before checking for work, so retired
+        # preparations free their capacity even on an otherwise idle step.
+        if self.ple_connector is not None:
+            self.ple_connector.poll()
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
@@ -796,6 +816,8 @@ class EngineCore:
         assert len(batch_queue) < self.batch_queue_size
 
         model_executed = False
+        if self.ple_connector is not None:
+            self.ple_connector.poll()
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
@@ -919,6 +941,7 @@ class EngineCore:
             self.model_executor.shutdown()
         if self.scheduler:
             self.scheduler.shutdown()
+        self.ple_connector = None
 
         # Undo the gc.freeze() from __init__ so that the objects allocated
         # during engine startup (model weights, KV caches, etc.) become
@@ -1307,6 +1330,8 @@ class EngineCore:
         This function could be directly used in input processing thread to allow
         request initialization running in parallel with Model forward
         """
+        if self.ple_connector is not None:
+            self.ple_connector.validate_request(request)
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
@@ -1975,6 +2000,8 @@ class EngineCoreProc(EngineCore):
             return True
 
         if self.shutdown_state == EngineShutdownState.REQUESTED:
+            if self.ple_connector is not None:
+                self.ple_connector.begin_shutdown()
             shutdown_timeout = self.vllm_config.shutdown_timeout
             mode = "abort" if shutdown_timeout == 0 else "drain"
 

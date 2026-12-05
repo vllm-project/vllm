@@ -89,6 +89,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.ple.connector import PLEConnector
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -292,6 +293,7 @@ class Scheduler(SchedulerInterface):
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
         self.grammar_compile_error_reqs: dict[str, RequestError] = {}
+        self.ple_connector: PLEConnector | None = None
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
@@ -1074,9 +1076,10 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, *, defer: bool = True) -> None:
                 request_to_skip = from_queue.pop_request()
-                self.deferred_waiting.add(request_to_skip)
+                if defer:
+                    self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1093,6 +1096,12 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Set when a head request cannot compute this step; later requests
+            # may still prefetch PLE but must not overtake it into running.
+            compute_blocked = False
+            # Set when KV block allocation failed; no later async KV load may
+            # call allocate_slots this step.
+            kv_alloc_blocked = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1100,14 +1109,24 @@ class Scheduler(SchedulerInterface):
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
-                if not loads_only:
+                can_compute = (
+                    not compute_blocked
+                    and not loads_only
+                    and input_budget > draft_slots
+                )
+                ple_can_prepare = (
+                    self.ple_connector is not None
+                    and self.ple_connector.has_prepare_capacity()
+                )
+                if can_compute or ple_can_prepare:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
                     if not request_queue and self._pause_state == PauseState.UNPAUSED:
                         request_queue = self._next_waiting_queue(take_async_kv)
                 elif (
-                    take_async_kv
+                    not kv_alloc_blocked
+                    and take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
                     and self._pause_state == PauseState.UNPAUSED
                 ):
@@ -1116,9 +1135,7 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.async_kv_waiting
                 else:
                     break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
+                if not request_queue:
                     break
 
                 request = request_queue.peek_request()
@@ -1323,6 +1340,34 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                if self.ple_connector is not None:
+                    start = effective_computed_tokens
+                    if (
+                        defer_prefills
+                        and not load_kv_async
+                        and start < request.num_tokens - 1
+                        and not ple_can_prepare
+                    ):
+                        # Prefill throttling with full PLE preparation capacity:
+                        # match the native early break instead of scanning the queue.
+                        break
+                    ple_prepare_only = not can_compute or (
+                        defer_prefills and start < request.num_tokens - 1
+                    )
+                    if not self.ple_connector.prepare_for_schedule(
+                        request,
+                        start,
+                        num_external_computed_tokens,
+                        load_kv_async=load_kv_async,
+                        prepare_only=ple_prepare_only,
+                        kv_alloc_blocked=kv_alloc_blocked,
+                    ):
+                        # A prepare-only pass just prefetches PLE; the request
+                        # is not self-blocked, so keep it out of deferred_waiting
+                        # to preserve prefill_capacity_bound and waiting stats.
+                        skip_request(request_queue, defer=not ple_prepare_only)
+                        continue
+
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
@@ -1341,12 +1386,23 @@ class Scheduler(SchedulerInterface):
                         or not self._admits_inflight_kv_load()
                     )
                 ) or (loads_only and not load_kv_async):
-                    # Past an async KV load limit, or needs a running slot while none
-                    # is free. It waits at the head of its queue; others may admit.
-                    if request_queue is not self.async_kv_waiting:
-                        break
-                    take_async_kv = False
-                    continue
+                    # Past --max-num-inflight-kv-loads, or needs a running slot
+                    # while none is free.
+                    if request_queue is self.async_kv_waiting:
+                        take_async_kv = False
+                        continue
+                    if (
+                        self.ple_connector is not None
+                        and self.ple_connector.has_prepare_capacity()
+                    ):
+                        # Keep prefetching PLE behind the blocked head, but
+                        # admit no compute this step.
+                        compute_blocked = True
+                        if load_kv_async:
+                            kv_alloc_blocked = True
+                        skip_request(request_queue, defer=False)
+                        continue
+                    break
 
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -1378,6 +1434,8 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        # PLE stages real prompt rows only.
+                        and self.ple_connector is None
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1409,6 +1467,13 @@ class Scheduler(SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
+                        if (
+                            self.ple_connector is not None
+                            and self.ple_connector.has_prepare_capacity()
+                        ):
+                            compute_blocked = True
+                            skip_request(request_queue, defer=False)
+                            continue
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
@@ -1423,6 +1488,13 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if (
+                                self.ple_connector is not None
+                                and self.ple_connector.has_prepare_capacity()
+                            ):
+                                compute_blocked = True
+                                skip_request(request_queue, defer=False)
+                                continue
                             break
                         if (
                             pad_spec_decode
@@ -1538,6 +1610,17 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if (
+                        self.ple_connector is not None
+                        and self.ple_connector.has_prepare_capacity()
+                    ):
+                        # HBM is full: keep prefetching PLE for the requests
+                        # behind this head, but admit no compute or new KV
+                        # block allocation this step.
+                        compute_blocked = True
+                        kv_alloc_blocked = True
+                        skip_request(request_queue, defer=False)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1822,6 +1905,9 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+
+        if self.ple_connector is not None:
+            self.ple_connector.update_scheduler_output(scheduler_output)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -2749,6 +2835,11 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        if self.ple_connector is not None:
+            self.ple_connector.update_from_output(
+                model_runner_output.ple_consumed_result_ids
+            )
+            request_errors.update(self.ple_connector.take_request_errors())
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3338,6 +3429,8 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.ple_connector is not None:
+            self.ple_connector.finish(request.request_id)
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
@@ -3504,6 +3597,8 @@ class Scheduler(SchedulerInterface):
         # the engine would quiesce before the connector can drain completions.
         # TODO: replace with a more general mechanism for connectors to keep
         # the scheduler alive.
+        if self.ple_connector is not None and self.ple_connector.needs_engine_step:
+            return True
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
@@ -3590,6 +3685,11 @@ class Scheduler(SchedulerInterface):
         # queued `AllECCleared` here instead of on the next request.
         self._publish_ec_events(self.encoder_cache_manager.take_events())
 
+    def _get_ple_metrics(self) -> dict[str, float]:
+        if self.ple_connector is None:
+            return {}
+        return self.ple_connector.metrics.snapshot()
+
     def make_stats(
         self,
         spec_decoding_stats: SpecDecodingStats | None = None,
@@ -3630,6 +3730,7 @@ class Scheduler(SchedulerInterface):
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
+            ple_metrics=self._get_ple_metrics(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,
             connector_prefix_cache_stats=connector_prefix_cache_stats,
@@ -3662,6 +3763,9 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.ple_connector is not None:
+            self.ple_connector.close(consumers_stopped=True)
+            self.ple_connector = None
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.ec_event_publisher:

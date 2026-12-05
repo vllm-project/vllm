@@ -35,6 +35,7 @@ from vllm.tasks import ScoreType
 from vllm.transformers_utils.dynamic_module import try_get_class_from_dynamic_module
 from vllm.utils.file_utils import atomic_writer
 from vllm.utils.hashing import safe_hash
+from vllm.v1.ple.adapter import PLEModelAdapter
 
 if TYPE_CHECKING:
     from vllm.config.model import AttnTypeStr
@@ -1027,6 +1028,7 @@ class _ModelInfo:
     supports_transcription: bool
     supports_transcription_only: bool
     supports_kv_cache_grouping: bool
+    has_ple_model_adapter: bool
     supported_video_pruning_methods: tuple[str, ...]
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
@@ -1064,6 +1066,7 @@ class _ModelInfo:
                 supports_transcription(model) and model.supports_transcription_only
             ),
             supports_kv_cache_grouping=supports_kv_cache_grouping(model),
+            has_ple_model_adapter=issubclass(model, PLEModelAdapter),
             has_noops=has_noops(model),
             supported_video_pruning_methods=getattr(
                 model, "supported_video_pruning_methods", ()

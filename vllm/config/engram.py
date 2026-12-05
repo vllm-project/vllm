@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -52,6 +52,22 @@ class EngramConfig:
     """Keep Qwen4Exp PLE tables in the checkpoint files and read each step's
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
+
+    prefill_ple_provider: str | None = None
+    """Scheduler-side PLE backend: 'local' or an importable provider factory."""
+
+    prefill_ple_provider_options: dict[str, Any] = Field(default_factory=dict)
+    """Provider-specific constructor options; never interpreted by Connector."""
+
+    prefill_ple_pool_bytes: int | None = Field(default=None, gt=0)
+    """Pool capacity for the built-in local provider; setting it enables the
+    local backend. Defaults to 512 MiB with an explicit local backend."""
+
+    prefill_ple_max_preparations: int = Field(default=16, gt=0)
+    """Maximum retained preparations, including ready and retiring results."""
+
+    prefill_ple_timeout: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    """Seconds a request can wait for scheduler-side PLE rows."""
 
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.
@@ -112,8 +128,28 @@ class EngramConfig:
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
 
+    @property
+    def prefill_ple_enabled(self) -> bool:
+        return (
+            self.prefill_ple_provider is not None
+            or self.prefill_ple_pool_bytes is not None
+        )
+
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
+        if (
+            self.prefill_ple_provider not in (None, "local")
+            and self.prefill_ple_pool_bytes is not None
+        ):
+            raise ValueError("prefill_ple_pool_bytes only configures LocalProvider")
+        if self.prefill_ple_enabled and (
+            self.disk_offload
+            or self.peer_group_size
+            or self.embedding_across_dp
+            or self.dp_shared_memory
+            or self.use_thp
+        ):
+            raise ValueError("Scheduler-side PLE requires its own table backend")
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
@@ -145,6 +181,14 @@ class EngramConfig:
 
     def verify_model_config(self, model_config: "ModelConfig | None") -> None:
         """Reject Engram configuration for models without n-gram embeddings."""
+        if self.prefill_ple_enabled:
+            from vllm.platforms import current_platform
+
+            if not current_platform.is_cuda():
+                raise ValueError("Scheduler-side PLE requires CUDA")
+            if model_config is None or not model_config.has_ple_model_adapter:
+                raise ValueError("Scheduler-side PLE requires a PLEModelAdapter")
+            return
         field = (
             _NGRAM_LAYER_FIELDS.get(model_config.architecture)
             if model_config is not None
@@ -192,6 +236,7 @@ class EngramConfig:
         if self.dp_shared_memory is None:
             self.dp_shared_memory = (
                 self.cpu_offload
+                and not self.prefill_ple_enabled
                 and not self.use_thp
                 and not self.peer_group_size
                 and parallel_config.data_parallel_size > 1
@@ -204,6 +249,15 @@ class EngramConfig:
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
         """Reject unsupported embedding parallel topologies."""
+        if self.prefill_ple_enabled and (
+            parallel_config.nnodes != 1
+            or parallel_config.pipeline_parallel_size != 1
+            or parallel_config.enable_elastic_ep
+            or parallel_config.distributed_executor_backend not in ("mp", "uni")
+        ):
+            raise ValueError(
+                "Scheduler-side PLE requires PP=1 and single-node mp or uni workers"
+            )
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
                 raise ValueError("dp_shared_memory requires data_parallel_size > 1.")
@@ -250,8 +304,19 @@ class EngramConfig:
 
     def compile_factors(self) -> CompileFactors:
         """Hash settings that affect embedding execution and graph structure."""
-        # The store only matters at startup; a per-launch path must not
-        # invalidate the compile cache.
-        return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
-        )
+        ignored = {
+            "peer_group_store",
+            "peer_group_rdma_inflight",
+            "prefill_ple_timeout",
+            "prefill_ple_max_preparations",
+        }
+        if not self.prefill_ple_enabled:
+            # Keep existing UVA and disk-offload compilation cache keys.
+            ignored.update(
+                {
+                    "prefill_ple_pool_bytes",
+                    "prefill_ple_provider",
+                    "prefill_ple_provider_options",
+                }
+            )
+        return get_compile_factors(self, ignored)
