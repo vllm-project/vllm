@@ -1100,9 +1100,10 @@ class Platform:
                     attn_spec
                 ).page_size_bytes
                 # A drafter whose attention layers hold more KV per token than the
-                # target's (e.g. an EAGLE head with more KV heads) sets the common
-                # page; size the block for it too (lcm, as for the skip layers
-                # above), or every Mamba page is later padded up to the drafter's.
+                # target's (e.g. an EAGLE head with more KV heads, or a BF16
+                # DFlash drafter paired with an NVFP4 target) sets the common
+                # page; size the block for it too, or every Mamba page is later
+                # padded up to the drafter's.
                 spec_config = vllm_config.speculative_config
                 if (
                     spec_config is not None
@@ -1112,22 +1113,50 @@ class Platform:
                     draft_parallel_config = (
                         spec_config.draft_parallel_config or parallel_config
                     )
+                    draft_cache_dtype_str = getattr(spec_config, "kv_cache_dtype", None)
+                    if draft_cache_dtype_str is None:
+                        spec_cfg = getattr(spec_config, "speculator_config", None)
+                        if (
+                            getattr(spec_config, "method", None) == "dflash"
+                            or getattr(spec_cfg, "base_method", None) == "dflash"
+                        ):
+                            from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+                                resolve_dflash_kv_cache_dtype,
+                            )
+
+                            draft_cache_dtype_str = resolve_dflash_kv_cache_dtype(
+                                vllm_config
+                            )
+                        draft_cache_dtype_str = (
+                            draft_cache_dtype_str or cache_config.cache_dtype
+                        )
+                    draft_kv_cache_dtype = (
+                        getattr(draft_config, "dtype", None) or model_config.dtype
+                        if draft_cache_dtype_str == "auto"
+                        else STR_DTYPE_TO_TORCH_DTYPE[draft_cache_dtype_str]
+                    )
                     draft_spec = AttentionSpec(
                         block_size=1,
                         num_kv_heads=draft_config.get_num_kv_heads(
                             draft_parallel_config
                         ),
                         head_size=draft_config.get_head_size(),
-                        dtype=kv_cache_dtype,
-                        kv_quant_mode=kv_quant_mode,
+                        dtype=draft_kv_cache_dtype,
+                        kv_quant_mode=get_kv_quant_mode(draft_cache_dtype_str),
                     )
-                    draft_page_size_1_token = backend_cls.customize_spec(
+                    draft_backend = getattr(spec_config, "attention_backend", None)
+                    draft_backend_cls = (
+                        draft_backend.get_class()
+                        if hasattr(draft_backend, "get_class")
+                        else backend_cls
+                    )
+                    draft_page_size_1_token = draft_backend_cls.customize_spec(
                         draft_spec
                     ).page_size_bytes
+                    # max, not lcm: unify_kv_cache_spec_page_size pads smaller
+                    # non-MLA pages (e.g. NVFP4 target 576 vs BF16 draft 1024).
                     if draft_page_size_1_token > attn_page_size_1_token:
-                        attn_page_size_1_token = lcm(
-                            attn_page_size_1_token, draft_page_size_1_token
-                        )
+                        attn_page_size_1_token = draft_page_size_1_token
 
         # Compute mamba page size
         model_cls, _ = ModelRegistry.resolve_model_cls(
