@@ -70,6 +70,12 @@ All2AllBackend = Literal[
     "passthrough",
     "auto",
 ]
+# Backends whose dispatch and combine kernels take `all2all_timeout_ms`.
+ALL2ALL_TIMEOUT_BACKENDS: tuple[All2AllBackend, ...] = (
+    "nixl_ep",
+    "deepep_v2",
+    "flashinfer_nvlink_one_sided",
+)
 
 
 @cache
@@ -368,6 +374,33 @@ class ParallelConfig:
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""
+    all2all_timeout_ms: int | None = Field(default=None, gt=0, le=24 * 60 * 60 * 1000)
+    """GPU kernel timeout (in milliseconds) for all2all dispatch and combine.
+
+    If a rank waits longer than this duration for a peer during dispatch or
+    combine:
+
+    - `nixl_ep` marks the peer as invalid and masks it out. Its built-in
+      timeout is 30,000 ms.
+    - `deepep_v2` and `flashinfer_nvlink_one_sided` trap, which crashes the
+      process. They take whole seconds, so the value is rounded up. Their
+      built-in timeouts are 100 s and 300 s, respectively.
+
+    A value that is too short treats a peer that is only slow, for example one
+    compiling kernels on its first step, as failed: the engine reports a fault
+    on `nixl_ep` and crashes on `deepep_v2` and `flashinfer_nvlink_one_sided`.
+
+    Fault tolerance behavior with `nixl_ep`:
+
+    - All2all waits: A surviving engine waiting on a dead rank reports the
+      fault—and completes `retry` or `scale_down` recovery—only after this
+      timeout expires, since recovery must wait for the GPU first.
+    - CPU collectives: Engines blocked in a CPU group collective instead
+      report the fault when `cpu_distributed_timeout_seconds` expires.
+
+    Defaults to each backend's built-in timeout if `None`. Setting it with any
+    other all2all backend is an error.
+    """
 
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
@@ -1189,6 +1222,7 @@ class ParallelConfig:
             "max_parallel_loading_workers",
             "distributed_timeout_seconds",
             "cpu_distributed_timeout_seconds",
+            "all2all_timeout_ms",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",

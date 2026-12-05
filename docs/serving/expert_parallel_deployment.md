@@ -504,6 +504,29 @@ To discard queued requests for a particular retry, include `"abort": true` in
 the retry request's `params`. This parameter must be a JSON boolean and defaults
 to `false`; resumption still requires `request_failure_policy="recompute"`.
 
+Two timeouts bound how quickly engines detect a dead rank and recover:
+
+**CPU group collectives** (`--cpu-distributed-timeout-seconds`): An engine
+blocked in a CPU collective with a dead rank reports the fault when this
+timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
+(1,800 s).
+
+**`nixl_ep` all2all kernels** (`--all2all-timeout-ms`): An engine waiting on a
+dead rank in the all2all kernel reports the fault—and completes `retry` or
+`scale_down` recovery—only after this timeout expires, since recovery must
+wait for the GPU first. Defaults to 30,000 ms; configure it alongside other
+fault tolerance settings:
+
+```text
+--all2all-timeout-ms 5000
+```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short treats a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
+
 ### Coordinating recovery
 
 Send recovery instructions to `POST /v1/fault_tolerance/apply`, then poll
