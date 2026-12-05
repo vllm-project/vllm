@@ -76,6 +76,7 @@ DEVICE_TYPE = current_platform.device_type
 FP8_KV_CACHE_DTYPES = {
     "fp8": current_platform.fp8_dtype(),
     "fp8_e4m3": current_platform.fp8_dtype(),
+    "fp8_e5m2": torch.float8_e5m2,
 }
 
 # Remove flashinfer from the list if it's not available
@@ -1031,6 +1032,43 @@ def test_flashinfer_bf16_query_ignores_q_scale(
         kv_cache_dtype=kv_cache_dtype,
         layer_q_scale=0.25,
         attention_config=attention_config,
+    )
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="FlashInfer selects XQA decode only on SM90 and SM12x.",
+)
+def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
+    """XQA cannot read an e5m2 KV cache, so FlashInfer must decode it natively."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    config = create_vllm_config()
+    config.cache_config.cache_dtype = "fp8_e5m2"
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    _test_backend_correctness(
+        BATCH_SPECS["mixed_small"],
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASHINFER],
+        causal_mask_mod,
+        kv_cache_dtype="fp8_e5m2",
+    )
+    assert (
+        FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+        == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
 
 
