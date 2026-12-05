@@ -881,7 +881,7 @@ steps:
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] MoE Refactor Integration TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-h100-temporary
   automatic_shard: true
   device: h100
@@ -912,7 +912,7 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-rocm.txt
 
-- label: ":nvidia: (B200) [Nightly] MoE Refactor Integration TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] MoE Refactor Integration"
   key: moe-refactor-integration-test-b200-temporary
   automatic_shard: true
   device: b200-k8s
@@ -948,7 +948,7 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-b200.txt -k "Llama-4-Scout-BF16-triton or Mixtral-8x7B-BF16-triton"
 
-- label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] MoE Refactor DP Integration"
   key: moe-refactor-integration-test-b200-dp-temporary
   automatic_shard: true
   device: b200-k8s
@@ -1011,7 +1011,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor-dp-ep/config-b200-deepep-v2.txt
 
-- label: ":nvidia: (L4) [Nightly] LM Eval Humming TEMPORARY"
+- label: ":nvidia: (L4) [Nightly] LM Eval Humming"
   key: lm-eval-humming-l4
   automatic_shard: true
   optional: true
@@ -1032,7 +1032,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-l4.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming Default TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-h100-default
   automatic_shard: true
   optional: true
@@ -1050,7 +1050,7 @@ steps:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h100.txt
 
 # No AMD mirror: Humming quantization kernels are CUDA-only.
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Default TEMPORARY"
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-h200-35gb-default
   automatic_shard: true
   optional: true
@@ -1067,7 +1067,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h200-35gb.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-h100-act
   automatic_shard: true
   optional: true
@@ -1085,7 +1085,7 @@ steps:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h100.txt
 
 # No AMD mirror: Humming quantization kernels are CUDA-only.
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-h200-35gb-act
   automatic_shard: true
   optional: true
@@ -1102,7 +1102,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h200-35gb.txt
 
-- label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP TEMPORARY"
+- label: ":nvidia: (H100) [Nightly] LM Eval Humming DeepEP"
   key: lm-eval-humming-h100-deepep
   automatic_shard: true
   optional: true
@@ -1124,7 +1124,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-deepep.txt
 
-- label: ":nvidia: (B200) [Nightly] LM Eval Humming Default TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] LM Eval Humming Default"
   key: lm-eval-humming-b200-default
   automatic_shard: true
   optional: true
@@ -1141,7 +1141,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config.txt
 
-- label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
+- label: ":nvidia: (B200) [Nightly] LM Eval Humming Activation FP8/INT8"
   key: lm-eval-humming-b200-act
   automatic_shard: true
   optional: true
