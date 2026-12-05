@@ -185,7 +185,9 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
     """Raise unless the update loaded every parameter cold start loaded, except
     those level 2 sleep preserves because the update does not rewrite them.
     `load_weights` reports parameter names, whatever checkpoint names fed
-    them (fused or per-expert); a tied parameter counts under either name."""
+    them (fused or per-expert); a tied parameter counts under either name.
+    Names of no parameter or buffer (e.g. experts another EP rank holds)
+    are not checked."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
     if loaded is None or required is None:  # the model does not report loads
@@ -194,12 +196,14 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         model._required_params = loaded
         return
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
-    params = dict(model.named_parameters(remove_duplicate=False))
-    delivered = {params.get(n, n) for n in loaded}
+    tensors = dict(model.named_parameters(remove_duplicate=False))
+    tensors.update(model.named_buffers(remove_duplicate=False))
+    delivered = {tensors.get(n, n) for n in loaded}
     missing = sorted(
         n
         for n in required
-        if params.get(n, n) not in delivered
+        if n in tensors
+        and tensors[n] not in delivered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
     if missing:

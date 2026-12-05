@@ -746,10 +746,17 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
+        self._drain_async_eplb()
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+
+    def _drain_async_eplb(self) -> None:
+        """Discard an in-flight async EPLB rebalance, which would commit
+        pre-update experts; an EP collective, so generation must be paused."""
+        if (eplb_state := getattr(self.model_runner, "eplb_state", None)) is not None:
+            eplb_state.drain_async()
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
@@ -1831,6 +1838,7 @@ class Worker(WorkerBase):
                 "active. Call finish_weight_update first."
             )
 
+        self._drain_async_eplb()
         draft_model = self.get_draft_model() if is_draft else None
         try:
             if is_draft:
