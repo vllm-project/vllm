@@ -397,6 +397,42 @@ def test_arch_mapping_applies_before_callable_override():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "architecture", ["NemotronH_Omni_Reasoning_V3", "NemotronH_Super_Omni_Reasoning_V3"]
+)
+@pytest.mark.parametrize("text_quantization", [None, {"quant_method": "fp8"}])
+def test_nemotron_omni_mtp_preserves_quantization(architecture, text_quantization):
+    outer_quantization = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {
+            "language_model.mtp.layers.1.mixer.experts": {
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+            }
+        },
+    }
+    text_config = _make_hf_config(
+        architectures=["NemotronHForCausalLM"],
+        model_type="nemotron_h",
+        num_nextn_predict_layers=1,
+    )
+    if text_quantization is not None:
+        text_config.quantization_config = text_quantization
+    config = _make_hf_config(
+        architectures=[architecture],
+        text_config=text_config,
+        quantization_config=outer_quantization,
+    )
+
+    draft = SpeculativeConfig.hf_config_override(config)
+
+    assert draft.architectures == ["NemotronHMTPModel"]
+    expected = outer_quantization if text_quantization is None else text_quantization
+    assert draft.quantization_config == expected
+
+
+@pytest.mark.cpu_test
 def test_inkling_override_exposes_all_mtp_depths():
     text_config = _make_hf_config(
         architectures=["InklingForCausalLM"],

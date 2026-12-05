@@ -1025,7 +1025,13 @@ class SpeculativeConfig:
             "NemotronH_Omni_Reasoning_V3",
         ):
             # Promote VLM's text_config so MTP detection below fires correctly
+            quantization_config = getattr(hf_config, "quantization_config", None)
             hf_config = hf_config.text_config
+            if (
+                quantization_config is not None
+                and getattr(hf_config, "quantization_config", None) is None
+            ):
+                hf_config.quantization_config = copy.deepcopy(quantization_config)
 
         if (
             hf_config.architectures[0]
