@@ -169,6 +169,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             vllm_bench::run(bench_args).await
         }
         Command::Serve(args) => {
+            args.validate()?;
             args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
             let server_config = args.to_server_config();
             if let Some(url) = &args.remote_generation_url {
