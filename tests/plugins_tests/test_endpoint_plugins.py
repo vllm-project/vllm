@@ -958,6 +958,46 @@ async def test_cancelled_startup_stops_only_started_plugins(
 
 
 @pytest.mark.asyncio
+async def test_startup_cancelled_as_last_start_returns_aborts_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Shutdown can cancel startup after the last `start` returns but before
+    startup resumes. The lifespan must still abort, so Uvicorn does not bind
+    the listener, and the started plugin must stop."""
+    events: list[str] = []
+    app: FastAPI
+
+    class _Last(DummyAdminEndpointPlugin):
+        name = "last"
+
+        async def start(self, state: State) -> None:
+            await super().start(state)
+            # Runs after `start` settles, before startup resumes.
+            asyncio.get_running_loop().call_soon(
+                cancel_endpoint_plugin_startup, app.state
+            )
+
+    plugins = [_dummy("first", events), _Last(events)]
+    app = await _build_plugin_app(monkeypatch, plugins, None, _NativeServing(events))
+
+    async def run_lifespan() -> None:
+        async with app.router.lifespan_context(app):
+            pytest.fail("startup must not complete")
+
+    async with asyncio.timeout(_TIMEOUT_S):
+        with pytest.raises(asyncio.CancelledError):
+            await run_lifespan()
+
+    assert events == [
+        "start:first",
+        "start:last",
+        "stop:last",
+        "stop:first",
+        "native_shutdown",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_plugin_task_cancelled_before_shutdown_stops_once():
     """If something other than shutdown cancels a started plugin's task, for
     example event loop teardown, the task calls `stop` before it ends, and a

@@ -19,7 +19,7 @@ Two main reasons:
 
 Now supports 9 types of connectors:
 
-- **ExampleConnector**: refer to [examples/disaggregated/example_connector/run.sh](../../examples/disaggregated/example_connector/run.sh) for the example usage of ExampleConnector disaggregated prefilling.
+- **ExampleConnector** is a disk-backed connector for testing and debugging only. See the [offline example](../examples/disaggregated/example_connector.md). For production disaggregated prefilling, use a connector such as [NixlConnector](nixl_connector_usage.md) or [MooncakeConnector](mooncake_connector_usage.md).
 - **LMCacheConnectorV1**: refer to [examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh](../../examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh) for the example usage of LMCacheConnectorV1 disaggregated prefilling which uses NIXL as the underlying KV transmission. LMCache also offers a multi-process (MP) mode via `LMCacheMPConnector`, where a standalone `lmcache server` holds the KV cache shared by one or more vLLM instances; see the [LMCache examples](../../examples/disaggregated/lmcache/README.md) and the [LMCache docs](https://docs.lmcache.ai) for setup.
 - **NixlConnector**: refer to [tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh) for the example usage of NixlConnector disaggregated prefilling which support fully async send/recv. For detailed usage guide, see [NixlConnector Usage Guide](nixl_connector_usage.md). For feature compatibility details, see [NixlConnector Compatibility Matrix](nixl_connector_compatibility.md). You may specify one or multiple NIXL transfer backends, such as:
 
@@ -29,11 +29,14 @@ Now supports 9 types of connectors:
 
 - **MooncakeConnector**: refer to [examples/disaggregated/mooncake_connector/run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh) for the example usage of MooncakeConnector disaggregated prefilling. For detailed usage guide, see [MooncakeConnector Usage Guide](mooncake_connector_usage.md). For multimodal encoder-cache transfer, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
 - **MoRIIOConnector** (ROCm only): see [MoRI-IO Usage Guide](moriio_connector_usage.md) for example usage and detailed documentation.
-- **MultiConnector**: take advantage of the kv_connector_extra_config: dict[str, Any] already present in KVTransferConfig to stash all the connectors we want in an ordered list of kwargs.such as:
+- **MultiConnector** accepts an ordered list of connector configurations in `kv_connector_extra_config`. This test configuration combines `NixlConnector` with the testing-only `ExampleConnector`.
 
   ```bash
   --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both"},{"kv_connector":"ExampleConnector","kv_role":"kv_both","kv_connector_extra_config":{"shared_storage_path":"local_storage"}}]}}'
   ```
+
+  Each child connector inherits the parent `engine_id` unless its configuration
+  explicitly sets `engine_id`.
 
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
@@ -48,6 +51,20 @@ Now supports 9 types of connectors:
   ```bash
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
+
+## Benchmarking long-prefix prefill
+
+`PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
+Set `uncached_prompt_tokens` to a positive integer and disable automatic prefix caching.
+Prompts at or below that length are computed in full. Use one output token to measure prefill in isolation.
+The connector shares `fill_mean`, `fill_std`, and `startup_fill` with `DecodeBenchConnector`.
+
+```bash
+vllm serve "$MODEL" --no-enable-prefix-caching \
+  --kv-transfer-config '{"kv_connector":"PrefillBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"uncached_prompt_tokens":2048}}'
+vllm bench serve --model "$MODEL" --dataset-name random \
+  --random-input-len 131072 --random-output-len 1 --ignore-eos
+```
 
 ## Reusing prefill token ids on decode
 

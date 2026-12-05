@@ -137,6 +137,11 @@ def _kvcr_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
             documentation="KV blocks transferred by successful KVCR operations.",
             labelnames=("operation",),
         ),
+        # Literal name: kvcr 0.2.0 does not export UNSERVED_BLOCKS_METRIC.
+        _vllm_metric_name("kvcr_unserved_blocks"): OffloadingCounterMetadata(
+            documentation="KV blocks a KVCR remote operation could not serve.",
+            labelnames=("scope", "reason"),
+        ),
         _vllm_metric_name(STATE_METRIC): OffloadingGaugeMetadata(
             documentation="Current KVCR metadata and operation counts.",
             labelnames=("resource",),
@@ -215,6 +220,8 @@ class _FrameworkPinAdapter:
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)

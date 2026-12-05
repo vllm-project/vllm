@@ -8,12 +8,8 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
-from vllm.logger import init_logger
 from vllm.plugins.endpoint_plugins.interface import endpoint_plugins_ready
 from vllm.v1.engine.exceptions import EngineDeadError, EngineUnhealthyError
-
-logger = init_logger(__name__)
-
 
 router = APIRouter()
 
