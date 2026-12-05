@@ -77,6 +77,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+    TREE_HEAD_KEYS,
     SoloSpecSpeculatorConfig,
     unmet_requirements,
 )
@@ -146,7 +147,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             raise ValueError(
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
-        if ignored := sorted(self.settings.model_extra or {}):
+        extra = self.settings.model_extra or {}
+        if ignored := sorted(extra.keys() - TREE_HEAD_KEYS):
             logger.warning(
                 "SoloSpec ignores %s in the adapter's settings: they configure "
                 "draft paths that SoloSpec does not have. MoE layers route each "
@@ -388,9 +390,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         )
         if self.carry is None:
             return
-        # Request i's logits rows end at cu_num_logits[i + 1].
-        token_ids, probs, is_carry = self.carry.block_rows(
-            input_batch.cu_num_logits[1 : num_reqs + 1], num_rejected[:num_reqs]
+        token_ids, probs, is_carry = self._carry_block_rows(
+            input_batch, num_reqs, num_rejected
         )
         blend_carry(
             embeds[: num_reqs * self.num_query_per_req].view(
@@ -400,6 +401,18 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             token_ids,
             probs,
             is_carry,
+        )
+
+    def _carry_block_rows(
+        self, input_batch: InputBatch, num_reqs: int, num_rejected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The carry of each draft row of the next blocks, from the verify
+        rows past each request's last accepted one
+        (`SoloSpecCarry.block_rows`)."""
+        assert self.carry is not None
+        # Request i's logits rows end at cu_num_logits[i + 1].
+        return self.carry.block_rows(
+            input_batch.cu_num_logits[1 : num_reqs + 1], num_rejected[:num_reqs]
         )
 
     def _recurrent_attn_metadata(

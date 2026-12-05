@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import NemotronHConfig
 
+from tests.models.nemotron_h.utils import requires_tree_kernels
 from vllm.config import ModelConfig, SpeculativeConfig, get_current_vllm_config
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.forward_context import set_forward_context
@@ -36,10 +37,13 @@ NUM_ACCEPTED = [1, 3, 8, 5, 1]
 
 
 def _make_layers(
-    tmp_path, backend: MambaBackendEnum = MambaBackendEnum.TRITON
+    tmp_path,
+    backend: MambaBackendEnum = MambaBackendEnum.TRITON,
+    draft_cls: type[SoloSpecMambaMixer2] = SoloSpecMambaMixer2,
 ) -> tuple[SoloSpecMambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
-    """A SoloSpec and a stock Mamba2 layer of Nemotron-H with equal weights and
-    caches, and the draft buffers of their cache spec."""
+    """A SoloSpec layer of class `draft_cls` and a stock Mamba2 layer of
+    Nemotron-H with equal weights and caches, and the draft buffers of their
+    cache spec."""
     config = NemotronHConfig()
     config.save_pretrained(tmp_path)
     vllm_config = get_current_vllm_config()
@@ -48,6 +52,7 @@ def _make_layers(
         method="ngram", num_speculative_tokens=NUM_SPEC
     )
     vllm_config.mamba_config = MambaConfig(backend=backend)
+    layer_classes: tuple[type[MambaMixer2], ...] = (draft_cls, MambaMixer2)
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
         draft, stock = (
             cls(
@@ -66,7 +71,7 @@ def _make_layers(
                 cache_config=vllm_config.cache_config,
                 prefix=f"model.layers.{i}.mixer",
             )
-            for i, cls in enumerate((SoloSpecMambaMixer2, MambaMixer2))
+            for i, cls in enumerate(layer_classes)
         )
     torch.manual_seed(0)
     draft.conv1d.weight.data.normal_(std=0.5)
@@ -215,6 +220,33 @@ def test_read_only_pass_equals_stock_and_keeps_the_cache(
     for old, new, verified in zip(before, draft.kv_cache, stock.kv_cache):
         assert torch.equal(new, old)
         assert not torch.equal(verified, old)
+
+
+@requires_tree_kernels
+@torch.inference_mode()
+def test_tree_layer_runs_the_read_only_pass(dist_init, tmp_path):
+    """With a tree head, the layer also verifies draft trees. While the last
+    verify step was a tree step (`tree.active`), a read-only pass still starts
+    from the committed states, gives the stock outputs and stores nothing."""
+    from vllm.models.nemotron_h.nvidia.solospec_tree import SoloSpecTreeMambaMixer2
+    from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
+
+    draft, stock, buffers = _make_layers(
+        tmp_path, MambaBackendEnum.FLASHINFER, SoloSpecTreeMambaMixer2
+    )
+    assert isinstance(draft, SoloSpecTreeMambaMixer2)
+    tree = TreeState(1, torch.device("cuda"), BLOCK_LEN, draft.conv_kernel_size - 1)
+    draft.bind_tree(tree)
+    tree.active = True
+    metadata = _verify_metadata()
+    projected_states = _projected_states(draft)
+    before = [state.clone() for state in draft.kv_cache]
+
+    output = _run(draft, buffers.read_only(metadata), projected_states)
+
+    assert torch.equal(output, _run(stock, metadata, projected_states))
+    for old, new in zip(before, draft.kv_cache):
+        assert torch.equal(new, old)
 
 
 @torch.inference_mode()

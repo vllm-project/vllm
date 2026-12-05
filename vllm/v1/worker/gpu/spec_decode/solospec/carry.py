@@ -10,7 +10,9 @@ position, as a probability-weighted embedding, rather than from a mask token.
 `SoloSpecCarry` takes that top k from the target's logits when the model
 state computes them (`compute_sample_logits`), before the sampler's token
 masks or a grammar change them in place. It keeps the top k of every logits
-row; the next draft block reads the rows it carries.
+row; the next draft block reads the rows it carries. After a draft tree, the
+rows past the stop node can be on other branches: the carry then reads the
+first-child chain below that node (`SoloSpecCarry.tree_block_rows`).
 """
 
 from collections.abc import Callable
@@ -202,6 +204,67 @@ def _block_rows_kernel(
     tl.store(out_is_carry_ptr + req * NUM_STEPS + step, step < num_carried)
 
 
+@triton.jit(do_not_specialize=["last_row"])
+def _tree_block_rows_kernel(
+    # [num_rows, TOP_K]
+    top_ids_ptr,
+    top_probs_ptr,
+    # [num_reqs + 1]: the first logits row of each request
+    row_starts_ptr,
+    # [num_reqs, N] each, and [num_reqs]: the verified tree, the accepted node
+    # at each depth and the accepted depth
+    parent_ptr,
+    parent_stride,
+    accepted_path_ptr,
+    accepted_path_stride,
+    num_accepted_ptr,
+    # [num_reqs, NUM_STEPS, TOP_K] and [num_reqs, NUM_STEPS], written
+    out_ids_ptr,
+    out_probs_ptr,
+    out_is_carry_ptr,
+    last_row,
+    N: tl.constexpr,
+    NUM_STEPS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    TOP_K_PAD: tl.constexpr,
+    CARRY_LAST_VERIFY_ROW: tl.constexpr,
+):
+    """Program `req` writes the carry of the draft rows of request `req` after
+    a tree step (see `SoloSpecCarry.tree_block_rows`). The vectors have one
+    lane per node; node N stands for "no node"."""
+    LANES: tl.constexpr = triton.next_power_of_2(N)
+    req = tl.program_id(0).to(tl.int64)
+    node = tl.arange(0, LANES)
+    live = node < N
+    parent = tl.load(parent_ptr + req * parent_stride + node, mask=live, other=-1)
+    # first_child[x]: the lowest node whose parent is x, or N for a leaf.
+    is_child = (parent[None, :] == node[:, None]) & live[None, :]
+    first_child = tl.min(tl.where(is_child, node[None, :], N), axis=1)
+    num_accepted = tl.load(num_accepted_ptr + req)
+    cur = tl.load(accepted_path_ptr + req * accepted_path_stride + num_accepted)
+    row_start = tl.load(row_starts_ptr + req).to(tl.int64)
+    k = tl.arange(0, TOP_K_PAD)
+    in_k = k < TOP_K
+    for step in tl.static_range(NUM_STEPS):
+        cur = tl.where(cur < N, tl.sum(tl.where(node == cur, first_child, 0)), N)
+        in_chain = cur < N
+        if CARRY_LAST_VERIFY_ROW:
+            is_carry = in_chain
+        else:
+            # The chain's last node predicts the row that the training recipe
+            # left a mask token.
+            below = tl.sum(tl.where(node == cur, first_child, 0))
+            is_carry = in_chain & (below < N)
+        row = tl.minimum(row_start + tl.where(in_chain, cur, 0), last_row)
+        src = row * TOP_K + k
+        out = (req * NUM_STEPS + step) * TOP_K + k
+        tl.store(out_ids_ptr + out, tl.load(top_ids_ptr + src, mask=in_k), mask=in_k)
+        tl.store(
+            out_probs_ptr + out, tl.load(top_probs_ptr + src, mask=in_k), mask=in_k
+        )
+        tl.store(out_is_carry_ptr + req * NUM_STEPS + step, is_carry)
+
+
 class SoloSpecCarry:
     """The SoloSpec add-on of a model state: the verifier's top k of each
     logits row of the current step, for the carry rows of the next draft
@@ -305,6 +368,51 @@ class SoloSpecCarry:
             TOP_K=top_k,
             TOP_K_PAD=triton.next_power_of_2(top_k),
             CARRY_LAST_VERIFY_ROW=self.carry_last_verify_row,
+        )
+        return token_ids, probs, is_carry
+
+    def tree_block_rows(
+        self,
+        # [num_reqs + 1]: the first logits row of each request
+        row_starts: torch.Tensor,
+        # [num_reqs, 1 + num_steps] each, and [num_reqs]: the verified tree
+        # (parent -1 for the root, 0 <= parent[i] < i), the accepted node at
+        # each depth and the accepted depth, as the tree acceptor writes them
+        parent: torch.Tensor,
+        accepted_path: torch.Tensor,
+        num_accepted_drafts: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`block_rows` after a tree step, whose logits rows are the tree's
+        nodes in node order. The nodes past the node where acceptance stopped
+        can be on other branches, so draft row `r` (1-based) reads node `r` of
+        the first-child chain below it: each step goes to the child with the
+        lowest index, which the tree head ranked first, and the chain ends at
+        a leaf. Without `carry_last_verify_row`, the last node of the chain is
+        not carried. On a chain tree, these are the rows of `block_rows`."""
+        num_reqs, num_nodes = parent.shape[0], parent.shape[1]
+        top_k = self.token_ids.shape[1]
+        token_ids = self.block_token_ids[:num_reqs]
+        probs = self.block_probs[:num_reqs]
+        is_carry = self.block_is_carry[:num_reqs]
+        _tree_block_rows_kernel[(num_reqs,)](
+            self.token_ids,
+            self.probs,
+            row_starts,
+            parent,
+            parent.stride(0),
+            accepted_path,
+            accepted_path.stride(0),
+            num_accepted_drafts,
+            token_ids,
+            probs,
+            is_carry,
+            max(self.num_rows - 1, 0),
+            N=num_nodes,
+            NUM_STEPS=self.num_steps,
+            TOP_K=top_k,
+            TOP_K_PAD=triton.next_power_of_2(top_k),
+            CARRY_LAST_VERIFY_ROW=self.carry_last_verify_row,
+            num_warps=1,
         )
         return token_ids, probs, is_carry
 

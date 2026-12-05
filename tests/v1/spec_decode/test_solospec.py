@@ -7,13 +7,14 @@ import torch
 from transformers import NemotronHConfig, Qwen3Config
 
 from tests.v1.attention.utils import create_vllm_config
-from vllm.config import SpeculativeConfig
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
     SoloSpecSettings,
+    SoloSpecTreeSpeculatorConfig,
     load_settings,
     unmet_requirements,
 )
@@ -96,6 +97,86 @@ def test_carry_reads_the_verifier_rows_past_the_last_accepted_one(
     assert torch.equal(probs, carry.probs[rows])
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("carry_last_verify_row", [True, False])
+@pytest.mark.parametrize("num_accepted", [0, 1, 3])
+@torch.no_grad()
+def test_tree_carry_on_a_chain_is_the_chain_carry(num_accepted, carry_last_verify_row):
+    """A chain is the tree whose node i is the parent of node i + 1. After a
+    chain whose acceptance stopped at node `num_accepted`, the tree carry
+    carries the same draft rows from the same logits rows as the chain carry."""
+    num_steps, top_k = 3, 4
+    logits = torch.randn(1 + num_steps, NemotronHConfig().vocab_size, device="cuda")
+    carry = SoloSpecCarry(
+        top_k, MASK, carry_last_verify_row, 1, num_steps, 4, logits.shape[1], "cuda"
+    )
+    carry.observe(logits)
+    nodes = torch.arange(1 + num_steps, dtype=torch.int32, device="cuda")[None]
+
+    # Both calls return views of the carry's persistent buffers.
+    tree_ids, tree_probs, tree_is_carry = (
+        rows.clone()
+        for rows in carry.tree_block_rows(
+            torch.tensor([0, 1 + num_steps], dtype=torch.int32, device="cuda"),
+            nodes - 1,
+            nodes,
+            torch.tensor([num_accepted], dtype=torch.int32, device="cuda"),
+        )
+    )
+    ids, probs, is_carry = carry.block_rows(
+        torch.tensor([1 + num_steps], device="cuda"),
+        torch.tensor([num_steps - num_accepted], device="cuda"),
+    )
+
+    assert torch.equal(tree_is_carry, is_carry)
+    assert torch.equal(tree_ids[is_carry], ids[is_carry])
+    assert torch.equal(tree_probs[is_carry], probs[is_carry])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("carry_last_verify_row", [True, False])
+@torch.no_grad()
+def test_tree_carry_follows_the_lowest_child_below_the_stop_node(
+    carry_last_verify_row,
+):
+    """Node 0 has children 1 and 2, node 1 has children 3 and 4. Request 0
+    stopped at the root: its draft rows carry nodes 1, 3, 6, and the chain
+    ends at the leaf 6. Request 1 stopped at node 2 (path 0, 2): it carries
+    nodes 5, 7. Request 2 stopped at the leaf 4 (path 0, 1, 4): nothing.
+    Without carry_last_verify_row, the last node of each chain is left out."""
+    num_steps, top_k = 7, 2
+    num_nodes = 1 + num_steps
+    parent = [-1, 0, 0, 1, 1, 2, 3, 5]
+    # Logits row r has its top token at id 100 + r.
+    logits = torch.zeros(3 * num_nodes, 256, device="cuda")
+    rows = torch.arange(3 * num_nodes, device="cuda")
+    logits[rows, 100 + rows] = 10.0
+    carry = SoloSpecCarry(
+        top_k, MASK, carry_last_verify_row, 3, num_steps, 3 * num_nodes, 256, "cuda"
+    )
+    carry.observe(logits)
+
+    def int32(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    # The accepted node at each depth; entries past the accepted depth are unused.
+    path = [list(range(num_nodes)), [0, 2, *range(2, num_nodes)], [0, 1, 4]]
+    path[2] += list(range(3, num_nodes))
+    token_ids, _, is_carry = carry.tree_block_rows(
+        int32([0, num_nodes, 2 * num_nodes, 3 * num_nodes]),
+        int32([parent] * 3),
+        int32(path),
+        int32([0, 1, 2]),
+    )
+
+    chains = [[1, 3, 6], [num_nodes + 5, num_nodes + 7], []]
+    for req, chain in enumerate(chains):
+        carried = chain if carry_last_verify_row else chain[:-1]
+        expected = [step < len(carried) for step in range(num_steps)]
+        assert is_carry[req].tolist() == expected
+        assert (token_ids[req, : len(carried), 0] - 100).tolist() == carried
+
+
 def test_blend_replaces_the_carry_rows_only():
     """A carry row becomes the probability-weighted embedding of its tokens;
     the pending token's row and the mask rows keep their embeddings."""
@@ -174,3 +255,52 @@ def test_a_second_draft_head_is_refused():
     ):
         slot.fill(second)
     assert slot.head is first
+
+
+# The settings of an adapter folder with a tree head of 7 draft rows.
+TREE_SETTINGS = {
+    "mask_token_id": MASK,
+    "litetree_enabled": True,
+    "litetree_num_drafts": 7,
+    "litetree_num_candidates": 20,
+    "litetree_bigram_entries_per_token": 8,
+    "litetree_nucleus_top_p": 0.95,
+    "litetree_sampled_token_weight": 0.0,
+}
+
+
+def _solospec_config(
+    tmp_path, num_speculative_tokens: int, **settings
+) -> SpeculativeConfig:
+    """The speculative config of SoloSpec with an adapter folder that has the
+    tree head's settings, changed by `settings`, for a Nemotron-H target."""
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / SETTINGS_FILE).write_text(json.dumps(TREE_SETTINGS | settings))
+    NemotronHConfig().save_pretrained(tmp_path / "target")
+    return SpeculativeConfig(
+        method="solospec",
+        num_speculative_tokens=num_speculative_tokens,
+        speculator_options={"adapter_path": str(adapter)},
+        target_model_config=ModelConfig(model=str(tmp_path / "target")),
+        target_parallel_config=ParallelConfig(),
+    )
+
+
+@pytest.mark.parametrize("tree", [True, False])
+def test_the_adapter_settings_turn_the_tree_head_on(tmp_path, tree):
+    """SoloSpec proposes draft trees exactly when the adapter's settings turn
+    the tree head on; the head's config comes from the same settings."""
+    config = _solospec_config(tmp_path, 7, litetree_enabled=tree).speculator_config
+
+    assert config.proposes_draft_trees is tree
+    if tree:
+        assert isinstance(config, SoloSpecTreeSpeculatorConfig)
+        assert config.tree_head_config.num_drafts == 7
+
+
+def test_the_tree_head_needs_its_number_of_drafts(tmp_path):
+    """A tree head drafts the number of tokens it was trained for: another
+    num_speculative_tokens is refused when the config is made."""
+    with pytest.raises(ValueError, match="num_speculative_tokens=7"):
+        _solospec_config(tmp_path, 11)

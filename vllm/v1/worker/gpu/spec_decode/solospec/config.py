@@ -14,9 +14,21 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadConfig
 
 # The settings file of an adapter folder: how the adapter was trained.
 SETTINGS_FILE = "solospec_config.json"
+# The settings keys of a tree head's config, besides `litetree_enabled`
+# (`TreeHeadConfig.from_draft_config`).
+TREE_HEAD_KEYS = frozenset(
+    {
+        "litetree_num_drafts",
+        "litetree_num_candidates",
+        "litetree_bigram_entries_per_token",
+        "litetree_nucleus_top_p",
+        "litetree_sampled_token_weight",
+    }
+)
 
 
 class SoloSpecOptions(BaseModel):
@@ -51,6 +63,11 @@ class SoloSpecSettings(BaseModel):
     """Decoder blocks that the draft pass leaves out, by module name in the
     language model (`model.layers.<index>`), for an adapter trained without
     them."""
+    litetree_enabled: bool = False
+    """Whether a LiteTree tree head arranges the drafts as a draft tree. The
+    folder then holds the head's weights (`tree_head/model.safetensors`), and
+    the other `litetree_*` keys give its config, as in a LiteTree drafter's
+    `dflash_config`."""
 
 
 @cache
@@ -63,8 +80,11 @@ def adapter_dir(adapter_path: str) -> str:
     return get_adapter_absolute_path(adapter_path)
 
 
+@cache
 def load_settings(folder: str) -> SoloSpecSettings:
-    """The settings file of the adapter in `folder`."""
+    """The settings file of the adapter in `folder`. Read once for each
+    process, as the folder is resolved once (`adapter_dir`): the scheduler
+    resolves the speculator's config on every step."""
     path = Path(folder) / SETTINGS_FILE
     if not path.is_file():
         raise ValueError(
@@ -147,6 +167,19 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
     parallel_drafting = True
 
     @classmethod
+    def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
+        """`SoloSpecTreeSpeculatorConfig` when the adapter's settings turn on a
+        tree head, else this config."""
+        options = spec.speculator_options
+        path = options.get("adapter_path") if isinstance(options, dict) else None
+        # Invalid options are refused by apply_options.
+        if not (isinstance(path, str) and path):
+            return cls
+        if not load_settings(adapter_dir(path)).litetree_enabled:
+            return cls
+        return SoloSpecTreeSpeculatorConfig
+
+    @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:
         """Refuses a draft model and requires `num_speculative_tokens`."""
         if spec.model not in (None, cls.base_method):
@@ -197,3 +230,57 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
     def max_num_draft_seqs(self, max_num_batched_tokens: int) -> int:
         """The draft blocks that fit in the batch's token budget."""
         return max_num_batched_tokens // self.num_lookahead_tokens
+
+
+class SoloSpecTreeSpeculatorConfig(SoloSpecSpeculatorConfig):
+    """SoloSpec with a LiteTree tree head in the adapter folder: the drafts
+    of a step form a draft tree, which the target verifies in one forward
+    pass and accepts by sample-and-match (see
+    `vllm/v1/worker/gpu/spec_decode/tree_utils/`)."""
+
+    speculator_class = (
+        "vllm.v1.worker.gpu.spec_decode.solospec.tree.SoloSpecTreeSpeculator"
+    )
+    proposes_draft_trees = True
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        """Validates `speculator_options` and refuses a config that the tree
+        head does not support."""
+        super().apply_options(spec)
+        num_drafts = cls(spec).tree_head_config.num_drafts
+        requirements = {
+            # The tree head is trained for this number of draft tokens.
+            f"num_speculative_tokens={num_drafts}, the litetree_num_drafts of "
+            "the tree head": spec.num_speculative_tokens == num_drafts,
+            "no num_speculative_tokens_per_batch_size": (
+                not spec.uses_dynamic_speculative_decoding()
+            ),
+            # The tree nodes are one-hot drafts, and sample-and-match takes the
+            # place of the rejection sampler's acceptance test.
+            "draft_sample_method='greedy'": spec.draft_sample_method == "greedy",
+            "rejection_sample_method='standard'": (
+                spec.rejection_sample_method == "standard"
+            ),
+        }
+        if unmet := [name for name, met in requirements.items() if not met]:
+            raise ValueError(
+                f"SoloSpec with a tree head requires {'; '.join(unmet)}. The "
+                f"adapter's {SETTINGS_FILE} turns the tree head on "
+                "(litetree_enabled)."
+            )
+
+    @property
+    def tree_head_config(self) -> "TreeHeadConfig":
+        """The tree head's config, from the `litetree_*` keys of the adapter's
+        settings."""
+        # Imported here: the head network is Nemotron-H model code.
+        from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadConfig
+
+        try:
+            return TreeHeadConfig.from_draft_config(self.settings.model_dump())
+        except ValueError as error:
+            path = Path(self.adapter_dir) / SETTINGS_FILE
+            raise ValueError(
+                f"SoloSpec reads the tree head's keys from {path}: {error}"
+            ) from error

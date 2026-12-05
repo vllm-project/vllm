@@ -143,11 +143,53 @@ other than its path live there:
 | `carry_last_verify_row` | `true` | Whether the carry also seeds the draft row that the last verify row predicts. Some training recipes leave that row a mask token; their adapters set `false`. |
 | `skip_layers` | `[]` | Decoder blocks that the draft pass leaves out, for an adapter trained without them (`model.layers.<index>`). |
 
-Other keys are ignored with a warning.
+The `litetree_*` keys configure a tree head (see
+[Tree drafting](#tree-drafting)). Other keys are ignored with a warning.
 
 ```json
 {
   "mask_token_id": 18,
   "carry_top_k": 8
+}
+```
+
+## Tree drafting
+
+An adapter folder can ship a [LiteTree](litetree.md) tree head. SoloSpec then
+proposes a draft tree in place of a chain. The tree head reads the hidden
+states and logits of the draft rows, and arranges the pending token and the
+`K` drafts as a tree of `1 + K` nodes. The target verifies the whole tree in
+one forward pass and accepts the deepest root path whose tokens it sampled
+itself, by sample-and-match.
+
+- The folder holds the head's weights in `tree_head/model.safetensors`.
+  `solospec_config.json` turns the head on with `"litetree_enabled": true` and
+  gives the other `litetree_*` keys of a LiteTree drafter (see LiteTree's
+  [Checkpoint requirements](litetree.md#checkpoint-requirements)).
+  `num_speculative_tokens` must equal `litetree_num_drafts`.
+- The head's token tables come from the target's embedding entry point, so a
+  quantized token embedding works too. They are built once, at load: a later
+  reload of the target's weights does not rebuild them.
+- The server and the requests must meet LiteTree's
+  [requirements](litetree.md#requirements) and
+  [limitations](litetree.md#limitations) apart from its drafter: for example
+  `--max-num-seqs 1`, an fp8 KV cache, `--mamba-backend flashinfer`, and no
+  `min_tokens` or structured outputs in requests. SoloSpec's own requirements
+  stay, so prefix caching must be off.
+- With trees on, the model builds layers that run the draft pass and verify
+  trees. The draft pass runs them as SoloSpec layers.
+- After a tree step, draft row `r` carries the verifier's prediction of node
+  `r` of the first-child chain below the node where acceptance stopped.
+
+```json
+{
+  "mask_token_id": 18,
+  "carry_top_k": 8,
+  "litetree_enabled": true,
+  "litetree_num_drafts": 11,
+  "litetree_num_candidates": 20,
+  "litetree_bigram_entries_per_token": 8,
+  "litetree_nucleus_top_p": 0.95,
+  "litetree_sampled_token_weight": 0.0
 }
 ```

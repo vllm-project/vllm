@@ -421,7 +421,12 @@ class NemotronHMambaDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         mixer_cls = MambaMixer2
-        if _uses_solospec(get_current_vllm_config()):
+        uses_solospec = _uses_solospec(get_current_vllm_config())
+        if uses_solospec and _uses_tree_verification():
+            from ..nvidia.solospec_tree import SoloSpecTreeMambaMixer2
+
+            mixer_cls = SoloSpecTreeMambaMixer2
+        elif uses_solospec:
             from .solospec_mamba import SoloSpecMambaMixer2
 
             mixer_cls = SoloSpecMambaMixer2
@@ -520,7 +525,12 @@ class NemotronHAttention(nn.Module):
         sliding_window = getattr(config, "sliding_window", None)
 
         attn_backend: type[AttentionBackend] | None = None
-        if _uses_solospec(get_current_vllm_config()):
+        uses_solospec = _uses_solospec(get_current_vllm_config())
+        if uses_solospec and _uses_tree_verification():
+            from ..nvidia.solospec_tree import SoloSpecTreeFlashInferBackend
+
+            attn_backend = SoloSpecTreeFlashInferBackend
+        elif uses_solospec:
             from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
 
             attn_backend = SoloSpecFlashInferBackend
