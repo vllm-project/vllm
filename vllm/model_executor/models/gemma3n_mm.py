@@ -43,6 +43,7 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
 )
 from vllm.multimodal.processing import BaseDummyInputsBuilder
+from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     BaseProcessingInfo,
@@ -56,7 +57,7 @@ from vllm.multimodal.processing.processor import (
     replace_token_matches,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.processor import cached_image_processor_from_config
+from vllm.transformers_utils.processor import cached_get_image_processor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -731,35 +732,57 @@ class Gemma3nForConditionalGeneration(
 
     @cached_property
     def _encoder_cudagraph_image_size(self) -> tuple[int, int]:
-        def parse_size(size: Any) -> tuple[int, int] | None:
+        def parse_positive_int(value: Any) -> int | None:
+            if isinstance(value, bool) or value is None:
+                return None
             try:
-                if isinstance(size, int) and not isinstance(size, bool):
-                    h, w = size, size
-                elif isinstance(size, Mapping):
-                    if "height" in size and "width" in size:
-                        h, w = int(size["height"]), int(size["width"])
-                    elif "shortest_edge" in size:
-                        h = w = int(size["shortest_edge"])
-                    else:
-                        return None
-                else:
-                    return None
+                parsed = int(value)
             except (TypeError, ValueError):
                 return None
-            return (h, w) if h > 0 and w > 0 else None
+            return parsed if parsed > 0 else None
 
-        kwargs = (
-            self.multimodal_config.mm_processor_kwargs or {}
-            if self.multimodal_config is not None
-            else {}
-        )
-        if "size" in kwargs:
-            size = parse_size(kwargs["size"])
+        def parse_size(size: Any) -> tuple[int, int] | None:
+            if isinstance(size, int):
+                edge = parse_positive_int(size)
+                return (edge, edge) if edge is not None else None
+            if isinstance(size, Mapping):
+                h = parse_positive_int(size.get("height"))
+                w = parse_positive_int(size.get("width"))
+                if h is not None and w is not None:
+                    return (h, w)
+                edge = parse_positive_int(size.get("shortest_edge"))
+                return (edge, edge) if edge is not None else None
+            # Transformers 5.x image processors expose size as SizeDict
+            # (an attribute object, not a Mapping).
+            h = parse_positive_int(getattr(size, "height", None))
+            w = parse_positive_int(getattr(size, "width", None))
+            if h is not None and w is not None:
+                return (h, w)
+            edge = parse_positive_int(getattr(size, "shortest_edge", None))
+            return (edge, edge) if edge is not None else None
+
+        if (
+            self.multimodal_config is not None
+            and self.vllm_config.model_config.multimodal_config is not None
+        ):
+            resolved_kwargs = InputProcessingContext(
+                self.vllm_config.model_config, tokenizer=None
+            ).get_merged_mm_kwargs({})
+            images_kwargs = resolved_kwargs.get("images_kwargs")
+            raw_size = (
+                images_kwargs.get("size")
+                if isinstance(images_kwargs, Mapping) and "size" in images_kwargs
+                else resolved_kwargs.get("size")
+            )
+            size = parse_size(raw_size)
             if size is not None:
                 return size
         try:
-            processor = cached_image_processor_from_config(
-                self.vllm_config.model_config
+            model_config = self.vllm_config.model_config
+            processor = cached_get_image_processor(
+                model_config.model,
+                revision=model_config.revision,
+                trust_remote_code=model_config.trust_remote_code,
             )
             size = parse_size(getattr(processor, "size", None))
             if size is not None:
