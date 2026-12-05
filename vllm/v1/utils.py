@@ -735,40 +735,43 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
         (",").join([proc.name for proc in procs]),
     )
 
-    # Shutdown the process.
-    for proc in procs:
-        if proc.is_alive():
-            logger.info(
-                "[shutdown] Process manager: send sigterm to process %s", proc.name
+    try:
+        # Shutdown the process.
+        for proc in procs:
+            if proc.is_alive():
+                logger.info(
+                    "[shutdown] Process manager: send sigterm to process %s", proc.name
+                )
+                proc.terminate()
+
+        # Allow time for remaining procs to terminate.
+        deadline = time.monotonic() + timeout
+        for proc in procs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if proc.is_alive():
+                proc.join(remaining)
+    finally:
+        # A repeated Ctrl+C must not bypass cleanup of the remaining processes.
+        remaining_procs = [
+            (proc.pid, proc.name)
+            for proc in procs
+            if proc.is_alive() and proc.pid is not None
+        ]
+        if remaining_procs:
+            logger.warning(
+                "[shutdown] Process manager: force killing remaining processes "
+                "count=%d",
+                len(remaining_procs),
             )
-            proc.terminate()
-
-    # Allow time for remaining procs to terminate.
-    deadline = time.monotonic() + timeout
-    for proc in procs:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if proc.is_alive():
-            proc.join(remaining)
-
-    remaining_procs = [
-        (proc.pid, proc.name)
-        for proc in procs
-        if proc.is_alive() and proc.pid is not None
-    ]
-    if remaining_procs:
-        logger.warning(
-            "[shutdown] Process manager: force killing remaining processes count=%d",
-            len(remaining_procs),
-        )
-    for pid, proc_name in remaining_procs:
-        logger.warning(
-            "[shutdown] Process manager: force killing remaining process %s pid %d",
-            proc_name,
-            pid,
-        )
-        kill_process_tree(pid)
+        for pid, proc_name in remaining_procs:
+            logger.warning(
+                "[shutdown] Process manager: force killing remaining process %s pid %d",
+                proc_name,
+                pid,
+            )
+            kill_process_tree(pid)
 
     logger.debug_once("[shutdown] Process manager: complete")
 
