@@ -16,7 +16,7 @@ pub(crate) mod marker;
 pub(crate) mod recursion;
 
 pub use marker::{
-    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
+    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken, any_marker,
     attributed_with_markers,
 };
 

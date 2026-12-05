@@ -110,6 +110,29 @@ fn spaced_dsml_keeps_parameter_without_string_attr() {
 }
 
 #[test]
+fn spaced_dsml_accepts_v4_block_name() {
+    let invoke = concat!(
+        "<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"query\" string=\"true\">value</｜DSML｜ parameter>\n",
+    );
+    for framing in ["\n\n", ""] {
+        let wire = format!(
+            "summary{framing}<｜DSML｜ tool_calls>\n{invoke}</｜DSML｜ invoke>\n</｜DSML｜ tool_calls>"
+        );
+        for chunks in [vec![wire.as_str()], split_by_chars(&wire, 1)] {
+            let mut parser =
+                DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
+            let output = collect_stream(parser.as_mut(), &chunks);
+
+            assert_eq!(output.normal_text(), "summary", "{wire}");
+            assert_eq!(output.calls().len(), 1, "{wire}");
+            assert_eq!(output.calls()[0].name.as_deref(), Some("lookup"));
+            assert_eq!(output.calls()[0].arguments, r#"{"query": "value"}"#);
+        }
+    }
+}
+
+#[test]
 fn v4_tags_remain_text_in_v41_dialect() {
     let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
     let output = collect_stream(parser.as_mut(), &["before<｜DSML｜tool_calls>after"]);
