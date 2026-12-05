@@ -28,6 +28,10 @@ meta:
     mi355x: verified
     m890: verified
     810e: verified
+    # Restricted two-card consumer profile; declared without a verified claim:
+    # the measured SM86 setup runs the community quant-mind checkpoint + patch
+    # (see the SM86 note below), not the official-checkpoint builder command.
+    rtx_3090_2x: supported
   related_recipes:
     - "Qwen/Qwen3.8-Flash-Next"
     - "Qwen/Qwen3.6-35B-A3B"
@@ -108,6 +112,11 @@ variants:
           pip: false
           docker:
             vllm_version: "0.34.0"
+      rtx_3090_2x:
+        # TP2 with --distributed-executor-backend mp needs >=160 MiB of
+        # /dev/shm; Docker's 64 MiB default makes the container exit at
+        # startup (see troubleshooting).
+        docker_shm_size: "4g"
   bf16:
     precision: bf16
     vram_minimum_gb: 88
@@ -179,7 +188,48 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
 
+notes:
+  - title: "2× RTX 3090 (SM86) measured configuration"
+    when: { hardware: [rtx_3090_2x] }
+    body: |
+      Measured on 2× RTX 3090 24 GB (SM86, PCIe), i9-10900K, 128 GB DDR4,
+      NVMe, Docker — with **vLLM v0.34.0 plus the community
+      `qwen4_exp` head/draft-vocab patch** from quant-mind's
+      Qwen4-35B-A3B-SM86-Fast repo, serving the community
+      `quant-mind/Qwen4-35B-A3B-SM86-Fast` checkpoint; its ~41 GB `ple-*`
+      N-gram shards are served from NVMe disk via `--engram-config
+      '{"disk_offload":true}'`. Numbers are not from the official
+      checkpoint. Receipts and discussion:
+      [vllm-project/vllm#72030](https://github.com/vllm-project/vllm/issues/72030).
+      Working flags (TP2): `--tensor-parallel-size 2
+      --distributed-executor-backend mp --dtype bfloat16 --max-model-len
+      262144 --max-num-seqs 6 --max-num-batched-tokens 4096
+      --gpu-memory-utilization 0.80 --kv-cache-dtype fp8
+      --language-model-only --disable-extensible-kv-cache --engram-config
+      '{"disk_offload":true}' --speculative-config
+      '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
+      --enable-prefix-caching`, plus Docker `shm_size` ≥ 4 GB. NVFP4 KV is
+      unavailable on SM86; FP8 KV was used (~5.37 GiB KV pool per card at
+      0.80 utilization; 12.3 GiB weights resident per card).
+      Throughput (temp 0, ~700-token generations): c=1 warm 145–164 tok/s;
+      c=6 warm 338.8 tok/s aggregate (65.7–97.0 per stream), dropping to
+      295.1 (49.7–59.0) after a deep-context pass; c=8 warm 547.8
+      (68.6–71.4), and in a run with a true deep-context pass, 621.0
+      (77.8–81.4) warm and 607.0 (76.1–79.5) after it, i.e. no post-deep
+      degradation at c=8. Prefill with prefix caching on (repeated filler
+      text, so partially cached — indicative only): 7339-token prompt
+      2403 tok/s, 14676-token 6805 tok/s (c=6 run) and 6911-token 4142,
+      13967-token 8146 tok/s (c=8 run). Model load ~4 min with a warm page
+      cache; allow `VLLM_ENGINE_READY_TIMEOUT_S=1800` for a cold one.
 troubleshooting:
+  - title: "TP2 container exits at startup with little log output"
+    when: { hardware: [rtx_3090_2x] }
+    body: |
+      With `--distributed-executor-backend mp`, the worker's
+      `shm_broadcast` needs >=160 MiB of `/dev/shm`; with Docker's default
+      64 MiB the container exits cleanly at startup with almost no log
+      output. Start the container with `--shm-size 4g` (compose:
+      `shm_size: 4g`; >=256m works).
   - title: "engine input registration timed out after 600s"
     when: { hardware: [dgx_spark_gb10] }
     body: |
