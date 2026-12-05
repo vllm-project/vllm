@@ -191,6 +191,34 @@ class PunicaWrapperBase(PunicaWrapperABC):
 
         self.indices_len[:] = indices_len
 
+    def update_request_boundaries(
+        self,
+        req_lora_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        num_tokens: int,
+        cu_num_logits: torch.Tensor,
+        num_logits: int,
+        vocab_size: int,
+    ) -> None:
+        """Lay out per-request LoRA indices (-1: no LoRA) over request
+        boundaries that are only known on the device, after `update_metadata`
+        built them from host-side boundaries."""
+
+        def per_row(cu_rows: torch.Tensor, num_rows: int) -> torch.Tensor:
+            rows = torch.arange(num_rows, device=cu_rows.device, dtype=cu_rows.dtype)
+            return req_lora_indices[torch.searchsorted(cu_rows[1:], rows, right=True)]
+
+        token_indices = per_row(query_start_loc, num_tokens)
+        self._token_lora_indices[:num_tokens].copy_(token_indices)
+        self._embeddings_indices[:num_tokens].copy_(
+            token_indices.clamp(min=0) * vocab_size
+        )
+        self._sampler_indices[:num_logits].copy_(per_row(cu_num_logits, num_logits))
+        self.indices_len[0] = self.indices_len[3] = num_tokens
+        self.indices_len[1] = num_logits
+        if self.is_prefill:
+            self._update_prefill_metadata(self.token_lora_indices)
+
     def _update_prefill_metadata(self, token_lora_tensor: torch.Tensor) -> None:
         (
             b_seq_start_tensor,

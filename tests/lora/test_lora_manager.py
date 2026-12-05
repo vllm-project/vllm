@@ -981,6 +981,43 @@ def test_set_adapter_mapping_refreshes_after_slot_reassignment(
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_update_request_boundaries(default_vllm_config, dist_init, dummy_model, device):
+    # Adaptive verification trims drafts on the device after the host built
+    # the mapping from upper-bound lengths, so the per-request LoRA indices are
+    # re-expanded over the device boundaries. The next step's host mapping
+    # must apply even when it equals the previous one.
+    model = dummy_model
+    manager = LRUCacheLoRAModelManager(
+        model,
+        3,
+        16,
+        2,
+        LoRAConfig(max_lora_rank=8, max_loras=2, lora_dtype=DEFAULT_DTYPE),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+    for lora_id in (1, 2):
+        lora = create_lora(lora_id, model, ["dense1", "dense2"], device=device)
+        assert manager.add_adapter(lora)
+        assert manager.activate_adapter(lora_id)
+    assert manager.lora_index_to_id == [1, 2]
+    punica_wrapper = manager.punica_wrapper_mapping[DEFAULT_LANGUAGE_WRAPPER_KEY]
+
+    # Requests on adapters 1, none and 2; the host bounds the first two at
+    # 3 drafts each, the device admits 1 and 3. The tail pads query_start_loc.
+    host_mapping = LoRAMapping((1,) * 4 + (0,) * 4 + (2,), (1,) * 4 + (0,) * 4 + (2,))
+    manager.set_adapter_mapping(host_mapping)
+    boundaries = torch.tensor([0, 2, 6, 7, 7], dtype=torch.int32, device=device)
+    manager.update_request_boundaries([1, 0, 2], boundaries, 7, boundaries, 7)
+    expected = [0, 0, -1, -1, -1, -1, 1]
+    assert punica_wrapper.token_lora_indices.tolist() == expected
+    assert punica_wrapper.sampler_indices.tolist() == expected
+
+    manager.set_adapter_mapping(host_mapping)
+    assert punica_wrapper.token_lora_indices.tolist() == [0] * 4 + [-1] * 4 + [1]
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_path):
     lora_config = LoRAConfig(
         max_lora_rank=8, max_cpu_loras=4, max_loras=4, lora_dtype=DEFAULT_DTYPE

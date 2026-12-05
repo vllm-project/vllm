@@ -95,6 +95,12 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
             self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
 
+    def update_request_boundaries(self, *args, **kwargs) -> None:
+        super().update_request_boundaries(*args, **kwargs)
+        with gpu_sync_allowed():
+            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
+            self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+
     def add_shrink(
         self,
         y: torch.Tensor,
