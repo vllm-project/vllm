@@ -53,6 +53,44 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
     For Qwen2-VL and Qwen2.5-VL only FA2 and FA3 has been tested.
     Encoder CUDA Graph has also been tested with AMD MI350X (gfx950) used `--mm-encoder-attn-backend=FLASH_ATTN` (the ROCm default).
 
+## Voxtral Realtime audio embedding
+
+Voxtral Realtime can capture GPU log-mel extraction and causal convolutions
+using the same encoder graph manager. Enable this optional path for
+`mistralai/Voxtral-Mini-4B-Realtime-2602` with:
+
+```bash
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 \
+    --tokenizer-mode mistral --config-format mistral --load-format mistral \
+    --compilation-config '{"cudagraph_mm_encoder": true}'
+```
+
+This option is off by default. Voxtral Realtime already includes its
+transformer encoder and decoder in decode graphs; this option adds the log-mel
+extraction and convolutions that run before them. It preserves the checkpoint,
+streaming steps, lookahead, padding and per-item normalization.
+
+Startup capture keys each graph by waveform length and batch size. The two
+lengths are those of the streaming schedule: the first frame, which covers the
+prompt prefix plus the look-ahead, and every later frame, which covers one step
+plus the look-ahead and look-back. Batch sizes are powers of two up to
+`min(32, max_num_seqs)`, or `encoder_cudagraph_max_vision_items_per_batch` when
+set. An aggregate token budget avoids duplicate captures of the same layout.
+The existing token-budget options still bound replay coverage;
+batches that exceed that budget run eagerly.
+
+Inputs are grouped by exact waveform length, then split into bounded
+microbatches. Other lengths run eagerly; waveforms are never padded in time to
+fit a graph. Outputs are copied before a later replay can overwrite them.
+Streaming input need not wait for a batch to fill, and no request-time capture
+occurs.
+
+The initial support targets BF16 checkpoints on CUDA, with FP32 or BF16 audio
+inputs. Other configurations and LoRA run eagerly. These graphs share the
+existing startup capture, memory profiling and graph pools. Their memory reduces
+the space available for KV cache at a fixed GPU-memory budget. Batch padding can
+change BF16 rounding, so evaluate transcription accuracy on the target workload.
+
 ## Motivation
 
 Vision encoder inference incurs CUDA kernel launch overhead on the host side. The overhead is more significant when the batch size is small or image size is small.
