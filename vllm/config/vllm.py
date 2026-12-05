@@ -444,6 +444,48 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+# Encoder features injected at decoder layers: the field name differs per
+# family, and some models declare a count instead of an index list.
+_PER_LAYER_EMBEDDING_FIELDS = ("ple_layer_ids", "engram_layer_ids")
+
+_DEEPSTACK_INDEX_FIELDS = (
+    "deepstack_visual_indexes",
+    "deepstack_encoder_layer_indexes",
+)
+
+
+def _layer_injection_depth(model_config) -> int:
+    """Leading decoder layers that a special layer must stay inside.
+
+    Two shapes exist, and both are boundary sensitive for the same reason: the
+    layer-group handoff carries activations only, so whatever the layer adds to
+    the stream has to be produced inside the group that runs it.
+
+    * deepstack injects encoder features into a prefix of the decoder layers
+    * per-layer embedding layers (PLE / n-gram) sit at specific layer indexes
+
+    PP encodes the same fact as `start_layer >= len(deepstack_visual_indexes)`;
+    for groups it becomes `first_group_width >= depth`.
+    """
+    depth = 0
+    text = getattr(model_config, "hf_text_config", None)
+    for cfg in (
+        model_config.hf_config,
+        getattr(model_config.hf_config, "vision_config", None),
+        text,
+    ):
+        if cfg is None:
+            continue
+        depth = max(depth, int(getattr(cfg, "deepstack_num_inject_layers", 0) or 0))
+        for field in _DEEPSTACK_INDEX_FIELDS:
+            depth = max(depth, len(getattr(cfg, field, None) or ()))
+        for field in _PER_LAYER_EMBEDDING_FIELDS:
+            layer_ids = getattr(cfg, field, None) or ()
+            if layer_ids:
+                depth = max(depth, max(layer_ids) + 1)
+    return depth
+
+
 def _uses_layered_prefill(config: "VllmConfig") -> bool:
     # Partial configs (e.g. in tests) may omit the scheduler config.
     scheduler_config = getattr(config, "scheduler_config", None)
@@ -1662,9 +1704,6 @@ class VllmConfig:
         parallel = self.parallel_config
         if scheduler.scheduler_cls is not None:
             raise ValueError("Layered prefill requires the built-in scheduler.")
-        if scheduler.async_scheduling:
-            raise ValueError("Layered prefill requires synchronous scheduling.")
-        scheduler.async_scheduling = False
         if envs.VLLM_PP_TRANSPORT == "copy_engine":
             # create_pp_transport would silently fall back to NCCL; an explicit
             # opt-in to copy engines is a configuration error, not a surprise.
@@ -1691,12 +1730,20 @@ class VllmConfig:
         model = self.model_config
         if model is None:
             return
-        if model.runner_type != "generate" or model.is_multimodal_model:
+        if model.runner_type != "generate":
             raise ValueError("Layered prefill requires text generation.")
-        if model.is_hybrid or model.is_attention_free:
-            raise ValueError("Layered prefill does not yet support recurrent layers.")
+        if model.is_encoder_decoder:
+            # Layer groups re-scope the decoder's PP view only, and encoder
+            # decoder configs disable the chunked prefill accounting layered
+            # relies on.
+            raise ValueError("Layered prefill does not support encoder-decoder models.")
+        if model.is_attention_free:
+            raise ValueError(
+                "Layered prefill does not yet support attention-free models."
+            )
         from vllm.distributed.utils import get_pp_indices
 
+        depth = _layer_injection_depth(model)
         for rank in range(parallel.pipeline_parallel_size):
             start, end = get_pp_indices(
                 model.hf_text_config.num_hidden_layers,
@@ -1706,6 +1753,19 @@ class VllmConfig:
             if end - start < scheduler.num_layer_groups:
                 raise ValueError(
                     "num_layer_groups must not exceed the layer count on any PP rank."
+                )
+            group_width = -(-(end - start) // scheduler.num_layer_groups)
+            if depth and group_width < depth:
+                # Same dependency PP encodes as `start_layer >= len(indexes)`: an
+                # injection cannot cross a boundary, and the payload is only
+                # produced on the rank that runs the encoder.
+                raise ValueError(
+                    f"num_layer_groups={scheduler.num_layer_groups} gives a "
+                    f"{group_width}-layer first group, but the model has a layer "
+                    f"that must run inside the first group and sits at index "
+                    f"{depth - 1} (deepstack injection or per-layer embedding). "
+                    f"Use at most {(end - start) // depth} layer groups, or run "
+                    "without layered prefill."
                 )
         # Layer selection is Python control flow. Capture each group directly
         # instead of tracing a single full-depth torch.compile graph.

@@ -10474,6 +10474,92 @@ def test_layered_prefill_keeps_partial_kv_out_of_prefix_cache():
     assert cached_tokens > 0
 
 
+def test_layered_completion_carries_structured_output_state():
+    """The merged completion tick keeps both halves' structured-output state.
+
+    Async scheduling appends placeholders for the rows it defers; dropping either
+    flag on the completion tick makes the engine skip the grammar bitmask for a
+    request that is still inside the prefill batch.
+    """
+    decode = SchedulerOutput.make_empty()
+    decode.pending_structured_output_tokens = True
+    decode.has_structured_output_requests = False
+    prefill = SchedulerOutput.make_empty()
+    prefill.has_structured_output_requests = True
+    prefill.has_structured_output_spec_decode = True
+
+    merged = LayeredPrefillScheduler._merge_completion(decode, prefill)
+    assert merged.pending_structured_output_tokens
+    assert merged.has_structured_output_requests
+    assert merged.has_structured_output_spec_decode
+
+
+def test_layered_prefill_publishes_only_written_kv():
+    """A second batch in flight must not be advertised to the prefix cache.
+
+    The completion tick settles one batch while a newer one is still in flight, so
+    publishing `num_computed_tokens` would claim KV that has not been written yet
+    (`8c924bd1ff`). The observable invariant: the frontier handed to the KV manager
+    never exceeds the tokens the model has actually produced.
+    """
+    scheduler = create_layered_scheduler(
+        model="Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=2,
+        num_layer_groups=2,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=16,
+        max_num_seqs=4,
+    )
+    request = create_requests(num_requests=1, num_tokens=32)[0]
+    scheduler.add_request(request)
+
+    published: list[int] = []
+    cache_blocks = scheduler.kv_cache_manager.cache_blocks
+
+    def record_publish(req, num_computed):
+        published.append(
+            sum(num_computed) if isinstance(num_computed, list) else num_computed
+        )
+        return cache_blocks(req, num_computed)
+
+    scheduler.kv_cache_manager.cache_blocks = record_publish
+
+    # Keep one newer batch in flight: consume the completion of the older one only
+    # once the next schedule() has already been issued. Consuming each tick
+    # immediately hides the bug (in-flight == scheduled for the completed batch).
+    pending = []
+    written = 0
+    for _ in range(2 * 2 * 4):
+        pending.append(scheduler.schedule())
+        while len(pending) > 2:
+            output = pending.pop(0)
+            completed = output.layered_completion_output
+            if completed is None or not completed.num_scheduled_tokens:
+                continue
+            seen = len(published)
+            ids = list(completed.num_scheduled_tokens)
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=ids,
+                    sampled_token_ids=[[125] for _ in ids],
+                    logprobs=None,
+                    prompt_logprobs_dict={},
+                    pooler_output=[],
+                ),
+            )
+            written += sum(completed.num_scheduled_tokens.values())
+            for frontier in published[seen:]:
+                assert frontier <= written, (
+                    f"published {frontier} KV tokens but only {written} were written"
+                )
+
+    # The scenario must actually publish, and must actually have had two batches in
+    # flight, otherwise it silently proves nothing.
+    assert published
+    assert request.num_computed_tokens >= 32
+
+
 def test_layered_prefill_pause_preserves_local_group():
     scheduler = create_layered_scheduler(
         model="Qwen/Qwen3-0.6B", pipeline_parallel_size=2, num_layer_groups=2

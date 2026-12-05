@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any
 
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.core.sched.request_queue import create_request_queue
@@ -59,6 +60,12 @@ class LayeredPrefillScheduler(Scheduler):
         )
         super()._update_after_schedule(decode)
         output.has_structured_output_requests = decode.has_structured_output_requests
+        output.pending_structured_output_tokens = (
+            decode.pending_structured_output_tokens
+        )
+        output.has_structured_output_spec_decode = (
+            decode.has_structured_output_spec_decode
+        )
 
     @staticmethod
     def _select_requests(output: SchedulerOutput, req_ids: set[str]) -> SchedulerOutput:
@@ -215,6 +222,8 @@ class LayeredPrefillScheduler(Scheduler):
             finished_req_ids=finished,
             preempted_req_ids=preempted,
             has_structured_output_requests=completed.has_structured_output_requests,
+            pending_structured_output_tokens=completed.pending_structured_output_tokens,
+            has_structured_output_spec_decode=completed.has_structured_output_spec_decode,
             layered_prefill_outputs=stages,
             layered_decode_output=decode,
             layered_completion_output=completed,
@@ -323,6 +332,14 @@ class LayeredPrefillScheduler(Scheduler):
                 decode.has_structured_output_requests
                 or prefill.has_structured_output_requests
             ),
+            pending_structured_output_tokens=(
+                decode.pending_structured_output_tokens
+                or prefill.pending_structured_output_tokens
+            ),
+            has_structured_output_spec_decode=(
+                decode.has_structured_output_spec_decode
+                or prefill.has_structured_output_spec_decode
+            ),
         )
 
     def get_grammar_bitmask(
@@ -337,7 +354,20 @@ class LayeredPrefillScheduler(Scheduler):
     ) -> dict[int, EngineCoreOutputs]:
         if scheduler_output.layered_completion_output is not None:
             scheduler_output = scheduler_output.layered_completion_output
-        for req_id in scheduler_output.num_scheduled_tokens:
+        # Publish the frontier this completion tick settles. The batch being
+        # completed is still counted in num_in_flight_tokens (it is released in
+        # the super() call below), so add back this tick's tokens and leave out
+        # tokens from newer ticks whose KV is not written yet.
+        for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
             if (request := self.requests.get(req_id)) is not None:
-                self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+                settled = (
+                    request.num_computed_tokens
+                    - request.num_in_flight_tokens
+                    + num_scheduled
+                )
+                self.kv_cache_manager.cache_blocks(request, settled)
         return super().update_from_output(scheduler_output, model_runner_output)
+
+
+class AsyncLayeredPrefillScheduler(LayeredPrefillScheduler, AsyncScheduler):
+    """Layered prefill scheduler with asynchronous output placeholders."""

@@ -18,8 +18,7 @@ See: [Layered Prefill paper](https://arxiv.org/abs/2510.08055)
 ```bash
 vllm serve Qwen/Qwen3-30B-A3B \
     --num-layer-groups 16 \
-    --max-num-batched-tokens 8192 \
-    --no-async-scheduling
+    --max-num-batched-tokens 8192
 ```
 
 `--num-layer-groups` is the number of groups per pipeline rank and must not
@@ -30,15 +29,19 @@ batches finish on downstream ranks.
 
 ## Requirements and limitations
 
-- Model Runner V2 and synchronous scheduling (`--no-async-scheduling`).
-  `torch.compile` is disabled; CUDA graphs use breakable prefill graphs for
-  each layer group and full graphs for decode.
-- Text-only generation models whose decoder iterates
+- Model Runner V2. Synchronous scheduling runs `LayeredPrefillScheduler` and
+  asynchronous scheduling runs `AsyncLayeredPrefillScheduler`; both are
+  supported. `torch.compile` is disabled; CUDA graphs use breakable prefill
+  graphs for each layer group and full graphs for decode.
+- Text-only and multimodal generation models whose decoder iterates
   `layers[start_layer:end_layer]` with the standard pipeline-parallel interface.
-  This covers most models that support pipeline parallelism.
+  This covers most models that support pipeline parallelism. Hybrid models are
+  supported. A multimodal model is supported when the layers that must run in
+  the first group, such as deepstack injections, still fall inside it: the same
+  constraint pipeline parallelism applies to `start_layer`.
 - TP, PP and EP are supported. Speculative decoding, data and context
-  parallelism, DBO, EPLB, KV/encoder transfer connectors, and hybrid or
-  attention-free models are not yet supported.
+  parallelism, DBO, EPLB and KV/encoder transfer connectors are not yet
+  supported.
 - The `mp` or `uni` executor backend.
 
 ## Benchmark
