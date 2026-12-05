@@ -220,6 +220,13 @@ pub struct RequestSpecDecodeMetrics {
     /// Verified draft count per verify step; empty unless `detailed`.
     #[serde(default)]
     pub per_step_verified: Vec<u64>,
+    /// Absolute anchor position per verify step; empty unless `detailed`.
+    /// -1 marks a step delivered stale after preemption.
+    #[serde(default)]
+    pub per_step_anchor_positions: Vec<i64>,
+    /// Rejected scheduled draft slots per verify step; empty unless `detailed`.
+    #[serde(default)]
+    pub per_step_rejected: Vec<u64>,
 }
 
 impl EngineCoreOutput {

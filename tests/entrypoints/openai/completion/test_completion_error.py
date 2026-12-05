@@ -359,6 +359,44 @@ def test_completion_spec_decode_metrics_present_for_single_sequence():
     assert spec.mean_acceptance_length == pytest.approx(3.0)  # 1 + (3 + 1) / 2
 
 
+def test_completion_spec_decode_metrics_carry_detailed_anchors():
+    metrics = RequestSpecDecodeMetrics.new(num_spec_tokens=3)
+    metrics.observe(
+        num_draft_tokens=3,
+        num_accepted=3,
+        num_verified_tokens=3,
+        detailed=True,
+        anchor_position=1,
+        num_rejected=0,
+    )
+    metrics.observe(
+        num_draft_tokens=3,
+        num_accepted=1,
+        num_verified_tokens=3,
+        detailed=True,
+        anchor_position=5,
+        num_rejected=2,
+    )
+    request_output = _make_spec_decode_request_output(num_seqs=1)
+    request_output.outputs[0].spec_decode_metrics = metrics
+    serving = _build_minimal_metrics_serving_completion(
+        enable_per_request_metrics=False
+    )
+    response = _completion_response(
+        serving,
+        CompletionRequest(model=MODEL_NAME, prompt="Test prompt", max_tokens=10),
+        request_output,
+    )
+    assert response.metrics is not None
+    spec = response.metrics.speculative_decoding
+    assert spec is not None
+    assert spec.per_step_anchor_positions == [1, 5]
+    assert spec.per_step_rejected == [0, 2]
+    payload = response.model_dump(exclude_none=True)["metrics"]["speculative_decoding"]
+    assert payload["per_step_anchor_positions"] == [1, 5]
+    assert payload["per_step_rejected"] == [0, 2]
+
+
 def test_completion_spec_decode_metrics_suppressed_for_n_gt_1():
     # Per-request metrics can't be attributed to one of the n sequences.
     serving = _build_minimal_metrics_serving_completion(

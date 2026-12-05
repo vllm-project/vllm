@@ -382,6 +382,15 @@ class RequestSpecDecodeMetrics:
             (`detailed` only; empty otherwise).
         per_step_drafted: Ordered proposed-draft count per verify step
             (`detailed` only; empty otherwise).
+        per_step_anchor_positions: Ordered absolute context position (0-based)
+            of the token each verify step's draft block was proposed from, i.e.
+            the last accepted token before the block (`detailed` only; empty
+            otherwise). -1 marks a step delivered stale after preemption,
+            whose position is no longer recoverable.
+        per_step_rejected: Ordered scheduled draft slots rejected at
+            verification per verify step (scheduled drafts minus accepted). For
+            an applied step this is the context rollback count; a stale step
+            reports it without rolling back (`detailed` only; empty otherwise).
         num_verified_tokens: Total draft tokens the target model ran a forward
             pass on.
         per_step_verified: Ordered verified-draft count per verify step
@@ -393,6 +402,8 @@ class RequestSpecDecodeMetrics:
     num_draft_tokens: int = 0
     per_step_accepted: list[int] = field(default_factory=list)
     per_step_drafted: list[int] = field(default_factory=list)
+    per_step_anchor_positions: list[int] = field(default_factory=list)
+    per_step_rejected: list[int] = field(default_factory=list)
     num_verified_tokens: int = 0
     per_step_verified: list[int] = field(default_factory=list)
 
@@ -409,6 +420,8 @@ class RequestSpecDecodeMetrics:
         num_accepted: int,
         num_verified_tokens: int,
         detailed: bool = False,
+        anchor_position: int | None = None,
+        num_rejected: int | None = None,
     ) -> None:
         self.histogram[num_accepted] += 1
         self.num_draft_tokens += num_draft_tokens
@@ -417,6 +430,10 @@ class RequestSpecDecodeMetrics:
             self.per_step_accepted.append(num_accepted)
             self.per_step_drafted.append(num_draft_tokens)
             self.per_step_verified.append(num_verified_tokens)
+            if anchor_position is not None:
+                self.per_step_anchor_positions.append(anchor_position)
+            if num_rejected is not None:
+                self.per_step_rejected.append(num_rejected)
 
     def to_dict(self) -> dict[str, Any]:
         """Payload matching `SpeculativeDecodingMetrics` for the response.
@@ -424,8 +441,9 @@ class RequestSpecDecodeMetrics:
         `acceptance_histogram` is a dense list indexed by accepted draft count
         `j` (length `num_spec_tokens + 1`). `mean_acceptance_length`
         includes the bonus token (`j + 1`); `draft_acceptance_rate` is
-        draft-only, full precision. Per-step arrays are included only when
-        populated (`detailed` level).
+        draft-only, full precision. Per-step arrays (accepted, drafted,
+        verified, anchor position, rejected) are included only when populated
+        (`detailed` level).
         """
         num_spec_steps = sum(self.histogram)
         num_accepted = sum(j * count for j, count in enumerate(self.histogram))
@@ -445,6 +463,10 @@ class RequestSpecDecodeMetrics:
             result["per_step_accepted"] = self.per_step_accepted
             result["per_step_drafted"] = self.per_step_drafted
             result["per_step_verified"] = self.per_step_verified
+            if self.per_step_anchor_positions:
+                result["per_step_anchor_positions"] = self.per_step_anchor_positions
+            if self.per_step_rejected:
+                result["per_step_rejected"] = self.per_step_rejected
         return result
 
 
