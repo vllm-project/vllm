@@ -8,6 +8,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import (
+    fp8_block_quant_keys,
     make_dummy_moe_config,
     make_test_quant_config,
     make_test_weights,
@@ -392,7 +393,7 @@ def test_w8a8_block_fp8_clamp_skips_fused_silu_quant(
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w1_s,
         w2_scale=w2_s,
-        block_shape=block_size,
+        **fp8_block_quant_keys(block_size),
         gemm1_clamp_limit=clamp_limit,
     )
     m_fused_moe = modular_triton_fused_moe(make_dummy_moe_config(), quant_config)
@@ -453,7 +454,7 @@ def test_w8a8_block_fp8_fused_moe_expert_map(M, N, K, topk, ep_size, workspace_i
     w1_s = quant_config.w1_scale[e_ids].contiguous()
     w2_s = quant_config.w2_scale[e_ids].contiguous()
     quant_config = fp8_w8a8_moe_quant_config(
-        w1_scale=w1_s, w2_scale=w2_s, block_shape=block_size
+        w1_scale=w1_s, w2_scale=w2_s, **fp8_block_quant_keys(block_size)
     )
 
     m_fused_moe = modular_triton_fused_moe(make_dummy_moe_config(), quant_config)
@@ -522,7 +523,7 @@ def test_w8a8_block_fp8_deep_gemm_fused_moe(M, N, K, E, topk, seed, monkeypatch)
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w1_s,
         w2_scale=w2_s,
-        block_shape=block_size,
+        **fp8_block_quant_keys(block_size),
     )
     moe_config = make_dummy_moe_config()
 
@@ -673,7 +674,7 @@ def test_w8a8_block_fp8_fused_moe_refined_block_scales(tp_rank, workspace_init):
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w1_s,
         w2_scale=w2_s,
-        block_shape=refined_block,
+        **fp8_block_quant_keys(refined_block),
     )
 
     topk_weights, topk_ids, _ = fused_topk(a, score.float(), topk, False)

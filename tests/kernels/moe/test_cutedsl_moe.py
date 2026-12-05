@@ -676,7 +676,8 @@ def test_batched_dispatch_keeps_mxfp8_activations_unquantized(all2all_backend: s
         "mxfp8",
         w1_scale=torch.ones(1, device="cuda"),
         w2_scale=torch.ones(1, device="cuda"),
-        block_shape=[1, 32],
+        activation_quant_key=kMxfp8Dynamic,
+        weight_quant_key=kMxfp8Static,
         is_scale_swizzled=False,
     )
     x = torch.randn(

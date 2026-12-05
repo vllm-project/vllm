@@ -9,7 +9,7 @@ import torch.distributed
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import make_dummy_moe_config, quant_keys
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SiluAndMul
@@ -233,8 +233,7 @@ def deep_ep_moe_impl(
         q_dtype,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        per_act_token_quant=per_act_token_quant,
-        per_out_ch_quant=per_act_token_quant,
+        **quant_keys(q_dtype, per_act_token_quant, per_act_token_quant),
         a1_scale=test_tensors.rank_token_scales,
     )
 

@@ -12,6 +12,10 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 
 device_capability = current_platform.get_device_capability()
@@ -151,11 +155,10 @@ def test_w8a8_fp8_fused_moe(M, N, K, E, topk, dtype, seed):
             topk,
             renormalize=False,
             quant_config=fp8_w8a8_moe_quant_config(
-                per_act_token_quant=True,
-                per_out_ch_quant=True,
+                activation_quant_key=kFp8DynamicTokenSym,
+                weight_quant_key=kFp8StaticChannelSym,
                 w1_scale=w1_s,
                 w2_scale=w2_s,
-                block_shape=None,  # Not using block quantization
             ),
         )
 

@@ -26,6 +26,9 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     convert_to_fp8_moe_kernel_format,
     make_fp8_moe_kernel,
@@ -535,13 +538,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             else:
                 activation_key = kFp8DynamicTensorSym
         self.weight_quant_key = weight_key
-        self.per_act_token_quant = activation_key == kFp8DynamicTokenSym
+        # `quantization_config.moe.activation` may replace the activation the
+        # checkpoint declares, so the oracle and the quant config both use the
+        # resolved key.
+        self.activation_quant_key = resolve_moe_activation_key(activation_key)
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
             config=self.moe,
             weight_key=weight_key,
-            activation_key=activation_key,
+            activation_key=self.activation_quant_key,
             allow_vllm_cutlass=False,
         )
 
@@ -818,11 +824,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
-            block_shape=self.moe_block_shape,
-            per_act_token_quant=self.per_act_token_quant,
-            # Weight scales are per-tensor or block-wise, never per-channel, even
-            # with per-token activations (VLLM_BATCH_INVARIANT).
-            per_out_ch_quant=False,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),

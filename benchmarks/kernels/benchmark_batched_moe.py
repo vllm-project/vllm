@@ -148,9 +148,7 @@ def make_dummy_moe_config(max_num_tokens: int) -> FusedMoEConfig:
 
 
 def build_kernel(capacity: int, num_local_experts: int) -> FusedMoEKernel:
-    quant_config = FusedMoEQuantConfig.make(
-        None, per_act_token_quant=False, block_shape=None
-    )
+    quant_config = FusedMoEQuantConfig.make(None)
     return FusedMoEKernel(
         BatchedPrepareAndFinalize(
             capacity,

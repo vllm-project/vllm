@@ -45,6 +45,10 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kMxfp8Static,
+)
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.math_utils import next_power_of_2
@@ -2705,7 +2709,8 @@ def test_rocm_mxfp8_moe_oracle(
         w2_scale=w2_scale,
         a1_scale=None,
         a2_scale=None,
-        block_shape=[1, 32],
+        activation_quant_key=kMxfp8Dynamic,
+        weight_quant_key=kMxfp8Static,
     )
 
     # MXFP8-representable input, so the kernel's input quantization is exact.
@@ -2921,7 +2926,7 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
     monkeypatch.setattr(
         mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [UnsupportedExperts]
     )
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setattr(mxfp4_oracle, "moe_activation_override", lambda: (None, False))
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
 
@@ -2947,18 +2952,15 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
 def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
     """An explicit `moe.activation`, `null` (BF16) included, overrides the
     checkpoint's activation."""
-    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    import vllm.model_executor.layers.fused_moe.oracle.base as oracle_base
     from vllm.config.quantization import QUANT_KEY_NAMES
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8StaticTensorSym,
     )
 
     key = None if override is None else QUANT_KEY_NAMES[override]
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: key)
-    monkeypatch.setattr(
-        mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: True
-    )
-    assert mxfp4_oracle._resolve_activation_key(kFp8StaticTensorSym) == key
+    monkeypatch.setattr(oracle_base, "moe_activation_override", lambda: (key, True))
+    assert oracle_base.resolve_moe_activation_key(kFp8StaticTensorSym) == key
 
 
 @pytest.mark.parametrize(
@@ -2990,13 +2992,18 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     def backend_to_kernel_cls(backend):
         class Experts:
             @staticmethod
+            def executed_activation_key(weight_key, activation_key):
+                # Supports exactly the activation it is probed with.
+                return activation_key
+
+            @staticmethod
             def is_supported_config(*args):
                 return backend.name in supported, None
 
         return [Experts]
 
     monkeypatch.setattr(mxfp4_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setattr(mxfp4_oracle, "moe_activation_override", lambda: (None, False))
     moe_config = make_dummy_moe_config()
     moe_config.moe_backend = moe_backend
 

@@ -33,6 +33,10 @@ import torch.nn.functional as F
 from tests.kernels.moe.utils import _interleave_gate_up_rows
 from tests.kernels.utils import _assert_deterministic
 from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_gfx942, on_gfx950
 from vllm.utils.torch_utils import set_random_seed
@@ -958,8 +962,8 @@ def test_aiter_fp8_channel_tkw1_metadata_token_counts():
         fp8_w8a8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
-            per_act_token_quant=True,
-            per_out_ch_quant=True,
+            activation_quant_key=kFp8DynamicTokenSym,
+            weight_quant_key=kFp8StaticChannelSym,
         ),
     )
     hidden_states = (

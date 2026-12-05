@@ -40,6 +40,8 @@ from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import
 )
 from vllm.platforms import current_platform
 
+from .utils import fp8_block_quant_keys
+
 try:
     from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 except ImportError:
@@ -134,9 +136,6 @@ def _bf16_kernel(top_k: int, routing_method: RoutingMethodType) -> Kernel:
         moe_config=_moe_config(top_k, routing_method),
         quant_config=FusedMoEQuantConfig.make(
             quant_dtype=None,
-            per_act_token_quant=False,
-            per_out_ch_quant=False,
-            block_shape=None,
         ),
     )
     w13 = block_major_k(
@@ -189,8 +188,7 @@ def _fp8_block_kernel(top_k: int, routing_method: RoutingMethodType) -> Kernel:
             w2_scale=torch.ones(
                 NUM_EXPERTS, HIDDEN // block, INTERMEDIATE // block, device=DEVICE
             ),
-            block_shape=[block, block],
-            per_act_token_quant=False,
+            **fp8_block_quant_keys([block, block]),
         ),
     )
 
@@ -239,9 +237,6 @@ def _nvfp4_kernel(top_k: int, routing_method: RoutingMethodType) -> Kernel:
         moe_config=_moe_config(top_k, routing_method),
         quant_config=FusedMoEQuantConfig.make(
             quant_dtype="nvfp4",
-            per_act_token_quant=False,
-            per_out_ch_quant=False,
-            block_shape=None,
             w1_scale=w13_scale,
             w2_scale=w2_scale,
             g1_alphas=ones,
