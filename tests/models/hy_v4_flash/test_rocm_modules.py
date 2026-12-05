@@ -550,3 +550,78 @@ def test_latent_moe_matches_reference(
     # emulation, so bound the relative error; dropping the clamp costs ~50%.
     error = (out.float() - expected).norm() / expected.norm()
     assert float(error) < 0.05, float(error)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+@pytest.mark.parametrize(
+    "ignored_layers,expect_plain",
+    [
+        (["model.layers.1.mlp.routed_expert_up_proj"], True),
+        ([], False),
+    ],
+    ids=["unquantized-up-proj", "quantized-up-proj"],
+)
+def test_latent_up_proj_reduce_commutative_and_residual(
+    ignored_layers,
+    expect_plain,
+    dist_init,
+    moe_vllm_config,
+    workspace_init,
+):
+    """`HYV4FlashMoE.routed_expert_up_proj` uses `LatentUpProjection`, setting
+    `reduce_commutative` and `accumulates_residual` when unquantized (matching
+    `nvidia/moe.py`) and disabling both when quantized."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.moe import HYV4FlashMoE
+    from vllm.models.hy_v4_flash.common.moe import LatentUpProjection
+
+    config = _normalize_hyv4_config(moe_vllm_config.model_config.hf_text_config)
+    quant_config = Fp8Config(
+        weight_block_size=[128, 128],
+        ignored_layers=ignored_layers,
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        moe = HYV4FlashMoE(config, quant_config, "model.layers.1.mlp")
+
+    up = moe.routed_expert_up_proj
+    assert isinstance(up, LatentUpProjection)
+    assert up.reduce_commutative is expect_plain
+    assert up.accumulates_residual is expect_plain
+
+    if expect_plain:
+        from vllm.forward_context import set_forward_context
+        from vllm.model_executor.layers.quantization.base_config import (
+            QuantizeMethodBase,
+        )
+
+        # Verify LatentUpProjection's fused addmm_ residual path directly and
+        # end-to-end through HYV4FlashMoE / MoERunner (BF16).
+        with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+            bf16_moe = HYV4FlashMoE(config, None, "model.layers.2.mlp")
+        assert isinstance(bf16_moe.routed_expert_up_proj, LatentUpProjection)
+        assert bf16_moe.routed_expert_up_proj.reduce_commutative is True
+        assert bf16_moe.routed_expert_up_proj.accumulates_residual is True
+        weights = {
+            key: _load_random(bf16_moe, name, std, *shift)
+            for key, name, std, *shift in (
+                ("gate", "gate.weight", 0.5),
+                ("bias", "expert_bias", 0.3),
+                ("down", "routed_expert_down_proj.weight", 256**-0.5),
+                ("up", "routed_expert_up_proj.weight", 128**-0.5),
+                ("w13", "experts.routed_experts.w13_weight", 128**-0.5),
+                ("w2", "experts.routed_experts.w2_weight", 128**-0.5),
+                ("shared_gate_up", "shared_experts.gate_up_proj.weight", 256**-0.5),
+                ("shared_down", "shared_experts.down_proj.weight", 128**-0.5),
+                ("norm", "combine_output_norm.weight", 0.1, 1.0),
+            )
+        }
+        for module in bf16_moe.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, QuantizeMethodBase):
+                method.process_weights_after_loading(module)
+        x = torch.randn(7, config.hidden_size, device=DEVICE).bfloat16()
+        with set_forward_context(None, moe_vllm_config):
+            out = bf16_moe(x)
+        expected = _moe_reference(weights, x, config, fp8=False)
+        torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=3e-2)
