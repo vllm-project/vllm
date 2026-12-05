@@ -2650,8 +2650,28 @@ def _has_flashinfer_gvr2() -> bool:
     )
 
 
+def _has_flashinfer_filtered_topk() -> bool:
+    if not _has_flashinfer_topk():
+        return False
+    # Matches flashinfer.topk.can_implement_filtered_topk() without importing
+    # flashinfer at collection time.
+    from vllm.utils.platform_utils import cuda_get_device_properties
+
+    (max_smem_per_sm,) = cuda_get_device_properties(
+        0, ("shared_memory_per_multiprocessor",)
+    )
+    return max_smem_per_sm >= 128 * 1024
+
+
 requires_flashinfer_gvr2 = pytest.mark.skipif(
     not _has_flashinfer_gvr2(), reason="requires flashinfer gvr_2 top-k on SM100"
+)
+_requires_flashinfer_topk = pytest.mark.skipif(
+    not _has_flashinfer_topk(), reason="requires flashinfer top-k"
+)
+_requires_flashinfer_filtered_topk = pytest.mark.skipif(
+    not _has_flashinfer_filtered_topk(),
+    reason="requires flashinfer FilteredTopK (128 KiB shared memory)",
 )
 
 
@@ -2676,12 +2696,8 @@ SPARSE_INDEXER_EXPLICIT_BACKENDS = [
             reason="cooperative_topk requires SM90+ (non-SM12x)",
         ),
     ),
-    pytest.param(
-        "flashinfer",
-        marks=pytest.mark.skipif(
-            not _has_flashinfer_topk(), reason="requires flashinfer top-k"
-        ),
-    ),
+    pytest.param("flashinfer", marks=_requires_flashinfer_topk),
+    pytest.param("flashinfer_deterministic", marks=_requires_flashinfer_filtered_topk),
     pytest.param("flashinfer_gvr2", marks=requires_flashinfer_gvr2),
     pytest.param("deep_select", marks=requires_sm100),
 ]
@@ -2850,6 +2866,7 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
     is_sm100 = current_platform.is_device_capability_family(100)
     has_coop = _has_cooperative_topk()
     has_fi = _has_flashinfer_topk()
+    has_filtered_topk = _has_flashinfer_filtered_topk()
     has_gvr2 = _has_flashinfer_gvr2()
 
     if has_gvr2:
@@ -2926,6 +2943,13 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
         assert resolve("cooperative") == "cooperative"
     if has_fi:
         assert resolve("flashinfer") == "flashinfer"
+        if has_filtered_topk:
+            assert resolve("flashinfer_deterministic") == "flashinfer_deterministic"
+        else:
+            with pytest.raises(RuntimeError, match="128 KiB"):
+                resolve("flashinfer_deterministic")
+        with pytest.raises(RuntimeError, match="topk_tokens <= 2048"):
+            resolve("flashinfer_deterministic", k=4096)
     if is_sm100:
         # Explicit deep_select has no row-count requirement.
         assert resolve("deep_select", num_rows=1) == "deep_select"
@@ -2956,6 +2980,8 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
         :, :131072
     ]
     assert not takes_bf16("cooperative", bf16_unaligned)
+    if has_filtered_topk:
+        assert not takes_bf16("flashinfer_deterministic", logits.to(torch.bfloat16))
 
 
 def _patch_aiter_topk(monkeypatch, decode_kernel, enabled: bool = True) -> None:
@@ -3156,6 +3182,114 @@ def test_sparse_indexer_prefill_topk_gvr2(
     ).masked_fill(indices < 0, 0)
     expected = reference.topk(top_k, dim=1).values.masked_fill(~valid, 0)
     torch.testing.assert_close(picked.sort(1).values, expected.sort(1).values)
+
+
+def _lowest_index_topk(
+    logits: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor, top_k: int
+) -> torch.Tensor:
+    """Exact top-k of each row's [start, end), ties to the lowest index, as
+    ascending start-relative indices with a -1 fill."""
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    outside = (cols < starts[:, None]) | (cols >= ends[:, None])
+    order = logits.masked_fill(outside, float("-inf")).sort(
+        dim=1, stable=True, descending=True
+    )
+    valid = torch.arange(top_k, device=logits.device) < (ends - starts)[:, None]
+    ranked = order.indices[:, :top_k] - starts[:, None]
+    ranked = torch.nn.functional.pad(ranked, (0, top_k - ranked.shape[1]))
+    ranked = torch.where(valid, ranked, logits.shape[1]).sort(1).values
+    return torch.where(valid, ranked, -1).int()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "torch",
+        pytest.param("flashinfer", marks=_requires_flashinfer_topk),
+        pytest.param(
+            "flashinfer_deterministic", marks=_requires_flashinfer_filtered_topk
+        ),
+    ],
+)
+@pytest.mark.parametrize("layout", ["padded", "short_tail", "narrow", "empty"])
+@torch.inference_mode()
+def test_sparse_indexer_prefill_topk_ragged_backends(backend: str, layout: str):
+    """Prefill honors the backends that take per-row starts. Row r selects over
+    logits[r, starts[r]:ends[r]] with dirty columns outside, relative to
+    starts[r], -1 past its length. The deterministic backend keeps the
+    lowest-index ties in ascending order."""
+    set_random_seed(0)
+    top_k = 512
+    # Full row, offset rows, an empty, a one-pool and a shorter-than-k row.
+    starts = torch.tensor([0, 100, 3000, 7, 50, 9], dtype=torch.int32, device="cuda")
+    lens = torch.tensor([4095, 3000, 1095, 0, 1, 300], dtype=torch.int32, device="cuda")
+    # Few distinct scores: every k-th value is tied.
+    scores = torch.randint(0, 32, (6, 4100), device="cuda").float()
+    if layout == "padded":  # DeepGEMM's row padding
+        logits = scores[:, :4095]
+    elif layout == "short_tail":  # no storage past the last row's width
+        tail = scores.flatten()[: 5 * 4100 + 4095].clone()
+        logits = tail.as_strided((6, 4095), (4100, 1))
+    elif layout == "narrow":  # rows from column 0, narrower than top_k
+        starts, lens, logits = None, lens.clamp_max(300), scores[:, :300]
+    else:
+        starts, lens, logits = starts[:0], lens[:0], scores[:0, :4095]
+    starts0 = torch.zeros_like(lens) if starts is None else starts
+    ends = starts0 + lens
+    cols = torch.arange(logits.shape[1], device="cuda")
+    logits[(cols < starts0[:, None]) | (cols >= ends[:, None])] = 1e30
+    expected = _lowest_index_topk(logits, starts0, ends, top_k)
+
+    topk = _make_topk(backend)
+    assert topk.resolve_prefill_backend(logits, top_k, starts) == backend
+    indices = torch.full((len(lens), top_k), 7, dtype=torch.int32, device="cuda")
+    topk.forward_prefill(logits, starts, ends, indices, top_k)
+
+    if backend == "flashinfer_deterministic":
+        assert torch.equal(indices, expected)
+    else:
+        assert torch.equal(indices == -1, expected == -1)
+        assert torch.equal((indices >= 0) & (indices < lens[:, None]), expected != -1)
+        ordered = indices.sort(1).values
+        assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+
+        def picked(idx: torch.Tensor) -> torch.Tensor:
+            gather = (idx.long() + starts0[:, None]).clamp_min(0)
+            return logits.gather(1, gather).masked_fill(idx < 0, 0).sort(1).values
+
+        assert torch.equal(picked(indices), picked(expected))
+
+
+@_requires_flashinfer_filtered_topk
+@torch.inference_mode()
+def test_sparse_indexer_decode_topk_deterministic_graph_replay() -> None:
+    """In CUDA-graph replays the deterministic decode top-k returns each row's
+    lowest-index tied top-k in ascending order, not in atomic slot order."""
+    set_random_seed(0)
+    top_k, width, num_rows = 512, 8192, 16
+    lens = torch.randint(1, width + 1, (num_rows,), dtype=torch.int32, device="cuda")
+    lens[:3] = torch.tensor([1, 300, top_k + 1])
+    seq_lens = lens.view(-1, 1)
+    logits = torch.empty(num_rows, width, device="cuda")
+    indices = torch.empty(num_rows, top_k, dtype=torch.int32, device="cuda")
+
+    def fill_tied_logits() -> None:
+        logits.copy_(torch.randint(0, 32, logits.shape, device="cuda"))
+        logits[torch.arange(width, device="cuda") >= lens[:, None]] = 1e30
+
+    topk = _make_topk("flashinfer_deterministic")
+    fill_tied_logits()
+    assert topk.resolve_backend(logits, top_k, num_rows) == "flashinfer_deterministic"
+    topk(logits, seq_lens, 1, indices, top_k, width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        topk(logits, seq_lens, 1, indices, top_k, width)
+    zeros = torch.zeros_like(lens)
+    for _ in range(3):
+        fill_tied_logits()
+        graph.replay()
+        assert torch.equal(indices, _lowest_index_topk(logits, zeros, lens, top_k))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")

@@ -1077,6 +1077,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             // (getattr(cfg, "index_kpool", None) or 1),
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
+            topk_backend=self.vllm_config.kernel_config.sparse_indexer_topk_backend,
         )
 
         next_n = self.num_speculative_tokens + 1

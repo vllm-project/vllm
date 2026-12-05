@@ -147,6 +147,7 @@ steps:
   - vllm/model_executor/models/config.py
   - vllm/config/attention.py
   - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/model_executor/layers/indexer_topk.py
   - vllm/model_executor/kernels/attention/dsa/sparse_mqa_logits.py
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
@@ -951,7 +952,9 @@ steps:
   - tests/kernels/mamba/test_gdn_prefill_cutedsl.py
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
+  - vllm/model_executor/layers/indexer_topk.py
   - csrc/attention/dsa/fused_mqa_topk/
+  - vllm/model_executor/kernels/attention/dsa/fused_mqa_topk.py
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
   - tests/kernels/quantization/test_block_fp8.py

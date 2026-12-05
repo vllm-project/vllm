@@ -201,6 +201,7 @@ SparseIndexerTopkBackend = Literal[
     "persistent",
     "per_row",
     "flashinfer",
+    "flashinfer_deterministic",
     "flashinfer_gvr2",
     "torch",
     "aiter",
@@ -418,6 +419,10 @@ class KernelConfig:
     - "persistent": Use vLLM's persistent_topk kernel (CUDA and ROCm)
     - "per_row": Use vLLM's top_k_per_row_decode kernel
     - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel
+    - "flashinfer_deterministic": Use top_k_ragged_transform in deterministic
+      mode: the exact top-k, ties broken towards the lowest index, in
+      ascending order, so repeated runs give identical indices. fp32 logits,
+      topk <= 2048 and 128 KiB of shared memory (not SM120/SM121)
     - "flashinfer_gvr2": Use FlashInfer's self-sampling GVR V2 top-k
       (`top_k_varlen(backend="gvr_2")`). SM100 family, fp32 logits, topk in
       {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
@@ -427,6 +432,8 @@ class KernelConfig:
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
 
+    "flashinfer", "flashinfer_deterministic" and "torch" also run prefill,
+    and turn off the fused MQA+top-k prefill kernel.
     Explicit values raise RuntimeError when their constraints are not met.
 
     On SM100 decode without DCP, cooperative and persistent (including auto

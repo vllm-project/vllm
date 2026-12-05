@@ -662,6 +662,7 @@ def sparse_attn_indexer(
         topk=topk_tokens,
         fp4_cache=use_fp4_cache,
         full_context=use_pcp or dcp_world_size == 1,
+        topk_backend=topk_backend,
         candidate_selection=candidate_blocks is not None,
     )
 
