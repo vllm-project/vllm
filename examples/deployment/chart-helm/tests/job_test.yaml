@@ -59,3 +59,33 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: should pass imagePullSecrets and serviceAccountName to the download job
+    set:
+      imagePullSecrets:
+        - name: acr-pull-secret
+      serviceAccountName: vllm-workload-identity
+      extraInit:
+        modelDownload:
+          enabled: true
+          image:
+            repository: "mcr.microsoft.com/azure-cli"
+            tag: "latest"
+            pullPolicy: "IfNotPresent"
+          waitContainer:
+            command: [ "/bin/sh" ]
+            args: [ "-c", "true" ]
+          downloadJob:
+            command: [ "/bin/sh" ]
+            args: [ "-c", "az storage blob download-batch -d /data -s models" ]
+        pvcStorage: "1Gi"
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: acr-pull-secret
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: vllm-workload-identity

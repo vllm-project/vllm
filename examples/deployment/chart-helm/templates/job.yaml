@@ -10,6 +10,13 @@ spec:
    metadata:
      name: init-vllm
    spec:
+    {{- with .Values.imagePullSecrets }}
+    imagePullSecrets:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if .Values.serviceAccountName }}
+    serviceAccountName: {{ .Values.serviceAccountName | quote }}
+    {{- end }}
     containers:
     - name: job-download-model
       image: {{ .Values.extraInit.modelDownload.image.repository }}:{{ .Values.extraInit.modelDownload.image.tag }}

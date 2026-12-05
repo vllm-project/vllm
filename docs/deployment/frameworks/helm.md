@@ -79,6 +79,9 @@ The following table describes configurable parameters of the chart in `values.ya
 | image.command | list | ["vllm","serve","/data/","--served-model-name","opt-125m","--host","0.0.0.0","--port","8000"] | Container launch command |
 | image.repository | string | "vllm/vllm-openai" | Image repository |
 | image.tag | string | "latest" | Image tag |
+| imagePullSecrets | list | [] | Image pull secrets for private container registries (e.g. ACR, ECR, GAR) |
+| serviceAccountName | string | "" | Existing ServiceAccount name (e.g. for AKS Workload Identity, EKS IRSA, or GKE Workload Identity) |
+| runtimeClassName | string | "nvidia" | RuntimeClass for GPU pods (set to `""` on clusters without an `nvidia` RuntimeClass, such as default AKS GPU node pools) |
 | livenessProbe | object | {"failureThreshold":3,"httpGet":{"path":"/health","port":8000},"initialDelaySeconds":15,"periodSeconds":10} | Liveness probe configuration |
 | livenessProbe.failureThreshold | int | 3 | Number of times after which if a probe fails in a row, Kubernetes considers that the overall check has failed: the container is not alive |
 | livenessProbe.httpGet | object | {"path":"/health","port":8000} | Configuration of the kubelet http request on the server |
@@ -139,3 +142,45 @@ extraInit:
       restartPolicy: Always
   pvcStorage: "10Gi"
 ```
+
+### Using Azure Blob Storage and Azure Container Registry (AKS)
+
+To pull the vLLM container image from a private Azure Container Registry (ACR) and stream model weights directly from Azure Blob Storage with Run:ai Model Streamer (`--load-format runai_streamer`):
+
+```yaml
+image:
+  repository: "<myregistry>.azurecr.io/vllm/vllm-openai"
+  tag: "latest"
+  command:
+    - "vllm"
+    - "serve"
+    - "az://<container>/<model-path>"
+    - "--load-format"
+    - "runai_streamer"
+    - "--host"
+    - "0.0.0.0"
+    - "--port"
+    - "8000"
+  env:
+    - name: AZURE_STORAGE_ACCOUNT_NAME
+      value: "<storage-account-name>"
+
+imagePullSecrets:
+  - name: acr-pull-secret # Optional when ACR is attached to AKS or uses token/scope-map secret
+
+serviceAccountName: "vllm-workload-identity" # For AKS Workload Identity (DefaultAzureCredential)
+labels:
+  environment: "production"
+  release: "vllm"
+  azure.workload.identity/use: "true" # Required so AKS Workload Identity injects federated credentials
+runtimeClassName: "" # Default AKS GPU node pools do not require an `nvidia` RuntimeClass
+gpuModels: [] # Omit GPU Operator NFD label affinity on AKS; use nodeSelector if needed
+
+extraInit:
+  modelDownload:
+    enabled: false
+  initContainers: []
+  pvcStorage: "1Gi"
+```
+
+Alternatively, to pre-download weights from Azure Blob Storage into the PVC via the download Job instead of streaming, override `extraInit.modelDownload.image` (for example `mcr.microsoft.com/azure-cli`), `downloadJob`, and `waitContainer` with `az storage blob download-batch --auth-mode login` or `azcopy sync`.
