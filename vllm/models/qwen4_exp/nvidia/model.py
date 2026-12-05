@@ -358,10 +358,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         self.attn_hyper_connection = GatedResidual(
             hc_config,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
 
@@ -567,6 +569,7 @@ class Qwen4ExpModel(nn.Module):
             self.hyper_connection_mixer = GatedResidual(
                 hc_config,
                 use_combine=False,
+                quant_config=vllm_config.quant_config,
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
             )
         else:
