@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -16,8 +17,11 @@ from transformers import TokenizersBackend
 from transformers.models.pixtral import PixtralImageProcessor, PixtralProcessor
 
 from vllm.config import ModelConfig
+from vllm.models.nemotron_shortcut.nvidia import vision
 from vllm.models.nemotron_shortcut.nvidia.vision import (
     NemotronShortcutDummyInputsBuilder,
+    NemotronShortcutForConditionalGeneration,
+    video_prompt_token_ids,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache.base import MultiModalProcessorOnlyCache
@@ -33,6 +37,7 @@ def processor(
     video_target_num_patches=16,
     video_maintain_aspect_ratio=False,
     mm_processor_kwargs=None,
+    video_pruning_rate=None,
     **video_options,
 ):
     special_tokens = ["<unk>", "<img>", "<image_break>", "</img>"]
@@ -79,7 +84,7 @@ def processor(
             num_hidden_layers=1,
             num_attention_heads=1,
             patch_size=14,
-            image_size=56,
+            image_size=1540,
         ),
         image_token_id=1,
         spatial_merge_size=2,
@@ -99,6 +104,7 @@ def processor(
             limit_mm_per_prompt={"image": 1, "video": 1},
             mm_processor_kwargs=mm_processor_kwargs,
             media_io_kwargs={"video": video_options},
+            video_pruning_rate=video_pruning_rate,
         )
     )
 
@@ -245,11 +251,22 @@ def test_image_size_uses_checkpoint_and_explicit_override(
     assert result["prompt_token_ids"].count(1) == expected // 28 * (expected // 56)
 
 
-def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(tmp_path):
+@pytest.mark.parametrize("axial_rope", [False, True])
+def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(
+    tmp_path, monkeypatch, axial_rope
+):
+    monkeypatch.setattr(vision, "TRANSFORMERS_WITH_AXIAL_ROPE", axial_rope)
     mm_processor = processor(
         tmp_path, video_target_num_patches=1024, video_maintain_aspect_ratio=True
     )
     assert mm_processor.info.get_video_frame_size(1280, 720) == (588, 336)
+    # 512 x 2 patches fit the budget. Only the fixed RoPE table of
+    # transformers < 5.17 limits a side to 110 patches.
+    if axial_rope:
+        assert mm_processor.info.get_video_frame_size(1, 255) == (28, 7168)
+    else:
+        with pytest.raises(ValueError, match="position grid"):
+            mm_processor.info.get_video_frame_size(1, 255)
     with pytest.raises(ValueError, match="profiled frame patch budget"):
         mm_processor(
             "<video>",
@@ -274,3 +291,118 @@ def test_video_accepts_channels_first_tensors(tmp_path):
         outputs[1]["mm_kwargs"]["video"][0]["pixel_values_videos"].data,
     ):
         torch.testing.assert_close(hwc, chw, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+def test_evs_embeds_each_tubelet_after_its_timestamp(tmp_path, temporal_patch_size):
+    """EVS keeps uneven shares of the tubelets; the model still places each
+    tubelet's kept tokens after its own timestamp, in the placeholder's length."""
+    mm_processor = processor(tmp_path, temporal_patch_size, video_pruning_rate=0.5)
+    num_frames = 4 * temporal_patch_size
+    metadata = {"fps": 2.0, "frames_indices": list(range(num_frames))}
+    frames = np.zeros((num_frames, 56, 56, 3), dtype=np.uint8)
+    out = mm_processor(
+        "<video>",
+        mm_items=mm_processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+    )
+    hf_processor = mm_processor.info.get_hf_processor()
+    timestamps = out["mm_kwargs"]["video"][0]["video_timestamps"].data
+    # 2 x 2 tokens per tubelet. Tubelets 1 and 3 repeat 0 and 2, so EVS keeps
+    # tubelets 0 and 2 whole and drops 1 and 3.
+    embeds = torch.randn(2, 4, 8).repeat_interleave(2, dim=0).flatten(0, 1)
+    model = SimpleNamespace(
+        config=mm_processor.info.get_hf_config(),
+        video_pruning_rate=0.5,
+        video_temporal_patch_size=temporal_patch_size,
+        _evs_processor=hf_processor,
+        language_model=SimpleNamespace(
+            embed_input_ids=lambda ids: ids[:, None].float().repeat(1, 8)
+        ),
+    )
+    pruned = NemotronShortcutForConditionalGeneration._prune_video(
+        model, embeds, (56, 56), timestamps
+    )
+
+    def encode(text):
+        return hf_processor.tokenizer.encode(text, add_special_tokens=False)
+
+    full = encode(hf_processor.replace_image_token({"image_sizes": [(56, 56)]}, 0))
+    empty = [hf_processor.image_break_token_id, hf_processor.image_end_token_id]
+    expected = video_prompt_token_ids(
+        encode, timestamps.tolist(), temporal_patch_size, [full, empty, full, empty]
+    )
+    is_image = torch.tensor(expected) == hf_processor.image_token_id
+    assert len(expected) == out["mm_placeholders"]["video"][0].length
+    torch.testing.assert_close(pruned[is_image], embeds[[0, 1, 2, 3, 8, 9, 10, 11]])
+    assert pruned[~is_image, 0].tolist() == torch.tensor(expected)[~is_image].tolist()
+
+
+@pytest.mark.parametrize("temporal_patch_size", [1, 2])
+@pytest.mark.parametrize("target", [512, 1000, 1024, 2048])
+@pytest.mark.parametrize(
+    "pruning_rate,frame_cap,axial_rope",
+    # At 0.9 with 2 frames EVS keeps one whole grid, more than the rate.
+    [(0.5, {}, False), (0.9, {"num_frames": 2}, False), (0.5, {}, True)],
+)
+def test_evs_profiled_video_bounds_every_frame_shape(
+    tmp_path,
+    monkeypatch,
+    temporal_patch_size,
+    target,
+    pruning_rate,
+    frame_cap,
+    axial_rope,
+):
+    """With EVS row ends are embedded, so the profiled video must bound the
+    placeholder of every frame shape the aspect-preserving resize accepts."""
+    monkeypatch.setattr(vision, "TRANSFORMERS_WITH_AXIAL_ROPE", axial_rope)
+    mm_processor = processor(
+        tmp_path,
+        temporal_patch_size,
+        video_target_num_patches=target,
+        video_maintain_aspect_ratio=True,
+        video_pruning_rate=pruning_rate,
+        **frame_cap,
+    )
+    builder = NemotronShortcutDummyInputsBuilder(mm_processor.info)
+    [(video, metadata)] = cast(
+        list, builder.get_dummy_mm_data(2048, {"video": 1}, {})["video"]
+    )
+
+    def placeholder_length(frames):
+        times = {**metadata, "frames_indices": [10**7 + i for i in range(len(frames))]}
+        items = mm_processor.info.parse_mm_data({"video": [(frames, times)]})
+        out = mm_processor("<video>", mm_items=items)
+        return out["mm_placeholders"]["video"][0].length
+
+    profiled = placeholder_length(video)
+    shapes = [(64, 64), (1080, 1920), (1920, 1080), (320, 30), (100, 10), (5, 23)]
+    shapes += [(4000, 400), (513, 2)]
+    for height, width in shapes:
+        try:
+            mm_processor.info.get_video_frame_size(width, height)
+        except ValueError:
+            continue  # The resize rejects this aspect ratio.
+        # Another shape can fit more frames in the sequence than the dummy.
+        for num_frames in (len(video), len(video) + temporal_patch_size):
+            frames = np.zeros((num_frames, height, width, 3), dtype=np.uint8)
+            length = placeholder_length(frames)
+            assert length <= profiled or length > 2048
+    # EVS shrinks the video's token count, not its encoder work.
+    assert mm_processor.info.get_extra_profiled_modalities(["image", "video"]) == (
+        "video",
+    )
+
+
+def test_evs_rejects_frames_of_different_sizes(tmp_path):
+    """EVS rebuilds every grid of a video with the first frame's size."""
+    mm_processor = processor(
+        tmp_path, video_maintain_aspect_ratio=True, video_pruning_rate=0.5
+    )
+    frames = [np.zeros((56, 112, 3), np.uint8), np.zeros((112, 56, 3), np.uint8)]
+    metadata = {"fps": 1.0, "frames_indices": [0, 1]}
+    with pytest.raises(ValueError, match="same size"):
+        mm_processor(
+            "<video>",
+            mm_items=mm_processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        )
