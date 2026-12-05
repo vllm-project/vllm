@@ -46,6 +46,10 @@ MB = 1024 * KB
 class QuickAllReduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 8]
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
+    # Keep small PCIe collectives exact; quantization only pays at large sizes.
+    _FLYDSL_PCIE_MIN_SIZE = 4 * MB
+    # Set on PCIe-only groups that run AITER's FlyDSL QuickReduce alone.
+    flydsl_only = False
     # The following data is based on kernel tests.
     # In this order [FP, INT8, INT6, INT4, INT3].
     _QR_MIN_SIZE = {
@@ -90,6 +94,7 @@ class QuickAllReduce:
 
         """
         self.disabled = True
+        self.flydsl_only = False
         self._flydsl_int4: Any = None
         if not self._rocm_arch_available():
             logger.debug(
@@ -160,6 +165,9 @@ class QuickAllReduce:
         assert current_platform.is_cuda_alike()
         self.fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if self.world_size > 2 and not self.fully_connected:
+            if codecs := envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS:
+                self._init_flydsl_pcie(codecs)
+                return
             logger.debug(
                 "Custom quick allreduce is disabled because it's not supported "
                 "on more than two PCIe-only GPUs. "
@@ -298,6 +306,41 @@ class QuickAllReduce:
             )
         return flydsl_int4
 
+    def _init_flydsl_pcie(self, codecs: str) -> None:
+        """Initialize the opt-in FlyDSL ring route for a PCIe-only group."""
+        if not rocm_aiter_ops.is_flydsl_quick_reduce_available():
+            logger.warning(
+                "VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS is set, but AITER's FlyDSL "
+                "QuickReduce is not available (VLLM_ROCM_USE_AITER=1 on "
+                "gfx942 or gfx950): quick allreduce stays disabled."
+            )
+            return
+        rs_codec, _, ag_codec = codecs.partition("/")
+        min_size = self._get_qr_min_size(None)
+        if min_size is None:
+            min_size = self._FLYDSL_PCIE_MIN_SIZE
+        flydsl = rocm_aiter_ops.create_flydsl_quick_all_reduce_int4(
+            group=self.group,
+            device=self.device,
+            rank=self.rank,
+            world_size=self.world_size,
+            algorithm="ring",
+            rs_codec=rs_codec,
+            ag_codec=ag_codec or rs_codec,
+            min_bytes=min_size,
+        )
+        flydsl.preload()
+        logger.info(
+            "Using AITER FlyDSL ring QuickReduce on PCIe for eager BF16 payloads "
+            "of %d MB and more: rs_codec=%s ag_codec=%s.",
+            min_size // MB,
+            flydsl.rs_codec,
+            flydsl.ag_codec,
+        )
+        self._flydsl_int4 = flydsl
+        self.flydsl_only = True
+        self.disabled = False
+
     @staticmethod
     def _get_qr_min_size(qr_max_size: int | None) -> int | None:
         qr_min_size = envs.VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB
@@ -354,6 +397,16 @@ class QuickAllReduce:
         """Check if quickreduce is available."""
         if self.disabled:
             return False
+        if self.flydsl_only:
+            nbytes = inp.numel() * inp.element_size()
+            return (
+                inp.dtype == torch.bfloat16
+                and inp.is_contiguous()
+                and inp.data_ptr() % 16 == 0
+                and nbytes % 16 == 0
+                and self._flydsl_int4.is_beneficial(nbytes)
+                and not torch.cuda.is_current_stream_capturing()
+            )
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
         inp_size = inp.numel() * inp.element_size()
@@ -379,7 +432,7 @@ class QuickAllReduce:
         # as QR uses static IPC buffer.
         if out is None:
             out = torch.empty_like(inp)
-        if self._use_flydsl_int4(inp):
+        if self.flydsl_only or self._use_flydsl_int4(inp):
             self._flydsl_int4.allreduce(inp, out)
             return out
         ops.qr_all_reduce(
@@ -398,7 +451,9 @@ class QuickAllReduce:
 
     def uses_flydsl_int4(self, inp: torch.Tensor) -> bool:
         """Whether `all_reduce` runs `inp` through FlyDSL QuickReduce."""
-        return self.should_quick_allreduce(inp) and self._use_flydsl_int4(inp)
+        return self.should_quick_allreduce(inp) and (
+            self.flydsl_only or self._use_flydsl_int4(inp)
+        )
 
     def _get_qr_quant_level(self, inp: torch.Tensor) -> int:
         quantization_min_size = self.qr_quantization_min_size

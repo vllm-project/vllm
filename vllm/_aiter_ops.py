@@ -2794,12 +2794,17 @@ class rocm_aiter_ops:
 
     @staticmethod
     def create_flydsl_quick_all_reduce_int4(
-        *, group: Any, device: Any, rank: int, world_size: int
+        *, group: Any, device: Any, rank: int, world_size: int, **options: Any
     ) -> Any:
+        """Create AITER's FlyDSL communicator, omitting unset options."""
         from aiter.ops.flydsl import QuickAllReduceInt4
 
         return QuickAllReduceInt4(
-            group=group, device=device, rank=rank, world_size=world_size
+            group=group,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            **{k: v for k, v in options.items() if v is not None},
         )
 
     @classmethod
