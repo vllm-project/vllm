@@ -367,6 +367,202 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+@pytest.mark.parametrize(
+    (
+        "method",
+        "draft_kv_cache_dtype",
+        "expected_draft_bytes_per_tok",
+        "expected_block_size",
+    ),
+    [
+        # Qwen4-35B-A3B NVFP4 (576 B/tok) + DFlash2 BF16 (1,024 B/tok):
+        # unset kv_cache_dtype on DFlash falls back to "auto" (BF16), not 288 B/tok.
+        ("dflash", None, 1024, 2112),
+        ("dflash", "auto", 1024, 2112),
+        ("dflash", "bfloat16", 1024, 2112),
+        # Explicit fp8 draft (512 B/tok) is smaller than NVFP4 target (576 B/tok).
+        ("dflash", "fp8", 512, 3776),
+        # Explicit override works for non-DFlash speculators too.
+        ("eagle3", "bfloat16", 1024, 2112),
+        # Unset kv_cache_dtype on non-DFlash keeps inheriting target NVFP4 (288 B/tok).
+        ("eagle3", None, 288, 3776),
+    ],
+)
+def test_hybrid_block_size_honors_draft_kv_cache_dtype(
+    monkeypatch,
+    method,
+    draft_kv_cache_dtype,
+    expected_draft_bytes_per_tok,
+    expected_block_size,
+):
+    """_align_hybrid_block_size must price the drafter using its resolved KV
+    cache dtype (speculative_config.kv_cache_dtype or DFlash's NVFP4 fallback)
+    and unify cleanly with max rather than exploding via lcm(576, 1024)=9216."""
+    import math
+
+    from vllm.config import CacheConfig, CompilationConfig, ParallelConfig
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVQuantMode, MambaSpec
+
+    class _MockQwen4HybridModel:
+        @classmethod
+        def get_mamba_state_shape_from_config(cls, vllm_config):
+            # Qwen4-35B-A3B GDN state: conv (49,152 B) + ssm (2,097,152 B) = 2,146,304 B
+            return ((8192, 3), (32, 128, 128))
+
+        @classmethod
+        def get_mamba_state_dtype_from_config(cls, vllm_config):
+            return (torch.bfloat16, torch.float32)
+
+    class _MockNVFP4Backend:
+        customize_spec = classmethod(FlashInferBackend.customize_spec.__func__)
+
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec=None):
+            return [MultipleOf(64)]
+
+        @staticmethod
+        def get_name():
+            return "MOCK_NVFP4"
+
+    monkeypatch.setattr(
+        ModelRegistry,
+        "resolve_model_cls",
+        staticmethod(lambda arch, model_config=None: (_MockQwen4HybridModel, arch)),
+    )
+
+    cache_config = CacheConfig(
+        cache_dtype="nvfp4",
+        block_size=64,
+        enable_prefix_caching=True,
+    )
+    model_config = SimpleNamespace(
+        is_hybrid=True,
+        use_mla=False,
+        dtype=torch.bfloat16,
+        architecture="MockQwen4Hybrid",
+        get_num_kv_heads=lambda pc: 2,
+        get_head_size=lambda: 256,
+    )
+    draft_model_config = SimpleNamespace(
+        use_mla=False,
+        dtype=torch.bfloat16,
+        get_num_kv_heads=lambda pc: 2,
+        get_head_size=lambda: 128,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=model_config,
+        parallel_config=ParallelConfig(),
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            method=method,
+            kv_cache_dtype=draft_kv_cache_dtype,
+            attention_backend=None,
+            draft_model_config=draft_model_config,
+            draft_parallel_config=None,
+        ),
+    )
+
+    Platform._align_hybrid_block_size(vllm_config, _MockNVFP4Backend)
+
+    assert cache_config.block_size == expected_block_size
+    target_bytes_per_tok = 576  # NVFP4: 2 * 2 * (128 + 16)
+    target_page = cache_config.block_size * target_bytes_per_tok
+    draft_page = cache_config.block_size * expected_draft_bytes_per_tok
+    assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
+
+    # Verify downstream KV-cache page unification preserves a single block size.
+    target_spec = _MockNVFP4Backend.customize_spec(
+        AttentionSpec(
+            block_size=cache_config.block_size,
+            num_kv_heads=2,
+            head_size=256,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.NVFP4,
+        )
+    )
+    if expected_draft_bytes_per_tok == 1024:
+        draft_spec = AttentionSpec(
+            block_size=cache_config.block_size,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+    elif expected_draft_bytes_per_tok == 512:
+        draft_spec = AttentionSpec(
+            block_size=cache_config.block_size,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+        )
+    else:
+        draft_spec = _MockNVFP4Backend.customize_spec(
+            AttentionSpec(
+                block_size=cache_config.block_size,
+                num_kv_heads=2,
+                head_size=128,
+                dtype=torch.uint8,
+                kv_quant_mode=KVQuantMode.NVFP4,
+            )
+        )
+    mamba_spec = MambaSpec(
+        shapes=((8192, 3), (32, 128, 128)),
+        dtypes=(torch.bfloat16, torch.float32),
+        block_size=cache_config.mamba_block_size,
+        page_size_padded=cache_config.mamba_page_size_padded,
+    )
+    layer_configs = {
+        "mamba.0": MambaManager.layer_config(mamba_spec),
+        "target.0": FullAttentionManager.layer_config(target_spec),
+        "draft.0": FullAttentionManager.layer_config(draft_spec),
+    }
+    unified = unify_kv_cache_spec_page_size(layer_configs)
+    block_sizes = [lc.spec.block_size for lc in unified.values()]
+    assert math.lcm(*block_sizes) == max(block_sizes)
+    if expected_draft_bytes_per_tok >= target_bytes_per_tok:
+        assert max(block_sizes) == expected_block_size
+
+
+def test_non_hybrid_model_skips_hybrid_block_size_alignment(monkeypatch):
+    """Non-hybrid models must not invoke hybrid block-size alignment even when
+    speculative_config.kv_cache_dtype differs from the target's."""
+    called = False
+
+    def _fail_if_called(cls, vllm_config, backend_cls):
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(
+        Platform, "_align_hybrid_block_size", classmethod(_fail_if_called)
+    )
+    monkeypatch.setattr(
+        Platform,
+        "_find_non_ssm_backends",
+        classmethod(lambda cls, c: [_mock_backend([MultipleOf(16)])]),
+    )
+    cache_config = SimpleNamespace(
+        cache_dtype="nvfp4",
+        block_size=16,
+        user_specified_block_size=True,
+        kv_cache_dtype_skip_layers=None,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        model_config=SimpleNamespace(is_hybrid=False),
+        speculative_config=SimpleNamespace(method="dflash", kv_cache_dtype="bfloat16"),
+    )
+
+    Platform.update_block_size_for_backend(vllm_config)
+
+    assert not called
+    assert cache_config.block_size == 16
+
+
 def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     # XPU's GDN rounding runs after super()'s check, so it must check again.
     try:
