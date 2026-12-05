@@ -92,6 +92,9 @@ class IncrementalDetokenizer:
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
 
+    def set_skip_special_tokens(self, skip_special_tokens: bool) -> None:
+        pass
+
     @classmethod
     def from_new_request(
         cls,
@@ -234,23 +237,39 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         self.tokenizer: Tokenizer = tokenizer._tokenizer
 
+        # Streaming-input requests can change skip_special_tokens per chunk, so
+        # their stream never skips; decode_next drops special tokens instead.
+        self._special_ids: set[int] | None = None
+        self._stream_skip_special_tokens = self.skip_special_tokens
+        prompt_token_ids = request.prompt_token_ids
+        if request.resumable:
+            self._special_ids = {
+                token_id
+                for token_id, token in self.tokenizer.get_added_tokens_decoder().items()
+                if token.special
+            }
+            self._stream_skip_special_tokens = False
+            if self.skip_special_tokens and prompt_token_ids:
+                prompt_token_ids = [
+                    t for t in prompt_token_ids if t not in self._special_ids
+                ]
+
         # Use native prefill to prime the decode stream with the prompt tail.
         # Look up DecodeStream on the module so backend patches (e.g. the
         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
         # are honored regardless of import order.
         self.stream = tokenizers.decoders.DecodeStream(
             ids=get_decode_stream_seed(
-                self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
+                self.tokenizer, prompt_token_ids, self._stream_skip_special_tokens
             ),
-            skip_special_tokens=self.skip_special_tokens,
+            skip_special_tokens=self._stream_skip_special_tokens,
         )
 
-        self.spaces_between_special_tokens = (
-            sampling_params.skip_special_tokens
-            or sampling_params.spaces_between_special_tokens
-        )
-
-        if not self.spaces_between_special_tokens:
+        self.added_token_ids: dict[int, str] = {}
+        self.last_special = False
+        if not sampling_params.spaces_between_special_tokens and (
+            request.resumable or not self.skip_special_tokens
+        ):
             # Store dict of added token ids so that we can suppress
             # the spaces between them.
             added_token_ids = getattr(self.tokenizer, "added_token_ids", None)
@@ -259,21 +278,35 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
                     tid: tok.content
                     for tid, tok in self.tokenizer.get_added_tokens_decoder().items()
                 }
+            self.added_token_ids = added_token_ids
+        self.spaces_between_special_tokens = (
+            self.skip_special_tokens or not self.added_token_ids
+        )
 
-            if added_token_ids:
-                self.last_special = False
-                self.added_token_ids = added_token_ids
-            else:
-                # No added tokens.
-                self.spaces_between_special_tokens = True
+    def set_skip_special_tokens(self, skip_special_tokens: bool) -> None:
+        assert self._special_ids is not None, "requires request.resumable=True"
+        self.skip_special_tokens = skip_special_tokens
+        self.spaces_between_special_tokens = (
+            skip_special_tokens or not self.added_token_ids
+        )
 
     def decode_next(self, next_token_id: int) -> str:
+        if (
+            self._special_ids is not None
+            and self.skip_special_tokens
+            and next_token_id in self._special_ids
+        ):
+            return ""
         token = self._protected_step(next_token_id)
 
-        if not self.spaces_between_special_tokens:
+        if self.added_token_ids:
             special_token = self.added_token_ids.get(next_token_id)
             is_special = special_token is not None
-            if is_special and self.last_special:
+            if (
+                is_special
+                and self.last_special
+                and not self.spaces_between_special_tokens
+            ):
                 # Return raw token string without any prefixed spaces.
                 token = special_token
             self.last_special = is_special
@@ -301,7 +334,7 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
                 self.request_id,
             )
             self.stream = tokenizers.decoders.DecodeStream(
-                skip_special_tokens=self.skip_special_tokens
+                skip_special_tokens=self._stream_skip_special_tokens
             )
             token = self.stream.step(self.tokenizer, next_token_id)
         return token
@@ -340,6 +373,12 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         self.skip_special_tokens = params.skip_special_tokens
         self.spaces_between_special_tokens = params.spaces_between_special_tokens
+        self._skip_changed = False
+
+    def set_skip_special_tokens(self, skip_special_tokens: bool) -> None:
+        if skip_special_tokens != self.skip_special_tokens:
+            self.skip_special_tokens = skip_special_tokens
+            self._skip_changed = True
 
     @property
     def output_token_ids(self) -> list[int]:
@@ -351,13 +390,26 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
         return len(self.token_ids) - self.prompt_len
 
     def decode_next(self, next_token_id: int) -> str:
+        skip_special_tokens = self.skip_special_tokens
+        if self._skip_changed:
+            # Keep earlier tokens decoded as first emitted; skip the new token
+            # only if the tokenizer itself would.
+            if (
+                skip_special_tokens
+                and 0 <= next_token_id < len(self.tokenizer)
+                and not self.tokenizer.convert_ids_to_tokens(
+                    [next_token_id], skip_special_tokens=True
+                )
+            ):
+                return ""
+            skip_special_tokens = False
         new_tokens, decoded_text, prefix_offset, read_offset = detokenize_incrementally(
             tokenizer=self.tokenizer,
             all_input_ids=self.token_ids,
             prev_tokens=self.tokens,
             prefix_offset=self.prefix_offset,
             read_offset=self.read_offset,
-            skip_special_tokens=self.skip_special_tokens,
+            skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=self.spaces_between_special_tokens,
         )
 
