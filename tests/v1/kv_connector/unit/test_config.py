@@ -110,6 +110,7 @@ def _build_config(
     *,
     kv_connector: str | None,
     kv_connector_extra_config: dict | None = None,
+    kv_connector_module_path: str | None = None,
     enable_sleep_mode: bool = False,
     enable_cumem_allocator: bool = False,
     checkpoint_prepare_on_startup: bool = False,
@@ -123,6 +124,7 @@ def _build_config(
             kv_connector=kv_connector,
             kv_role="kv_both",
             kv_connector_extra_config=kv_connector_extra_config or {},
+            kv_connector_module_path=kv_connector_module_path,
         )
         if kv_connector is not None
         else None
@@ -150,6 +152,52 @@ def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     with pytest.raises(ValueError, match="expandable_segments"):
         _build_config(kv_connector=kv_connector)
+
+
+@pytest.mark.parametrize(
+    "extra_config", [{}, {"kv_offload_backend": "disk"}], ids=["cpu", "disk"]
+)
+def test_simple_cpu_offload_allows_expandable_segments(monkeypatch, extra_config):
+    """SimpleCPUOffloadConnector copies by virtual address and pins only host
+    memory, so a VMM remap of the device pages cannot leave it stale."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    _build_config(
+        kv_connector="SimpleCPUOffloadConnector", kv_connector_extra_config=extra_config
+    )
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "extra_config", "module_path"),
+    [
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"}
+                ]
+            },
+            None,
+        ),
+        (
+            "SimpleCPUOffloadConnector",
+            {},
+            "vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector",
+        ),
+    ],
+    ids=["multi_connector", "module_path"],
+)
+def test_expandable_segments_exemption_is_builtin_simple_cpu_offload_only(
+    monkeypatch, kv_connector, extra_config, module_path
+):
+    """Only the built-in SimpleCPUOffloadConnector is exempt, not a
+    MultiConnector around it or a class loaded from a module path."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    with pytest.raises(ValueError, match="expandable_segments"):
+        _build_config(
+            kv_connector=kv_connector,
+            kv_connector_extra_config=extra_config,
+            kv_connector_module_path=module_path,
+        )
 
 
 def test_kv_connector_allows_expandable_segments_with_sleep_mode(monkeypatch):
