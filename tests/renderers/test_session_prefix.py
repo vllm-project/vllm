@@ -28,6 +28,7 @@ from vllm.renderers.session_prefix import (
     TokenSnapshot,
     _marker_tables,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.session_prefix import SessionPrefixStore, lcp
 
@@ -351,14 +352,10 @@ async def test_real_renderer_chat_growth_matches_native_and_hits(renderer, caplo
             "Session token cache disabled:" in record.getMessage()
             for record in caplog_vllm.get_records("setup")
         )
-    online = OnlineRenderer(
-        renderer.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-        default_chat_template_kwargs={"enable_thinking": False},
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": False})
     )
+    online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
     messages = [{"role": "user", "content": "中文 e\u0301 👩🏽‍💻\n```\nx=1\n```"}]
     for i in range(4):
         request = ChatCompletionRequest(
@@ -398,21 +395,11 @@ async def test_reasoning_effort_mapping_survives_session_reuse(renderer):
         "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
         "{% endfor %}<|im_start|>assistant\n"
     )
-    mapped = OnlineRenderer(
-        renderer.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=template,
-        chat_template_content_format="string",
-        reasoning_effort_map={"none": "high"},
+    native_config = ChatTemplateConfig(
+        chat_template=template, chat_template_content_format="string"
     )
-    native = OnlineRenderer(
-        renderer.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=template,
-        chat_template_content_format="string",
-    )
+    mapped_config = replace(native_config, reasoning_effort_map={"none": "high"})
+    online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
     messages = [{"role": "user", "content": "Hello 中文."}]
     for turn in range(2):
         request = ChatCompletionRequest(
@@ -421,14 +408,16 @@ async def test_reasoning_effort_mapping_survives_session_reuse(renderer):
             reasoning_effort="none",
             max_tokens=1,
         )
-        _, expected = await native.render_chat(
+        renderer.set_chat_template_config(native_config)
+        _, expected = await online.render_chat(
             request.model_copy(update={"reasoning_effort": "high"})
         )
-        _, unmapped = await native.render_chat(request)
+        _, unmapped = await online.render_chat(request)
         expected_ids = cast(TokensInput, expected[0])["prompt_token_ids"]
         assert expected_ids != cast(TokensInput, unmapped[0])["prompt_token_ids"]
+        renderer.set_chat_template_config(mapped_config)
         for _ in range(2):
-            _, actual = await mapped.render_chat(request, session_id="mapped-effort")
+            _, actual = await online.render_chat(request, session_id="mapped-effort")
             assert cast(TokensInput, actual[0])["prompt_token_ids"] == expected_ids
         messages += [
             {"role": "assistant", "content": "Hello."},
@@ -472,13 +461,16 @@ async def test_deepseek_documented_tools_preserve_native_ids_and_reuse(
         Path(__file__).resolve().parents[2]
         / "examples/tool_chat_template_deepseekv31.jinja"
     )
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=load_chat_template(template),
+            default_chat_template_kwargs={"thinking": False},
+        )
+    )
     online = OnlineRenderer(
         renderer.model_config,
         renderer,
         request_logger=None,
-        chat_template=load_chat_template(template),
-        chat_template_content_format="auto",
-        default_chat_template_kwargs={"thinking": False},
         enable_auto_tools=True,
         tool_parser="deepseek_v31",
     )
@@ -822,13 +814,7 @@ def test_text_edits_and_marker_edges_match_full_tokenization(renderer):
 
 @pytest.mark.asyncio
 async def test_same_session_concurrent_renderer_calls_are_exact(renderer):
-    online = OnlineRenderer(
-        renderer.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-    )
+    online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
     requests = [
         ChatCompletionRequest(
             model=MODEL,
@@ -888,13 +874,7 @@ async def test_inflight_renderer_publication_lifecycle(renderer, action, gate_ev
         if event == "return":
             finished.set()
 
-    online = OnlineRenderer(
-        renderer.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-    )
+    online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
     request = ChatCompletionRequest(
         model=MODEL,
         messages=[{"role": "user", "content": "生命周期 中文 e\u0301 🙂"}],

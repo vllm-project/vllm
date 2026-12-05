@@ -11,6 +11,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers import get_tokenizer
 
 
@@ -63,14 +64,8 @@ async def test_multimodal_session_falls_back_to_native(token_reuse):
             revision=config.model_config.tokenizer_revision,
         ),
     )
-    online = OnlineRenderer(
-        config.model_config,
-        renderer,
-        request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-        trust_request_mm_kwargs=True,
-    )
+    renderer.set_mm_request_policy(MultiModalRequestPolicy(trust_request_mm_kwargs=True))
+    online = OnlineRenderer(config.model_config, renderer, request_logger=None)
     processor = InputProcessor(config, renderer)
     receiver = engine_receiver_cache_from_config(config)
     assert receiver is not None
