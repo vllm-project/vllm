@@ -984,13 +984,77 @@ def bmm_out_batch_invariant(a, b, *, out):
     return bmm_batch_invariant(a, b, out=out)
 
 
+# Whether the mode's softmax, log-softmax and token log-probabilities run
+# FlashInfer's batch-invariant kernels: the mode with the opt-in switch, on a
+# part and FlashInfer release that has them; resolved once per value of the
+# (mode, switch) pair, so every site reads one answer.
+_FLASHINFER_SAMPLING: tuple[bool, bool, bool] | None = None
+# The logits dtypes those kernels take; other dtypes keep the Triton kernels.
+FLASHINFER_SAMPLING_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def flashinfer_sampling_enabled() -> bool:
+    global _FLASHINFER_SAMPLING
+    mode = bool(envs.VLLM_BATCH_INVARIANT)
+    switch = bool(envs.VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING)
+    if _FLASHINFER_SAMPLING is None or _FLASHINFER_SAMPLING[:2] != (mode, switch):
+        enabled = mode and switch
+        if enabled:
+            from vllm.utils.flashinfer import has_flashinfer_batch_invariant_sampling
+
+            if not has_flashinfer_batch_invariant_sampling():
+                raise RuntimeError(
+                    "VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING=1 needs FlashInfer's "
+                    "batch-invariant sampling kernels: a CUDA device of compute "
+                    "capability 10.0, 10.3 or 10.7 and flashinfer-python >= 0.7.6. "
+                    "Unset VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING=1."
+                )
+        _FLASHINFER_SAMPLING = (mode, switch, enabled)
+    return _FLASHINFER_SAMPLING[2]
+
+
+def _flashinfer_row_op(input: torch.Tensor, dim: int) -> bool:
+    """Whether FlashInfer's batch-invariant row kernels serve this call: the
+    mode with the kernels available, a reduction over the last dimension and
+    16- or 32-bit floating point input. FlashInfer raises
+    `BatchInvariantUnsupportedError` for an input outside its contract."""
+    return (
+        flashinfer_sampling_enabled()
+        and (dim == -1 or dim == input.ndim - 1)
+        and input.dtype in FLASHINFER_SAMPLING_DTYPES
+    )
+
+
+def _flashinfer_softmax(input: torch.Tensor, half_to_float: bool) -> torch.Tensor:
+    import flashinfer.sampling
+
+    # aten::_softmax writes float32 for half_to_float, else the input dtype.
+    return flashinfer.sampling.softmax(
+        input.contiguous(),
+        batch_invariant=True,
+        out_dtype=torch.float32 if half_to_float else None,
+    )
+
+
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
+    if _flashinfer_row_op(input, dim):
+        import flashinfer.sampling
+
+        # aten::_log_softmax writes float32 for half_to_float, else the input
+        # dtype: the fp32 row, or that row rounded once to the 16-bit dtype.
+        return flashinfer.sampling.log_softmax(
+            input.contiguous(),
+            batch_invariant=True,
+            out_dtype=torch.float32 if _half_to_float else input.dtype,
+        )
     if _half_to_float:
         return log_softmax(input.float(), dim=dim)
     return log_softmax(input, dim=dim)
 
 
 def softmax_batch_invariant(input, dim, half_to_float=False):
+    if _flashinfer_row_op(input, dim):
+        return _flashinfer_softmax(input, half_to_float)
     if half_to_float:
         input = input.float()
     if dim == -1 or dim == input.ndim - 1:

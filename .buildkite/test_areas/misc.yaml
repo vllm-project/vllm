@@ -1035,6 +1035,8 @@ steps:
   timeout_in_minutes: 45
   device: b200-k8s
   source_file_dependencies:
+    - vllm/v1/sample/
+    - vllm/v1/worker/gpu/sample/
     - vllm/v1/attention
     - vllm/model_executor/layers
     - vllm/lora/ops/triton_ops

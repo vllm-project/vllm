@@ -171,6 +171,7 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
     gather_sampler_output,
 )
 from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
+from vllm.v1.worker.gpu.sample.logprob import register_flashinfer_sampling_warmups
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
@@ -528,6 +529,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
                 with self.jit_warmup_registry.activate():
                     register_top_k_top_p_warmups()
+            with self.jit_warmup_registry.activate():
+                register_flashinfer_sampling_warmups(
+                    self.vllm_config, self.vocab_size, self.device
+                )
 
             sampler_kwargs: dict[str, Any] = {
                 "vllm_config": self.vllm_config,

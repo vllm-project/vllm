@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     VLLM_MAIN_CUDA_VERSION: str = "13.2"
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
+    VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING: bool = False
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -656,6 +657,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable batch-invariant mode: deterministic results regardless of
     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
+    # Effective only with VLLM_BATCH_INVARIANT=1: routes the sampler's token
+    # log-probs and the mode's log_softmax / softmax overrides to FlashInfer's
+    # batch-invariant kernels (SM100 / SM103 / SM107, flashinfer-python >= 0.7.6);
+    # changes the mode's bits (documented), so it is opt-in.
+    "VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING": lambda: bool(
+        int(os.getenv("VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING", "0"))
+    ),
     "VLLM_REPLICATE_EMBED": lambda: (
         os.getenv("VLLM_REPLICATE_EMBED", "0").strip().lower() in ("1", "true")
     ),

@@ -165,6 +165,19 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+The mode's default bits for the sampler's token log-probabilities and for its
+`softmax` / `log_softmax` overrides come from vLLM's Triton kernels, which match
+Thinking Machines' `batch_invariant_ops` and torchtitan. With
+`VLLM_BATCH_INVARIANT_FLASHINFER_SAMPLING=1` on SM100, SM103 and SM107 with
+FlashInfer >= 0.7.6, the token log-probabilities (sampled token, top-k alternatives
+and prompt log-probabilities) and the two overrides run FlashInfer's batch-invariant
+kernels instead (`flashinfer.sampling.log_probs` / `softmax` / `log_softmax` with
+`batch_invariant=True`): the bits are identical across those parts, the overrides
+keep the output dtype `torch.softmax` and `torch.log_softmax` return, and the kernels
+for the model's vocabulary are compiled at startup. A trainer must set the same
+variable (or call `flashinfer.sampling.log_softmax` directly) to match the bits;
+setting it on unsupported hardware raises at startup.
+
 !!! warning
     Batch invariance under tensor parallelism is not yet supported for all-reduces whose size isn't a multiple of 16 bytes, for example a hidden size that isn't a multiple of 8 in fp16/bf16. Such tensors can switch between NCCL and custom all-reduce depending on batch size. All validated models meet this requirement.
 
