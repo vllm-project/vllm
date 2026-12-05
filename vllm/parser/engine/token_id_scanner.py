@@ -353,6 +353,9 @@ class TokenIDScanner:
                 self._deferred_terminals.append(terminal)
                 self._deferred_prefix_token_counts.append(prefix_token_count)
 
+        if results:
+            self._held_back_text = ""
+
         if self._deferred_terminals:
             self._deferred_trailing_token_count = trailing_token_count
             trailing_token_count = 0

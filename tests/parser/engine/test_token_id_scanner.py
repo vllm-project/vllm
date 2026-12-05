@@ -188,6 +188,34 @@ class TestHoldbackTextRecovery:
         assert len(batch3) == 1 and isinstance(batch3[0], PreLexedTerminal)
         assert batch3[0].terminal == "THINK_END"
 
+    def test_resolve_deferred_clears_stale_held_back_text(self, tokenizer):
+        """Resolving a deferred terminal clears held-back text already emitted."""
+        think_end_id, tool_start_id, text_id = 300, 301, 302
+        mapping = {
+            think_end_id: "</think>",
+            tool_start_id: "<tool_call>",
+            text_id: " x <",
+        }
+        tokenizer.decode.side_effect = lambda ids: mapping.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={
+                think_end_id: "THINK_END",
+                tool_start_id: "TOOL_CALL_START",
+            },
+            tokenizer=tokenizer,
+        )
+        assert not scanner.scan("", [text_id])
+        batch2 = scanner.scan(" x ", [think_end_id])
+        assert [(type(r), getattr(r, "text", None)) for r in batch2] == [
+            (TextChunk, " x ")
+        ]
+        batch3 = scanner.scan("<</think><tool_call>", [tool_start_id])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in batch3] == [
+            (TextChunk, "<"),
+            (PreLexedTerminal, "THINK_END"),
+            (PreLexedTerminal, "TOOL_CALL_START"),
+        ]
+
     def test_empty_delta_text(self, scanner):
         """Empty delta_text defers the terminal until text arrives."""
         result = scanner.scan(
