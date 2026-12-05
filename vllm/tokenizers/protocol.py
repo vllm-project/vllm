@@ -2,12 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, overload
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, overload
 
 if TYPE_CHECKING:
     from transformers import BatchEncoding
 
     from vllm.renderers.chat_utils import ChatCompletionMessageParam
+
+
+class SupportsPromptOffsets(Protocol):
+    """Optional tokenizer interface for aligning completion echoes."""
+
+    def decode_prompt_with_offsets(
+        self, ids: list[int]
+    ) -> tuple[str, list[int]] | None:
+        """Decode the prompt and return one character offset per token.
+
+        Each offset is the token's start in the decoded string. Tokens that
+        start in the same character share its offset. Return None if the
+        tokenizer cannot determine the offsets.
+
+        Callers omit hidden tokens before decoding and use the offsets only
+        when the decoded text matches the echoed prompt.
+        """
+        ...
+
+
+def supports_prompt_offsets(tokenizer: object) -> TypeGuard[SupportsPromptOffsets]:
+    return callable(getattr(tokenizer, "decode_prompt_with_offsets", None))
 
 
 class TokenizerLike(Protocol):

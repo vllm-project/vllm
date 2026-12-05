@@ -2,38 +2,209 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 import copy
+import json
 import queue
 from pathlib import Path
-from typing import TypeAlias, TypeVar
+from typing import TypeAlias, TypeGuard, TypeVar
 
-from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
+from tokenizers import Encoding
+from transformers import (
+    AutoTokenizer,
+    BatchEncoding,
+    CodeLlamaTokenizer,
+    PythonBackend,
+    TokenizersBackend,
+)
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
-from .protocol import TokenizerLike
+from .protocol import TokenizerLike, supports_prompt_offsets
 
 HfTokenizer: TypeAlias = PythonBackend | TokenizersBackend
 _T = TypeVar("_T", bound=TokenizerLike)
 
 
 def encode_with_special_tokens_mask(
-    tokenizer: TokenizerLike, text: str, **kwargs
+    tokenizer: TokenizerLike, text: str, *, allow_value_error: bool = False, **kwargs
 ) -> BatchEncoding:
     """Encode text with a best-effort mask of tokenizer-added special tokens."""
     kwargs["return_special_tokens_mask"] = True
     try:
         return tokenizer(text, **kwargs)
-    except (TypeError, NotImplementedError):
+    except (TypeError, NotImplementedError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not allow_value_error:
+            raise
         kwargs.pop("return_special_tokens_mask")
         encoding = copy.copy(tokenizer(text, **kwargs))
         encoding.pop("special_tokens_mask", None)
         return encoding
 
 
+def get_encoding_added_token_mask(encoding: BatchEncoding) -> list[int] | None:
+    """An encoding can identify added tokens even without character offsets."""
+    ids = encoding["input_ids"]
+    mask = encoding.get("special_tokens_mask")
+    if mask is None:
+        try:
+            natives = encoding.encodings
+            if not natives or len(natives) != 1 or natives[0].ids != ids:
+                return None
+            mask = natives[0].special_tokens_mask
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
+            return None
+    if not isinstance(mask, list) or len(mask) != len(ids):
+        return None
+    return mask if all(bit in (0, 1) for bit in mask) else None
+
+
+def get_encoding_offsets(
+    encoding: BatchEncoding,
+    tokenizer: TokenizerLike,
+    text: str,
+    *,
+    required: bool = False,
+) -> list[tuple[int, int]] | None:
+    """Read source spans from the encoding that supplied the model inputs."""
+    if required:
+        return encoding["offset_mapping"]
+    ids = encoding["input_ids"]
+    spans = encoding.get("offset_mapping")
+    match getattr(encoding, "encodings", None):
+        case [Encoding() as native] if native.n_sequences == 2:
+            # Pair offsets are local to each sequence, not to the echoed prompt.
+            # HF Code Llama encodes " " + prefix and suffix separately.
+            if (
+                not isinstance(tokenizer, CodeLlamaTokenizer)
+                or type(tokenizer)._encode_plus is not CodeLlamaTokenizer._encode_plus
+                or native.ids != ids
+                or not (marker := tokenizer.fill_token)
+                or text.count(marker) != 1
+            ):
+                return None
+            suffix_start = text.index(marker) + len(marker)
+            offsets = []
+            for sequence, (start, end) in zip(native.sequence_ids, native.offsets):
+                if sequence == 0:
+                    offsets.append((max(0, start - 1), max(0, end - 1)))
+                elif sequence == 1:
+                    offsets.append((suffix_start + start, suffix_start + end))
+                else:
+                    offsets.append((0, 0))  # tokenizer-added special token
+            return offsets
+        case [Encoding() as native] if spans is None and native.ids == ids:
+            return native.offsets
+
+    # Custom tokenizers can attach their own mapping to the returned IDs.
+    if not isinstance(spans, (list, tuple)) or len(spans) != len(ids):
+        return None
+    for span in spans:
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            return None
+        if not all(isinstance(value, int) for value in span):
+            return None
+    return list(spans)
+
+
 class ThreadSafeHFTokenizerMixin:
     """Mixin class for thread-safe HF fast tokenizers."""
 
     pass
+
+
+def _has_standard_hf_decode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBackend]:
+    cls = type(tokenizer)
+    if isinstance(tokenizer, ThreadSafeHFTokenizerMixin):
+        # TokenizerPool only adds forwarding methods to the original class.
+        cls = cls.__bases__[0]
+    return (
+        isinstance(tokenizer, TokenizersBackend)
+        and cls.decode is TokenizersBackend.decode
+        and getattr(cls, "_decode", None) is TokenizersBackend._decode
+    )
+
+
+def get_tokenizer_component_config(component) -> dict | None:
+    """Native tokenizer components expose JSON state; custom ones need not."""
+    try:
+        config = json.loads(component.__getstate__())
+    except Exception:
+        # tokenizers raises a plain Exception for non-serializable Python decoders.
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def hf_singleton_text_mismatch(
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    text: str,
+    slots: list[int],
+) -> bool:
+    """Rule out literal matches both with and without zero-width source slots."""
+    if not _has_standard_hf_decode(tokenizer):
+        return False
+    if supports_prompt_offsets(tokenizer) or (
+        getattr(tokenizer.clean_up_tokenization, "__func__", None)
+        is not TokenizersBackend.clean_up_tokenization
+    ):
+        return False
+    backend = tokenizer.backend_tokenizer
+    config = get_tokenizer_component_config(getattr(backend, "decoder", None))
+    if config is None:
+        return False
+    steps = [config]
+    ignored = {" "}
+    while steps:
+        step = steps.pop()
+        if step["type"] == "Sequence":
+            steps.extend(step["decoders"])
+        elif step["type"] == "WordPiece":
+            # Cleanup can change letters (" do not" -> " don't"), not just spaces.
+            if step.get("cleanup", True):
+                return False
+            ignored.update(step["prefix"])
+        elif step["type"] != "Fuse":
+            return False
+    # Fuse preserves pieces; WordPiece only adds spaces/removes prefixes.
+    # Standard HF cleanup removes spaces. Any other mismatch survives
+    # singleton decoding, so it cannot take priority over verified spans.
+    translation = dict.fromkeys(map(ord, ignored))
+    translated_text = text.translate(translation)
+
+    def mismatches(ids: list[int]) -> bool:
+        return (
+            backend.decode(ids, skip_special_tokens=False).translate(translation)
+            != translated_text
+        )
+
+    return mismatches(token_ids) and (
+        not any(slots)
+        or mismatches([tid for tid, hide in zip(token_ids, slots) if not hide])
+    )
+
+
+def batch_decode_singleton_tokens(
+    tokenizer: TokenizerLike, token_ids: list[int]
+) -> list[str] | None:
+    """Batch HF singleton decodes without bypassing custom decoding policies."""
+    if _has_standard_hf_decode(tokenizer):
+        backend = tokenizer.backend_tokenizer
+        decode_batch = getattr(backend, "decode_batch", None)
+        if not callable(decode_batch):
+            return None
+        pieces = decode_batch(
+            [[token_id] for token_id in token_ids], skip_special_tokens=False
+        )
+        if tokenizer.clean_up_tokenization_spaces and (
+            type(backend.model).__name__ != "BPE"
+            or getattr(
+                tokenizer,
+                "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output",
+                True,
+            )
+        ):
+            pieces = [tokenizer.clean_up_tokenization(piece) for piece in pieces]
+        return pieces
+    return None
 
 
 def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):

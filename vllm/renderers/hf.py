@@ -51,6 +51,8 @@ from vllm.renderers.chat_utils.content_parser import (
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
+    get_encoding_added_token_mask,
+    get_encoding_offsets,
 )
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.chat_templates import (
@@ -1072,25 +1074,36 @@ def tokenize_prompt(
     want_special_tokens_mask = (
         params.needs_detokenization and params.truncate_prompt_tokens is not None
     )
+    text = prompt["prompt"]
+    explicit = want_offsets and params.return_token_offsets
     kwargs = params.get_encode_kwargs()
-    if want_offsets:
+    if explicit:
         kwargs["return_offsets_mapping"] = True
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
-            tokenizer, prompt["prompt"], **kwargs
+            tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
         )
     else:
-        encoding = tokenizer(prompt["prompt"], **kwargs)
-
+        encoding = tokenizer(text, **kwargs)
+    offsets = (
+        get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+        if want_offsets
+        else None
+    )
     tokenized = cast(
         HfTokensPrompt,
         BaseRenderer._build_tokens_prompt(
-            encoding["input_ids"],
-            prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            encoding["input_ids"], prompt, offset_mapping=offsets
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
+    if (
+        want_offsets
+        and params.retain_token_offsets
+        and (added := get_encoding_added_token_mask(encoding))
+        and any(added)
+    ):
+        tokenized["prompt_added_token_mask"] = added
     if (
         want_special_tokens_mask
         and (mask := encoding.get("special_tokens_mask")) is not None

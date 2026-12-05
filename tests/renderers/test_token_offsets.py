@@ -9,6 +9,7 @@ forwarding chain. Endpoint-level coverage lives in
 """
 
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 
@@ -70,6 +71,16 @@ class _OffsetTokenizer:
 
 
 class TestTokenizePromptOffsets:
+    def test_internal_offsets_keep_the_original_encoding(self):
+        tokenizer = Mock(wraps=_OffsetTokenizer(), is_fast=True)
+        result = _make_base_renderer_with(tokenizer)._tokenize_prompt(
+            {"prompt": "é"},
+            TokenizeParams(max_total_tokens=None, retain_token_offsets=True),
+        )
+        assert tokenizer.call_count == 1
+        assert "return_offsets_mapping" not in tokenizer.call_args.kwargs
+        assert result["prompt_token_offsets"] == [(0, 1)]
+
     def test_fast_tokenizer_with_flag_returns_offsets(self, fast_tokenizer):
         renderer = _make_base_renderer_with(fast_tokenizer)
         params = TokenizeParams(max_total_tokens=None, return_token_offsets=True)
