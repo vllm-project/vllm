@@ -108,6 +108,10 @@ vllm-rs serve Qwen/Qwen3-0.6B \
   --data-parallel-size-local 0
 ```
 
+Local engine sockets use `VLLM_RPC_BASE_PATH`, or the system temporary directory
+when it is unset. If that would produce a socket path longer than the platform
+allows, `vllm-rs` logs a warning and uses `/tmp` for those sockets instead.
+
 To build the `vllm-rs` in isolation:
 
 ```bash
