@@ -251,6 +251,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
     XPUFp8BlockScaledMMKernel,
+    XPUFp8W8A16BlockScaledMMKernel,
     XPUW8A8FP8LinearKernel,
     XPUW8A16FP8LinearKernel,
 )
@@ -414,6 +415,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     },
     "xpu_woq": {
         XPUW8A16FP8LinearKernel,
+        XPUFp8W8A16BlockScaledMMKernel,
     },
 }
 
@@ -542,6 +544,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         CPUFp8BlockScaledMMKernel,
     ],
     PlatformEnum.XPU: [
+        XPUFp8W8A16BlockScaledMMKernel,
         XPUFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
         BlockWiseTorchFP8ScaledMMLinearKernel,
@@ -1048,6 +1051,12 @@ def choose_mp_linear_kernel(
         compute_capability=compute_capability,
     )
 
+    prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
+    if prefer_batch_invariant:
+        platform_kernels = sorted(
+            platform_kernels, key=lambda k: not k.supports_batch_invariance()
+        )
+
     failure_reasons = []
     for kernel in platform_kernels:
         if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
@@ -1198,7 +1207,10 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+    if envs.VLLM_BATCH_INVARIANT and platform in (
+        PlatformEnum.CUDA,
+        PlatformEnum.ROCM,
+    ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.

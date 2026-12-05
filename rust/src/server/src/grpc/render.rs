@@ -4,6 +4,7 @@
 //! gRPC `Render` service: engine-free chat rendering, the gRPC
 //! counterpart of the HTTP render API.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -23,10 +24,11 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::{PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide};
 
-use super::convert::{self, json_to_proto_struct};
+use super::convert;
 use super::inference::{chat_error_to_status, text_error_to_status};
 use super::media;
 use super::pb;
+use super::pb::engine_reasoning_gate::ChatTemplateKwargsEncoding;
 use super::pb::render_server::{Render, RenderServer};
 use crate::error::ApiError;
 use crate::render::RenderContext;
@@ -228,9 +230,13 @@ async fn prepare_and_render_chat(
         || !chat_template_kwargs.is_empty())
     .then(|| pb::EngineReasoningGate {
         reasoning_ended: text_request.reasoning_ended,
-        chat_template_kwargs: json_to_proto_struct(&serde_json::Value::Object(
-            chat_template_kwargs.into_iter().collect(),
-        )),
+        chat_template_kwargs_encoding: (!chat_template_kwargs.is_empty()).then(|| {
+            // Sorted for a deterministic rendering.
+            let kwargs: BTreeMap<_, _> = chat_template_kwargs.into_iter().collect();
+            ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                serde_json::Value::Object(kwargs.into_iter().collect()).to_string(),
+            )
+        }),
     });
 
     Ok(RenderedChat {
@@ -306,13 +312,7 @@ fn to_chat_request(chat: pb::ChatRequest) -> Result<ChatRequest, Status> {
             chat_template: chat.chat_template,
             reasoning_effort: chat.reasoning_effort.as_deref().map(Into::into),
             response_format: None,
-            template_kwargs: chat
-                .chat_template_kwargs
-                .map(|kwargs| {
-                    (kwargs.fields.iter())
-                        .map(|(key, value)| (key.clone(), convert::proto_value_to_json(value)))
-                        .collect()
-                })
+            template_kwargs: convert::json_object!(chat, chat_request::chat_template_kwargs)?
                 .unwrap_or_default(),
         },
         tool_context,

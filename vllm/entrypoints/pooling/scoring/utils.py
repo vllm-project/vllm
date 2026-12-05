@@ -292,11 +292,11 @@ def _truncate_text_to_tokens(
     if max_tokens <= 0:
         return "", 0
 
-    if not is_mistral_tokenizer(tokenizer) and not getattr(tokenizer, "is_fast", False):
+    is_mistral = is_mistral_tokenizer(tokenizer)
+    if not is_mistral and not getattr(tokenizer, "is_fast", False):
         return _truncate_text_without_offsets(text, tokenizer, max_tokens)
-
     while text:
-        if is_mistral_tokenizer(tokenizer):
+        if is_mistral:
             token_ids = tokenizer.encode(text, add_special_tokens=False)
             num_tokens = len(token_ids)
             if num_tokens <= max_tokens:
