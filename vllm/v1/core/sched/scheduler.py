@@ -76,7 +76,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_hints.actions import Invalidate, SetPriority
 from vllm.v1.kv_hints.dispatch import KvHintDispatcher, UnsupportedExecutor
-from vllm.v1.kv_hints.g1 import G1InvalidateExecutor
+from vllm.v1.kv_hints.invalidate import G1InvalidateExecutor
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
