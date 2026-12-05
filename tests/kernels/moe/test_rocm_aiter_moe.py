@@ -1041,18 +1041,6 @@ def test_aiter_quant_type_matches_aiter():
 # MXFP4 kernel tests ------------------------------------------------------
 
 
-def test_aiter_mxfp4_quant_scheme_support_matches_gfx950():
-    """AITER MXFP4 MoE support should stay gfx950-only."""
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterMxfp4Experts,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Static,
-    )
-
-    assert AiterMxfp4Experts._supports_quant_scheme(kMxfp4Static, None) is on_gfx950()
-
-
 def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
     from vllm.platforms import rocm
 
@@ -1061,13 +1049,14 @@ def _fake_rocm_arch(monkeypatch: pytest.MonkeyPatch, arch: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("arch", "mxfp4"),
-    [("gfx942", False), ("gfx950", True), ("gfx1250", False)],
+    ("arch", "w4a16", "w4a4"),
+    [("gfx942", False, False), ("gfx950", True, True), ("gfx1250", False, True)],
 )
 def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
-    monkeypatch: pytest.MonkeyPatch, arch: str, mxfp4: bool
+    monkeypatch: pytest.MonkeyPatch, arch: str, w4a16: bool, w4a4: bool
 ):
-    """MXFP4 on gfx950 only; int4 belongs to AiterInt4Experts."""
+    """MXFP4 W4A16 on gfx950 only and W4A4 on gfx950 and gfx1250; int4 belongs to
+    AiterInt4Experts."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterMxfp4Experts,
     )
@@ -1080,8 +1069,8 @@ def test_aiter_mxfp4_experts_quant_scheme_support_by_arch(
     _fake_rocm_arch(monkeypatch, arch)
     supports = AiterMxfp4Experts._supports_quant_scheme
     assert not supports(kInt4Static32, None)
-    assert supports(kMxfp4Static, None) is mxfp4
-    assert supports(kMxfp4Static, kMxfp4Dynamic) is mxfp4
+    assert supports(kMxfp4Static, None) is w4a16
+    assert supports(kMxfp4Static, kMxfp4Dynamic) is w4a4
 
 
 @pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
