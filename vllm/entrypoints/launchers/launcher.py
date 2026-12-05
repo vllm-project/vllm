@@ -12,7 +12,6 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 
-from vllm import envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import (
     init_parser_plugin,
@@ -239,7 +238,9 @@ async def serve_http(
 
     engine_client = app.state.engine_client
     watchdog_task = (
-        loop.create_task(watchdog_loop(server, engine_client))
+        loop.create_task(
+            watchdog_loop(server, engine_client, app.state.keep_alive_on_engine_death)
+        )
         if engine_client is not None
         else None
     )
@@ -321,7 +322,9 @@ async def serve_http(
             ssl_cert_refresher.stop()
 
 
-async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):
+async def watchdog_loop(
+    server: uvicorn.Server, engine: EngineClient, keep_alive_on_engine_death: bool
+):
     """# Watchdog task that runs in the background, checking
     # for error state in the engine. Needed to trigger shutdown
     # if an exception arises is StreamingResponse() generator.
@@ -329,10 +332,14 @@ async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):
     VLLM_WATCHDOG_TIME_S = 5.0
     while True:
         await asyncio.sleep(VLLM_WATCHDOG_TIME_S)
-        terminate_if_errored(server, engine)
+        terminate_if_errored(server, engine, keep_alive_on_engine_death)
 
 
-def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
+def terminate_if_errored(
+    server: uvicorn.Server,
+    engine: EngineClient,
+    keep_alive_on_engine_death: bool = False,
+):
     """See discussions here on shutting down a uvicorn server
     https://github.com/encode/uvicorn/discussions/1103
     In this case we cannot await the server shutdown here
@@ -340,9 +347,7 @@ def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
     for this request.
     """
     engine_errored = engine.errored and not engine.is_running
-    keep_alive = (
-        envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
-    )
+    keep_alive = keep_alive_on_engine_death or engine.should_keep_api_server_alive
     if not keep_alive and engine_errored:
         server.should_exit = True
 

@@ -11,6 +11,7 @@ from tests.utils import VLLM_PATH
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
+    resolve_keep_alive_on_engine_death,
     validate_parsed_serve_args,
 )
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
@@ -601,3 +602,27 @@ def test_lora_target_modules_default_none(serve_parser):
     """Test that lora-target-modules defaults to None."""
     args = serve_parser.parse_args(args=[])
     assert args.lora_target_modules is None
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [([], False), (["--keep-alive-on-engine-death"], True)],
+)
+def test_keep_alive_on_engine_death(serve_parser, cli_args, expected):
+    args = serve_parser.parse_args(args=cli_args)
+    assert args.keep_alive_on_engine_death is expected
+
+
+def test_keep_alive_on_engine_death_env_fallback(monkeypatch, caplog_vllm):
+    monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", "1")
+
+    assert resolve_keep_alive_on_engine_death(False) is True
+    assert any(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH" in message for message in caplog_vllm.messages
+    )
+
+
+def test_keep_alive_on_engine_death_flag_wins_over_deprecated_env(monkeypatch):
+    monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", "0")
+
+    assert resolve_keep_alive_on_engine_death(True) is True

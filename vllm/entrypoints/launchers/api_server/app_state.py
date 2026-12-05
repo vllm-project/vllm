@@ -7,7 +7,10 @@ from typing import cast
 from starlette.datastructures import State
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
+from vllm.entrypoints.common.cli_args import (
+    resolve_default_chat_template_kwargs,
+    resolve_keep_alive_on_engine_death,
+)
 from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -63,6 +66,9 @@ async def init_app_state(
 
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
+    state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(
+        args.keep_alive_on_engine_death
+    )
     state.vllm_config = vllm_config
     state.args = args
     resolved_chat_template = load_chat_template(args.chat_template)
