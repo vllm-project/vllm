@@ -4,6 +4,7 @@ import contextlib
 import functools
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import msgpack
 import msgspec
 import numpy as np
+import regex as re
 import torch
 import zmq
 
@@ -567,6 +569,19 @@ def _can_route_read_release(request_id: str, params: dict[str, Any]) -> bool:
     except (KeyError, TypeError, ValueError):
         return False
     return bool(params.get("remote_host"))
+
+
+# MoRI-IO failure messages reported before a transfer's work requests have all
+# completed, so DMA may still be in flight. MoRI-IO has no distinct status code
+# for them, so match its messages, as _is_sq_full_status does.
+_MORI_PRE_COMPLETION_FAILURES = (
+    "SQ full",
+    "SQ request exceeds capacity",
+    "ibv_post_send",
+    "rejecting new submissions",
+    "submission rejected",
+    "verbs async event",
+)
 
 
 def _split_kv_cache_group_kinds(
@@ -2281,6 +2296,9 @@ class MoRIIOConnectorWorker:
         self._recving_local_blocks: dict[ReqId, list[int]] = {}
         # Drained by get_block_ids_with_load_errors.
         self._invalid_block_ids: set[int] = set()
+        # Failed reads the scheduler recovers per request; drained by
+        # get_transfer_results.
+        self._failed_sync_recving: set[ReqId] = set()
         self._unzeroed_read_block_ids: set[int] = set()
         self._failed_read_block_ids_to_zero: set[int] = set()
         # This step's posted reads, awaited in start_load_kv before the forward.
@@ -3322,10 +3340,15 @@ class MoRIIOConnectorWorker:
                 pending.popitem(last=False)
             done_recving |= failed_recving
 
+        failed_sync_recving, self._failed_sync_recving = (
+            self._failed_sync_recving,
+            set(),
+        )
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recving,
+            failed_sync_recving=failed_sync_recving,
         )
 
     def _pop_done_transfers(self) -> set[str]:
@@ -3406,18 +3429,17 @@ class MoRIIOConnectorWorker:
 
         A READ still in flight when the wait gives up fails the step in both
         modes: RDMA may still write into its blocks, so the forward must not
-        consume them. If every READ is terminal, failures are reported via
-        get_block_ids_with_load_errors when block-level recovery is supported,
-        and re-raised otherwise.
+        consume them. If every READ is terminal, the failed requests are
+        reported to the scheduler once _pop_done_transfers sees them, except
+        when request-level recovery would free blocks that a failed transfer
+        may still write into (see _failed_reads_are_quiet).
         """
         statuses = self._reads_issued_this_step
         self._reads_issued_this_step = []
         if not statuses:
             return
         try:
-            self.moriio_wrapper.waiting_for_transfer_complete(
-                statuses, fail_fast=not self._block_load_errors_supported
-            )
+            self.moriio_wrapper.waiting_for_transfer_complete(statuses, fail_fast=False)
         except TransferError:
             in_flight = sum(not (s.Succeeded() or s.Failed()) for s in statuses)
             if in_flight:
@@ -3428,16 +3450,55 @@ class MoRIIOConnectorWorker:
                     len(statuses),
                 )
                 raise
-            if not self._block_load_errors_supported:
+            if not (
+                self._block_load_errors_supported
+                or self._failed_reads_are_quiet(statuses)
+            ):
                 logger.exception(
-                    "MoRIIO READ failed before the forward; aborting because "
-                    "this KV cache layout cannot report load errors per block."
+                    "MoRIIO READ failed before the forward; failing the step "
+                    "because a failed transfer may still be writing into its "
+                    "blocks (qp_per_transfer > 1, or a failure while posting)."
                 )
                 raise
             logger.exception(
                 "MoRIIO reads did not complete before the forward; proceeding "
                 "to transfer cleanup."
             )
+
+    def _failed_reads_are_quiet(self, statuses: list[Any]) -> bool:
+        """Whether failed READs whose statuses are all terminal have stopped
+        writing, so request-level recovery may release their blocks.
+
+        MoRI-IO reports a transfer failed at its first error completion. On a
+        single QP, later work requests are flushed without DMA; with several QPs
+        per transfer, the others may still be writing. A failure reported before
+        completion (while posting, or an endpoint or port failure) leaves work
+        requests posted before it free to keep writing. On xGMI only a failure
+        reported at completion means every queued copy has finished.
+        """
+        failed = [status.Message() or "" for status in statuses if status.Failed()]
+        if self.moriio_config.backend == "xgmi":
+            return all(
+                "hipEventSynchronize failed" in message
+                or "hipEventQuery failed" in message
+                for message in failed
+            )
+        if any(
+            marker in message
+            for message in failed
+            for marker in _MORI_PRE_COMPLETION_FAILURES
+        ):
+            return False
+        return self._qp_per_transfer == 1
+
+    @property
+    def _qp_per_transfer(self) -> int:
+        """QPs per transfer as MoRI-IO runs them: MORI_IO_QP_PER_TRANSFER, when
+        it parses as a positive integer, overrides the configured value."""
+        raw = os.environ.get("MORI_IO_QP_PER_TRANSFER", "")
+        if re.fullmatch(r"\s*[+-]?\d+", raw) and int(raw) > 0:
+            return int(raw)
+        return self.moriio_config.qp_per_transfer
 
     @property
     def _block_load_errors_supported(self) -> bool:
@@ -3448,22 +3509,30 @@ class MoRIIOConnectorWorker:
         """
         return self._single_kv_cache_group and not self._has_mamba
 
-    def _record_failed_recv(self, req_id: ReqId) -> None:
+    def _record_failed_recv(
+        self, req_id: ReqId, dst_block_ids: Collection[int] | None = None
+    ) -> None:
         """Hand a failed read to scheduler recovery.
 
-        Without block-level recovery the failure is raised before the
-        forward instead, in _await_reads_issued_this_step.
+        Block-level recovery needs one KV cache group and no recurrent state;
+        otherwise the scheduler recovers the whole request.
 
-        Destinations that skipped zeroing are also returned through
+        Block-level destinations, by default those of the request's posted
+        reads, that skipped zeroing are also returned through
         `build_connector_worker_meta`, for the scheduler to zero them before
         they are reused.
         """
         if not self._block_load_errors_supported:
+            self._failed_sync_recving.add(req_id)
             return
-        dst_block_ids = self._recving_local_blocks.get(req_id, ())
-        self._invalid_block_ids.update(dst_block_ids)
+        dst = (
+            self._recving_local_blocks.get(req_id, ())
+            if dst_block_ids is None
+            else dst_block_ids
+        )
+        self._invalid_block_ids.update(dst)
         self._failed_read_block_ids_to_zero.update(
-            self._unzeroed_read_block_ids.intersection(dst_block_ids)
+            self._unzeroed_read_block_ids.intersection(dst)
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -3610,8 +3679,7 @@ class MoRIIOConnectorWorker:
         requests fail. It is not handshaked again on the next step that
         references it, then on twice as many after each further failure: a
         handshake that times out stalls the whole batch. Releases carry no blocks
-        and need no handshake, so they are left out. It still raises when
-        block-level recovery is unsupported.
+        and need no handshake, so they are left out.
 
         Returns:
             Remote engines whose handshake failed on at least one TP worker.
@@ -3733,12 +3801,6 @@ class MoRIIOConnectorWorker:
             )
             dist.all_reduce(vote, group=self.tp_group.cpu_group, op=dist.ReduceOp.MIN)
             if int(vote.item()) < 2:
-                if not self._block_load_errors_supported:
-                    raise HandshakeError(
-                        f"Eager MoRIIO handshake failed for {remote_engine_id} "
-                        "on at least one TP rank; this KV cache layout cannot "
-                        "report load errors per block"
-                    )
                 self._handshake_cooldowns[remote_engine_id] = (
                     next_cooldown,
                     min(
@@ -4816,8 +4878,8 @@ class MoRIIOConnectorWorker:
             meta.remote_engine_id,
             req_id,
         )
-        self._invalid_block_ids.update(
-            block_id for group in meta.local_block_ids for block_id in group
+        self._record_failed_recv(
+            req_id, [block_id for group in meta.local_block_ids for block_id in group]
         )
         remote_tp_size = int(meta.tp_size) or self.world_size
         ports = self._read_notify_ports(
