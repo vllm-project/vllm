@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Temperature fallback for greedy transcription, as in HF Whisper
-``generate_with_fallback`` (transformers.models.whisper.generation_whisper)."""
+`generate_with_fallback` (transformers.models.whisper.generation_whisper)."""
 
 import math
 import zlib
@@ -42,7 +42,7 @@ async def generate_with_temperature_fallback(
     vocab_size: int,
     **kwargs: Any,
 ) -> AsyncGenerator[RequestOutput, None]:
-    """Run ``generate`` at increasing temperatures until the output passes the
+    """Run `generate` at increasing temperatures until the output passes the
     compression ratio and logprob checks, then yield the accepted attempt."""
     for i, temperature in enumerate(TEMPERATURES):
         params = sampling_params.clone()
