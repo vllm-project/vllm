@@ -120,7 +120,6 @@ def _group_config(
     return GroupOffloadConfig(
         group_idx=group_idx,
         tokens_per_block=block_size,
-        blocks_per_chunk=blocks_per_chunk,
         tokens_per_chunk=tokens_per_chunk,
         hashes_per_chunk=tokens_per_chunk // tokens_per_hash,
         sliding_window_size_in_chunks=sliding_window_size_in_chunks,

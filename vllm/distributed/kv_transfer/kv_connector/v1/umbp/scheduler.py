@@ -1027,15 +1027,12 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
 
-        # The window is the leading free slabs, which every pool evicts from.
+        # The window is each pool's leading free blocks, which it evicts first.
         free_blocks = (
-            (pool, covered // pool.blocks_per_slab, block)
+            (pool, covered, block)
             for pool in dict.fromkeys(pools)
             for covered, block in enumerate(
-                islice(
-                    pool.iter_free_blocks(),
-                    self._lazy_target_blocks * pool.blocks_per_slab,
-                )
+                islice(pool.iter_free_blocks(), self._lazy_target_blocks)
             )
         )
         for pool, covered, block in free_blocks:
@@ -1102,10 +1099,9 @@ class UMBPStoreConnectorScheduler:
                 add_candidate(prefix_block, key, group_id, block_hash)
 
         logger.debug(
-            "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
+            "UMBP lazy scan target=%d unhashed=%d walked=%d "
             "keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
-            pools[0].get_num_free_blocks(),
             unhashed,
             len(walked),
             tuple(sorted(visited_by_group.items())),

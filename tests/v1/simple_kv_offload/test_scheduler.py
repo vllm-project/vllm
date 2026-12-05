@@ -1658,11 +1658,12 @@ def _make_slab_scheduler(
     lazy: bool,
 ) -> tuple[SimpleCPUOffloadScheduler, tuple[BlockPool, BlockPool]]:
     """A full attention group with two blocks per slab next to a sliding window
-    group with one, each with its own pool over the same slabs."""
-    kv_cache_config = _make_kv_cache_config(num_blocks=16, num_groups=2)
+    group with one, each with its own pool over the same slabs. Every free
+    block of both pools is within the lazy walk's window."""
+    kv_cache_config = _make_kv_cache_config(num_blocks=8, num_groups=2)
     groups = kv_cache_config.kv_cache_groups
     groups[0] = replace(groups[0], blocks_per_slab=2)
-    fix = make_scheduler(kv_cache_config=kv_cache_config, lazy=lazy)
+    fix = make_scheduler(num_gpu_blocks=8, kv_cache_config=kv_cache_config, lazy=lazy)
     pools = (fix.gpu_block_pool.slab_pool.get_block_pool(2), fix.gpu_block_pool)
     fix.scheduler.bind_gpu_block_pools(pools)
     return fix.scheduler, pools

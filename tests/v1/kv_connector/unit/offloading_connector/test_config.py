@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
-from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -116,8 +115,7 @@ def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
     """One 16 byte-per-block allocation, described two ways.
 
     Packed: both layers are one dense run. Unpacked: the same bytes as two runs, the
-    second starting after the first layer's region. Either way the connector accounts
-    for 16 KV bytes per block.
+    second starting after the first layer's region.
     """
     num_blocks = 4
     page = 8
@@ -486,20 +484,22 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
+def test_worker_kv_bytes_follow_layer_blocks_not_tensor_layout(packed: bool):
     config = _make_vllm_config(
         extra_config={"block_size": 32},
         tensor_parallel_size=3,
         pipeline_parallel_size=2,
     )
 
-    offloading_config = build_offloading_config(
-        config, _make_sizing_kv_cache_config(packed)
-    )
+    kv_cache_config = _make_sizing_kv_cache_config(packed)
+    offloading_config = build_offloading_config(config, kv_cache_config)
 
-    assert offloading_config.worker_kv_bytes_per_block == 16
+    assert (
+        offloading_config.worker_kv_bytes_per_block
+        == kv_cache_config.kv_cache_groups[0].page_size_bytes
+    )
     assert offloading_config.parallel.world_size == 6
-    assert offloading_config.cache.slabs_per_chunk == 2
+    assert offloading_config.cache.blocks_per_chunk == 2
 
 
 def _make_pp_stage_kv_cache_config(num_layers: int) -> KVCacheConfig:
@@ -578,37 +578,32 @@ def test_offloading_skips_scratch_group():
     assert offloading_config.worker_kv_bytes_per_block == page_size
 
 
-def test_cpu_chunk_holds_a_slab_of_each_group():
-    """A CPU chunk is one slab wide, so it holds a slab's worth of blocks of
-    every group: N chunks hold N * k blocks of an attention group with k blocks
-    per slab, as dense as the GPU cache, not N."""
-    blocks_per_slab, num_slabs = 4, 8
+def test_cpu_slab_packs_several_chunks_without_changing_connector_chunk_size():
     kv_cache_config = _make_mamba_hybrid_kv_cache_config()
-    attention = kv_cache_config.kv_cache_groups[0]
-    kv_cache_config.kv_cache_groups[0] = replace(
-        attention, blocks_per_slab=blocks_per_slab
+    attention, mamba = kv_cache_config.kv_cache_groups
+    row_bytes = max(attention.page_size_bytes, mamba.page_size_bytes)
+    config = _make_vllm_config(
+        extra_config={
+            "cpu_bytes_to_use": round_up(
+                row_bytes, CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+            )
+            * 8
+        }
     )
-    slab_bytes = attention.page_size_bytes * blocks_per_slab
-    kv_cache_config.num_blocks = num_slabs
-    kv_cache_config.kv_cache_tensors = [
-        KVCacheTensor(
-            size=slab_bytes * num_slabs,
-            layers=["full_layer", "mamba_layer"],
-            layer_stride=0,
-            block_stride=slab_bytes,
-        )
-    ]
-    row_bytes = round_up(slab_bytes, CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
-    config = _make_vllm_config(extra_config={"cpu_bytes_to_use": row_bytes * num_slabs})
 
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    spec = CPUOffloadingSpec(offloading_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(spec, config, kv_cache_config)
 
-    assert spec.num_chunks == num_slabs
+    assert spec.num_chunks == 8
+    assert spec.cpu_info.cpu_num_chunks == 8 * (row_bytes // mamba.page_size_bytes)
     assert [
         group.tokens_per_chunk // group.tokens_per_block
         for group in scheduler_config.kv_group_configs
-    ] == [blocks_per_slab, 1]
+    ] == [1, 1]
+
+    tiered = TieringOffloadingSpec(offloading_config)
+    assert tiered.cpu_info.cpu_num_chunks == tiered.num_chunks
 
 
 def test_hisparse_offloads_only_indexer_group():
@@ -710,7 +705,7 @@ def test_prefill_context_parallelism_does_not_scale_group_blocks():
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (16,)
     assert offloading_config.cache.tokens_per_hash == 16
-    assert offloading_config.cache.slabs_per_chunk == 4
+    assert offloading_config.cache.blocks_per_chunk == 4
 
 
 def test_dcp_scales_attention_but_not_mamba_group_blocks():
@@ -887,7 +882,7 @@ def test_resolves_heterogeneous_hybrid_block_sizes():
         16,
     )
     assert offloading_config.cache.tokens_per_hash == 4
-    assert offloading_config.cache.slabs_per_chunk == 1
+    assert offloading_config.cache.blocks_per_chunk == 1
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
@@ -1435,7 +1430,7 @@ def test_accepts_blocks_per_chunk_for_heterogeneous_groups():
         12,
         16,
     )
-    assert offloading_config.cache.slabs_per_chunk == 2
+    assert offloading_config.cache.blocks_per_chunk == 2
 
 
 def test_block_size_and_blocks_per_chunk_are_mutually_exclusive():

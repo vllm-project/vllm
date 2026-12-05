@@ -656,9 +656,9 @@ class SimpleCPUOffloadScheduler:
     def _prepare_lazy_store_specs(self) -> tuple[TransferMeta, list[str]]:
         """Offload cached GPU blocks near eviction.
 
-        Walks the blocks of the leading `target_free` free GPU slabs, which
-        are free-or-offloaded (safe for the allocator to evict), in every
-        pool. Stops early when CPU capacity is reached.
+        Walks the leading `target_free` free blocks of every pool, which are
+        free-or-offloaded (safe for the allocator to evict). Stops early when
+        CPU capacity is reached.
         """
         pools = self._gpu_block_pools
         if not pools or self._target_free <= 0:
@@ -670,9 +670,7 @@ class SimpleCPUOffloadScheduler:
         free_blocks = (
             block
             for pool in dict.fromkeys(pools)
-            for block in islice(
-                pool.iter_free_blocks(), self._target_free * pool.blocks_per_slab
-            )
+            for block in islice(pool.iter_free_blocks(), self._target_free)
         )
         for node in free_blocks:
             bhash = node.block_hash

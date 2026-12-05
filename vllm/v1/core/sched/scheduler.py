@@ -469,6 +469,14 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        self.mamba_block_size = next(
+            (
+                group.block_size
+                for group in kv_cache_config.kv_cache_groups
+                if isinstance(group.manager_config.params, MambaManager.Params)
+            ),
+            self.block_size,
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -618,7 +626,7 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = self.mamba_block_size
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )

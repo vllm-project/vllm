@@ -53,7 +53,6 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
-from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -1688,11 +1687,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert layout == KVCacheLayout.BLHNC
     groups = get_kv_cache_groups(config, specs)
     assert [group.layer_names for group in groups] == [["target"], ["draft"]]
-    # A request holds whole slabs past the blocks it hit in the prefix cache.
-    widths = [g.max_num_blocks_per_req(config, 1024) for g in groups]
-    assert widths == [
-        blocks + g.blocks_per_slab - 1 for blocks, g in zip((16, 64), groups)
-    ]
+    assert [g.max_num_blocks_per_req(config, 1024) for g in groups] == [16, 64]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=128
@@ -1714,12 +1709,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     request = make_request("replicated-draft", [1] * 65, block_size=16, hash_fn=sha256)
     blocks = manager.allocate_slots(request, 65)
     assert blocks is not None
-    assert [len(group) for group in blocks.blocks] == [
-        round_up(blocks, g.blocks_per_slab) for blocks, g in zip((2, 5), groups)
-    ]
-    # A connector is handed only the blocks that hold the request's tokens.
-    token_blocks = manager.get_blocks(request.request_id, 65).blocks
-    assert [len(group) for group in token_blocks] == [2, 5]
+    assert [len(group) for group in blocks.blocks] == [2, 5]
     manager.cache_blocks(request, 64)
     cached_request = make_request(
         "cached-draft", [1] * 65, block_size=16, hash_fn=sha256

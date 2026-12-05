@@ -36,6 +36,7 @@ from vllm.v1.kv_offload.cpu.common import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import RetentionLeases
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -77,9 +78,13 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        slab_allocator: CPUSlabAllocator | None = None,
     ):
         self.medium: Medium = Medium.CPU
-        self._num_chunks: int = num_chunks
+        self._slabs = slab_allocator
+        self._num_chunks = (
+            num_chunks if slab_allocator is None else slab_allocator.capacity
+        )
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}
         )
@@ -89,7 +94,7 @@ class CPUOffloadingManager(OffloadingManager):
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
             cache_policy, cache_policy_module_path
         )
-        self._policy: CachePolicy = policy_cls(cache_capacity=num_chunks)
+        self._policy: CachePolicy = policy_cls(cache_capacity=self._num_chunks)
         # Track the number of chunks in the cache that are evictable. i.e. ref_cnt 0.
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
@@ -115,6 +120,8 @@ class CPUOffloadingManager(OffloadingManager):
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
 
     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
+        if self._slabs is not None:
+            return [ChunkStatus(self._slabs.allocate(key)) for key in keys]
         num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
         num_reused = len(keys) - num_fresh
         assert len(self._free_list) >= num_reused
@@ -132,7 +139,54 @@ class CPUOffloadingManager(OffloadingManager):
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
-        self._free_list.append(chunk.chunk_id)
+        if self._slabs is None:
+            self._free_list.append(chunk.chunk_id)
+        else:
+            if chunk.ref_cnt != 0:
+                self._slabs.unpin(key, chunk.chunk_id)
+            self._slabs.free(key, chunk.chunk_id)
+
+    def _evict_slabs(
+        self, num_slabs: int, protected_slabs: set[int]
+    ) -> list[tuple[OffloadKey, ChunkStatus]]:
+        if num_slabs <= 0:
+            return []
+        slabs = self._slabs
+        assert slabs is not None
+        protected = {
+            key for slab in protected_slabs for key in slabs.keys_in_slab(slab)
+        }
+        # Let the policy consider a slab with a lease only through a leased key.
+        retained_slabs = set()
+        retained = self._retention.retained_keys()
+        for key in retained:
+            chunk = self._policy.get(key)
+            assert chunk is not None
+            retained_slabs.add(slabs.slab(key, chunk.chunk_id))
+        for slab in retained_slabs - protected_slabs:
+            protected.update(
+                key for key in slabs.keys_in_slab(slab) if key not in retained
+            )
+
+        evicted: list[tuple[OffloadKey, ChunkStatus]] = []
+        for _ in range(num_slabs):
+            selected = self._policy.evict(1, protected)
+            assert selected is not None
+            ((key, chunk),) = selected
+            evicted.append((key, chunk))
+            for sibling in slabs.keys_in_slab(slabs.slab(key, chunk.chunk_id)):
+                if sibling != key:
+                    sibling_chunk = self._policy.get(sibling)
+                    assert sibling_chunk is not None and sibling_chunk.ref_cnt == 0
+                    self._policy.remove(sibling)
+                    evicted.append((sibling, sibling_chunk))
+        return evicted
+
+    @property
+    def _num_resident_chunks(self) -> int:
+        if self._slabs is not None:
+            return self._slabs.resident
+        return self._num_allocated_chunks - len(self._free_list)
 
     def _get_load_store_spec(
         self,
@@ -281,6 +335,8 @@ class CPUOffloadingManager(OffloadingManager):
                 self._mark_demand(chunk, monotonic())
             if chunk.ref_cnt == 0:
                 self._policy.mark_non_evictable(key)
+                if self._slabs is not None:
+                    self._slabs.pin(key, chunk.chunk_id)
                 self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
                 assert self._num_evictable_cache_chunks >= 0
             chunk.ref_cnt += 1
@@ -298,6 +354,8 @@ class CPUOffloadingManager(OffloadingManager):
             assert chunk.ref_cnt > 0, f"Chunk {key!r} ref_cnt is already 0"
             chunk.ref_cnt -= 1
             if chunk.ref_cnt == 0:
+                if self._slabs is not None:
+                    self._slabs.unpin(key, chunk.chunk_id)
                 self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
                 self._policy.mark_evictable(key)
 
@@ -378,65 +436,73 @@ class CPUOffloadingManager(OffloadingManager):
             )
 
         keys_to_retry: list[OffloadKey] = []
-        if allow_partial:
+        slabs = self._slabs
+        protected_slabs: set[int] = set()
+        if slabs is not None:
+            for key in ready_existing_keys:
+                chunk = self._policy.get(key)
+                assert chunk is not None
+                protected_slabs.add(slabs.slab(key, chunk.chunk_id))
+            num_storable_keys, _, _ = slabs.plan(keys_to_store, protected_slabs)
+        else:
             # Offered chunks are not evicted, so they are not room for the offer.
             num_storable_keys = (
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
                 - len(evictable_existing_keys)
             )
-            if len(keys_to_store) > num_storable_keys:
-                # Store the lowest positions, so that the groups stay aligned.
-                order = {
-                    key: (
-                        math.inf
-                        if (position := req_context.get_offload_key_position(key))
-                        is None
-                        else position,
-                        offer_idx,
-                    )
-                    for offer_idx, key in enumerate(keys)
-                }
-                keys_by_position = sorted(keys_to_store, key=order.__getitem__)
-                # Retry each group from its first key that does not fit, resident
-                # keys included, as the connector offers all of them again.
-                group_cuts: dict[int, tuple[float, int]] = {}
-                for key in keys_by_position[num_storable_keys:]:
-                    group_cuts.setdefault(get_offload_group_idx(key), order[key])
-                keys_to_retry = [
-                    key
-                    for key in keys
-                    if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
-                    and order[key] >= cut
-                ]
-                retried_keys = set(keys_to_retry)
-                keys_to_store = [k for k in keys_to_store if k not in retried_keys]
-                if not keys_to_store:
-                    return PrepareStoreOutput(
-                        keys_to_store=[],
-                        store_spec=self._get_load_store_spec([], []),
-                        evicted_keys=[],
-                        keys_to_retry=keys_to_retry,
-                    )
+        if allow_partial and len(keys_to_store) > num_storable_keys:
+            # Store the lowest positions, so that the groups stay aligned.
+            order = {
+                key: (
+                    math.inf
+                    if (position := req_context.get_offload_key_position(key)) is None
+                    else position,
+                    offer_idx,
+                )
+                for offer_idx, key in enumerate(keys)
+            }
+            keys_by_position = sorted(keys_to_store, key=order.__getitem__)
+            if slabs is not None:
+                num_storable_keys, _, _ = slabs.plan(keys_by_position, protected_slabs)
+            # Retry each group from its first key that does not fit, resident
+            # keys included, as the connector offers all of them again.
+            group_cuts: dict[int, tuple[float, int]] = {}
+            for key in keys_by_position[num_storable_keys:]:
+                group_cuts.setdefault(get_offload_group_idx(key), order[key])
+            keys_to_retry = [
+                key
+                for key in keys
+                if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
+                and order[key] >= cut
+            ]
+            retried_keys = set(keys_to_retry)
+            keys_to_store = [k for k in keys_to_store if k not in retried_keys]
+            if not keys_to_store:
+                return PrepareStoreOutput(
+                    keys_to_store=[],
+                    store_spec=self._get_load_store_spec([], []),
+                    evicted_keys=[],
+                    keys_to_retry=keys_to_retry,
+                )
 
         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
-        num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
-
-        to_evict: list[OffloadKey] = []
-        if num_chunks_to_evict > 0:
-            if num_chunks_to_evict > self._num_evictable_cache_chunks:
-                # Eviction will fail.
+        evicted: list[tuple[OffloadKey, ChunkStatus]] | None
+        if slabs is not None:
+            fitting, fresh, protected_slabs = slabs.plan(keys_to_store, protected_slabs)
+            if fitting < len(keys_to_store):
                 return None
-            # There is a still a chance for eviction failure as some of the
-            # idle chunks might be in the protected list.
-
-            # Chunks from the original input are excluded from eviction candidates:
-            # a chunk that was already stored must remain in the cache after this call.
-            protected = set(keys)
-            evicted = self._policy.evict(num_chunks_to_evict, protected)
+            evicted = self._evict_slabs(fresh - slabs.num_free_slabs, protected_slabs)
+        else:
+            needed = len(keys_to_store) - self._get_num_free_chunks()
+            if needed > self._num_evictable_cache_chunks:
+                return None
+            evicted = self._policy.evict(needed, set(keys)) if needed > 0 else []
             if evicted is None:
                 return None
 
+        to_evict: list[OffloadKey] = []
+        if evicted:
             # cache-policy removes only idle chunks.
             self._num_evictable_cache_chunks -= len(evicted)
             assert self._num_evictable_cache_chunks >= 0
@@ -512,6 +578,8 @@ class CPUOffloadingManager(OffloadingManager):
             for key in keys:
                 chunk = self._policy.get(key)
                 if chunk is not None and not chunk.is_ready:
+                    if self._slabs is not None:
+                        self._slabs.unpin(key, chunk.chunk_id)
                     chunk.ref_cnt = 0
                     chunk.ready_time = chunk.last_demand_time = now
                     self._num_write_pending_chunks -= 1
@@ -606,6 +674,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
+        if self._slabs is not None:
+            self._slabs.reset()
         self._free_list.clear()
         self._num_allocated_chunks = 0
 
@@ -647,11 +717,7 @@ class CPUOffloadingManager(OffloadingManager):
         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
         # Compute cache usage.
-        num_used = (
-            self._num_allocated_chunks
-            - len(self._free_list)
-            - self._num_evictable_cache_chunks
-        )
+        num_used = self._num_resident_chunks - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
 
@@ -676,7 +742,7 @@ class CPUOffloadingManager(OffloadingManager):
         # reports the resident set and the part of it under a lease. The
         # resident set also covers write-pending chunks -- a lease outliving an
         # eviction can retain one before its write completes.
-        resident = self._num_allocated_chunks - len(self._free_list)
+        resident = self._num_resident_chunks
         retained = self._retention.resident_retained
         assert retained <= resident
         retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0

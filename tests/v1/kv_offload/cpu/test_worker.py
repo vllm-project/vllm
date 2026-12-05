@@ -33,8 +33,10 @@ from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
+    CopyPlanner,
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
+    TensorRows,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -291,7 +293,7 @@ def _submittable_handler(copy_fn=None, device_to_cpu: bool = True):
     """Bare handler wired up far enough to run transfer_async off-device."""
     handler = _bare_handler(device_to_cpu)
     handler.layer_refs_per_group = [MagicMock()]
-    handler.blocks_per_chunk = (1,)
+    handler.blocks_per_chunk = 1
     handler._estimate_max_copy_ops = lambda group_sizes: 4
     handler._fill_group_ops = lambda g_idx, **kwargs: (1, 128)
     handler._engine = FakeCopyEngine(copy_fn)
@@ -616,7 +618,7 @@ def test_transfer(
 
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=(blocks_per_chunk,),
+        blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
         mmap_region=mmap_region,
     )
@@ -732,58 +734,69 @@ def test_transfer(
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
-def test_overlaid_groups_share_cpu_slot(default_vllm_config, tmp_path, device):
-    """Two cache groups overlay the same slabs, one and two blocks per slab.
+def test_overlaid_groups_share_cpu_slot(default_vllm_config, tmp_path, device, packed):
+    """Two cache groups overlay the same memory with different block sizes.
     Their tensors start at one address with different strides, so they share
-    the slab-sized worker slot: a chunk holds one block of the first group, or
-    two blocks of the second, which need not share a GPU slab."""
-    slab_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
-    num_slabs, num_cpu_chunks = 8, 4
-    slabs = torch.zeros(num_slabs * slab_bytes, dtype=torch.int8, device=device)
-    one_per_slab = slabs.view(num_slabs, slab_bytes)
-    two_per_slab = slabs.view(2 * num_slabs, slab_bytes // 2)
+    the worker slot, sized for the larger block: a chunk holds a block of
+    either group."""
+    block_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    num_blocks, num_cpu_chunks = 8, 4
+    memory = torch.zeros(num_blocks * block_bytes, dtype=torch.int8, device=device)
+    large = memory.view(num_blocks, block_bytes)
+    small = memory.view(2 * num_blocks, block_bytes // 2)
     kv_caches = CanonicalKVCaches(
         tensors=[
-            CanonicalKVCacheTensor(one_per_slab, slab_bytes),
-            CanonicalKVCacheTensor(two_per_slab, slab_bytes // 2),
+            CanonicalKVCacheTensor(large, block_bytes),
+            CanonicalKVCacheTensor(small, block_bytes // 2),
         ],
         group_data_refs=[
-            [CanonicalKVCacheRef(0, slab_bytes)],
-            [CanonicalKVCacheRef(1, slab_bytes // 2)],
+            [CanonicalKVCacheRef(0, block_bytes)],
+            [CanonicalKVCacheRef(1, block_bytes // 2)],
         ],
     )
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=(1, 2),
+        blocks_per_chunk=1,
         num_cpu_chunks=num_cpu_chunks,
+        slots_per_slab=(1, 2) if packed else (),
+        slab_bytes=block_bytes if packed else 0,
         mmap_region=SharedOffloadRegion(
             engine_id=str(uuid.uuid4()),
             num_chunks=num_cpu_chunks,
             rank=0,
-            kv_bytes_per_chunk=slab_bytes,
-            cpu_page_size=slab_bytes,
+            kv_bytes_per_chunk=block_bytes,
+            cpu_page_size=block_bytes,
             mmap_path=str(tmp_path / "region.mmap"),
         ),
     )
 
-    slabs.random_()
-    expected = slabs.clone()
-    # Store slab 1 of group 0, and blocks 5 and 8 (slabs 2 and 4) of group 1,
-    # then load them back into slab 3 and blocks 12 and 1 (slabs 6 and 0).
-    cpu_spec = CPULoadStoreSpec([0, 1])
-    store = GPULoadStoreSpec([1, 5, 8], group_sizes=(1, 2), block_indices=(0, 0))
+    memory.random_()
+    original = memory.clone()
+    if packed:
+        # Small slots 2 and 3 share slab 1. Large slot 0 occupies slab 0.
+        cpu_spec = CPULoadStoreSpec([0, 2, 3])
+        store_ids, load_ids, group_sizes = [1, 5, 6], [3, 12, 13], (1, 2)
+    else:
+        cpu_spec = CPULoadStoreSpec([0, 1])
+        store_ids, load_ids, group_sizes = [1, 5], [3, 12], (1, 1)
+    store = GPULoadStoreSpec(store_ids, group_sizes, block_indices=(0, 0))
     assert worker.submit_store(1, resolve_device_pointers(store, kv_caches), cpu_spec)
     worker.wait({1})
-    load = GPULoadStoreSpec([3, 12, 1], group_sizes=(1, 2), block_indices=(0, 0))
+    load = GPULoadStoreSpec(load_ids, group_sizes, block_indices=(0, 0))
     assert worker.submit_load(2, cpu_spec, resolve_device_pointers(load, kv_caches))
     worker.wait({2})
     assert [result.success for result in worker.get_finished()] == [True, True]
 
-    expected.view(num_slabs, slab_bytes)[3] = expected.view(num_slabs, slab_bytes)[1]
-    expected_halves = expected.view(2 * num_slabs, slab_bytes // 2)
-    expected_halves[[12, 1]] = expected_halves[[5, 8]]
-    assert torch.equal(slabs, expected)
+    expected = original.clone()
+    expected.view(num_blocks, block_bytes)[load_ids[0]] = original.view(
+        num_blocks, block_bytes
+    )[store_ids[0]]
+    expected.view(2 * num_blocks, block_bytes // 2)[load_ids[1:]] = original.view(
+        2 * num_blocks, block_bytes // 2
+    )[store_ids[1:]]
+    assert torch.equal(memory, expected)
     worker.shutdown()
 
 
@@ -851,7 +864,7 @@ def test_transfer_multi_group(
 
     worker = CPUOffloadingWorker(
         kv_caches=canonical_kv_caches,
-        blocks_per_chunk=(blocks_per_chunk,) * num_groups,
+        blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
     )
 
@@ -1034,7 +1047,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
     )
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=(1,),
+        blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
     worker._load_handler.cpu_tensors[0].fill_(sentinel)
@@ -1108,7 +1121,7 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     )
     worker = CPUOffloadingWorker(
         kv_caches=kv_caches,
-        blocks_per_chunk=(1,),
+        blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
     handler = worker._store_handler if device_to_cpu else worker._load_handler
@@ -1151,3 +1164,40 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         if engine.config.clear_error is not None:
             engine.config.clear_error()
         worker.shutdown()
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_packed_cpu_slots_keep_all_layers_of_a_chunk_contiguous(device_to_cpu):
+    # Two 12-byte chunks fit in a slab, each containing two GPU blocks
+    # from each of two layers. The next group packs into the same size class
+    # despite storing only eight bytes. The last group occupies a full slab.
+    planner = CopyPlanner(
+        [TensorRows(base=1000, stride=32, size=24, num_rows=3)],
+        blocks_per_chunk=2,
+        layer_refs_per_group=[
+            [CanonicalKVCacheRef(0, 2), CanonicalKVCacheRef(1, 4)],
+            [CanonicalKVCacheRef(2, 4)],
+            [CanonicalKVCacheRef(3, 12)],
+        ],
+        device_to_cpu=device_to_cpu,
+        slots_per_slab=(2, 2, 1),
+    )
+    device_ptrs = DevicePointers(
+        ptrs=np.arange(8, dtype=np.uint64) + 2000,
+        sizes=np.array([2, 2, 4, 4, 4, 4, 12, 12], dtype=np.uint64),
+        group_block_counts=(2, 2, 2),
+        group_data_ref_counts=(2, 1, 1),
+        block_indices=(0, 0, 0),
+    )
+    src = np.empty(8, dtype=np.uint64)
+    dst = np.empty_like(src)
+    sizes = np.empty_like(src)
+
+    # Slot 2 and slot 3 share slab 1. The large slot is in slab 2.
+    assert planner._fill_ops(
+        device_ptrs, CPULoadStoreSpec([2, 3, 2]), src, dst, sizes
+    ) == (8, 44)
+    cpu, device = (dst, src) if device_to_cpu else (src, dst)
+    assert cpu.tolist() == [1032, 1034, 1036, 1040, 1044, 1048, 1064, 1076]
+    assert device.tolist() == device_ptrs.ptrs.tolist()
+    assert sizes.tolist() == [2, 2, 4, 4, 4, 4, 12, 12]

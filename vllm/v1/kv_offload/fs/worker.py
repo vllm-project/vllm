@@ -4,7 +4,6 @@
 
 import time
 from abc import abstractmethod
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -55,7 +54,7 @@ class FSOffloadingWorker(OffloadingWorker):
     submit_io().
     """
 
-    def __init__(self, file_mapper: FileMapper, blocks_per_file: Sequence[int]):
+    def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
@@ -179,14 +178,13 @@ class FSOffloadingWorker(OffloadingWorker):
         key_idx = 0
 
         for g in iter_pointer_groups(device_ptrs, self._blocks_per_file):
-            blocks_per_file = self._blocks_per_file[g.group_idx]
             dev_blk = 0
             for i in range(g.n_chunks):
                 key = keys[key_idx]
                 key_idx += 1
 
                 file_blk_start = g.skip if i == 0 else 0
-                capacity = blocks_per_file - file_blk_start
+                capacity = self._blocks_per_file - file_blk_start
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
@@ -196,7 +194,7 @@ class FSOffloadingWorker(OffloadingWorker):
                     for b in range(n_blks):
                         idx = base + b
                         file_offset = (
-                            d * blocks_per_file + file_blk_start + b
+                            d * self._blocks_per_file + file_blk_start + b
                         ) * blk_size
                         ops.append(
                             FileOp(
@@ -227,7 +225,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
     def __init__(
         self,
         file_mapper: FileMapper,
-        blocks_per_file: Sequence[int],
+        blocks_per_file: int,
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
         pool_initializer=None,

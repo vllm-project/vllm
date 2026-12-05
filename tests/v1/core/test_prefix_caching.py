@@ -617,6 +617,9 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     _, num_local, _ = manager.get_computed_blocks(resumed)
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
+    connector.connector_scheduler = SimpleNamespace(
+        bind_gpu_block_pools=lambda pools: None
+    )
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
@@ -655,7 +658,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
 
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
-    connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lookup)
+    connector.connector_scheduler = SimpleNamespace(
+        get_num_new_matched_tokens=lookup, bind_gpu_block_pools=lambda pools: None
+    )
     if nested:
         for _ in range(2):
             outer = object.__new__(MultiConnector)
@@ -3132,7 +3137,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
     # Create minimal mock with just the needed attributes
     mock = SimpleNamespace(
         block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=3 * block_size,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -7600,7 +7605,7 @@ def test_slab_prefix_hit_holds_the_hit_blocks_slab():
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req_b)
     assert computed_blocks.get_block_ids() == ([4, 5, 6],)
     blocks = manager.allocate_slots(req_b, 5, num_computed_tokens, computed_blocks)
-    assert blocks is not None and blocks.get_block_ids() == ([8, 9, 10, 11],)
+    assert blocks is not None and blocks.get_block_ids() == ([8],)
     assert [block.ref_cnt for block in a_blocks] == [2, 2, 2, 1]
 
     manager.free(req_a)
@@ -7609,7 +7614,7 @@ def test_slab_prefix_hit_holds_the_hit_blocks_slab():
     assert pool.get_num_free_blocks() == 1
     req_c = make_request("c", [5] * 16, 16, sha256)
     blocks = manager.allocate_slots(req_c, 16)
-    assert blocks is not None and blocks.get_block_ids() == ([12, 13, 14, 15],)
+    assert blocks is not None and blocks.get_block_ids() == ([12],)
     assert all(block.block_hash is not None for block in a_blocks[:3])
 
 
@@ -7643,11 +7648,11 @@ def test_slab_cached_slab_is_evicted_whole_when_reused():
     # The cached slab is reused last, and then all its blocks are evicted.
     req_b = make_request("b", [9] * 16, 16, sha256)
     blocks = manager.allocate_slots(req_b, 16)
-    assert blocks is not None and blocks.get_block_ids() == ([8, 9, 10, 11],)
+    assert blocks is not None and blocks.get_block_ids() == ([8],)
     assert all(block.block_hash is not None for block in cached_blocks)
     req_c = make_request("c", [10] * 15, 16, sha256)
     blocks = manager.allocate_slots(req_c, 15)
-    assert blocks is not None and blocks.get_block_ids() == ([4, 5, 6, 7],)
+    assert blocks is not None and blocks.get_block_ids() == ([4],)
     assert all(block.block_hash is None for block in cached_blocks)
     assert pool.get_cached_block(req_a.block_hashes[3], [0]) is None
 
@@ -7681,4 +7686,4 @@ def test_slab_admission_admits_blocks_the_request_already_holds():
 
     blocks = manager.allocate_slots(req, 3 * 16)
 
-    assert blocks is not None and blocks.get_block_ids() == ([],)
+    assert blocks is not None and blocks.get_block_ids() == ([9, 10, 11],)

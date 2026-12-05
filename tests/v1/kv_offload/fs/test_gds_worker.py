@@ -132,7 +132,7 @@ def mapper(tmp_path) -> FileMapper:
 def _make_worker(mapper, kv_caches, root_dir) -> GDSOffloadingWorker:
     return GDSOffloadingWorker(
         file_mapper=mapper,
-        blocks_per_file=(2,),
+        blocks_per_file=2,
         device=kv_caches.tensors[0].tensor.device,
         kv_caches=kv_caches,
         root_dir=str(root_dir),

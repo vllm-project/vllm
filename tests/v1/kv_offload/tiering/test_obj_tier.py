@@ -71,7 +71,7 @@ def _make_offloading_config(
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test/model", dtype="float16"),
         cache=OffloadingCacheConfig(
-            tokens_per_hash=16, slabs_per_chunk=blocks_per_chunk
+            tokens_per_hash=16, blocks_per_chunk=blocks_per_chunk
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
@@ -92,6 +92,7 @@ def _make_offloading_config(
 
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
+    blocks_per_chunk=1,
 )
 
 _STORE_CONFIG = {
@@ -1033,6 +1034,7 @@ def test_obj_tier_namespace_includes_blocks_per_chunk():
     for blocks_per_chunk in (1, 4):
         spec = SimpleNamespace(
             config=_make_offloading_config(False, blocks_per_chunk=blocks_per_chunk),
+            blocks_per_chunk=blocks_per_chunk,
         )
         tiers.append(_make_tier(offloading_spec=spec)[0])
     try:

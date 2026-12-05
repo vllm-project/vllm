@@ -41,7 +41,7 @@ class RecordingFSWorker(FSOffloadingWorker):
             rank=0,
             dtype="float16",
         )
-        super().__init__(file_mapper=mapper, blocks_per_file=(blocks_per_file,))
+        super().__init__(file_mapper=mapper, blocks_per_file=blocks_per_file)
         self.recorded: list[tuple[str, list[FileOp]]] = []
 
     def submit_io(self, file_ops, is_store, ready_event):

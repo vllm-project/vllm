@@ -61,11 +61,11 @@ class OffloadingGroupConfig:
     layer_names: tuple[str, ...]
     # Original KVCacheConfig group index.
     group_id: int
-    # Blocks of this group in one GPU slab.
-    blocks_per_slab: int = 1
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # Per-worker bytes of this group's GPU block, used to size CPU slots.
+    worker_kv_bytes_per_block: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +82,8 @@ class OffloadingModelConfig:
 class OffloadingCacheConfig:
     # Tokens per block hash.
     tokens_per_hash: int
-    # Slabs' worth of blocks of each group coalesced into one offload chunk.
-    slabs_per_chunk: int
+    # Blocks coalesced into one offload chunk.
+    blocks_per_chunk: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +119,8 @@ class OffloadingParallelConfig:
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
-    # CPU bytes reserved for each worker per slab, the same on every pipeline
-    # stage: the largest stage's KV bytes per slab.
+    # CPU bytes reserved for each worker per block, the same on every pipeline
+    # stage: the largest stage's KV bytes per block.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.

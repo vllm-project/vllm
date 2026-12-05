@@ -78,21 +78,18 @@ class FileMapper:
         cls,
         root_dir: str,
         offloading_spec: OffloadingSpec,
+        blocks_per_file: int = 1,
         parallel_agnostic: bool = False,
     ) -> "FileMapper":
         """Build a FileMapper from an OffloadingSpec."""
         config = offloading_spec.config
-        kv_cache_groups: list[dict] = []
-        for group in config.groups:
-            group_fields = {
+        kv_cache_groups = [
+            {
                 "tokens_per_block": group.tokens_per_block,
                 "layer_names": list(group.layer_names),
             }
-            # Only written for groups with several blocks per slab, so the
-            # other groups' hashed fields are unchanged.
-            if group.blocks_per_slab > 1:
-                group_fields["blocks_per_slab"] = group.blocks_per_slab
-            kv_cache_groups.append(group_fields)
+            for group in config.groups
+        ]
         parallel = config.parallel
         canonical_format = None
         if config.canonical_layout:
@@ -102,7 +99,7 @@ class FileMapper:
             root_dir=root_dir,
             model_name=config.model.name,
             tokens_per_hash=config.cache.tokens_per_hash,
-            blocks_per_file=config.cache.slabs_per_chunk,
+            blocks_per_file=blocks_per_file,
             tp_size=parallel.tp_size,
             pp_size=parallel.pp_size,
             pcp_size=parallel.pcp_size,

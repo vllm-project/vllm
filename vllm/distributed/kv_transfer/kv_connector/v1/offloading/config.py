@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
@@ -104,58 +105,53 @@ def build_offloading_config(
             f"--enable-prefix-caching to align block sizes."
         )
 
-    slabs_per_chunk = 1
-    slabs_per_chunk_config = extra_config.get("blocks_per_chunk")
+    blocks_per_chunk = 1
+    blocks_per_chunk_config = extra_config.get("blocks_per_chunk")
     tokens_per_chunk = extra_config.get("block_size")
 
-    if slabs_per_chunk_config is not None and tokens_per_chunk is not None:
+    if blocks_per_chunk_config is not None and tokens_per_chunk is not None:
         raise ValueError(
             "Specify only one of 'block_size' or 'blocks_per_chunk' "
             "in kv_connector_extra_config."
         )
 
-    if slabs_per_chunk_config is not None:
-        slabs_per_chunk = int(slabs_per_chunk_config)
+    if blocks_per_chunk_config is not None:
+        blocks_per_chunk = int(blocks_per_chunk_config)
 
-        if slabs_per_chunk <= 0:
+        if blocks_per_chunk <= 0:
             raise ValueError("'blocks_per_chunk' must be greater than 0.")
 
     elif tokens_per_chunk is not None:
         tokens_per_chunk_int = int(tokens_per_chunk)
 
-        unique_tokens_per_slab = {
-            tokens_per_block * group.blocks_per_slab
-            for (_, group), tokens_per_block in zip(
-                selected_groups, group_tokens_per_block
-            )
-        }
+        unique_tokens_per_block = set(group_tokens_per_block)
 
-        assert len(unique_tokens_per_slab) == 1, (
+        assert len(unique_tokens_per_block) == 1, (
             "If 'block_size' is specified in kv_connector_extra_config, "
             "there must be at least one KV cache group, "
-            "and all groups must have the same tokens per slab."
+            "and all groups must have the same block size."
         )
 
-        tokens_per_slab = unique_tokens_per_slab.pop()
-        if tokens_per_chunk_int % tokens_per_slab == 0:
-            slabs_per_chunk = tokens_per_chunk_int // tokens_per_slab
+        tokens_per_block = unique_tokens_per_block.pop()
+        if tokens_per_chunk_int % tokens_per_block == 0:
+            blocks_per_chunk = tokens_per_chunk_int // tokens_per_block
         else:
             raise ValueError(
                 f"'block_size'={tokens_per_chunk_int} in kv_connector_extra_config "
-                f"must be a multiple of the tokens of a GPU KV cache slab "
-                f"({tokens_per_slab} tokens). Use "
-                f"{round_up(tokens_per_chunk_int, tokens_per_slab)} instead, or set "
-                f"'blocks_per_chunk' to express the chunk size in slabs."
+                f"must be a multiple of the GPU KV cache block size "
+                f"({tokens_per_block} tokens). Use "
+                f"{round_up(tokens_per_chunk_int, tokens_per_block)} instead, or set "
+                f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
+            worker_kv_bytes_per_block=group.page_size_bytes,
             tokens_per_block=tokens_per_block,
-            blocks_per_slab=group.blocks_per_slab,
             layer_names=tuple(group.layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
-                group, tokens_per_block * slabs_per_chunk * group.blocks_per_slab
+                group, tokens_per_block * blocks_per_chunk
             ),
         )
         for (group_id, group), tokens_per_block in zip(
@@ -163,29 +159,35 @@ def build_offloading_config(
         )
     )
 
+    # A CPU row holds one group's chunk. Groups overlay each other layer by
+    # layer, so a row takes each layer's largest block over the groups.
     worker_kv_bytes_per_block = 0
+    if any(kv_cache_config.num_blocks_per_group()):
+        worker_kv_bytes_per_block = sum(
+            map(
+                max,
+                zip_longest(
+                    *(
+                        [spec.page_size_bytes for spec in group.kv_cache_specs.values()]
+                        for _, group in selected_groups
+                    ),
+                    fillvalue=0,
+                ),
+            )
+        )
+    # The scheduler and every worker size CPU chunks by the pipeline stage
+    # with the largest blocks, so their chunk counts and row layouts match.
+    worker_kv_bytes_per_block = max(
+        [
+            worker_kv_bytes_per_block,
+            *(stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
+        ]
+    )
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
     if (
-        kv_cache_config.hisparse_host_num_blocks is None
-        and kv_cache_config.num_blocks > 0
-        and kv_cache_config.kv_cache_tensors
+        kv_cache_config.hisparse_host_num_blocks is not None
+        or not kv_cache_config.kv_cache_tensors
     ):
-        # Scratch filtering must preserve the scheduler/worker allocation stride.
-        # Every KVCacheTensor describes placement within the same backing allocation,
-        # so its size is the total, not a per-tensor share.
-        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
-        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
-        # The scheduler and every worker size CPU chunks by the pipeline stage
-        # with the largest blocks, so their chunk counts and row layouts match.
-        worker_kv_bytes_per_block = max(
-            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
-            default=worker_kv_bytes_per_block,
-        )
-    elif kv_cache_config.num_blocks > 0:
-        worker_kv_bytes_per_block = sum(
-            group.page_size_bytes * group.blocks_per_slab
-            for _, group in selected_groups
-        )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,
@@ -300,7 +302,7 @@ def build_offloading_config(
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
-            slabs_per_chunk=slabs_per_chunk,
+            blocks_per_chunk=blocks_per_chunk,
         ),
         parallel=OffloadingParallelConfig(
             rank=parallel_config.rank,
