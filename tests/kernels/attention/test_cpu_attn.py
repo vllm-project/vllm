@@ -712,6 +712,93 @@ def varlen_with_paged_kv(
     )
 
 
+@pytest.mark.parametrize("sliding_window", [None, 256])
+def test_fixed_kv_splits_match_cached_prefill(
+    sliding_window: int | None,
+) -> None:
+    """The same prefill suffix uses the same reductions at either thread count."""
+    block_size, head_dim, num_heads = 128, 64, 4
+    seq_len, cached_len = 498, 384
+    num_blocks = 4
+    dtype = torch.float32
+    isa = get_attn_isa(block_size, dtype)
+    generator = torch.Generator().manual_seed(17)
+    query = torch.randn(seq_len, num_heads, head_dim, generator=generator)
+    kv_shape = (num_blocks, block_size, num_heads, head_dim)
+    keys = torch.randn(kv_shape, generator=generator)
+    values = torch.randn(kv_shape, generator=generator)
+    packed = torch.zeros(num_blocks, num_heads, 2 * block_size, head_dim)
+    key_cache, value_cache = packed.chunk(2, dim=2)
+    cpu_attn_reshape_and_cache(
+        keys.flatten(0, 1),
+        values.flatten(0, 1),
+        key_cache,
+        value_cache,
+        torch.arange(num_blocks * block_size),
+        isa,
+    )
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    block_table = torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0)
+    window_size = -1 if sliding_window is None else sliding_window
+    scale = head_dim**-0.5
+
+    def prefill(queries: torch.Tensor, threads: int) -> torch.Tensor:
+        torch.set_num_threads(threads)
+        query_lens = torch.tensor([0, len(queries)], dtype=torch.int32)
+        metadata = cpu_attn_get_scheduler_metadata(
+            1,
+            num_heads,
+            num_heads,
+            head_dim,
+            seq_lens,
+            dtype,
+            query_lens,
+            True,
+            window_size,
+            isa,
+            True,
+            fixed_kv_splits=True,
+        )
+        output = torch.empty_like(queries)
+        cpu_attention_with_kv_cache(
+            query=queries,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            output=output,
+            query_start_loc=query_lens,
+            seq_lens=seq_lens,
+            scale=scale,
+            causal=True,
+            alibi_slopes=None,
+            sliding_window=window_size,
+            block_table=block_table,
+            softcap=0,
+            scheduler_metadata=metadata,
+            s_aux=None,
+        )
+        return output
+
+    original_threads = torch.get_num_threads()
+    try:
+        cold = prefill(query, 3)
+        hit = prefill(query[cached_len:], 5)
+    finally:
+        torch.set_num_threads(original_threads)
+
+    torch.testing.assert_close(cold[cached_len:], hit, atol=0, rtol=0)
+    reference = ref_paged_attn(
+        query,
+        keys,
+        values,
+        [seq_len],
+        [seq_len],
+        block_table,
+        scale,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(cold, reference, atol=1.5e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("seq_lens", ENCODER_SEQ_LENS)
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
