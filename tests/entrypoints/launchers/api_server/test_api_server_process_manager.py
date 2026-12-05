@@ -880,6 +880,11 @@ def test_rust_frontend_receives_resolved_logging_config(
             {"VLLM_API_KEY": "env-key", "VLLM_MAX_TOKENIZE_TOKENS": "4096"},
             {"api_key": ["cli-key"], "max_tokenize_tokens": 10},
         ),
+        (
+            ["--skip-model-name-validation"],
+            {"VLLM_SKIP_MODEL_NAME_VALIDATION": "0"},
+            {"skip_model_name_validation": True},
+        ),
     ],
 )
 def test_rust_frontend_receives_resolved_env_settings(

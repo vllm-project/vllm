@@ -279,9 +279,10 @@ class APIServerProcessManager:
 
 
 # Rust frontend arguments that Python reads only from environment variables,
-# or, for `api_key` and `max_tokenize_tokens`, from the environment when the
-# CLI flag is not given. `vllm.envs` resolves them and --args-json carries the
-# result, so the Rust frontend reads no environment on that path.
+# or, for `api_key`, `max_tokenize_tokens` and `skip_model_name_validation`,
+# from the environment when the CLI flag is not given. `vllm.envs` resolves them
+# and --args-json carries the result, so the Rust frontend reads no environment
+# on that path.
 _RUST_FRONTEND_ENV_ARGS = {
     "api_key": "VLLM_API_KEY",
     "max_tokenize_tokens": "VLLM_MAX_TOKENIZE_TOKENS",

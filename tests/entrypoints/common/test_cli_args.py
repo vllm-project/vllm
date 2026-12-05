@@ -11,6 +11,7 @@ from tests.utils import VLLM_PATH
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
+    resolve_skip_model_name_validation,
     validate_parsed_serve_args,
 )
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
@@ -601,3 +602,19 @@ def test_lora_target_modules_default_none(serve_parser):
     """Test that lora-target-modules defaults to None."""
     args = serve_parser.parse_args(args=[])
     assert args.lora_target_modules is None
+
+
+def test_skip_model_name_validation_env_fallback(monkeypatch, caplog_vllm):
+    monkeypatch.setenv("VLLM_SKIP_MODEL_NAME_VALIDATION", "1")
+
+    assert resolve_skip_model_name_validation(False) is True
+    assert any(
+        "VLLM_SKIP_MODEL_NAME_VALIDATION" in message for message in caplog_vllm.messages
+    )
+
+
+def test_skip_model_name_validation_flag_wins_over_deprecated_env(monkeypatch):
+    monkeypatch.setenv("VLLM_SKIP_MODEL_NAME_VALIDATION", "0")
+
+    assert resolve_skip_model_name_validation(True) is True
+    assert resolve_skip_model_name_validation(False) is False
