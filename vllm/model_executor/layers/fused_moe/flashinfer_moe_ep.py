@@ -20,6 +20,7 @@ from vllm.config.kernel import (
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -198,6 +199,12 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
+    if moe.activation == MoEActivation.RELU2_NO_MUL and not (
+        spec.kernel == "cutedsl"
+        and weight_format == "mxfp4"
+        and capability == _SM90_CAPABILITY
+    ):
+        unsupported.append(f"{moe.activation.value} activation on this kernel")
     if (
         spec.kernel == "deep_gemm"
         and moe.routing_method is not RoutingMethodType.DeepseekV4
@@ -415,7 +422,10 @@ class FlashInferMoeEp:
         *,
         apply_topk_in_fc1: bool,
         weight_format: FlashInferMoeEpWeightFormat,
+        unfinalized: bool = False,
     ) -> None:
+        """`unfinalized` keeps every route's unweighted FC2 row for the
+        caller to reduce (`forward_unfinalized`); only Hopper MXFP4."""
         spec = flashinfer_moe_ep_backend_spec(moe.moe_backend)
         if spec.kernel == "deep_gemm":
             _expose_deep_gemm_to_flashinfer()
@@ -453,6 +463,10 @@ class FlashInferMoeEp:
             )
         )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
+        if unfinalized and sm90_format != "mxfp4":
+            raise ValueError(
+                "unfinalized FlashInfer MoE-EP output needs Hopper MXFP4 weights"
+            )
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
@@ -465,10 +479,21 @@ class FlashInferMoeEp:
                 gate_up_clamp=moe.swiglu_limit,
             )
         elif sm90_format == "mxfp4":
+            mxfp4_kwargs: dict[str, Any] = {}
+            if moe.activation == MoEActivation.RELU2_NO_MUL:
+                mxfp4_kwargs["activation"] = "relu2"
+            if unfinalized:
+                from flashinfer.moe_ep import FinalizeMode
+
+                mxfp4_kwargs.update(
+                    apply_routing_weights_before_fc2=False,
+                    finalize_mode=FinalizeMode.NONE,
+                )
             megakernel = api.Sm90Mxfp4MegaMoeConfig(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
+                **mxfp4_kwargs,
             )
         elif spec.kernel == "cutedsl":
             scale_kwargs: dict[str, Any] = {}
@@ -562,6 +587,11 @@ class FlashInferMoeEp:
                 if capacity < moe.max_num_tokens
             ]
         self._device = weights.w13.device
+        self.unfinalized = unfinalized
+        # Without DP every EP rank runs the same batch (or an even slice of
+        # it), so the local token count picks the same workspace everywhere.
+        parallel = moe.moe_parallel_config
+        self._batch_shared_across_ep = parallel.dp_size == 1 and parallel.pcp_size == 1
         self._hidden_size = moe.hidden_dim
         self._max_num_tokens = moe.max_num_tokens
         self._num_experts = moe.num_experts
@@ -607,41 +637,74 @@ class FlashInferMoeEp:
             fc1_norm_const=epilogue.fc1_norm_const,
         )
 
+    def _call_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> tuple[Any, Any]:
+        if self._mega_layer is None:
+            raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
+        num_tokens = hidden_states.shape[0]
+        if num_tokens > self._max_num_tokens:
+            raise ValueError(
+                f"FlashInfer MoE-EP got {num_tokens} tokens, but "
+                f"the workspace supports at most {self._max_num_tokens}"
+            )
+        tensors = self._tensors(
+            hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
+        )
+        return tensors, self._workspace(num_tokens)
+
     def __call__(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ) -> torch.Tensor:
-        if self._mega_layer is None:
-            raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
-        if hidden_states.shape[0] > self._max_num_tokens:
-            raise ValueError(
-                f"FlashInfer MoE-EP got {hidden_states.shape[0]} tokens, but "
-                f"the workspace supports at most {self._max_num_tokens}"
-            )
-        tensors = self._tensors(
-            hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
-        )
+        tensors, workspace = self._call_inputs(hidden_states, topk_ids, topk_weights)
+        assert self._mega_layer is not None
         return self._mega_layer.forward(
             tensors,
-            workspace=self._workspace(),
+            workspace=workspace,
             return_workspace_view=self._return_workspace_view
             and getattr(self._mega_layer, "supports_output_view", False),
         )
 
-    def _workspace(self) -> Any | None:
+    def forward_unfinalized(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Unweighted FC2 rows `[T * top_k, hidden]`, row `t * top_k + k`
+        for route `(t, k)`, and the int32 `[T, top_k]` route-to-row map.
+
+        Every route comes back to its token's rank, remote experts included.
+        The rows borrow workspace storage until the next launch of any layer.
+        """
+        assert self.unfinalized
+        tensors, workspace = self._call_inputs(hidden_states, topk_ids, topk_weights)
+        assert self._mega_layer is not None
+        rows, _, route_map = self._mega_layer.forward_unfinalized(
+            tensors, workspace=workspace
+        )
+        return rows, route_map
+
+    def _workspace(self, num_tokens: int) -> Any | None:
         """The smallest workspace that fits the batch on every EP rank.
 
-        All ranks must use the same buffer, so without the DP-wide token
-        counts this falls back to the default workspace.
+        All ranks must use the same buffer: with DP the DP-wide token counts
+        pick it, without DP the local count does, as every rank has the same.
+        Otherwise this falls back to the default workspace.
         """
         if not self._workspaces or not is_forward_context_available():
             return None
         dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is None:
+        if dp_metadata is not None:
+            num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
+        elif not self._batch_shared_across_ep:
             return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
         for capacity, workspace in self._workspaces:
             if num_tokens <= capacity:
                 return workspace
