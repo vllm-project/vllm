@@ -12,10 +12,9 @@ from torch import Tensor
 
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.interfaces_base import attn_type
+from vllm.model_executor.models.transformers.base import Base
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-
-from .base import Base
 
 
 class PackedSequences:
@@ -58,7 +57,7 @@ def _packed_model_state_cls():
 
 @attn_type("encoder_only")
 class PackedEncoderMixin(Base):
-    """Run one HF forward per packed batch; use Base unchanged on compatible models."""
+    """Run one HF forward per packed batch with sequence-local attention."""
 
     @abstractmethod
     def _adapt_for_packed_sequences(self) -> None:
@@ -67,18 +66,15 @@ class PackedEncoderMixin(Base):
     def _patch_config(self) -> None:
         if self.model_config.is_submodel_config:
             raise ValueError("Packed encoder adapters cannot be used as submodels")
-        impl = self.text_config._attn_implementation
-        super()._patch_config()
-        self.text_config._attn_implementation = impl
-        self._uses_packed_attention = impl != "vllm"
+        self.config = self.text_config
+        self.config.dtype = torch.get_default_dtype()
+        # Construct the HF layers before installing their packed adapters.
+        self.config._attn_implementation = "eager"
 
     def _decorate_for_torch_compile(self) -> None:
-        if not self._uses_packed_attention:
-            super()._decorate_for_torch_compile()
+        pass  # Packed execution requires eager mode.
 
     def _create_attention_instances(self, prefix: str = "") -> None:
-        if not self._uses_packed_attention:
-            return super()._create_attention_instances(prefix)
         self._adapt_for_packed_sequences()
         if not current_platform.uses_standalone_cpu_model_runner():
             self.get_model_state_cls = _packed_model_state_cls
@@ -108,10 +104,6 @@ class PackedEncoderMixin(Base):
         sequence_lengths_cpu: Tensor | None = None,
         **kwargs,
     ) -> Tensor | IntermediateTensors:
-        if not self._uses_packed_attention:
-            return super().forward(
-                input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
-            )
         if sequence_lengths_cpu is None:
             sequence_lengths_cpu = self._cpu_sequence_lengths(positions)
         layout = PackedSequences(sequence_lengths_cpu)
@@ -123,7 +115,7 @@ class PackedEncoderMixin(Base):
                 positions[:n],
                 intermediate_tensors,
                 inputs_embeds[:n] if inputs_embeds is not None else None,
-                attention_mask=positions.new_ones((1, n), dtype=torch.bool),
+                attention_mask=positions.new_ones((1, n)),
                 **kwargs,
             )
         finally:

@@ -9,7 +9,6 @@ from typing import NamedTuple
 
 import torch
 from torch import Tensor, nn
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from vllm.config import VllmConfig
 from vllm.config.utils import getattr_iter
@@ -19,8 +18,6 @@ from vllm.model_executor.models.transformers.packed_encoder import (
     PackedEncoderMixin,
     PackedSequences,
 )
-
-VLLM_DEBERTA_ATTN_IMPL = "vllm_deberta"
 
 
 class _RelativePositions(NamedTuple):
@@ -44,7 +41,7 @@ def _relative_position_indices(encoder, max_length: int) -> Tensor:
         return (offsets + span).clamp_(0, 2 * span - 1)
 
 
-def packed_deberta_attention_forward(
+def _packed_attention(
     module: "DeBERTaAttention",
     query: Tensor,
     key: Tensor,
@@ -53,7 +50,7 @@ def packed_deberta_attention_forward(
     *,
     relative_pos: _RelativePositions | None = None,
     rel_embeddings: Tensor | None = None,
-) -> tuple[Tensor, None]:
+) -> Tensor:
     """Attend within each request; never materialize a packed-token square mask."""
     attn = module.self
     if relative_pos is not None:
@@ -92,23 +89,17 @@ def packed_deberta_attention_forward(
         return (probs @ v).transpose(1, 2)
 
     packed = (x.transpose(1, 2) for x in (query * module.scaling, key, value))
-    return attention_mask.map(attend, *packed), None
-
-
-ALL_ATTENTION_FUNCTIONS.register(
-    VLLM_DEBERTA_ATTN_IMPL, packed_deberta_attention_forward
-)
+    return attention_mask.map(attend, *packed)
 
 
 class DeBERTaAttention(nn.Module):
-    """Keep the HF projection weights and dispatch attention on packed Q/K/V."""
+    """Apply packed attention using the HF projection weights."""
 
     def __init__(self, attention: nn.Module):
         super().__init__()
         # Preserve the HF attention.self.* and attention.output.* checkpoint paths.
         self.self = attention.self
         self.output = attention.output
-        self.config = attention.config
         terms = self.self.pos_att_type
         num_terms = (
             len(terms)
@@ -140,8 +131,7 @@ class DeBERTaAttention(nn.Module):
             k = self.split_heads(attn.key_proj(hidden_states))
             v = self.split_heads(attn.value_proj(hidden_states))
 
-        attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
-        context, _ = attention_interface(self, q, k, v, attention_mask, **kwargs)
+        context = _packed_attention(self, q, k, v, attention_mask, **kwargs)
         return self.output(context.flatten(-2), hidden_states), None
 
 
