@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from prometheus_client.parser import text_string_to_metric_families
@@ -270,8 +271,14 @@ class VLLMServer:
                 urlopen(url, timeout=5)
                 print("      vLLM is ready!")
                 return
+            except HTTPError as exc:
+                if 400 <= exc.code < 500:
+                    raise RuntimeError(
+                        self._crash_report(f"readiness probe returned HTTP {exc.code}")
+                    ) from exc
             except OSError:
-                time.sleep(5)
+                pass
+            time.sleep(5)
         raise RuntimeError(
             self._crash_report("timed out waiting to accept connections")
         )
