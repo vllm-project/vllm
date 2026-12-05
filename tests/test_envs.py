@@ -43,6 +43,19 @@ def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     assert "VLLM_API_KEY" not in envs.compile_factors()
 
 
+def test_pp_sampled_broadcast_backend(monkeypatch: pytest.MonkeyPatch):
+    name = "VLLM_PP_SAMPLED_BROADCAST"
+    monkeypatch.delenv(name, raising=False)
+    assert envs.VLLM_PP_SAMPLED_BROADCAST == "nccl"
+    for backend in ("nccl", "cpu", "rma"):
+        monkeypatch.setenv(name, backend)
+        assert backend == envs.VLLM_PP_SAMPLED_BROADCAST
+        assert name not in envs.compile_factors()
+    monkeypatch.setenv(name, "auto")
+    with pytest.raises(ValueError):
+        envs.environment_variables[name]()
+
+
 def test_ray_bundle_indices_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     # Engines sharing a placement group get different bundle indices but
     # compile the same graphs, so they must share a cache key.

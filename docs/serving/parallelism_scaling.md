@@ -58,6 +58,10 @@ vllm serve gpt2 \
 
 ## Multi-node deployment
 
+For CUDA PP >= 2 without speculative decoding, an experimental
+[Zero-SM sampled-token relay](../design/zero_sm_pp.md) can avoid resident NCCL
+receive CTAs competing with full-device compute kernels.
+
 If a single node lacks sufficient GPUs to hold the model, deploy vLLM across multiple nodes. Ensure that every node provides an identical execution environment, including the model path and Python packages. Using container images is recommended because they provide a convenient way to keep environments consistent and to hide host heterogeneity.
 
 ### What is Ray?

@@ -46,6 +46,20 @@ ncclResult_t = ctypes.c_int
 ncclComm_t = ctypes.c_void_p
 ncclWindow_t = ctypes.c_void_p
 
+NCCL_WIN_DEFAULT = 0x00
+NCCL_WIN_COLL_SYMMETRIC = 0x01
+NCCL_WIN_STRICT_ORDERING = 0x02
+NCCL_RMA_MIN_VERSION = 22900
+
+
+class ncclWaitSignalDesc(ctypes.Structure):
+    _fields_ = [
+        ("opCnt", ctypes.c_int),
+        ("peer", ctypes.c_int),
+        ("sigIdx", ctypes.c_int),
+        ("ctx", ctypes.c_int),
+    ]
+
 
 class ncclUniqueId(ctypes.Structure):
     _fields_ = [("internal", ctypes.c_byte * 128)]
@@ -181,6 +195,16 @@ class Function:
 
 
 class NCCLLibrary:
+    _rma_symbols = (
+        "ncclMemAlloc",
+        "ncclMemFree",
+        "ncclCommWindowRegister",
+        "ncclCommWindowDeregister",
+        "ncclPutSignal",
+        "ncclSignal",
+        "ncclWaitSignal",
+    )
+
     exported_functions = [
         # const char* ncclGetErrorString(ncclResult_t result)
         Function("ncclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
@@ -359,6 +383,60 @@ class NCCLLibrary:
         # ncclResult_t ncclCommWindowDeregister(
         #   ncclComm_t comm, ncclWindow_t win);
         Function("ncclCommWindowDeregister", ncclResult_t, [ncclComm_t, ncclWindow_t]),
+        # ncclResult_t ncclMemAlloc(void** ptr, size_t size);
+        Function(
+            "ncclMemAlloc",
+            ncclResult_t,
+            [ctypes.POINTER(buffer_type), ctypes.c_size_t],
+        ),
+        Function("ncclMemFree", ncclResult_t, [buffer_type]),
+        # ncclResult_t ncclPutSignal(const void* localbuff, size_t count,
+        #   ncclDataType_t datatype, int peer, ncclWindow_t peerWin,
+        #   size_t peerWinOffset, int sigIdx, int ctx, unsigned int flags,
+        #   ncclComm_t comm, cudaStream_t stream);
+        Function(
+            "ncclPutSignal",
+            ncclResult_t,
+            [
+                buffer_type,
+                ctypes.c_size_t,
+                ncclDataType_t,
+                ctypes.c_int,
+                ncclWindow_t,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ncclComm_t,
+                cudaStream_t,
+            ],
+        ),
+        # ncclResult_t ncclSignal(int peer, int sigIdx, int ctx,
+        #   unsigned int flags, ncclComm_t comm, cudaStream_t stream);
+        Function(
+            "ncclSignal",
+            ncclResult_t,
+            [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+                ncclComm_t,
+                cudaStream_t,
+            ],
+        ),
+        # ncclResult_t ncclWaitSignal(int nDesc, ncclWaitSignalDesc_t* signalDescs,
+        #   ncclComm_t comm, cudaStream_t stream);
+        Function(
+            "ncclWaitSignal",
+            ncclResult_t,
+            [
+                ctypes.c_int,
+                ctypes.POINTER(ncclWaitSignalDesc),
+                ncclComm_t,
+                cudaStream_t,
+            ],
+        ),
         # Query runtime properties of a specific initialized communicator.
         Function(
             "ncclCommQueryProperties",
@@ -423,6 +501,9 @@ class NCCLLibrary:
                             # Having an exception here on ROCm platform is
                             # not allowed during graph capturing
                             continue
+                    elif func.name in self._rma_symbols:
+                        # Only required when host-initiated RMA is selected.
+                        continue
                     elif func.name == "ncclCommQueryProperties":
                         # Optional on NCCL versions older than 2.29.
                         continue
@@ -443,6 +524,20 @@ class NCCLLibrary:
     def has_symbol(self, name: str) -> bool:
         """Whether the loaded NCCL/RCCL library exports the given symbol."""
         return name in self._funcs
+
+    def require_rma_support(self) -> None:
+        """Check the runtime API once before creating an RMA window.
+
+        Transport/device support is still validated by NCCL when used.
+        """
+        version = self.ncclGetRawVersion()
+        if version < NCCL_RMA_MIN_VERSION:
+            raise RuntimeError(f"NCCL RMA requires NCCL >= 2.29 (loaded {version})")
+        missing = [name for name in self._rma_symbols if not self.has_symbol(name)]
+        if missing:
+            raise RuntimeError(
+                f"NCCL RMA requires missing symbols: {', '.join(missing)}"
+            )
 
     def ncclGetErrorString(self, result: ncclResult_t) -> str:
         return self._funcs["ncclGetErrorString"](result).decode("utf-8")
@@ -659,6 +754,67 @@ class NCCLLibrary:
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
 
+    def ncclMemAlloc(self, size: int) -> buffer_type:
+        ptr = buffer_type()
+        self.NCCL_CHECK(self._funcs["ncclMemAlloc"](ctypes.byref(ptr), size))
+        return ptr
+
+    def ncclMemFree(self, ptr: buffer_type) -> None:
+        self.NCCL_CHECK(self._funcs["ncclMemFree"](ptr))
+
+    def ncclPutSignal(
+        self,
+        localbuff: buffer_type,
+        count: int,
+        datatype: int,
+        peer: int,
+        peer_window: ncclWindow_t,
+        peer_window_offset: int,
+        sig_idx: int,
+        ctx: int,
+        flags: int,
+        comm: ncclComm_t,
+        stream: cudaStream_t,
+    ) -> None:
+        self.NCCL_CHECK(
+            self._funcs["ncclPutSignal"](
+                localbuff,
+                count,
+                datatype,
+                peer,
+                peer_window,
+                peer_window_offset,
+                sig_idx,
+                ctx,
+                flags,
+                comm,
+                stream,
+            )
+        )
+
+    def ncclSignal(
+        self,
+        peer: int,
+        sig_idx: int,
+        ctx: int,
+        flags: int,
+        comm: ncclComm_t,
+        stream: cudaStream_t,
+    ) -> None:
+        self.NCCL_CHECK(
+            self._funcs["ncclSignal"](peer, sig_idx, ctx, flags, comm, stream)
+        )
+
+    def ncclWaitSignal(
+        self,
+        signal_descs: ctypes.Array[ncclWaitSignalDesc],
+        comm: ncclComm_t,
+        stream: cudaStream_t,
+    ) -> None:
+        self.NCCL_CHECK(
+            self._funcs["ncclWaitSignal"](len(signal_descs), signal_descs, comm, stream)
+        )
+
 
 __all__ = [
     "NCCLLibrary",
@@ -666,6 +822,11 @@ __all__ = [
     "ncclRedOpTypeEnum",
     "ncclUniqueId",
     "ncclComm_t",
+    "ncclWindow_t",
+    "ncclWaitSignalDesc",
+    "NCCL_WIN_DEFAULT",
+    "NCCL_WIN_COLL_SYMMETRIC",
+    "NCCL_WIN_STRICT_ORDERING",
     "cudaStream_t",
     "buffer_type",
 ]

@@ -460,6 +460,8 @@ steps:
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_mnnvl_alltoall.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/test_pynccl.py
+  - vllm/v1/worker/gpu/pp_utils.py
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
@@ -468,6 +470,7 @@ steps:
   - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
   # The L4 EPLB Execution job has no NVLink, so it skips symm_mem.
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
+  - pytest -v -s tests/distributed/test_pynccl.py -k 'sampled_fifo or nccl_rma_compatibility'
   mirror:
     amd:
       automatic_shard: true

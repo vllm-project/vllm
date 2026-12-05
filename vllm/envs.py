@@ -133,6 +133,7 @@ if TYPE_CHECKING:
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
+    VLLM_PP_SAMPLED_BROADCAST: Literal["nccl", "cpu", "rma"] = "nccl"
     VLLM_DISABLED_KERNELS: list[str] = []
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
@@ -256,11 +257,6 @@ if TYPE_CHECKING:
     # Numerical results are wrong when this disagrees with the checkpoint.
     VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION: str = ""
     VLLM_KIMI_K3_MEGA_MOE_PDL: bool = True
-    # Diagnostic/perf experiment: carry the PP sampled-token broadcast over the
-    # gloo (CPU) group instead of NCCL, so the wait occupies no SM. The NCCL
-    # broadcast parks one CTA on an SM for as long as the peer takes to produce
-    # the tokens, which costs a full-device grid sync one of its SMs.
-    VLLM_PP_SAMPLED_BROADCAST_CPU: bool = False
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
@@ -1306,6 +1302,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_TRANSPORT": env_with_choices(
         "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine"]
     ),
+    # Backend for the sampled-token feedback broadcast between PP stages.
+    "VLLM_PP_SAMPLED_BROADCAST": env_with_choices(
+        "VLLM_PP_SAMPLED_BROADCAST", "nccl", ["nccl", "cpu", "rma"]
+    ),
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
     # selection
@@ -1825,9 +1825,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ).strip(),
     "VLLM_KIMI_K3_MEGA_MOE_PDL": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_MEGA_MOE_PDL", "1"))
-    ),
-    "VLLM_PP_SAMPLED_BROADCAST_CPU": lambda: bool(
-        int(os.getenv("VLLM_PP_SAMPLED_BROADCAST_CPU", "0"))
     ),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
@@ -2629,6 +2626,7 @@ def compile_factors() -> dict[str, object]:
     ignored_factors: set[str] = {
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
+        "VLLM_PP_SAMPLED_BROADCAST",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",

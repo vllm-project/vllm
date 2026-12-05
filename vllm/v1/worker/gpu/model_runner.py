@@ -2562,6 +2562,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         memory is reclaimable when running in the same process."""
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
+        if self.pp_handler is not None:
+            self.pp_handler.close()
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

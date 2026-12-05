@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import time
 
 import multiprocess as mp
 import numpy as np
@@ -15,12 +16,14 @@ from vllm.distributed.communication_op import tensor_model_parallel_all_reduce  
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
 from vllm.distributed.parallel_state import (
+    destroy_model_parallel,
     ensure_model_parallel_initialized,
     get_tp_group,
     get_world_group,
     graph_capture,
     init_distributed_environment,
 )
+from vllm.platforms import current_platform
 from vllm.utils.system_utils import update_environment_variables
 
 mp.set_start_method("spawn", force=True)
@@ -79,6 +82,312 @@ def worker_fn():
 )
 def test_pynccl():
     distributed_run(worker_fn, 2)
+
+
+@torch.inference_mode()
+def run_rma_sampled_fifo(group, device, max_num_reqs=1024):
+    """Slot reuse preserves varying payloads and copies out before returning credit."""
+    from vllm.distributed.device_communicators.nccl_rma import NcclRmaSampledRelay
+
+    world_size = torch.distributed.get_world_size(group)
+    relay = NcclRmaSampledRelay(
+        group, device, max_num_reqs=max_num_reqs, depth=world_size + 2
+    )
+    main = torch.cuda.current_stream(device)
+    ranks = torch.distributed.get_process_group_ranks(group)
+    slow_rank = world_size - 2
+    marker = torch.zeros(1, dtype=torch.int32)
+    if not relay.is_sender:
+        with pytest.raises(ValueError, match="exceeds"):
+            relay.post_recv(max_num_reqs + 1, 1, False, main)
+        for sample_len, recv_drafts in ((2, False), (1, True)):
+            with pytest.raises(ValueError, match="drafts"):
+                relay.post_recv(1, sample_len, recv_drafts, main)
+    with pytest.raises(NotImplementedError, match="drafts"):
+        relay.post_send_drafts(torch.empty(1, 1, device=device), main)
+    # Establish lazy RMA connections before deliberately withholding a receive.
+    if relay.is_sender:
+        relay.post_send(
+            torch.zeros((1, 1), dtype=torch.int64, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            main,
+        )
+    else:
+        _, _, _, ready = relay.post_recv(1, 1, False, main)
+        ready.synchronize()
+    torch.distributed.barrier(group)
+    received = []
+    for step in range(40):
+        if step % 7 == 0:
+            continue  # All PP stages skip steps without sampled outputs.
+        n = (1, max_num_reqs, 17, 3)[step % 4]
+        if relay.is_sender:
+            tokens = torch.full((n, 1), step, dtype=torch.int64, device=device)
+            counts = torch.full((n,), step + 1, dtype=torch.int32, device=device)
+            rejected = torch.full((n,), -step, dtype=torch.int32, device=device)
+            relay.post_send(tokens, counts, rejected, main)
+            del tokens, counts, rejected
+            if relay.sequence == relay.depth + 2:
+                # Fast receivers have returned all credits; the last receiver
+                # has not read the next slot. Its credit must gate slot reuse.
+                for peer in range(slow_rank):
+                    torch.distributed.recv(marker, src=ranks[peer], group=group)
+                reused = relay.stream.record_event()
+                deadline = time.monotonic() + 0.1
+                while time.monotonic() < deadline:
+                    assert not reused.query()
+                    time.sleep(0.001)
+                torch.distributed.send(marker, dst=ranks[slow_rank], group=group)
+        else:
+            if relay.comm.rank == slow_rank and relay.sequence == 1:
+                torch.distributed.recv(marker, src=ranks[-1], group=group)
+            tokens, combined, _, event = relay.post_recv(n, 1, False, main)
+            received.append((step, tokens, combined, event))
+            if relay.comm.rank != slow_rank and relay.sequence == relay.depth + 1:
+                event.synchronize()
+                torch.distributed.send(marker, dst=ranks[-1], group=group)
+    for step, tokens, combined, event in received:
+        main.wait_event(event)
+        assert torch.all(tokens == step).item()
+        assert torch.all(combined[0] == step + 1).item()
+        assert torch.all(combined[1] == -step).item()
+    relay.close()
+    relay.close()
+    if not relay.is_sender:
+        with pytest.raises(RuntimeError, match="closed"):
+            relay.post_recv(1, 1, False, main)
+
+
+@worker_fn_wrapper
+def rma_sampled_fifo_worker():
+    for max_num_reqs in (17, 1024):
+        run_rma_sampled_fifo(
+            get_world_group().cpu_group, get_world_group().device, max_num_reqs
+        )
+    for recv_steps in (1, 3):
+        run_rma_sampled_fifo_mismatched_close(
+            get_world_group().cpu_group, get_world_group().device, recv_steps
+        )
+    os.environ["VLLM_PP_SAMPLED_BROADCAST"] = "rma"
+    with ensure_current_vllm_config():
+        ensure_model_parallel_initialized(1, get_world_group().world_size)
+    run_sampled_pp_handler(get_world_group().device)
+    destroy_model_parallel()
+    if get_world_group().world_size == 4:
+        with ensure_current_vllm_config():
+            ensure_model_parallel_initialized(2, 2)
+        run_sampled_pp_handler(get_world_group().device)
+        destroy_model_parallel()
+
+
+@torch.inference_mode()
+def run_rma_sampled_fifo_mismatched_close(group, device, recv_steps):
+    """Close rejects a missing/extra receive before waiting on pending GPU work."""
+    from vllm.distributed.device_communicators.nccl_rma import NcclRmaSampledRelay
+
+    world_size = torch.distributed.get_world_size(group)
+    relay = NcclRmaSampledRelay(group, device, max_num_reqs=1, depth=4)
+    main = torch.cuda.current_stream(device)
+    received = []
+
+    def submit(step):
+        if relay.is_sender:
+            relay.post_send(
+                torch.full((1, 1), step, dtype=torch.int64, device=device),
+                torch.ones(1, dtype=torch.int32, device=device),
+                torch.zeros(1, dtype=torch.int32, device=device),
+                main,
+            )
+        else:
+            received.append((step, *relay.post_recv(1, 1, False, main)))
+
+    steps = recv_steps if relay.comm.rank == world_size - 2 else 2
+    for step in range(steps):
+        submit(step)
+    with pytest.raises(RuntimeError, match="Mismatched RMA send/receive counts"):
+        relay.close()
+    # Complete the deliberately omitted operations so the test can release its
+    # resources. The failed close must not have freed a live window.
+    for step in range(steps, max(2, recv_steps)):
+        submit(step)
+    relay.close()
+    for step, tokens, counts, _, event in received:
+        main.wait_event(event)
+        assert torch.all(tokens == step).item()
+        assert torch.all(counts[0] == 1).item()
+        assert torch.all(counts[1] == 0).item()
+
+
+@torch.inference_mode()
+def run_sampled_pp_handler(device, num_speculative_steps=0):
+    """Each non-last stage consumes the matching output exactly PP steps later."""
+    from vllm.distributed.parallel_state import get_pp_group
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.pp_utils import PPHandler, _CpuSampledRelay
+
+    pp_group = get_pp_group()
+    pp_size = pp_group.world_size
+    handler = PPHandler(17, num_speculative_steps, device)
+    backend = envs.VLLM_PP_SAMPLED_BROADCAST
+    expected = {
+        "nccl": "_NcclSampledRelay",
+        "cpu": "_NcclSampledRelay" if num_speculative_steps else "_CpuSampledRelay",
+        "rma": "NcclRmaSampledRelay",
+    }[backend]
+    assert type(handler.relay).__name__ == expected
+    assert not hasattr(handler, "broadcast_group")
+    assert not hasattr(handler, "broadcast_stream")
+    buffers = InputBuffers(17, 17, device)
+
+    def check(step, result):
+        if step < 0 or step % 5 == 0:
+            assert result is None
+        else:
+            assert result is not None
+            assert torch.all(result["sampled_tokens"] == step).item(), (
+                step,
+                result["sampled_tokens"].cpu().tolist(),
+            )
+            assert torch.all(result["num_sampled"] == 1).item()
+            assert torch.all(result["num_rejected"] == 0).item()
+            if num_speculative_steps:
+                assert torch.all(result["draft_tokens"] == step + 100).item()
+
+    for step in range(30):
+        if not handler.is_last_rank:
+            check(step - pp_size, handler.get_prev_sampled_outputs())
+        n = (1, 17, 3)[step % 3]
+        batch = InputBatch.make_dummy(n, n, buffers)
+        batch.num_draft_tokens = num_speculative_steps
+        if step % 5 == 0:
+            batch.prefill_len_np[:] = 100
+        if step == 1:
+            with pytest.raises(AssertionError):
+                if handler.is_last_rank:
+                    handler.receive(batch, False)
+                else:
+                    handler.broadcast(
+                        torch.zeros((n, 1), dtype=torch.int64, device=device),
+                        torch.ones(n, dtype=torch.int32, device=device),
+                        torch.zeros(n, dtype=torch.int32, device=device),
+                        batch,
+                    )
+        if handler.is_last_rank:
+            handler.broadcast(
+                torch.full(
+                    (n, num_speculative_steps + 1),
+                    step,
+                    dtype=torch.int64,
+                    device=device,
+                ),
+                torch.ones(n, dtype=torch.int32, device=device),
+                torch.zeros(n, dtype=torch.int32, device=device),
+                batch,
+            )
+            if num_speculative_steps:
+                handler.broadcast_drafts(
+                    torch.full(
+                        (n, num_speculative_steps),
+                        step + 100,
+                        dtype=torch.int64,
+                        device=device,
+                    )
+                )
+        else:
+            if (
+                isinstance(handler.relay, _CpuSampledRelay)
+                and step == 1
+                and pp_group.rank_in_group == pp_size - 2
+            ):
+                # Delay one receiver until the sender has queued the broadcast.
+                torch.distributed.recv(
+                    torch.zeros(1), src=pp_group.last_rank, group=pp_group.cpu_group
+                )
+            handler.receive(batch, bool(num_speculative_steps))
+        if (
+            isinstance(handler.relay, _CpuSampledRelay)
+            and step == 1
+            and handler.is_last_rank
+        ):
+            torch.distributed.send(
+                torch.zeros(1), dst=pp_group.ranks[-2], group=pp_group.cpu_group
+            )
+    # Close must drain queued CPU transfers before their buffers/groups go away.
+    handler.close()
+    handler.close()
+    if isinstance(handler.relay, _CpuSampledRelay):
+        assert not handler.relay.thread.is_alive()
+        with pytest.raises(RuntimeError, match="closed"):
+            if handler.is_last_rank:
+                handler.broadcast(
+                    torch.zeros((n, 1), dtype=torch.int64, device=device),
+                    torch.ones(n, dtype=torch.int32, device=device),
+                    torch.zeros(n, dtype=torch.int32, device=device),
+                    batch,
+                )
+            else:
+                handler.receive(batch, False)
+    if not handler.is_last_rank:
+        for step in range(30 - pp_size, 30):
+            check(step, handler.get_prev_sampled_outputs())
+    if hasattr(handler.relay, "group"):
+        torch.distributed.destroy_process_group(handler.relay.group)
+
+
+@worker_fn_wrapper
+def sampled_fifo_worker():
+    world_size = get_world_group().world_size
+    for tp_size, pp_size in [(1, world_size)] + ([(2, 2)] if world_size == 4 else []):
+        with ensure_current_vllm_config():
+            ensure_model_parallel_initialized(tp_size, pp_size)
+        for _ in range(3):
+            run_sampled_pp_handler(get_world_group().device)
+        run_sampled_pp_handler(get_world_group().device, num_speculative_steps=2)
+        destroy_model_parallel()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("backend", ["nccl", "cpu"])
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(
+            size,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < size,
+                reason=f"Need at least {size} GPUs",
+            ),
+        )
+        for size in (2, 3, 4)
+    ],
+)
+def test_sampled_fifo(world_size, backend, monkeypatch):
+    monkeypatch.setenv("VLLM_PP_SAMPLED_BROADCAST", backend)
+    distributed_run(sampled_fifo_worker, world_size)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or torch.accelerator.device_count() < 2
+    or torch.cuda.get_device_capability()[0] < 9,
+    reason="RMA windows require CUDA GPUs with symmetric allocation support",
+)
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(
+            size,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < size,
+                reason=f"Need at least {size} GPUs",
+            ),
+        )
+        for size in (2, 3, 4)
+    ],
+)
+def test_pynccl_rma_sampled_fifo(world_size):
+    distributed_run(rma_sampled_fifo_worker, world_size)
 
 
 @worker_fn_wrapper
@@ -518,6 +827,63 @@ def test_ncclGetUniqueId():
     # 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     # as long as the function doesn't raise an exception, we're good
     assert unique_id is not None
+
+
+@pytest.mark.parametrize(
+    "version,missing,error",
+    [
+        (22807, None, "requires NCCL >= 2.29"),
+        (22900, None, None),
+        (23007, None, None),
+        *[
+            (23007, name, name)
+            for name in (
+                "ncclMemAlloc",
+                "ncclMemFree",
+                "ncclPutSignal",
+                "ncclSignal",
+                "ncclWaitSignal",
+            )
+        ],
+    ],
+)
+def test_nccl_rma_compatibility(monkeypatch, tmp_path, version, missing, error):
+    """Optional RMA exports must not prevent ordinary NCCL library use."""
+    import ctypes
+    from unittest.mock import Mock
+
+    from vllm.distributed.device_communicators.pynccl_wrapper import ncclUniqueId
+
+    # Stub only the external shared library, keeping the real loader and checks.
+    native = Mock(spec=[f.name for f in NCCLLibrary.exported_functions])
+    if missing:
+        delattr(native, missing)
+
+    def get_version(ptr):
+        ctypes.cast(ptr, ctypes.POINTER(ctypes.c_int))[0] = version
+        return 0
+
+    def get_uid(ptr):
+        ctypes.cast(ptr, ctypes.POINTER(ncclUniqueId))[0].internal[0] = 42
+        return 0
+
+    native.ncclGetVersion.side_effect = get_version
+    native.ncclGetUniqueId.side_effect = get_uid
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: native)
+    path = str(tmp_path / "libnccl.so")
+    try:
+        # Both the initial load and a cached load must expose the same capability.
+        for _ in range(2):
+            lib = NCCLLibrary(path)
+            assert lib.ncclGetUniqueId().internal[0] == 42
+            if error:
+                with pytest.raises(RuntimeError, match=error):
+                    lib.require_rma_support()
+            else:
+                lib.require_rma_support()
+    finally:
+        NCCLLibrary.path_to_dict_mapping.pop(path, None)
+        NCCLLibrary.path_to_library_cache.pop(path, None)
 
 
 def test_nccl_error_includes_last_error():
