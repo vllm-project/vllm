@@ -897,8 +897,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """Whether the AITER custom AG/RS fast path may run for this collective.
 
         Requires:
-        - uniform batches
-        - FULL CUDAgraphs
+        - the same token count on every rank (sizes is None)
+        - the capture of a FULL CUDA graph for a uniform batch
         """
         if (
             not self.use_aiter_ag_rs
@@ -910,16 +910,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return False
 
         from vllm.config.compilation import CUDAGraphMode
-        from vllm.forward_context import get_forward_context
+        from vllm.forward_context import (
+            capturing_uniform_full_cudagraph,
+            get_forward_context,
+        )
 
         try:
             ctx = get_forward_context()
         except AssertionError:
             return False
-        if ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+        if (
+            ctx.cudagraph_runtime_mode != CUDAGraphMode.FULL
+            or not capturing_uniform_full_cudagraph()
+        ):
             return False
-        bd = ctx.batch_descriptor
-        return bd is not None and bd.uniform
+        logger.info_once("Using AITER custom AG/RS for group %s.", self.unique_name)
+        return True
 
     def suspend(self) -> None:
         from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces

@@ -35,7 +35,11 @@ from vllm.distributed.parallel_state import (
     graph_capture,
     is_global_first_rank,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    full_cudagraph_capture,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
@@ -527,6 +531,9 @@ class CudaGraphManager:
                             capture_pool(self.pool, self.vllm_config) as pool,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
+                            ),
+                            full_cudagraph_capture(
+                                uniform=desc.uniform_token_count is not None
                             ),
                         ):
                             forward_fn(CUDAGraphMode.FULL)
