@@ -673,6 +673,49 @@ class TestHadamardRotation:
 class TestStoreDecodeRoundTrip:
     """End-to-end: store KV into TQ cache, decode, compare vs fp16 ref."""
 
+    @pytest.mark.parametrize("preset", ALL_PRESETS)
+    def test_strided_store_matches_dense(self, preset):
+        """Split projection views must produce the same packed cache bytes."""
+        from vllm.v1.attention.ops.triton_turboquant_store import (
+            triton_turboquant_store,
+        )
+
+        n, heads, dim = 5, 2, 64
+        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=dim)
+        torch.manual_seed(123)
+        qkv = torch.randn(n, 4 * heads, dim, device=DEVICE_TYPE, dtype=torch.bfloat16)
+        key = qkv[:, 2 * heads : 3 * heads]
+        # Give V a different token stride and a non-unit element stride.
+        value = qkv[:, : 2 * heads].contiguous().view(n, heads, 2 * dim)[..., 1::2]
+        slots = torch.tensor([7, 0, -1, 4, 2], dtype=torch.int64, device=DEVICE_TYPE)
+        rotation = _build_hadamard(dim, DEVICE_TYPE)
+        centroids = get_centroids(dim, cfg.centroid_bits).to(DEVICE_TYPE)
+        midpoints = (centroids[:-1] + centroids[1:]) / 2
+        template = torch.full(
+            (1, 16, heads, cfg.slot_size_aligned),
+            0xA5,
+            device=DEVICE_TYPE,
+            dtype=torch.uint8,
+        )
+        expected, actual = template.clone(), template.clone()
+        for k, v, cache in (
+            (key.contiguous(), value.contiguous(), expected),
+            (key, value, actual),
+        ):
+            triton_turboquant_store(
+                k,
+                v,
+                cache,
+                slots,
+                rotation,
+                midpoints,
+                cfg.key_mse_bits,
+                cfg.key_packed_size,
+                cfg.effective_value_quant_bits,
+                cfg.key_fp8,
+            )
+        assert torch.equal(actual, expected)
+
     @pytest.mark.parametrize(
         "preset",
         ["turboquant_k8v4", "turboquant_4bit_nc"],
