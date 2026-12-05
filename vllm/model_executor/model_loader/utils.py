@@ -19,6 +19,7 @@ from vllm.config import (
     replace,
     set_current_vllm_config,
 )
+from vllm.config.quantization import layer_target_spec_scope
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -202,7 +203,8 @@ def process_weights_after_loading(
                 )
                 if shared_expert_loader is not None:
                     shared_expert_loader.finalize(module)
-                quant_method.process_weights_after_loading(module)
+                with layer_target_spec_scope(module):
+                    quant_method.process_weights_after_loading(module)
             # process_weights_after_loading may swap in freshly-created
             # Parameters (e.g. FP8 requantization), which are stamped with the
             # global rank in BasevLLMParameter.__init__. Re-reconcile their TP

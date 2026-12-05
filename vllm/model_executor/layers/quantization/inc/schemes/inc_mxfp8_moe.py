@@ -26,6 +26,10 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kMxfp8Static,
+)
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
@@ -167,7 +171,8 @@ class INCMxfp8MoEMethod(FusedMoEMethodBase):
             w2_scale=layer.w2_weight_scale,
             a1_scale=None,
             a2_scale=None,
-            block_shape=self.weight_block_size,
+            activation_quant_key=kMxfp8Dynamic,
+            weight_quant_key=kMxfp8Static,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),

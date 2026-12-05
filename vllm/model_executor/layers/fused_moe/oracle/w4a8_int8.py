@@ -94,7 +94,8 @@ def select_w4a8_int8_moe_backend(
     Args:
         config: MoE configuration
         weight_key: Weight quantization key (should be one of kInt4W4A8Static*)
-        activation_key: Activation quantization key (currently unused for W4A8)
+        activation_key: Activation quantization key the layer asks for; the
+            oracle applies `quantization_config.moe.activation` on top of it.
 
     Returns:
         Tuple of (backend, kernel_class); `NONE` and a placeholder experts class
@@ -106,6 +107,7 @@ def select_w4a8_int8_moe_backend(
     if source is not None:
         return source
 
+    activation_key = W4A8Int8MoEKernelOracle.resolve_activation_key(activation_key)
     AVAILABLE_BACKENDS = _get_priority_backends(config)
 
     if not AVAILABLE_BACKENDS:

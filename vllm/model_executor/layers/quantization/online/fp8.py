@@ -579,40 +579,35 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
     experts_cls: "type[mk.FusedMoEExperts] | None"
     weight_scale_name: str
     weight_block_size: list[int] | None
-    per_act_token_quant: bool = False
-    per_out_ch_quant: bool = False
 
     def __init__(
         self,
         *,
         weight_block_size: list[int] | None,
         moe: FusedMoEConfig,
+        activation_quant_key: "QuantKey | None",
         weight_key: "QuantKey | None" = None,
-        activation_key: "QuantKey | None" = None,
         allow_vllm_cutlass: bool = False,
     ):
-        super().__init__(moe)
+        super().__init__(moe, activation_quant_key)
         self.weight_block_size = weight_block_size
         self.block_quant: bool = self.weight_block_size is not None
         self.weight_scale_name = (
             "weight_scale_inv" if self.block_quant else "weight_scale"
         )
 
-        # Subclasses may pass explicit kernel keys (PTPC needs channelwise +
-        # per-token).
-        if weight_key is None or activation_key is None:
-            if self.block_quant:
-                weight_key = kFp8Static128BlockSym
-                activation_key = kFp8Dynamic128Sym
-            else:
-                weight_key = kFp8StaticTensorSym
-                activation_key = kFp8DynamicTensorSym
+        # Subclasses may pass explicit kernel keys (PTPC needs channelwise weights).
+        if weight_key is None:
+            weight_key = (
+                kFp8Static128BlockSym if self.block_quant else kFp8StaticTensorSym
+            )
+        self.weight_quant_key = weight_key
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
             config=self.moe,
             weight_key=weight_key,
-            activation_key=activation_key,
+            activation_key=self.activation_quant_key,
             allow_vllm_cutlass=allow_vllm_cutlass,
         )
 
@@ -683,9 +678,8 @@ class _Fp8OnlineMoEBase(OnlineMoEMethodBase):
             a2_scale=a2_scale,
             w1_bias=getattr(layer, "w13_bias", None),
             w2_bias=getattr(layer, "w2_bias", None),
-            block_shape=self.weight_block_size,
-            per_act_token_quant=self.per_act_token_quant,
-            per_out_ch_quant=self.per_out_ch_quant,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),
@@ -697,23 +691,26 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
     """Online tensorwise FP8 MoE quantization.
     Loads fp16/bf16 weights and quantizes them per-tensor during loading."""
 
+    # A per-tensor dynamic activation scale is the max over every token in the
+    # batch, so a request's quantized expert inputs would depend on the requests
+    # it is batched with.
+    activation_quant_key: "QuantKey | None" = (
+        kFp8DynamicTokenSym if envs.VLLM_BATCH_INVARIANT else kFp8DynamicTensorSym
+    )
+
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
-    ):
-        # A per-tensor dynamic activation scale is the max over every token in
-        # the batch, so a request's quantized expert inputs would depend on the
-        # requests it is batched with.
-        activation_key = (
+        activation_quant_key: "QuantKey | None" = (
             kFp8DynamicTokenSym if envs.VLLM_BATCH_INVARIANT else kFp8DynamicTensorSym
-        )
-        self.per_act_token_quant = activation_key == kFp8DynamicTokenSym
+        ),
+    ):
         super().__init__(
             weight_block_size=None,
             moe=moe,
             weight_key=kFp8StaticTensorSym,
-            activation_key=activation_key,
+            activation_quant_key=activation_quant_key,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
@@ -766,14 +763,18 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
     """Online blockwise FP8 MoE quantization.
     Loads fp16/bf16 weights and quantizes them per-block during loading."""
 
+    activation_quant_key: "QuantKey | None" = kFp8Dynamic128Sym
+
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
+        activation_quant_key: "QuantKey | None" = kFp8Dynamic128Sym,
     ):
         super().__init__(
             weight_block_size=[128, 128],
             moe=moe,
+            activation_quant_key=activation_quant_key,
         )
 
     def maybe_roundup_sizes(
@@ -873,13 +874,13 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
     Activations are quantized dynamically per token at runtime.
     """
 
-    per_act_token_quant: bool = True
-    per_out_ch_quant: bool = True
+    activation_quant_key: "QuantKey | None" = kFp8DynamicTokenSym
 
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
+        activation_quant_key: "QuantKey | None" = kFp8DynamicTokenSym,
     ):
         from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
@@ -887,11 +888,11 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
             weight_block_size=None,
             moe=moe,
             weight_key=kFp8StaticChannelSym,
-            activation_key=kFp8DynamicTokenSym,
+            activation_quant_key=activation_quant_key,
             allow_vllm_cutlass=True,
         )
         # Reject backends whose make_fp8_moe_quant_config branch silently
-        # drops per_act_token_quant / per_out_ch_quant or collapses scales:
+        # drops the per-output-channel weight scales the config carries:
         # MARLIN / CPU route through fp8_w8a16_moe_quant_config, CPU_W8A8
         # ignores both flags, and FLASHINFER_* fold scales into a per-tensor
         # alpha (oracle/fp8.py).

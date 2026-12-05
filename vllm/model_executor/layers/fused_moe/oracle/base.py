@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_arg
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config.kernel import InTreeMoEBackend, MoEBackend
 from vllm.logger import init_logger
@@ -30,6 +31,57 @@ logger = init_logger(__name__)
 # key (BF16 activations), so absence needs its own value. Same idiom as
 # `vllm.config.quantization._UNSET`.
 _UNSET = cast("QuantKey | None", object())
+
+
+def moe_activation_override() -> tuple["QuantKey | None", bool]:
+    """The user's MoE activation override, and whether it was set.
+
+    An explicit `null` (BF16) counts as set, so callers can tell an omitted
+    activation from a request for unquantized ones. Reads the layer's
+    `quantization_config.targets` spec when there is one, else
+    `quantization_config.moe`.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config.quantization import user_activation_override
+
+    return user_activation_override("moe", get_current_vllm_config_or_none())
+
+
+def resolve_moe_activation_key(
+    checkpoint_key: "QuantKey | None", *, is_default: bool = False
+) -> "QuantKey | None":
+    """Apply `--quantization-config.moe.activation` to `checkpoint_key`.
+
+    An explicit override wins, `null` (BF16) included: it may replace the
+    activation a checkpoint declares with a format a backend computes directly
+    (e.g. MXFP8 or int8), or request weight-only execution. `is_default` marks
+    a key the model only defaults to, which the override replaces silently,
+    unlike a key the checkpoint's weights depend on.
+
+    A requested key must be dynamic: static activation scales are calibrated
+    per checkpoint, so they cannot be requested, only declared by one.
+
+    This is the single place MoE selections read the override from, online
+    quantized and pre-quantized alike, so they all apply the same rules.
+    """
+    user_key, user_set = moe_activation_override()
+    if not user_set:
+        return checkpoint_key
+    if user_key is not None and user_key.scale.static:
+        raise NotImplementedError(
+            f"quantization_config.moe.activation={user_key} is not supported: "
+            "static activation scales are not supported, as they are calibrated "
+            "per checkpoint. Use a dynamic activation key, or 'activation: null'."
+        )
+    if not is_default and checkpoint_key is not None and checkpoint_key != user_key:
+        logger.warning_once(
+            "Overriding the checkpoint MoE activation=%s with "
+            "quantization_config.moe.activation=%s.",
+            checkpoint_key,
+            user_key,
+        )
+    return user_key
+
 
 BackendT = TypeVar("BackendT", bound=Enum)
 Rejection = tuple[type[mk.FusedMoEExperts], str | None]
@@ -270,6 +322,112 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             f"deployment configuration{since}."
         )
 
+    @classmethod
+    def resolve_activation_key(
+        cls, checkpoint_key: "QuantKey | None", *, is_default: bool = False
+    ) -> "QuantKey | None":
+        """The activation quantization this selection has to run.
+
+        Applies `--quantization-config.moe.activation` to the key the
+        integration passes in (a checkpoint's declared activation, or the
+        online method's default), so every oracle selection sees one requested
+        key. Integrations call this too when they derive runtime state from it
+        (e.g. FP8's `per_act_token_quant`); the call is idempotent.
+        """
+        return resolve_moe_activation_key(checkpoint_key, is_default=is_default)
+
+    def backend_activation_key(self, backend: BackendT) -> "QuantKey | None":
+        """The activation quantization `backend` runs, None for fp16/bf16.
+
+        Oracles whose backend enum encodes the activation variant implement
+        this, so the shared fallback helpers below know which candidate runs
+        which key.
+        """
+        raise NotImplementedError
+
+    # Whether an activation the user requests explicitly must be honoured by
+    # the selected backend. When it may instead fall back to another format,
+    # `check_activation_fallback` warns (or forbids it under
+    # `VLLM_STRICT_QUANT_SCHEME`).
+    require_requested_activation: bool = False
+
+    def applies_requested_activation(
+        self, backend: BackendT, activation_key: "QuantKey | None"
+    ) -> bool:
+        """Whether `backend` runs `activation_key`, rather than quantizing
+        activations to a key of its own."""
+        return self.backend_activation_key(backend) == activation_key
+
+    def filter_by_activation(
+        self, backends: list[BackendT], activation_key: "QuantKey | None"
+    ) -> list[BackendT]:
+        """Order `backends` for a deployment requesting `activation_key`.
+
+        Backends running it come first, followed by the fp16/bf16 ones as a
+        higher-precision fallback, which `check_activation_fallback` warns about
+        or, under `VLLM_STRICT_QUANT_SCHEME`, forbids. Without a request, the
+        fp16/bf16 variants are preferred when the list has any; otherwise it is
+        kept as-is, so an explicit non-BF16 pick still lands.
+        """
+        bf16 = [b for b in backends if self.backend_activation_key(b) is None]
+        if activation_key is not None:
+            matching = [
+                b
+                for b in backends
+                if self.applies_requested_activation(b, activation_key)
+            ]
+            # An activation the oracle must honour is never traded for another
+            # one; only a key a checkpoint or the model declares may fall back.
+            if (
+                envs.VLLM_STRICT_QUANT_SCHEME
+                or self.require_requested_activation
+                and moe_activation_override()[1]
+            ):
+                bf16 = [
+                    b
+                    for b in bf16
+                    if self.applies_requested_activation(b, activation_key)
+                ]
+            return matching + [b for b in bf16 if b not in matching]
+        return bf16 if bf16 else backends
+
+    def check_activation_fallback(
+        self,
+        backend: BackendT,
+        activation_key: "QuantKey | None",
+        executed: "QuantKey | None" = _UNSET,
+    ) -> str | None:
+        """Why running `activation_key` on `backend` is not acceptable, or None.
+
+        An activation the user requested is never traded for another one: that is
+        an error. A fallback for a key a checkpoint or the model declares is
+        allowed, but `VLLM_STRICT_QUANT_SCHEME` forbids it, and it warns once
+        otherwise. `executed` is the key `backend` actually runs, when the caller
+        already knows it (kernels report it, backend variants name it).
+        """
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            check_activation_quant_fallback,
+        )
+
+        if executed is _UNSET:
+            executed = (
+                activation_key
+                if self.applies_requested_activation(backend, activation_key)
+                else self.backend_activation_key(backend)
+            )
+        if executed == activation_key:
+            return None
+        if self.require_requested_activation and moe_activation_override()[1]:
+            runs = "unquantized" if executed is None else str(executed)
+            return (
+                f"{self.name} MoE backend '{backend.value}' cannot honour the "
+                f"requested activation={activation_key}: it runs {runs} "
+                "activations"
+            )
+        return check_activation_quant_fallback(
+            f"{self.name} MoE backend '{backend.value}'", activation_key, executed
+        )
+
     def try_backend(
         self,
         backend: BackendT,
@@ -306,7 +464,16 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
                 self.moe_config.activation_format,
             )
             if supported:
-                return kernel_cls, rejected
+                # A kernel may run another activation than the one it was probed
+                # with: reject it here, so every oracle honours the request the
+                # same way without a per-integration check.
+                reason = self.check_activation_fallback(
+                    backend,
+                    act_quant_key,
+                    kernel_cls.executed_activation_key(self.weight_key, act_quant_key),
+                )
+                if reason is None:
+                    return kernel_cls, rejected
             logger.debug_once(
                 self.make_log_unsupported(backend, reason, backend_name=backend_name)
             )

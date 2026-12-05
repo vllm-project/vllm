@@ -15,9 +15,7 @@ import vllm._cpu_ops as cpu_ops
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import MoEBackend
-from vllm.config.quantization import user_activation_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -52,7 +50,6 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    check_activation_quant_fallback,
     kInt8Dynamic32Sym,
     pack_quantized_values_into_int32,
 )
@@ -172,7 +169,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     backends = [
         # Native HIP kernels, gated on gfx11 / gfx1100 by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
-        # kInt8Dynamic32Sym activation request (see _filter_by_activation).
+        # kInt8Dynamic32Sym activation request (see backend_activation_key).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
         # Gated on gfx942 by _supports_current_device().
@@ -377,43 +374,6 @@ def _backend_activation_key(backend: WNA16MoEBackend) -> QuantKey | None:
     return None
 
 
-def _requested_activation_key() -> QuantKey | None:
-    """The MoE activation quantization the deployment requests. WNA16
-    checkpoints are weight-only, so this is the user's
-    `--quantization-config.moe.activation`, or None (fp16/bf16)."""
-    return user_activation_override("moe", get_current_vllm_config_or_none())[0]
-
-
-def _filter_by_activation(
-    backends: list[WNA16MoEBackend],
-    requested_activation_key: QuantKey | None,
-) -> list[WNA16MoEBackend]:
-    """Backends running the requested activation quantization, followed by the
-    fp16/bf16 ones as a fallback, which `_activation_fallback_reason` warns
-    about or forbids. A backend with its own activation key only serves a
-    request for that key."""
-    matching = [
-        b
-        for b in backends
-        if requested_activation_key is not None
-        and _backend_activation_key(b) == requested_activation_key
-    ]
-    bf16 = [b for b in backends if _backend_activation_key(b) is None]
-    return matching + bf16
-
-
-def _activation_fallback_reason(
-    backend: WNA16MoEBackend, requested_activation_key: QuantKey | None
-) -> str | None:
-    """Why VLLM_STRICT_QUANT_SCHEME forbids running the request on `backend`,
-    or None; warns once for an allowed fp16/bf16 fallback."""
-    return check_activation_quant_fallback(
-        f"WNA16 MoE backend '{backend.value}'",
-        requested_activation_key,
-        _backend_activation_key(backend),
-    )
-
-
 class WNA16MoEKernelOracle(MoEKernelOracle[WNA16MoEBackend]):
     """WNA16 MoE backend selection for one deployment configuration."""
 
@@ -424,6 +384,9 @@ class WNA16MoEKernelOracle(MoEKernelOracle[WNA16MoEBackend]):
         self, backend: WNA16MoEBackend
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
+
+    def backend_activation_key(self, backend: WNA16MoEBackend) -> QuantKey | None:
+        return _backend_activation_key(backend)
 
 
 def select_wna16_moe_backend(
@@ -456,7 +419,9 @@ def select_wna16_moe_backend(
         return source
 
     # Most backends run fp16/bf16 activations; each is probed with its own key.
-    requested_activation_key = _requested_activation_key()
+    # WNA16 checkpoints are weight-only, so the only requested activation is
+    # the user's `--quantization-config.moe.activation`.
+    requested_activation_key = WNA16MoEKernelOracle.resolve_activation_key(None)
     oracle = WNA16MoEKernelOracle(config, weight_key, requested_activation_key)
 
     # Handle explicit moe_backend from user.
@@ -482,15 +447,16 @@ def select_wna16_moe_backend(
                 f"activation={requested_activation_key}"
             )
         if reason is None:
-            reason = _activation_fallback_reason(
+            reason = oracle.check_activation_fallback(
                 requested_backend, requested_activation_key
             )
         if reason is not None:
             raise ValueError(oracle.make_log_unsupported(requested_backend, reason))
         return oracle.return_or_raise(requested_backend, activation_key=activation_key)
 
-    # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _filter_by_activation(
+    # Select kernels in order of backend, those running the requested
+    # activation first.
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(
         _get_priority_backends(), requested_activation_key
     )
 
@@ -511,7 +477,7 @@ def select_wna16_moe_backend(
         )
         if kernel_cls is None:
             continue
-        reason = _activation_fallback_reason(backend, requested_activation_key)
+        reason = oracle.check_activation_fallback(backend, requested_activation_key)
         if reason is not None:
             logger.debug_once(oracle.make_log_unsupported(backend, reason))
             continue

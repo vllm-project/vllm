@@ -294,10 +294,12 @@ def test_online_linear_methods_resolve_activation_quant_key(
         ("linear", _TestLinear, kMxfp8Static, (), "activation override"),
         ("linear", _TestLinear, kMxfp4Static, None, None),
         ("linear", _TestLinear, kNvfp4Static, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, (), "activation override"),
-        ("moe", _TestRoutedExperts, kMxfp8Static, (kMxfp8Dynamic,), "supports only"),
+        # MoE methods leave the request to their oracle, which rejects one no
+        # backend can compute at layer construction.
+        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, None, None),
+        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, None, None),
+        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, None, None),
+        ("moe", _TestRoutedExperts, kMxfp8Static, None, None),
         ("moe", _TestRoutedExperts, kMxfp4Static, None, None),
     ],
 )
@@ -308,7 +310,8 @@ def test_online_activation_override(
     layer_kind, layer_cls, weight_key, accepted, error, activation_quant_key
 ) -> None:
     """MXFP4 online methods honor any activation override, `null` included;
-    the MXFP8 MoE method honors only MXFP8 activations; others reject one."""
+    linear methods opt in individually. MoE methods hand the request to their
+    oracle, which rejects a key no backend computes."""
     args = QuantizationConfigArgs(
         **{layer_kind: QuantSpec(weight=weight_key, activation=activation_quant_key)}
     )
@@ -347,8 +350,9 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
     kwargs = {"moe": _TestRoutedExperts().moe_config} if layer_kind == "moe" else {}
 
     if activation_quant_key is not None and activation_quant_key.scale.static:
-        # Online quantization has no calibrated activation scales.
-        with pytest.raises(NotImplementedError, match="static activation scales"):
+        # Online quantization calibrates no activation scales (linear methods
+        # opt in separately); an MoE method rejects a static key as well.
+        with pytest.raises((NotImplementedError, ValueError)):
             method_cls(activation_quant_key=activation_quant_key, **kwargs)
         return
     try:
@@ -367,7 +371,10 @@ def test_online_mxfp4_activation_key_is_honoured_or_rejected(
             if method.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             else _backend_activation_key(method.mxfp4_backend)
         )
-        assert computed_key == activation_quant_key
+        # A programmatic key no backend computes falls back to BF16 with a
+        # warning; a `quantization_config.moe.activation` request is rejected
+        # instead (see the MXFP4 oracle tests).
+        assert computed_key in (activation_quant_key, kMxfp4Dynamic, None)
 
 
 def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
@@ -1778,8 +1785,8 @@ def test_activation_only_override_applies_to_checkpoint_method(
     )
 
     default_vllm_config.model_config = model_config
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        _resolve_activation_key,
+    from vllm.model_executor.layers.fused_moe.oracle.base import (
+        resolve_moe_activation_key,
     )
     from vllm.model_executor.layers.quantization import resolve_quant_method
 
@@ -1789,7 +1796,7 @@ def test_activation_only_override_applies_to_checkpoint_method(
     monkeypatch.setattr(
         result,
         "get_quant_method",
-        lambda *_: keys.append(_resolve_activation_key(None)),
+        lambda *_: keys.append(resolve_moe_activation_key(None)),
     )
     for prefix in ("model.layers.0.mlp.experts", "model.layers.1.mlp.experts"):
         resolve_quant_method(result, _TestRoutedExperts(), prefix)
@@ -2116,7 +2123,17 @@ def test_one_sided_dispatch_format_preserves_payload_capacity(
     )
     from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 
-    quant_config = FusedMoEQuantConfig.make(quant_dtype, block_shape=block_shape)
+    quant_config = FusedMoEQuantConfig.make(
+        quant_dtype,
+        **(
+            {}
+            if block_shape is None
+            else {
+                "activation_quant_key": quant_utils.kFp8Dynamic128Sym,
+                "weight_quant_key": quant_utils.kFp8Static128BlockSym,
+            }
+        ),
+    )
     quant_config.mx_alignment = alignment
     layout = flashinfer_one_sided_dispatch_layout(hidden, quant_config)
     assert layout.dispatch_format.name == expected_format
