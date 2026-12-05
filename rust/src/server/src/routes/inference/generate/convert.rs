@@ -92,12 +92,12 @@ pub(super) fn prepare_generate_request(
         detokenize,
     };
     let mut sampling_params = request.sampling_params.inner;
-    sampling_params.vllm_xargs = merge_kv_transfer_params(
-        sampling_params.vllm_xargs,
+    sampling_params.extra_args = merge_kv_transfer_params(
+        sampling_params.extra_args,
         request.kv_transfer_params.as_ref(),
     );
-    sampling_params.vllm_xargs = merge_ec_transfer_params(
-        sampling_params.vllm_xargs,
+    sampling_params.extra_args = merge_ec_transfer_params(
+        sampling_params.extra_args,
         request.ec_transfer_params.as_ref(),
     );
 
@@ -207,8 +207,8 @@ mod tests {
             prepared
                 .text_request
                 .sampling_params
-                .vllm_xargs
-                .and_then(|mut xargs| xargs.remove("kv_transfer_params")),
+                .extra_args
+                .and_then(|mut extra_args| extra_args.remove("kv_transfer_params")),
             Some(json!({"connector": "x"}))
         );
     }
@@ -298,10 +298,10 @@ mod tests {
     }
 
     #[test]
-    fn prepare_generate_request_accepts_python_extra_args() {
+    fn prepare_generate_request_accepts_legacy_vllm_xargs() {
         let request: GenerateRequest = serde_json::from_value(json!({
             "token_ids": [11, 22],
-            "sampling_params": {"extra_args": {"custom": 1}},
+            "sampling_params": {"vllm_xargs": {"custom": 1}},
             "kv_transfer_params": {"connector": "x"}
         }))
         .expect("parse request");
@@ -314,10 +314,10 @@ mod tests {
         )
         .expect("prepare request");
 
-        let xargs = prepared.text_request.sampling_params.vllm_xargs.expect("xargs");
-        assert_eq!(xargs.get("custom"), Some(&json!(1)));
+        let extra_args = prepared.text_request.sampling_params.extra_args.expect("extra args");
+        assert_eq!(extra_args.get("custom"), Some(&json!(1)));
         assert_eq!(
-            xargs.get("kv_transfer_params"),
+            extra_args.get("kv_transfer_params"),
             Some(&json!({"connector": "x"}))
         );
     }

@@ -111,9 +111,9 @@ fn lower_render_request(
         .map(|features| MultiModalFeatures::from_prepared(features, mm_payload))
         .transpose()?;
     let mut text_request = prepared.text_request;
-    let xargs = &mut text_request.sampling_params.vllm_xargs;
-    let kv_transfer_params = hoist_transfer_params(xargs, "kv_transfer_params");
-    let ec_transfer_params = hoist_transfer_params(xargs, "ec_transfer_params");
+    let extra_args = &mut text_request.sampling_params.extra_args;
+    let kv_transfer_params = hoist_transfer_params(extra_args, "kv_transfer_params");
+    let ec_transfer_params = hoist_transfer_params(extra_args, "ec_transfer_params");
 
     let request = GenerateRequest {
         request_id: Some(text_request.request_id),
@@ -150,15 +150,15 @@ fn lower_render_request(
     Ok(request)
 }
 
-/// Move KV/EC transfer params out of `vllm_xargs`.
+/// Move KV/EC transfer params out of `extra_args`.
 ///
 /// Render emits them only as top-level `GenerateRequest` fields, like Python.
-/// Generate merges them back into `vllm_xargs` for the engine.
+/// Generate merges them back into `extra_args` for the engine.
 fn hoist_transfer_params(
-    xargs: &mut Option<HashMap<String, Value>>,
+    extra_args: &mut Option<HashMap<String, Value>>,
     key: &str,
 ) -> Option<HashMap<String, Value>> {
-    let map = xargs.as_mut()?;
+    let map = extra_args.as_mut()?;
     let params = match map.remove(key)? {
         Value::Object(params) => params.into_iter().collect(),
         // Only an object fits the top-level field; keep anything else where
@@ -169,7 +169,7 @@ fn hoist_transfer_params(
         }
     };
     if map.is_empty() {
-        *xargs = None;
+        *extra_args = None;
     }
     Some(params)
 }

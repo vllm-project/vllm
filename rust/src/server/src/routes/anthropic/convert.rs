@@ -42,7 +42,7 @@ pub(super) fn prepare_messages_request(
     request.sampling_params.top_p = body.top_p;
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
-    request.sampling_params.vllm_xargs = merge_kv_transfer_params(
+    request.sampling_params.extra_args = merge_kv_transfer_params(
         merge_ec_transfer_params(
             body.vllm_xargs.map(VllmXargs::into_inner),
             body.ec_transfer_params.as_ref(),

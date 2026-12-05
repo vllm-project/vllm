@@ -41,7 +41,7 @@ struct PreparedGrpcRequest {
 fn apply_encoder_cache_placeholders(text_request: &mut TextRequest) {
     let is_decode_kv_consumer = text_request
         .sampling_params
-        .vllm_xargs
+        .extra_args
         .as_ref()
         .and_then(|args| args.get("kv_transfer_params"))
         .and_then(|params| params.get("do_remote_prefill"))
@@ -49,7 +49,7 @@ fn apply_encoder_cache_placeholders(text_request: &mut TextRequest) {
         .unwrap_or(false);
     let ec_items = text_request
         .sampling_params
-        .vllm_xargs
+        .extra_args
         .as_ref()
         .and_then(|args| args.get("ec_transfer_params"))
         .and_then(|params| params.get("ec_items"))
@@ -57,7 +57,7 @@ fn apply_encoder_cache_placeholders(text_request: &mut TextRequest) {
         .cloned();
 
     // Decode uses EC metadata only to prepare the prompt; EngineCore consumes KV.
-    if is_decode_kv_consumer && let Some(args) = text_request.sampling_params.vllm_xargs.as_mut() {
+    if is_decode_kv_consumer && let Some(args) = text_request.sampling_params.extra_args.as_mut() {
         args.remove("ec_transfer_params");
     }
 

@@ -171,11 +171,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     }
 
     let sampling_params = &request.sampling_params;
-    if sampling_params.extra_args.is_some() {
-        return Err(Error::Unsupported {
-            field: "extra_args",
-        });
-    }
     if sampling_params.structured_outputs.is_some() {
         return Err(Error::Unsupported {
             field: "structured_outputs",
