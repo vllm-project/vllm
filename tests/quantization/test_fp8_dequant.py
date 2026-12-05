@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.distributed.weight_transfer.base import ParamMeta
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -26,6 +27,7 @@ from vllm.model_executor.layers.quantization.dequant_linear import (
     DequantLinearMethod,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.model_loader.reload import load_planned, plan_loads
 from vllm.model_executor.model_loader.reload.layerwise import (
     record_metadata_for_reloading,
 )
@@ -207,6 +209,32 @@ def test_mla_reload_equals_cold_start(monkeypatch, model_config, scheme, mode):
         _reload(model, _as_bf16(new) if bf16 else new, mode, model_config, monkeypatch)
         _assert_mla(model, expected)
         assert _ptrs(model) == ptrs
+
+
+@pytest.mark.parametrize("cold_bf16", [False, True])
+def test_mla_planned_updates_in_another_dtype_fall_back(
+    monkeypatch, model_config, cold_bf16
+):
+    """Updates in the other dtype than the cold start (BF16 to FP8 or back):
+    the loader re-views the weight, which a reused plan cannot replay, so
+    every weight falls back."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    cold = _mla_checkpoint(1, "block")
+    model = _mla_cold_start(
+        _as_bf16(cold) if cold_bf16 else cold, "block", model_config
+    )
+    plan = None
+    for seed in (2, 3):
+        fp8 = _mla_checkpoint(seed, "block")
+        new = fp8 if cold_bf16 else _as_bf16(fp8)
+        start_reload(model)
+        if plan is None:
+            metas = [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in new.items()]
+            plan = plan_loads(model, metas)
+            assert all(plan.get_dest(n) is None for n in new if n.endswith("weight"))
+        load_planned(model, plan, list(new.items()))
+        finish_reload(model, model_config, _DEVICE)
+        _assert_mla(model, _mla_expected(fp8))
 
 
 # Sparse-attention indexer: `wk` (128 rows) and `weights_proj` (64 rows).
