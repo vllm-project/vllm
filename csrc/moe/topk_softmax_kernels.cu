@@ -1041,6 +1041,15 @@ void dispatch_topk_launch(
       is_padding_ptr = is_padding_tensor.const_data_ptr<bool>();
     }
 
+    STD_TORCH_CHECK(
+        topk_indices.scalar_type() == torch::headeronly::ScalarType::Int ||
+            topk_indices.scalar_type() == torch::headeronly::ScalarType::UInt32 ||
+            topk_indices.scalar_type() == torch::headeronly::ScalarType::Long,
+        "topk_indices must be int32, uint32, or int64");
+    if (num_tokens == 0) {
+        return;
+    }
+
     if (topk_indices.scalar_type() == torch::headeronly::ScalarType::Int) {
         vllm::moe::topkGatingKernelLauncher<int, ComputeType, SF>(
             reinterpret_cast<const ComputeType*>(gating_output.const_data_ptr()),
@@ -1072,6 +1081,49 @@ void dispatch_topk_launch(
     }
 }
 
+namespace {
+
+void validate_topk_gating_inputs(
+    const torch::stable::Tensor& topk_weights,
+    const torch::stable::Tensor& topk_indices,
+    const torch::stable::Tensor& token_expert_indices,
+    const torch::stable::Tensor& gating_output,
+    const char* op_name)
+{
+    STD_TORCH_CHECK(gating_output.dim() == 2,
+                    op_name, ": gating_output must be a 2D tensor");
+    const int64_t num_tokens = gating_output.size(0);
+    const int64_t num_experts = gating_output.size(1);
+    STD_TORCH_CHECK(num_experts > 0,
+                    op_name, ": gating_output must have num_experts > 0");
+    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
+                    op_name, ": gating_output's last dimension must be contiguous");
+
+    STD_TORCH_CHECK(topk_weights.dim() == 2 && topk_indices.dim() == 2 &&
+                        token_expert_indices.dim() == 2,
+                    op_name,
+                    ": topk_weights, topk_indices, and token_expert_indices "
+                    "must be 2D tensors");
+    const int64_t topk = topk_weights.size(1);
+    STD_TORCH_CHECK(topk > 0 && topk <= num_experts,
+                    op_name, ": topk (", topk,
+                    ") must be in [1, num_experts (", num_experts, ")]");
+    STD_TORCH_CHECK(topk_weights.size(0) == num_tokens &&
+                        topk_indices.size(0) == num_tokens &&
+                        token_expert_indices.size(0) == num_tokens,
+                    op_name, ": output row counts (", topk_weights.size(0),
+                    ", ", topk_indices.size(0), ", ",
+                    token_expert_indices.size(0),
+                    ") must match gating_output num_tokens (", num_tokens, ")");
+    STD_TORCH_CHECK(topk_indices.size(1) == topk &&
+                        token_expert_indices.size(1) == topk,
+                    op_name,
+                    ": topk_indices and token_expert_indices width must match "
+                    "topk (", topk, ")");
+}
+
+} // namespace
+
 void topk_softmax(
     torch::stable::Tensor& topk_weights,                // [num_tokens, topk]
     torch::stable::Tensor& topk_indices,                // [num_tokens, topk]
@@ -1081,13 +1133,12 @@ void topk_softmax(
     std::optional<torch::stable::Tensor> bias,
     std::optional<torch::stable::Tensor> is_padding)
 {
-    STD_TORCH_CHECK(gating_output.dim() == 2,
-                    "gating_output must be a 2D tensor");
-    const int num_experts = gating_output.size(-1);
-    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
-                    "gating_output's last dimension must be contiguous");
-    const auto num_tokens = gating_output.numel() / num_experts;
-    const int topk = topk_weights.size(-1);
+    validate_topk_gating_inputs(
+        topk_weights, topk_indices, token_expert_indices, gating_output,
+        "topk_softmax");
+    const int64_t num_tokens = gating_output.size(0);
+    const int num_experts = gating_output.size(1);
+    const int topk = topk_weights.size(1);
 
     const bool needs_workspace =
         vllm::moe::topkNeedsWorkspace<vllm::moe::SCORING_SOFTMAX>(num_experts, gating_output.stride(0));
@@ -1126,13 +1177,12 @@ void topk_sigmoid(
     double routed_scaling_factor,
     std::optional<torch::stable::Tensor> is_padding)
 {
-    STD_TORCH_CHECK(gating_output.dim() == 2,
-                    "gating_output must be a 2D tensor");
-    const int num_experts = gating_output.size(-1);
-    STD_TORCH_CHECK(num_experts == 1 || gating_output.stride(1) == 1,
-                    "gating_output's last dimension must be contiguous");
-    const auto num_tokens = gating_output.numel() / num_experts;
-    const int topk = topk_weights.size(-1);
+    validate_topk_gating_inputs(
+        topk_weights, topk_indices, token_expert_indices, gating_output,
+        "topk_sigmoid");
+    const int64_t num_tokens = gating_output.size(0);
+    const int num_experts = gating_output.size(1);
+    const int topk = topk_weights.size(1);
 
     const bool needs_workspace =
         vllm::moe::topkNeedsWorkspace<vllm::moe::SCORING_SIGMOID>(num_experts, gating_output.stride(0));

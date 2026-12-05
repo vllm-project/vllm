@@ -2403,6 +2403,39 @@ def test_moe_sum_pad_aware(topk: int, dtype: torch.dtype, topk_ids_dtype: torch.
     opcheck(torch.ops._moe_C.moe_sum, (input, actual, topk_ids, expert_map))
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_moe_sum_empty_and_shape_checks(dtype: torch.dtype):
+    # Empty hidden_size or num_tokens must return cleanly without SIGFPE.
+    for m, topk, k in [(8, 4, 0), (0, 4, 16), (0, 4, 0)]:
+        inp = torch.empty((m, topk, k), device="cuda", dtype=dtype)
+        out = torch.empty((m, k), device="cuda", dtype=dtype)
+        torch.ops._moe_C.moe_sum(inp, out)
+        topk_ids = torch.zeros((m, topk), device="cuda", dtype=torch.int32)
+        torch.ops._moe_C.moe_sum(inp, out, topk_ids)
+
+    # topk == 0 writes zeros.
+    inp0 = torch.empty((4, 0, 16), device="cuda", dtype=dtype)
+    out0 = torch.ones((4, 16), device="cuda", dtype=dtype)
+    torch.ops._moe_C.moe_sum(inp0, out0)
+    torch.testing.assert_close(out0, torch.zeros_like(out0), atol=0, rtol=0)
+
+    # Mismatched output hidden_size or num_tokens must raise RuntimeError.
+    inp = torch.randn((8, 4, 4), device="cuda", dtype=dtype)
+    with pytest.raises(RuntimeError, match="does not match"):
+        torch.ops._moe_C.moe_sum(inp, torch.empty((8, 8), device="cuda", dtype=dtype))
+    with pytest.raises(RuntimeError, match="does not match"):
+        torch.ops._moe_C.moe_sum(inp, torch.empty((4, 4), device="cuda", dtype=dtype))
+    with pytest.raises(RuntimeError, match="3D"):
+        torch.ops._moe_C.moe_sum(
+            torch.empty((8, 4), device="cuda", dtype=dtype),
+            torch.empty((8, 4), device="cuda", dtype=dtype),
+        )
+    with pytest.raises(RuntimeError, match="2D"):
+        torch.ops._moe_C.moe_sum(
+            inp, torch.empty((8, 1, 4), device="cuda", dtype=dtype)
+        )
+
+
 @pytest.mark.parametrize(
     ("quant_dtype", "scale_max"),
     [(torch.float8_e4m3fn, 448.0), (torch.int8, 127.0)],

@@ -470,3 +470,60 @@ def test_topk_without_bias_matches_zero_bias(
             atol=0,
             rtol=0,
         )
+
+
+@pytest.mark.parametrize("op_name", ["topk_softmax", "topk_sigmoid"])
+def test_topk_softmax_sigmoid_empty_and_shape_checks(op_name: str):
+    def call_op(w, ix, tei, g):
+        if op_name == "topk_softmax":
+            torch.ops._moe_C.topk_softmax(w, ix, tei, g, False, None, None)
+        else:
+            torch.ops._moe_C.topk_sigmoid(w, ix, tei, g, False, None, 1.0, None)
+
+    # num_experts == 0 must raise RuntimeError instead of SIGFPE.
+    w = torch.empty((8, 4), dtype=torch.float32, device="cuda")
+    ix = torch.empty((8, 4), dtype=torch.int32, device="cuda")
+    tei = torch.empty((8, 4), dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="num_experts > 0"):
+        call_op(w, ix, tei, torch.empty((8, 0), dtype=torch.float32, device="cuda"))
+
+    # num_tokens == 0 with valid num_experts/topk must return cleanly.
+    call_op(
+        torch.empty((0, 4), dtype=torch.float32, device="cuda"),
+        torch.empty((0, 4), dtype=torch.int32, device="cuda"),
+        torch.empty((0, 4), dtype=torch.int32, device="cuda"),
+        torch.empty((0, 8), dtype=torch.float32, device="cuda"),
+    )
+
+    # topk == 0 or topk > num_experts must raise RuntimeError.
+    g = torch.randn((8, 4), dtype=torch.float32, device="cuda")
+    with pytest.raises(RuntimeError, match="topk"):
+        call_op(
+            torch.empty((8, 0), dtype=torch.float32, device="cuda"),
+            torch.empty((8, 0), dtype=torch.int32, device="cuda"),
+            torch.empty((8, 0), dtype=torch.int32, device="cuda"),
+            g,
+        )
+    with pytest.raises(RuntimeError, match="topk"):
+        call_op(
+            torch.empty((8, 6), dtype=torch.float32, device="cuda"),
+            torch.empty((8, 6), dtype=torch.int32, device="cuda"),
+            torch.empty((8, 6), dtype=torch.int32, device="cuda"),
+            g,
+        )
+
+    # Mismatched row counts or widths must raise RuntimeError.
+    with pytest.raises(RuntimeError, match="output row counts"):
+        call_op(
+            torch.empty((4, 2), dtype=torch.float32, device="cuda"),
+            torch.empty((8, 2), dtype=torch.int32, device="cuda"),
+            torch.empty((8, 2), dtype=torch.int32, device="cuda"),
+            g,
+        )
+    with pytest.raises(RuntimeError, match="width must match topk"):
+        call_op(
+            torch.empty((8, 2), dtype=torch.float32, device="cuda"),
+            torch.empty((8, 3), dtype=torch.int32, device="cuda"),
+            torch.empty((8, 2), dtype=torch.int32, device="cuda"),
+            g,
+        )

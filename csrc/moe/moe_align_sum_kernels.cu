@@ -831,15 +831,42 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
              torch::stable::Tensor& output,  // [num_tokens, hidden_size]
              std::optional<torch::stable::Tensor> topk_ids,
              std::optional<torch::stable::Tensor> expert_map) {
+  STD_TORCH_CHECK(input.dim() == 3,
+                  "moe_sum expects a 3D input [num_tokens, topk, hidden_size]");
+  STD_TORCH_CHECK(output.dim() == 2,
+                  "moe_sum expects a 2D output [num_tokens, hidden_size]");
   // Output is dense and written in place, so it must be contiguous. The input
   // is read by its strides (no copy); only the hidden dim needs to be
   // contiguous to take the vectorized path.
   STD_TORCH_CHECK(output.is_contiguous(),
                   "moe_sum expects a contiguous output");
 
-  const int hidden_size = input.size(-1);
-  const int64_t num_tokens = output.numel() / hidden_size;
+  const int64_t num_tokens = input.size(0);
   const int topk = input.size(1);
+  const int hidden_size = input.size(2);
+  STD_TORCH_CHECK(output.size(0) == num_tokens && output.size(1) == hidden_size,
+                  "moe_sum: output shape [", output.size(0), ", ",
+                  output.size(1), "] does not match input [", num_tokens, ", ",
+                  topk, ", ", hidden_size, "]");
+  STD_TORCH_CHECK(input.scalar_type() == output.scalar_type(),
+                  "moe_sum: input and output must have the same dtype");
+
+  if (topk_ids.has_value()) {
+    const torch::stable::Tensor& tk = topk_ids.value();
+    STD_TORCH_CHECK(tk.dim() == 2 && tk.size(0) == num_tokens &&
+                        tk.size(1) == topk,
+                    "moe_sum: topk_ids must have shape [num_tokens, topk]");
+    if (expert_map.has_value()) {
+      STD_TORCH_CHECK(
+          expert_map->scalar_type() == torch::headeronly::ScalarType::Int,
+          "moe_sum: expert_map must be int32");
+    }
+  }
+
+  if (num_tokens == 0 || hidden_size == 0) {
+    return;
+  }
+
   const int64_t stride_token = input.stride(0);
   const int64_t stride_topk = input.stride(1);
   const int64_t stride_hidden = input.stride(2);
@@ -852,16 +879,11 @@ void moe_sum(torch::stable::Tensor& input,   // [num_tokens, topk, hidden_size]
   if (topk_ids.has_value()) {
     // Pad-aware reduce path
     const torch::stable::Tensor& tk = topk_ids.value();
-    STD_TORCH_CHECK(tk.size(0) == num_tokens && tk.size(1) == topk,
-                    "moe_sum: topk_ids must have shape [num_tokens, topk]");
     const int64_t stride_tk_token = tk.stride(0);
     const int64_t stride_tk_k = tk.stride(1);
 
     const int32_t* expert_map_ptr = nullptr;
     if (expert_map.has_value()) {
-      STD_TORCH_CHECK(
-          expert_map->scalar_type() == torch::headeronly::ScalarType::Int,
-          "moe_sum: expert_map must be int32");
       expert_map_ptr =
           reinterpret_cast<const int32_t*>(expert_map->const_data_ptr());
     }
