@@ -496,8 +496,16 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
 @pytest.mark.parametrize("vocab_size", [512, 32000, 64000, 128000])
 @pytest.mark.parametrize("stage", STAGES)
 @pytest.mark.parametrize("embed_scale", [None, 16.0])
+@pytest.mark.parametrize("batched_input", [False, True])
 def test_embeddings(
-    default_vllm_config, dist_init, num_loras, device, vocab_size, stage, embed_scale
+    default_vllm_config,
+    dist_init,
+    num_loras,
+    device,
+    vocab_size,
+    stage,
+    embed_scale,
+    batched_input,
 ) -> None:
     # For multi-GPU testing of Triton kernel, we must explicitly set the CUDA
     # device, see: https://github.com/triton-lang/triton/issues/2925
@@ -554,7 +562,10 @@ def test_embeddings(
             vocab_size,
         )
 
-        lora_result = lora_embedding(torch.cat(inputs))
+        input_ids = torch.cat(inputs)
+        if batched_input:
+            input_ids = input_ids.unsqueeze(0)
+        lora_result = lora_embedding(input_ids).view(-1, 256)
 
         expected_results: list[torch.Tensor] = []
         for input_, lora_id in zip(inputs, prompt_mapping):
@@ -592,7 +603,10 @@ def test_embeddings(
             vocab_size,
         )
 
-        lora_result = lora_embedding(torch.cat(inputs))
+        input_ids = torch.cat(inputs)
+        if batched_input:
+            input_ids = input_ids.unsqueeze(0)
+        lora_result = lora_embedding(input_ids).view(-1, 256)
         expected_result = embedding(torch.cat(inputs))
 
         rtol, atol = TOLERANCES[lora_result.dtype]
