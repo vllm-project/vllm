@@ -87,7 +87,6 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
 )
 from vllm.sequence import IntermediateTensors
 
@@ -584,7 +583,7 @@ class NemotronHModel(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
                 config.hidden_size,

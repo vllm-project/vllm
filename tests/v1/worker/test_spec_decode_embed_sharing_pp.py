@@ -44,8 +44,7 @@ def _embed(fill: float | None = None) -> nn.Embedding:
 
 
 @pytest.mark.parametrize("draft_embed", ["loaded", "unset"])
-def test_drafter_without_own_embedding_gets_the_targets(monkeypatch, draft_embed):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_drafter_without_own_embedding_gets_the_targets(draft_embed):
     target_embed = _embed()
     draft_inner = _inner(_embed() if draft_embed == "loaded" else None)
     if draft_embed == "unset":
@@ -57,8 +56,7 @@ def test_drafter_without_own_embedding_gets_the_targets(monkeypatch, draft_embed
     assert draft_inner.embed_tokens is target_embed
 
 
-def test_missing_target_embedding_raises_instead_of_running_on_garbage(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_missing_target_embedding_raises_instead_of_running_on_garbage():
     draft_inner = _inner(_embed())
     draft = SimpleNamespace(has_own_embed_tokens=False)
 
@@ -68,23 +66,12 @@ def test_missing_target_embedding_raises_instead_of_running_on_garbage(monkeypat
         )
 
 
-def test_drafter_with_distinct_weights_keeps_them(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
+def test_drafter_with_distinct_weights_keeps_them():
     draft_embed = _embed(fill=1.0)
     draft_inner = _inner(draft_embed)
     draft = SimpleNamespace(has_own_embed_tokens=True)
 
     eagle_utils.maybe_share_target_embed(draft, draft_inner, _inner(_embed(fill=2.0)))
-
-    assert draft_inner.embed_tokens is draft_embed
-
-
-def test_mtp_style_drafter_is_left_alone_under_pp(monkeypatch):
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
-    draft_embed = _embed()
-    draft_inner = _inner(draft_embed)
-
-    eagle_utils.maybe_share_target_embed(nn.Module(), draft_inner, _inner(_embed()))
 
     assert draft_inner.embed_tokens is draft_embed
 
@@ -178,7 +165,6 @@ def make_m3_draft(monkeypatch, m3_modules, m3_config):
         mtp, "fused_moe_make_expert_params_mapping", lambda *_, **kw: []
     )
     monkeypatch.setattr(mtp, "in_single_pp_stage", lambda: True)
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: True)
     return lambda: mtp.MiniMaxM3MTP(vllm_config=m3_config)
 
 
@@ -246,37 +232,6 @@ def test_m3_preserves_legacy_embedding_sharing(monkeypatch, m3_modules, make_m3_
     )
     # Not tracked, so the target's embedding is shared.
     assert draft.has_own_embed_tokens is False
-
-
-@pytest.mark.parametrize(
-    "rank,method,expected",
-    [
-        (0, "mtp", True),
-        (1, "mtp", False),
-        (2, "mtp", True),
-        (2, None, False),
-    ],
-)
-def test_m3_target_allocates_embedding_on_required_stage(
-    monkeypatch, m3_modules, m3_config, rank, method, expected
-):
-    _, model = m3_modules
-    pp = lambda: SimpleNamespace(
-        world_size=3, is_first_rank=rank == 0, is_last_rank=rank == 2
-    )
-    monkeypatch.setattr(model, "get_pp_group", pp)
-    monkeypatch.setattr("vllm.distributed.parallel_state.get_pp_group", pp)
-    monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_tp_group",
-        lambda: SimpleNamespace(world_size=1),
-    )
-    monkeypatch.setattr(model, "VocabParallelEmbedding", lambda *_, **kw: _embed())
-    monkeypatch.setattr(model, "make_layers", lambda *_, **kw: (0, 0, nn.ModuleList()))
-    monkeypatch.setattr(model, "MiniMAXGemmaRMSNorm", lambda *_, **kw: nn.Identity())
-    if method is None:
-        m3_config.speculative_config = None
-    target = model.MiniMaxM3Model(vllm_config=m3_config)
-    assert isinstance(target.embed_tokens, nn.Embedding) is expected
 
 
 @pytest.mark.parametrize("initial_embed", [False, True])
@@ -350,12 +305,8 @@ def test_nemotron_only_reports_loaded_mtp_weights(nemotron_draft, prefix):
     assert nemotron_draft.lm_head is None
 
 
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_nemotron_shares_target_embedding_and_refit(
-    monkeypatch, nemotron_draft, pp_size
-):
-    """PP must preserve the target's embedding identity through a refit."""
-    monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: pp_size > 1)
+def test_nemotron_shares_target_embedding_and_refit(nemotron_draft):
+    """Sharing must preserve the target's embedding identity through a refit."""
     target = _inner(_embed(fill=2.0))
     eagle_utils.maybe_share_target_embed(nemotron_draft, nemotron_draft.model, target)
     assert nemotron_draft.model.embed_tokens is target.embed_tokens

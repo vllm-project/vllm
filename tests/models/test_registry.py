@@ -157,15 +157,17 @@ def test_registry_supports_hc_sp(model_arch, supported):
     [
         # Its checkpoint has no MTP embedding, so under PP it needs the target's.
         ("DeepSeekV4MTPModel", True),
-        # Not an EAGLE-capable model, so it never declares the attribute.
-        ("OPTForCausalLM", False),
+        # Declares no ownership, so it always shares the target's.
+        ("DeepSeekMTPModel", True),
+        # Always uses its own.
+        ("Dots3NoteMTPModel", False),
     ],
 )
 def test_registry_may_use_target_embed(model_arch, may_use):
-    """A drafter opts in to sharing the target's input embedding; under PP the
-    last rank then keeps a copy of it for the drafter."""
-    if model_arch == "DeepSeekV4MTPModel" and not current_platform.is_cuda():
-        pytest.skip("Only the NVIDIA DeepSeek-V4 MTP opts in")
+    """A drafter shares the target's input embedding unless it always owns one;
+    under PP the last rank then keeps a copy of it for the drafter."""
+    if model_arch == "Dots3NoteMTPModel" and not current_platform.is_cuda():
+        pytest.skip("Dots3Note has only an NVIDIA implementation")
     model_info = ModelRegistry._try_inspect_model_cls(model_arch)
     assert model_info is not None
     assert model_info.may_use_target_embed is may_use

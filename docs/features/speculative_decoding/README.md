@@ -266,7 +266,7 @@ vllm serve <target-model> \
 
 ## Speculative Decoding with Pipeline Parallelism
 
-With pipeline parallelism (`pipeline_parallel_size > 1`), the draft model runs as a whole model on the last pipeline stage, as it would at `pipeline_parallel_size=1`. A custom `VLLM_PP_LAYER_PARTITION` applies only to the target model.
+With pipeline parallelism (`pipeline_parallel_size > 1`), the draft model runs as a whole model on the last pipeline stage, as it would at `pipeline_parallel_size=1`. A custom `VLLM_PP_LAYER_PARTITION` applies only to the target model. The last stage also holds the target's input embedding for draft models that share it, so a draft checkpoint without an input embedding of its own works as it does at `pipeline_parallel_size=1`.
 
 ## Lossless guarantees of Speculative Decoding
 

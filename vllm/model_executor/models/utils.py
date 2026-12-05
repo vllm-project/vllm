@@ -972,6 +972,37 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     return pp.world_size > 1 and pp.is_last_rank
 
 
+def build_target_embed_for_drafter(
+    model: nn.Module, vllm_config: VllmConfig, prefix: str = ""
+) -> None:
+    """Build the input embedding a model left out on this PP stage, if the
+    drafter on it may reuse it (see `spec_decode_needs_target_embed`).
+
+    Runs before weight loading, so the model's `load_weights` fills it.
+    """
+    if not spec_decode_needs_target_embed(vllm_config):
+        return
+    language_model = (
+        model.get_language_model() if hasattr(model, "get_language_model") else model
+    )
+    inner = getattr(language_model, "model", None)
+    missing = getattr(inner, "embed_tokens", None) or getattr(inner, "embedding", None)
+    if not isinstance(missing, PPMissingLayer):
+        return
+    path = next(name for name, module in model.named_modules() if module is missing)
+    parent, _, name = path.rpartition(".")
+    model_config = vllm_config.model_config
+    model.get_submodule(parent).register_module(
+        name,
+        VocabParallelEmbedding(
+            model_config.get_vocab_size(),
+            model_config.get_hidden_size(),
+            quant_config=vllm_config.quant_config,
+            prefix=maybe_prefix(prefix, path),
+        ),
+    )
+
+
 def make_layers(
     num_hidden_layers: int,
     layer_fn: LayerFn,

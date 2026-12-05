@@ -1076,7 +1076,7 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
+            may_use_target_embed=not getattr(model, "has_own_embed_tokens", False),
         )
 
 

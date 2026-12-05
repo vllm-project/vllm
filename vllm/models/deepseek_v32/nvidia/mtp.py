@@ -186,8 +186,6 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
             prefix=maybe_prefix(prefix, "embed_tokens"),
             tie_word_embeddings=getattr(config, "tie_word_embeddings", False),
         )
-        # A full on-rank table lets the eh_norm fusion fold in the embedding gather.
-        self.replicated_embed = has_full_vocab_on_rank(self.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
     def set_skip_topk(self, skip: bool):
@@ -219,9 +217,10 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         # With a replicated table, defer the embedding gather to fused_eh_norm
         # (folded into the enorm/hnorm/cat launch); otherwise gather it here.
+        # Check the table in use: it may be the target's.
         embed_table = None
         if inputs_embeds is None:
-            if self.replicated_embed:
+            if has_full_vocab_on_rank(self.embed_tokens):
                 embed_table = self.embed_tokens.weight
             else:
                 inputs_embeds = self.embed_tokens(input_ids)
