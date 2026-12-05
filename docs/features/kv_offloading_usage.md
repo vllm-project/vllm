@@ -638,6 +638,17 @@ offload, like eager offload, can serve a CPU hit up to the prompt's last
 `prefix_match_unit` boundary, even when that boundary is not a multiple of the
 scheduler block size.
 
+## Divergent local hybrid hits
+
+When an offloaded group holds prefix-cached Mamba state, the connector reports
+the divergent-hybrid-hit capability to the scheduler. A replay whose local
+attention prefix outlives its local recurrent state (evicted, or never written
+back) then keeps the deep attention hit whenever the tier still holds the
+resumed boundary's recurrent state — every tier backing the connector counts,
+including CPU and P2P secondary tiers — and resumes from that boundary instead
+of recomputing down to the shallower boundary every group agrees on. When no
+boundary is backed by the tier, scheduling is unchanged.
+
 ## Core dumps
 
 On Linux, `SimpleCPUOffloadConnector` and `OffloadingConnector` leave their CPU
