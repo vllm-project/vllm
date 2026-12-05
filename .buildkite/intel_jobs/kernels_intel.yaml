@@ -153,3 +153,34 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/kernels/mamba/test_ssu_dispatch.py'
+
+- label: ":intel: (B70) Qwen4 MoE XPU Kernel Tests"
+  key: qwen4-moe-xpu-kernel-tests
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/qwen4_exp/
+    - vllm/utils/torch_utils.py
+    - vllm/_aiter_ops.py
+    - tests/models/qwen4_exp/test_hc_ops_amd.py
+    - tests/models/qwen4_exp/test_hc_ops_xpu.py
+    - tests/models/qwen4_exp/test_ple.py
+    - tests/models/qwen4_exp/test_ple_xpu.py
+    - tests/models/qwen4_exp/test_qsa_reference.py
+    - tests/models/qwen4_exp/test_qsa_xpu.py
+    - tests/kernels/utils.py
+    - requirements/xpu.txt
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/qwen4_exp/test_hc_ops_xpu.py
+      tests/models/qwen4_exp/test_ple_xpu.py
+      tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
+      tests/models/qwen4_exp/test_qsa_xpu.py

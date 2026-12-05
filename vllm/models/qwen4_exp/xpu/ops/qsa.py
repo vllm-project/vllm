@@ -9,6 +9,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 
 from .qsa_indexer import (
     qsa_selected_tokens,
@@ -23,6 +24,27 @@ def _maybe_dequant(tile):
         return tile.to(tl.bfloat16)
     else:
         return tile
+
+
+@triton.jit
+def _nvfp4_dequant(packed, shift, scale_bytes):
+    """Decode E2M1 nibbles (bit 3 = sign) times their E4M3 block scale, in fp32.
+
+    Matches `ops/qsa_nvfp4._store_qat_row`: element 2j is the low nibble of
+    data byte j, 2j+1 the high nibble; magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}.
+    Every product is exact in bf16 (<= 5 significant bits).
+    """
+    code = (packed.to(tl.int32) >> shift) & 0xF
+    mag = code & 7
+    exponent = mag >> 1
+    mantissa = (mag & 1).to(tl.float32)
+    value = tl.where(
+        exponent == 0,
+        0.5 * mantissa,
+        (1.0 + 0.5 * mantissa) * tl.math.exp2((exponent - 1).to(tl.float32)),
+    )
+    value = tl.where((code & 8) != 0, -value, value)
+    return value * scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
 
 
 @triton.jit(
@@ -74,6 +96,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IS_NVFP4: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -150,25 +173,67 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        values = _maybe_dequant(values)
+        if IS_NVFP4:
+            # uint8 rows: HEAD_DIM // 2 packed E2M1 bytes, then HEAD_DIM // 16
+            # E4M3 scales; dequantized exactly to the BF16 query dtype.
+            k_rows = (
+                k_cache_ptr
+                + safe_page * stride_k_block
+                + page_offset * stride_k_token
+                + kv_head * stride_k_head
+            )
+            v_rows = (
+                v_cache_ptr
+                + safe_page * stride_v_block
+                + page_offset * stride_v_token
+                + kv_head * stride_v_head
+            )
+            keys = _nvfp4_dequant(
+                tl.load(
+                    k_rows[None, :] + (dim_offsets // 2)[:, None],
+                    mask=valid[None, :],
+                    other=0,
+                ),
+                ((dim_offsets % 2) * 4)[:, None],
+                tl.load(
+                    k_rows[None, :] + HEAD_DIM // 2 + (dim_offsets // 16)[:, None],
+                    mask=valid[None, :],
+                    other=0,
+                ),
+            ).to(query.dtype)
+            values = _nvfp4_dequant(
+                tl.load(
+                    v_rows[:, None] + (dim_offsets // 2)[None, :],
+                    mask=valid[:, None],
+                    other=0,
+                ),
+                ((dim_offsets % 2) * 4)[None, :],
+                tl.load(
+                    v_rows[:, None] + HEAD_DIM // 2 + (dim_offsets // 16)[None, :],
+                    mask=valid[:, None],
+                    other=0,
+                ),
+            ).to(query.dtype)
+        else:
+            keys = tl.load(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                mask=valid[None, :],
+                other=0.0,
+            )
+            values = tl.load(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            values = _maybe_dequant(values)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
@@ -493,41 +558,58 @@ def _compress_qsa_groups_kernel(
     )
 
 
+# Arc Pro B60 launch config, fixed (no runtime autotuning). BLOCK_N 16 was
+# fastest in a BLOCK_N {16, 32, 64} x num_warps sweep at Qwen4-35B-A3B shapes;
+# it keeps the work per split of the split policy below, and num_warps depends
+# on the cache dtype.
+_XPU_BLOCK_N = 16
+_XPU_NUM_WARPS = {"bf16": 2, "fp8": 4, "nvfp4": 4}
+
+
+def _cache_kind(cache_dtype: torch.dtype) -> str:
+    if cache_dtype == torch.uint8:
+        return "nvfp4"
+    if cache_dtype == torch.float8_e4m3fn:
+        return "fp8"
+    return "bf16"
+
+
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
     use_prefill_config: bool,
     num_columns: int,
+    cache_kind: str = "bf16",
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
     Keyed on base_programs = num_rows * num_kv_heads. The bp > 2048 region splits
     on use_prefill_config (capture-stable: at FULL-graph capture max_query_len is
-    the uniform decode/verify length).
+    the uniform decode/verify length). `target_splits` is set for the listed
+    `block_n`; the B60 tile scales it by `block_n / _XPU_BLOCK_N`.
     """
     base_programs = num_rows * num_kv_heads
     if base_programs > 2048:
-        BLOCK_N, target_splits, num_warps = (
-            (32, 1, 1) if use_prefill_config else (64, 1, 2)
-        )
+        block_n, target_splits = (32, 1) if use_prefill_config else (64, 1)
     elif base_programs <= 24:
-        BLOCK_N, target_splits, num_warps = 32, 64, 4
+        block_n, target_splits = 32, 64
     elif base_programs <= 32:
-        BLOCK_N, target_splits, num_warps = 32, 16, 1
+        block_n, target_splits = 32, 16
     elif base_programs <= 64:
-        BLOCK_N, target_splits, num_warps = 32, 8, 1
+        block_n, target_splits = 32, 8
     elif base_programs <= 128:
-        BLOCK_N, target_splits, num_warps = 32, 4, 1
+        block_n, target_splits = 32, 4
     elif base_programs <= 256:
-        BLOCK_N, target_splits, num_warps = 32, 8, 1
+        block_n, target_splits = 32, 8
     elif base_programs <= 512:
-        BLOCK_N, target_splits, num_warps = 64, 4, 2
+        block_n, target_splits = 64, 4
     else:
-        BLOCK_N, target_splits, num_warps = 64, 1, 2
-    num_tiles = triton.cdiv(num_columns, BLOCK_N)
+        block_n, target_splits = 64, 1
+    target_splits = max(1, target_splits * block_n // _XPU_BLOCK_N)
+    num_tiles = triton.cdiv(num_columns, _XPU_BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
-    return BLOCK_N, num_warps, num_tiles, num_splits
+    return _XPU_BLOCK_N, _XPU_NUM_WARPS[cache_kind], num_tiles, num_splits
 
 
 def qsa_sparse_paged_attention(
@@ -547,10 +629,13 @@ def qsa_sparse_paged_attention(
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+    """Run sparse GQA directly over paged BF16, FP8-e4m3 or NVFP4 K/V caches.
 
     Q and K/V have matching BF16 or FP8-e4m3 dtypes. V is converted to BF16
-    for the PV dot.
+    for the PV dot. An NVFP4 cache is uint8 with
+    `nvfp4_kv_cache_full_dim(head_dim)` bytes per row (packed E2M1 data, then
+    one E4M3 scale per 16 values, written by `qsa_nvfp4.qsa_store_nvfp4_cache`);
+    it takes BF16 Q and no per-tensor scales.
     k_scale/v_scale are the layer's per-tensor dequant scales
     as host floats (e.g. layer._k_scale_float/_v_scale_float): k_scale is
     pre-multiplied into the softmax scale and v_scale becomes the kernel's
@@ -586,22 +671,28 @@ def qsa_sparse_paged_attention(
         assert q.device == positions.device and positions.stride(0) == 1
     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
         raise ValueError("QSA valid counts must be one int32 count per query")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+    is_nvfp4 = k_cache.dtype == torch.uint8
+    cache_dim = nvfp4_kv_cache_full_dim(q.shape[2]) if is_nvfp4 else q.shape[2]
+    if k_cache.shape[3] != cache_dim or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
-    assert q.dtype == k_cache.dtype
-    assert q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
-    is_fp8 = k_cache.dtype != torch.bfloat16
-    if is_fp8:
-        assert k_cache.dtype == torch.float8_e4m3fn
+    is_fp8 = k_cache.dtype == torch.float8_e4m3fn
+    if is_nvfp4:
+        assert q.dtype == torch.bfloat16
+        assert k_scale is None and v_scale is None
+        softmax_scale = head_dim**-0.5
+        output_scale = 1.0
+    elif is_fp8:
+        assert q.dtype == k_cache.dtype
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
         # and pass V's dequant scale as the kernel's output scale.
         softmax_scale = (head_dim**-0.5) * float(k_scale)
         output_scale = float(v_scale)
     else:
+        assert q.dtype == k_cache.dtype == torch.bfloat16
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert indices.dtype == block_table.dtype == torch.int32
@@ -672,8 +763,13 @@ def _qsa_sparse_paged_splitk(
         positions_or_counts = valid_counts
         block_topk = 0
         selection_width = indices.shape[1]
+    is_nvfp4 = k_cache.dtype == torch.uint8
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width
+        q.shape[0],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        _cache_kind(k_cache.dtype),
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -742,6 +838,7 @@ def _qsa_sparse_paged_splitk(
         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
         if physical_indices
         else 0,
+        IS_NVFP4=is_nvfp4,
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
@@ -786,13 +883,16 @@ def warmup_qsa_sparse_paged_attention(
     cache_dtype = (
         torch.float8_e4m3fn if kv_cache.dtype == torch.uint8 else key_cache.dtype
     )
+    cache_kind = _cache_kind(cache_dtype)
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
     # Every config the dispatch can pick for this group size.
     profiles = {
-        _select_config(num_rows, num_kv_heads, use_prefill_config, selection_width)
+        _select_config(
+            num_rows, num_kv_heads, use_prefill_config, selection_width, cache_kind
+        )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
     }
