@@ -66,6 +66,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseResidentManager,
     HiSparseSourceManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import SparseKVOffloadCommand, SparseKVPageTransfer
@@ -2628,6 +2629,70 @@ def test_extend_cached_prefix():
     assert manager.extend_cached_prefix(req, 48) == 64
     req_64 = make_request("req_64", prompt[:64], block_size, sha256)
     assert manager.extend_cached_prefix(req_64, 0) == 48
+
+
+def test_sink_draft_group_does_not_block_target_prefix_hits():
+    """A DSpark draft group with a pinned sink is not prefix cacheable. The
+    target group must still hit on a repeated prefix, and the draft group
+    gets no cached blocks."""
+    block_size = 16
+    window_blocks = 2
+    config = KVCacheConfig(
+        num_blocks=24,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["target"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["draft"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager.config(
+                    sliding_window=window_blocks * block_size,
+                    sink_len=block_size,
+                ),
+            ),
+        ],
+    )
+    target_group, draft_group = config.kv_cache_groups
+    assert target_group.prefix_cacheable
+    assert not draft_group.prefix_cacheable
+
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    hash_fn = sha256
+    # Five full blocks, so the window has moved past the sink block.
+    common = [i for i in range(5) for _ in range(block_size)]
+
+    req0 = make_request("0", common + [9] * 7, block_size, hash_fn)
+    computed, num_computed, _ = manager.get_computed_blocks(req0)
+    assert num_computed == 0
+    assert manager.allocate_slots(req0, 87, 0, computed) is not None
+    manager.free(req0)
+
+    req1 = make_request("1", common + [8] * 5, block_size, hash_fn)
+    computed, num_computed, _ = manager.get_computed_blocks(req1)
+    target_hit, draft_hit = computed.blocks
+    assert num_computed == 5 * block_size
+    assert len(target_hit) == 5
+    assert all(b != manager.block_pool.null_block for b in target_hit)
+    # The draft group takes no cached blocks. It is rebuilt for the new request.
+    assert all(b == manager.block_pool.null_block for b in draft_hit)
 
 
 def test_prefill_hybrid_model():

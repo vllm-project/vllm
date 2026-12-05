@@ -126,6 +126,7 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
+    "dspark_draft_window",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -695,6 +696,18 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_draft_window: int | None = Field(default=None, ge=0)
+    """For Qwen3 DSpark drafting on an attention backend that gathers a KV sink
+    plus a recent window, the number of recent tokens the draft attends to. The
+    draft also keeps one whole KV page at the start of the sequence as a sink
+    (the draft's KV block: 784 tokens for Qwen3.8-27B beside an UltraQuant
+    target). When unset it is 2048 for an UltraQuant target, whose draft uses
+    such a backend by default, and the draft is not windowed otherwise. 0
+    turns the window off: the draft attends to the full context, its KV cache
+    grows linearly with the sequence, and beside an UltraQuant target that
+    takes pool blocks from the target. Target verification always sees the
+    full context."""
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -756,6 +769,7 @@ class SpeculativeConfig:
             "enable_adaptive_verification",
             "draft_sample_method",
             "dspark_draft_topk",
+            "dspark_draft_window",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
