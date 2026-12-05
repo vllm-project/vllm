@@ -2542,6 +2542,10 @@ class EngineArgs:
                 # Infer hybrid LB mode.
                 self.data_parallel_hybrid_lb = True
 
+            if data_parallel_size_local == self.data_parallel_size:
+                # Disable hybrid LB mode if set for a single node
+                self.data_parallel_hybrid_lb = False
+
             if self.data_parallel_hybrid_lb and data_parallel_size_local == 1:
                 # Use full external lb if we have local_size of 1.
                 logger.warning(
@@ -2550,10 +2554,6 @@ class EngineArgs:
                     "data_parallel_external_lb."
                 )
                 data_parallel_external_lb = True
-                self.data_parallel_hybrid_lb = False
-
-            if data_parallel_size_local == self.data_parallel_size:
-                # Disable hybrid LB mode if set for a single node
                 self.data_parallel_hybrid_lb = False
 
             self.data_parallel_rank = (
