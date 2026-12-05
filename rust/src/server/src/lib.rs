@@ -56,9 +56,10 @@ use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
-use vllm_chat::{ChatLlm, LoadModelBackendsOptions, ModelRegistry, load_model_backends};
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
 pub use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 pub use vllm_llm::AdmissionLimits;
@@ -335,10 +336,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Serve the `Llm` that `llm` describes, configured by `config`.
-    pub fn new(config: ServerConfig, llm: LlmSource) -> Self {
-        let mut registry = ModelRegistry::new();
-        registry.register(vllm_chat::register_builtin_models);
+    /// Serve the `Llm` that `llm` describes, configured by `config`, with the
+    /// model families in `registry`.
+    pub fn new(config: ServerConfig, llm: LlmSource, registry: ModelRegistry) -> Self {
         Self {
             config,
             llm,

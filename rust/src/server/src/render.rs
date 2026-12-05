@@ -252,11 +252,13 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     }))
 }
 
-/// Run the text-only preprocessing server without starting or connecting
-/// to an inference engine.
-pub async fn serve_render(config: RenderConfig, shutdown: CancellationToken) -> Result<()> {
-    let mut registry = ModelRegistry::new();
-    registry.register(vllm_chat::register_builtin_models);
+/// Run the text-only preprocessing server, with the model families in
+/// `registry`, without starting or connecting to an inference engine.
+pub async fn serve_render(
+    config: RenderConfig,
+    registry: ModelRegistry,
+    shutdown: CancellationToken,
+) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
     let tls_config = config
         .tls
@@ -447,6 +449,7 @@ mod tests {
                 reasoning_parser: ParserSelection::Explicit("typo".to_string()),
                 ..render_config("test-model")
             },
+            crate::builtin_registry(),
             shutdown,
         )
         .await

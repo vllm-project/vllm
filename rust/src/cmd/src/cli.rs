@@ -1030,9 +1030,14 @@ pub struct FrontendConfig {
 }
 
 impl FrontendConfig {
-    /// Build the server that serves this engine-core engine.
-    pub fn into_server(self) -> Server {
-        Server::new(self.server, LlmSource::EngineCore(self.engine_core))
+    /// Build the server that serves this engine-core engine with the model
+    /// families in `registry`.
+    pub fn into_server(self, registry: ModelRegistry) -> Server {
+        Server::new(
+            self.server,
+            LlmSource::EngineCore(self.engine_core),
+            registry,
+        )
     }
 }
 

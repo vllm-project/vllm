@@ -162,21 +162,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// The model families `vllm-rs` serves.
+fn model_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    // TODO: assemble the families here once they move out of `vllm-chat`.
+    registry.register(vllm_chat::register_builtin_models);
+    registry
+}
+
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Frontend(args) => args.into_config().into_server().serve(shutdown_signal()).await,
+        Command::Frontend(args) => {
+            args.into_config().into_server(model_registry()).serve(shutdown_signal()).await
+        }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
             vllm_bench::run(bench_args).await
         }
         Command::Serve(args) => {
             args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
+            let registry = model_registry();
             let server_config = args.to_server_config();
             if let Some(url) = &args.remote_generation_url {
                 // Generation runs on a remote gRPC endpoint: no Python engine to
                 // launch and no engine-core handshake, so serve over a `GrpcLlm`.
                 let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
-                return Server::new(server_config, LlmSource::Provided(Box::new(llm)))
+                return Server::new(server_config, LlmSource::Provided(Box::new(llm)), registry)
                     .serve(shutdown_signal())
                     .await;
             }
@@ -196,9 +207,13 @@ async fn async_main(cli: Cli) -> Result<()> {
                     "running Rust frontend without a managed local Python engine"
                 );
                 let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
-                return Server::new(server_config, LlmSource::EngineCore(engine_core_config))
-                    .serve(shutdown_signal())
-                    .await;
+                return Server::new(
+                    server_config,
+                    LlmSource::EngineCore(engine_core_config),
+                    registry,
+                )
+                .serve(shutdown_signal())
+                .await;
             }
 
             let shutdown_timeout = args.runtime.shutdown_timeout();
@@ -209,8 +224,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 && topology.frontend_engine_start_index() != 0)
                 .then(frontend_ipc_handshake_address);
             let mm_cache_config = args.runtime.mm_shm_cache_config(&topology);
-            let mut registry = ModelRegistry::new();
-            registry.register(vllm_chat::register_builtin_models);
             let engine_config = args.to_managed_engine_config(
                 handshake_port,
                 &topology,
@@ -244,11 +257,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                 let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let result =
-                        Server::new(server_config, LlmSource::EngineCore(engine_core_config))
-                            .with_mm_processor_cache(mm_cache)
-                            .serve(shutdown)
-                            .await;
+                    let result = Server::new(
+                        server_config,
+                        LlmSource::EngineCore(engine_core_config),
+                        registry,
+                    )
+                    .with_mm_processor_cache(mm_cache)
+                    .serve(shutdown)
+                    .await;
                     if result.is_ok() {
                         info!("OpenAI server shut down gracefully");
                     }
@@ -308,7 +324,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
         }
         Command::Render(args) => {
-            vllm_server::serve_render(args.into_config(), shutdown_signal()).await
+            vllm_server::serve_render(args.into_config(), model_registry(), shutdown_signal()).await
         }
     }
 }
