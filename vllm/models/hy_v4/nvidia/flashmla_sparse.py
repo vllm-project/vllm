@@ -60,6 +60,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
     # ShardQ computes every head for each rank's token slice.
     supports_shardq: ClassVar[bool] = True
+    supports_dcp_shardq: ClassVar[bool] = False
 
     def __init__(
         self,
