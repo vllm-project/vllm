@@ -14,7 +14,7 @@ import torch
 from PIL import Image
 
 from vllm import PoolingParams
-from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config import ECTransferConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
@@ -26,6 +26,8 @@ from vllm.multimodal.cache import (
     ShmObjectStoreSenderCache,
     engine_receiver_cache_from_config,
     processor_cache_from_config,
+    processor_only_cache_from_config,
+    worker_receiver_cache_from_config,
 )
 from vllm.multimodal.cache.base import (
     MultiModalCache,
@@ -1252,6 +1254,114 @@ def mm_cache_renderer():
         yield renderer, prompt
     finally:
         renderer.shutdown()
+
+
+@pytest.fixture
+def metadata_cache_renderer():
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model="Qwen/Qwen3-VL-2B-Instruct",
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 4},
+            mm_processor_cache_type="metadata_only",
+            mm_processor_cache_gb=2048 / GiB_bytes,
+        ),
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECCPUConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 16 * MiB_bytes},
+        ),
+    )
+    assert processor_only_cache_from_config(config) is None
+    assert engine_receiver_cache_from_config(config) is None
+    assert worker_receiver_cache_from_config(config, None) is None
+    renderer = renderer_from_config(config)
+
+    def render(images, uuids, *, skip_mm_cache=False):
+        prompt = {
+            "prompt": (
+                "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
+                + "Describe."
+            ),
+            "multi_modal_data": {"image": images},
+            "multi_modal_uuids": {"image": uuids},
+        }
+        return renderer.render_cmpl([prompt], skip_mm_cache=skip_mm_cache)[0]
+
+    try:
+        yield render
+    finally:
+        renderer.shutdown()
+
+
+def test_metadata_cache_reuses_image_geometry_in_current_slot_order(
+    metadata_cache_renderer,
+):
+    render = metadata_cache_renderer
+    first = Image.new("RGB", (64, 96), "red")
+    second = Image.new("RGB", (96, 64), "blue")
+    third = Image.new("RGB", (96, 96), "green")
+    primed = render([first, second], ["first", "second"])
+    assert all("pixel_values" in item for item in primed["mm_kwargs"]["image"])
+
+    images = [second, third, first, second]
+    uuids = ["second", "third", "first", "second"]
+    reference = render(images, uuids, skip_mm_cache=True)
+    warm = render([None, third, None, None], uuids)
+
+    assert warm["mm_metadata_only"] == {"image": {0, 2, 3}}
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert warm[key] == reference[key]
+    for index, (item, ref) in enumerate(
+        zip(warm["mm_kwargs"]["image"], reference["mm_kwargs"]["image"], strict=True)
+    ):
+        if index == 1:
+            assert item == ref
+        else:
+            assert set(item) == {"image_grid_thw"}
+            assert item["image_grid_thw"] == ref["image_grid_thw"]
+    grid = primed["mm_kwargs"]["image"][1]["image_grid_thw"].data
+    cached = warm["mm_kwargs"]["image"][0]["image_grid_thw"].data
+    assert cached.data_ptr() != grid.data_ptr()
+    # The fresh slot evicted "first" before the request reached its cached slot.
+    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+        render([None], ["first"])
+
+
+def test_metadata_cache_resend_supplies_pixels_to_duplicate_slots(
+    metadata_cache_renderer,
+):
+    render = metadata_cache_renderer
+    image = Image.new("RGB", (64, 64))
+    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+        render([None], ["first"])
+
+    resend = render([None, image], ["first", "first"])
+    assert "mm_metadata_only" not in resend
+    first, second = resend["mm_kwargs"]["image"]
+    assert first is second
+    assert "pixel_values" in first
+    assert "pixel_values" in render([image], ["first"])["mm_kwargs"]["image"][0]
+
+
+@pytest.mark.parametrize(
+    ("size", "uuid"),
+    [
+        pytest.param((1024, 1024), "large", id="prompt-updates"),
+        pytest.param((64, 64), "x" * 4096, id="uuid"),
+    ],
+)
+def test_metadata_cache_budget_bounds_retained_entries(
+    metadata_cache_renderer,
+    size,
+    uuid,
+):
+    render = metadata_cache_renderer
+    image = Image.new("RGB", size)
+    first = render([image], [uuid])
+    assert "pixel_values" in first["mm_kwargs"]["image"][0]
+    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+        render([None], [uuid])
 
 
 @pytest.mark.asyncio

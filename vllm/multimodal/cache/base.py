@@ -4,6 +4,7 @@ import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar
 
 import torch
@@ -332,8 +333,7 @@ class BaseMultiModalProcessorCache(
     def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
         """Return a locally stored payload without updating eviction order.
 
-        Metadata-only and shared-memory sender caches do not retain a local
-        payload, so they return `None`.
+        Mirrored LRU and shared-memory sender caches return `None`.
         """
         return None
 
@@ -394,14 +394,17 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
       tensor data and metadata) into the cache, and return the input.
     """
 
+    @staticmethod
+    def _get_item_size(item: MultiModalProcessorCacheItem) -> int:
+        return MultiModalCache.get_item_size(item)
+
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__()
 
         mm_config = model_config.get_multimodal_config()
 
-        self._cache = MultiModalCache.get_lru_cache(
-            mm_config.mm_processor_cache_gb,
-            MultiModalProcessorCacheItem,
+        self._cache = LRUCache[str, MultiModalProcessorCacheItem](
+            GiB_bytes * mm_config.mm_processor_cache_gb, self._get_item_size
         )
 
     @override
@@ -439,6 +442,91 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
     @override
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
         return self._cache.stat(delta=delta)
+
+
+class _MetadataCacheItem(MultiModalProcessorCacheItem):
+    def __init__(
+        self,
+        item: MultiModalKwargsItem,
+        prompt_updates: Sequence["ResolvedPromptUpdate"],
+        mm_hash: str,
+    ) -> None:
+        super().__init__(item, prompt_updates)
+        self.key_nbytes = sys.getsizeof(mm_hash)
+
+
+class MultiModalProcessorMetadataCache(MultiModalProcessorOnlyCache):
+    """Retain image placeholder metadata and keep pixels request-local."""
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        from vllm.distributed.ec_transfer.ec_connector.utils import (
+            PlaceholderMetadataResolver,
+        )
+
+        super().__init__(model_config)
+        self._image_fields = PlaceholderMetadataResolver(model_config).fields_for(
+            "image"
+        )
+
+    @staticmethod
+    @override
+    def _get_item_size(item: MultiModalProcessorCacheItem) -> int:
+        assert isinstance(item, _MetadataCacheItem)
+        prompt_bytes = sys.getsizeof(item.prompt_updates) + sum(
+            sys.getsizeof(update)
+            + sys.getsizeof(update.target)
+            + sys.getsizeof(update.content)
+            + sys.getsizeof(update.content.full)
+            for update in item.prompt_updates
+        )
+        return MultiModalCache.get_item_size(item) + prompt_bytes + item.key_nbytes
+
+    def is_metadata_only(self, item: MultiModalKwargsItem | None) -> bool:
+        return bool(self._image_fields) and (
+            item is not None and item.keys() == self._image_fields
+        )
+
+    @override
+    def get_and_update_item(
+        self,
+        mm_item: MultiModalProcessorCacheInItem,
+        mm_hash: str,
+    ) -> MultiModalProcessorCacheOutItem:
+        assert mm_item is not None, f"Expected a local item for {mm_hash=}"
+        item, prompt_updates = mm_item
+        cached_item = self._cache.get(mm_hash)
+
+        if (
+            cached_item is None
+            and prompt_updates
+            and prompt_updates[0].modality == "image"
+            and self._image_fields
+            and self._image_fields < item.keys()
+        ):
+            # Own the metadata storage so a view cannot keep pixels alive.
+            metadata = MultiModalKwargsItem(
+                {
+                    key: replace(
+                        item[key],
+                        data=json_map_leaves(
+                            lambda value: (
+                                value.clone()
+                                if isinstance(value, torch.Tensor)
+                                else value
+                            ),
+                            item[key].data,
+                        ),
+                    )
+                    for key in self._image_fields
+                }
+            )
+            self.cache_if_fits(
+                self._cache,
+                mm_hash,
+                _MetadataCacheItem(metadata, prompt_updates, mm_hash),
+            )
+
+        return mm_item
 
 
 class BaseMultiModalReceiverCache(

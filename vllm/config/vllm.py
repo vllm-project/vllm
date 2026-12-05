@@ -3204,6 +3204,19 @@ class VllmConfig:
 
         ec_config = self.ec_transfer_config
         kv_config = self.kv_transfer_config
+        if mm_config.use_metadata_only_cache and (
+            ec_config is None
+            or ec_config.ec_connector != "ECCPUConnector"
+            or ec_config.ec_role != "ec_both"
+            or mm_config.language_model_only
+            or model_config.is_encoder_decoder
+            or model_config.runner_type != "generate"
+        ):
+            raise ValueError(
+                "The metadata_only multimodal processor cache requires a "
+                "decoder-only multimodal generation model and ECCPUConnector "
+                "with ec_role='ec_both'."
+            )
         is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
         is_kv_consumer = kv_config is not None and kv_config.is_kv_consumer
         # Derived, so overwrite unconditionally rather than honouring a value

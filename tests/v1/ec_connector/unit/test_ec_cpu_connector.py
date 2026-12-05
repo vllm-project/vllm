@@ -6,12 +6,13 @@ Verifies:
 - Accuracy: outputs from EC CPU cache match fresh encoder computation.
 - Latency: loading from EC CPU cache is faster than a cold encoder run.
 
-Requires a CUDA or XPU GPU and the Qwen2-VL-2B-Instruct model.
+Requires a CUDA or XPU GPU and Qwen VL model weights.
 """
 
 import time
 
 import pytest
+from PIL import Image
 from tqdm import tqdm
 
 from vllm import LLM, SamplingParams
@@ -159,3 +160,99 @@ def test_ec_cpu_offloading() -> None:
         _accuracy_test(llm)
     finally:
         del llm
+
+
+def _cached_encoder_keys(worker):
+    return tuple(worker.model_runner.encoder_cache.encoder_outputs)
+
+
+def _count_encoder_calls(llm: LLM) -> int:
+    return sum(
+        stats["num_encoder_calls"]
+        for worker_stats in llm.collective_rpc("get_encoder_timing_stats")
+        for stats in worker_stats.values()
+    )
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires an accelerator (CUDA, ROCm or XPU)",
+)
+def test_uuid_only_image_survives_gpu_embedding_eviction(vllm_runner) -> None:
+    image = Image.new("RGB", (512, 512), "red")
+    prompt = {
+        "prompt": (
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            + " Here is an image." * 32
+            + " What color is it?"
+        ),
+        "multi_modal_data": {"image": [image]},
+        "multi_modal_uuids": {"image": ["red"]},
+    }
+    uuid_only = {**prompt, "multi_modal_data": {"image": [None]}}
+    params = SamplingParams(temperature=0, max_tokens=1)
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 64 << 20},
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-VL-2B-Instruct",
+        enforce_eager=True,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=True,
+        enable_mm_processor_stats=True,
+        max_num_batched_tokens=1024,
+        encoder_cache_size=256,
+        limit_mm_per_prompt={
+            "image": {"count": 1, "width": 512, "height": 512},
+            "video": 0,
+        },
+        mm_processor_cache_type="metadata_only",
+        mm_processor_cache_gb=0.01,
+        ec_transfer_config=ec_config,
+    ) as runner:
+        llm = runner.model
+        (fresh,) = llm.generate(prompt, params, use_tqdm=False)
+        assert fresh.outputs[0].token_ids
+        assert _count_encoder_calls(llm) == 1
+        ((red_key,),) = llm.collective_rpc(_cached_encoder_keys)
+
+        for color in ("blue", "green", "yellow", "purple"):
+            other = {
+                **prompt,
+                "multi_modal_data": {"image": [Image.new("RGB", image.size, color)]},
+                "multi_modal_uuids": {"image": [color]},
+            }
+            llm.generate(other, params, use_tqdm=False)
+            assert _count_encoder_calls(llm) == 1
+            (gpu_keys,) = llm.collective_rpc(_cached_encoder_keys)
+            if red_key not in gpu_keys:
+                break
+
+        assert red_key not in gpu_keys
+        assert llm.reset_prefix_cache()
+
+        (cpu_hit,) = llm.generate(uuid_only, params, use_tqdm=False)
+        assert cpu_hit.prompt_token_ids == fresh.prompt_token_ids
+        assert cpu_hit.outputs[0].token_ids == fresh.outputs[0].token_ids
+        assert _count_encoder_calls(llm) == 0
+        (gpu_keys,) = llm.collective_rpc(_cached_encoder_keys)
+        assert red_key in gpu_keys
+
+        llm.reset_encoder_cache()
+        (prefix_hit,) = llm.generate(uuid_only, params, use_tqdm=False)
+        assert prefix_hit.num_cached_tokens
+        assert prefix_hit.outputs[0].token_ids == fresh.outputs[0].token_ids
+        assert _count_encoder_calls(llm) == 0
+        assert llm.collective_rpc(_cached_encoder_keys) == [()]
+
+        assert llm.reset_prefix_cache()
+        (miss,) = llm.generate(uuid_only, params, use_tqdm=False)
+        assert miss.outputs[0].finish_reason == "error"
+        assert not miss.outputs[0].token_ids
+        assert _count_encoder_calls(llm) == 0
+
+        (resend,) = llm.generate(prompt, params, use_tqdm=False)
+        assert resend.outputs[0].token_ids == fresh.outputs[0].token_ids
+        assert _count_encoder_calls(llm) == 1

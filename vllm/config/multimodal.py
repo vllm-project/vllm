@@ -313,7 +313,7 @@ class MultiModalDummyOptions(dict[str, BaseDummyOptions]):
 
 
 MMEncoderTPMode = Literal["weights", "data"]
-MMCacheType = Literal["shm", "lru"]
+MMCacheType = Literal["shm", "lru", "metadata_only"]
 VideoPruningMethod = Literal["evs", "vidcom2"]
 MMTensorIPC = Literal["direct_rpc", "torch_shm"]
 MMHasherAlgorithm = Literal["blake3", "sha256", "sha512"]
@@ -389,9 +389,10 @@ class MultiModalConfig:
     """The size (in GiB) of the multi-modal processor cache, which is used to
     avoid re-processing past multi-modal inputs.
 
-    This cache is duplicated for each API process and engine core process,
-    resulting in a total memory usage of
-    `mm_processor_cache_gb * (api_server_count + data_parallel_size)`.
+    With `metadata_only`, the budget applies to cache keys, placeholder
+    metadata, and prompt updates in each renderer. The other modes duplicate
+    the cache for each API process and engine core process, resulting in a
+    total size of `mm_processor_cache_gb * (api_server_count + data_parallel_size)`.
 
     A single processed item larger than this budget is served uncached
     (with a warning) instead of failing. Raise this value to cache such items.
@@ -399,7 +400,9 @@ class MultiModalConfig:
     Set to `0` to disable this cache completely (not recommended)."""
     mm_processor_cache_type: MMCacheType = "lru"
     """Type of cache to use for the multi-modal preprocessor/mapper. If `shm`,
-    use shared memory FIFO cache. If `lru`, use mirrored LRU cache."""
+    use a shared memory FIFO cache. If `lru`, use a mirrored LRU cache. If
+    `metadata_only`, retain image placeholder metadata in the renderer so
+    UUID-only requests can reuse cached vision embeddings or prefix KV."""
     mm_hasher_algorithm: MMHasherAlgorithm = "blake3"
     """Hash algorithm to use for multi-modal input caching. Use `"sha256"` or
     `"sha512"` for FIPS-compliant deployments."""
@@ -581,6 +584,13 @@ class MultiModalConfig:
                     f"Parent directory for FP8 scale save path not found: {save_parent}"
                 )
         return self
+
+    @property
+    def use_metadata_only_cache(self) -> bool:
+        return (
+            self.mm_processor_cache_type == "metadata_only"
+            and self.mm_processor_cache_gb > 0
+        )
 
     @staticmethod
     def fold_mm_processor_device(

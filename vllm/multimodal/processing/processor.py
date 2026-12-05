@@ -33,6 +33,7 @@ from vllm.inputs import (
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
+from ..cache.base import MultiModalProcessorMetadataCache
 from ..hasher import MultiModalHasher
 from ..inputs import (
     MultiModalFieldConfig,
@@ -1418,9 +1419,31 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_data_items: MultiModalDataItems,
         mm_hashes: MultiModalHashes,
     ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
-        mm_is_cached = {
-            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
-        }
+        if isinstance(cache, MultiModalProcessorMetadataCache):
+            mm_is_cached = {
+                modality: [False] * len(hashes)
+                for modality, hashes in mm_hashes.items()
+            }
+            if "image" in mm_hashes:
+                image_items = mm_data_items["image"]
+                image_hashes = mm_hashes["image"]
+                supplied = {
+                    key
+                    for idx, key in enumerate(image_hashes)
+                    if image_items[idx] is not None
+                }
+                # Prefer a supplied image to its cached descriptor, including
+                # for UUID-only slots sharing an image with a resend.
+                mm_is_cached["image"] = [
+                    image_items[idx] is None
+                    and (key in supplied or cache.is_cached_item(key))
+                    for idx, key in enumerate(image_hashes)
+                ]
+        else:
+            mm_is_cached = {
+                modality: cache.is_cached(hashes)
+                for modality, hashes in mm_hashes.items()
+            }
 
         mm_missing_idxs = {
             modality: [
@@ -1683,6 +1706,20 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for hashes in mm_hashes.values()
             for item_hash in hashes
         }
+        if isinstance(cache, MultiModalProcessorMetadataCache):
+            supplied_image_hashes = (
+                key
+                for key, is_cached in zip(
+                    mm_hashes.get("image", ()), mm_is_cached.get("image", ())
+                )
+                if not is_cached
+            )
+            for key, supplied_item, updates in zip(
+                supplied_image_hashes,
+                mm_missing_kwargs.get("image", ()),
+                mm_missing_prompt_updates.get("image", ()),
+            ):
+                cached_items[key] = supplied_item, updates
 
         # Need to touch all mm hashes before update to avoid hash in updated
         # list evict during update
@@ -2124,12 +2161,21 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for modality, placeholders in mm_placeholders.items()
         }
 
-        return mm_input(
+        output = mm_input(
             prompt_token_ids=prompt_ids,
             mm_kwargs=mm_res.kwargs,
             mm_hashes=mm_res.hashes,
             mm_placeholders=mm_placeholder_ranges,
         )
+        if isinstance(inputs.cache, MultiModalProcessorMetadataCache):
+            metadata_only = {
+                idx
+                for idx, item in enumerate(mm_res.kwargs.get("image", ()))
+                if inputs.cache.is_metadata_only(item)
+            }
+            if metadata_only:
+                output["mm_metadata_only"] = {"image": metadata_only}
+        return output
 
 
 class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):

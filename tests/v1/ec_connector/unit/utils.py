@@ -74,6 +74,7 @@ def create_ec_vllm_config(
 
     model_config = Mock(spec=ModelConfig)
     model_config.dtype = dtype
+    model_config.multimodal_config = None
     model_config.get_inputs_embeds_size.return_value = _EMBED_WIDTH
 
     vllm_config = Mock(spec=VllmConfig)

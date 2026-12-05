@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Total remote wait budget per request item, including all retries.
+# Total admission wait budget per request item, including all retries.
 _ADMIT_DEFER_TIMEOUT_S = 60.0
 
 
@@ -59,6 +59,26 @@ class ECCPUScheduler:
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
+
+        self._ec_config = ec_config
+        # Extra config is not type-coerced. Accept ec_enable_nixl as an alias.
+        raw_p2p = ec_config.get_from_extra_config(
+            "ec_enable_p2p", ec_config.get_from_extra_config("ec_enable_nixl", False)
+        )
+        self._nixl_enabled = (
+            raw_p2p
+            if isinstance(raw_p2p, bool)
+            else str(raw_p2p).strip().lower() in ("true", "1", "yes")
+        )
+        mm_config = vllm_config.model_config.multimodal_config
+        self._metadata_only_cache = (
+            mm_config is not None and mm_config.use_metadata_only_cache
+        )
+        if self._metadata_only_cache and self._nixl_enabled:
+            raise ValueError(
+                "The metadata_only multimodal processor cache requires local "
+                "ECCPUConnector offload with ec_enable_p2p disabled."
+            )
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
@@ -93,21 +113,6 @@ class ECCPUScheduler:
             else 1
         )
 
-        self._ec_config = ec_config
-        # P2P is an option of this connector, not engine-wide behavior, so it
-        # lives in extra config. `ec_enable_p2p` switches it on for every
-        # ec_transport; `ec_enable_nixl`, its original name, is still accepted
-        # and used when `ec_enable_p2p` is absent. Extra config is not type
-        # coerced, so a value that arrived as a JSON/CLI string is parsed, not
-        # truth-tested.
-        raw_p2p = ec_config.get_from_extra_config(
-            "ec_enable_p2p", ec_config.get_from_extra_config("ec_enable_nixl", False)
-        )
-        self._nixl_enabled = (
-            raw_p2p
-            if isinstance(raw_p2p, bool)
-            else str(raw_p2p).strip().lower() in ("true", "1", "yes")
-        )
         # NIXL fields default to None/empty so the gate-off path is untouched.
         self._data: Any = None
         # Set at teardown if the data transport may still write into the
@@ -262,7 +267,10 @@ class ECCPUScheduler:
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:
-        identifier = request.mm_features[input_id].identifier
+        feature = request.mm_features[input_id]
+        if self._metadata_only_cache:
+            return self._waits_for_local_save(request, feature)
+        identifier = feature.identifier
         return (
             self._nixl_enabled
             and self._is_consumer
@@ -288,7 +296,9 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            return not self._metadata_only_cache or self._local_saves_ready(
+                request, num_computed_tokens
+            )
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:
@@ -296,6 +306,38 @@ class ECCPUScheduler:
         if first:
             self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
+
+    def _local_saves_ready(self, request: "Request", num_computed_tokens: int) -> bool:
+        for input_id, feature in enumerate(request.mm_features):
+            if not feature.is_metadata_only:
+                continue
+            pos = feature.mm_position
+            start = max(0, num_computed_tokens - pos.offset)
+            if start >= pos.length:
+                continue
+            begin, end = pos.get_embeds_indices_in_range(start, pos.length)
+            if begin == end or (
+                self._encoder_cache_query is not None
+                and self._encoder_cache_query(request, input_id) == pos.get_num_embeds()
+            ):
+                continue
+            if self._waits_for_local_save(request, feature):
+                return False
+        return True
+
+    def _waits_for_local_save(
+        self, request: "Request", feature: "MultiModalFeatureSpec"
+    ) -> bool:
+        if not feature.is_metadata_only:
+            return False
+        entry = self._cache.get(feature.identifier)
+        if entry is None or entry.ready or entry.stale:
+            return False
+        # Bound the wait for a save receipt using the existing admission budget.
+        key = (request.request_id, feature.identifier)
+        now = time.monotonic()
+        started = self._deferred_since.setdefault(key, now)
+        return now - started < _ADMIT_DEFER_TIMEOUT_S
 
     def _nixl_consumer_admit(
         self,
