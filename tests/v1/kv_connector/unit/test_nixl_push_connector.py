@@ -351,6 +351,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         )
 
         w._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
+        w._init_prefix_restore()
+        w._prefix_lifetime = 30.0
         w._send_failures = set()
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
@@ -958,18 +960,30 @@ class TestPushWriterNotifs:
         w._step_housekeeping()
         return w.get_transfer_results()
 
-    def test_get_new_notifs_processes_forwarded_completion_notif(self):
-        """Non-PUSH_REG notifs forwarded by the writer thread are drained
-        on the engine main thread inside `_get_new_notifs`."""
+    def test_writer_preserves_completion_after_malformed_prefix_notifications(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+            _PREFIX_FINAL,
+            _PREFIX_FREEZE,
+        )
+
         w = _StubWriterWorker.fresh()
-        # Pretend the writer thread already forwarded a completion notif
-        # for a request whose KV is being received.
         request_id = "req-recv-1"
         w._recving_metadata[request_id] = MagicMock(pp_size=1)
-        # Compose the standard completion notif: req_id:tp_size.
-        notif_msg = f"{request_id}:1".encode()
-        w._pending_completion_notifs.put(notif_msg)
 
+        def get_batch():
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            return {
+                "peer": [
+                    _PREFIX_FREEZE + msgspec.msgpack.encode(()),
+                    _PREFIX_FINAL + msgspec.msgpack.encode(("offer", "unknown")),
+                    f"{request_id}:1".encode(),
+                ]
+            }
+
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.side_effect = get_batch
+        w._push_writer_loop()
         w._get_new_notifs()
 
         assert request_id in w._recving_transfers
@@ -2311,3 +2325,125 @@ def test_push_handshake_rejects_different_block_sizes(
 
     with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
         worker._validate_remote_parallel_config(metadata)
+
+
+@pytest.mark.parametrize(
+    "outcome, omitted",
+    [("hit", 2), ("pending", 0), ("miss", 0), ("failed", 0), ("partial-copy", 0)],
+)
+def test_prefix_freeze_replays_one_decision_and_preserves_ssm(outcome, omitted):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prefix_restore import (
+        StagedPrefix,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+        _PREFIX_FINAL,
+        PendingPrefixPush,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    decoder = _StubWriterWorker.fresh()
+    decoder._has_mamba = True
+    decoder.device_type = "cuda"
+    decoder.pcp_size = decoder.dcp_size = 1
+    decoder.use_host_buffer = decoder.use_mla = False
+    group = MagicMock(manager_cls=FullAttentionManager, block_size=4)
+    decoder.kv_cache_config = MagicMock(
+        transfer_groups=(group,), transfer_group_ids=(2,)
+    )
+    decoder._recving_metadata["d"] = MagicMock()
+    blocks = ([10, 11, 12], [17])
+    reg: dict[str, Any] = {
+        "request_id": "d",
+        "remote_engine_id": "p",
+        "remote_tp_size": 1,
+        "remote_pp_size": 1,
+        "local_block_ids": blocks,
+    }
+    read: Future[StagedPrefix | None] = Future()
+    read.set_running_or_notify_cancel()
+    copy = MagicMock()
+    if outcome == "failed":
+        read.set_exception(OSError("GET interrupted"))
+    elif outcome == "miss":
+        read.set_result(None)
+    elif outcome != "pending":
+        if outcome == "partial-copy":
+            copy.side_effect = RuntimeError("copy enqueue failed")
+        read.set_result(StagedPrefix(2, copy))
+    decoder.prefix_reader = MagicMock(return_value=read)
+    tokens = list(range(16))
+    decoder._offer_prefix("d", reg, tokens, 4)
+    decoder.prefix_reader.assert_called_once_with("d", tokens, 4, 2, 2)
+    token, index = reg["prefix_offer"]
+    assert index == 0
+
+    producer = _StubWriterWorker.fresh()
+    p_blocks = ([20, 21, 22, 23], [27])
+    producer._pending_prefix_push[token] = PendingPrefixPush("p", p_blocks, reg)
+    with patch("torch.cuda.current_stream"), patch("torch.cuda.Event") as event:
+        for attempt in range(2):
+            decoder._prefix_freezes.put(("d", token))
+            decoder._poll_prefix_offers()
+            engine, reply = decoder._prefix_replies.get_nowait()
+            assert engine == "p"
+            assert reply.startswith(_PREFIX_FINAL)
+            decision = msgspec.msgpack.decode(reply[len(_PREFIX_FINAL) :])
+            assert decision == [token, omitted]
+            if attempt == 0 and outcome == "pending":
+                # The first acknowledgement was lost. A late Store completion
+                # must never reopen a frozen destination.
+                read.set_result(StagedPrefix(2, copy))
+        assert (
+            copy.call_count
+            == event.return_value.record.call_count
+            == (1 if outcome in ("hit", "partial-copy") else 0)
+        )
+    # An out-of-range reply must leave the valid, retried decision usable.
+    producer._finish_prefix_push(token, len(blocks[index]))
+    producer._finish_prefix_push(*decision)
+    producer._finish_prefix_push(*decision)
+    [(rid, source, final)] = producer.start_push_calls
+    assert (rid, source) == ("p", p_blocks)
+    assert final["local_block_ids"] == [blocks[0][omitted:], blocks[1]]
+    assert decoder._staging_request is None
+    decoder._poll_prefix_offers()
+    decoder._offer_prefix("next", reg.copy(), tokens, 4)
+    assert decoder.prefix_reader.call_count == 2
+
+
+def test_expired_offer_releases_staging_and_ignores_stale_freeze():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prefix_restore import (
+        PrefixOffer,
+        StagedPrefix,
+    )
+
+    decoder = _StubWriterWorker.fresh()
+    read: Future[StagedPrefix | None] = Future()
+    decoder._prefix_offers["d"] = PrefixOffer("new", "p", (9,), 0, read)
+    decoder._staging_request = "d"
+    decoder._prefix_freezes.put(("d", "previous-allocation"))
+    decoder._poll_prefix_offers()
+    assert read.cancelled()
+    assert decoder._prefix_replies.empty()
+    assert decoder._staging_request is None
+
+
+def test_pending_commit_holds_staging_until_event_completion():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prefix_restore import (
+        PrefixOffer,
+        StagedPrefix,
+    )
+
+    read: Future[StagedPrefix | None] = Future()
+    copy = MagicMock()
+    read.set_result(StagedPrefix(1, copy))
+    offer = PrefixOffer("token", "producer", (23,), 0, read)
+    with patch("torch.cuda.current_stream"), patch("torch.cuda.Event") as event:
+        event.return_value.query.side_effect = (False, True)
+        assert offer.freeze() is None
+        assert offer.read is read
+        assert offer.freeze() == 1
+        assert offer.freeze() == 1
+        assert offer.read is None
+        copy.assert_called_once_with((23,))
+        event.return_value.record.assert_called_once()
