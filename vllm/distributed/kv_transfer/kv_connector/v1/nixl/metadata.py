@@ -58,8 +58,10 @@ HB_NOTIF_PREFIX = "HB:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
+#  18: Add the token layout of each region, to pair blocks of peers whose
+#      cache groups or block layouts differ (HiSparse decoders)
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 18
 
 
 @dataclass(slots=True)
@@ -90,6 +92,12 @@ class NixlAgentMetadata:
     layer_group_ids: dict[str, int] = field(default_factory=dict)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Token layout of each region holding positional MLA blocks, else None:
+    # (tokens per block, tokens per kernel page, bytes between pages, bytes
+    # per token of each segment a page stores one after another).
+    region_token_layouts: list[tuple[int, int, int, tuple[int, ...]] | None] | None = (
+        None
+    )
 
 
 @dataclass

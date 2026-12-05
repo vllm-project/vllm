@@ -2910,6 +2910,392 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
         assert not raw.any(), "D bytes outside the request's pages changed"
 
 
+class _FakeDeviceTensor(torch.Tensor):
+    """A CPU tensor that NIXL registration treats as device memory."""
+
+    @property
+    def device(self):
+        return torch.device("cuda", 0)
+
+    def get_device(self):
+        return 0
+
+
+def _mla_kda_hisparse_side(engine_id, host_num_blocks):
+    """Two MLA and two KDA layers. With `host_num_blocks`, MLA lives in a
+    HiSparse host pool of that many blocks and KDA stays in device memory."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+
+    gpu_num_blocks, logical_block_size, kernel_block_size = 6, 32, 16
+    ppl = logical_block_size // kernel_block_size
+    hisparse = host_num_blocks is not None
+    mla_spec = MLAAttentionSpec(
+        block_size=logical_block_size, num_kv_heads=1, head_size=6, dtype=torch.float16
+    )
+    page = mla_spec.page_size_bytes
+    kda_spec = MambaSpec(
+        block_size=logical_block_size,
+        shapes=((8, 3), (1, 4, 4)),
+        dtypes=(torch.float16, torch.float32),
+        page_size_padded=page,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    num_blocks = {"mla": host_num_blocks if hisparse else gpu_num_blocks}
+    num_blocks["kda"] = gpu_num_blocks
+    names = {prefix: [f"{prefix}.{i}" for i in range(2)] for prefix in num_blocks}
+    kv_cache_config = KVCacheConfig(
+        num_blocks=gpu_num_blocks,
+        hisparse_host_num_blocks=host_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_blocks[prefix] * page,
+                layers=[name],
+                layer_stride=num_blocks[prefix] * page,
+                block_stride=page,
+                host_resident=hisparse and prefix == "mla",
+            )
+            for prefix, layer_names in names.items()
+            for name in layer_names
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(names["mla"], mla_spec, host_resident=hisparse),
+            make_kv_cache_group(names["kda"], kda_spec),
+        ],
+    )
+    vllm_config = create_vllm_config(block_size=logical_block_size)
+    vllm_config.cache_config.enable_prefix_caching = False
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    fake_backend = MagicMock()
+    fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
+    fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
+    fake_platform = MagicMock()
+    fake_platform.device_type = "cuda"
+    fake_platform.get_nixl_memory_type.return_value = "VRAM"
+
+    pages = {
+        name: torch.zeros(num_blocks[prefix], page, dtype=torch.uint8)
+        for prefix, layer_names in names.items()
+        for name in layer_names
+    }
+    caches = {}
+    for name, t in pages.items():
+        kernel_view = t.view(-1, page // ppl)
+        if not (hisparse and name.startswith("mla")):
+            kernel_view = torch.Tensor._make_subclass(_FakeDeviceTensor, kernel_view)
+        if name.startswith("mla"):
+            kernel_view = kernel_view.view(-1, 1, kernel_block_size, page // ppl // 16)
+        caches[name] = kernel_view
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
+        patch.object(bw, "current_platform", fake_platform),
+        patch(
+            "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+            return_value="DS",
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
+        worker.use_mla = True
+        worker.register_kv_caches(caches)
+    return worker, pages, kda_spec
+
+
+@pytest.mark.cpu_test
+def test_pull_into_hisparse_host_pool_of_mla_kda_hybrid():
+    """A HiSparse decoder of an MLA+KDA hybrid (GLM-5.3-Flash) keeps MLA in a
+    host pool larger than its device pool and KDA state in device memory. D
+    pulls one request from P into host blocks past the device pool: every MLA
+    page and KDA state arrives intact, and nothing else in D changes."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    host_num_blocks = 12
+    p, p_pages, kda_spec = _mla_kda_hisparse_side("P", host_num_blocks=None)
+    d, d_pages, _ = _mla_kda_hisparse_side("D", host_num_blocks=host_num_blocks)
+    assert d._mixed_mem_types
+    p_ids = [[1, 2], [3]]
+    d_ids = [[host_num_blocks - 1, host_num_blocks - 2], [4]]
+    state_bytes = sum(
+        math.prod(shape) * dtype.itemsize
+        for shape, dtype in zip(kda_spec.shapes, kda_spec.dtypes)
+    )
+
+    def expected(name, pos, page):
+        gen = torch.Generator().manual_seed(hash((name, pos)) & 0x7FFFFFFF)
+        return torch.randint(1, 120, page.shape, generator=gen, dtype=torch.uint8)
+
+    def request_pages(pages, ids):
+        for name, t in pages.items():
+            group_ids = ids[0] if name.startswith("mla") else ids[1]
+            for pos, block in enumerate(group_ids):
+                yield name, pos, t[block]
+
+    for name, pos, page in request_pages(p_pages, p_ids):
+        page.copy_(expected(name, pos, page))
+
+    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes
+    )
+    _register_remote_agents(d, meta, 1)
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=tuple(d_ids),
+        kv_transfer_params={
+            "remote_block_ids": p_ids,
+            "remote_engine_id": "P",
+            "remote_request_id": "prefill-req",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": 1,
+        },
+    )
+    req = metadata.reqs_to_recv["req"]
+    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
+        req.local_block_ids, d._physical_blocks_per_logical_kv_block
+    )
+    d._recving_metadata["req"] = req
+    d._read_blocks_for_req("req", req)
+    _run_recorded_copies(d.nixl_wrapper)
+
+    wrong = []
+    for name, pos, page in request_pages(d_pages, d_ids):
+        # Only the KDA state is transferred, not the page padding past it.
+        used = page.numel() if name.startswith("mla") else state_bytes
+        if not torch.equal(page[:used], expected(name, pos, page)[:used]):
+            wrong.append(f"{name}[{pos}]")
+        page.zero_()
+    assert not wrong, wrong
+    assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
+
+
+def _layout_paired_side(engine_id, hisparse):
+    """GLM-5.3-Flash in miniature: two sparse MLA layers, their FP8 indexers
+    (4 tokens per row: a page holds its rows' values, then their scales) and
+    two KDA layers. P plans plain groups of 12-token blocks. D plans as
+    HiSparse does: MLA in a host pool of 4-token blocks, indexers in 8-token
+    blocks of two padded 4-token pages, and a group per KDA layer."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+    mla_block, idx_block, idx_page = (4, 8, 4) if hisparse else (12, 12, 12)
+    gpu_num_blocks, host_num_blocks = 6, 10
+    mla_spec = MLAAttentionSpec(
+        block_size=mla_block, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    num_pages = idx_block // idx_page
+    idx_spec = MLAAttentionSpec(
+        block_size=idx_block,
+        num_kv_heads=1,
+        head_size=132,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+        page_size_padded=num_pages * 136 if hisparse else None,
+    )
+    kda_spec = MambaSpec(
+        block_size=idx_block,
+        shapes=((8, 3), (1, 4, 4)),
+        dtypes=(torch.float16, torch.float32),
+        page_size_padded=128,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    mla, idx, kda = (
+        [f"{kind}.{i}" for i in range(2)] for kind in ("mla", "idx", "kda")
+    )
+    specs = {**dict.fromkeys(mla, mla_spec), **dict.fromkeys(idx, idx_spec)}
+    specs |= dict.fromkeys(kda, kda_spec)
+    num_blocks = {name: gpu_num_blocks for name in specs}
+    if hisparse:
+        num_blocks |= dict.fromkeys(mla, host_num_blocks)
+        groups = [
+            make_kv_cache_group(mla, mla_spec, host_resident=True),
+            make_kv_cache_group(idx, idx_spec),
+            *(make_kv_cache_group([name], kda_spec) for name in kda),
+        ]
+    else:
+        full = FullAttentionManager.config()
+        groups = [
+            KVCacheGroup.from_layers(
+                {name: KVCacheLayerConfig(full, specs[name]) for name in mla + idx}
+            ),
+            make_kv_cache_group(kda, kda_spec),
+        ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=gpu_num_blocks,
+        hisparse_host_num_blocks=host_num_blocks if hisparse else None,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_blocks[name] * spec.page_size_bytes,
+                layers=[name],
+                layer_stride=num_blocks[name] * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+                host_resident=hisparse and name in mla,
+            )
+            for name, spec in specs.items()
+        ],
+        kv_cache_groups=groups,
+    )
+    vllm_config = create_vllm_config(block_size=idx_block)
+    vllm_config.cache_config.enable_prefix_caching = False
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    mla_backend = MagicMock()
+    mla_backend.get_name.return_value = "FLASHMLA"
+    mla_backend.full_cls_name.return_value = "fake.FLASHMLA"
+    mla_backend.get_kv_cache_page_segments.return_value = None
+    for name in mla + idx:
+        layer = MagicMock(spec=AttentionLayerBase)
+        layer.get_attn_backend.return_value = (
+            mla_backend if name in mla else DeepseekV32IndexerBackend
+        )
+        vllm_config.compilation_config.static_forward_context[name] = layer
+    fake_platform = MagicMock()
+    fake_platform.device_type = "cuda"
+    fake_platform.get_nixl_memory_type.return_value = "VRAM"
+
+    pages = {
+        name: torch.zeros(num_blocks[name], spec.page_size_bytes, dtype=torch.uint8)
+        for name, spec in specs.items()
+    }
+    caches = {
+        name: t
+        if hisparse and name in mla
+        else torch.Tensor._make_subclass(_FakeDeviceTensor, t)
+        for name, t in pages.items()
+    }
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_current_attn_backends", return_value=[mla_backend]),
+        patch.object(bw, "select_common_block_size", lambda size, *_: size),
+        patch.object(
+            bw,
+            "prepare_kernel_block_sizes",
+            lambda config, _: [
+                idx_page if group.layer_names == idx else group.block_size
+                for group in config.kv_cache_groups
+            ],
+        ),
+        patch.object(bw, "current_platform", fake_platform),
+        patch(
+            "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
+            return_value="DS",
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
+        worker.use_mla = True
+        worker.register_kv_caches(caches)
+    return worker, pages, kda_spec
+
+
+@pytest.mark.cpu_test
+def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid():
+    """A HiSparse decoder of GLM-5.3-Flash plans other cache groups and block
+    sizes than its prefiller (8-token indexer blocks against 12-token ones), so
+    D pairs each layer's blocks by token position: every token of every MLA
+    and indexer layer (values and scales) and every KDA state arrives where D
+    keeps it, and nothing else in D changes."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    p, p_pages, kda_spec = _layout_paired_side("P", hisparse=False)
+    d, d_pages, _ = _layout_paired_side("D", hisparse=True)
+    num_tokens = 22
+    p_ids = [[1, 2], [3]]
+    d_ids = [[9, 8, 7, 6, 5, 4], [5, 3, 1], [2], [4]]
+    state_bytes = sum(
+        math.prod(shape) * dtype.itemsize
+        for shape, dtype in zip(kda_spec.shapes, kda_spec.dtypes)
+    )
+
+    def token_bytes(pages, name, token, ids, block_tokens, page_tokens, stride):
+        """The byte ranges of `token` of layer `name`, per segment."""
+        block, offset = divmod(token, block_tokens)
+        page, offset = divmod(offset, page_tokens)
+        row = pages[name][ids[block]]
+        if name.startswith("mla"):
+            return [row[offset * 8 : (offset + 1) * 8]]
+        base = page * stride
+        return [
+            row[base + offset * 32 : base + (offset + 1) * 32],
+            row[
+                base + page_tokens * 32 + offset : base + page_tokens * 32 + offset + 1
+            ],
+        ]
+
+    def tag(view, *key):
+        gen = torch.Generator().manual_seed(hash(key) & 0x7FFFFFFF)
+        return torch.randint(1, 120, view.shape, generator=gen, dtype=torch.uint8)
+
+    p_geometry = {"mla": (12, 12, 96), "idx": (12, 12, 396)}
+    d_geometry = {"mla": (4, 4, 32), "idx": (8, 4, 136)}
+    d_group = {"mla.0": 0, "mla.1": 0, "idx.0": 1, "idx.1": 1}
+    for name in d_group:
+        for token in range(num_tokens):
+            p_views = token_bytes(p_pages, name, token, p_ids[0], *p_geometry[name[:3]])
+            for segment, view in enumerate(p_views):
+                view.copy_(tag(view, name, token, segment))
+    for name in ("kda.0", "kda.1"):
+        state = p_pages[name][p_ids[1][0]][:state_bytes]
+        state.copy_(tag(state, name))
+
+    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
+        p.xfer_handshake_metadata.agent_metadata_bytes
+    )
+    _register_remote_agents(d, meta, 1)
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req",
+        local_block_ids=tuple(d_ids),
+        kv_transfer_params={
+            "remote_block_ids": p_ids,
+            "remote_engine_id": "P",
+            "remote_request_id": "prefill-req",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "remote_num_tokens": num_tokens,
+            "tp_size": 1,
+        },
+    )
+    req = metadata.reqs_to_recv["req"]
+    req.local_physical_block_ids = req.local_block_ids
+    d._recving_metadata["req"] = req
+    d._read_blocks_for_req("req", req)
+    _run_recorded_copies(d.nixl_wrapper)
+
+    wrong = []
+    for name, group in d_group.items():
+        for token in range(num_tokens):
+            d_views = token_bytes(
+                d_pages, name, token, d_ids[group], *d_geometry[name[:3]]
+            )
+            for segment, view in enumerate(d_views):
+                if not torch.equal(view, tag(view, name, token, segment)):
+                    wrong.append(f"{name}[{token}].{segment}")
+                view.zero_()
+    for name, group in (("kda.0", 2), ("kda.1", 3)):
+        state = d_pages[name][d_ids[group][0]][:state_bytes]
+        if not torch.equal(state, tag(state, name)):
+            wrong.append(name)
+        state.zero_()
+    assert not wrong, wrong[:8]
+    assert not any(t.any() for t in d_pages.values()), "D bytes outside the request"
+
+
 _PP_TARGET_LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
 # A speculative draft's layer, held by the last prefill PP stage.
 _PP_DRAFT_LAYER = "model.layers.4.self_attn.attn"

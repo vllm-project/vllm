@@ -11,6 +11,7 @@ import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _LayoutReads,
     _RegionPairs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -21,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
+    TPMapping,
     _is_attention_spec,
 )
 from vllm.logger import init_logger
@@ -215,6 +217,12 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._engine_last_active[engine_id] = time.perf_counter()
 
         plan = self.tp_mappings[engine_id]
+        stages = self._remote_stages[engine_id]
+        if len(stages) == 1 and (
+            layout_reads := next(iter(stages.values())).layout_reads
+        ):
+            self._read_by_layout(req_id, meta, layout_reads, plan)
+            return
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
 
@@ -709,6 +717,92 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 assert handle is not None
                 self._recving_transfers[request_id].append(handle)
             return False
+
+    def _read_by_layout(
+        self, req_id: str, meta: ReqMeta, reads: _LayoutReads, plan: TPMapping
+    ) -> None:
+        """Read a request from a peer whose cache groups or block layouts
+        differ from the local ones, pairing each layer's blocks by layout."""
+        assert meta.remote is not None
+        engine_id = meta.remote.engine_id
+        (remote_rank,) = plan.all_source_ranks
+        remote_agent = self._remote_agents[engine_id][(0, remote_rank)]
+        notif_id = f"{meta.remote.request_id}:{plan.local_consumers}".encode()
+        if meta.remote.num_tokens is None:
+            logger.error_once(
+                "Declining remote reads from engine %s: its KV layout differs, "
+                "which requires remote_num_tokens in kv_transfer_params. Make "
+                "the proxy forward it.",
+                engine_id,
+            )
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, record_failed_transfer=False
+            )
+            return
+        # Every read block is filled; none needs zeroing.
+        meta.region_blocks_to_zero = [[] for _ in range(self.num_regions)]
+        desc_ids = self._layout_read_desc_ids(
+            reads,
+            meta.local_physical_block_ids,
+            meta.remote.block_ids,
+            meta.remote.num_tokens,
+        )
+        if not any(len(local_ids) for local_ids, _ in desc_ids.values()):
+            # Full prefix cache hit: just tell P we have the blocks we need.
+            try:
+                self.nixl_wrapper.send_notif(remote_agent, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout.",
+                    req_id=req_id,
+                    error=e,
+                    dst_engine_id=engine_id,
+                    remote_rank=remote_rank,
+                    remote_agent_name=remote_agent,
+                )
+                self.xfer_stats.record_failed_notification()
+            if meta.awaiting_kvs:
+                self._recving_transfers.setdefault(req_id, [])
+            return
+
+        self._recving_transfers.setdefault(req_id, [])
+        handles: list[int] = []
+        try:
+            for mem_type, (local_ids, remote_ids) in desc_ids.items():
+                if len(local_ids):
+                    handles.append(
+                        self.nixl_wrapper.make_prepped_xfer(
+                            "READ",
+                            reads.local_handles[mem_type],
+                            local_ids,
+                            reads.remote_handle,
+                            remote_ids,
+                        )
+                    )
+            # P frees the blocks once notified, so notify after every read.
+            self._pending_recv_notifs.setdefault(req_id, []).append(
+                (remote_agent, notif_id)
+            )
+            for handle in handles:
+                self.nixl_wrapper.transfer(handle)
+                self._recving_transfers[req_id].append(handle)
+        except Exception as e:
+            started = set(self._recving_transfers[req_id])
+            for handle in handles:
+                if handle not in started and not self._try_release_xfer_handle(
+                    req_id, handle
+                ):
+                    self._recving_transfers[req_id].append(handle)
+            self._log_failure(
+                failure_type="transfer_setup_failed",
+                req_id=req_id,
+                msg="Deferring failure reporting until outstanding transfers finish",
+                error=e,
+                dst_engine_id=engine_id,
+                remote_rank=remote_rank,
+            )
+            self._handle_failed_transfer(req_id, None, self._recv_failures, error=e)
 
     def _read_blocks_mixed(
         self,

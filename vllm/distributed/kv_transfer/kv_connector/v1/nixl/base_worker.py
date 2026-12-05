@@ -3,6 +3,7 @@
 """Base worker-side logic for the NIXL connector."""
 
 import contextlib
+import copy
 import itertools
 import logging
 import math
@@ -103,7 +104,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
-from vllm.v1.worker.utils import select_common_block_size
+from vllm.v1.worker.utils import (
+    AttentionGroup,
+    prepare_kernel_block_sizes,
+    select_common_block_size,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -221,6 +226,104 @@ class _RemoteStage:
     region_group_ids: list[int]
     # Remote TP rank -> prepped descriptor list of that rank's paired regions.
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
+    # Set when reads pair blocks through their token layouts instead.
+    layout_reads: "_LayoutReads | None" = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenLayout:
+    """Where a region's blocks keep each token: a block holds `block_tokens`
+    tokens in kernel pages of `page_tokens` tokens, `page_stride` bytes apart.
+    A page stores the first segment of each of its tokens, then the second,
+    and so on; `segment_bytes` gives the bytes per token of each segment."""
+
+    block_tokens: int
+    page_tokens: int
+    page_stride: int
+    segment_bytes: tuple[int, ...]
+
+    def run_descs(
+        self, base_addr: int, block_stride: int, num_blocks: int, run: int, dev: int
+    ) -> list[tuple[int, int, int, int, int]]:
+        """Strided descs of every block's `run`-token runs, one per (run,
+        segment), in that order."""
+        descs = []
+        for start in range(0, self.block_tokens, run):
+            page, offset = divmod(start, self.page_tokens)
+            segment_addr = base_addr + page * self.page_stride
+            for nbytes in self.segment_bytes:
+                descs.append(
+                    (
+                        segment_addr + offset * nbytes,
+                        run * nbytes,
+                        dev,
+                        block_stride,
+                        num_blocks,
+                    )
+                )
+                segment_addr += self.page_tokens * nbytes
+        return descs
+
+
+@dataclass(frozen=True, slots=True)
+class _LayoutPair:
+    """One layer's transfer between a remote and a local region. A `tokens`
+    pair moves the `run`-token runs both sides hold, by token position; a
+    `blocks` pair moves whole blocks (e.g. a ring); a `state` pair moves Mamba
+    state. The desc of block `b` at index `i` (a run's segment, or a state
+    sub-desc) is `offset + i * num_blocks + b` on either side."""
+
+    kind: str
+    local_group: int
+    remote_group: int
+    local_mem_type: str
+    local_offset: int
+    remote_offset: int
+    local_num_blocks: int
+    remote_num_blocks: int
+    local_block_tokens: int = 0
+    remote_block_tokens: int = 0
+    run: int = 0
+    num_segments: int = 1
+    local_state_descs: tuple[int, ...] = ()
+    remote_state_descs: tuple[int, ...] = ()
+
+
+@dataclass(slots=True)
+class _LayoutReads:
+    """Descriptor lists for reads from a peer whose cache groups or block
+    layouts differ from the local ones."""
+
+    pairs: list[_LayoutPair]
+    # Local memory type -> prepped local descriptor list.
+    local_handles: dict[str, int]
+    remote_handle: int
+    remote_physical_per_logical: int
+
+
+def _token_run_desc_ids(
+    pair: _LayoutPair, local: np.ndarray, remote: np.ndarray, num_tokens: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Desc ids, without offsets, of the runs both sides hold of a request's
+    `num_tokens` tokens, from the kernel blocks of each side's list."""
+    starts = []
+    for blocks, block_tokens in (
+        (local, pair.local_block_tokens),
+        (remote, pair.remote_block_tokens),
+    ):
+        num_blocks = cdiv(num_tokens, block_tokens)
+        starts.append((num_blocks - min(len(blocks), num_blocks)) * block_tokens)
+    tokens = np.arange(max(starts), num_tokens, pair.run, dtype=np.int64)
+    segments = np.arange(pair.num_segments, dtype=np.int64)
+    side_ids = []
+    for blocks, block_tokens, start, num_blocks in (
+        (local, pair.local_block_tokens, starts[0], pair.local_num_blocks),
+        (remote, pair.remote_block_tokens, starts[1], pair.remote_num_blocks),
+    ):
+        block, offset = np.divmod(tokens - start, block_tokens)
+        runs = (offset // pair.run)[:, None] * pair.num_segments + segments
+        side_ids.append(runs * num_blocks + blocks[block][:, None])
+    return side_ids[0], side_ids[1]
 
 
 class NixlBaseConnectorWorker:
@@ -536,6 +639,105 @@ class NixlBaseConnectorWorker:
                 regions_by_layer[layer_name].append(region)
         self._regions_by_layer: dict[str, list[int]] = dict(regions_by_layer)
 
+    def _region_token_layouts(self) -> list[_TokenLayout | None]:
+        """The token layout of each region holding positional MLA blocks of
+        one spec, which a peer with other block layouts can pair by token."""
+        kernel_block_sizes: list[int] | None = None
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        layers_by_region: dict[int, list[str]] = defaultdict(list)
+        for layer_name, regions in self._regions_by_layer.items():
+            for region in regions:
+                layers_by_region[region].append(layer_name)
+        layouts: list[_TokenLayout | None] = []
+        for region in range(self.num_regions):
+            layer_names = layers_by_region[region]
+            groups = [
+                self.kv_cache_config.transfer_groups[group_by_layer[name]]
+                for name in layer_names
+            ]
+            specs = {
+                group.kv_cache_specs[name] for group, name in zip(groups, layer_names)
+            }
+            if (
+                len(specs) != 1
+                or any(name in self._packed_member_layouts for name in layer_names)
+                or not all(
+                    issubclass(group.manager_config.manager_cls, FullAttentionManager)
+                    for group in groups
+                )
+            ):
+                layouts.append(None)
+                continue
+            (spec,) = specs
+            if not isinstance(spec, MLAAttentionSpec):
+                layouts.append(None)
+                continue
+            ppl = self._physical_blocks_per_logical_kv_block
+            block_tokens = spec.block_size // ppl
+            block_len = self.block_len_per_layer[region]
+            layer = get_layers_from_vllm_config(
+                self.vllm_config,
+                AttentionLayerBase,  # type: ignore[type-abstract]
+                [layer_names[0]],
+            ).get(layer_names[0])
+            if layer is None:
+                layouts.append(None)
+                continue
+            page_segments = layer.get_attn_backend().get_kv_cache_page_segments(spec)
+            if page_segments is None:
+                layouts.append(
+                    _TokenLayout(
+                        block_tokens,
+                        block_tokens,
+                        block_len,
+                        (block_len // block_tokens,),
+                    )
+                )
+                continue
+            tokens_per_row, row_segments = page_segments
+            if kernel_block_sizes is None:
+                kernel_block_sizes = self._transfer_group_kernel_block_sizes()
+            page_tokens = min(
+                kernel_block_sizes[group_by_layer[layer_names[0]]], block_tokens
+            )
+            assert block_tokens % page_tokens == 0
+            assert all(nbytes % tokens_per_row == 0 for nbytes in row_segments)
+            layouts.append(
+                _TokenLayout(
+                    block_tokens,
+                    page_tokens,
+                    block_len * page_tokens // block_tokens,
+                    tuple(nbytes // tokens_per_row for nbytes in row_segments),
+                )
+            )
+        return layouts
+
+    def _transfer_group_kernel_block_sizes(self) -> list[int]:
+        """The kernel block size of each transfer group, as the model runner
+        picks it."""
+        transfer_groups = self.kv_cache_config.transfer_groups
+        config = copy.copy(self.kv_cache_config)
+        config.kv_cache_groups = list(transfer_groups)
+        attn_groups = []
+        for group_id, group in enumerate(transfer_groups):
+            layers = get_layers_from_vllm_config(
+                self.vllm_config,
+                AttentionLayerBase,  # type: ignore[type-abstract]
+                group.layer_names,
+            )
+            attn_groups.append(
+                [
+                    AttentionGroup(
+                        backend=layer.get_attn_backend(),
+                        layer_names=[name],
+                        kv_cache_spec=group.kv_cache_specs[name],
+                        kv_cache_group_id=group_id,
+                    )
+                    for name, layer in layers.items()
+                ]
+            )
+        return prepare_kernel_block_sizes(config, attn_groups)
+
     @staticmethod
     def _expand_remote_packed_rows(nixl_agent_meta: NixlAgentMetadata) -> None:
         """View each of the remote's packed rows as one region per layer.
@@ -591,6 +793,11 @@ class NixlBaseConnectorWorker:
                 setattr(
                     nixl_agent_meta, attr, [values[region] for region, *_ in regions]
                 )
+        if (token_layouts := nixl_agent_meta.region_token_layouts) is not None:
+            nixl_agent_meta.region_token_layouts = [
+                None if region in packed_rows else token_layouts[region]
+                for region, *_ in regions
+            ]
         if nixl_agent_meta.region_names is not None:
             # A row's virtual regions take their layer's name.
             names = nixl_agent_meta.region_names
@@ -625,6 +832,7 @@ class NixlBaseConnectorWorker:
                 nixl_agent_meta.region_group_ids,
                 nixl_agent_meta.region_names,
                 nixl_agent_meta.region_mem_types,
+                nixl_agent_meta.region_token_layouts,
             )
         ):
             raise RuntimeError(
@@ -715,13 +923,6 @@ class NixlBaseConnectorWorker:
         regions are listed in the order of the local SSM regions they pair
         with, so identical layouts keep identical descriptor lists.
         """
-        if not pairs.groups_match:
-            # Region-mapped reads, the only fallback, support pure MLA alone.
-            raise NotImplementedError(
-                f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
-                "cache groups than this worker; use the same KV cache plan on P "
-                "and D."
-            )
         local_ssm = self._ssm_region_indices or range(len(self.block_len_per_layer))
         ssm_slot = {region: slot for slot, region in enumerate(local_ssm)}
         ssm_pairs: list[tuple[int, int]] = []
@@ -754,6 +955,7 @@ class NixlBaseConnectorWorker:
             "region_names",
             "region_mem_types",
             "region_members",
+            "region_token_layouts",
         ):
             values = getattr(nixl_agent_meta, attr)
             if values:
@@ -1850,11 +2052,7 @@ class NixlBaseConnectorWorker:
             else:
                 logical_num_blocks = self.kv_cache_config.num_blocks
             group_id = group_index
-            num_blocks = (
-                logical_num_blocks
-                if isinstance(layer_spec, MambaSpec)
-                else logical_num_blocks * self._physical_blocks_per_logical_kv_block
-            )
+            num_blocks = logical_num_blocks * self._physical_blocks_per_logical_kv_block
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
@@ -2092,21 +2290,28 @@ class NixlBaseConnectorWorker:
         self.num_regions = len(seen_base_addresses)
         self.region_mem_types = region_mem_types
         self._mixed_mem_types = len(set(region_mem_types)) > 1
-        if self._has_mamba:
-            self.region_num_blocks = [self.num_blocks] * self.num_regions
 
         self._set_region_layers(region_layers)
         self._packed_member_layouts = packed_member_layouts
+        # Only MLA hybrids pair blocks by token layout (HiSparse decoders).
+        self.region_token_layouts = (
+            self._region_token_layouts()
+            if self._has_mamba and self.use_mla
+            else [None] * self.num_regions
+        )
 
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
 
         self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
         if self._mixed_mem_types:
-            assert self.use_mla and not self._has_mamba, (
-                "Mixed-device KV registration is only supported for MLA "
-                "models without Mamba layers."
+            assert self.use_mla, (
+                "Mixed-device KV registration is only supported for MLA models."
             )
+            state_regions = [*self._ssm_region_indices, self._ple_region_index]
+            assert all(
+                region_mem_types[r] != "DRAM" for r in state_regions if r is not None
+            ), "Mixed-device KV registration requires Mamba state in device memory."
         self._registration_ranges = {
             mem_type: [
                 (start, end - start, device_id, "")
@@ -2185,6 +2390,17 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             packed_member_layouts=self._packed_member_layouts,
+            region_token_layouts=[
+                None
+                if layout is None
+                else (
+                    layout.block_tokens,
+                    layout.page_tokens,
+                    layout.page_stride,
+                    layout.segment_bytes,
+                )
+                for layout in self.region_token_layouts
+            ],
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2552,20 +2768,21 @@ class NixlBaseConnectorWorker:
             blocks_data = np.concatenate([blocks_data, mamba])
 
         if self._mixed_mem_types:
-            desc_is_dram = np.concatenate(
-                [
-                    np.full(
-                        count * block_size_ratio,
-                        mem_type == "DRAM",
-                        dtype=bool,
-                    )
-                    for mem_type, count in zip(
-                        self.region_mem_types,
-                        self.region_num_blocks,
-                        strict=True,
-                    )
-                ]
-            )
+            desc_is_dram_parts = [
+                np.full(
+                    count * block_size_ratio,
+                    mem_type == "DRAM",
+                    dtype=bool,
+                )
+                for mem_type, count in zip(
+                    self.region_mem_types,
+                    self.region_num_blocks,
+                    strict=True,
+                )
+            ]
+            if self._has_mamba:
+                desc_is_dram_parts.append(np.zeros(int(mamba[:, 4].sum()), dtype=bool))
+            desc_is_dram = np.concatenate(desc_is_dram_parts)
             assert len(desc_is_dram) == blocks_data[:, 4].sum()
             desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
             dram_idx = np.where(desc_is_dram)[0]
@@ -2748,10 +2965,29 @@ class NixlBaseConnectorWorker:
                 "Pulling KV from a pipeline-parallel producer requires the same "
                 "KV cache groups on both sides."
             )
+        # A Mamba hybrid whose cache groups differ from the peer's (a HiSparse
+        # decoder) pairs each layer's blocks through the regions' layouts.
+        reads_by_layout = (
+            self._has_mamba
+            and not pairs.groups_match
+            and self._TRANSFER_MODE == "pull"
+            and nixl_agent_meta.region_token_layouts is not None
+        )
+        if self._has_mamba and not pairs.groups_match and not reads_by_layout:
+            raise NotImplementedError(
+                f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
+                "cache groups than this worker; use the same KV cache plan on P "
+                "and D."
+            )
         # Keep the peer's regions that pair; descriptor ids index them.
         self._select_remote_regions(nixl_agent_meta, pairs.remote_regions)
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+        if (
+            self._has_mamba
+            and self.use_mla
+            and self._TRANSFER_MODE == "pull"
+            and not reads_by_layout
+        ):
             self._split_remote_blocks(nixl_agent_meta)
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
@@ -2789,6 +3025,20 @@ class NixlBaseConnectorWorker:
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
+        if reads_by_layout:
+            self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
+            self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+                nixl_agent_meta.kv_caches_base_addr
+            )
+            stage.layout_reads = self._prep_layout_reads(
+                nixl_agent_meta,
+                pairs,
+                remote_agent_name,
+                transfer_info,
+                remote_tp_size=remote_tp_size,
+                remote_dcp_size=remote_dcp_size,
+            )
+            return remote_agent_name
 
         # Create dst descs and xfer side handles. TP workers have same #blocks
         # so we only register once per engine_id.
@@ -2918,6 +3168,306 @@ class NixlBaseConnectorWorker:
         )
 
         return remote_agent_name
+
+    def _prep_layout_reads(
+        self,
+        meta: NixlAgentMetadata,
+        pairs: _RegionPairs,
+        remote_agent_name: str,
+        transfer_info: EngineTransferInfo,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+    ) -> _LayoutReads:
+        """Prepare reads pairing each layer's blocks through the regions' token
+        layouts: attention blocks by token position, at the largest run of
+        tokens both sides hold contiguously, and state blocks whole.
+
+        `meta` holds the peer's paired regions only (`_select_remote_regions`).
+        """
+        assert self.transfer_topo is not None
+        if (
+            self.transfer_topo.tp_ratio(remote_tp_size) != 1
+            or self.dcp_size > 1
+            or remote_dcp_size > 1
+            or self.use_host_buffer
+            or self._head_sharded_draft_regions
+            or self._ple_region_index is not None
+            or self._skip_dram_xfer
+        ):
+            raise NotImplementedError(
+                f"Engine {meta.engine_id} puts Mamba/SSM hybrid KV layers in "
+                "other cache groups than this worker, which requires matching TP, "
+                "no DCP, no host buffer, no draft KV and no PLE state."
+            )
+        assert meta.region_token_layouts is not None
+        remote_layouts = [
+            None if layout is None else _TokenLayout(*layout[:3], tuple(layout[3]))
+            for layout in meta.region_token_layouts
+        ]
+        remote_mem_types = set(meta.region_mem_types or [self.nixl_memory_type])
+        if len(remote_mem_types) != 1:
+            raise NotImplementedError(
+                "NIXL pull does not yet support a mixed-memory producer"
+            )
+        local_base_addrs = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        local_descs: dict[str, list[tuple[int, int, int, int, int]]] = defaultdict(list)
+        remote_descs: list[tuple[int, int, int, int, int]] = []
+        local_offsets: dict[tuple[int, int], tuple[str, int]] = {}
+        remote_offsets: dict[tuple[int, int], int] = {}
+
+        def count(descs: list[tuple[int, int, int, int, int]]) -> int:
+            return sum(desc[4] for desc in descs)
+
+        def local_offset(region: int, run: int) -> tuple[str, int]:
+            """(memory type, first desc id) of a local region's descs, read
+            in `run`-token runs (whole blocks for run 0)."""
+            if (region, run) not in local_offsets:
+                mem_type = self.region_mem_types[region]
+                dev = 0 if mem_type == "DRAM" else self.device_id
+                args = (
+                    local_base_addrs[region],
+                    self.block_stride_per_layer[region],
+                    self.region_num_blocks[region],
+                )
+                if run:
+                    layout = self.region_token_layouts[region]
+                    assert layout is not None
+                    descs = layout.run_descs(*args, run, dev)
+                else:
+                    descs = [
+                        (args[0], self.block_len_per_layer[region], dev, *args[1:])
+                    ]
+                local_offsets[(region, run)] = (
+                    mem_type,
+                    count(local_descs[mem_type]),
+                )
+                local_descs[mem_type].extend(descs)
+            return local_offsets[(region, run)]
+
+        def remote_offset(region: int, run: int) -> int:
+            if (region, run) not in remote_offsets:
+                assert meta.region_num_blocks is not None
+                args = (
+                    meta.kv_caches_base_addr[region],
+                    meta.block_strides[region],
+                    meta.region_num_blocks[region],
+                )
+                layout = remote_layouts[region]
+                descs = (
+                    layout.run_descs(*args, run, meta.device_id)
+                    if run and layout is not None
+                    else [(args[0], meta.block_lens[region], meta.device_id, *args[1:])]
+                )
+                remote_offsets[(region, run)] = count(remote_descs)
+                remote_descs.extend(descs)
+            return remote_offsets[(region, run)]
+
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        remote_regions_by_layer: dict[str, list[int]] = defaultdict(list)
+        for region, layer_names in enumerate(meta.region_members):
+            for layer_name in layer_names:
+                remote_regions_by_layer[layer_name].append(region)
+        layer_pairs: dict[tuple[int, int, int, int, str], None] = {}
+        for layer_name, local_regions in self._regions_by_layer.items():
+            remote_group = meta.layer_group_ids[layer_name]
+            for remote, local in zip(
+                remote_regions_by_layer[layer_name], local_regions
+            ):
+                spec = self.kv_cache_config.transfer_groups[
+                    group_by_layer[layer_name]
+                ].kv_cache_specs[layer_name]
+                if isinstance(spec, MambaSpec):
+                    kind = "state"
+                elif (
+                    self.region_token_layouts[local] is not None
+                    and remote_layouts[remote] is not None
+                ):
+                    kind = "tokens"
+                else:
+                    kind = "blocks"
+                layer_pairs[
+                    (remote, local, group_by_layer[layer_name], remote_group, kind)
+                ] = None
+
+        # Mamba state: the sub-descs of each SSM region, in the order the
+        # Mamba descs list the regions.
+        assert self._conv_decomp is not None
+        ssm_descs_per_region = len(self._conv_decomp.local_conv_offsets) + 1
+        local_ssm_slot = {
+            region: slot for slot, region in enumerate(self._ssm_region_indices)
+        }
+        assert pairs.remote_ssm_regions is not None
+        remote_ssm_slot = {
+            region: slot for slot, region in enumerate(pairs.remote_ssm_regions)
+        }
+        device_mem_type = self.nixl_memory_type
+        local_ssm_offset = 0
+        local_descs[device_mem_type].extend(
+            map(tuple, self._build_mamba_local(local_base_addrs).tolist())
+        )
+        remote_ssm_offset = None
+
+        layout_pairs = []
+        for remote, local, local_group, remote_group, kind in layer_pairs:
+            if kind == "state":
+                if remote_ssm_offset is None:
+                    remote_ssm_offset = count(remote_descs)
+                    remote_descs.extend(
+                        map(
+                            tuple,
+                            self._build_mamba_remote(
+                                meta, 1, transfer_info, pairs
+                            ).tolist(),
+                        )
+                    )
+                subs = range(ssm_descs_per_region)
+                layout_pairs.append(
+                    _LayoutPair(
+                        kind=kind,
+                        local_group=local_group,
+                        remote_group=remote_group,
+                        local_mem_type=device_mem_type,
+                        local_offset=local_ssm_offset,
+                        remote_offset=remote_ssm_offset,
+                        local_num_blocks=self._logical_num_blocks,
+                        remote_num_blocks=meta.num_blocks
+                        // meta.physical_blocks_per_logical_kv_block,
+                        local_state_descs=tuple(
+                            local_ssm_slot[local] * ssm_descs_per_region + sub
+                            for sub in subs
+                        ),
+                        remote_state_descs=tuple(
+                            remote_ssm_slot[remote] * ssm_descs_per_region + sub
+                            for sub in subs
+                        ),
+                    )
+                )
+                continue
+            assert meta.region_num_blocks is not None
+            if kind == "blocks":
+                if self.block_len_per_layer[local] != meta.block_lens[remote]:
+                    raise NotImplementedError(
+                        f"KV region {remote} of engine {meta.engine_id} and local "
+                        f"region {local} hold blocks of different lengths that "
+                        "cannot be paired by token."
+                    )
+                run = 0
+                local_layout = remote_layout = None
+            else:
+                local_layout = self.region_token_layouts[local]
+                remote_layout = remote_layouts[remote]
+                assert local_layout is not None and remote_layout is not None
+                if local_layout.segment_bytes != remote_layout.segment_bytes:
+                    raise NotImplementedError(
+                        f"KV region {remote} of engine {meta.engine_id} stores its "
+                        f"tokens unlike local region {local}."
+                    )
+                run = math.gcd(local_layout.page_tokens, remote_layout.page_tokens)
+            mem_type, offset = local_offset(local, run)
+            layout_pairs.append(
+                _LayoutPair(
+                    kind=kind,
+                    local_group=local_group,
+                    remote_group=remote_group,
+                    local_mem_type=mem_type,
+                    local_offset=offset,
+                    remote_offset=remote_offset(remote, run),
+                    local_num_blocks=self.region_num_blocks[local],
+                    remote_num_blocks=meta.region_num_blocks[remote],
+                    local_block_tokens=local_layout.block_tokens if local_layout else 0,
+                    remote_block_tokens=(
+                        remote_layout.block_tokens if remote_layout else 0
+                    ),
+                    run=run,
+                    num_segments=len(local_layout.segment_bytes) if local_layout else 1,
+                )
+            )
+
+        local_handles = {
+            mem_type: self.nixl_wrapper.prep_xfer_dlist(
+                "NIXL_INIT_AGENT",
+                self._pack_strided_descs(descs),
+                mem_type=mem_type,
+            )
+            for mem_type, descs in local_descs.items()
+            if descs
+        }
+        remote_handle = self.nixl_wrapper.prep_xfer_dlist(
+            remote_agent_name,
+            self._pack_strided_descs(remote_descs),
+            mem_type=remote_mem_types.pop(),
+        )
+        logger.info(
+            "Pairing KV blocks with engine %s by token layout: %d layer pairs.",
+            meta.engine_id,
+            len(layout_pairs),
+        )
+        return _LayoutReads(
+            pairs=layout_pairs,
+            local_handles=local_handles,
+            remote_handle=remote_handle,
+            remote_physical_per_logical=meta.physical_blocks_per_logical_kv_block,
+        )
+
+    @staticmethod
+    def _layout_read_desc_ids(
+        reads: _LayoutReads,
+        local_block_ids: BlockIds,
+        remote_block_ids: BlockIds,
+        num_tokens: int,
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Local memory type -> (local, remote) desc ids reading a request.
+
+        `local_block_ids` are local kernel block ids, `remote_block_ids` the
+        peer's logical ones. Each side allocates whole blocks up to the last
+        of `num_tokens`, while a local prefix hit starts the local list later,
+        so attention lists pair from their ends.
+        """
+        if not local_block_ids:
+            # A full prefix cache hit lists no groups.
+            return {}
+        remote_ppl = reads.remote_physical_per_logical
+        ids: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = defaultdict(
+            lambda: ([], [])
+        )
+        for pair in reads.pairs:
+            local = np.asarray(local_block_ids[pair.local_group], dtype=np.int64)
+            remote = np.asarray(remote_block_ids[pair.remote_group], dtype=np.int64)
+            if pair.kind == "state":
+                # Normally a single state slot per side. A longer remote list
+                # carries positions D already holds; a longer local list holds
+                # the position D recomputes itself.
+                num = min(len(local), len(remote))
+                local, remote = local[:num], remote[len(remote) - num :]
+                local_ids = (
+                    np.asarray(pair.local_state_descs)[:, None] * pair.local_num_blocks
+                    + local
+                )
+                remote_ids = (
+                    np.asarray(pair.remote_state_descs)[:, None]
+                    * pair.remote_num_blocks
+                    + remote
+                )
+            else:
+                if remote_ppl > 1:
+                    remote = (
+                        remote[:, None] * remote_ppl + np.arange(remote_ppl)
+                    ).ravel()
+                if pair.kind == "blocks":
+                    num = min(len(local), len(remote))
+                    local_ids = local[len(local) - num :]
+                    remote_ids = remote[len(remote) - num :]
+                else:
+                    local_ids, remote_ids = _token_run_desc_ids(
+                        pair, local, remote, num_tokens
+                    )
+            local_list, remote_list = ids[pair.local_mem_type]
+            local_list.append(pair.local_offset + np.ravel(local_ids))
+            remote_list.append(pair.remote_offset + np.ravel(remote_ids))
+        return {
+            mem_type: (np.concatenate(local), np.concatenate(remote))
+            for mem_type, (local, remote) in ids.items()
+        }
 
     def _add_remote_stage(
         self,
@@ -4514,6 +5064,9 @@ class NixlBaseConnectorWorker:
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
                 self.nixl_wrapper.release_dlist_handle(handle)
+            if (reads := stage.layout_reads) is not None:
+                for handle in (reads.remote_handle, *reads.local_handles.values()):
+                    self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)

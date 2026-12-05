@@ -34,7 +34,7 @@ from vllm.utils.deep_gemm import (
 )
 from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d, get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -242,6 +242,21 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return [32, 64, 128]
+
+    @classmethod
+    def get_kv_cache_page_segments(cls, kv_cache_spec) -> tuple[int, tuple[int, ...]]:
+        # indexer_k_quant_and_cache stores a page's FP8 keys, then their FP32
+        # scales, one per 128 values.
+        row_bytes = kv_cache_spec.head_size * get_dtype_size(kv_cache_spec.dtype)
+        num_values = row_bytes * 32 // 33
+        if num_values + num_values // 32 != row_bytes:
+            raise NotImplementedError(
+                f"Unknown indexer cache row of {row_bytes} bytes."
+            )
+        return max(kv_cache_spec.tokens_per_state, 1), (
+            num_values,
+            row_bytes - num_values,
+        )
 
     @staticmethod
     def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
