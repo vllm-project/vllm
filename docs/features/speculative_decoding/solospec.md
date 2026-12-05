@@ -23,7 +23,9 @@ token that the sampler produced; it has no KV yet. Each decode step:
    is the pending token, and each other row is a carry row or a mask row.
    Attention in the block is non-causal: each row sees the committed context
    and every row of its block.
-3. The sampler draws draft `r` from the output of row `r`.
+3. The sampler draws draft `r` from the output of row `r`, or a correlator
+   in the adapter folder picks the drafts of the block together (see
+   [Correlator](#correlator)).
 
 - **Mask row**: a draft row whose input is the embedding of `mask_token_id`.
 - **Carry row**: a draft row whose input comes from the last verification,
@@ -142,6 +144,7 @@ other than its path live there:
 | `carry_top_k` | `8` | Width of the verifier distribution that seeds each carry row. `0` drafts from mask tokens only. |
 | `carry_last_verify_row` | `true` | Whether the carry also seeds the draft row that the last verify row predicts. Some training recipes leave that row a mask token; their adapters set `false`. |
 | `skip_layers` | `[]` | Decoder blocks that the draft pass leaves out, for an adapter trained without them (`model.layers.<index>`). |
+| `correlator` | none | Subfolder of the adapter folder (also after links are resolved) with a LiLiCorr correlator that picks the draft tokens (see [Correlator](#correlator)). |
 
 Other keys are ignored with a warning.
 
@@ -149,5 +152,42 @@ Other keys are ignored with a warning.
 {
   "mask_token_id": 18,
   "carry_top_k": 8
+}
+```
+
+### Correlator
+
+By default, each draft token is the argmax (or a sample) of its own row's
+logits. A [LiLiCorr](lilicorr.md) correlator (`LiLiCorrHead`) picks
+the tokens of the block together: it takes the top-k candidates of each draft
+row and scores each transition from a candidate of one row to a candidate of
+the next row. Its inputs are the candidates' token embeddings (from the
+target's embedding layer, which can be quantized) and log probabilities, the
+hidden states of the draft rows, and the verifier's hidden state at the last
+accepted token. A walk over the scores picks the tokens, as for LiLiCorr. With
+probabilistic drafts, the proposal distribution covers the k candidates of
+each row; verification stays lossless.
+
+The correlator folder, named by `correlator`, holds two files:
+
+- `config.json`: `block_size` (the trained block, so `num_speculative_tokens`
+  is at most `block_size - 1`), `hidden_size` (the target's), `rms_norm_eps`
+  and the `lilicorr_*` keys of `LiLiCorrHead`. A quantized correlator is not
+  supported.
+- `model.safetensors`: every tensor of `LiLiCorrHead` in the model dtype,
+  under its module names (an optional `lilicorr.` prefix is removed).
+
+At startup, SoloSpec refuses a correlator folder outside the adapter folder,
+names a missing file or key and a mismatch with the other unmet
+requirements, and refuses missing or unknown tensors and tensors of another
+shape or dtype. The correlator must be trained on the rows of this target's
+draft pass with this adapter; a LiLiCorr drafter's correlator was trained on
+other hidden states.
+
+```json
+{
+  "mask_token_id": 18,
+  "carry_top_k": 8,
+  "correlator": "correlator"
 }
 ```

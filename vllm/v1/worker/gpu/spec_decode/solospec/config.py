@@ -17,6 +17,24 @@ if TYPE_CHECKING:
 
 # The settings file of an adapter folder: how the adapter was trained.
 SETTINGS_FILE = "solospec_config.json"
+# The files of a correlator folder (see `correlator.py`).
+CORRELATOR_CONFIG_FILE = "config.json"
+CORRELATOR_WEIGHTS_FILE = "model.safetensors"
+# The keys of CORRELATOR_CONFIG_FILE: the head's shape and the keys of
+# LiLiCorrHead.
+CORRELATOR_CONFIG_KEYS = (
+    "block_size",
+    "hidden_size",
+    "rms_norm_eps",
+    "lilicorr_hidden_size",
+    "lilicorr_candidate_topk",
+    "lilicorr_num_layers",
+    "lilicorr_num_heads",
+    "lilicorr_mlp_ratio",
+    "lilicorr_factor_dim",
+    "lilicorr_vector_eps",
+    "lilicorr_logit_scale",
+)
 
 
 class SoloSpecOptions(BaseModel):
@@ -51,6 +69,10 @@ class SoloSpecSettings(BaseModel):
     """Decoder blocks that the draft pass leaves out, by module name in the
     language model (`model.layers.<index>`), for an adapter trained without
     them."""
+    correlator: str | None = Field(default=None, min_length=1)
+    """Subfolder of the adapter folder with a LiLiCorr correlator, which picks
+    the draft tokens of a block together (see `correlator.py`). None draws
+    each draft token from its own row."""
 
 
 @cache
@@ -72,6 +94,46 @@ def load_settings(folder: str) -> SoloSpecSettings:
             "exist. It needs at least mask_token_id."
         )
     return SoloSpecSettings.model_validate(json.loads(path.read_text()))
+
+
+def resolve_correlator_dir(adapter_dir: str, name: str) -> Path:
+    """The correlator folder `name` of the adapter in `adapter_dir`. The
+    correlator ships with the adapter, so the folder must be inside the
+    adapter folder, also after links are resolved."""
+    root = Path(adapter_dir).resolve()
+    folder = (root / name).resolve()
+    if root not in folder.parents:
+        raise ValueError(
+            f"The correlator folder {name!r} of the adapter in {root} is not a "
+            "folder inside it."
+        )
+    return folder
+
+
+def load_correlator_config(folder: Path) -> dict[str, Any]:
+    """The config file of the correlator in `folder`."""
+    return json.loads((folder / CORRELATOR_CONFIG_FILE).read_text())
+
+
+def unmet_correlator_requirements(
+    folder: Path, hidden_size: int, num_steps: int
+) -> list[str]:
+    """The requirements of the correlator in `folder` that it does not meet,
+    by name, for a target with `hidden_size` and `num_steps` drafts."""
+    files = (CORRELATOR_CONFIG_FILE, CORRELATOR_WEIGHTS_FILE)
+    if missing := [name for name in files if not (folder / name).is_file()]:
+        return [f"the correlator files {missing} in {folder}"]
+    config = load_correlator_config(folder)
+    if missing := [key for key in CORRELATOR_CONFIG_KEYS if key not in config]:
+        return [f"the keys {missing} in {folder / CORRELATOR_CONFIG_FILE}"]
+    requirements = {
+        "an unquantized correlator": not config.get("quantization_config"),
+        f"a correlator for hidden states of {hidden_size} values, not "
+        f"{config['hidden_size']}": config["hidden_size"] == hidden_size,
+        "num_speculative_tokens below the correlator's block_size "
+        f"{config['block_size']}": num_steps < config["block_size"],
+    }
+    return [name for name, met in requirements.items() if not met]
 
 
 def unmet_requirements(
@@ -164,9 +226,13 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """The adapter's skipped layers, which set the draft model's layers
-        (the adapter path is in the speculator options)."""
-        return [self.settings.skip_layers]
+        """What shapes the compiled draft graphs: the adapter's skipped
+        layers, and the correlator's config and draft length (the adapter path
+        is in the speculator options)."""
+        factors: list[Any] = [self.settings.skip_layers]
+        if (folder := self.correlator_dir) is not None:
+            factors += [load_correlator_config(folder), self.num_speculative_tokens]
+        return factors
 
     @property
     def options(self) -> SoloSpecOptions:
@@ -182,6 +248,12 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
     def settings(self) -> SoloSpecSettings:
         """The settings file of the adapter folder."""
         return load_settings(self.adapter_dir)
+
+    @property
+    def correlator_dir(self) -> Path | None:
+        """The folder of the adapter's correlator, if it has one."""
+        name = self.settings.correlator
+        return None if name is None else resolve_correlator_dir(self.adapter_dir, name)
 
     @property
     def num_lookahead_tokens(self) -> int:

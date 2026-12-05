@@ -78,8 +78,10 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inpu
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SoloSpecSpeculatorConfig,
+    unmet_correlator_requirements,
     unmet_requirements,
 )
+from vllm.v1.worker.gpu.spec_decode.solospec.correlator import CorrelatorHead
 from vllm.v1.worker.gpu.spec_decode.solospec.cudagraph import (
     SoloSpecCudaGraphManager,
 )
@@ -142,7 +144,15 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         assert isinstance(config, SoloSpecSpeculatorConfig)
         self.adapter_dir = config.adapter_dir
         self.settings = config.settings
-        if unmet := unmet_requirements(vllm_config, self.settings):
+        correlator_dir = config.correlator_dir
+        unmet = unmet_requirements(vllm_config, self.settings)
+        if correlator_dir is not None:
+            unmet += unmet_correlator_requirements(
+                correlator_dir,
+                vllm_config.model_config.get_hidden_size(),
+                config.num_speculative_tokens,
+            )
+        if unmet:
             raise ValueError(
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
@@ -158,6 +168,17 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.draft: SoloSpecDraft | None = None
         self.carry: SoloSpecCarry | None = None
         self.draft_head_slot = DraftHeadSlot()
+        self.correlator: CorrelatorHead | None = None
+        if correlator_dir is not None:
+            self.correlator = CorrelatorHead(
+                correlator_dir,
+                num_steps=self.num_speculative_steps,
+                max_num_reqs=self.max_num_reqs,
+                hidden_size=self.hidden_size,
+                dtype=self.dtype,
+                device=device,
+            )
+            self.draft_head_slot.fill(self._draft_with_correlator)
 
         # Each request's block is the pending token plus one row per draft.
         self.num_query_per_req = 1 + self.num_speculative_steps
@@ -224,6 +245,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             # A target that runs eagerly is not written for torch.compile, so
             # its draft pass runs eagerly too.
             self.draft_forward = partial(self.draft.model, input_ids=None)
+        if self.correlator is not None:
+            self.correlator.load(self.vllm_config)
         logger.info(
             "SoloSpec draft pass with the adapter in %s: it allocated %.3f GB.",
             self.adapter_dir,
@@ -244,7 +267,10 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         draft_forward = getattr(self, "draft_forward", None)
         if isinstance(draft_forward, nn.Module):
             remove_bytecode_hooks(draft_forward)
+        if self.correlator is not None and self.correlator.head is not None:
+            remove_bytecode_hooks(self.correlator.head)
         self.draft = None
+        self.correlator = None
         # A draft head can refer back to the speculator.
         self.draft_head_slot = DraftHeadSlot()
         super().shutdown()
@@ -373,6 +399,13 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         the draft head, which map the rows (`DraftLogitsCache.row_mapping`)."""
         return True
 
+    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+        """With a correlator, FP32 with -inf outside the candidates, as for
+        LiLiCorr: its sampler writes the scores of the candidates only."""
+        if self.correlator is not None:
+            return torch.float32, -float("inf")
+        return super().draft_logits_spec(vllm_config)
+
     def _prepare_inputs_embeds(
         self,
         num_reqs: int,
@@ -484,6 +517,27 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             num_reqs, self.num_speculative_steps
         )
 
+    def _draft_with_correlator(self, hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """The correlator as the draft head: it picks the drafts among the
+        top-k candidates of the draft rows' logits."""
+        assert self.correlator is not None
+        candidates = self.correlator.candidates(
+            self.compute_draft_logits(hidden_rows, 0)
+        )
+        self.correlator.draft(
+            hidden_rows,
+            *candidates,
+            num_reqs,
+            self.embed_tokens,
+            self.sample_pos,
+            self.sample_idx_mapping,
+            self.temperature,
+            self.seeds,
+            self.draft_tokens,
+            self.draft_logits,
+            self.use_fp64_gumbel,
+        )
+
     @torch.inference_mode()
     def propose(
         self,
@@ -586,6 +640,10 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self._prepare_inputs_embeds(
             num_reqs, num_tokens_padded, input_batch, num_rejected
         )
+        if self.correlator is not None:
+            self.correlator.prepare_anchor(
+                last_hidden_states, input_batch.query_start_loc, num_rejected, num_reqs
+            )
         draft_attn_metadata = self._build_uniform_attn_metadata(
             num_reqs=num_reqs,
             batch_desc=batch_desc,

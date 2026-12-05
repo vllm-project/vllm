@@ -3,20 +3,43 @@
 import json
 
 import pytest
+import safetensors.torch
 import torch
 from transformers import NemotronHConfig, Qwen3Config
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from tests.v1.attention.utils import create_vllm_config
-from vllm.config import SpeculativeConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    SpeculativeConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.lilicorr import LiLiCorrHead
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
+from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+    CORRELATOR_CONFIG_FILE,
+    CORRELATOR_WEIGHTS_FILE,
     SETTINGS_FILE,
     SoloSpecSettings,
     load_settings,
+    resolve_correlator_dir,
+    unmet_correlator_requirements,
     unmet_requirements,
 )
+from vllm.v1.worker.gpu.spec_decode.solospec.correlator import CorrelatorHead
 from vllm.v1.worker.gpu.spec_decode.solospec.speculator import DraftHeadSlot
 
 MASK = 3
@@ -174,3 +197,288 @@ def test_a_second_draft_head_is_refused():
     ):
         slot.fill(second)
     assert slot.head is first
+
+
+# A correlator for a Nemotron-H target that drafts 3 tokens in blocks of 4,
+# with a small head.
+CORRELATOR_CONFIG = {
+    "block_size": 4,
+    "hidden_size": NemotronHConfig().hidden_size,
+    "rms_norm_eps": NemotronHConfig().layer_norm_epsilon,
+    "lilicorr_hidden_size": 8,
+    "lilicorr_candidate_topk": 4,
+    "lilicorr_num_layers": 1,
+    "lilicorr_num_heads": 2,
+    "lilicorr_mlp_ratio": 2.0,
+    "lilicorr_factor_dim": 4,
+    "lilicorr_vector_eps": 1e-6,
+    "lilicorr_logit_scale": 3.0,
+}
+NUM_STEPS = CORRELATOR_CONFIG["block_size"] - 1
+
+
+def _eager_config() -> VllmConfig:
+    """A config that builds the correlator's head uncompiled."""
+    return VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+
+
+@pytest.fixture
+@override_parallel_groups(SingleRankGroup())
+def correlator_folder(tmp_path):
+    """A correlator folder with a random head. The tests build heads in
+    parallel groups of one rank."""
+    with set_current_vllm_config(_eager_config()):
+        head = LiLiCorrHead(
+            model_hidden_size=CORRELATOR_CONFIG["hidden_size"],
+            block_size=CORRELATOR_CONFIG["block_size"],
+            rms_norm_eps=CORRELATOR_CONFIG["rms_norm_eps"],
+            config=CORRELATOR_CONFIG,
+        )
+    with torch.no_grad():
+        for parameter in head.parameters():
+            parameter.normal_(std=0.3)
+    (tmp_path / CORRELATOR_CONFIG_FILE).write_text(json.dumps(CORRELATOR_CONFIG))
+    safetensors.torch.save_file(
+        {f"lilicorr.{name}": value for name, value in head.state_dict().items()},
+        tmp_path / CORRELATOR_WEIGHTS_FILE,
+    )
+    yield tmp_path, head.state_dict()
+
+
+def _correlator(folder, device="cpu", dtype=torch.bfloat16):
+    """The loaded correlator of `folder`, for 4 requests."""
+    correlator = CorrelatorHead(
+        folder,
+        num_steps=NUM_STEPS,
+        max_num_reqs=4,
+        hidden_size=CORRELATOR_CONFIG["hidden_size"],
+        dtype=dtype,
+        device=torch.device(device),
+    )
+    correlator.load(_eager_config())
+    return correlator
+
+
+def test_correlator_folder_must_fit_the_target(correlator_folder):
+    """The correlator is a folder inside the adapter folder, also after links
+    are resolved. SoloSpec names every requirement that it does not meet: its
+    files and keys, an unquantized head for the target's hidden states, and a
+    trained block longer than the drafts. Loading refuses a missing or an
+    unknown tensor (including an INT8 bias that the head does not have), a
+    tensor of another shape or dtype, and a tensor under two names."""
+    folder, weights = correlator_folder
+    (folder / "head").mkdir()
+    (folder / "outside").symlink_to(folder.parent, target_is_directory=True)
+    assert resolve_correlator_dir(str(folder), "head") == (folder / "head").resolve()
+    for name in (".", "..", "/head", "outside"):
+        with pytest.raises(ValueError, match="not a folder inside it"):
+            resolve_correlator_dir(str(folder), name)
+    hidden_size = CORRELATOR_CONFIG["hidden_size"]
+    assert unmet_correlator_requirements(folder, hidden_size, NUM_STEPS) == []
+    (unmet,) = unmet_correlator_requirements(folder / "x", hidden_size, NUM_STEPS)
+    assert CORRELATOR_CONFIG_FILE in unmet and CORRELATOR_WEIGHTS_FILE in unmet
+
+    config_file = folder / CORRELATOR_CONFIG_FILE
+    quantized = {"quantization_config": {"quant_algo": "NVFP4"}}
+    config_file.write_text(json.dumps(CORRELATOR_CONFIG | quantized))
+    wide = 2 * hidden_size
+    assert unmet_correlator_requirements(folder, wide, NUM_STEPS + 1) == [
+        "an unquantized correlator",
+        f"a correlator for hidden states of {wide} values, not {hidden_size}",
+        f"num_speculative_tokens below the correlator's block_size {NUM_STEPS + 1}",
+    ]
+    config = {k: v for k, v in CORRELATOR_CONFIG.items() if k != "lilicorr_num_heads"}
+    config_file.write_text(json.dumps(config))
+    (unmet,) = unmet_correlator_requirements(folder, hidden_size, NUM_STEPS)
+    assert "lilicorr_num_heads" in unmet
+
+    config_file.write_text(json.dumps(CORRELATOR_CONFIG))
+    for changed, match in (
+        ({k: v for k, v in weights.items() if k != "slot_embedding"}, "slot_embedding"),
+        (weights | {"output_norm.bias": torch.zeros(1, dtype=torch.int8)}, "norm.bias"),
+        (weights | {"same_slot_bias": torch.zeros(3)}, "same_slot_bias"),
+        (weights | {"same_slot_bias": torch.zeros(2, dtype=torch.int8)}, "same_slot"),
+        (weights | {"lilicorr.same_slot_bias": torch.zeros(2)}, "two names"),
+    ):
+        safetensors.torch.save_file(changed, folder / CORRELATOR_WEIGHTS_FILE)
+        with pytest.raises(ValueError, match=match):
+            _correlator(folder)
+
+
+def _nvfp4_embedding(dtype=torch.bfloat16):
+    """A Nemotron-H token embedding stored as NVFP4: its weight holds packed
+    codes, so only its forward gives embeddings."""
+    config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": [],
+                "group_size": 16,
+                "quantized_layers": {
+                    "model.embed_tokens": {
+                        "quant_algo": "W4A16_NVFP4",
+                        "group_size": 16,
+                    }
+                },
+            }
+        }
+    )
+    vocab_size, hidden_size = (
+        NemotronHConfig().vocab_size,
+        NemotronHConfig().hidden_size,
+    )
+    layer = VocabParallelEmbedding(
+        vocab_size,
+        hidden_size,
+        params_dtype=dtype,
+        quant_config=config,
+        prefix="model.embed_tokens",
+    )
+    for name, value in (
+        ("weight", torch.randint(0, 256, layer.weight.shape, dtype=torch.uint8)),
+        ("weight_scale", torch.rand(layer.weight_scale.shape).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor(0.03)),
+    ):
+        layer.weight_loader(getattr(layer, name), value)
+    with set_default_torch_dtype(dtype):
+        layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight.dtype == torch.uint8
+    return layer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_correlator_drafts_along_the_best_transitions(correlator_folder):
+    """Two requests verified 4 rows each. The first rejected one draft, the
+    second none, so the anchors are verifier rows 2 and 7. The head scores
+    the top-4 candidates of each draft row (the mask token is at -inf in the
+    logits) from their embeddings, which come from the target's quantized
+    embedding layer, and a greedy draft takes the best transition from the
+    token before."""
+    folder, _ = correlator_folder
+    with torch.device("cuda"):
+        correlator = _correlator(folder, "cuda")
+        embedding = _nvfp4_embedding()
+        hidden_size = CORRELATOR_CONFIG["hidden_size"]
+        verifier_rows = torch.randn(8, hidden_size, dtype=torch.bfloat16)
+        correlator.prepare_anchor(
+            verifier_rows, torch.tensor([0, 4, 8]), torch.tensor([1, 0]), 2
+        )
+        assert torch.equal(correlator.anchor_hidden[:2], verifier_rows[[2, 7]])
+        assert correlator.anchor_valid.tolist() == [True, True, False, False]
+
+        rows = torch.randn(2 * NUM_STEPS, hidden_size, dtype=torch.bfloat16)
+        logits = torch.randn(2 * NUM_STEPS, embedding.num_embeddings)
+        logits[:, MASK] = float("-inf")
+        tokens = torch.full((4, NUM_STEPS), -1, dtype=torch.int64)
+        correlator.draft(
+            rows,
+            *correlator.candidates(logits),
+            2,
+            embedding,
+            # sample_pos, idx_mapping, temperature, seeds
+            torch.arange(2 * NUM_STEPS) + 10,
+            torch.tensor([3, 1]).repeat_interleave(NUM_STEPS),
+            torch.zeros(4),
+            torch.zeros(4, dtype=torch.int64),
+            tokens,
+            None,
+            False,
+        )
+
+        candidates = logits.topk(4).indices
+        assert not (candidates == MASK).any()
+        log_probs = compute_token_logprobs(logits, candidates)
+        shape = (2, NUM_STEPS, 4)
+        scores = correlator.head(
+            embedding(candidates.view(shape)),
+            log_probs.view(shape),
+            rows.view(2, NUM_STEPS, -1),
+            verifier_rows[[2, 7]],
+            torch.tensor([True, True]),
+        )
+    assert correlator.sampler is not None
+    realized = correlator.sampler.scores
+    candidates = candidates.view(shape)
+    for row in range(2):
+        previous = 0
+        for step in range(NUM_STEPS):
+            assert torch.equal(realized[row, step], scores[row, step, previous])
+            previous = realized[row, step].argmax()
+            assert tokens[row, step] == candidates[row, step, previous]
+    assert (tokens[2:] == -1).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("probabilistic", [False, True])
+@torch.no_grad()
+def test_correlator_draft_replays_in_a_cuda_graph(correlator_folder, probabilistic):
+    """The draft graph captures the candidates, their quantized embeddings,
+    the head and the walk. A replay with new logits, draft rows and anchors
+    drafts as an eager call does."""
+    folder, _ = correlator_folder
+    with torch.device("cuda"):
+        correlator = _correlator(folder, "cuda")
+        embedding = _nvfp4_embedding()
+        hidden_size = CORRELATOR_CONFIG["hidden_size"]
+        logits = torch.empty(2 * NUM_STEPS, embedding.num_embeddings)
+        rows = torch.empty(2 * NUM_STEPS, hidden_size, dtype=torch.bfloat16)
+        verifier_rows = torch.empty(8, hidden_size, dtype=torch.bfloat16)
+        cache = None
+        if probabilistic:
+            cache = DraftLogitsCache(
+                4,
+                NUM_STEPS,
+                embedding.num_embeddings,
+                dtype=torch.float32,
+                fill=-float("inf"),
+                device=torch.device("cuda"),
+            )
+        tokens = torch.zeros(4, NUM_STEPS, dtype=torch.int64)
+        query_start_loc, num_rejected = torch.tensor([0, 4, 8]), torch.tensor([1, 0])
+        # sample_pos, idx_mapping, temperature, seeds
+        buffers = (
+            torch.arange(2 * NUM_STEPS) + 10,
+            torch.tensor([3, 1]).repeat_interleave(NUM_STEPS),
+            torch.ones(4),
+            torch.arange(4),
+        )
+
+    def refresh():
+        """New draft logits (the mask token at -inf), rows and anchors."""
+        for tensor in (logits, rows, verifier_rows):
+            tensor.normal_()
+        logits[:, MASK] = float("-inf")
+        correlator.prepare_anchor(verifier_rows, query_start_loc, num_rejected, 2)
+
+    def draft():
+        candidates = correlator.candidates(logits)
+        correlator.draft(
+            rows, *candidates, 2, embedding, *buffers, tokens, cache, False
+        )
+
+    # What a draft of the 2 requests writes; the cache also keeps their last
+    # candidates.
+    sampler = correlator.sampler
+    assert sampler is not None
+    outputs = [tokens, sampler.scores[:2], sampler.cached_candidate_ids]
+    outputs += [cache.values] if cache is not None else []
+    refresh()
+    draft()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        draft()
+    refresh()
+    before = [t.clone() for t in outputs]
+    graph.replay()
+    replayed = [t.clone() for t in outputs]
+    for tensor, saved in zip(outputs, before):
+        tensor.copy_(saved)
+    draft()
+    for tensor, saved in zip(outputs, replayed):
+        assert torch.equal(tensor, saved)
+    assert not (tokens[:2] == MASK).any()
+    if cache is not None:
+        # The proposal covers the 4 candidates of each draft row.
+        assert (cache.values[[3, 1]].isfinite().sum(-1) == 4).all()
