@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
 from tests.models.inkling2.test_attention import shear_rel_logits
+from vllm import envs
 from vllm.models.inkling2 import (
     attention_prologue,
     attn_res,
@@ -289,17 +290,18 @@ def test_attn_res_without_norm_returns_fp32_mix(num_stack, with_addend, tokens):
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.parametrize("rank", [24, 64])
 @pytest.mark.parametrize("tokens", [1, 300])
-def test_loop_blend_matches_per_stream_controllers(tokens):
+def test_loop_blend_matches_per_stream_controllers(tokens, rank):
     """The stream-batched controllers (shared `dest` and norm weight, as a
     local layer's q/k/v) equal each stream's reference controller followed by
-    its RMSNorm."""
+    its RMSNorm, also for a gate rank the fused kernels don't take."""
     from vllm.models.inkling2.nvidia.loop import (
         Inkling2LoopDecoderLayer,
         Inkling2MessageController,
     )
 
-    dim, rank, streams = 2304, 64, 3
+    dim, streams = 2304, 3
     down = torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
     gain_forget = torch.randn(streams, 2 * dim, rank, device=DEVICE) * 0.1
     layer: Any = SimpleNamespace(
@@ -321,6 +323,127 @@ def test_loop_blend_matches_per_stream_controllers(tokens):
         )
         ref = rms_norm(controller(dest[s], message[s]), norm_weight[s], 1e-6)
         torch.testing.assert_close(out[s].float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.parametrize("rank", [16, 64])
+@pytest.mark.parametrize("tokens", [1, 8, 32, 256])
+@pytest.mark.parametrize("streams,broadcast", [(3, True), (3, False), (1, False)])
+def test_fused_loop_blend_rounds_like_fp64_controller(tokens, streams, broadcast, rank):
+    """The fused small-batch controllers (the attention q/k/v streams, as a
+    local layer or a full layer, and the MLP stream) against an fp64
+    controller with the reference's bf16 roundings of the pair and the
+    hidden state: at most 3% of outputs miss the correctly rounded bf16 (a
+    hidden value on a rounding boundary moves its whole row), and the result
+    is deterministic. Only SM8x and SM90 select these kernels, but they are
+    plain Triton and run anywhere."""
+    from vllm.models.inkling2.nvidia.ops.loop import fused_controller
+
+    dim = 2304
+    gen = torch.Generator(device=DEVICE).manual_seed(tokens * 10 + streams)
+
+    def randn(*shape):
+        return torch.randn(*shape, device=DEVICE, generator=gen)
+
+    down = (randn(streams, rank, 2 * dim) * 0.02).bfloat16()
+    up = (randn(streams, 2 * dim, rank) * 0.1).bfloat16()
+    lead = 1 if broadcast else streams
+    dest = randn(lead, tokens, dim).expand(streams, -1, -1)
+    message = randn(streams, tokens, dim)
+    norm_weight = randn(lead, dim).bfloat16().expand(streams, -1)
+
+    out = fused_controller(dest, message, down, up, norm_weight, 1e-6)
+
+    d, m = dest.double(), message.double()
+
+    def rms(x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+
+    pair = torch.cat([rms(d), rms(m)], -1).bfloat16().double()
+    hidden = (pair @ down.double().transpose(1, 2)).bfloat16().double()
+    gain_forget = hidden @ up.double().transpose(1, 2)
+    gain, forget = gain_forget.tanh().split(dim, -1)
+    ref = rms((1 - forget) * d + gain * m) * norm_weight.double()[:, None]
+    torch.testing.assert_close(out.double(), ref, atol=2e-2, rtol=2e-2)
+    assert (out.double() != ref.bfloat16().double()).float().mean() < 0.03
+    again = fused_controller(dest, message, down, up, norm_weight, 1e-6)
+    assert torch.equal(out, again)
+
+
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.parametrize("rank", [16, 64])
+@pytest.mark.parametrize("streams,broadcast", [(3, True), (3, False), (1, False)])
+def test_fused_loop_blend_row_alone_equals_row_in_batch(streams, broadcast, rank):
+    """Every row of the fused controllers alone is bitwise equal to the same
+    row in batches of 1 to 256 tokens, across row-block edges. A block size
+    that follows the batch size changes a row's summation order, which moves
+    the row by one bf16 ulp only near a rounding boundary: so all rows are
+    compared, on inputs drawn on the CPU (the same on every GPU)."""
+    from vllm.models.inkling2.nvidia.ops.loop import fused_controller
+
+    dim, tokens = 2304, 256
+    gen = torch.Generator().manual_seed(streams * 100 + rank)
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=gen).to(DEVICE)
+
+    down = (randn(streams, rank, 2 * dim) * 0.02).bfloat16()
+    up = (randn(streams, 2 * dim, rank) * 0.1).bfloat16()
+    lead = 1 if broadcast else streams
+    dest = randn(lead, tokens, dim).expand(streams, -1, -1)
+    message = randn(streams, tokens, dim)
+    norm_weight = randn(lead, dim).bfloat16().expand(streams, -1)
+
+    def rows(start, stop):
+        msg = message[:, start:stop].contiguous()
+        return fused_controller(dest[:, start:stop], msg, down, up, norm_weight, 1e-6)
+
+    alone = torch.cat([rows(t, t + 1) for t in range(tokens)], dim=1)
+    for m in (1, 2, 8, 32, 64, 65, 128, 129, 256):
+        differ = (rows(0, m) != alone[:, :m]).any(-1).any(0).nonzero().flatten()
+        assert not differ.numel(), f"{m} tokens: rows {differ.tolist()} differ"
+
+
+@pytest.mark.parametrize(
+    "rank,fused",
+    [(8, False), (16, True), (24, False), (32, True), (48, False), (64, True)],
+)
+def test_fused_loop_blend_gate(rank, fused, monkeypatch):
+    """On SM8x the fused controllers take only power-of-two gate ranks of at
+    least 16 (the blend's `tl.dot` over the rank fails to compile for
+    others), and never batch-invariant mode, where batches over
+    `FUSED_MAX_TOKENS` tokens would round a row differently. Launches no
+    kernel."""
+    from vllm.models.inkling2.nvidia.ops import loop
+
+    platform = loop.current_platform
+    monkeypatch.setattr(platform, "is_device_capability_family", lambda f: f == 80)
+    monkeypatch.setattr(platform, "is_device_capability", lambda *_: False)
+    message = torch.empty(3, 8, 2304, device="meta")
+    down = torch.empty(3, rank, 4608, dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert loop.use_fused_controller(message, down) == fused
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert not loop.use_fused_controller(message, down)
+
+
+def test_fused_loop_blend_block_sizes_do_not_depend_on_tokens():
+    """Only the blend's row-block count may follow the number of tokens (its
+    column chunks are the RMSNorm's partial sums), and the down projection's
+    K split is the same for 1-16 rows and for more. Launches no kernel."""
+    from vllm.models.inkling2.nvidia.ops.ll_gemm_sm120 import _config
+    from vllm.models.inkling2.nvidia.ops.loop import FUSED_MAX_TOKENS, _launch
+
+    first = _launch(1, 2304)._replace(blocks=0)
+    for tokens in range(2, FUSED_MAX_TOKENS + 1):
+        assert _launch(tokens, 2304)._replace(blocks=0) == first, tokens
+    for streams, rank in ((3, 64), (1, 64), (3, 16)):
+        few, many = (_config(streams, rank, 4608, m) for m in (False, True))
+        assert (few.split, few.k_per_split, few.bk) == (
+            many.split,
+            many.k_per_split,
+            many.bk,
+        )
 
 
 def _dense_conv(x, weight, dyn):
