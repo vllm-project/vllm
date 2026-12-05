@@ -1,106 +1,19 @@
 # Sweep Tuning
 
-## Intel Arc Pro B70 / XPU sweeps
+Benchmark supported CPU, Intel XPU, and CUDA GPU recipes using one workflow:
+TP/DP -> concurrency -> scheduler. Start with the example below, then consult
+the [Details](#details) section when you need to customize the tuning.
 
-With `--hardware arc_pro_b70 --detect-hardware`, GPU-aware TP/DP candidate
-generation uses process-visible XPU devices rather than CPU NUMA nodes.
-Supported TP candidates are 1/2/4/8 (plus recipe TP), limited by GPU count
-and model attention/KV head constraints. Full-card DP layouts and TP-only
-layouts are evaluated; model/KV-cache fit remains a runtime check.
+## Getting Started
 
-The full workflow reuses concurrency and scheduler stages. Before generation,
-set a tested `max-model-len` in the recipe config or use an explicitly chosen
-model context compatible with available memory. XPU generator and benchmark
-runners are not yet hardware validated in all TP/DP configurations.
+The example uses Xeon 6 and Llama-3.1-8B-Instruct. For another registered
+hardware platform, select a model/hardware recipe and its matching vLLM
+environment. The sweep commands are otherwise shared.
 
-To avoid a busy port 8000, run the generated scripts with
-`VLLM_RECIPE_SWEEP_PORT=8001`.
+### 1. Start the vLLM Environment
 
-### B70 hardware-validation workflow
-
-Run the following commands from the vLLM repository root, inside an XPU-enabled
-environment or container where `vllm serve` and `vllm bench` work. The model
-must have an available B70 recipe and be accessible from the test environment.
-
-Generate a B70 full sweep (set `--max-model-len` to a tested context limit if
-needed):
-
-```bash
-python3 tools/recipes/recipe_json_to_vllm_config.py \
-  --model Qwen/Qwen3.5-4B --hardware arc_pro_b70 --detect-hardware \
-  --input-tokens 128 --output-tokens 128 --concurrency 32 \
-  --ttft-sla-ms 3000 --tpot-sla-ms 100 \
-  --config-out config.yml --env-out env.sh \
-  --generate-full-sweep --sweep-out-dir sweep_b70
-```
-
-Inspect generated candidates and dry-run the parallel-layout stage before
-running hardware measurements:
-
-```bash
-bash tools/recipes/sweep/validate_b70_sweep.sh sweep_b70 dry-run
-bash tools/recipes/sweep/validate_b70_sweep.sh sweep_b70 run
-```
-
-The `run` mode executes TP/DP, concurrency and scheduler stages. Inspect
-`sweep_b70/results`, `sweep_b70/*recommendation.json` and
-`sweep_b70/sweep-report.html`. The validation helper does not hide sweep
-failures; use benchmark artifacts and server logs to diagnose them.
-
-#### Optional B70 context-length capacity stage
-
-To select context capacity **between** parallel-layout tuning and concurrency
-tuning, execute the stages individually rather than using the `run` mode above:
-
-```bash
-./sweep_b70/run_full_sweep.sh --stages parallel-layout
-
-python3 tools/recipes/sweep/context_length_sweep.py \
-  --config sweep_b70/parallel-layout-config.yml \
-  --env env.sh --output-dir sweep_b70/context-length \
-  --candidates 4096,8192,16384,32768 \
-  --input-tokens 128 --output-tokens 128 \
-  --concurrency 32 --num-prompts 100 \
-  --ttft-sla-ms 3000 --tpot-sla-ms 100 \
-  --port 8001 --apply
-
-./sweep_b70/run_full_sweep.sh --stages concurrency,scheduler
-```
-
-Keep the same input/output workload shape throughout all stages. Context-length
-candidates are examples; choose values within the model's supported context and
-appropriate to available B70 memory. The runner saves per-candidate YAML,
-server and benchmark logs, `context-length-results.json` and
-`context-length-config.yml`. With `--apply`, it updates
-`parallel-layout-config.yml` and creates a `.before-context-sweep` backup;
-without `--apply`, it leaves the selected layout configuration unchanged.
-
-The selection objective is the **largest measured context length** satisfying
-P99 TTFT/TPOT thresholds, not maximum throughput. Failed starts and missing
-P99 metrics cannot qualify as passing results. This stage is optional and
-does not alter the default full-sweep workflow.
-
-Sweep tuning is optional. The converter always creates an initial `config.yml`
-that can be deployed directly. Scheduler calculation is disabled by default:
-TP/DP and concurrency stages remove explicit `max-num-seqs` and
-`max-num-batched-tokens` so vLLM resolves its normal scheduler defaults.
-
-Use `--tune-scheduler` only when you explicitly want workload-derived scheduler
-values before the dedicated scheduler stage. For benchmark-backed tuning, the
-recommended workflow is **Tune All**, which measures the serving stack in
-dependency order:
-
-```text
-TP/DP -> concurrency -> scheduler
-```
-
-The examples below assume tuning is run inside the target vLLM CPU container so
-hardware detection sees the same CPU, NUMA, memory, and cgroup limits as the
-deployment.
-
-## 1. Start the vLLM CPU Docker Shell
-
-From the vLLM source tree:
+From the vLLM repository root, start the target container. Ensure the model
+is accessible; for gated models, authenticate or export `HF_TOKEN` first.
 
 ```bash
 mkdir -p recipe-output
@@ -111,6 +24,7 @@ docker run --rm -it \
   --cap-add SYS_NICE \
   --shm-size=4g \
   -p 8000:8000 \
+  -e HF_TOKEN \
   -v "$PWD/tools/recipes:/recipes:ro" \
   -v "$PWD/recipe-output:/output" \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
@@ -118,14 +32,187 @@ docker run --rm -it \
   vllm/vllm-openai-cpu:latest-x86_64
 ```
 
-`/recipes` is mounted read-only from the source tree and `/output` is writable.
-Run the converter, generated sweep scripts, and hardware detection inside this
-container.
+`/recipes` is the read-only source mount and `/output` is the writable
+output directory. For XPU or CUDA, use the corresponding image and device
+access options instead of the CPU image.
 
-For additional container details, see
-[RUNTIME_TUNING.md](RUNTIME_TUNING.md#vllm-cpu-docker-shell).
+### 2. Generate and run the full sweep
 
-## 2. Recommended: Tune All
+Inside the container, generate the configuration and all three sweep stages:
+
+```bash
+python3 /recipes/recipe_json_to_vllm_config.py \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --hardware xeon6 \
+  --detect-hardware \
+  --input-tokens 128 \
+  --output-tokens 128 \
+  --concurrency 32 \
+  --ttft-sla-ms 3000 \
+  --tpot-sla-ms 100 \
+  --config-out /output/config.yml \
+  --env-out /output/env.sh \
+  --generate-full-sweep \
+  --sweep-out-dir /output/sweep
+```
+
+Run the sweep. Do not start a separate vLLM server first; the sweep manages
+its own servers. Use a fresh output directory for unrelated experiments.
+
+```bash
+/output/sweep/run_full_sweep.sh
+```
+
+### 3. Find and open the sweep report
+
+The full sweep attempts to generate `sweep-report.html` automatically after
+the tuning stages finish. Inspect the generated files inside the container:
+
+```bash
+ls -lh /output/sweep/
+```
+
+| Artifact | Container path | Host path (relative to the repository root) |
+| --- | --- | --- |
+| HTML report | `/output/sweep/sweep-report.html` | `recipe-output/sweep/sweep-report.html` |
+| Recommended server configuration | `/output/sweep/recommended-config.yml` | `recipe-output/sweep/recommended-config.yml` |
+| Recommendation data | `/output/sweep/recommendation.json` | `recipe-output/sweep/recommendation.json` |
+
+Open the host HTML file directly in a web browser. No web server is required.
+If the container is on a remote host, copy the HTML file to your local
+machine and open it there. The files persist after the container exits.
+
+If no SLA-feasible final configuration is found, a recommended YAML may not
+be available. If the run stops before generating a report, see
+[Post-Benchmark Reporting](#post-benchmark-reporting) for manual generation
+from available recommendation files.
+
+<details>
+<summary>Report template</summary>
+
+This is a compact preview of the generated HTML report, not measured results.
+Dashes stand for values populated from the benchmark results.
+
+#### vLLM Recipe Sweep — Llama-3.1-8B-Instruct (128 input / 128 output tokens)
+
+| Recommended concurrency | Output tokens/s | Mean p99 TTFT | Mean p99 TPOT | TTFT SLA | TPOT SLA | Required combined compliance |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| — | — | — | — | 3000 ms | 100 ms | 99% |
+
+#### Recommended configuration
+
+| Setting | Value |
+| --- | --- |
+| `tensor-parallel-size` | — |
+| `data-parallel-size` | — |
+| Max concurrency (deployment metadata) | — |
+| `max-num-seqs` | — |
+| `max-num-batched-tokens` | — |
+
+#### Stage summary
+
+| Stage | Status | Output tok/s | Goodput req/s | p99 TTFT ms | p99 TPOT ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Parallel layout | — | — | — | — | — |
+| Concurrency | — | — | — | — | — |
+| Scheduler | — | — | — | — | — |
+
+#### Concurrency candidates (excerpt)
+
+| Concurrency | Output tok/s | Req/s | Goodput req/s | Compliance | p99 TTFT ms | p99 TPOT ms | SLA | SLA reason |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | — | — | — | — | — | — | — | — |
+| 32 | — | — | — | — | — | — | — | — |
+
+The full report also includes parallel-layout and scheduler candidate tables
+and automatic observations about SLA failures and benchmark coverage.
+
+</details>
+
+### 4. Deploy the tuned configuration
+
+If `recommended-config.yml` was produced, start the tuned server:
+
+```bash
+source /output/env.sh
+vllm serve --config /output/sweep/recommended-config.yml
+```
+
+## Details
+
+<details>
+<summary>Expand tuning details</summary>
+
+### Hardware scope
+
+Sweep tuning is optional and applies to supported CPU, Intel XPU, and CUDA GPU
+recipes. The converter generates an initial deployable configuration before
+benchmarking. Hardware detection selects resources through the backend
+registered for the resolved recipe hardware ID.
+
+| Backend | Example registered hardware ID | Parallel-layout resources |
+| --- | --- | --- |
+| CPU | `xeon6` | Effective NUMA nodes and host memory |
+| Intel XPU | `arc_pro_b70` | Process-visible XPU devices and VRAM |
+| NVIDIA CUDA | `b200` | Process-visible CUDA devices and VRAM |
+
+The shared workflow tunes TP/DP, concurrency, and scheduler parameters in
+dependency order. Candidate generation and runtime policies depend on backend
+capabilities, model constraints, and available resources. Support for additional
+hardware IDs requires a registered backend; a recipe alone does not imply sweep
+support. Not every TP/DP combination has been validated on hardware.
+
+Use a tested model context limit when necessary (for example with
+`--max-model-len`). All examples below use Xeon 6; to tune another registered
+platform, select an available model/hardware recipe and use the corresponding
+vLLM environment with the required devices exposed.
+
+For benchmark-backed tuning, the recommended workflow is **Tune All**:
+
+```text
+TP/DP -> concurrency -> scheduler
+```
+
+### Environment and benchmark preparation
+
+Run detection and benchmarks in the deployment environment so process-visible
+CPU/NUMA resources, accelerator devices, and memory limits match production.
+Keep `/recipes` read-only and `/output` writable. To avoid a busy benchmark
+port, set `VLLM_RECIPE_SWEEP_PORT=8001` before running the generated scripts.
+Preview parallel-layout candidates with `run_parallel_layout_sweep.sh --dry-run`.
+
+See [Runtime Tuning](RUNTIME_TUNING.md#vllm-cpu-docker-shell) for the initial
+configuration workflow.
+
+### Configurable parameters
+
+| Converter option | Purpose |
+| --- | --- |
+| `--model`, `--hardware`, `--strategy` | Select the model, backend, and optional recipe strategy |
+| `--detect-hardware` | Discover effective resources; required for TP/DP and full sweeps |
+| `--input-tokens`, `--output-tokens` | Fixed benchmark workload shape |
+| `--concurrency` | Representative TP/DP load and adaptive search seed |
+| `--ttft-sla-ms`, `--tpot-sla-ms` | Latency objectives in milliseconds |
+| `--target-qps` | Optional workload hint for scheduler heuristics |
+| `--max-model-len` | Explicit context-length override |
+| `--tune-scheduler` | Opt in to workload-derived initial scheduler settings |
+| `--sweep-stage` | Select `parallel-layout`, `concurrency`, `scheduler`, or `all` |
+| `--config-out`, `--env-out`, `--sweep-out-dir` | Output paths |
+
+| Generated runner option or environment variable | Purpose |
+| --- | --- |
+| `--server-ready-timeout` | Server startup timeout in seconds |
+| `VLLM_RECIPE_SWEEP_PORT` | Benchmark server port (default 8000) |
+| `VLLM_RECIPE_SWEEP_RETRIES` | Opt-in retry count (default 0) |
+| `--stages` | Select stages in a generated full sweep |
+| `--resume` | Reuse existing benchmark results where supported |
+| `--growth-factor`, `--max-concurrency-cap` | Adaptive concurrency search controls; pass to the concurrency runner |
+
+See [Workload Information](RUNTIME_TUNING.md#workload-information) for the
+shared workload hints and [Select sweep stages](#select-sweep-stages) for
+stage selection and compatible flags.
+
+### Recommended: Tune All
 
 Use `--generate-full-sweep` by default when you want benchmark-backed runtime
 tuning. It measures TP/DP first, then the highest useful concurrency, then
@@ -152,7 +239,7 @@ flowchart TD
     A3 --> O3
 ```
 
-### Workflow options
+#### Workflow options
 
 The table is ordered by the tuning sequence. **Tune All** is the recommended
 default; the other modes are useful when only one part of the serving stack
@@ -170,22 +257,25 @@ All workflows keep one fixed input/output workload shape and require
 
 For **Tune All**, the supplied `--concurrency` is the representative load used
 for the initial TP/DP comparison and to size the benchmark request set. The
-concurrency stage then measures the final SLA-feasible `max_concurrency`.
+concurrency stage uses it as the adaptive search seed and measures the final
+SLA-feasible `max_concurrency`. Concurrency 1 is always measured as a baseline
+when adaptive SLA search is enabled.
 
-### Scheduler defaults and `--tune-scheduler`
+#### Scheduler defaults and `--tune-scheduler`
 
-By default, `--concurrency`, token lengths, and SLA values are workload hints;
-they do not cause the converter to calculate `max-num-seqs` or
-`max-num-batched-tokens`. This keeps scheduler capacity independent from the
-seed concurrency while TP/DP and maximum concurrency are being measured.
+By default, workload hints do not overwrite `max-num-seqs` or
+`max-num-batched-tokens` in the initial configuration. Early sweep stages
+use the following scheduler baseline policies:
 
-The default Tune All policy is:
+| Stage | CPU | Intel XPU and CUDA GPU |
+| --- | --- | --- |
+| TP/DP | vLLM-resolved scheduler defaults | Preserve explicit recipe scheduler settings; otherwise use vLLM defaults |
+| Concurrency (Tune All) | Selected TP/DP configuration | Selected TP/DP configuration |
+| Scheduler | Benchmark workload-derived and vLLM-default candidates | Same shared policy |
 
-```text
-Stage 1: TP/DP        -> vLLM scheduler defaults
-Stage 2: concurrency -> vLLM scheduler defaults
-Stage 3: scheduler   -> calculate and benchmark scheduler candidates
-```
+Preserving explicit GPU recipe settings during layout tuning avoids silently
+changing scheduler capacity before comparing layouts. A standalone concurrency
+sweep removes explicit scheduler settings by default, independently of backend.
 
 For a directly deployable heuristic configuration, or to intentionally carry
 workload-derived scheduler values into the earlier sweep stages, opt in with:
@@ -194,80 +284,30 @@ workload-derived scheduler values into the earlier sweep stages, opt in with:
 --tune-scheduler
 ```
 
-With that flag, the existing workload formulas are enabled. In particular,
-`max-num-seqs` uses the per-replica workload concurrency and
-`max-num-batched-tokens` uses the estimated decode and prefill pressure.
+With that flag, `max-num-seqs` uses per-replica workload concurrency and
+`max-num-batched-tokens` uses estimated decode and prefill pressure.
+A scheduler-only sweep also calculates workload-derived benchmark seeds and
+compares them with vLLM defaults.
 
-A scheduler-only sweep is also an explicit opt-in to scheduler calculation: it
-uses the workload formulas as benchmark seeds and compares them with vLLM
-defaults.
+The initial `config.yml` remains directly deployable with recipe/vLLM scheduler
+settings unless `--tune-scheduler` is supplied. The dedicated scheduler stage
+recalculates benchmark seeds after measuring concurrency. See
+[Runtime Tuning](RUNTIME_TUNING.md#getting-started) for direct serving.
 
-### Generate the Tune All package
+### Tune All Stage Details
 
-Inside the container:
+#### Stage 1: Tune TP/DP
 
-```bash
-python3 /recipes/recipe_json_to_vllm_config.py \
-  --model meta-llama/Llama-3.1-8B-Instruct \
-  --hardware xeon6 \
-  --detect-hardware \
-  --input-tokens 128 \
-  --output-tokens 128 \
-  --concurrency 32 \
-  --ttft-sla-ms 3000 \
-  --tpot-sla-ms 100 \
-  --config-out /output/config.yml \
-  --env-out /output/env.sh \
-  --generate-full-sweep \
-  --sweep-out-dir /output/sweep
-```
-
-The initial configuration remains directly deployable:
-
-```bash
-source /output/env.sh
-vllm serve --config /output/config.yml
-```
-
-Before measurements, `config.yml` retains the recipe/vLLM scheduler defaults.
-The sweep package separately carries explicit workload-derived values for
-`max-num-seqs` and `max-num-batched-tokens`, so the benchmark can compare both
-policies without making the workload heuristic the deployment default.
-
-Stop a manually started server before running the sweep because the generated
-sweep scripts start and stop their own vLLM servers.
-
-Run all tuning stages:
-
-```bash
-/output/sweep/run_full_sweep.sh
-```
-
-The end-to-end flow produces intermediate recommendations for TP/DP and
-concurrency and finishes with:
-
-```text
-/output/sweep/recommended-config.yml
-/output/sweep/recommendation.json
-/output/sweep/sweep-report.html
-```
-
-Inspect the final recommendation:
-
-```bash
-cat /output/sweep/recommendation.json
-```
-
-## 3. Tune All Stage Details
-
-### Stage 1: Tune TP/DP
-
-The parallel-layout stage measures NUMA-aware combinations of:
+The parallel-layout stage measures backend-aware combinations of:
 
 - `tensor-parallel-size`
 - `data-parallel-size`
 
-Primary candidates use all effective NUMA nodes:
+Candidate generation uses the detected resources and model constraints.
+
+##### CPU layout candidates
+
+Primary CPU candidates use all effective NUMA nodes:
 
 ```text
 tensor-parallel-size * data-parallel-size = effective NUMA nodes
@@ -287,8 +327,8 @@ NUMA-node count, even if that layout leaves some NUMA nodes idle.
 | 6 | `TP=4, DP=1` (4 of 6 nodes); `TP=2, DP=3`; `TP=1, DP=6` |
 | 8 | `TP=8, DP=1`; `TP=4, DP=2`; `TP=2, DP=4`; `TP=1, DP=8` |
 
-The generator then applies model- and runtime-aware safety policy before any
-server is started:
+The CPU generator then applies model- and runtime-aware safety policy before
+any server is started:
 
 1. For an MoE model, if the CPU communicator does not override the variable-size
    `all_gatherv` and `reduce_scatterv` collectives used by MoE data parallelism,
@@ -297,22 +337,41 @@ server is started:
 2. When MoE dimensions are known and expert parallelism is disabled, the fused
    MoE path flattens TP, DP, and PCP. A candidate is valid only when
    `moe_intermediate_size % (TP * DP * PCP) == 0`.
-3. Failures not covered by a preflight rule remain isolated by
-   `--continue-on-error` when the installed CLI supports it, with bounded
-   `--resume` retries as the compatibility fallback.
+
+If CPU model metadata cannot be loaded, the generator retains generic layouts
+and relies on runtime validation.
+
+##### GPU layout candidates (Intel XPU and CUDA)
+
+GPU layouts are bounded by process-visible accelerator devices rather than host
+NUMA nodes. The supported TP values are normally 1, 2, 4, and 8, plus recipe TP,
+subject to the device count and model head constraints. The recipe TP is tried
+first. Single-node GPU layout sweeps currently require PP and context
+parallelism to be 1 and expert parallelism to be disabled.
+
+| Backend | Candidate policy |
+| --- | --- |
+| Intel XPU | TP-only layouts; full-card DP layouts when the model is known to be dense and the backend permits DP |
+| CUDA | TP-only layouts with the current backend policy |
+
+For smaller TP candidates, the shared GPU planner uses available VRAM and model
+weight/KV-cache estimates where reliable metadata and the loading format permit.
+The backend provides memory reserves and weight-estimation margins. Infeasible
+estimates are recorded as skips; missing estimates do not prove that a layout
+fits. Actual server startup is required to validate memory fit and backend
+compatibility. If model head constraints are unavailable, only recipe TP is
+considered.
+
+##### Shared candidate handling
 
 Skipped candidates and reasons are saved in
-`sweep/parallel_layout_skips.json`. If model metadata cannot be loaded, the
-generator keeps the generic layouts and relies on the third policy.
+`sweep/parallel_layout_skips.json`. Failure isolation depends on the installed
+benchmark CLI; see [Failure Handling](#benchmark-size-warmup-and-failure-handling).
 
-By default, parallel-layout candidates change only TP and DP. The generated
-benchmark config removes explicit `max-num-seqs` and
-`max-num-batched-tokens`, so every layout uses vLLM-resolved scheduler
-defaults. This prevents a scheduler value derived from the seed concurrency
-from becoming part of the TP/DP selection.
-
-With `--tune-scheduler`, the workload-derived per-replica scheduler baseline is
-restored for this stage.
+By default, parallel-layout candidates change only TP and DP. CPU sweeps omit
+explicit scheduler values, whereas GPU sweeps retain recipe scheduler settings.
+With `--tune-scheduler`, the workload-derived per-replica scheduler baseline
+is used instead.
 
 The stage writes:
 
@@ -323,22 +382,60 @@ sweep/parallel-layout-recommendation.json
 
 The selected TP/DP layout becomes the fixed server layout for Stage 2.
 
-### CPU NUMA binding
+#### CPU NUMA binding
 
 Recipes rely on vLLM's native CPU NUMA and OpenMP binding, including per-DP-rank
 node assignment fixed in vLLM PR #62867. Sweep generation does not override
 `VLLM_CPU_OMP_THREADS_BIND`; recipe-provided environment values are preserved.
 Use a vLLM image containing the fix for multi-DP CPU sweeps.
 
-### Stage 2: Tune Concurrency
+#### Optional context-length capacity sweep
+
+After selecting TP/DP, an optional context-length stage can measure the largest
+`max-model-len` that meets the P99 TTFT/TPOT objectives. This is separate from
+maximizing throughput. Use the same input/output workload throughout and choose
+context candidates supported by the model and available host or device memory.
+The helper starts and stops its own servers in the selected backend environment.
+
+Using the Xeon 6 Tune All package generated above:
+
+```bash
+/output/sweep/run_full_sweep.sh --stages parallel-layout
+
+python3 /recipes/sweep/context_length_sweep.py \
+  --config /output/sweep/parallel-layout-config.yml \
+  --env /output/env.sh --output-dir /output/sweep/context-length \
+  --candidates 4096,8192,16384,32768 \
+  --input-tokens 128 --output-tokens 128 \
+  --concurrency 32 --num-prompts 100 \
+  --ttft-sla-ms 3000 --tpot-sla-ms 100 \
+  --port 8001 --apply
+
+/output/sweep/run_full_sweep.sh --stages concurrency,scheduler
+```
+
+The runner saves per-candidate YAML, server and benchmark logs,
+`context-length-results.json`, and `context-length-config.yml`. With `--apply`,
+it updates `parallel-layout-config.yml` and creates a `.before-context-sweep`
+backup. Without that flag, it leaves the selected configuration unchanged.
+Failed starts or missing required P99 metrics cannot qualify as passing.
+This optional stage does not change the default full-sweep workflow.
+
+#### B70 hardware-validation workflow
+
+Use the shared workflow above with an available B70 recipe in an XPU-enabled
+environment. The optional `sweep/validate_b70_sweep.sh` helper can dry-run or
+execute all stages and does not hide benchmark failures. Inspect the results,
+recommendation files, and server logs when diagnosing a failure.
+
+#### Stage 2: Tune Concurrency
 
 The concurrency stage keeps the selected TP/DP layout fixed while finding the
-largest useful client concurrency. By default the generated benchmark config
-removes explicit `max-num-seqs` and `max-num-batched-tokens`, so the seed
-concurrency cannot become an artificial scheduler admission limit.
-
-With `--tune-scheduler`, explicit scheduler values are preserved as an opt-in
-behavior.
+largest useful client concurrency. Tune All reuses the selected layout and its
+scheduler settings. Standalone concurrency sweeps omit explicit scheduler
+settings by default; use `--tune-scheduler` to opt in to workload-derived
+settings. An explicit sequence limit can constrain the measured concurrency,
+so inspect the selected configuration before interpreting the SLA boundary.
 
 When TTFT and/or TPOT objectives are supplied, Recipes uses an **adaptive SLA
 boundary search** instead of uniformly sampling the entire workload range.
@@ -347,14 +444,14 @@ The controller always measures concurrency 1 as a single-request baseline.
 The supplied `--concurrency` remains the seed, which is measured next unless
 it is already 1. The controller grows upward until it finds the first SLA
 failure (or shrinks downward when the seed fails), reuses the baseline result
-when reaching 1, then
-binary-searches the integer PASS/FAIL bracket. One vLLM server remains running
-throughout this refinement, so midpoint probes do not reload the model.
+when reaching 1, then binary-searches the integer PASS/FAIL bracket. One vLLM
+server remains running throughout this refinement, so midpoint probes do not
+reload the model.
 
 For example:
 
 ```text
-32 PASS, 64 FAIL
+1 baseline, 32 PASS, 64 FAIL
         -> 48
         -> 40 or 56
         -> ...
@@ -385,11 +482,11 @@ fails the default `99.00%` requirement even when both displayed P99 metrics
 pass. The HTML report shows the combined compliance, required threshold, and
 the specific SLA failure reason for each candidate.
 
-Adaptive concurrency uses a `1800` second server-readiness timeout by default,
-which is intentionally longer than the generic benchmark helper default for
-CPU model loading and initialization. `run_full_sweep.sh
---server-ready-timeout VALUE` also exports the selected timeout explicitly to
-the generated concurrency runner, in addition to forwarding the CLI option.
+Adaptive concurrency uses a 1800-second server-readiness timeout by default.
+Model loading and initialization can require longer on CPU, XPU, or CUDA,
+depending on model size, storage, and runtime. Set an appropriate timeout with
+`run_full_sweep.sh --server-ready-timeout VALUE`, which exports the timeout to
+the generated concurrency runner and forwards the CLI option.
 This avoids falling back to a shorter adaptive-helper timeout when the
 concurrency stage is invoked through the full staged workflow.
 
@@ -413,7 +510,7 @@ sweep/concurrency-recommendation.json
 `max_concurrency` is benchmark/deployment metadata. It is **not** written as a
 `vllm serve` configuration parameter.
 
-### Stage 3: Tune Scheduler
+#### Stage 3: Tune Scheduler
 
 Before the scheduler sweep, `prepare_scheduler.py` recalculates the scheduler
 baseline from:
@@ -454,7 +551,7 @@ normal platform-, world-size-, model-, and usage-context-aware default.
 If a default-reference candidate wins, the corresponding scheduler key is
 omitted from `recommended-config.yml`.
 
-## 4. Benchmark Size, Warmup, and Failure Handling
+### Benchmark Size, Warmup, and Failure Handling
 
 Measured request count scales with concurrency using:
 
@@ -475,10 +572,12 @@ work:
 
 - If the installed vLLM CLI supports `--continue-on-error`, the generated script
   enables it.
-- If the installed vLLM does not expose that option, the script omits it and
-  automatically retries an interrupted sweep with `--resume`.
-- The default is two automatic resume retries. Override it with
-  `VLLM_RECIPE_SWEEP_RETRIES`.
+- If the installed vLLM does not expose that option, the script omits it.
+  Some failures can terminate the stage.
+- Automatic retries are disabled by default (`0`). Set
+  `VLLM_RECIPE_SWEEP_RETRIES` to opt in. Retries use `--resume` when the
+  experiment directory exists; otherwise they restart the stage.
+  Inspect startup errors before retrying a deterministically failing layout.
 
 For example:
 
@@ -487,11 +586,11 @@ export VLLM_RECIPE_SWEEP_RETRIES=3
 /output/sweep/run_full_sweep.sh
 ```
 
-## 5. Targeted Tuning Workflows
+### Targeted Tuning Workflows
 
 Use these modes when a full re-tune is unnecessary.
 
-### Tune TP/DP Only
+#### Tune TP/DP Only
 
 Use this when only the parallel layout needs to be measured. This mode stops
 after selecting `tensor-parallel-size` and `data-parallel-size`:
@@ -522,7 +621,7 @@ Run:
 The result is `/output/sweep/parallel-layout-config.yml`. Use Tune All when
 concurrency and scheduler tuning should follow the selected layout.
 
-### Tune Concurrency Only
+#### Tune Concurrency Only
 
 Use this when TP/DP and scheduler configuration are already fixed and only
 concurrent serving capacity needs to be measured:
@@ -550,7 +649,7 @@ Run:
 /output/sweep/recommend_concurrency.py
 ```
 
-### Tune Scheduler Only
+#### Tune Scheduler Only
 
 Use this when TP/DP and target concurrency are already known:
 
@@ -580,7 +679,7 @@ Run:
 /output/sweep/recommend.py
 ```
 
-## 6. Recommendation Policy
+### Recommendation Policy
 
 With TTFT/TPOT objectives, benchmark commands use vLLM `--goodput`.
 
@@ -630,18 +729,11 @@ If no configuration is SLA-feasible, the recommendation JSON records a
 best-effort candidate. A deployable final configuration is produced only when
 the required recommendation stages succeed.
 
-## 7. Post-Benchmark Reporting
+### Post-Benchmark Reporting
 
-After Tune All finishes, `run_full_sweep.sh` automatically runs `report.py` and
-writes a self-contained summary:
-
-```text
-/output/sweep/sweep-report.html
-```
-
-The HTML report includes the selected configuration, a stage summary, SLA
-metrics, candidate tables, and automatic coverage observations. It uses only
-Python's standard library. A report-generation error is printed as a warning
+The HTML report shown in [Getting Started](#getting-started) is generated by
+`report.py` from recommendation and summary JSON files. It uses only Python's
+standard library. A report-generation error is printed as a warning
 and does not change the success of the completed sweep.
 
 The TTFT and TPOT objectives supplied to `recipe_json_to_vllm_config.py` are
@@ -650,14 +742,16 @@ embedded in every generated recommender and in `report.py`.
 stage and the report. Report generation stops with an error if a stale or
 manually generated recommendation JSON contains different SLA values.
 
-Regenerate the report manually when recommendation files change:
+Regenerate the report manually when recommendation files change or if an
+earlier stage stopped the full sweep before reporting. At least one
+recommendation JSON file must exist and its SLA must match the report:
 
 ```bash
 cd /output/sweep
 ./report.py
 ```
 
-### Optional figures
+#### Optional figures
 
 Every generated sweep package includes a standalone analysis helper. It is not
 called by `run_full_sweep.sh` or any stage runner, so figure generation cannot
@@ -683,16 +777,7 @@ Use `--stage parallel-layout`, `--stage concurrency-tuning`, or
 under each stage's `figures/` directory. See the generated `VISUALIZATION.md`
 for the figure set and additional examples.
 
-## 8. Deploy the Tuned Configuration
-
-After Tune All completes:
-
-```bash
-source /output/env.sh
-vllm serve --config /output/sweep/recommended-config.yml
-```
-
-## Select sweep stages
+### Select sweep stages
 
 Sweep implementation and reporting helpers live in `tools/recipes/sweep/`.
 The shared GPU layout planner (`gpu_layouts.py`) takes backend-supplied TP
@@ -732,3 +817,5 @@ otherwise the runner copies the generated `initial-config.yml` as the fixed
 layout. Scheduler-only execution requires `concurrency-recommendation.json`
 from an earlier concurrency run. Remaining arguments go to the selected sweep
 runners. Use separate output directories for unrelated experiments.
+
+</details>

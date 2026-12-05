@@ -116,7 +116,8 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
 See [REFERENCE.md](docs/REFERENCE.md) for recipe discovery, strategy selection,
 custom output files, and deployment scope.
 
-### 2. Hardware Information (Optional)
+<details>
+<summary>2. Hardware Information (Optional)</summary>
 
 Add `--detect-hardware` when using the converter directly so CPU/NUMA/memory
 or process-visible Intel XPU resources can refine deployment-sensitive values:
@@ -157,7 +158,10 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
 `arc_pro_b70`. See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#hardware-information)
 for details.
 
-### 3. Workload Information (Optional)
+</details>
+
+<details>
+<summary>3. Workload Information (Optional)</summary>
 
 Add workload hints when token lengths, concurrency, or latency objectives should
 seed optional benchmark tuning:
@@ -177,7 +181,10 @@ python3 tools/recipes/recipe_json_to_vllm_config.py \
 See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#workload-information) for supported
 inputs and runtime calculations.
 
-### 4. Sweep Tuning (Optional)
+</details>
+
+<details>
+<summary>4. Sweep Tuning (Optional)</summary>
 
 Use `--generate-full-sweep` for benchmark-backed tuning of TP/DP, concurrency,
 and scheduler settings:
@@ -197,6 +204,8 @@ See [SWEEP_TUNING.md](docs/SWEEP_TUNING.md) for targeted sweep modes, NUMA bindi
 failure handling, recommendations, reporting, and visualization.
 For Arc Pro B70, see the [XPU hardware-validation workflow](docs/SWEEP_TUNING.md#b70-hardware-validation-workflow),
 including the sweep validation helper under `sweep/`.
+
+</details>
 
 ### 5. Start vLLM
 
