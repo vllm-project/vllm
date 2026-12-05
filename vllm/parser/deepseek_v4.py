@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import math
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -98,6 +99,19 @@ def _match_open_param(
     return pm.group(1), pm.group(2), value, False
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
+
+
+# parse_constant also receives Python's non-standard NaN and infinity tokens.
+_FINITE_JSON = json.JSONDecoder(
+    parse_float=_finite_float, parse_constant=_finite_float
+)
+
+
 def _dsml_arg_converter(
     raw_args: str,
     partial: bool,
@@ -117,7 +131,7 @@ def _dsml_arg_converter(
             params[name] = value
         else:
             try:
-                params[name] = json.loads(value)
+                params[name] = _FINITE_JSON.decode(value)
             except (json.JSONDecodeError, ValueError):
                 params[name] = value
         last_end = m.end()
@@ -132,7 +146,7 @@ def _dsml_arg_converter(
                 params[name] = value
             else:
                 with contextlib.suppress(json.JSONDecodeError, ValueError):
-                    params[name] = json.loads(value)
+                    params[name] = _FINITE_JSON.decode(value)
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -199,7 +213,7 @@ def _unwrap_wrapper_args(
     if not tools or not func_name:
         return args_json
     try:
-        args = json.loads(args_json)
+        args = _FINITE_JSON.decode(args_json)
     except (json.JSONDecodeError, ValueError):
         return args_json
     if not isinstance(args, dict):
@@ -214,8 +228,8 @@ def _unwrap_wrapper_args(
         inner = args[wrapper]
         if isinstance(inner, str):
             try:
-                inner = json.loads(inner)
-            except json.JSONDecodeError:
+                inner = _FINITE_JSON.decode(inner)
+            except ValueError:
                 return args_json
         if isinstance(inner, dict) and set(inner.keys()).issubset(allowed):
             return json.dumps(inner, ensure_ascii=False)
