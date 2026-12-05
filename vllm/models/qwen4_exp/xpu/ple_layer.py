@@ -28,41 +28,9 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadata,
 )
 
+from ..common.hyperconnection import GroupedGemmaRMSNorm
 from ..common.ops.ple import ple_conv, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
-
-
-class Qwen4ExpPLEGroupedNorm(nn.Module):
-    def __init__(
-        self,
-        hidden_size: int,
-        eps: float,
-        group_size: int | None,
-        dtype: torch.dtype | None,
-    ) -> None:
-        super().__init__()
-        if group_size is not None and hidden_size % group_size:
-            raise ValueError(
-                f"hidden_size ({hidden_size}) must be divisible by "
-                f"group_size ({group_size})"
-            )
-        self.eps = eps
-        self.group_size = group_size
-        self.weight = nn.Parameter(torch.zeros(hidden_size, dtype=dtype))
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        if self.group_size is None:
-            variance = hidden_states.square().mean(dim=-1, keepdim=True)
-            normalized = hidden_states * torch.rsqrt(variance + self.eps)
-        else:
-            grouped = hidden_states.unflatten(
-                -1, (hidden_states.shape[-1] // self.group_size, self.group_size)
-            )
-            variance = grouped.square().mean(dim=-1, keepdim=True)
-            normalized = (grouped * torch.rsqrt(variance + self.eps)).flatten(-2)
-        return (normalized * (1.0 + self.weight.float())).to(input_dtype)
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
@@ -128,9 +96,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.hidden_size,
             model_config.dtype,
         )
-        self.norm_key = Qwen4ExpPLEGroupedNorm(*norm_args)
-        self.norm_query = Qwen4ExpPLEGroupedNorm(*norm_args)
-        self.norm_conv = Qwen4ExpPLEGroupedNorm(*norm_args)
+        self.norm_key = GroupedGemmaRMSNorm(*norm_args)
+        self.norm_query = GroupedGemmaRMSNorm(*norm_args)
+        self.norm_conv = GroupedGemmaRMSNorm(*norm_args)
         self.conv1d = nn.Conv1d(
             self.hc_hidden_size,
             self.hc_hidden_size,
@@ -446,7 +414,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_key.weight,
             self.norm_query.weight,
             self.norm_conv.weight,
-            self.norm_key.eps,
+            self.norm_key.variance_epsilon,
         )
         if self.use_sequence_parallel:
             # Only convolution needs full tokens. Add residuals on local shards.
@@ -461,7 +429,4 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         return gated_output
 
 
-__all__ = [
-    "Qwen4ExpPLEGroupedNorm",
-    "Qwen4ExpPLELayer",
-]
+__all__ = ["Qwen4ExpPLELayer"]

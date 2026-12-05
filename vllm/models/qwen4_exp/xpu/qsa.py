@@ -30,7 +30,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.model_executor.models.utils import (
@@ -458,25 +458,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
-        mrope_section = getattr(self.rotary_emb, "mrope_section", None)
-        supports_mrope = bool(
-            type(self.rotary_emb) is MRotaryEmbedding
-            and mrope_section
-            and len(mrope_section) == 3
-            and sum(mrope_section) == self.rotary_emb.rotary_dim // 2
-            and getattr(self.rotary_emb, "mrope_interleaved", False)
-        )
-        supports_dtype = getattr(self.rotary_emb, "dtype", None) in (
-            torch.float16,
-            torch.bfloat16,
-        )
-        self.use_fused_qk_norm_rope_gate = (
-            self.attn_output_gate
-            and getattr(self.rotary_emb, "is_neox_style", False)
-            and current_platform.is_cuda()
-            and supports_dtype
-            and (not mrope_section or supports_mrope)
-        )
+        self.use_fused_qk_norm_rope_gate = False
 
         self.layer_name = f"{prefix}.attn"
         self.attn_type = AttentionType.DECODER
@@ -517,18 +499,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             torch.float8_e4m3fn
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             else torch.bfloat16
-        )
-        # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
-        # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-        # them take the separate kernels. The fused writer receives an fp8
-        # pointer, which Triton cannot lower below sm_89.
-        self.use_fused_qsa_prepare = (
-            self.use_fused_qk_norm_rope_gate
-            and self.indexer.use_fused_pre_indexer
-            and (
-                self.kv_cache_torch_dtype != torch.uint8
-                or current_platform.has_device_capability(89)
-            )
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the
@@ -597,15 +567,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self,
         projected_qk: torch.Tensor,
         positions: torch.Tensor,
-        query: torch.Tensor | None,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         output: torch.Tensor,
-        output_gate: torch.Tensor | None,
-        qkv: torch.Tensor,
+        output_gate: torch.Tensor,
     ) -> None:
-        # query/key/value/output_gate are None when the fused prepare runs
-        # inside the indexer launch.
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
@@ -649,14 +616,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         main_kv_cache = self.kv_cache
         slot_mapping = main_metadata.slot_mapping
-        selected, main_outputs = self.indexer(
+        selected = self.indexer(
             projected_qk,
             positions,
             self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=slot_mapping,
-            main_kv_cache=main_kv_cache,
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -669,19 +632,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     indexer_metadata.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
-        if main_outputs is None:
-            assert key is not None and value is not None
-            num_rows = slot_mapping.shape[0]
-            self.impl.do_kv_cache_update(
-                self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
-            )
-            assert query is not None
-            if query.dtype != self.q_dtype:
-                # Unit scale, as in qsa_prepare.
-                query = query[:num_tokens].to(self.q_dtype)
-        else:
-            query, output_gate = main_outputs
-        assert query is not None and output_gate is not None
+        num_rows = slot_mapping.shape[0]
+        self.impl.do_kv_cache_update(
+            self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
+        )
+        if query.dtype != self.q_dtype:
+            query = query[:num_tokens].to(self.q_dtype)
         self.impl.forward(
             self,
             query,
@@ -707,15 +663,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        if not self.use_fused_qsa_prepare:
-            q, k, v, gate = self._project_qkv_gate(qkv, positions)
-            assert gate is not None
-            query = q.view(num_tokens, self.num_heads, self.head_dim)
-            key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        else:
-            # Norm/RoPE/gate and the K/V cache write happen inside _run_qsa.
-            query = key = value = gate = None
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        assert gate is not None
+        query = q.view(num_tokens, self.num_heads, self.head_dim)
+        key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
         self._run_qsa(
             projected_qk,
@@ -725,7 +677,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             value,
             attn_output,
             gate,
-            qkv,
         )
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)

@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp QSA sparse attention and cache updates."""
 
-from functools import lru_cache
-
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -17,12 +15,6 @@ from .qsa_indexer import (
     qsa_selection_count,
     qsa_selection_width,
 )
-
-
-@lru_cache(maxsize=1)
-def _is_sm120() -> bool:
-    """True on sm_120 (RTX PRO 6000 Blackwell): selects the sm_120 tuning table."""
-    return current_platform.get_device_capability() == (12, 0)
 
 
 @triton.jit
@@ -59,24 +51,6 @@ def _maybe_dequant(tile):
         return tile.to(tl.float16)
     else:
         return tile
-
-
-@lru_cache(maxsize=1)
-def _is_sm80() -> bool:
-    """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
-    return current_platform.get_device_capability() == (8, 0)
-
-
-@lru_cache(maxsize=1)
-def _is_sm90() -> bool:
-    """True on sm_90 (H100/H200/H20): selects the sm_90 tuning table."""
-    return current_platform.get_device_capability() == (9, 0)
-
-
-@lru_cache(maxsize=1)
-def _is_sm100() -> bool:
-    """True on sm_100 (B200/GB200): selects the sm_100 tuning table."""
-    return current_platform.get_device_capability() == (10, 0)
 
 
 @triton.jit(
@@ -560,128 +534,20 @@ def _compress_qsa_groups_kernel(
     )
 
 
-def _select_sm120_config(
-    base_programs: int, use_prefill_config: bool, is_fp8: bool
-) -> tuple[int, int, int]:
-    """(block_n, target_splits, num_warps) retuned on sm_120 (RTX PRO 6000
-    Blackwell), split by cache dtype: bf16 and fp8 favour different configs on
-    sm_120, most visibly on the large-prefill region. Each entry is the fastest
-    config that stays correct on its own path; the main win is more warps.
-    """
-    if is_fp8:
-        if base_programs > 2048:
-            return (32, 2, 1) if use_prefill_config else (64, 1, 2)
-        if base_programs <= 24:
-            return 64, 64, 8
-        if base_programs <= 32:
-            return 128, 8, 4
-        if base_programs <= 64:
-            return 64, 8, 4
-        if base_programs <= 128:
-            return 32, 4, 4
-        if base_programs <= 256:
-            return 128, 4, 4
-        if base_programs <= 512:
-            return 64, 4, 4
-        return 32, 2, 1
-    # bf16 K/V cache.
-    if base_programs > 2048:
-        return 64, 2, 2
-    if base_programs <= 24:
-        return 64, 64, 8
-    if base_programs <= 64:
-        return 64, 8, 8
-    if base_programs <= 128:
-        return 32, 8, 8
-    if base_programs <= 256:
-        return 32, 8, 1
-    if base_programs <= 512:
-        return 64, 4, 2
-    return 32, 4, 1
-
-
-def _select_sm90_config(
-    base_programs: int, use_prefill_config: bool, is_fp8: bool
-) -> tuple[int, int, int]:
-    """(block_n, target_splits, num_warps) tuned on sm_90 (H20)."""
-    if base_programs > 2048:
-        return (32, 1, 1) if use_prefill_config else (64, 1, 2)
-    if is_fp8:
-        if base_programs <= 24:
-            return 64, 64, 2
-        if base_programs <= 32:
-            return 32, 16, 1
-        if base_programs <= 64:
-            return 32, 8, 1
-        if base_programs <= 128:
-            return 32, 4, 1
-        if base_programs <= 256:
-            return 32, 8, 1
-        return 32, 4, 1
-    if base_programs <= 32:
-        return 64, 64, 2
-    if base_programs <= 64:
-        return 32, 16, 1
-    if base_programs <= 256:
-        return 32, 8, 1
-    return 32, 4, 1
-
-
-def _select_sm100_config(
-    base_programs: int, use_prefill_config: bool, is_fp8: bool
-) -> tuple[int, int, int]:
-    """(block_n, target_splits, num_warps) for sm_100 (B200/GB200). Tuned on B200
-    up to 64 programs; above that the entries are the GB300 table's values.
-    """
-    if base_programs > 2048:
-        return (32, 1, 1) if use_prefill_config else (64, 1, 2)
-    if is_fp8 and base_programs <= 4:
-        return 32, 64, 4
-    if base_programs <= 24:
-        return 64, 64, 2
-    if base_programs <= 32:
-        return (32, 32, 1) if is_fp8 else (32, 16, 1)
-    if base_programs <= 64:
-        return (32, 16, 1) if is_fp8 else (32, 8, 1)
-    if base_programs <= 128:
-        return 32, 4, 1
-    if base_programs <= 256:
-        return 32, 8, 1
-    if base_programs <= 512:
-        return 64, 4, 2
-    return 64, 1, 2
-
-
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
     use_prefill_config: bool,
     num_columns: int,
-    is_fp8: bool = False,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
     Keyed on base_programs = num_rows * num_kv_heads. The bp > 2048 region splits
     on use_prefill_config (capture-stable: at FULL-graph capture max_query_len is
-    the uniform decode/verify length). This default table was tuned on GB300;
-    sm_120 (RTX PRO 6000 Blackwell) dispatches to _select_sm120_config instead,
-    sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
-    _select_sm100_config.
+    the uniform decode/verify length).
     """
     base_programs = num_rows * num_kv_heads
-    if _is_sm120():
-        BLOCK_N, target_splits, num_warps = _select_sm120_config(
-            base_programs, use_prefill_config, is_fp8
-        )
-    elif _is_sm90():
-        BLOCK_N, target_splits, num_warps = _select_sm90_config(
-            base_programs, use_prefill_config, is_fp8
-        )
-    elif _is_sm100():
-        BLOCK_N, target_splits, num_warps = _select_sm100_config(
-            base_programs, use_prefill_config, is_fp8
-        )
-    elif base_programs > 2048:
+    if base_programs > 2048:
         BLOCK_N, target_splits, num_warps = (
             (32, 1, 1) if use_prefill_config else (64, 1, 2)
         )
@@ -699,10 +565,6 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = 64, 4, 2
     else:
         BLOCK_N, target_splits, num_warps = 64, 1, 2
-    if is_fp8 and _is_sm80():
-        # Wider tiles measured faster for the byte-decode path on A100;
-        # unmeasured on sm_86, which keeps the table's tiles.
-        BLOCK_N, num_warps = 128, 4
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
@@ -848,7 +710,6 @@ def _qsa_sparse_paged_splitk(
     valid_counts: torch.Tensor | None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
-    is_fp8 = k_cache.dtype != torch.bfloat16
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
@@ -862,7 +723,7 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -987,9 +848,7 @@ def warmup_qsa_sparse_paged_attention(
 
     # Every config the dispatch can pick for this group size.
     profiles = {
-        _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
-        )
+        _select_config(num_rows, num_kv_heads, use_prefill_config, selection_width)
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
     }
