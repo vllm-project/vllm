@@ -12,10 +12,71 @@ from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
+from vllm.tokenizers import get_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 THINK_START_ID = 4
 THINK_END_ID = 5
+
+
+def test_glm47_derender_rejects_changed_container():
+    model = "zai-org/GLM-4.7"
+    tokenizer = get_tokenizer(tokenizer_name=model)
+    args = ["--tool-call-parser", "glm47", "--enable-auto-tool-choice"]
+    request = {
+        "model": model,
+        "messages": [{"role": "user", "content": "test"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"rows": {"type": "array"}},
+                    },
+                },
+            }
+        ],
+    }
+    with RemoteLaunchRenderServer(model, args) as server:
+        url = server.url_for("v1/chat/completions/derender")
+
+        def post(text, state=None, finish=None):
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            return httpx.post(
+                url,
+                timeout=30,
+                json={
+                    "stream": True,
+                    "model": model,
+                    "stream_state": state,
+                    "prompt_token_ids": [],
+                    "chat_request": request,
+                    "generate_chunk": {
+                        "request_id": "test",
+                        "choices": [
+                            {"index": 0, "token_ids": ids, "finish_reason": finish}
+                        ],
+                    },
+                },
+            )
+
+        head = post("<tool_call>f<arg_key>rows</arg_key><arg_value>[1]")
+        assert head.status_code == 200, head.text
+        data = head.json()
+        delta = data["chunk"]["choices"][0]["delta"]["tool_calls"][0]
+        assert delta["function"]["arguments"].endswith("[1]")
+        state = data["stream_state"]
+        tail = "</arg_value></tool_call>"
+        assert post(tail, state, "stop").status_code == 200
+        for suffix in (
+            " trailing",
+            "</arg_value><arg_key>rows</arg_key><arg_value>[2]",
+        ):
+            response = post(suffix + tail, state, "stop")
+            assert response.status_code == 400, response.text
+            assert "derender failed" in response.json()["error"]["message"]
 
 
 @pytest.fixture
