@@ -1326,14 +1326,13 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        # DCP shards only the KV cache: every DCP rank routes the full batch, and
-        # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which the capturer cannot restore.
-        if self.parallel_config.prefill_context_parallel_size > 1:
+        if (
+            self.parallel_config.prefill_context_parallel_size > 1
+            and self.parallel_config.use_sequence_parallel_moe
+        ):
             raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "prefill context parallelism (PCP > 1): routed-expert capture "
-                "does not gather PCP-sharded token rows."
+                "--enable-return-routed-experts is incompatible with prefill "
+                "context parallelism (PCP > 1) combined with sequence-parallel MoE."
             )
 
     def _verify_direct_reload_compat(self) -> None:

@@ -2353,6 +2353,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, aux_hidden_states, input_batch = (
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
+            if self.aux_output_connector is not None:
+                self.aux_output_connector.restore_pcp_rows(self.pcp_manager)
 
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output

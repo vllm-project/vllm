@@ -487,6 +487,7 @@ def _make_capturer(num_tokens: int, device: torch.device) -> RoutedExpertsCaptur
     capturer.dp_rank = 0
     capturer.tp_size = 1
     capturer.restore_rows = capturer._restore_local_topk_ids
+    capturer.pcp_size = 1
     capturer.device_buffer = torch.full(
         (num_tokens, 1, 1), -1, dtype=torch.int32, device=device
     )

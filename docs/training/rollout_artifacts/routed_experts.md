@@ -16,7 +16,7 @@ Startup fails with a `ValueError` unless:
 - the runner is `generate` and the model is **MoE**;
 - **prefix caching is enabled** (the default). `--no-enable-prefix-caching` fails; the old v0.21 advice to disable it is wrong.
 
-Rejected at startup: adaptive speculative verification, PP > 1 and PCP > 1. Regular speculative decoding and DCP work.
+Startup rejects adaptive speculative verification, PP > 1, and PCP > 1 combined with sequence-parallel MoE. Regular speculative decoding is supported. PCP and DCP can be enabled together on compatible attention backends.
 
 KV connectors are not rejected, including the prefill/decode ones (`NixlConnector`, `MoRIIOConnector`, `MooncakeConnector`, ...). In a prefill/decode deployment, however, the decode engine holds no rows for the KV the prefill engine computed. It accepts that KV only up to `routed_experts_prompt_start` and computes the rest of the prompt again, so the output is correct but the prefill work past that position is lost.
 
@@ -26,7 +26,9 @@ A backend's `MoERunner` or `RoutedExpertsCaptureSource` can optionally implement
 `restore_routed_experts_rows(topk_ids, ctx) -> Tensor`. During binding, the capturer
 selects the first such module in `model.modules()` order and uses its callback
 for every captured layer. Without a provider, the existing DP/TP recovery is used.
-Existing capture sources need no changes.
+Existing capture sources need no changes. PCP rejects row restorers: each layer
+keeps the PCP rank's own rows, and the global batch order is restored after the
+forward.
 
 The callback must restore this DP rank's token-ordered logical expert IDs for all
 captured layers, using the supplied `ForwardContext` rather than the provider's

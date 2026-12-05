@@ -824,11 +824,22 @@ class PCPManager:
         )
         return gathered_kv_slot_mappings
 
+    @property
+    def num_gathered_tokens(self) -> int:
+        """Padded rows of every PCP rank, as gathered in rank-major order."""
+        assert self._padded_gather_idx is not None
+        return self._padded_gather_idx.shape[0]
+
+    def restore_gathered(self, gathered: torch.Tensor) -> torch.Tensor:
+        """Map padded rank-major PCP rows to the global batch order, without
+        padding or the duplicate rows of replicated requests."""
+        assert self._hidden_restore_idx is not None
+        return gathered[self._hidden_restore_idx]
+
     def restore_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._hidden_restore_idx is None:
             return hidden_states
-        gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return self.restore_gathered(get_pcp_group().all_gather(hidden_states, dim=0))
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int

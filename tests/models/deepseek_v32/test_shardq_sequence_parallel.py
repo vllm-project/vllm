@@ -10,11 +10,36 @@ import pytest
 import regex as re
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, DeepseekV32Config
+from transformers import AutoModelForCausalLM, DeepseekV32Config, PreTrainedConfig
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
+
+
+def save_deepseek_moe_checkpoint(config: PreTrainedConfig, path: Path) -> str:
+    """Save seeded weights using per-expert checkpoint names for TP/EP loading."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = AutoModelForCausalLM.from_config(config).to(torch.bfloat16)
+    weights = {}
+    # Transformers stores fused experts. The checkpoint uses per-expert tensors.
+    for name, tensor in model.state_dict().items():
+        if ".experts.gate_up_proj" in name:
+            prefix = name.removesuffix("gate_up_proj")
+            for expert, fused in enumerate(tensor):
+                gate, up = fused.chunk(2)
+                weights[f"{prefix}{expert}.gate_proj.weight"] = gate.contiguous()
+                weights[f"{prefix}{expert}.up_proj.weight"] = up.contiguous()
+        elif ".experts.down_proj" in name:
+            prefix = name.removesuffix("down_proj")
+            for expert, down in enumerate(tensor):
+                weights[f"{prefix}{expert}.down_proj.weight"] = down.contiguous()
+        else:
+            weights[name] = tensor.contiguous()
+    config.save_pretrained(path)
+    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
+    return str(path)
 
 
 @pytest.fixture(scope="module")
@@ -47,28 +72,7 @@ def shardq_checkpoint(tmp_path_factory):
         topk_method="noaux_tc",
     )
     config.architectures = ["DeepseekV32ForCausalLM"]
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(42)
-        model = AutoModelForCausalLM.from_config(config).to(torch.bfloat16)
-    weights = {}
-    # Transformers stores fused experts; write the checkpoint's per-expert
-    # format so the real TP/EP weight loaders are exercised on both runs.
-    for name, tensor in model.state_dict().items():
-        if ".experts.gate_up_proj" in name:
-            prefix = name.removesuffix("gate_up_proj")
-            for expert, fused in enumerate(tensor):
-                gate, up = fused.chunk(2)
-                weights[f"{prefix}{expert}.gate_proj.weight"] = gate.contiguous()
-                weights[f"{prefix}{expert}.up_proj.weight"] = up.contiguous()
-        elif ".experts.down_proj" in name:
-            prefix = name.removesuffix("down_proj")
-            for expert, down in enumerate(tensor):
-                weights[f"{prefix}{expert}.down_proj.weight"] = down.contiguous()
-        else:
-            weights[name] = tensor.contiguous()
-    config.save_pretrained(path)
-    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
-    return str(path)
+    return save_deepseek_moe_checkpoint(config, path)
 
 
 @pytest.fixture(scope="module")
