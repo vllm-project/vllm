@@ -67,6 +67,8 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
+from vllm.v1.simple_kv_offload.metrics import MetricName
+from vllm.v1.simple_kv_offload.sizing import draft_block_bytes
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -437,6 +439,30 @@ def test_connector_explicit_cpu_blocks_align_uneven_stages(
     assert len(connector.scheduler_manager.cpu_block_pool.blocks) == 4
 
 
+def test_draft_block_bytes_use_pages_after_num_blocks_shrinks() -> None:
+    """Block bytes come from the layers' pages, which stay put when the engine
+    lowers num_blocks after measured sizing."""
+    config = _make_kv_cache_config(num_blocks=16)
+    page = _BYTES_PER_BLOCK // 2
+    config.kv_cache_groups[0].kv_cache_specs["draft"] = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE // 2,
+        dtype=DTYPE,
+    )
+    config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=config.kv_cache_tensors[0].size,
+            layers=["draft"],
+            layer_stride=page * 16,
+            block_stride=page,
+            offset=_BYTES_PER_BLOCK * 16,
+        )
+    )
+    config.num_blocks = 12
+    assert draft_block_bytes(config, {"draft"}) == (_BYTES_PER_BLOCK, page)
+
+
 @pytest.mark.parametrize(
     "count, capacity_bytes",
     [(count, _BYTES_PER_BLOCK * 8) for count in [0, -1, True, 1.5, "4", 9]]
@@ -461,6 +487,7 @@ def make_scheduler(
     lazy: bool = False,
     kv_cache_config: KVCacheConfig | None = None,
     vllm_config: VllmConfig | None = None,
+    **scheduler_kwargs,
 ) -> SchedulerFixture:
     """Build a SimpleCPUOffloadScheduler with small block pools."""
     if kv_cache_config is None:
@@ -477,6 +504,7 @@ def make_scheduler(
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
+        **scheduler_kwargs,
     )
 
     # Build a real GPU block pool and bind it
@@ -3870,6 +3898,96 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
         without_ring, max_batched
     )
     assert target_with == target_without
+
+
+def _save_prompt(
+    fix: SchedulerFixture, request: Request, num_blocks: int, finished: bool
+) -> tuple[SimpleCPUOffloadMetadata, list[int]]:
+    """Compute a prompt, then store it from the next step or at finish."""
+    sched = fix.scheduler
+    kv_blocks = _alloc_and_register(fix, request, num_blocks)
+    request.num_computed_tokens = request.num_prompt_tokens
+    sched.update_state_after_alloc(request, kv_blocks, num_external_tokens=0)
+    block_ids = kv_blocks.get_block_ids()
+    if finished:
+        sched.request_finished_all_groups(request, block_ids)
+        output = make_scheduler_output({})
+    else:
+        output = make_scheduler_output(
+            {request.request_id: 1}, new_reqs={request.request_id: block_ids}
+        )
+    meta = sched.build_connector_meta(output)
+    simulate_store_completion(sched, meta.store_event)
+    return meta, block_ids[0]
+
+
+def _continue(first: Request, num_blocks: int, tokens: list[int]) -> Request:
+    assert first.prompt_token_ids is not None
+    return Request(
+        request_id=f"{first.request_id}-{num_blocks}-{tokens[0]}",
+        prompt_token_ids=first.prompt_token_ids[: num_blocks * BLOCK_SIZE] + tokens,
+        sampling_params=first.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=first._block_hasher,
+    )
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_draft_window_pool_loads_with_hit_or_cuts_it(finished) -> None:
+    """A saved prompt keeps in the pool the draft pages of the window that a
+    continuation reads first. A hit loads the pages of its own window and stops
+    at the first window block the pool lacks, also once the pool evicted it."""
+    fix = make_scheduler(
+        num_cpu_blocks=32,
+        num_gpu_blocks=64,
+        draft_window=3 * BLOCK_SIZE,
+        draft_window_pool_blocks=2 * 3 + 1,
+    )
+    sched, gpu_pool, pool = fix.scheduler, fix.gpu_block_pool, fix.scheduler.draft_pool
+    assert pool is not None
+    first = make_request(num_blocks=6)
+    meta, block_ids = _save_prompt(fix, first, 6, finished)
+    # 97 tokens: the first draft pass after them reads from token 50, block 3.
+    assert meta.store_draft_gpu_blocks == block_ids[3:6]
+    held = [pool.get_cached_block(h, [0]) for h in first.block_hashes[:6]]
+    assert [b is not None for b in held] == [False] * 3 + [True] * 3
+
+    # 81 tokens reading from block 2, which the pool lacks: cut to 2 blocks.
+    hit, _ = sched.get_num_new_matched_tokens(
+        _continue(first, 4, list(range(17))), num_computed_tokens=0
+    )
+    assert hit == 2 * BLOCK_SIZE
+
+    later = _continue(first, 6, list(range(17)))
+    hit, _ = sched.get_num_new_matched_tokens(later, num_computed_tokens=0)
+    assert hit == 6 * BLOCK_SIZE
+    gpu_ids = [b.block_id for b in gpu_pool.get_new_blocks(8)]
+    sched.update_state_after_alloc(
+        later,
+        KVCacheBlocks(blocks=([gpu_pool.blocks[b] for b in gpu_ids],)),
+        num_external_tokens=hit,
+    )
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {later.request_id: 1}, new_reqs={later.request_id: (gpu_ids,)}
+        )
+    )
+    assert meta.load_draft_gpu_blocks == gpu_ids[4:6]
+    assert meta.load_draft_pool_blocks == [b[0].block_id for b in held[4:] if b]
+    simulate_load_completion(sched, {later.request_id})
+    sched.request_finished_all_groups(later, (gpu_ids,))
+    # The cut lookup above was never allocated, so it is not counted.
+    counts = sched.get_stats().data["data"]
+    assert counts[MetricName.DRAFT_POOL_LOOKUPS] == {("kept",): 1}
+    assert counts[MetricName.DRAFT_POOL_BLOCKS] == {("stored",): 3, ("loaded",): 2}
+
+    for _ in range(2):
+        _save_prompt(fix, make_request(num_blocks=6), 6, finished=True)
+    hit, _ = sched.get_num_new_matched_tokens(
+        _continue(first, 6, list(range(1000, 1017))), num_computed_tokens=0
+    )
+    assert hit == 4 * BLOCK_SIZE
 
 
 @pytest.mark.cpu_test

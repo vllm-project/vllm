@@ -638,6 +638,36 @@ offload, like eager offload, can serve a CPU hit up to the prompt's last
 `prefix_match_unit` boundary, even when that boundary is not a multiple of the
 scheduler block size.
 
+## Sliding-window drafters with `SimpleCPUOffloadConnector`
+
+With a DFlash or DSpark drafter whose layers all attend over one sliding
+window, `"draft_window_pool_windows": N` stops storing the drafter's KV in every
+CPU block. The connector keeps it only for the blocks that the first draft pass
+after a saved prompt reads, the last window before the prompt end, in a pool
+of `N` windows with its own LRU order, so the rest of the byte budget holds
+more blocks. A CPU hit stops at the first block of the request's window whose
+draft KV the pool lacks, and the rest is recomputed.
+
+A prompt shorter than the window needs the drafter's KV for all of its blocks,
+so workloads of many short prompts need a larger pool. The
+`vllm:simple_kv_offload_draft_pool_*` metrics count the hits the pool cut and
+the tokens recomputed for them.
+
+```json
+{
+  "kv_connector": "SimpleCPUOffloadConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 400000000000,
+    "draft_window_pool_windows": 320
+  }
+}
+```
+
+The key needs one KV cache group, a layer-outermost KV cache layout, the `cpu`
+backend with eager offload, and no pipeline, prefill context or decode context
+parallelism.
+
 ## Core dumps
 
 On Linux, `SimpleCPUOffloadConnector` and `OffloadingConnector` leave their CPU

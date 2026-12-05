@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import mmap
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -216,6 +217,7 @@ def _launch_and_wait(
     is_store: bool,
     event_idx: int = 0,
     wait_event: torch.Event | None = None,
+    draft_blocks: tuple[list[int], list[int]] | None = None,
 ) -> None:
     events: list[tuple[int, torch.Event]] = []
     backend.launch_copy(
@@ -225,6 +227,7 @@ def _launch_and_wait(
         event_idx=event_idx,
         events_list=events,
         wait_event=wait_event,
+        draft_blocks=draft_blocks,
     )
     deadline = time.time() + 10.0
     while not events and time.time() < deadline:
@@ -885,6 +888,65 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
         torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw, expected)
+    finally:
+        if worker._backend is not None:
+            worker._backend.shutdown()
+
+
+def test_draft_window_pool_round_trip():
+    """With a draft window pool the draft layer has no CPU region: its pages go
+    to pool blocks in the same event and load back unchanged."""
+    num_blocks = 4
+    names = ["model.layers.0.attn", "model.layers.1.attn", "model.layers.2.attn"]
+    pages = [96, 96, 80]
+    raw = (torch.arange(num_blocks * sum(pages), device="cuda") % 127).to(torch.int8)
+    tensors, caches, offset = [], {}, 0
+    for name, page in zip(names, pages):
+        tensors.append(
+            KVCacheTensor(
+                size=raw.nbytes,
+                layers=[name],
+                layer_stride=num_blocks * page,
+                block_stride=page,
+                offset=offset,
+            )
+        )
+        caches[name] = raw[offset : offset + num_blocks * page].view(num_blocks, page)
+        offset += num_blocks * page
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.int8)
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
+    )
+    # A one-layer DSpark drafter numbered after a two-layer target.
+    vllm_config = MagicMock()
+    vllm_config.model_config.get_total_num_hidden_layers.return_value = 2
+    vllm_config.speculative_config.speculator_config.projects_context_kv = True
+    vllm_config.speculative_config.draft_model_config.hf_config = SimpleNamespace(
+        num_hidden_layers=1, layer_types=["sliding_attention"], sliding_window=8
+    )
+    worker = SimpleCPUOffloadWorker(
+        vllm_config, config, 4 * 192, draft_window_pool_blocks=3
+    )
+    draft = caches[names[2]]
+    expected = draft.clone()
+    try:
+        worker.register_kv_caches(caches)
+        assert sorted(worker.cpu_kv_caches or {}) == names[:2]
+        pool = worker.draft_cpu_caches[names[2]]
+        assert pool.shape == (3, 80)
+        _launch_and_wait(
+            worker._backend, [], is_store=True, draft_blocks=([1, 3], [1, 2])
+        )
+        assert torch.equal(pool[1].cuda(), expected[1])
+        assert torch.equal(pool[2].cuda(), expected[3])
+        draft.zero_()
+        _launch_and_wait(
+            worker._backend, [], is_store=False, draft_blocks=([1, 2], [2, 0])
+        )
+        assert torch.equal(draft[2], expected[1])
+        assert torch.equal(draft[0], expected[3])
     finally:
         if worker._backend is not None:
             worker._backend.shutdown()
