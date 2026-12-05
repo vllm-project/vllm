@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Executors for native KV hint actions on the GPU (G1) tier."""
+"""The GPU (G1) executor of `vllm.invalidate`."""
 
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING
