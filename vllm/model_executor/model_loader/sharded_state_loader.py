@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import collections
+import fnmatch
 import glob
 import os
+import posixpath
 import string
 import time
 from collections.abc import Generator
@@ -21,8 +23,10 @@ from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     runai_safetensors_weights_iterator,
 )
-from vllm.transformers_utils.s3_utils import glob as s3_glob
-from vllm.transformers_utils.utils import is_s3
+from vllm.transformers_utils.runai_utils import (
+    is_runai_obj_uri,
+    list_safetensors,
+)
 
 logger = init_logger(__name__)
 
@@ -50,11 +54,47 @@ class ShardedStateLoader(BaseModelLoader):
         # model_loader_extra_config; when omitted (None), the default pattern
         # is selected at render time based on the parallel configuration.
         self.pattern = extra_config.pop("pattern", None)
+
+        env_updates: dict[str, str] = {}
+        if load_config.load_format == "runai_streamer_sharded":
+            if "concurrency" in extra_config:
+                concurrency = extra_config.pop("concurrency")
+                if (
+                    isinstance(concurrency, bool)
+                    or not isinstance(concurrency, int)
+                    or concurrency <= 0
+                ):
+                    raise ValueError(
+                        f"concurrency must be a positive integer, got {concurrency!r}"
+                    )
+                env_updates["RUNAI_STREAMER_CONCURRENCY"] = str(concurrency)
+
+            if "memory_limit" in extra_config:
+                memory_limit = extra_config.pop("memory_limit")
+                if (
+                    isinstance(memory_limit, bool)
+                    or not isinstance(memory_limit, int)
+                    or memory_limit < -1
+                ):
+                    raise ValueError(
+                        f"memory_limit must be an integer >= -1, got {memory_limit!r}"
+                    )
+                env_updates["RUNAI_STREAMER_MEMORY_LIMIT"] = str(memory_limit)
+
         if extra_config:
             raise ValueError(
                 f"Unexpected extra config keys for load format "
                 f"{load_config.load_format}: {extra_config.keys()}"
             )
+
+        if env_updates:
+            os.environ.update(env_updates)
+
+        if load_config.load_format == "runai_streamer_sharded":
+            runai_streamer_s3_endpoint = os.getenv("RUNAI_STREAMER_S3_ENDPOINT")
+            aws_endpoint_url = os.getenv("AWS_ENDPOINT_URL")
+            if runai_streamer_s3_endpoint is None and aws_endpoint_url is not None:
+                os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
 
     @staticmethod
     def _get_default_pattern() -> str:
@@ -173,7 +213,7 @@ class ShardedStateLoader(BaseModelLoader):
         return result
 
     def _prepare_weights(self, model_name_or_path: str, revision: str | None):
-        if is_s3(model_name_or_path) or os.path.isdir(model_name_or_path):
+        if is_runai_obj_uri(model_name_or_path) or os.path.isdir(model_name_or_path):
             return model_name_or_path
         else:
             allow_patterns = ["*.safetensors"]
@@ -198,9 +238,29 @@ class ShardedStateLoader(BaseModelLoader):
             self.pattern, part="*"
         )
         filepaths = []
-        if is_s3(local_model_path):
-            file_pattern = f"*{rendered_pattern}"
-            filepaths = s3_glob(path=local_model_path, allow_pattern=[file_pattern])
+        if is_runai_obj_uri(local_model_path):
+            base_uri = local_model_path.rstrip("/")
+            rel_pattern = rendered_pattern.lstrip("/")
+            pattern_dir = posixpath.dirname(rel_pattern)
+            # runai_model_streamer.list_safetensors is non-recursive, so descend
+            # into any literal subdirectory prefix in a custom shard pattern.
+            list_uri = (
+                f"{base_uri}/{pattern_dir}"
+                if pattern_dir and not glob.has_magic(pattern_dir)
+                else local_model_path
+            )
+            base_prefix = f"{base_uri}/"
+            base_prefix_lower = base_prefix.lower()
+            filepaths = sorted(
+                path
+                for path in list_safetensors(list_uri)
+                if fnmatch.fnmatch(
+                    path[len(base_prefix) :]
+                    if path.lower().startswith(base_prefix_lower)
+                    else posixpath.basename(path),
+                    rel_pattern,
+                )
+            )
         else:
             filepaths = glob.glob(
                 os.path.join(
@@ -256,7 +316,9 @@ class ShardedStateLoader(BaseModelLoader):
         self, paths
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         if self.load_config.load_format == "runai_streamer_sharded":
-            yield from runai_safetensors_weights_iterator(paths, True)
+            yield from runai_safetensors_weights_iterator(
+                paths, self.load_config.use_tqdm_on_load
+            )
         else:
             from safetensors.torch import safe_open
 

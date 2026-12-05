@@ -144,6 +144,152 @@ def test_load_weights_resolves_hf_repo_id(
 
 
 @pytest.mark.parametrize(
+    ("remote_uri", "pattern", "expected_list_uri", "shard_rel"),
+    [
+        (
+            "s3://my-bucket/sharded-model",
+            None,
+            "s3://my-bucket/sharded-model",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "gs://my-bucket/sharded-model/",
+            None,
+            "gs://my-bucket/sharded-model/",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "az://my-container/sharded-model",
+            None,
+            "az://my-container/sharded-model",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "az://my-container/sharded-model/",
+            "tp-{rank}/part-{part}.safetensors",
+            "az://my-container/sharded-model/tp-0",
+            "tp-0/part-0.safetensors",
+        ),
+        (
+            "s3://my-bucket/sharded-model",
+            "tp-{rank}/part-{part}.safetensors",
+            "s3://my-bucket/sharded-model/tp-0",
+            "tp-0/part-0.safetensors",
+        ),
+    ],
+)
+def test_load_weights_runai_streamer_sharded_cloud_storage(
+    monkeypatch, tmp_path, remote_uri, pattern, expected_list_uri, shard_rel
+):
+    """runai_streamer_sharded lists and filters flat and subdir cloud shards."""
+    _mock_pp_group(monkeypatch, 1, tp_rank=0, tp_world_size=2)
+    weights = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    base = remote_uri.rstrip("/")
+    rank0_shard = f"{base}/{shard_rel}"
+    other_shard = f"{base}/other-rank-1-part-0.safetensors"
+
+    download = Mock(side_effect=AssertionError("should not call HF download"))
+    list_mock = Mock(return_value=[other_shard, rank0_shard])
+    streamed_paths: list[str] = []
+
+    def fake_iterator(paths, use_tqdm):
+        streamed_paths.extend(paths)
+        assert use_tqdm is False
+        yield "weight", weights
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.sharded_state_loader.download_weights_from_hf",
+        download,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.sharded_state_loader.list_safetensors",
+        list_mock,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.sharded_state_loader.runai_safetensors_weights_iterator",
+        fake_iterator,
+    )
+
+    extra_config = {"pattern": pattern} if pattern is not None else {}
+    load_config = LoadConfig(
+        load_format="runai_streamer_sharded",
+        model_loader_extra_config=extra_config,
+        use_tqdm_on_load=False,
+    )
+    model_config = SimpleNamespace(
+        model=str(tmp_path), model_weights=remote_uri, revision=None
+    )
+    linear = torch.nn.Linear(2, 2, bias=False)
+
+    ShardedStateLoader(load_config).load_weights(linear, model_config)
+
+    list_mock.assert_called_once_with(expected_list_uri)
+    assert streamed_paths == [rank0_shard]
+    torch.testing.assert_close(linear.weight, weights)
+
+
+def test_load_weights_runai_streamer_sharded_missing_remote_shards_raises(
+    monkeypatch, tmp_path
+):
+    """Raise ValueError when remote object storage has no shard matching this rank."""
+    _mock_pp_group(monkeypatch, 1, tp_rank=1, tp_world_size=2)
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.sharded_state_loader.list_safetensors",
+        Mock(return_value=["az://my-container/model/model-rank-0-part-0.safetensors"]),
+    )
+    load_config = LoadConfig(load_format="runai_streamer_sharded")
+    model_config = SimpleNamespace(
+        model=str(tmp_path),
+        model_weights="az://my-container/model",
+        revision=None,
+    )
+    linear = torch.nn.Linear(2, 2, bias=False)
+
+    with pytest.raises(ValueError, match="Could not find checkpoint files"):
+        ShardedStateLoader(load_config).load_weights(linear, model_config)
+
+
+def test_runai_streamer_sharded_extra_config(monkeypatch):
+    """runai_streamer_sharded accepts concurrency and memory_limit extra config."""
+    monkeypatch.delenv("RUNAI_STREAMER_CONCURRENCY", raising=False)
+    monkeypatch.delenv("RUNAI_STREAMER_MEMORY_LIMIT", raising=False)
+
+    loader = ShardedStateLoader(
+        LoadConfig(
+            load_format="runai_streamer_sharded",
+            model_loader_extra_config={
+                "pattern": "custom-rank-{rank}-part-{part}.safetensors",
+                "concurrency": 8,
+                "memory_limit": 1024,
+            },
+        )
+    )
+    assert loader.pattern == "custom-rank-{rank}-part-{part}.safetensors"
+    assert os.environ["RUNAI_STREAMER_CONCURRENCY"] == "8"
+    assert os.environ["RUNAI_STREAMER_MEMORY_LIMIT"] == "1024"
+
+    # Invalid extra config must not partially mutate os.environ.
+    monkeypatch.delenv("RUNAI_STREAMER_CONCURRENCY", raising=False)
+    with pytest.raises(ValueError, match="memory_limit must be an integer >= -1"):
+        ShardedStateLoader(
+            LoadConfig(
+                load_format="runai_streamer_sharded",
+                model_loader_extra_config={"concurrency": 4, "memory_limit": -5},
+            )
+        )
+    assert "RUNAI_STREAMER_CONCURRENCY" not in os.environ
+
+    # Plain sharded_state continues to reject Run:ai-only keys.
+    with pytest.raises(ValueError, match="Unexpected extra config keys"):
+        ShardedStateLoader(
+            LoadConfig(
+                load_format="sharded_state",
+                model_loader_extra_config={"concurrency": 4},
+            )
+        )
+
+
+@pytest.mark.parametrize(
     "world_size,expected",
     [
         (1, ShardedStateLoader.TP_ONLY_PATTERN),
