@@ -125,202 +125,68 @@ class TestHoldbackTextRecovery:
         assert isinstance(result[0], PreLexedTerminal)
         assert result[0].terminal == "THINK_END"
 
-    def test_trailing_text_after_special_token_is_preserved(self, tokenizer):
-        """Trailing delta_text after a matched special token is not dropped."""
-        empty_tok_id = 205
-        tokenizer.decode.side_effect = lambda ids: {
-            CHANNEL_END_ID: CHANNEL_END,
-            empty_tok_id: "",
-        }.get(ids[0], "")
-        scanner = TokenIDScanner(
+    @staticmethod
+    def _make_scanner(tokenizer, extra_decode):
+        mapping = {CHANNEL_END_ID: CHANNEL_END, **extra_decode}
+        tokenizer.decode.side_effect = lambda ids: mapping.get(ids[0], "")
+        return TokenIDScanner(
             token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
             tokenizer=tokenizer,
         )
 
-        result = scanner.scan(
-            delta_text="<channel|> Hello",
-            delta_token_ids=[CHANNEL_END_ID, empty_tok_id],
-        )
-        assert len(result) == 2
-        assert isinstance(result[0], PreLexedTerminal)
-        assert result[0].terminal == "THINK_END"
-        assert isinstance(result[1], TextChunk)
-        assert result[1].text == " Hello"
+    def test_trailing_text_after_special_token_is_preserved(self, tokenizer):
+        """Trailing delta_text after a matched special token is not dropped."""
+        scanner = self._make_scanner(tokenizer, {205: ""})
 
-        result_with_prefix = scanner.scan(
-            delta_text="prefix<channel|> suffix",
-            delta_token_ids=[CHANNEL_END_ID, empty_tok_id],
-        )
-        assert len(result_with_prefix) == 3
-        assert isinstance(result_with_prefix[0], TextChunk)
-        assert result_with_prefix[0].text == "prefix"
-        assert isinstance(result_with_prefix[1], PreLexedTerminal)
-        assert result_with_prefix[1].terminal == "THINK_END"
-        assert isinstance(result_with_prefix[2], TextChunk)
-        assert result_with_prefix[2].text == " suffix"
+        res = scanner.scan("<channel|> Hello", [CHANNEL_END_ID, 205])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (PreLexedTerminal, "THINK_END"),
+            (TextChunk, " Hello"),
+        ]
+
+        res = scanner.scan("prefix<channel|> suffix", [CHANNEL_END_ID, 205])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (TextChunk, "prefix"),
+            (PreLexedTerminal, "THINK_END"),
+            (TextChunk, " suffix"),
+        ]
 
     def test_trailing_text_preserves_token_id_boundary_with_literal_marker(
         self, tokenizer
     ):
         """Trailing text recovery must not re-anchor onto a literal marker."""
-        answer_tok_id = 206
-        literal_marker_tok_id = 207
-        tokenizer.decode.side_effect = lambda ids: {
-            CHANNEL_END_ID: CHANNEL_END,
-            answer_tok_id: "Answer:",
-            literal_marker_tok_id: CHANNEL_END,
-        }.get(ids[0], "")
-        scanner = TokenIDScanner(
-            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
-            tokenizer=tokenizer,
+        scanner = self._make_scanner(tokenizer, {206: "Answer:", 207: CHANNEL_END})
+        res = scanner.scan("<channel|>Answer:<channel|> ", [CHANNEL_END_ID, 206, 207])
+        assert isinstance(res[0], PreLexedTerminal) and res[0].terminal == "THINK_END"
+        assert "".join(r.text for r in res[1:] if isinstance(r, TextChunk)) == (
+            "Answer:<channel|> "
         )
-
-        result = scanner.scan(
-            delta_text="<channel|>Answer:<channel|> ",
-            delta_token_ids=[CHANNEL_END_ID, answer_tok_id, literal_marker_tok_id],
-        )
-        assert isinstance(result[0], PreLexedTerminal)
-        assert result[0].terminal == "THINK_END"
-        trailing = "".join(r.text for r in result[1:] if isinstance(r, TextChunk))
-        assert trailing == "Answer:<channel|> "
-        assert not any(isinstance(r, PreLexedTerminal) for r in result[1:])
+        assert not any(isinstance(r, PreLexedTerminal) for r in res[1:])
 
     def test_holdback_literal_marker_before_real_special_token(self, tokenizer):
         """Held-back literal marker before a real token stays before the terminal."""
-        literal_tok_id = 208
-        thinking_tok_id = 209
-        tokenizer.decode.side_effect = lambda ids: {
-            CHANNEL_END_ID: CHANNEL_END,
-            literal_tok_id: CHANNEL_END,
-            thinking_tok_id: "Thinking",
-        }.get(ids[0], "")
-        scanner = TokenIDScanner(
-            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
-            tokenizer=tokenizer,
-        )
-
-        # Batch 1: detokenizer stop-string buffer holds back ordinary text.
-        batch1 = scanner.scan(
-            delta_text="",
-            delta_token_ids=[literal_tok_id, thinking_tok_id],
-        )
-        assert not batch1
-
-        # Batch 2: real closing token flushes held-back text + real terminal.
-        result = scanner.scan(
-            delta_text="<channel|>Thinking<channel|>",
-            delta_token_ids=[CHANNEL_END_ID],
-        )
-        assert len(result) == 2
-        assert isinstance(result[0], TextChunk)
-        assert result[0].text == "<channel|>Thinking"
-        assert isinstance(result[1], PreLexedTerminal)
-        assert result[1].terminal == "THINK_END"
+        scanner = self._make_scanner(tokenizer, {208: CHANNEL_END, 209: "Thinking"})
+        assert not scanner.scan("", [208, 209])
+        res = scanner.scan("<channel|>Thinking<channel|>", [CHANNEL_END_ID])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (TextChunk, "<channel|>Thinking"),
+            (PreLexedTerminal, "THINK_END"),
+        ]
 
     def test_unfinished_stream_held_back_literal_defers_buffered_terminal(
         self, tokenizer
     ):
         """When only held-back literal text flushes, keep the real terminal deferred."""
-        literal_tok_id = 208
-        x_tok_id = 210
-        tokenizer.decode.side_effect = lambda ids: {
-            CHANNEL_END_ID: CHANNEL_END,
-            literal_tok_id: CHANNEL_END,
-            x_tok_id: "X",
-        }.get(ids[0], "")
-        scanner = TokenIDScanner(
-            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
-            tokenizer=tokenizer,
-        )
+        scanner = self._make_scanner(tokenizer, {208: CHANNEL_END, 210: "X"})
+        assert not scanner.scan("", [208, 210])
 
-        # Batch 1: stop-string buffer holds back ordinary tokens "<channel|>X".
-        assert not scanner.scan(
-            delta_text="",
-            delta_token_ids=[literal_tok_id, x_tok_id],
-        )
-
-        # Batch 2: genuine CHANNEL_END_ID arrives but stays in stop buffer;
-        # only held-back "<channel|>X" is released.
-        batch2 = scanner.scan(
-            delta_text="<channel|>X",
-            delta_token_ids=[CHANNEL_END_ID],
-        )
-        assert len(batch2) == 1
-        assert isinstance(batch2[0], TextChunk)
+        batch2 = scanner.scan("<channel|>X", [CHANNEL_END_ID])
+        assert len(batch2) == 1 and isinstance(batch2[0], TextChunk)
         assert batch2[0].text == "<channel|>X"
 
-        # Batch 3: real "<channel|>" flushes and resolves the deferred terminal.
-        batch3 = scanner.scan(
-            delta_text="<channel|>",
-            delta_token_ids=[],
-        )
-        assert len(batch3) == 1
-        assert isinstance(batch3[0], PreLexedTerminal)
+        batch3 = scanner.scan("<channel|>", [])
+        assert len(batch3) == 1 and isinstance(batch3[0], PreLexedTerminal)
         assert batch3[0].terminal == "THINK_END"
-
-    def test_partial_buffer_release_preserves_batch_boundary_invariance(
-        self, tokenizer
-    ):
-        """Partial stop-buffer release preserves reasoning/answer across batches."""
-        prefix_tok_id = 207
-        literal_tok_id = 208
-        x_tok_id = 210
-        answer_tok_id = 211
-        tokenizer.decode.side_effect = lambda ids: {
-            CHANNEL_END_ID: CHANNEL_END,
-            prefix_tok_id: "Prefix",
-            literal_tok_id: CHANNEL_END,
-            x_tok_id: "X",
-            answer_tok_id: "Answer",
-        }.get(ids[0], "")
-
-        def run_batches(batches):
-            scanner = TokenIDScanner(
-                token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
-                tokenizer=tokenizer,
-            )
-            before, after = [], []
-            seen_end = False
-            for text, tids in batches:
-                for item in scanner.scan(text, tids):
-                    if isinstance(item, PreLexedTerminal):
-                        seen_end = True
-                    elif isinstance(item, TextChunk):
-                        (after if seen_end else before).append(item.text)
-            for item in scanner.flush_pending():
-                if isinstance(item, PreLexedTerminal):
-                    seen_end = True
-                elif isinstance(item, TextChunk):
-                    (after if seen_end else before).append(item.text)
-            assert seen_end
-            return "".join(before), "".join(after)
-
-        single_batch = run_batches(
-            [
-                (
-                    "Prefix<channel|>X<channel|>Answer",
-                    [
-                        prefix_tok_id,
-                        literal_tok_id,
-                        x_tok_id,
-                        CHANNEL_END_ID,
-                        answer_tok_id,
-                    ],
-                )
-            ]
-        )
-        # Batch 1 emits "Prefix" and holds back "<channel|>X";
-        # Batch 2 releases "<channel|>X" while CHANNEL_END_ID stays buffered;
-        # Batch 3 flushes "<channel|>Answer".
-        partial_release = run_batches(
-            [
-                ("Prefix", [prefix_tok_id, literal_tok_id, x_tok_id]),
-                ("<channel|>X", [CHANNEL_END_ID]),
-                ("<channel|>Answer", [answer_tok_id]),
-            ]
-        )
-        assert single_batch == ("Prefix<channel|>X", "Answer")
-        assert partial_release == single_batch
 
     def test_empty_delta_text(self, scanner):
         """Empty delta_text defers the terminal until text arrives."""
@@ -578,170 +444,58 @@ class TestEndToEndReasoningHoldback:
 
         assert "`hostname`." in reasoning_text
 
-    def test_partial_buffer_release_through_plain_text_shortcut(self):
-        """Engine plain-text fast path keeps held-back scanner text in sync."""
-        prefix_tok_id = 207
-        literal_tok_id = 208
-        x_tok_id = 210
-        answer_tok_id = 211
-        config = gemma4_config()
-
-        def make_tok():
-            tok = MagicMock()
-            tok.all_special_tokens = []
-            tok.get_vocab.return_value = {
-                CHANNEL_START: CHANNEL_START_ID,
-                CHANNEL_END: CHANNEL_END_ID,
-            }
-            tok.decode.side_effect = lambda ids: {
-                CHANNEL_START_ID: CHANNEL_START,
-                CHANNEL_END_ID: CHANNEL_END,
-                prefix_tok_id: "Prefix",
-                literal_tok_id: CHANNEL_END,
-                x_tok_id: "X",
-                answer_tok_id: "Answer",
-            }.get(ids[0], f"tok{ids[0]}")
-            return tok
-
-        def run_batches(batches):
-            engine = StreamingParserEngine(config, make_tok())
-            events = []
-            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
-            events.extend(engine.feed("thought\n", [10]))
-            for text, tids in batches:
-                events.extend(engine.feed(text, tids))
-            events.extend(engine.finish())
-            reasoning = "".join(
-                e.value for e in events if e.type == EventType.REASONING_CHUNK
-            )
-            content = "".join(
-                e.value for e in events if e.type == EventType.TEXT_CHUNK
-            )
-            return reasoning, content
-
-        single_batch = run_batches(
-            [
-                (
-                    "Prefix<channel|>X<channel|>Answer",
-                    [
-                        prefix_tok_id,
-                        literal_tok_id,
-                        x_tok_id,
-                        CHANNEL_END_ID,
-                        answer_tok_id,
-                    ],
-                )
-            ]
+    @staticmethod
+    def _run_gemma4_batches(decode_fn, batches):
+        tok = MagicMock()
+        tok.all_special_tokens = []
+        tok.get_vocab.return_value = {
+            CHANNEL_START: CHANNEL_START_ID,
+            CHANNEL_END: CHANNEL_END_ID,
+        }
+        tok.decode.side_effect = decode_fn
+        engine = StreamingParserEngine(gemma4_config(), tok)
+        events = []
+        events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
+        events.extend(engine.feed("thought\n", [10]))
+        for text, tids in batches:
+            events.extend(engine.feed(text, tids))
+        events.extend(engine.finish())
+        reasoning = "".join(
+            e.value for e in events if e.type == EventType.REASONING_CHUNK
         )
-        # Plain "Prefix" hits StreamingParserEngine.feed()'s fast path while
-        # "<channel|>X" remains held back by the detokenizer stop buffer.
-        partial_release = run_batches(
-            [
-                ("Prefix", [prefix_tok_id, literal_tok_id, x_tok_id]),
-                ("<channel|>X", [CHANNEL_END_ID]),
-                ("<channel|>Answer", [answer_tok_id]),
-            ]
-        )
-        assert single_batch == ("thought\nPrefix<channel|>X", "Answer")
-        assert partial_release == single_batch
+        content = "".join(e.value for e in events if e.type == EventType.TEXT_CHUNK)
+        return reasoning, content
 
-    def test_partial_buffer_release_with_metaspace_leading_space(self):
-        """Metaspace leading spaces in delta_text preserve held-back tracking."""
-        prefix_tok_id = 207
-        chan_tok_id = 208
-        nel_tok_id = 209
-        x_tok_id = 210
-        space_tok_id = 211
-        answer_tok_id = 212
-        config = gemma4_config()
-
-        def make_tok():
-            tok = MagicMock()
-            tok.all_special_tokens = []
-            tok.get_vocab.return_value = {
-                CHANNEL_START: CHANNEL_START_ID,
-                CHANNEL_END: CHANNEL_END_ID,
-            }
-            # Single-token Metaspace decode strips leading space ("Prefix"),
-            # while in-context detokenization after a prompt emits " Prefix".
-            tok.decode.side_effect = lambda ids: {
-                CHANNEL_START_ID: CHANNEL_START,
-                CHANNEL_END_ID: CHANNEL_END,
-                prefix_tok_id: "Prefix",
-                chan_tok_id: "<chan",
-                nel_tok_id: "nel|>",
-                x_tok_id: "X",
-                space_tok_id: "",
-                answer_tok_id: "Answer:",
-            }.get(ids[0], f"tok{ids[0]}")
-            return tok
-
-        def run_batches(batches):
-            engine = StreamingParserEngine(config, make_tok())
-            events = []
-            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
-            events.extend(engine.feed("thought\n", [10]))
-            for text, tids in batches:
-                events.extend(engine.feed(text, tids))
-            events.extend(engine.finish())
-            reasoning = "".join(
-                e.value for e in events if e.type == EventType.REASONING_CHUNK
-            )
-            content = "".join(
-                e.value for e in events if e.type == EventType.TEXT_CHUNK
-            )
-            return reasoning, content
-
-        stream_ids = [
-            prefix_tok_id,
-            chan_tok_id,
-            nel_tok_id,
-            x_tok_id,
-            CHANNEL_END_ID,
-            space_tok_id,
-            answer_tok_id,
-        ]
-        single_batch = run_batches(
-            [(" Prefix<channel|>X<channel|> Answer:", stream_ids)]
-        )
-        split_batches = run_batches(
-            [
-                (" Prefix", stream_ids[:4]),
-                ("<channel|>X", stream_ids[4:6]),
-                ("<channel|> Answer:", stream_ids[6:]),
-            ]
-        )
-        assert single_batch == ("thought\n Prefix<channel|>X", " Answer:")
-        assert split_batches == single_batch
-
-    def test_partial_buffer_release_with_byte_fallback_tokens(self):
-        """Multi-token UTF-8 byte fallback decodes cleanly for holdback."""
-        byte1_id = 206
-        byte2_id = 207
-        chan_tok_id = 208
-        nel_tok_id = 209
-        x_tok_id = 210
-        space_tok_id = 211
-        answer_tok_id = 212
-        config = gemma4_config()
+    @pytest.mark.parametrize(
+        ("prefix_text", "prefix_ids", "answer_text", "close_ids"),
+        [
+            ("Prefix", [207], "Answer", [CHANNEL_END_ID]),
+            (" Prefix", [207], " Answer:", [CHANNEL_END_ID, 211]),
+            ("é", [205, 206], " Answer:", [CHANNEL_END_ID, 211]),
+        ],
+        ids=["plain_fast_path", "metaspace_leading_space", "utf8_byte_fallback"],
+    )
+    def test_partial_buffer_release_through_engine(
+        self, prefix_text, prefix_ids, answer_text, close_ids
+    ):
+        """Partial stop-buffer release preserves reasoning/content through
+        StreamingParserEngine.feed()'s plain-text fast path."""
+        pieces = {
+            CHANNEL_START_ID: CHANNEL_START,
+            CHANNEL_END_ID: CHANNEL_END,
+            207: "Prefix",
+            208: "<chan",
+            209: "nel|>",
+            210: "X",
+            211: "",
+            212: answer_text.lstrip(),
+        }
 
         def decode_ids(ids):
-            raw = bytearray()
-            pieces = {
-                CHANNEL_START_ID: CHANNEL_START,
-                CHANNEL_END_ID: CHANNEL_END,
-                chan_tok_id: "<chan",
-                nel_tok_id: "nel|>",
-                x_tok_id: "X",
-                space_tok_id: "",
-                answer_tok_id: "Answer:",
-            }
-            out = []
+            raw, out = bytearray(), []
             for tid in ids:
-                if tid == byte1_id:
-                    raw.append(0xC3)
-                elif tid == byte2_id:
-                    raw.append(0xA9)
+                if tid in (205, 206):
+                    raw.append(0xC3 if tid == 205 else 0xA9)
                 else:
                     if raw:
                         out.append(raw.decode("utf-8", errors="replace"))
@@ -751,54 +505,21 @@ class TestEndToEndReasoningHoldback:
                 out.append(raw.decode("utf-8", errors="replace"))
             return "".join(out)
 
-        def make_tok():
-            tok = MagicMock()
-            tok.all_special_tokens = []
-            tok.get_vocab.return_value = {
-                CHANNEL_START: CHANNEL_START_ID,
-                CHANNEL_END: CHANNEL_END_ID,
-            }
-            tok.decode.side_effect = decode_ids
-            return tok
-
-        def run_batches(batches):
-            engine = StreamingParserEngine(config, make_tok())
-            events = []
-            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
-            events.extend(engine.feed("thought\n", [10]))
-            for text, tids in batches:
-                events.extend(engine.feed(text, tids))
-            events.extend(engine.finish())
-            reasoning = "".join(
-                e.value for e in events if e.type == EventType.REASONING_CHUNK
-            )
-            content = "".join(
-                e.value for e in events if e.type == EventType.TEXT_CHUNK
-            )
-            return reasoning, content
-
-        stream_ids = [
-            byte1_id,
-            byte2_id,
-            chan_tok_id,
-            nel_tok_id,
-            x_tok_id,
-            CHANNEL_END_ID,
-            space_tok_id,
-            answer_tok_id,
-        ]
-        single_batch = run_batches(
-            [("é<channel|>X<channel|> Answer:", stream_ids)]
+        before_ids = [*prefix_ids, 208, 209, 210]
+        full_text = f"{prefix_text}<channel|>X<channel|>{answer_text}"
+        whole = self._run_gemma4_batches(
+            decode_ids, [(full_text, [*before_ids, *close_ids, 212])]
         )
-        split_batches = run_batches(
+        split = self._run_gemma4_batches(
+            decode_ids,
             [
-                ("é", stream_ids[:5]),
-                ("<channel|>X", stream_ids[5:7]),
-                ("<channel|> Answer:", stream_ids[7:]),
-            ]
+                (prefix_text, before_ids),
+                ("<channel|>X", close_ids),
+                (f"<channel|>{answer_text}", [212]),
+            ],
         )
-        assert single_batch == ("thought\né<channel|>X", " Answer:")
-        assert split_batches == single_batch
+        assert whole == (f"thought\n{prefix_text}<channel|>X", answer_text)
+        assert split == whole
 
 
 _CHANNEL_START_TAG = "<|channel>"

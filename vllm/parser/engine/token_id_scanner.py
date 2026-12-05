@@ -114,14 +114,12 @@ class TokenIDScanner:
         expected = self._held_back_text + self._decode_batch_text(
             token_ids, token_texts
         )
-        if expected.startswith(delta_text):
-            self._held_back_text = expected[len(delta_text) :]
-            return
         match = self._match_prefix(expected, delta_text)
-        if match is not None and match[1] == len(delta_text):
-            self._held_back_text = expected[match[0] :]
-        else:
-            self._held_back_text = ""
+        self._held_back_text = (
+            expected[match[0] :]
+            if match is not None and match[1] == len(delta_text)
+            else ""
+        )
 
     def record_plain_text(
         self,
@@ -132,6 +130,13 @@ class TokenIDScanner:
         bypasses scan() for plain non-special deltas."""
         if not self.token_id_to_terminal or (
             not self._held_back_text and not delta_token_ids
+        ):
+            return
+        if (
+            not self._held_back_text
+            and len(delta_token_ids) == 1
+            and self.tokenizer is not None
+            and self._decode_token(delta_token_ids[0]) == delta_text
         ):
             return
         self._update_held_back_text(
@@ -189,9 +194,8 @@ class TokenIDScanner:
                     )
                 )
             elif delta_token_ids:
-                token_texts = self._decode_tokens(delta_token_ids)
-                self._held_back_text += self._decode_batch_text(
-                    delta_token_ids, token_texts
+                self._update_held_back_text(
+                    "", self._decode_tokens(delta_token_ids), delta_token_ids
                 )
             return prefix_items or self._EMPTY
 
@@ -234,26 +238,17 @@ class TokenIDScanner:
             results.insert(0, TextChunk("", token_count=deferred_trailing_count))
 
         if effective_text and self._held_back_text:
-            if effective_text.startswith(self._held_back_text):
-                prefix_items.append(TextChunk(self._held_back_text))
-                effective_text = effective_text[len(self._held_back_text) :]
+            match = self._match_prefix(self._held_back_text, effective_text)
+            if match is None:
                 self._held_back_text = ""
-            elif self._held_back_text.startswith(effective_text):
-                prefix_items.append(TextChunk(effective_text))
-                self._held_back_text = self._held_back_text[len(effective_text) :]
-                effective_text = ""
+            elif match[0] == len(self._held_back_text):
+                prefix_items.append(TextChunk(effective_text[: match[1]]))
+                effective_text = effective_text[match[1] :]
+                self._held_back_text = ""
             else:
-                match = self._match_prefix(self._held_back_text, effective_text)
-                if match is None:
-                    self._held_back_text = ""
-                elif match[0] == len(self._held_back_text):
-                    prefix_items.append(TextChunk(effective_text[: match[1]]))
-                    effective_text = effective_text[match[1] :]
-                    self._held_back_text = ""
-                else:
-                    prefix_items.append(TextChunk(effective_text))
-                    self._held_back_text = self._held_back_text[match[0] :]
-                    effective_text = ""
+                prefix_items.append(TextChunk(effective_text))
+                self._held_back_text = self._held_back_text[match[0] :]
+                effective_text = ""
 
         if effective_text:
             results = self._recover_holdback_text(effective_text, results)
@@ -300,7 +295,6 @@ class TokenIDScanner:
         self._deferred_terminals.clear()
         self._deferred_prefix_token_counts.clear()
         self._deferred_trailing_token_count = 0
-        self._held_back_text = ""
         return results
 
     def _resolve_deferred(
