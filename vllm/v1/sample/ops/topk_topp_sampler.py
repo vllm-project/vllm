@@ -208,6 +208,40 @@ def xpu_sample(
     return sampled, logits_to_return
 
 
+def triton_fused_sampler_supported(logits: torch.Tensor) -> bool:
+    """Whether the fused Triton top-k/top-p + Gumbel sampler supports `logits`."""
+    return (
+        HAS_TRITON
+        and logits.is_cuda
+        and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and topk_topp_triton.is_supported(logits.shape[-1])
+    )
+
+
+def sample_top_k_top_p_triton(
+    logits: torch.Tensor,
+    k: torch.Tensor | None,
+    p: torch.Tensor | None,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    pos: torch.Tensor,
+    apply_temperature: bool = False,
+    use_fp64: bool = False,
+) -> torch.Tensor:
+    return topk_topp_triton.sample_top_k_top_p_triton(
+        logits,
+        k,
+        p,
+        expanded_idx_mapping,
+        temperature,
+        seeds,
+        pos,
+        apply_temperature=apply_temperature,
+        use_fp64=use_fp64,
+    )
+
+
 def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
