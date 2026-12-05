@@ -922,6 +922,10 @@ Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
 
+With `--backend hf`, output token counts include every sequence generated for
+each prompt with `--n`. The count includes the end-of-sequence token and excludes
+batch padding after it.
+
 #### VisionArena Benchmark for Vision Language Models
 
 ```bash
