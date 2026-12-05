@@ -876,9 +876,30 @@ def test_rust_frontend_receives_resolved_logging_config(
         ),
         # The CLI flag takes precedence over the environment variable.
         (
-            ["--api-key", "cli-key", "--max-tokenize-tokens", "10"],
-            {"VLLM_API_KEY": "env-key", "VLLM_MAX_TOKENIZE_TOKENS": "4096"},
-            {"api_key": ["cli-key"], "max_tokenize_tokens": 10},
+            [
+                "--api-key",
+                "cli-key",
+                "--max-tokenize-tokens",
+                "10",
+                "--http-max-request-body-size",
+                "2048",
+            ],
+            {
+                "VLLM_API_KEY": "env-key",
+                "VLLM_MAX_TOKENIZE_TOKENS": "4096",
+                "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": "1048576",
+            },
+            {
+                "api_key": ["cli-key"],
+                "max_tokenize_tokens": 10,
+                "http_max_request_body_size": 2048,
+            },
+        ),
+        # Explicit CLI 0 disables the limit even when the env var is set.
+        (
+            ["--http-max-request-body-size", "0"],
+            {"VLLM_HTTP_MAX_REQUEST_BODY_SIZE": "1048576"},
+            {"http_max_request_body_size": 0},
         ),
     ],
 )
