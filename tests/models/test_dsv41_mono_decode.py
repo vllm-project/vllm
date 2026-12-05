@@ -10,7 +10,9 @@ unreduced output."""
 import sys
 from collections import defaultdict
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -209,7 +211,7 @@ def test_index_source_selects_between_the_kernels(run):
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
 def test_index_source_compressor_writes_its_main_cache_rows():
-    calls = []
+    calls: list = []
     rotary, indexer_rotary = object(), object()
 
     class Compressor:
@@ -217,7 +219,7 @@ def test_index_source_compressor_writes_its_main_cache_rows():
             weight=torch.randn(4, 16, dtype=torch.bfloat16, device="cuda")
         )
 
-        def __call__(self, kv_score, positions, *args):
+        def __call__(self, kv_score, positions, *args, **kwargs):
             calls.append(("compress", kv_score.dtype, args))
             return "latent"
 
@@ -248,6 +250,161 @@ def test_index_source_compressor_writes_its_main_cache_rows():
         ("produce_k", "latent", indexer_rotary),
         ("indexer_op",),
     ]
+
+
+needs_gpu = pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs a GPU"
+)
+
+
+class _Fork:
+    """Stands in for `execute_in_parallel`: runs the default function, then the
+    side ones, and records how the fork was asked for."""
+
+    def __init__(self):
+        self.forks = []
+
+    def __call__(self, default_fn, aux_fns, start, done, streams, **kwargs):
+        self.forks.append((len(aux_fns), streams, kwargs.get("enable", False)))
+        return default_fn(), [fn() for fn in aux_fns]
+
+
+def _index_layer(calls, *, source):
+    """An index layer's attention for `select`; `calls` records its launches."""
+    indexer = SimpleNamespace(
+        weights_proj=lambda x: (calls.append("weights_proj"), ("weights", None))[1],
+        forward_q=lambda qr, scale, w, pos, rope: (
+            calls.append("forward_q"),
+            ("q", "q_scale", w),
+        )[1],
+        _produce_k=lambda latent, pos, rope: calls.append(("produce_k", rope)),
+        indexer_op=lambda *args: calls.append(("indexer_op", args[1])),
+    )
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(
+            weight=torch.zeros(4, 16, dtype=torch.bfloat16, device="cuda")
+        )
+
+        def __call__(self, kv_score, positions, rope, **kwargs):
+            calls.append(("compress", rope, kwargs))
+            return "latent"
+
+    attn = SimpleNamespace(
+        compressor=Compressor() if source else None,
+        indexer=indexer,
+        rotary_emb="rope",
+        indexer_rotary_emb="indexer_rope",
+        aux_stream_list=["s0", "s1", "s2"],
+        ln_events=["e0", "e1", "e2", "e3"],
+    )
+    return SimpleNamespace(attn=attn)
+
+
+@pytest.fixture
+def select(monkeypatch):
+    """`index_select.select` of a layer, with side streams or without; the
+    forks it asks for."""
+    from vllm.models.deepseek_v41.amd import index_select
+
+    def go(layer, side_streams):
+        fork = _Fork()
+        monkeypatch.setattr(index_select, "execute_in_parallel", fork)
+        monkeypatch.setattr(
+            index_select,
+            "_side_streams",
+            lambda attn: attn.aux_stream_list if side_streams else None,
+        )
+        normed = torch.zeros(6, 16, dtype=torch.bfloat16, device="cuda")
+        index_select.select(layer, torch.arange(6), normed, normed)
+        return fork.forks
+
+    return go
+
+
+@needs_gpu
+def test_index_source_runs_its_chains_in_order_without_side_streams(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=True), False) == [(1, None, False)]
+    assert calls == [
+        ("compress", "rope", {}),
+        ("produce_k", "indexer_rope"),
+        "weights_proj",
+        "forward_q",
+        ("indexer_op", ("q", "q_scale")),
+    ]
+
+
+@needs_gpu
+def test_index_source_forks_its_query_chain(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=True), True) == [(1, ["s0"], True)]
+    assert calls[-1] == ("indexer_op", ("q", "q_scale"))
+
+
+@needs_gpu
+def test_index_consumer_has_one_chain(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=False), True) == []
+    assert calls == ["weights_proj", "forward_q", ("indexer_op", ("q", "q_scale"))]
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("tuned", [False, True])
+@pytest.mark.parametrize("rows", [6, 24, 48])
+def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
+    """K1's QX8B region (an index source's E8M0 qr scale bytes) is placed after
+    every other region, so no region moves where it is not used, and it is
+    disjoint from them."""
+    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+
+    layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
+    off, nbytes = layout["qx8b"]
+    assert nbytes == rows * 1280 // 32
+    others = [(o, o + n) for k, (o, n) in layout.items() if k != "qx8b"]
+    assert off >= max(end for _, end in others)
+
+
+@pytest.mark.parametrize("takes", [True, False])
+def test_index_select_gives_the_indexer_k1s_mxfp8_qr(takes):
+    """K1's MXFP8 qr (data, scale bytes) is the indexer wq_b's input when that
+    projection reads a pre-quantized activation; else it gets the bf16 qr."""
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.models.deepseek_v41.amd import index_select
+
+    seen: list = []
+
+    def forward_q(qr, scale, w, pos, rope):
+        seen.append(qr)
+        return ("q", "q_scale", w)
+
+    indexer = SimpleNamespace(
+        _mono_takes_mxfp8_qr=takes,  # as `_takes_mxfp8_qr` caches it
+        weights_proj=lambda x: ("weights", None),
+        forward_q=forward_q,
+        indexer_op=lambda *args: None,
+    )
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(
+            compressor=None, indexer=indexer, indexer_rotary_emb="rope"
+        )
+    )
+    normed = torch.zeros(6, 16, dtype=torch.bfloat16)
+    qr = torch.zeros(6, 1280, dtype=torch.bfloat16)
+    data = torch.zeros(6, 1280, dtype=torch.float8_e4m3fn)
+    scale = torch.zeros(6, 40, dtype=torch.uint8)
+    index_select.select(layer, torch.arange(6), normed, qr, (data, scale))
+    (got,) = seen
+    if not takes:
+        assert got is qr
+        return
+    assert isinstance(got, QuantizedActivation)
+    assert got.data is data and got.scale is scale
+    assert got.quant_key == kMxfp8Dynamic
+    assert got.orig_dtype == torch.bfloat16 and got.orig_shape == qr.shape
 
 
 def test_padded_decode_step_runs_mono(run):
@@ -396,7 +553,7 @@ def _target_model(monkeypatch, events, **attrs):
         **attrs,
     )
     cls = model_mod.DeepseekV4Model
-    model._run_layers = lambda *args: cls._run_layers(model, *args)
+    model._run_layers = lambda *args, **kwargs: cls._run_layers(model, *args, **kwargs)
     return cls, model, torch.zeros(M, 8)
 
 
@@ -421,6 +578,7 @@ def _draft_forward(monkeypatch, run, events):
     model = SimpleNamespace(
         layers=layers,
         use_sequence_parallel=False,
+        fused_glue=False,
         hc_mult=4,
         _mono_linked=True,
     )
@@ -604,6 +762,75 @@ def test_decode_step_runs_ffn_launch(run, mode):
     assert out == ("ffn outputs",) and len(calls) == 1
     assert calls[0][0][1].shape == (M, 5120)  # wo_b's unreduced output
     assert calls[0][1] == {"topk": TARGET_ROUTING[1]}
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("draft", [False, True])
+def test_merge_widths_cover_every_step_width(tp, draft):
+    """K2 of a layer and K1 of the next run as one launch at every step width
+    of 1..8 requests (6 rows a request, 5 for the draft's layers), and at the
+    one and two request widths of 6 drafts (7 and 14 rows, 6 and 12 for the
+    draft's layers)."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+    from vllm.models.deepseek_v41.amd.mono.layer import SLICES
+
+    step = 5 if draft else 6
+    widths = md.MERGE_WIDTHS[(tp, draft)]
+    six = step + 1
+    assert widths == tuple(sorted({*range(step, md.MAX_ROWS + 1, step), six, 2 * six}))
+    assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_ug_groups_are_one_or_two(tp):
+    from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at
+
+    groups = {ug_groups_at(tp, rows) for rows in range(1, md.MAX_ROWS + 1)}
+    assert groups <= {1, 2}
+    if tp == 2:  # the tuned ratio-2 builds are built for 2 groups
+        assert groups == {2}
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("rows", [6, 12, 24, 48])
+def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
+    """The MoE down stage by queue units (`moe.run_down_y`): its units tile the
+    hidden rows, its regions exist only with the flag, and its LDS fits."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import WAVES
+    from vllm.models.deepseek_v41.amd.mono.stages import moe
+    from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
+        MoeBuild,
+        route_shape,
+    )
+
+    d = Dims(tp)
+    tasks, blocks = moe.down_y_wave_tasks(d), moe.down_y_unit_blocks(d)
+    assert tasks % 2 == 0 and tasks // 2 <= moe.DOWN_R_MAX
+    assert blocks * WAVES * tasks == moe.DOWN_TASKS
+    key = MoeBuild(tokens=rows, tp=tp)
+    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "0")
+    assert not any(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
+    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "1")
+    assert all(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
+    rs = route_shape(key)
+    assert moe.shared_down_units(rs) * moe.shared_down_tasks(rs) == moe.DOWN_TASKS
+    assert moe.stage_lds(rows, rs)["words"]["all"] * 4 <= 160 * 1024
+    # `load_mid_rows` polls code position p = group % 4 * steps + group // 4
+    steps, groups = d.inter // 128, d.inter // 32
+    assert {p % steps * 4 + p // steps for p in range(groups)} == set(range(groups))
+
+
+def test_record_view_covers_both_kv_layouts():
+    """The kernels index a cache as bytes: fp8_ds_mla records, or the rows of a
+    per-tensor fp8_e4m3 cache, in place."""
+    plain = torch.zeros(3, 32, md.PLAIN_ROW, dtype=torch.float8_e4m3fn)
+    view = md._record_view(plain, 32, plain_fp8_kv=True)
+    assert view.dtype == torch.uint8 and view.shape == plain.shape
+    assert view.data_ptr() == plain.data_ptr() and view.stride() == plain.stride()
+    records = torch.zeros(3, 32 * md.RECORD, dtype=torch.uint8)
+    assert md._record_view(records, 32).shape == (3, 32, md.RECORD)
 
 
 def test_ffn_layer_never_runs_whole(run):
@@ -1001,7 +1228,7 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
         si, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata)
     )
     monkeypatch.setattr(si, "enabled", lambda: case != "without the flag")
-    calls = []
+    calls: list = []
 
     def vllm_op(*args, **kwargs):
         calls.append(("vllm", args, kwargs))
@@ -1211,7 +1438,7 @@ def test_dspark_speculator_asks_the_draft_model_first():
     buffers, so the loop would fail here."""
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-    calls = []
+    calls: list = []
 
     def sample_sequential(s, n, h):
         calls.append((s, n, h))
@@ -1300,3 +1527,580 @@ def test_dspark_draft_model_samples_with_fused_markov(
         ops.record_monokernel(_config(monokernel=False))
     assert got is taken
     assert launches == ([fused_markov.NUM_WARPS] * n_spec + [None] if taken else [])
+
+
+_TRACE = "trace replay, sampling masks or fp64 Gumbel noise"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({}, None),
+        ({"enable_batch_sharded_sampling": True}, "batch-sharded sampling"),
+        ({"enable_trace_replay": True}, _TRACE),
+        ({"return_sampling_mask": True}, _TRACE),
+        ({"use_fp64_gumbel": True}, _TRACE),
+        ({"compute_nans": True}, "NaN counting in logits"),
+        ({"fly_window_size": 4}, "adaptive verification or fly rejection"),
+        ({"rejection_sample_method": "fly"}, "adaptive verification or fly rejection"),
+    ],
+)
+def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
+    monkeypatch, change, reason
+):
+    """The gfx950 fused LM head serves no step of an engine whose sampler does
+    work the head does not do (it skips `Sampler.__call__` on the steps it
+    serves), nor of a batch-sharded one (the runner then samples itself)."""
+    import vllm.envs as envs
+    import vllm.platforms as platforms
+    from vllm.models.deepseek_v41.amd import model_state as ms
+
+    monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    monkeypatch.setattr(ms, "item_enabled", lambda item: True)
+    monkeypatch.delenv("VLLM_DSV41_MONO_STEP_GLUE", raising=False)
+    monkeypatch.setattr(
+        platforms,
+        "current_platform",
+        SimpleNamespace(is_rocm=lambda: True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        envs,
+        "VLLM_COMPUTE_NANS_IN_LOGITS",
+        change.get("compute_nans", False),
+        raising=False,
+    )
+    state = object.__new__(ms.DeepseekV41RocmModelState)
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_batch_sharded_sampling=change.get(
+                "enable_batch_sharded_sampling", None
+            ),
+        ),
+        model_config=SimpleNamespace(
+            enable_trace_replay=change.get("enable_trace_replay", False),
+            return_sampling_mask=change.get("return_sampling_mask", False),
+            use_fp64_gumbel=change.get("use_fp64_gumbel", False),
+        ),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=False,
+            rejection_sample_method=change.get("rejection_sample_method", "synthetic"),
+            fly_window_size=change.get("fly_window_size"),
+        ),
+        watermark_config=None,
+    )
+    state.model = SimpleNamespace(
+        compute_logits_local=None,
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    got = state._mono_head_unsupported()
+    if reason is None:
+        assert got is None, got
+    else:
+        assert got is not None and got.startswith(reason), got
+
+
+# --- the two runner hooks of the gfx950 step glue ------------------------------
+# `DeepseekV41RocmModelState.prepare_step_inputs` builds a decode step's input
+# batch, block tables, slot mappings and engram lookback windows in one launch
+# (`mono/step_meta.py`), `num_drafted_and_verified` the per-step draft counts in
+# one (`mono/lm_head/bookkeeping.py`). Both must give exactly what the runner's
+# own code gives, which these cases run as the reference.
+
+SM_MAX_REQS = 16
+SM_MAX_TOKENS = 5000
+SM_MAX_LEN = 8192
+SM_BLOCK_SIZES = [128, 64, 32, 128]
+SM_REACH = [0, 130, 0, 0]
+SM_DRAFTS = 5
+SM_LOOKBACK = 3
+
+
+def _sm_setup(seed):
+    """Request state and block tables of SM_MAX_REQS decoding requests with
+    random lengths, block ids, token history, sampled and draft tokens."""
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.states import RequestState
+
+    device = torch.device("cuda")
+    g = torch.Generator().manual_seed(seed)
+    states = RequestState(
+        SM_MAX_REQS, SM_MAX_LEN, SM_MAX_TOKENS, SM_DRAFTS, 1000, device
+    )
+    blocks = [SM_MAX_LEN // b + 1 for b in SM_BLOCK_SIZES]
+    tables = BlockTables(
+        SM_BLOCK_SIZES,
+        SM_MAX_REQS,
+        SM_MAX_TOKENS,
+        blocks,
+        device,
+        sliding_window_reach=SM_REACH,
+    )
+    num_computed = []
+    for idx in range(SM_MAX_REQS):
+        n = int(torch.randint(8, SM_MAX_LEN - 64, (1,), generator=g))
+        num_computed.append(n)
+        states.add_request(f"r{idx}", 8, list(range(8)), n, 100)
+    for req_id, idx in states.req_id_to_index.items():
+        n = num_computed[int(req_id[1:])]
+        ids = tuple(
+            torch.randint(1, 1 << 20, (n // b + 2,), generator=g).tolist()
+            for b in SM_BLOCK_SIZES
+        )
+        tables.append_block_ids(idx, ids, overwrite=True)
+        states.all_token_ids.stage_write(
+            idx, 0, torch.randint(0, 1 << 17, (n,), generator=g).tolist()
+        )
+    states.apply_staged_writes()
+    tables.apply_staged_writes()
+    states.last_sampled_tokens.copy_(
+        torch.randint(0, 1000, (SM_MAX_REQS, 1), generator=g, dtype=torch.int64)
+    )
+    states.draft_tokens.copy_(
+        torch.randint(0, 1000, (SM_MAX_REQS, SM_DRAFTS), generator=g, dtype=torch.int64)
+    )
+    return g, states, tables
+
+
+def _sm_batch(g, drafts):
+    """A decode batch: the request rows, query lengths and draft counts."""
+    num_reqs = int(torch.randint(1, 9, (1,), generator=g))
+    idx_mapping_np = (
+        torch.randperm(SM_MAX_REQS, generator=g)[:num_reqs].numpy().astype(np.int32)
+    )
+    if drafts == "none":
+        num_drafts = None
+        q_lens = np.ones(num_reqs, dtype=np.int32)
+    else:
+        if drafts == "mixed":
+            # each request its own number of drafts, as a grammar leaves them
+            num_drafts = torch.randint(0, SM_DRAFTS + 1, (num_reqs,), generator=g)
+            num_drafts = num_drafts.numpy().astype(np.int32)
+        else:
+            num_drafts = np.full(num_reqs, SM_DRAFTS, dtype=np.int32)
+        q_lens = num_drafts + 1
+    return idx_mapping_np, q_lens.astype(np.int32), num_drafts
+
+
+def _sm_runner(states, tables, buffers, bonus=1):
+    """The attributes `GPUModelRunner.prepare_inputs` / `prepare_attn` and the
+    fused path read, for a single-rank decode engine."""
+    return SimpleNamespace(
+        input_buffers=buffers,
+        req_states=states,
+        block_tables=tables,
+        device=torch.device("cuda"),
+        max_num_reqs=SM_MAX_REQS,
+        decode_query_len=SM_DRAFTS + 1,
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=bonus),
+        adaptive_verification=None,
+        fast_prefill=None,
+        pcp_manager=None,
+        dcp_size=1,
+        lora_config=None,
+        model_config=SimpleNamespace(rswa_window=None),
+    )
+
+
+def _sm_poison(buffers, tables, num_dirty_rows):
+    """The same garbage in every buffer the step writes, before each side."""
+    buffers.input_ids.fill_(-7)
+    buffers.positions.fill_(-7)
+    buffers.query_start_loc.fill_(-7)
+    buffers.seq_lens.fill_(-7)
+    buffers.is_padding.copy_(torch.arange(buffers.is_padding.numel()) % 3 == 0)
+    tables.slot_mappings.fill_(-7)
+    for t in tables.input_block_tables:
+        t.fill_(-7)
+    tables._num_dirty_rows = num_dirty_rows
+
+
+def _sm_assert_same(got, want, what):
+    if isinstance(want, torch.Tensor):
+        assert isinstance(got, torch.Tensor), what
+        assert got.dtype == want.dtype and got.device == want.device, what
+        torch.testing.assert_close(got, want, rtol=0, atol=0, msg=what)
+    elif isinstance(want, np.ndarray):
+        assert isinstance(got, np.ndarray) and got.dtype == want.dtype, what
+        np.testing.assert_array_equal(got, want, err_msg=what)
+    else:
+        assert got == want, what
+
+
+@needs_gpu
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("drafts", ["none", "full", "mixed"])
+def test_step_meta_matches_runner_ops(seed, drafts):
+    """`launch_step_meta` against the runner's ops it replaces: the staging
+    copies, `expand_idx_mapping`, `prepare_pos_seq_lens`,
+    `combine_sampled_and_draft_tokens`, `gather_block_tables` (sliding-window
+    null blocks, rows left by a larger batch), `compute_slot_mappings` and the
+    engram lookback gather."""
+    from vllm.models.deepseek_v41.amd.mono.step_meta import launch_step_meta
+    from vllm.models.deepseek_v41.nvidia.model_state import _gather_lookback_kernel
+    from vllm.triton_utils import triton
+    from vllm.utils.torch_utils import async_tensor_h2d
+    from vllm.v1.worker.gpu.input_batch import (
+        InputBuffers,
+        combine_sampled_and_draft_tokens,
+        expand_idx_mapping,
+        prepare_pos_seq_lens,
+    )
+
+    device = torch.device("cuda")
+    g, states, tables = _sm_setup(seed)
+    idx_mapping_np, q_lens, _ = _sm_batch(g, drafts)
+    num_reqs = len(idx_mapping_np)
+    padded = num_reqs + int(torch.randint(0, 3, (1,), generator=g))
+    num_tokens = int(q_lens.sum())
+    num_padded = num_tokens + int(torch.randint(0, 5, (1,), generator=g))
+    cu_np = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
+    qsl_np = np.full(SM_MAX_REQS + 1, num_tokens, dtype=np.int32)
+    qsl_np[: num_reqs + 1] = cu_np
+    dirty = num_reqs + 2  # rows left by a larger batch before this one
+
+    # The runner's ops.
+    ref = InputBuffers(SM_MAX_REQS, SM_MAX_TOKENS, device)
+    _sm_poison(ref, tables, dirty)
+    idx_mapping = async_tensor_h2d(idx_mapping_np, device=device, dtype=torch.int64)
+    cu = async_tensor_h2d(cu_np, device=device)
+    async_tensor_h2d(qsl_np, out=ref.query_start_loc)
+    qsl = ref.query_start_loc[: padded + 1]
+    exp_idx, exp_pos = expand_idx_mapping(idx_mapping, num_tokens, cu, SM_DRAFTS + 1)
+    prepare_pos_seq_lens(
+        idx_mapping, qsl, states.num_computed_tokens.gpu, ref.positions, ref.seq_lens
+    )
+    logits_indices = combine_sampled_and_draft_tokens(
+        ref.input_ids,
+        idx_mapping,
+        states.last_sampled_tokens,
+        qsl,
+        ref.seq_lens[:padded],
+        states.prefill_len.gpu,
+        states.draft_tokens,
+        cu,
+        num_tokens,
+        1,
+    )
+    ref.is_padding[:num_tokens] = False
+    ref.is_padding[num_tokens:num_padded] = True
+    tables.gather_block_tables(
+        idx_mapping, padded, num_computed_tokens=states.num_computed_tokens.gpu
+    )
+    tables.compute_slot_mappings(idx_mapping, qsl, ref.positions, num_padded)
+    ref_tables = [t.clone() for t in tables.input_block_tables]
+    ref_slots = tables.slot_mappings.clone()
+    ref_lookback = torch.full((SM_MAX_REQS, SM_LOOKBACK), -5, dtype=torch.int32)
+    ref_lookback = ref_lookback.to(device)
+    _gather_lookback_kernel[(SM_MAX_REQS,)](
+        ref_lookback,
+        idx_mapping,
+        qsl,
+        ref.positions,
+        states.all_token_ids.gpu,
+        states.all_token_ids.gpu.stride(0),
+        num_reqs,
+        DEPTH=SM_LOOKBACK,
+        BLOCK_DEPTH=triton.next_power_of_2(SM_LOOKBACK),
+    )
+
+    # The fused launch, from the same garbage.
+    buffers = InputBuffers(SM_MAX_REQS, SM_MAX_TOKENS, device)
+    _sm_poison(buffers, tables, dirty)
+    lookback = torch.full((SM_MAX_REQS, SM_LOOKBACK), -9, dtype=torch.int32)
+    lookback = lookback.to(device)
+    stage = async_tensor_h2d(
+        np.concatenate([idx_mapping_np, cu_np, qsl_np]).astype(np.int32),
+        device=device,
+    )
+    out = launch_step_meta(
+        stage,
+        num_reqs,
+        num_tokens,
+        num_tokens,
+        num_padded,
+        padded,
+        states,
+        tables,
+        buffers,
+        1,
+        True,
+        lookback,
+    )
+    for got, want, what in zip(
+        out,
+        (idx_mapping, cu, logits_indices, exp_idx, exp_pos),
+        ("idx_mapping", "cu_num_logits", "logits_indices", "exp_idx", "exp_pos"),
+    ):
+        _sm_assert_same(got, want, what)
+    for name in ("input_ids", "positions", "query_start_loc", "seq_lens"):
+        _sm_assert_same(getattr(buffers, name), getattr(ref, name), name)
+    _sm_assert_same(buffers.is_padding[:num_padded], ref.is_padding[:num_padded], "pad")
+    _sm_assert_same(lookback, ref_lookback, "lookback")
+    _sm_assert_same(tables.slot_mappings, ref_slots, "slot_mappings")
+    for i, (got, want) in enumerate(zip(tables.input_block_tables, ref_tables)):
+        _sm_assert_same(got, want, f"block table {i}")
+
+
+@needs_gpu
+@pytest.mark.parametrize("seed", range(2))
+@pytest.mark.parametrize("pad", [False, True])
+@pytest.mark.parametrize("drafts", ["none", "full", "mixed"])
+@pytest.mark.parametrize("skip_padding", ["0", "1"])
+def test_fused_step_inputs_match_prepare_inputs_and_attn(
+    monkeypatch, seed, pad, drafts, skip_padding
+):
+    """The model-state hook against `GPUModelRunner.prepare_inputs` and
+    `prepare_attn` themselves: every field of the input batch, every value of
+    the shared input, block-table and slot-mapping buffers (written or not),
+    and the lookback windows `_fill_lookback` then leaves as they are."""
+    from vllm.models.deepseek_v41.amd import model_state as ms
+    from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", skip_padding)
+    device = torch.device("cuda")
+    g, states, tables = _sm_setup(seed)
+    idx_mapping_np, q_lens, num_drafts = _sm_batch(g, drafts)
+    num_reqs = len(idx_mapping_np)
+    num_tokens = int(q_lens.sum())
+    req_ids = [states.index_to_req_id[int(i)] for i in idx_mapping_np]
+    batch_req_state = BatchReqState(
+        req_ids=req_ids,
+        num_scheduled_tokens=q_lens,
+        num_tokens=num_tokens,
+        num_draft_tokens_np=num_drafts,
+        idx_mapping_np=idx_mapping_np,
+        prefill_len_np=states.prefill_len.np[idx_mapping_np],
+        num_computed_prefill_tokens_np=states.num_computed_prefill_tokens[
+            idx_mapping_np
+        ],
+        is_prefilling_np=np.zeros(num_reqs, dtype=bool),
+        max_seq_len_np=None,
+        has_prefill=False,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=True,
+    )
+    spec = {}
+    if num_drafts is not None:
+        spec = {r: [1] * int(n) for r, n in zip(req_ids, num_drafts) if n}
+    scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens=spec,
+        has_structured_output_requests=False,
+        mamba_prefill_checkpoints=None,
+    )
+    batch_desc = SimpleNamespace(
+        num_tokens=num_tokens + (3 if pad else 0),
+        num_reqs=num_reqs + 2 if pad else None,
+    )
+    buffers = InputBuffers(SM_MAX_REQS, SM_MAX_TOKENS, device)
+    runner = _sm_runner(states, tables, buffers)
+    dirty = SM_MAX_REQS - 1
+
+    def snapshot(batch, block_tables, slot_mappings):
+        fields = {}
+        for name in InputBatch.__dataclass_fields__:
+            v = getattr(batch, name)
+            fields[name] = v.clone() if isinstance(v, torch.Tensor) else v
+        bufs = {
+            name: getattr(buffers, name).clone()
+            for name in ("input_ids", "positions", "is_padding", "query_start_loc")
+        }
+        bufs["seq_lens"] = buffers.seq_lens.clone()
+        bufs["slot_mappings"] = tables.slot_mappings.clone()
+        for i, t in enumerate(tables.input_block_tables):
+            bufs[f"block_table_{i}"] = t.clone()
+        views = [t.data_ptr() for t in block_tables]
+        views.append(slot_mappings.data_ptr())
+        shapes = [tuple(t.shape) for t in (*block_tables, slot_mappings)]
+        return fields, bufs, (views, shapes), tables._num_dirty_rows
+
+    _sm_poison(buffers, tables, dirty)
+    batch = GPUModelRunner.prepare_inputs(
+        runner, scheduler_output, batch_req_state, batch_desc, 0
+    )
+    want = snapshot(batch, *GPUModelRunner.prepare_attn(runner, batch))
+    want_lookback = torch.full((SM_MAX_REQS, SM_LOOKBACK), -5, dtype=torch.int32)
+    want_lookback = want_lookback.to(device)
+    DeepseekV41ModelState._fill_lookback(
+        SimpleNamespace(lookback_token_ids=want_lookback), batch, states
+    )
+
+    monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    monkeypatch.setattr(ms, "item_enabled", lambda item: True)
+    monkeypatch.delenv("VLLM_DSV41_MONO_STEP_GLUE", raising=False)
+    state = object.__new__(ms.DeepseekV41RocmModelState)
+    state._fused_inputs = None
+    state._lookback_filled_for = None
+    state._served = set()
+    state.lookback_token_ids = torch.full_like(want_lookback, -9)
+    _sm_poison(buffers, tables, dirty)
+    fused = state.prepare_step_inputs(
+        runner, scheduler_output, batch_req_state, batch_desc
+    )
+    assert fused is not None
+    got = snapshot(*fused)
+    for name in want[0]:
+        _sm_assert_same(got[0][name], want[0][name], name)
+    for name in want[1]:
+        _sm_assert_same(got[1][name], want[1][name], name)
+    assert got[2:] == want[2:]
+    _sm_assert_same(state.lookback_token_ids, want_lookback, "lookback")
+
+    # The runner then fills this batch's lookback: the fused launch did.
+    state.lookback_token_ids.fill_(-3)
+    state._fill_lookback(fused[0], states)
+    assert (state.lookback_token_ids == -3).all()
+    # Any other batch is gathered as before.
+    state._fill_lookback(batch, states)
+    _sm_assert_same(state.lookback_token_ids, want_lookback, "lookback, runner")
+
+
+@needs_gpu
+def test_fused_step_inputs_staging_waits_for_its_reader():
+    """A staging slot is rewritten only after the step kernel that reads it has
+    run. A caller may queue steps without synchronizing (the warm-up decode
+    steps do): with the GPU held back, `depth` more batches staged after a
+    step's launch must not change that step's outputs. The same run without
+    the wait (the hazard of a plain round-robin pool) does change them."""
+    from vllm.models.deepseek_v41.amd.mono.step_meta import (
+        StagingRing,
+        launch_step_meta,
+    )
+    from vllm.utils.torch_utils import async_tensor_h2d
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+
+    device = torch.device("cuda")
+    _, states, tables = _sm_setup(0)
+    size = 3 * SM_MAX_REQS + 2
+
+    def chunks(rows):
+        n = len(rows)
+        cu = np.arange(n + 1, dtype=np.int32)
+        qsl = np.full(SM_MAX_REQS + 1, n, dtype=np.int32)
+        qsl[: n + 1] = cu
+        return [np.asarray(rows, dtype=np.int32), cu, qsl], 2 * n + 2 + SM_MAX_REQS
+
+    batch = [3, 9, 14, 0, 7, 5]
+    others = [[1], [2, 4], [6, 8, 10], [11], [12, 13]]
+
+    def launch(stage, buffers):
+        n = len(batch)
+        out = launch_step_meta(
+            stage, n, n, n, n, n, states, tables, buffers, 1, True, None
+        )
+        return [*out, buffers.positions[:n], buffers.input_ids[:n]] + [
+            t[:n] for t in tables.input_block_tables
+        ]
+
+    buffers = InputBuffers(SM_MAX_REQS, SM_MAX_TOKENS, device)
+    data, n = chunks(batch)
+    stage = async_tensor_h2d(np.concatenate(data), device=device)
+    want = [t.clone() for t in launch(stage, buffers)]
+    torch.accelerator.synchronize()
+
+    def run(guarded, cycles=200_000_000):
+        ring = StagingRing(size, depth=2)
+        torch.cuda._sleep(cycles)  # hold the GPU back
+        data, n = chunks(batch)
+        got = launch(ring.write(data, n), buffers)
+        ring.mark_read()
+        if not guarded:
+            ring._events = [None] * len(ring._events)
+        for rows in others:
+            ring.write(*chunks(rows))
+        torch.accelerator.synchronize()
+        return all(torch.equal(a, b) for a, b in zip(got, want))
+
+    assert run(guarded=True)
+    # the case reproduces the hazard the wait removes; it needs the GPU still
+    # held when the slot is rewritten, so a descheduled host gets a longer hold
+    assert any(not run(guarded=False, cycles=200_000_000 << k) for k in range(3))
+
+
+@needs_gpu
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("bonus", [1, 0])
+def test_fused_draft_bookkeeping_matches_the_runner(monkeypatch, seed, bonus):
+    """`num_drafted_and_verified` against
+    `GPUModelRunner._get_num_drafted_and_verified`: draft rows with -1 holes,
+    a random request order, mixed logits counts; values and dtypes."""
+    from vllm.models.deepseek_v41.amd import model_state as ms
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    device = torch.device("cuda")
+    g = torch.Generator().manual_seed(seed)
+    draft_tokens = torch.randint(0, 1000, (SM_MAX_REQS, SM_DRAFTS), generator=g)
+    draft_tokens[torch.rand(SM_MAX_REQS, SM_DRAFTS, generator=g) < 0.3] = -1
+    draft_tokens = draft_tokens.to(device)
+    num_reqs = int(torch.randint(1, 13, (1,), generator=g))
+    idx_mapping = torch.randperm(SM_MAX_REQS, generator=g)[:num_reqs].to(device)
+    num_logits = bonus + torch.randint(0, SM_DRAFTS + 1, (num_reqs,), generator=g)
+    cu = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    cu[1:] = num_logits.cumsum(0)
+    input_batch = SimpleNamespace(
+        idx_mapping=idx_mapping,
+        cu_num_logits=cu.to(device),
+        num_draft_tokens_per_req=np.ones(num_reqs, dtype=np.int32),
+    )
+    runner = SimpleNamespace(
+        speculator=object(),
+        req_states=SimpleNamespace(draft_tokens=draft_tokens),
+        model_state=SimpleNamespace(
+            num_new_sampled_tokens_per_step=bonus,
+            num_drafted_and_verified=lambda *args: None,
+        ),
+    )
+    want = GPUModelRunner._get_num_drafted_and_verified(runner, input_batch)
+
+    monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    monkeypatch.setattr(ms, "item_enabled", lambda item: True)
+    monkeypatch.delenv("VLLM_DSV41_MONO_STEP_GLUE", raising=False)
+    state = object.__new__(ms.DeepseekV41RocmModelState)
+    state._served = set()
+    state.num_new_sampled_tokens_per_step = bonus
+    runner.model_state = state
+    got = GPUModelRunner._get_num_drafted_and_verified(runner, input_batch)
+    assert "bookkeeping" in state._served
+    for a, b, what in zip(got, want, ("num_drafted", "num_verified")):
+        _sm_assert_same(a, b, what)
+
+
+@pytest.mark.parametrize(
+    "off", ["platform", "env", "step_inputs", "bookkeeping", "uva"]
+)
+def test_step_glue_hooks_leave_the_runner_its_code_when_off(monkeypatch, off):
+    """Both hooks return None (the runner's own code runs) off gfx950 or
+    without --monokernel, with VLLM_DSV41_MONO_STEP_GLUE=0, and for the item
+    VLLM_DSV41_MONO_GLUE_OFF names; the step inputs also without UVA (their
+    staging is read over it). The base model state never takes over."""
+    from vllm.models.deepseek_v41.amd import model_state as ms
+    from vllm.models.deepseek_v41.amd.mono import glue
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    x: Any = None  # nothing is read
+    assert ModelState.prepare_step_inputs(x, x, x, x, x) is None
+    assert ModelState.num_drafted_and_verified(x, x, x) is None
+
+    monkeypatch.setattr(ms, "step_glue_on", lambda: off != "platform")
+    monkeypatch.setattr(ms, "is_uva_available", lambda: off != "uva")
+    monkeypatch.setenv("VLLM_DSV41_MONO_STEP_GLUE", "0" if off == "env" else "1")
+    if off in ("step_inputs", "bookkeeping"):
+        monkeypatch.setenv("VLLM_DSV41_MONO_GLUE_OFF", f"head,{off}")
+    glue.item_enabled.cache_clear()
+    try:
+        state = object.__new__(ms.DeepseekV41RocmModelState)
+        state._fused_inputs = None
+        if off != "bookkeeping":
+            assert state.prepare_step_inputs(None, None, None, None) is None
+            assert state._fused_inputs is None
+        if off not in ("step_inputs", "uva"):
+            assert state.num_drafted_and_verified(None, None) is None
+    finally:
+        glue.item_enabled.cache_clear()
