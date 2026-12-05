@@ -41,7 +41,8 @@ pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
     DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
-    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererSelection,
+    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererContext, RendererRegistry,
+    RendererSelection,
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,

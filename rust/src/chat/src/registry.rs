@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use crate::parser::reasoning::{self, ReasoningParserRegistry};
 use crate::parser::tool::{self, ToolParserRegistry};
 use crate::parser::unified::{self, UnifiedParserRegistry};
+use crate::renderer::{self, RendererRegistry};
 
 /// Named implementations of one kind and the identity keys `auto` resolves
 /// through.
@@ -99,6 +100,13 @@ impl<C> Registry<C> {
     pub fn get(&self, name: &str) -> Option<&C> {
         self.creators.get(self.canonical_name(name))
     }
+
+    /// Like [`Self::get`], also returning the registered name.
+    pub fn get_named(&self, name: &str) -> Option<(&str, &C)> {
+        self.creators
+            .get_key_value(self.canonical_name(name))
+            .map(|(name, creator)| (name.as_str(), creator))
+    }
 }
 
 /// Everything model-specific the frontend consults while loading a model.
@@ -107,18 +115,22 @@ impl<C> Registry<C> {
 /// a fallback a caller gets by omission.
 #[derive(Clone)]
 pub struct ModelRegistry {
+    /// Renderers other than the built-in HF renderer, which serves every model
+    /// no renderer is selected for.
+    pub renderers: RendererRegistry,
     pub tool_parsers: ToolParserRegistry,
     pub reasoning_parsers: ReasoningParserRegistry,
     pub unified_parsers: UnifiedParserRegistry,
 }
 
 impl ModelRegistry {
-    /// The generic frontend with no model families: only the `hf` parser,
-    /// which reads the checkpoint's `response_template` and is never selected
-    /// by `auto`.
+    /// The generic frontend with no model families: the HF renderer and the
+    /// `hf` parser, which read the checkpoint's chat and response templates;
+    /// `auto` never selects the parser.
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut registry = Self {
+            renderers: RendererRegistry::default(),
             tool_parsers: ToolParserRegistry::default(),
             reasoning_parsers: ReasoningParserRegistry::default(),
             unified_parsers: UnifiedParserRegistry::default(),
@@ -138,6 +150,7 @@ impl ModelRegistry {
 
 /// Register every model family built into `vllm-chat`.
 pub fn register_builtin_models(registry: &mut ModelRegistry) {
+    renderer::register_builtin(&mut registry.renderers);
     tool::register_builtin(&mut registry.tool_parsers);
     reasoning::register_builtin(&mut registry.reasoning_parsers);
     unified::register_builtin(&mut registry.unified_parsers);
@@ -151,11 +164,15 @@ pub(crate) fn builtin() -> ModelRegistry {
     registry
 }
 
-/// A registry with one parser of each kind under names no built-in uses, for
-/// tests that assert on the set of registered names.
+/// A registry with one renderer and one parser of each kind under names no
+/// built-in uses, for tests that assert on the set of registered names.
 #[cfg(test)]
 pub(crate) fn test_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
+    registry
+        .renderers
+        .register("test_renderer", renderer::Qwen4ChatRenderer::create)
+        .auto_by_model_type("test_model_type", "test_renderer");
     registry
         .tool_parsers
         .register("test_tool", tool::HermesToolParser::create)

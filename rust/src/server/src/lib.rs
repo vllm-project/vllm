@@ -142,7 +142,7 @@ async fn build_state(
             hf_overrides: config.hf_overrides.clone(),
             generation_config: config.generation_config,
             override_generation_config: config.override_generation_config.clone(),
-            renderer: config.renderer,
+            renderer: config.renderer.clone(),
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
