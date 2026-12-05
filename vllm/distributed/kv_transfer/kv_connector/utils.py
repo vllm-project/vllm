@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache helper for store."""
 
+import math
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -20,7 +21,11 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
+from vllm.utils.torch_utils import (
+    async_tensor_h2d,
+    get_accelerator_view_from_cpu_tensor,
+)
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -334,6 +339,71 @@ def copy_kv_blocks(
         src_tensor = src_kv_caches[layer_name]
         dst_tensor = dst_kv_caches[layer_name]
         copy_fn(src_tensor, dst_tensor, src_indices, dst_indices)
+
+
+class PinnedHostBuffer:
+    """Page-locked host tensor for KV transfers, with a device (UVA) view.
+
+    GPU kernels read and write the buffer through `device_view`, so block copies
+    to and from it can be issued on the compute stream without a host sync. The
+    memory comes from `alloc_host_buffer` (populated up front and kept out of
+    fork children and core dumps; transparent huge pages with
+    `THP_MEM_ALLOC_ENABLE=1`) and is registered at its exact size, which
+    `pin_memory=True` would round up. Raises `RuntimeError` if it cannot be
+    allocated or registered.
+    """
+
+    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype):
+        from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
+
+        nbytes = math.prod(shape) * dtype.itemsize
+        raw = alloc_host_buffer(nbytes)
+        pin_tensor(raw)
+        try:
+            host = raw[:nbytes].view(dtype).view(shape)
+            device_view = get_accelerator_view_from_cpu_tensor(host)
+        except Exception:
+            unpin_tensor(raw)
+            raise
+        self._raw: torch.Tensor | None = raw
+        self.host: torch.Tensor | None = host
+        self.device_view: torch.Tensor | None = device_view
+
+    def release(self) -> None:
+        """Unpin the memory. Callers must drop their references to it first."""
+        if self._raw is None:
+            return
+        self.host = self.device_view = None
+        unpin_tensor(self._raw)
+        self._raw = None
+
+
+def copy_kv_blocks_on_device(
+    src_kv_caches: dict[str, torch.Tensor],
+    dst_kv_caches: dict[str, torch.Tensor],
+    src_block_ids: list[int],
+    dst_block_ids: list[int],
+) -> None:
+    """Copy whole kv blocks with GPU kernels on the current stream, no host sync.
+
+    Every tensor must be device-accessible: a device tensor or the device view of
+    pinned host memory (`PinnedHostBuffer.device_view`). Blocks are indexed on
+    dim 0; the block indices are uploaded asynchronously.
+    """
+    if not src_kv_caches or not src_block_ids:
+        return
+    assert len(src_block_ids) == len(dst_block_ids)
+    device = next(iter(src_kv_caches.values())).device
+    src_indices = async_tensor_h2d(src_block_ids, dtype=torch.int64, device=device)
+    dst_indices = (
+        src_indices
+        if dst_block_ids == src_block_ids
+        else async_tensor_h2d(dst_block_ids, dtype=torch.int64, device=device)
+    )
+    for layer_name, src in src_kv_caches.items():
+        dst_kv_caches[layer_name].index_copy_(
+            0, dst_indices, src.index_select(0, src_indices)
+        )
 
 
 def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):

@@ -465,6 +465,28 @@ The `kv_load_failure_policy` setting controls how the system handles failures wh
 
 GB-series GPUs support multi-node NVLink. NIXL supports this capability, but KVCache must be registered as VMM during KVCache registration. To enable this feature, you need to set the `--enable-cumem-allocator` flag, and set `UCX_CUDA_IPC_ENABLE_MNNVL: 'y'` env. Otherwise, NIXL can only use RDMA/TCP for cross-node KVCache transfers.
 
+### Host buffer mode (`kv_buffer_device="cpu"`)
+
+With `kv_buffer_device="cpu"`, KV is staged through a host buffer: the prefiller copies
+it from the KV cache to the buffer, NIXL moves it between the buffers, and the decoder
+copies it into its KV cache. This helps on platforms where the NIC cannot access GPU
+memory directly (no GPUDirect RDMA), such as DGX Spark, where reading the KV cache with
+`kv_buffer_device="cuda"` falls back to a much slower software path in UCX.
+
+By default the buffer is pageable and the copies are synchronous. On CUDA,
+`pin_host_buffer` page-locks it and runs the block copies as GPU kernels on the compute
+stream, so the decoder no longer stalls the running batch when KV arrives:
+
+```bash
+--kv-transfer-config '{..., "kv_buffer_device": "cpu", "kv_connector_extra_config": {"pin_host_buffer": true}}'
+```
+
+This locks as much host memory as the KV cache takes, so make sure the memlock limit
+allows it (for example `--ulimit memlock=-1` for containers). If the buffer cannot be
+page-locked, vLLM logs a warning and falls back to the default buffer. Set
+`THP_MEM_ALLOC_ENABLE=1` to back it with transparent huge pages, which makes startup
+faster.
+
 ## Experimental Feature
 
 ### Heterogeneous KV Layout support
