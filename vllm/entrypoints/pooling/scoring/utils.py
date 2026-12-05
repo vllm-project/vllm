@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import string
+import unicodedata
 from collections.abc import Iterable
 from itertools import groupby
 from typing import Any, cast
@@ -51,6 +53,101 @@ def truncate_text_to_tokens(
     return _truncate_text_to_tokens(text, tokenizer, max_tokens)[0]
 
 
+_FALLBACK_SCAN_LIMIT = 32
+
+
+def _normalize_for_alignment(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKD", text).casefold().split())
+
+
+def _align_decoded_prefix(text: str, prefix: str) -> int | None:
+    if not prefix or text.startswith(prefix):
+        return len(prefix) or None
+    target = _normalize_for_alignment(prefix)
+    if not target:
+        return None
+    pos = 0
+    for idx, ch in enumerate(text):
+        norm = ch.lower() if ch.isascii() else _normalize_for_alignment(ch)
+        if not norm or norm.isspace():
+            continue
+        if target.startswith(norm, pos):
+            pos += len(norm)
+            if pos == len(target):
+                return idx + 1
+        elif ch not in string.punctuation and unicodedata.category(ch)[0] != "P":
+            return None
+    return None
+
+
+def _truncate_text_without_offsets(
+    text: str, tokenizer, max_tokens: int
+) -> tuple[str, int]:
+    token_ids = tokenizer.encode(text, add_special_tokens=False)
+    if len(token_ids) <= max_tokens:
+        return text, len(token_ids)
+
+    target_ids = token_ids[:max_tokens]
+    low, high = 0, len(text)
+    exact_match: tuple[int, list[int]] | None = None
+    best_fit: tuple[int, list[int]] = (0, [])
+    cache: dict[int, list[int]] = {}
+
+    def probe(pos: int) -> list[int]:
+        nonlocal low, exact_match, best_fit
+        if pos in cache:
+            return cache[pos]
+        ids = cache[pos] = tokenizer.encode(text[:pos], add_special_tokens=False)
+        if ids == target_ids:
+            exact_match = (pos, ids)
+        elif len(ids) <= max_tokens:
+            if pos > best_fit[0]:
+                best_fit = (pos, ids)
+            if pos > low and ids == target_ids[: len(ids)]:
+                low = pos
+        return ids
+
+    guess = _align_decoded_prefix(
+        text, tokenizer.decode(target_ids, skip_special_tokens=True)
+    )
+    if guess is not None and 0 < guess < high:
+        probe(guess)
+
+    search_low, search_high = low, high
+    while exact_match is None and search_low + 1 < search_high:
+        mid = (search_low + search_high) // 2
+        mid_ids = probe(mid)
+        if len(mid_ids) > max_tokens and mid_ids[:max_tokens] == target_ids:
+            search_high = mid
+        else:
+            search_low = mid
+
+    if exact_match is None and low + 1 < high:
+        scan_low, scan_high = low, search_high
+        if scan_high == high and high - low > _FALLBACK_SCAN_LIMIT:
+            while exact_match is None and scan_high - scan_low > _FALLBACK_SCAN_LIMIT:
+                mid = (scan_low + scan_high) // 2
+                if len(probe(mid)) <= max_tokens:
+                    scan_low = mid
+                else:
+                    scan_high = mid
+        elif scan_high - low <= _FALLBACK_SCAN_LIMIT:
+            scan_high = min(high, low + _FALLBACK_SCAN_LIMIT + 1)
+        else:
+            scan_low = scan_high - _FALLBACK_SCAN_LIMIT - 1
+        for pos in range(scan_high - 1, scan_low, -1):
+            if exact_match is not None:
+                break
+            probe(pos)
+
+    cut, cut_ids = exact_match or best_fit
+    truncated = text[:cut]
+    trimmed = truncated.rstrip()
+    if trimmed != truncated and probe(len(trimmed)) == cut_ids:
+        return trimmed, len(cut_ids)
+    return truncated, len(cut_ids)
+
+
 def _truncate_text_to_tokens(
     text: str,
     tokenizer,
@@ -62,12 +159,15 @@ def _truncate_text_to_tokens(
     boundary, avoiding lossy encode→decode round-trips that can shift
     the token count due to BPE merge boundary changes. MistralTokenizer has
     no offset_mapping, so its boundary comes from the decoded token prefix;
-    the token count of the sliced text is re-checked either way.
+    slow HF tokenizers use _truncate_text_without_offsets. The token count
+    of the sliced text is re-checked either way.
     """
     if max_tokens <= 0:
         return "", 0
 
     is_mistral = is_mistral_tokenizer(tokenizer)
+    if not is_mistral and not getattr(tokenizer, "is_fast", False):
+        return _truncate_text_without_offsets(text, tokenizer, max_tokens)
     while text:
         if is_mistral:
             token_ids = tokenizer.encode(text, add_special_tokens=False)
