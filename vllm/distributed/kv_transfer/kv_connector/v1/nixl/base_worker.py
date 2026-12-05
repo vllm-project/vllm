@@ -94,6 +94,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
 )
+from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -132,6 +133,45 @@ def _share_storage_and_block_stride(caches: list[torch.Tensor]) -> bool:
     block_strides = {cache.stride(0) * cache.element_size() for cache in caches}
     storage_ptrs = {cache.untyped_storage().data_ptr() for cache in caches}
     return len(block_strides) == len(storage_ptrs) == 1
+
+
+def _splits_kernel_rows(
+    layer_name: str, cache: torch.Tensor, num_blocks: int, physical_page_size: int
+) -> bool:
+    """Return whether each kernel row of a `[B, H, N, C]` view holds several
+    NIXL pages.
+
+    The runner picks a kernel block size per KV cache group, while NIXL picks
+    one for all groups, so a group can keep rows larger than NIXL's pages. A
+    token-major row (a single head slot, or tokens outside heads as in LBNHC)
+    is byte-identical to consecutive NIXL pages, so the pages tile it densely.
+    Other rows would need a per-group block size, which NIXL does not support.
+
+    A token-major row may also end in padding, when its group shares a larger
+    page size (e.g. a drafter next to an MLA target). Its pages then cut
+    through tokens, so they only match a peer with the same row layout.
+    """
+    if cache.ndim != 4 or cache.shape[0] >= num_blocks:
+        return False
+    split, rem = divmod(num_blocks, cache.shape[0])
+    token_stride = cache.stride(2) * cache.element_size()
+    if (
+        rem
+        or cache.shape[2] % split
+        or (cache.shape[1] > 1 and cache.stride(1) > cache.stride(2))
+        or cache.stride(0) * cache.element_size() != split * physical_page_size
+        or token_stride * cache.shape[2] > split * physical_page_size
+    ):
+        raise NotImplementedError(
+            f"Layer {layer_name} uses kernel blocks of {cache.shape[2]} tokens, "
+            f"which NIXL cannot split into its {num_blocks} transfer blocks "
+            f"(cache_shape={tuple(cache.shape)}, "
+            f"cache_stride={tuple(cache.stride())}, "
+            f"physical_page_size={physical_page_size}). Lower --block-size so "
+            "every attention backend uses the same kernel block size, or set "
+            "VLLM_KV_CACHE_LAYOUT=LBNHC."
+        )
+    return True
 
 
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
@@ -220,8 +260,8 @@ class NixlBaseConnectorWorker:
         num_ssm_regions = 0
         if self._has_mamba:
             assert self._conv_decomp is not None
-            # NIXL regions per SSM layer = conv sub-projections + 1 SSM temporal
-            # (Mamba2/GDN: 3+1=4; Mamba1: 1+1=2).
+            # NIXL regions per SSM layer = 3 conv sub-projections + 1 SSM
+            # temporal.
             ssm_regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
             # Count only the regions that actually hold SSM state; must match
             # the descriptors emitted by _build_mamba_local.
@@ -881,22 +921,25 @@ class NixlBaseConnectorWorker:
         explicit_backends = (config is not None and not sleep_mode) and (
             bool(ucx_backend_params) and "UCX" in self.nixl_backends
         )
+        # Backends to create on each agent, with their params.
+        self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
         if sleep_mode or explicit_backends:
             config = nixl_agent_config(backends=[], capture_telemetry=True)
         if config is not None and nixl_thread_sync_t is not None:
             # Handshake threads load remote agents while others post, and NIXL
             # only locks the agent given a sync mode. RW keeps posting concurrent.
             config.sync_mode = nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
-        self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         if sleep_mode:
             # Keep slept pages unpinned, for this agent only; UCX_* env vars win.
-            self.nixl_wrapper.create_backend(
-                "UCX",
-                {
-                    "num_threads": str(num_threads),
-                    "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
-                    **ucx_backend_params,
-                },
+            self._nixl_backend_params.append(
+                (
+                    "UCX",
+                    {
+                        "num_threads": str(num_threads),
+                        "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
+                        **ucx_backend_params,
+                    },
+                )
             )
         elif explicit_backends:
             for backend in self.nixl_backends:
@@ -905,7 +948,14 @@ class NixlBaseConnectorWorker:
                     if not non_ucx_backends:
                         nixl_params["num_threads"] = str(num_threads)
                     nixl_params.update(ucx_backend_params)
-                self.nixl_wrapper.create_backend(backend, nixl_params)
+                self._nixl_backend_params.append((backend, nixl_params))
+        self._nixl_wrapper_cls = nixl_wrapper_cls
+        self._nixl_agent_config = config
+        # UCX caches routes for the life of the process, so an engine that
+        # prepares at startup creates its agent at checkpoint restore.
+        self._has_agent = not vllm_config.model_config.checkpoint_prepare_on_startup
+        if self._has_agent:
+            self.nixl_wrapper = self._create_nixl_wrapper()
         # Map of engine_id -> {(pp_rank, tp_rank): agent_name, ...}.
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
@@ -1014,8 +1064,8 @@ class NixlBaseConnectorWorker:
         self.region_names: list[str] = []
         self.region_num_blocks: list[int] = []
         self._mixed_mem_types = False
-        # True on TP ranks that share a HiSparse host pool with TP rank 0 and
-        # leave its NIXL registration and DRAM reads to rank 0.
+        # True on TP ranks that share a HiSparse host pool with their node's
+        # host leader and leave its NIXL registration and DRAM reads to it.
         self._skip_dram_xfer = False
         self._desc_is_dram_by_block_size: dict[int, np.ndarray] = {}
         self._desc_pos_by_block_size: dict[int, np.ndarray] = {}
@@ -1036,11 +1086,20 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
+            if self._has_mamba and self._TRANSFER_MODE != "push":
                 raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
+                    "NixlConnector (pull) does not support pipeline_parallel_size "
+                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
+                    "NixlPushConnector for those."
+                )
+            # A stage of SSM layers alone has no kernel blocks, so its block
+            # geometry cannot match a decoder that also holds attention.
+            if self._has_mamba and all(
+                isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
+            ):
+                raise NotImplementedError(
+                    "NixlPushConnector requires every pipeline stage of a "
+                    "Mamba/SSM hybrid to hold an attention layer."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
@@ -1061,6 +1120,8 @@ class NixlBaseConnectorWorker:
         # dst handles. A PP=1 remote is a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
         self._registered_descs: list[Any] = []
+        # Memory type -> (address, length, device, "") ranges to register.
+        self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
         self._kv_unregistered = False
 
         # In progress transfers.
@@ -1072,6 +1133,9 @@ class NixlBaseConnectorWorker:
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
+        # Requests whose send lease expired, reaped once per step in
+        # start_load_kv() and reported by the next get_transfer_results().
+        self._expired_send_reqs: set[ReqId] = set()
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -1159,6 +1223,9 @@ class NixlBaseConnectorWorker:
         # e.g. a scratch page lands in the region of the page it overlays.
         self._group_region_indices = list[list[int] | None]()
         self._ple_region_index: int | None = None
+        # Whether NIXL pages cut through tokens of padded kernel rows.
+        # TODO: remove once the drafter has its own KV cache pool (#64611).
+        self._splits_padded_kernel_rows = False
         # Page length of the PLE short-conv state; its region may be shared with
         # pages of a different (smaller) size, so it cannot use the region's.
         self._ple_block_len: int | None = None
@@ -1719,6 +1786,7 @@ class NixlBaseConnectorWorker:
         self._ssm_region_indices = []
         region_groups: list[set[int]] = []
         self._ple_block_len = None
+        self._splits_padded_kernel_rows = False
         self._ple_region_index = None
 
         # A shared packed row may transfer whole only if every page in it is
@@ -1857,7 +1925,16 @@ class NixlBaseConnectorWorker:
                     and storage_is_block_major
                     and is_mla_region
                 )
-                if packed_mla and split_packed_rows:
+                if not self._has_packed_cache and _splits_kernel_rows(
+                    layer_name, cache, num_blocks, physical_page_size
+                ):
+                    # NIXL pages tile a larger, token-major kernel row densely.
+                    row_payload = cache.stride(2) * cache.shape[2]
+                    self._splits_padded_kernel_rows |= row_payload != cache.stride(0)
+                    region_specs = [
+                        (cache.data_ptr(), physical_page_size, physical_page_size)
+                    ]
+                elif packed_mla and split_packed_rows:
                     # PP>1 prefill stage: register only this layer's page of each row.
                     region_specs = [
                         (cache.data_ptr(), physical_page_size, block_stride)
@@ -2024,16 +2101,14 @@ class NixlBaseConnectorWorker:
         # Total local FA descriptors (boundary between FA and mamba descs).
         self.num_descs = sum(self.region_num_blocks)
 
-        self._skip_dram_xfer = self._leaves_dram_xfer_to_rank0()
+        self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
         if self._mixed_mem_types:
             assert self.use_mla and not self._has_mamba, (
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
-        for mem_type in sorted(set(region_mem_types)):
-            if mem_type == "DRAM" and self._skip_dram_xfer:
-                continue
-            ranges_for_mem_type = [
+        self._registration_ranges = {
+            mem_type: [
                 (start, end - start, device_id, "")
                 for (_, cache_mem_type), (
                     start,
@@ -2042,9 +2117,9 @@ class NixlBaseConnectorWorker:
                 ) in registration_ranges.items()
                 if cache_mem_type == mem_type
             ]
-            descs = self.nixl_wrapper.get_reg_descs(ranges_for_mem_type, mem_type)
-            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-            self._registered_descs.append(descs)
+            for mem_type in sorted(set(region_mem_types))
+            if not (mem_type == "DRAM" and self._skip_dram_xfer)
+        }
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
@@ -2062,6 +2137,16 @@ class NixlBaseConnectorWorker:
                 self._mamba_ssm_size,
                 set(self.block_len_per_layer),
             )
+
+        if self._has_agent:
+            self._register_with_nixl()
+
+    def _register_with_nixl(self) -> None:
+        """Register the KV regions with the agent and build the handshake payload."""
+        for mem_type, ranges in self._registration_ranges.items():
+            descs = self.nixl_wrapper.get_reg_descs(ranges, mem_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
 
         # Register local/src descr for NIXL xfer.
         self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
@@ -2134,6 +2219,10 @@ class NixlBaseConnectorWorker:
         self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
+        if self.xfer_handshake_metadata is None:
+            # First registration of an agent created at checkpoint restore.
+            self._register_with_nixl()
+            return
         if not self._kv_unregistered:
             return
         for descs in self._registered_descs:
@@ -2148,6 +2237,8 @@ class NixlBaseConnectorWorker:
             payload.agent_metadata_bytes, type=NixlAgentMetadata
         )
         agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
+        # A checkpoint restore gives the engine a new id.
+        agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
         self._kv_unregistered = False
 
@@ -2989,6 +3080,18 @@ class NixlBaseConnectorWorker:
         remote_physical_per_logical = (
             nixl_agent_meta.physical_blocks_per_logical_kv_block
         )
+        if self._splits_padded_kernel_rows and (
+            tp_ratio != 1
+            or self.dcp_size != remote_dcp_size
+            or block_size_ratio != 1
+            or remote_physical_per_logical != self._physical_blocks_per_logical_kv_block
+        ):
+            # A page of a padded row is a byte range, not a token range, so it
+            # names the same KV only on a peer with an identical row layout.
+            raise NotImplementedError(
+                "NIXL kernel rows ending in padding require matching TP, DCP and "
+                "block sizes on both peers."
+            )
         if (
             (self.dcp_size > 1 or remote_dcp_size > 1)
             and not all(
@@ -3394,22 +3497,25 @@ class NixlBaseConnectorWorker:
                 indices=indices,
             )
 
-    def _leaves_dram_xfer_to_rank0(self) -> bool:
-        """Whether this rank leaves the DRAM regions' NIXL work to TP rank 0.
+    def _leaves_dram_xfer_to_host_leader(self) -> bool:
+        """Whether this rank leaves the DRAM regions' NIXL work to its node's
+        HiSparse host leader.
 
-        A HiSparse host pool shared by the local TP ranks (one mmap per DP
-        rank) is registered with NIXL and filled by TP rank 0 alone: every
-        rank would otherwise register the same pages on every NIC and READ the
-        same host KV into them. Private pools are unaffected.
+        A HiSparse host pool shared by a node's TP ranks (one mmap per node)
+        is registered with NIXL and filled by the node's host leader alone:
+        every rank would otherwise register the same pages on every NIC and
+        READ the same host KV into them. Private pools are unaffected.
         """
         if not (
             self._mixed_mem_types and self.kv_cache_config.hisparse_shared_host_pool
         ):
             return False
-        skip = self.tp_rank != 0
+        leader = get_hisparse_host_leader_rank(self.vllm_config, self.tp_rank)
+        skip = self.tp_rank != leader
         logger.info(
-            "HiSparse host pool: NIXL DRAM registration and reads on TP rank 0 "
-            "only (tp_rank=%d, skip=%s)",
+            "HiSparse host pool: NIXL DRAM registration and reads on host "
+            "leader TP rank %d only (tp_rank=%d, skip=%s)",
+            leader,
             self.tp_rank,
             skip,
         )
@@ -3424,7 +3530,7 @@ class NixlBaseConnectorWorker:
             if not blocks:
                 continue
             if self._skip_dram_xfer and self.region_mem_types[region] == "DRAM":
-                # The shared pool is rank 0's to write.
+                # The shared pool is the node's host leader's to write.
                 continue
             cache = self.device_kv_caches[self.region_names[region]]
             storage = cache.untyped_storage()
@@ -3451,6 +3557,8 @@ class NixlBaseConnectorWorker:
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
+        done_sending.update(self._expired_send_reqs)
+        self._expired_send_reqs.clear()
 
         # Process receive failures reported by background threads. Each
         # producer already recorded a specific metric (handshake or
@@ -3574,10 +3682,6 @@ class NixlBaseConnectorWorker:
 
         self._sync_device_after_direct_recv(direct_device_recving)
 
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
-
-        self._cleanup_remote_engines()
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
@@ -3607,6 +3711,13 @@ class NixlBaseConnectorWorker:
     def _get_lease_lapsed_recvs(self, done_recving: set[ReqId]) -> set[ReqId]:
         """Completed receives whose remote lease may have lapsed mid-read."""
         return set()
+
+    def _step_housekeeping(self) -> None:
+        """Per-step work kept out of get_transfer_results(), which may be
+        polled between steps. Called at the end of start_load_kv()."""
+        # Reap expired leases, so as not to strand blocks on remote.
+        self._reap_expired_send_leases(self._expired_send_reqs)
+        self._cleanup_remote_engines()
 
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         """Reclaim expired send-side KV leases into `done_sending`.
@@ -4480,6 +4591,44 @@ class NixlBaseConnectorWorker:
             # host memory; handshake futures may outlive model-runner shutdown.
             self.device_kv_caches = {}
             self.host_xfer_buffers = {}
+
+    def _create_nixl_wrapper(self) -> Any:
+        # Each restored copy of the process needs a new agent name.
+        wrapper = self._nixl_wrapper_cls(str(uuid.uuid4()), self._nixl_agent_config)
+        for backend, params in self._nixl_backend_params:
+            wrapper.create_backend(backend, params)
+        return wrapper
+
+    def checkpoint_prepare(self) -> None:
+        # Preparing is refused unless the agent is created at restore.
+        if self._has_agent:
+            logger.warning_once(
+                "This process created its NIXL agent at a checkpoint restore, so "
+                "a checkpoint of it cannot be restored. Preparing and restoring "
+                "in place still works."
+            )
+
+    def checkpoint_restore(self) -> None:
+        """Create a new agent under the restored engine id."""
+        if self._has_agent:
+            # Let pending handshakes finish, then drop the old agent's peers.
+            self._handshake_initiation_executor.submit(lambda: None).result()
+            self._release_local_xfer_handles()
+            for peer in list(self._remote_agents):
+                self._cleanup_remote_engine(peer, log_eviction=False)
+        self.nixl_wrapper = self._create_nixl_wrapper()
+        self._has_agent = True
+        engine_id = self.kv_transfer_config.engine_id
+        assert engine_id is not None
+        local_state: tuple[dict[EngineId, Any], ...] = (
+            self.kv_caches_base_addr,
+            self.dst_num_blocks,
+        )
+        for state in local_state:
+            state[engine_id] = state.pop(self.engine_id)
+        if self.transfer_topo is not None:
+            self.transfer_topo.engine_id = engine_id
+        self.engine_id = engine_id
 
     def shutdown(self) -> None:
         """Shutdown the connector worker."""

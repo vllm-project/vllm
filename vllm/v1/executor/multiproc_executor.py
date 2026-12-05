@@ -243,6 +243,11 @@ class MultiprocExecutor(Executor):
                         inherited_fds=inherited_fds,
                     )
 
+            # Resolve automatic binding (numa_bind=None) before choosing how to
+            # start workers: otherwise it turns on inside each worker's start,
+            # after the check, and the threads race on the multiprocessing
+            # executable (#67851).
+            numa_utils.resolve_numa_bind(self.parallel_config)
             if self._can_start_workers_concurrently(inherited_fds):
                 # Start workers in parallel to overlap their slow spawn imports.
                 self._start_workers_concurrently(start_worker, unready_workers)
@@ -356,6 +361,7 @@ class MultiprocExecutor(Executor):
             inherited_fds is None
             and self.local_world_size > 1
             and not current_platform.is_cpu()
+            # Already resolved by _init_executor (never None here).
             and not self.parallel_config.numa_bind
         )
 
@@ -1012,6 +1018,8 @@ class WorkerProc:
                 logger.debug(
                     "WorkerProc handling signal %d, raising SystemExit", signum
                 )
+                if signum == signal.SIGTERM:
+                    get_watch_dog().handle_failure(signal.Signals(signum).name)
                 raise SystemExit()
 
         # Either SIGTERM or SIGINT will terminate the worker
@@ -1188,10 +1196,19 @@ class WorkerProc:
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
-        assert self.rpc_broadcast_mq is not None
+        rpc_mq = self.rpc_broadcast_mq
+        watch_dog = get_watch_dog()
+        assert rpc_mq is not None
         while True:
-            with get_watch_dog().disable():
-                rpc_request = self.rpc_broadcast_mq.dequeue(indefinite=True)
+            # Poll for finished KV transfers until the next RPC arrives.
+            while (poll_time := self.worker.next_kv_transfer_poll_time()) is not None:
+                rpc_mq.spin_until_readable((), poll_time)
+                if rpc_mq.shutting_down or rpc_mq.readable():
+                    break
+                watch_dog.feed()
+                self.worker.poll_kv_transfers()
+            with watch_dog.disable():
+                rpc_request = rpc_mq.dequeue(indefinite=True)
             self._execute_worker_rpc(rpc_request)
             del rpc_request
 

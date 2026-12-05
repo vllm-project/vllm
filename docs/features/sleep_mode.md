@@ -186,13 +186,27 @@ buffer. See
 [MooncakeStoreConnector](mooncake_store_connector_usage.md#disk-offloading)
 for the `standalone-store` setup.
 
-#### Offloading CUDA graph memory
+#### Releasing CUDA graph memory
 
-By default, CUDA graph memory stays on the GPU while asleep. With
+A captured CUDA graph uses GPU memory in two places:
+
+- Its memory pool: the buffers that the captured kernels read and write, such
+  as activations and workspaces. PyTorch allocates them during capture. This
+  is usually most of the graph memory.
+- Its executable: the instantiated graph, with its kernel nodes and their
+  parameters. The CUDA driver allocates it outside any PyTorch pool.
+
+By default, both stay on the GPU while asleep. With
 `sleep_mode_offload_cudagraph=True` (off by default), CUDA graphs are captured
-into a cuMem pool that sleep backs up to CPU memory at both levels and any wake
-restores in place, so graphs are replayed, not recaptured. It needs the default
-`cumem` backend, CUDA or ROCm, and CUDA graphs; otherwise it has no effect.
+into a cuMem pool, and sleep releases the pool's buffers at both levels. Any
+wake maps them back at the same addresses, so graphs are replayed, not
+recaptured. The buffers are not copied to CPU memory: between replays they
+hold only scratch that every replay writes before it reads. An allocation that
+still holds a live tensor is backed up and restored. The executables stay on
+the GPU; freeing them would need a recapture on wake.
+
+It needs the default `cumem` backend, CUDA or ROCm, and CUDA graphs; otherwise
+it has no effect.
 
 ```python
 llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, sleep_mode_offload_cudagraph=True)
@@ -200,11 +214,10 @@ llm = LLM("Qwen/Qwen3-8B", enable_sleep_mode=True, sleep_mode_offload_cudagraph=
 
 or `vllm serve <model> --enable-sleep-mode --sleep-mode-offload-cudagraph`.
 
-The cost is pinned host memory for the pool's backup, also at level 2, and one
-extra copy per captured custom allreduce (about 3% decode latency at batch
-size 1). `NCCL_GRAPH_REGISTER` defaults to `0`, since NCCL graph registration
-would pin the pool; an explicit value is kept with a warning. Graph executables
-outside PyTorch pools stay resident.
+The cost is one extra copy per captured custom allreduce (about 3% decode
+latency at batch size 1). `NCCL_GRAPH_REGISTER` defaults to `0`, since NCCL
+graph registration would pin the pool; an explicit value is kept with a
+warning.
 
 #### Releasing NCCL communicator memory
 
@@ -290,6 +303,27 @@ curl -X POST 'http://localhost:8000/wake_up?tags=kv_cache'
 
 !!! note
     These endpoints are only available when passing `VLLM_SERVER_DEV_MODE=1`.
+
+## Custom model loaders
+
+A custom `BaseModelLoader` can react to sleep and wake-up by overriding three optional methods. All keep today's behavior by default, so existing loaders are unaffected. For example, a loader that serves weights to other processes over RDMA directly from GPU memory must stop serving before that memory is freed.
+
+| Method | Called | Default |
+| --- | --- | --- |
+| `on_sleep(level)` | Before `Worker.sleep(level)` frees GPU memory. Pause anything that reads that memory. | No-op |
+| `on_wake_up(tags)` | After `Worker.wake_up(tags)` returns. | No-op |
+| `reload_model(vllm_config, model_config, model, *, is_checkpoint_format)` | From `reload_weights()`, when no weights are passed. | `get_all_weights()` + `model.load_weights()` |
+
+What the weights contain when `on_wake_up` runs for a wake-up that includes them (`tags` is `None` or contains `"weights"`) depends on the sleep level:
+
+| Sleep level | Weights in `on_wake_up` | When to resume |
+| --- | --- | --- |
+| 1 | Restored and valid | In `on_wake_up` |
+| 2 | Discarded; memory is re-allocated but empty | After `reload_model` completes |
+
+The hooks go to the loader instance that loaded the model, which records itself in `BaseModelLoader.load_model()`. A loader that overrides `load_model()` must call `bind_model_loader(model, self)` to receive them. When a loader overrides `reload_model`, `reload_weights()` reuses that same instance, so state kept across `on_sleep` and `on_wake_up` sees the reload. Loaders that keep the default get a fresh instance, as before.
+
+See the docstrings on `BaseModelLoader` for the exact contract.
 
 ## Limitation
 

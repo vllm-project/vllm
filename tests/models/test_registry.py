@@ -70,9 +70,9 @@ def test_registry_imports(model_arch):
 
     if (
         model_arch == "HYV4VLForConditionalGeneration"
-        and not current_platform.is_cuda()
+        and not current_platform.is_cuda_alike()
     ):
-        pytest.skip("HYV4 VL is only supported on NVIDIA CUDA")
+        pytest.skip("HYV4 VL is only supported on CUDA and ROCm")
 
     if (
         model_arch == "DeepseekV4ForConditionalGeneration"
@@ -206,6 +206,21 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
             not (current_platform.is_rocm() or current_platform.is_xpu()),
         ),
         ("KimiK3ForConditionalGeneration", not current_platform.is_rocm()),
+        ("Qwen3_5ForCausalLM", True),
+        ("Qwen3_5MoeForCausalLM", True),
+        ("Qwen3_5ForConditionalGeneration", True),
+        ("Qwen3_5MoeForConditionalGeneration", True),
+        *(
+            pytest.param(
+                arch,
+                True,
+                marks=pytest.mark.skipif(
+                    not current_platform.is_cuda_alike(),
+                    reason="Qwen4Exp supports CUDA and ROCm only",
+                ),
+            )
+            for arch in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+        ),
         ("Mamba2ForCausalLM", False),
         ("Zamba2ForCausalLM", False),
     ],
@@ -376,3 +391,39 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
+
+
+def test_structural_pp_model_does_not_require_boundary_layout_attribute():
+    from vllm.model_executor.models.interfaces import supports_pp
+
+    class StructuralPPModel:
+        supports_pp = True
+
+        def make_empty_intermediate_tensors(self, batch_size, dtype, device):
+            raise NotImplementedError
+
+        def forward(self, input_ids, positions, *, intermediate_tensors):
+            return intermediate_tensors
+
+    assert supports_pp(StructuralPPModel)
+    assert supports_pp(StructuralPPModel())
+    assert not hasattr(
+        StructuralPPModel(), "pp_intermediate_tensors_are_sequence_sharded"
+    )
+
+
+def test_pp_sequence_shard_layout_is_read_through_wrappers():
+    from torch import nn
+
+    from vllm.model_executor.models.interfaces import pp_tensors_are_sequence_sharded
+
+    class Decoder(nn.Module):
+        pp_intermediate_tensors_are_sequence_sharded = True
+
+    class Wrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = Decoder()
+
+    assert pp_tensors_are_sequence_sharded(Wrapper())
+    assert not pp_tensors_are_sequence_sharded(nn.Linear(1, 1))

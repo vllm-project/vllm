@@ -6,7 +6,7 @@ import os
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
@@ -113,6 +113,9 @@ class EngineZmqAddresses:
     # Not used by engine, just relayed to front-end in handshake response.
     # Only required for external DP LB case.
     frontend_stats_publish_address: str | None = None
+    # Private KV event address of the Rust frontend, which the KV event
+    # publisher binds in addition to its configured endpoint.
+    kv_events: str | None = None
 
 
 @dataclass(slots=True)
@@ -270,7 +273,7 @@ class CoreEngineProcManager:
         local_client: bool,
         handshake_address: str,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
     ):
@@ -281,7 +284,7 @@ class CoreEngineProcManager:
             "local_client": local_client,
             "handshake_address": handshake_address,
             "executor_class": executor_class,
-            "log_stats": log_stats,
+            "collect_stats": collect_stats,
             "tensor_queue": tensor_queue,
         }
 
@@ -524,7 +527,7 @@ class CoreEngineActorManager:
         vllm_config: VllmConfig,
         addresses: EngineZmqAddresses,
         executor_class: type[Executor],
-        log_stats: bool,
+        collect_stats: bool,
         placement_groups: list["PlacementGroup"] | None = None,
         local_dp_ranks: list[int] | None = None,
     ):
@@ -558,7 +561,7 @@ class CoreEngineActorManager:
 
         self.addresses = addresses
         self.executor_class = executor_class
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         local_engine_count = vllm_config.parallel_config.data_parallel_size_local
         world_size = vllm_config.parallel_config.world_size
         self.manager_stopped = threading.Event()
@@ -639,7 +642,7 @@ class CoreEngineActorManager:
                 .remote(
                     vllm_config=dp_vllm_config,
                     executor_class=executor_class,
-                    log_stats=log_stats,
+                    collect_stats=collect_stats,
                     local_client=local_client,
                     addresses=addresses,
                     dp_rank=index,
@@ -1034,7 +1037,7 @@ class CoreEngineActorManager:
                 .remote(
                     vllm_config=dp_vllm_config,
                     executor_class=self.executor_class,
-                    log_stats=self.log_stats,
+                    collect_stats=self.collect_stats,
                     local_client=local_client,
                     addresses=self.addresses,
                     dp_rank=rank,
@@ -1217,13 +1220,16 @@ class CoreEngineLaunch:
     # Frontend processes to watch during engine startup; may be assigned by
     # the caller before the startup barrier runs on context manager exit.
     watched_frontend_processes: Sequence[FrontendProcess] = ()
+    # Whether to give each engine a private KV event address for the Rust
+    # frontend; may be set like `watched_frontend_processes`.
+    assign_kv_event_addresses: bool = False
 
 
 @contextlib.contextmanager
 def launch_core_engines(
     vllm_config: VllmConfig,
     executor_class: type[Executor],
-    log_stats: bool,
+    collect_stats: bool,
     addresses: EngineZmqAddresses,
 ) -> Generator[CoreEngineLaunch]:
     """Launch engine and DP coordinator processes as needed."""
@@ -1322,7 +1328,7 @@ def launch_core_engines(
             vllm_config=vllm_config,
             addresses=addresses,
             executor_class=executor_class,
-            log_stats=log_stats,
+            collect_stats=collect_stats,
         )
 
         yield CoreEngineLaunch(
@@ -1384,7 +1390,7 @@ def launch_core_engines(
             local_engine_manager = CoreEngineProcManager(
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=log_stats,
+                collect_stats=collect_stats,
                 handshake_address=handshake_address,
                 client_handshake_address=client_handshake_address,
                 local_client=True,
@@ -1560,9 +1566,13 @@ def wait_for_engine_startup(
                         "Elastic EP startup requires a coordination TCPStore "
                         "port before engine handshake."
                     )
+            addresses = launch.addresses
+            if launch.assign_kv_event_addresses:
+                kv_events = get_open_zmq_ipc_path() if local else "tcp://*:0"
+                addresses = replace(addresses, kv_events=kv_events)
             init_message = msgspec.msgpack.encode(
                 EngineHandshakeMetadata(
-                    addresses=launch.addresses,
+                    addresses=addresses,
                     parallel_config=parallel_config_payload,
                 )
             )
