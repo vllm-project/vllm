@@ -48,7 +48,7 @@ vLLM currently supports the following reasoning models:
 
 For Apertus 1.5, use `--reasoning-parser apertus` to extract reasoning. The chat template defaults to `enable_thinking=false`. To enable thinking by default, pass `--default-chat-template-kwargs.enable_thinking true` when you start the server. To enable it for one request, set `enable_thinking` to `true` in `chat_template_kwargs`.
 
-Use non-thinking mode for tool calling with `--tool-call-parser apertus` and `--enable-auto-tool-choice`. By default, structured output constraints wait for the end of reasoning when `include_reasoning` is enabled. An answer without a reasoning boundary can bypass those constraints.
+Use non-thinking mode for tool calling with `--tool-call-parser apertus` and `--enable-auto-tool-choice`. With thinking off, structured output constraints, including a forced tool call, apply from the first token. With thinking on, they start when reasoning ends, at `<|inner_suffix|>` or at a tool call.
 
 ## Quickstart
 
