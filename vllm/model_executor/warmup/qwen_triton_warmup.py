@@ -51,6 +51,14 @@ class _QwenGDNWarmupConfig:
     fused_spec_decode: bool = False
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
+    # (state, d, k, g, ring_start, num_committed) of a ReplaySSM layer that
+    # verifies speculative tokens; the trackers are page-strided views.
+    replayssm_verify: tuple[torch.Tensor, ...] | None = None
+    replayssm_buffer_len: int = 0
+    # Conv weights as the layer passes them to causal_conv1d_update.
+    conv_weight: torch.Tensor | None = None
+    conv_bias: torch.Tensor | None = None
+    conv_activation: str = "silu"
 
     @property
     def conv_dim(self) -> int:
@@ -144,6 +152,21 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
+            replayssm_verify=(
+                (
+                    *layer.kv_cache[1:5],
+                    layer._replayssm_ring_start,
+                    layer._replayssm_prev_num_accepted,
+                )
+                if getattr(layer, "use_replayssm_trackers", False)
+                else None
+            ),
+            replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
+            conv_weight=layer.conv1d.weight.view(
+                layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)
+            ),
+            conv_bias=layer.conv1d.bias,
+            conv_activation=str(layer.activation),
         )
 
     if found_layer:
@@ -359,6 +382,136 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
         )
 
 
+def _warm_gdn_replayssm_verify_kernel(
+    device: torch.device,
+    config: _QwenGDNWarmupConfig,
+    x_dtype: torch.dtype,
+    num_spec_tokens: int,
+    max_num_reqs: int,
+) -> None:
+    """Compile the ReplaySSM verify kernel for every value tile the request
+    count can select, with both `mixed_qkv` layouts serving passes: the packed
+    QKVZ view (pure decode) and contiguous rows (mixed batches)."""
+    from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+        gdn_replayssm_verify,
+        gdn_replayssm_verify_block_v,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    assert config.replayssm_verify is not None
+    state, d_cache, k_cache, g_cache, ring_start, num_committed = (
+        config.replayssm_verify
+    )
+    state_fp32 = state.dtype == torch.float32
+    # The smallest request count that selects each value tile.
+    request_counts: dict[int, int] = {}
+    for num_reqs in range(1, max_num_reqs + 1):
+        block_v = gdn_replayssm_verify_block_v(
+            num_reqs, config.hv, config.v, state_fp32
+        )
+        request_counts.setdefault(block_v, num_reqs)
+
+    tokens_per_req = num_spec_tokens + 1
+    for num_reqs in request_counts.values():
+        num_tokens = num_reqs * tokens_per_req
+        mixed_qkvz = torch.zeros(
+            (num_tokens, config.conv_dim + config.hv * config.v),
+            dtype=x_dtype,
+            device=device,
+        )
+        packed_qkv = mixed_qkvz[:, : config.conv_dim]
+        ba = torch.zeros((num_tokens, 2 * config.hv), dtype=x_dtype, device=device)
+        b, a = ba.chunk(2, dim=-1)
+        for mixed_qkv, a_rows, b_rows in (
+            (packed_qkv, a, b),
+            (packed_qkv.contiguous(), a.contiguous(), b.contiguous()),
+        ):
+            # Null state slots: the kernel compiles, then skips every row.
+            gdn_replayssm_verify(
+                mixed_qkv,
+                a_rows,
+                b_rows,
+                config.a_log,
+                config.dt_bias,
+                state,
+                d_cache,
+                k_cache,
+                g_cache,
+                ring_start,
+                num_committed,
+                torch.full(
+                    (num_reqs,), NULL_BLOCK_ID, dtype=torch.int32, device=device
+                ),
+                torch.arange(
+                    0,
+                    num_tokens + 1,
+                    tokens_per_req,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                torch.empty(
+                    (num_tokens, config.hv, config.v), dtype=x_dtype, device=device
+                ),
+                max_query_len=tokens_per_req,
+                logical_window=config.replayssm_buffer_len,
+                scale=config.k**-0.5,
+            )
+
+
+def _warm_gdn_replayssm_conv_update_kernel(
+    device: torch.device,
+    config: _QwenGDNWarmupConfig,
+    x_dtype: torch.dtype,
+    num_spec_tokens: int,
+    max_num_reqs: int,
+) -> None:
+    """Compile the conv update that precedes the ReplaySSM verify.
+
+    Its strides are constexpr, and Triton also specializes the batch size
+    (1, a multiple of 16, other). The slot-index stride is `1 + T` for
+    CUDA-graph rows but 1 for other ReplaySSM batches, so warm each batch
+    class with both strides.
+    """
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_update,
+    )
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    assert config.conv_weight is not None
+    tokens_per_req = num_spec_tokens + 1
+    for num_reqs in (1, 2, 16):
+        if num_reqs > max_num_reqs:
+            continue
+        num_tokens = num_reqs * tokens_per_req
+        # Null state slots: the kernel compiles, then skips every row.
+        slots = torch.full(
+            (num_reqs, tokens_per_req), NULL_BLOCK_ID, dtype=torch.int32, device=device
+        )
+        for conv_state_indices in (slots[:, 0], slots[:, 0].contiguous()):
+            causal_conv1d_update(
+                torch.zeros(
+                    (num_tokens, config.conv_dim), dtype=x_dtype, device=device
+                ),
+                config.conv_state,
+                config.conv_weight,
+                config.conv_bias,
+                config.conv_activation,
+                conv_state_indices=conv_state_indices,
+                num_accepted_tokens=torch.ones(
+                    num_reqs, dtype=torch.int32, device=device
+                ),
+                query_start_loc=torch.arange(
+                    0,
+                    num_tokens + 1,
+                    tokens_per_req,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                max_query_len=tokens_per_req,
+                validate_data=False,
+            )
+
+
 def _warm_state_gather_scatter_kernels(
     device: torch.device, config: "_QwenGDNWarmupConfig"
 ) -> None:
@@ -443,4 +596,17 @@ def qwen_triton_warmup(
             spec_config.num_speculative_tokens,
             runner.max_num_reqs,
         )
+    # ReplaySSM speculative decoding verifies drafts with its own kernel.
+    if spec_config is not None and gdn_config.replayssm_verify is not None:
+        for warm in (
+            _warm_gdn_replayssm_conv_update_kernel,
+            _warm_gdn_replayssm_verify_kernel,
+        ):
+            warm(
+                device,
+                gdn_config,
+                model_config.dtype,
+                spec_config.num_speculative_tokens,
+                runner.max_num_reqs,
+            )
     _synchronize_device(device)
