@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Utilities for downloading and initializing model weights."""
 
-import asyncio
 import concurrent.futures
 import fnmatch
 import glob
@@ -967,82 +966,105 @@ def _get_fs_type(files: list[str]) -> str:
 def _prefetch_checkpoint(
     file_path: str,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+    start: int = 0,
+    end: int | None = None,
 ) -> None:
-    """Prefetch a checkpoint file into the OS page cache.
+    """Prefetch bytes `[start, end)` of a checkpoint file into the OS page cache.
 
-    Reads the file in blocks so the kernel caches its pages before workers load
-    the same file.
+    Reads the range in blocks so the kernel caches its pages before workers load
+    the same file. `end=None` reads to the end of the file.
     """
     if block_size < 1:
         raise ValueError("safetensors prefetch block size must be >= 1")
 
-    with open(file_path, "rb") as f:
-        while f.read(block_size):
-            pass
+    with open(file_path, "rb", buffering=0) as f:
+        if end is None:
+            end = os.fstat(f.fileno()).st_size
+        remaining = end - start
+        if remaining <= 0:
+            return
+        f.seek(start)
+        buf = memoryview(bytearray(min(block_size, remaining)))
+        while remaining > 0:
+            n = f.readinto(buf[: min(len(buf), remaining)])
+            if not n:
+                break
+            remaining -= n
+
+
+def _local_rank_and_world_size() -> tuple[int, int]:
+    """This process's rank among the ranks on its node, and their count."""
+    if not torch.distributed.is_initialized():
+        return 0, 1
+    world = get_world_group()
+    local_world_size = max(world.world_size // get_node_count(), 1)
+    return world.local_rank % local_world_size, local_world_size
 
 
 def _prefetch_all_checkpoints(
     sorted_files: list[str],
     num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+    split_across_local_ranks: bool = True,
 ) -> None:
-    """Start prefetching checkpoint files into page cache in a background thread."""
+    """Start prefetching checkpoint files into page cache in a background thread.
+
+    Files are read in `sorted_files` order, which must be the order the loader
+    consumes them, one file at a time, so the file the loader needs next is
+    cached first. Several ranks faulting the same uncached file through mmap
+    degrade to small synchronous reads.
+
+    With `split_across_local_ranks`, the page cache is shared by the node and
+    every rank loads every file in the same order, so each rank reads only its
+    share of each file's bytes.
+    """
     if num_prefetch_threads < 1:
         raise ValueError("safetensors prefetch num threads must be >= 1")
     if block_size < 1:
         raise ValueError("safetensors prefetch block size must be >= 1")
 
-    if torch.distributed.is_initialized():
-        # The page cache is per node and every rank reads every file, so split
-        # the files among the ranks of each node rather than across all ranks.
-        world = get_world_group()
-        local_world_size = max(world.world_size // get_node_count(), 1)
-        local_rank = world.local_rank % local_world_size
+    if split_across_local_ranks:
+        local_rank, local_world_size = _local_rank_and_world_size()
     else:
         local_rank, local_world_size = 0, 1
-    paths_to_prefetch = sorted_files[local_rank::local_world_size]
-    total_for_rank = len(paths_to_prefetch)
+    total_files = len(sorted_files)
 
-    async def _prefetch_all() -> None:
-        loop = asyncio.get_running_loop()
-        completed = 0
+    def _prefetch_all(executor: concurrent.futures.ThreadPoolExecutor) -> None:
         next_log_pct = 10
-
-        async def prefetch_one(
-            path: str,
-            executor: concurrent.futures.ThreadPoolExecutor,
-        ) -> None:
-            nonlocal completed, next_log_pct
+        for completed, path in enumerate(sorted_files, start=1):
             try:
-                await loop.run_in_executor(
-                    executor, _prefetch_checkpoint, path, block_size
-                )
-                completed += 1
-                if total_for_rank > 0 and next_log_pct <= 100:
-                    pct = 100 * completed / total_for_rank
-                    if pct >= next_log_pct:
-                        logger.info(
-                            "Prefetching checkpoint files: %d%% (%d/%d)",
-                            next_log_pct,
-                            completed,
-                            total_for_rank,
-                        )
-                        next_log_pct += 10
+                size = os.path.getsize(path)
+                lo = size * local_rank // local_world_size
+                hi = size * (local_rank + 1) // local_world_size
+                step = max(-(-(hi - lo) // num_prefetch_threads), 1)
+                futures = [
+                    executor.submit(
+                        _prefetch_checkpoint, path, block_size, s, min(s + step, hi)
+                    )
+                    for s in range(lo, hi, step)
+                ]
+                for future in futures:
+                    future.result()
             except Exception:
                 logger.warning(
                     "Failed to prefetch checkpoint file %r.", path, exc_info=True
                 )
-
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=num_prefetch_threads
-        ) as executor:
-            await asyncio.gather(
-                *(prefetch_one(p, executor) for p in paths_to_prefetch)
-            )
+            pct = 100 * completed / total_files
+            if next_log_pct <= 100 and pct >= next_log_pct:
+                logger.info(
+                    "Prefetching checkpoint files: %d%% (%d/%d)",
+                    next_log_pct,
+                    completed,
+                    total_files,
+                )
+                next_log_pct = (int(pct) // 10 + 1) * 10
 
     def _run_prefetch() -> None:
         start = time.perf_counter()
-        asyncio.run(_prefetch_all())
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=num_prefetch_threads
+        ) as executor:
+            _prefetch_all(executor)
         elapsed = time.perf_counter() - start
         logger.info(
             "Prefetching checkpoint files into page cache finished in %.2fs",
@@ -1096,9 +1118,17 @@ def safetensors_weights_iterator(
         avail_bytes / 1024**3,
     )
 
+    _, local_world_size = _local_rank_and_world_size()
     should_prefetch = safetensors_load_strategy == "prefetch"
     if safetensors_load_strategy is None:
         if is_net_fs and fits_in_ram:
+            should_prefetch = True
+        elif not is_net_fs and fits_in_ram and local_world_size > 1:
+            logger.info_once(
+                "Auto-prefetch is enabled because %d ranks on this node load "
+                "the checkpoint concurrently.",
+                local_world_size,
+            )
             should_prefetch = True
         elif is_net_fs and not fits_in_ram:
             logger.warning_once(
@@ -1113,8 +1143,9 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
-                "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
+                "recognized network FS (NFS/Lustre) and only one rank on this "
+                "node loads the checkpoint. If you want to force prefetching, "
+                "start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
@@ -1137,15 +1168,18 @@ def safetensors_weights_iterator(
             avail_bytes / 1024**3,
         )
 
+    if shuffle_safetensors_files:
+        sorted_files = _shuffle_files(sorted_files)
+
     if should_prefetch:
+        # Shuffled ranks consume files in different orders, so each prefetches
+        # whole files in its own order.
         _prefetch_all_checkpoints(
             sorted_files,
             num_prefetch_threads=safetensors_prefetch_num_threads,
             block_size=safetensors_prefetch_block_size,
+            split_across_local_ranks=not shuffle_safetensors_files,
         )
-
-    if shuffle_safetensors_files:
-        sorted_files = _shuffle_files(sorted_files)
 
     leftover_state_dict: dict[str, torch.Tensor] = {}
     for st_file in tqdm(
