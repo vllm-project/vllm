@@ -8,6 +8,7 @@ from typing import Any
 import torch
 from compressed_tensors.quantization import QuantizationArgs
 from torch import nn
+from transformers import HYV4Config
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -35,7 +36,6 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.hy_v4.dfly_config import HYV4DFlySpeculatorConfig
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backend import AttentionBackend

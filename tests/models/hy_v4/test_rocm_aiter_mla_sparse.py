@@ -25,10 +25,11 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("HYV4 ROCm sparse MLA", allow_module_level=True)
 
+from transformers import HYV4Config
+
 from vllm.models.hy_v4.amd import aiter_mla_sparse
 from vllm.models.hy_v4.amd.model import HYV4DecoderLayer
 from vllm.models.hy_v4.amd.model import HYV4ForCausalLM as AMDHYV4ForCausalLM
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseImpl,
@@ -49,7 +50,7 @@ def hyv4_vllm_config(tmp_path, dist_init, workspace_init):
         num_hidden_layers=1,
         q_lora_rank=128,
         max_position_embeddings=4096,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     config.architectures = ["HYV4ForCausalLM"]
     config.save_pretrained(tmp_path)

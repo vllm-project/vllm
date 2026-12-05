@@ -370,7 +370,7 @@ class HYV4HCLayer(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.enable_ihc = getattr(config, "enable_ihc", False)
+        self.enable_ihc = getattr(config, "enable_ihc", True)
         if self.enable_ihc:
             self.hc_pre = HYV4HCPreLayer(
                 config,

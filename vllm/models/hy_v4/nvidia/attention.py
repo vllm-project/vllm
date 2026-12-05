@@ -65,13 +65,7 @@ from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "indexed_attention",
-    # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-    "deepseek_sparse_attention",
-)
+_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -460,15 +454,16 @@ class HYV4MLAAttention(nn.Module):
             self.indexer_rope_emb = None
             self.indexer = None
 
-        self.gated_mla = bool(getattr(config, "gated_mla", False))
+        self.gated_mla = bool(getattr(config, "gated_mla", True))
         self.linear_gate: ColumnParallelLinear | None
+        self.gating_type = getattr(config, "gating_type", "elementwise")
         if self.gated_mla:
-            if config.gating_type == "headwise":
+            if self.gating_type == "headwise":
                 self.gate_projection_size_per_head = 1
-            elif config.gating_type == "elementwise":
+            elif self.gating_type == "elementwise":
                 self.gate_projection_size_per_head = self.v_head_dim
             else:
-                raise ValueError(f"Unknown gating type: {config.gating_type}")
+                raise ValueError(f"Unknown gating type: {self.gating_type}")
             self.linear_gate = ColumnParallelLinear(
                 self.hidden_size,
                 self.num_heads * self.gate_projection_size_per_head,
@@ -477,7 +472,7 @@ class HYV4MLAAttention(nn.Module):
                 prefix=f"{prefix}.linear_gate",
             )
             self.use_hpc_gated_mla = hpc_gated_mla_supported(
-                config.gating_type, self.linear_gate
+                self.gating_type, self.linear_gate
             )
         else:
             self.linear_gate = None
@@ -487,7 +482,7 @@ class HYV4MLAAttention(nn.Module):
         # Per-head learnable attention sink. Created BEFORE ``MLAAttention`` so
         # it can be forwarded as the ``sinks`` impl kwarg. The parameter always
         # holds the local TP shard.
-        self.learnable_sink = bool(getattr(config, "learnable_sink", False))
+        self.learnable_sink = bool(getattr(config, "learnable_sink", True))
         sinks = None
         sink_backend: type[AttentionBackend] | None = None
         if self.learnable_sink:
@@ -768,7 +763,7 @@ class HYV4MLAAttention(nn.Module):
                 )
             else:
                 gate_score = self.linear_gate(hidden_states)[0]
-                if self.config.gating_type == "headwise":
+                if self.gating_type == "headwise":
                     gate_score = gate_score.unsqueeze(-1)
                     attn_out = attn_out.reshape(
                         *attn_out.shape[:-1], -1, self.v_head_dim

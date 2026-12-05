@@ -4,13 +4,13 @@
 import pytest
 import regex as re
 import torch
+from transformers import HYV4Config
 
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashMLAAttention
 from vllm.models.hy_v4_flash.nvidia.swa import FlashSWABackend
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -57,7 +57,7 @@ def test_flash_swa_layer_serves_fp8_ds_mla(
         num_key_value_heads=NUM_HEADS,
         q_lora_rank=128,
         max_position_embeddings=8192,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     hf_config.architectures = ["HYV4ForCausalLM"]
     hf_config.save_pretrained(tmp_path)

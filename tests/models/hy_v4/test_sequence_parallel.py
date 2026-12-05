@@ -4,12 +4,12 @@
 from functools import partial
 
 import pytest
+from transformers import HYV4Config
 
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 
 def _keep_ihc_rows_replicated(worker):
@@ -97,7 +97,7 @@ def test_ihc_shards_rows_and_preserves_generation(
         num_experts_per_tok=2,
         index_n_heads=32,
         indexer_types=["full", "shared"],
-        layer_types=["deepseek_sparse_attention"] * 2,
+        layer_types=["indexed_attention"] * 2,
         max_position_embeddings=4096,
         num_nextn_predict_layers=0,
     )
