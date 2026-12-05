@@ -2906,22 +2906,7 @@ class Scheduler(SchedulerInterface):
                     else scheduler_ec_connector_stats
                 )
 
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = self.connector.take_events()
-            if connector_events:
-                if events is None:
-                    events = list(connector_events)
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
+        self._publish_kv_cache_events()
 
         # Updates dropped at turn end follow the turn's final output.
         self._emit_dropped_streaming_updates(outputs)
@@ -3623,6 +3608,22 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+    def _publish_kv_cache_events(self) -> None:
+        """Publish events collected by the cache manager and connector."""
+        if self.kv_event_publisher is None:
+            return
+        events = self.kv_cache_manager.take_events()
+        if self.connector is not None:
+            connector_events = self.connector.take_events()
+            if connector_events:
+                if events is None:
+                    events = list(connector_events)
+                else:
+                    events.extend(connector_events)
+        if events:
+            batch = KVEventBatch(ts=time.time(), events=events)
+            self.kv_event_publisher.publish(batch)
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
@@ -3645,7 +3646,8 @@ class Scheduler(SchedulerInterface):
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
-        reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        local_reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        reset_successful = local_reset_successful
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
@@ -3654,13 +3656,18 @@ class Scheduler(SchedulerInterface):
                 "which is not supported yet."
             )
 
-        if reset_connector:
-            reset_successful = self.reset_connector_cache() and reset_successful
+        try:
+            if reset_connector:
+                reset_successful = self.reset_connector_cache() and reset_successful
 
-        if reset_successful and self.aux_output_connector is not None:
-            self.aux_output_connector.reset(clear_dropped=self.connector is None)
+            if reset_successful and self.aux_output_connector is not None:
+                self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
-        return reset_successful
+            return reset_successful
+        finally:
+            # Successful local invalidation survives errors in the reset hooks.
+            if local_reset_successful:
+                self._publish_kv_cache_events()
 
     def reset_connector_cache(self) -> bool:
         if self.connector is None:
