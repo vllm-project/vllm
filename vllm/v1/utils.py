@@ -25,12 +25,18 @@ from typing import (
 
 import torch
 import uvloop
+import zmq
 from torch.autograd.profiler import record_function
 
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.usage.usage_lib import UsageContext, is_usage_stats_enabled, usage_message
-from vllm.utils.network_utils import ZmqListener, get_open_zmq_ipc_path, get_tcp_uri
+from vllm.utils.network_utils import (
+    ZmqListener,
+    get_open_zmq_ipc_path,
+    get_tcp_uri,
+    make_zmq_listener,
+)
 from vllm.utils.system_utils import decorate_logs, kill_process_tree, set_process_title
 from vllm.utils.torch_utils import PIN_MEMORY, TORCH_DTYPE_TO_NUMPY_DTYPE
 
@@ -222,13 +228,31 @@ class APIServerProcessManager:
             else None
         )
 
-        listeners = [*input_listeners, *output_listeners]
+        # Control listeners let any API server broadcast runtime control
+        # updates (log level changes) to its peer frontend processes.
+        control_listeners: list[ZmqListener | None] = (
+            [
+                make_zmq_listener(get_open_zmq_ipc_path(), zmq.PULL)
+                for _ in range(num_servers)
+            ]
+            if num_servers > 1
+            else [None] * num_servers
+        )
+        listeners = [
+            *input_listeners,
+            *output_listeners,
+            *(c for c in control_listeners if c is not None),
+        ]
         self._listeners = listeners
         try:
             listener_pairs = zip(
-                range(num_servers), input_listeners, output_listeners, strict=True
+                range(num_servers),
+                input_listeners,
+                output_listeners,
+                control_listeners,
+                strict=True,
             )
-            for i, input_listener, output_listener in listener_pairs:
+            for i, input_listener, output_listener, control_listener in listener_pairs:
                 client_config: dict[str, Any] = {
                     "input_address": input_listener.address,
                     "output_address": output_listener.address,
@@ -245,6 +269,16 @@ class APIServerProcessManager:
                     client_config["stats_update_address"] = stats_update_address
                 if tensor_queue is not None:
                     client_config["tensor_queue"] = tensor_queue
+                if control_listener is not None:
+                    # Frontend control bus for multi-API-server deployments:
+                    # PULL here, peer PUSH sockets connect to these addresses.
+                    client_config["control_address"] = control_listener.address
+                    client_config["control_listener"] = control_listener.socket
+                    client_config["control_peer_addresses"] = [
+                        peer.address
+                        for j, peer in enumerate(control_listeners)
+                        if peer is not None and j != i
+                    ]
 
                 proc = spawn_context.Process(
                     target=target_server_fn or run_api_server_worker_proc,
@@ -255,6 +289,8 @@ class APIServerProcessManager:
                 proc.start()
                 input_listener.close()
                 output_listener.close()
+                if control_listener is not None:
+                    control_listener.close()
         except BaseException:
             _shutdown_processes_and_cleanup_listeners(self.processes, listeners)
             raise

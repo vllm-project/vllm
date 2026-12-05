@@ -1368,9 +1368,10 @@ class AsyncLLM(EngineClient):
     async def set_log_level(
         self, level: str | int, logger_name: str | None = None
     ) -> dict[str, str]:
-        """Set log level in this API process and every managed EngineCore/worker.
+        """Set log level in every process of the serving deployment.
 
-        Peer API-server frontends (``--api-server-count > 1``) are not updated.
+        Updates this API process, every EngineCore and worker, and (with
+        ``--api-server-count > 1``) every peer API-server frontend.
         """
         from vllm.logger import set_logger_level
 
