@@ -17,7 +17,8 @@ kernel start, before it waits on anything; the stages:
            QKVP
     qkv    (S): the halves summed -> bf16; q_norm -> bf16 -> MXFP8 -> QX8
            (published, a flag a token); kv_norm -> bf16 -> GPT-J RoPE -> bf16
-           -> the fp8_ds_mla record at the token's slot
+           -> the fp8_ds_mla record (or, `kv_plain`, the fp8_e4m3 row) at the
+           token's slot
     wq_b   (H x 512 / 16, 16 rows): QX8 times wq_b -> bf16 -> GPT-J RoPE of
            each head's dims 448.. -> q (global, bf16)
 
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from .device import (
@@ -76,6 +78,7 @@ from .plan import (
     Q_RANK,
     QKV_ROWS,
     ROPE,
+    ROW,
     ROWS,
     TILE,
     TOPK,
@@ -113,6 +116,7 @@ class FrontBuild:
     timeline: bool = False
     swa_width: int = WINDOW  # the SWA index rows' width (the DSpark draft's: wider)
     tuned: bool = False
+    kv_plain: bool = False  # per-tensor fp8_e4m3 KV rows, not fp8_ds_mla records
 
 
 def plus(t0, v):
@@ -309,6 +313,76 @@ def stage_wqkv(c, task, part, ops, t0, n, live, settle=False):
 
 
 @traced
+def store_record(c, tt, mine, slot, kn, cs, sn):
+    """Thread tt's kv pair (kv_norm output `kn`, RoPE factors `cs`, `sn`) ->
+    RoPE -> bf16 -> its fp8_ds_mla record at `slot`: the nope dims as e4m3 with
+    a UE8M0 code a 64-block, the rope dims in bf16."""
+    a, red = c["args"], c["red"]
+    e0 = bf16_round(kn[0] * cs - kn[1] * sn)
+    e1 = bf16_round(kn[0] * sn + kn[1] * cs)
+    # record quant of the nope dims: a 64-block = 32 threads (half a wave).
+    # On gfx942 FP8_MAX is 224: vLLM's gfx942 cache writer and reader use
+    # FNUZ records with that maximum.
+    amax = butterfly(fx.max(abs(e0), abs(e1)), (1, 2, 4, 8, 16), fx.max)
+    rcode = ceil_exp(
+        div_rn(
+            fx.max(amax, fx.Float32(1e-4)),
+            fx.Float32(FP8_MAX),
+            fx.Float32(1.0 / FP8_MAX),
+        )
+    )
+    inv = mx_mul(rcode)
+    q0 = clamp_fp8(e0 * inv)
+    q1 = clamp_fp8(e1 * inv)
+    n0 = xshfl(q0, 1)
+    n1 = xshfl(q1, 1)
+    word = fp8_pack4(q0, q1, n0, n1)
+    rope_word = (
+        fx.Vector.from_elements([e0, e1], fx.Float32)
+        .to(fx.BFloat16)
+        .bitcast(fx.Int32)[0]
+    )
+    blk = a["swa_block"]
+    sblock = slot // blk
+    soff = slot % blk
+    base = a["swa"] + fx.Int64(sblock) * fx.Int64(a["swa_stride"])
+    rec = base + fx.Int64(soff * DATA)
+    if mine & (tt % 32 == 0) & (tt < NOPE // 2):
+        fx.ptr_store(rcode.bitcast(fx.Float32), red + 8 + tt // 32)
+    gpu.barrier()
+    if mine & (slot >= 0):
+        if tt < NOPE // 2:
+            if tt % 2 == 0:
+                gstore(rec + fx.Int64(2 * tt), word, words=1)
+        else:
+            gstore(rec + fx.Int64(NOPE + 4 * (tt - NOPE // 2)), rope_word, words=1)
+        if tt == 0:
+            sb = [fx.ptr_load(red + 8 + b).bitcast(fx.Int32) for b in range(7)]
+            w0 = sb[0] | (sb[1] << 8) | (sb[2] << 16) | (sb[3] << 24)
+            w1 = sb[4] | (sb[5] << 8) | (sb[6] << 16)
+            sc = base + fx.Int64(blk * DATA + soff * 8)
+            gstore(sc, fx.Vector.from_elements([w0, w1], fx.Int32), words=2)
+
+
+@traced
+def store_plain_row(c, tt, mine, slot, kn, cs, sn):
+    """Thread tt's kv pair -> RoPE in fp32 -> e4m3 (unit scale, saturating,
+    round to nearest even) -> its 512-byte row at `slot`. As vLLM's insert op
+    (`fused_deepseek_v4_kv_rope_insert`): the rotated pair is not rounded to
+    bf16 first."""
+    a = c["args"]
+    # fused multiply-adds, as the insert op's compiler contracts its rotation
+    # (not in every pair slot: 5 of 5e8 elements differ by an ulp at a tie)
+    q0 = clamp_fp8(fmath.fma(kn[0], cs, kn[1] * sn * fx.Float32(-1.0)))
+    q1 = clamp_fp8(fmath.fma(kn[1], cs, kn[0] * sn))
+    word = fp8_pack4(q0, q1, xshfl(q0, 1), xshfl(q1, 1))
+    blk = a["swa_block"]
+    base = a["swa"] + fx.Int64(slot // blk) * fx.Int64(a["swa_stride"])
+    if mine & (slot >= 0) & (tt % 2 == 0):
+        gstore(base + fx.Int64((slot % blk) * ROW + 2 * tt), word, words=1)
+
+
+@traced
 def stage_qkv(c, t):
     """Token t: the K halves summed -> bf16; q_norm -> bf16 -> MXFP8 (QX8);
     kv_norm -> bf16 -> RoPE -> bf16 -> the fp8_ds_mla record at
@@ -390,6 +464,18 @@ def stage_qkv(c, t):
         amax = fx.max(amax, abs(y))
     code = mx_code(butterfly(amax, (1, 2), fx.max))
     mul = mx_mul(code)
+    if const_expr(c.get("qx", False)):
+        # the 4 neighbouring groups' codes as one dword of row-major E8M0 bytes
+        # (QX8B), lane 16 j of each 16-lane row storing it: vLLM's indexer
+        # wq_b reads QX8 / QX8B as its input, so it need not quantize qr again
+        word = butterfly(code << (((tt >> 2) & 3) * 8), (4, 8))
+        if mine & (tt * 8 < Q_RANK) & ((tt & 15) == 0):
+            bo.buffer_store(
+                word,
+                rsrc(c["qx8b"]),
+                t * (Q_RANK // 128) + (tt >> 4),
+                cache_modifier=CM_DEV,
+            )
     if const_expr(c.get("index", False)):  # noqa: SIM102
         # the bf16 qr, vLLM's indexer's input
         if mine & (tt * 8 < Q_RANK):
@@ -426,50 +512,10 @@ def stage_qkv(c, t):
         publish(c, c["qrdy"], t, flag_stride(c["S"]))
     # kv: this thread's pair (2 tt, 2 tt + 1)
     kn = [bf16_round((xk[j] * rk) * kw[j]) for j in range(2)]
-    e0 = bf16_round(kn[0] * cs - kn[1] * sn)
-    e1 = bf16_round(kn[0] * sn + kn[1] * cs)
-    # record quant of the nope dims: a 64-block = 32 threads (half a wave).
-    # On gfx942 FP8_MAX is 224: vLLM's gfx942 cache writer and reader use
-    # FNUZ records with that maximum.
-    amax = butterfly(fx.max(abs(e0), abs(e1)), (1, 2, 4, 8, 16), fx.max)
-    rcode = ceil_exp(
-        div_rn(
-            fx.max(amax, fx.Float32(1e-4)),
-            fx.Float32(FP8_MAX),
-            fx.Float32(1.0 / FP8_MAX),
-        )
-    )
-    inv = mx_mul(rcode)
-    q0 = clamp_fp8(e0 * inv)
-    q1 = clamp_fp8(e1 * inv)
-    n0 = xshfl(q0, 1)
-    n1 = xshfl(q1, 1)
-    word = fp8_pack4(q0, q1, n0, n1)
-    rope_word = (
-        fx.Vector.from_elements([e0, e1], fx.Float32)
-        .to(fx.BFloat16)
-        .bitcast(fx.Int32)[0]
-    )
-    blk = a["swa_block"]
-    sblock = slot // blk
-    soff = slot % blk
-    base = a["swa"] + fx.Int64(sblock) * fx.Int64(a["swa_stride"])
-    rec = base + fx.Int64(soff * DATA)
-    if mine & (tt % 32 == 0) & (tt < NOPE // 2):
-        fx.ptr_store(rcode.bitcast(fx.Float32), red + 8 + tt // 32)
-    gpu.barrier()
-    if mine & (slot >= 0):
-        if tt < NOPE // 2:
-            if tt % 2 == 0:
-                gstore(rec + fx.Int64(2 * tt), word, words=1)
-        else:
-            gstore(rec + fx.Int64(NOPE + 4 * (tt - NOPE // 2)), rope_word, words=1)
-        if tt == 0:
-            sb = [fx.ptr_load(red + 8 + b).bitcast(fx.Int32) for b in range(7)]
-            w0 = sb[0] | (sb[1] << 8) | (sb[2] << 16) | (sb[3] << 24)
-            w1 = sb[4] | (sb[5] << 8) | (sb[6] << 16)
-            sc = base + fx.Int64(blk * DATA + soff * 8)
-            gstore(sc, fx.Vector.from_elements([w0, w1], fx.Int32), words=2)
+    if const_expr(c["plain"]):
+        store_plain_row(c, tt, mine, slot, kn, cs, sn)
+    else:
+        store_record(c, tt, mine, slot, kn, cs, sn)
     if const_expr(not c["tuned"]):
         publish(c, c["qrdy"], t)
 
@@ -575,6 +621,7 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "ratio": key.ratio,
         "swa_width": key.swa_width,
         "tuned": key.tuned,
+        "plain": key.kv_plain,
         "ldbf": lambda ptr, i: fx.Float32(
             fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
         ),

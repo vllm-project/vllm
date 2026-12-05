@@ -419,14 +419,16 @@ class MonoProbe:
 
         runners = (mono_decode._runner, mono_decode._draft_runner)
         merged = [len(r._captured_blocks) for r in runners]  # type: ignore[attr-defined]
-        return {**self._merge_ab, "merged": merged}
+        return {**self._merge_ab, "merged": merged, "forked": sum(_forked)}
 
 
 _draft_out: dict = {}
+_forked: list[bool] = []
 
 
 def _patch_merge_ab() -> None:
     from vllm.config import CUDAGraphMode
+    from vllm.models.deepseek_v41.amd import index_select
     from vllm.models.deepseek_v41.amd import mono_decode as md
     from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
@@ -439,6 +441,7 @@ def _patch_merge_ab() -> None:
         md._select,
     )
     capture, run_model = CudaGraphManager.capture, DFlashSpeculator._run_model
+    side_streams = index_select._side_streams
 
     def merges_unless_off(self, tokens):
         return not off[0] and merges(self, tokens)
@@ -447,14 +450,19 @@ def _patch_merge_ab() -> None:
         unlinked = self.next_layer is None and runner.merges(rows)
         return unlinked or defers(self, layer, runner, rows)
 
-    def reproducible_select(layer, positions, normed, qr):
+    def serial_unless_on(attn):
+        streams = None if off[0] else side_streams(attn)
+        _forked.append(streams is not None)
+        return streams
+
+    def reproducible_select(layer, positions, normed, qr, qx=None):
         proj = layer.attn.indexer.weights_proj
         w = proj.weight
         proj.forward = lambda x: (
             (x.float().unsqueeze(1) * w.float()).sum(-1).to(x.dtype),
             None,
         )
-        select(layer, positions, normed, qr)
+        select(layer, positions, normed, qr, qx)
         del proj.forward
         topk = layer.attn.topk_indices_buffer[: normed.shape[0]]
         big = torch.iinfo(topk.dtype).max
@@ -479,6 +487,7 @@ def _patch_merge_ab() -> None:
     DSV41MonoLayer.merges = merges_unless_off  # type: ignore[method-assign]
     md.MonoDecodeLayer._defers = defers_or_flushes  # type: ignore[method-assign]
     md._select = reproducible_select
+    index_select._side_streams = serial_unless_on
     CudaGraphManager.capture = capture_twice  # type: ignore[method-assign]
     DFlashSpeculator._run_model = keep_draft_out  # type: ignore[method-assign]
 
@@ -495,6 +504,7 @@ def _decode(
     prompts,
     path: str,
     arch: str,
+    kv: str = "auto",
     graph_sizes: list[int] | None = None,
 ):
     """`_decodes(tp, arch)` greedy decodes of `prompts` on one engine with the
@@ -510,6 +520,8 @@ def _decode(
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    # fp8_e4m3 KV rows go through aiter's sparse MLA on vLLM's path
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     # CDNA4 has the MXFP4 indexer cache with 128-token blocks. gfx942 keeps
     # vLLM's FP8 indexer, which needs 64-token blocks.
     indexer: dict = dict(block_size=64)
@@ -529,6 +541,7 @@ def _decode(
         worker_extension_cls=f"{__name__}.MonoProbe",
         moe_backend="aiter",
         monokernel=mono,
+        kv_cache_dtype=kv,
         language_model_only=True,
         tokenizer_mode="deepseek_v41",
         **indexer,
@@ -574,7 +587,9 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
+def _merged_matches_two_launches(
+    vllm_runner, monkeypatch, tp: int = 8, kv: str = "auto"
+) -> None:
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -588,6 +603,8 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
     # The workers must import this module with MERGE_AB set: forked ones keep
     # the pytest process's import, made without it, and skip the patches.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # fp8_e4m3 KV rows go through aiter's sparse MLA on vLLM's path
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     g = torch.Generator().manual_seed(0)
     # one request, then (TP4 only, which also merges the two-request widths)
     # two at once: 7 then 14 target rows, 6 then 12 draft rows
@@ -615,6 +632,7 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
         max_num_batched_tokens=8192,
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 << 30,
+        kv_cache_dtype=kv,
         speculative_config={"method": "dspark", "num_speculative_tokens": 6},
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
@@ -636,6 +654,7 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
     widths = 2 if tp == 4 else 1
     for a, r in zip(one, ranks):
         assert r["merged"] == [34 * widths, 2 * widths], r["merged"]
+        assert r["forked"], "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
         if tp == 4:
             # the two-request steps replayed too
@@ -650,14 +669,17 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
         (8, 8), (8, 28), (8, 42), (8, 48), (8, 96),
     ],
 )  # fmt: skip
+@pytest.mark.parametrize("kv", ["auto", "fp8_e4m3"])
 def test_mono_decode_matches_the_model(
-    vllm_runner, monkeypatch, tmp_path, tp, rows, requantized=False
+    vllm_runner, monkeypatch, tmp_path, tp, rows, kv, requantized=False
 ):
     arch = _arch()
     if not arch:
         pytest.skip("the mono kernels target CDNA4 and gfx942")
     if (tp, rows) not in CASES[arch]:
         pytest.skip(f"not a case of {arch}")
+    if kv == "fp8_e4m3" and arch != "cdna4":
+        pytest.skip("per-tensor fp8 KV needs gfx950")
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
@@ -677,10 +699,10 @@ def test_mono_decode_matches_the_model(
 
     decodes = _decodes(tp, arch)
     on, probe_on = _decode(
-        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/on", arch
+        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/on", arch, kv
     )
     off, probe_off = _decode(
-        vllm_runner, monkeypatch, tp, False, prompts, f"{tmp_path}/off", arch
+        vllm_runner, monkeypatch, tp, False, prompts, f"{tmp_path}/off", arch, kv
     )
 
     # both layer kinds took the mono path on every rank, at every decode step,
@@ -789,7 +811,7 @@ def test_mono_decode_matches_the_model(
     # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
     # (`mono_decode.MERGE_WIDTHS`).
     if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
-        _merged_matches_two_launches(vllm_runner, monkeypatch, tp)
+        _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv)
 
 
 def test_mono_decode_matches_the_model_fp8_per_channel(
@@ -804,7 +826,9 @@ def test_mono_decode_matches_the_model_fp8_per_channel(
         pytest.skip("online quantization is supported on CDNA3 only")
     quant = {"linear": "fp8_per_channel"}
     runner = functools.partial(vllm_runner, quantization_config=quant)
-    test_mono_decode_matches_the_model(runner, monkeypatch, tmp_path, 4, 8, True)
+    test_mono_decode_matches_the_model(
+        runner, monkeypatch, tmp_path, 4, 8, "auto", True
+    )
 
 
 # The largest difference of the chosen token's log-probability between the
@@ -849,7 +873,14 @@ def test_largestep_in_padded_cuda_graphs(
         vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/eager", "gfx942"
     )
     (graphs,), probe = _decode(
-        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/g", "gfx942", [graph]
+        vllm_runner,
+        monkeypatch,
+        tp,
+        True,
+        prompts,
+        f"{tmp_path}/g",
+        "gfx942",
+        graph_sizes=[graph],
     )
     for rank in probe:
         captured = [n for n in rank["large_captured"].values() if n is not None]

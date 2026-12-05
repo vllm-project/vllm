@@ -34,6 +34,7 @@ from .layer import (
     K2_POINTS,
     MAX_TOKENS,
     MonoBuild,
+    _layout,
     build_mono_ffn,
     build_mono_k1,
     build_mono_k2,
@@ -51,6 +52,26 @@ logger = init_logger(__name__)
 _LOG2E = 1.4426950408889634
 HC = 4
 MAX_ARG_BLOCKS = 1024
+
+# FP4 groups (32 intermediate columns) an ug task takes, by TP size and step
+# rows, for the target's runner: 2 groups halve the tasks (fewer, longer ones),
+# 1 doubles them, which ends the CTAs' ug closer together where an expert's
+# slice on a rank is narrow (TP8: 288 columns, 9 groups). The outputs are the
+# same to the bit either way (a group's columns are independent). Rows not
+# listed take UG_GROUPS_DEFAULT. TP2's tuned builds need 2 (`MonoBuild.tuned`).
+UG_GROUPS_DEFAULT = 2
+UG_GROUPS_AT: dict[int, dict[int, int]] = {
+    # measured on the tuned builds (TP8: 288 columns a rank, 9 FP4 groups): 12
+    # rows -2.2 us a layer with 1 group, 18 rows and up +1.4 .. +5.5
+    8: {12: 1},
+}
+
+
+def ug_groups_at(tp: int, rows: int) -> int:
+    """The target runner's FP4 groups an ug task at step width `rows`."""
+    if GFX942:  # gfx942 keeps the fixed 2 groups
+        return UG_GROUPS_DEFAULT
+    return UG_GROUPS_AT.get(tp, {}).get(rows, UG_GROUPS_DEFAULT)
 
 
 def _ensure_writable_flydsl_cache() -> None:
@@ -199,10 +220,11 @@ class DSV41MonoLayer:
         timeline: bool = False,
         experts: int = EXPERTS,
         topk: int = TOPK,
-        ug_groups: int = 2,
+        ug_groups: int | None = None,
         swa_width: int = WINDOW,
         generic: bool = False,
         merge_widths: tuple[int, ...] = (),
+        kv_plain: bool = False,
     ):
         _ensure_writable_flydsl_cache()
         from .common.peer_memory import PeerBuffer
@@ -220,12 +242,18 @@ class DSV41MonoLayer:
         self.tl3 = torch.zeros(BLOCKS, K2_POINTS, dtype=torch.int64, device=device)
         # the layers it runs: the target's (384 experts, top-6, 128-wide causal SWA
         # rows) or the DSpark draft's, which has a runner of its own
+        # ``ug_groups``: fixed for every width (the draft's runner, tests), or
+        # None for the table by width (``ug_groups_at``)
         self.experts, self.topk, self.ug_groups = experts, topk, ug_groups
         self.swa_width = swa_width
         self.generic = generic  # every build generic (``MonoBuild.generic``)
+        # the KV caches' layout: per-tensor fp8_e4m3 rows (512 B) or fp8_ds_mla
+        # records (584 B), the same for every layer a runner runs
+        self.kv_plain = kv_plain
+        self.kv_row = 512 if kv_plain else 584
         self.d = Dims(tp)
         dev = self.device = torch.device(device)
-        self._scratch: dict[tuple[int, bool, bool], torch.Tensor] = {}
+        self._scratch: dict[tuple[int, bool, bool, int], torch.Tensor] = {}
         # [epoch, -, -, -, a mark per CTA, the MoE's counters]
         self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=dev)
         self.q = torch.zeros(
@@ -265,6 +293,7 @@ class DSV41MonoLayer:
             .item()
         )
         self._kernels: dict = {}
+        self._qx_views: dict = {}
         self._builds: dict[tuple[int, int], MonoBuild] = {}
 
     def _k1_set(self, dev=None) -> dict:
@@ -273,6 +302,12 @@ class DSV41MonoLayer:
         if dev is None:
             return {n: getattr(self, n) for n in names}
         return {n: torch.zeros_like(getattr(self, n)) for n in names}
+
+    def ug_of(self, tokens: int) -> int:
+        """The FP4 groups an ug task of step width `tokens`."""
+        if self.ug_groups is not None:
+            return self.ug_groups
+        return ug_groups_at(self.tp, tokens)
 
     def merged_kernel(self, key: MonoBuild, nkey: MonoBuild):
         k = ("k2k1", key, nkey)
@@ -319,13 +354,19 @@ class DSV41MonoLayer:
             _run_compiled(pend["k2"], *pend["args"], torch.cuda.current_stream())
 
     def scratch(
-        self, tokens: int, tuned: bool = False, front: bool = False
+        self,
+        tokens: int,
+        tuned: bool = False,
+        front: bool = False,
+        ug_groups: int | None = None,
     ) -> torch.Tensor:
         """Step width `tokens`'s scratch: a width's layout has memory of its own
         (`layer.scratch_layout`), and so has a tuned build's. Allocated at the
         width's first step, which is eager: vLLM runs every graph's batch
-        eagerly before capturing it."""
-        key = (tokens, tuned, front)
+        eagerly before capturing it. `ug_groups`: the build's FP4 groups an ug
+        task (its layout's; default the width's)."""
+        ug = self.ug_of(tokens) if ug_groups is None else ug_groups
+        key = (tokens, tuned, front, ug)
         buf = self._scratch.get(key)
         if buf is None:
             if torch.cuda.is_current_stream_capturing():
@@ -335,13 +376,32 @@ class DSV41MonoLayer:
                 )
             buf = torch.zeros(
                 scratch_bytes(
-                    tokens, self.tp, self.experts, self.topk, self.ug_groups, *key[1:]
+                    tokens, self.tp, self.experts, self.topk, ug, tuned, front
                 ),
                 dtype=torch.uint8,
                 device=self.device,
             )
             self._scratch[key] = buf
         return buf
+
+    def index_qx(
+        self, tokens: int, b: MonoBuild, scratch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """An index source's MXFP8 qr, as K1 quantized it for its own wq_b: e4m3
+        data [tokens, Q_RANK] and its E8M0 scale bytes [tokens, Q_RANK / 32],
+        views of the scratch (K1 of an index build writes the bytes, QX8B). The
+        bytes of vLLM's own quantization of qr (a test compares them)."""
+        key = (tokens, b.tuned, b.tuned_front)
+        views = self._qx_views.get(key)
+        if views is None:
+            lay = _layout(b)
+            (o8, n8), (ob, nb) = lay["qx8"], lay["qx8b"]
+            views = (
+                scratch[o8 : o8 + n8].view(torch.float8_e4m3fn).view(tokens, Q_RANK),
+                scratch[ob : ob + nb].view(tokens, Q_RANK // 32),
+            )
+            self._qx_views[key] = views
+        return views
 
     def first_pre_mix(self, tokens: int) -> torch.Tensor:
         return self._first_pre[:tokens]
@@ -359,9 +419,10 @@ class DSV41MonoLayer:
                 ratio,
                 experts=self.experts,
                 topk=self.topk,
-                ug_groups=self.ug_groups,
+                ug_groups=self.ug_of(tokens),
                 swa_width=self.swa_width,
                 generic=self.generic,
+                kv_plain=self.kv_plain,
             )
         return self._builds[key]
 
@@ -377,9 +438,10 @@ class DSV41MonoLayer:
                 index=index,
                 experts=self.experts,
                 topk=self.topk,
-                ug_groups=self.ug_groups,
+                ug_groups=self.ug_of(tokens),
                 swa_width=self.swa_width,
                 generic=self.generic,
+                kv_plain=self.kv_plain,
             )
             # On gfx942, keylist.launch writes an index source's keys between
             # vLLM's indexer and K2 (forward), so its K2 is the one without
@@ -400,6 +462,7 @@ class DSV41MonoLayer:
                     experts=experts,
                     topk=topk,
                     generic=self.generic,
+                    ffn_only=True,
                 )
             )
         return self._kernels[key]
@@ -438,7 +501,7 @@ class DSV41MonoLayer:
         pre_mix: torch.Tensor,  # [M, 4] f32
         positions: torch.Tensor,  # [M] int64
         slot_mapping: torch.Tensor,  # [M] int64
-        swa_cache: torch.Tensor,  # [blocks, block, 584] uint8
+        swa_cache: torch.Tensor,  # [blocks, block, 584 | 512] uint8
         swa_indices: torch.Tensor,  # [>= M, 1, 128] int32
         swa_lens: torch.Tensor,  # [>= M] int32
         token_to_req: torch.Tensor,  # [>= M] int32
@@ -447,13 +510,13 @@ class DSV41MonoLayer:
         comp_block_table: torch.Tensor | None = None,
         outs: tuple | None = None,
         fold: bool = True,
-        select: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        select: Callable[..., None] | None = None,
         defer: bool = False,
     ):
         """-> (out, residual, post_mix, res_mix, pre_mix): the layer's outputs
-        (`outs`: buffers to write them into). `select(normed, qr)`: an index
+        (`outs`: buffers to write them into). `select(normed, qr, qx)`: an index
         source's top-k selection into `topk_indices`, run between the
-        kernels on K1's normed input and qr."""
+        kernels on K1's normed input and qr (`qx`: its MXFP8 form, `index_qx`)."""
         M = x.shape[0]
         assert self.supports(M), M
         a = w.attn
@@ -478,13 +541,14 @@ class DSV41MonoLayer:
         assert (
             swa_indices.stride(0) == self.swa_width and swa_cache.dtype == torch.uint8
         )
-        assert swa_cache.shape[-1] == 584 and swa_cache.stride(1) == 584
+        row = self.kv_row
+        assert swa_cache.shape[-1] == row and swa_cache.stride(1) == row
         swa_block = swa_cache.shape[1]
         if ratio:
             assert topk_indices is not None and comp_cache is not None
             assert comp_block_table is not None
             assert topk_indices.dtype == torch.int32 and topk_indices.stride(0) == 512
-            assert comp_cache.dtype == torch.uint8 and comp_cache.stride(1) == 584
+            assert comp_cache.dtype == torch.uint8 and comp_cache.stride(1) == row
             assert comp_block_table.dtype == torch.int32
             comp, comp_stride, comp_block = (
                 comp_cache,
@@ -572,7 +636,11 @@ class DSV41MonoLayer:
                 st,
             )
         if select is not None:
-            select(kb["normed"][:M], kb["qr"][:M])
+            select(
+                kb["normed"][:M],
+                kb["qr"][:M],
+                None if GFX942 else self.index_qx(M, b, scratch),
+            )
             if GFX942:
                 # K1 of an index source writes no keys. The gfx942 K2 has no
                 # key-table build, so the keys of the top-k that select just
@@ -706,7 +774,7 @@ class DSV41MonoLayer:
             w.sw2.data_ptr(),
             w.sw2_s.data_ptr(),
             out.data_ptr(),
-            self.scratch(M).data_ptr(),
+            self.scratch(M, ug_groups=2).data_ptr(),
             self.peer.local,
             self.peer.addresses.data_ptr(),
             self.rank,

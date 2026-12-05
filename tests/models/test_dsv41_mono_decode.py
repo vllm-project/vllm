@@ -207,7 +207,7 @@ def test_index_source_selects_between_the_kernels(run):
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="needs a GPU")
 def test_index_source_compressor_writes_its_main_cache_rows():
-    calls = []
+    calls: list = []
     rotary, indexer_rotary = object(), object()
 
     class Compressor:
@@ -215,7 +215,7 @@ def test_index_source_compressor_writes_its_main_cache_rows():
             weight=torch.randn(4, 16, dtype=torch.bfloat16, device="cuda")
         )
 
-        def __call__(self, kv_score, positions, *args):
+        def __call__(self, kv_score, positions, *args, **kwargs):
             calls.append(("compress", kv_score.dtype, args))
             return "latent"
 
@@ -246,6 +246,161 @@ def test_index_source_compressor_writes_its_main_cache_rows():
         ("produce_k", "latent", indexer_rotary),
         ("indexer_op",),
     ]
+
+
+needs_gpu = pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs a GPU"
+)
+
+
+class _Fork:
+    """Stands in for `execute_in_parallel`: runs the default function, then the
+    side ones, and records how the fork was asked for."""
+
+    def __init__(self):
+        self.forks = []
+
+    def __call__(self, default_fn, aux_fns, start, done, streams, **kwargs):
+        self.forks.append((len(aux_fns), streams, kwargs.get("enable", False)))
+        return default_fn(), [fn() for fn in aux_fns]
+
+
+def _index_layer(calls, *, source):
+    """An index layer's attention for `select`; `calls` records its launches."""
+    indexer = SimpleNamespace(
+        weights_proj=lambda x: (calls.append("weights_proj"), ("weights", None))[1],
+        forward_q=lambda qr, scale, w, pos, rope: (
+            calls.append("forward_q"),
+            ("q", "q_scale", w),
+        )[1],
+        _produce_k=lambda latent, pos, rope: calls.append(("produce_k", rope)),
+        indexer_op=lambda *args: calls.append(("indexer_op", args[1])),
+    )
+
+    class Compressor:
+        fused_wkv_wgate = SimpleNamespace(
+            weight=torch.zeros(4, 16, dtype=torch.bfloat16, device="cuda")
+        )
+
+        def __call__(self, kv_score, positions, rope, **kwargs):
+            calls.append(("compress", rope, kwargs))
+            return "latent"
+
+    attn = SimpleNamespace(
+        compressor=Compressor() if source else None,
+        indexer=indexer,
+        rotary_emb="rope",
+        indexer_rotary_emb="indexer_rope",
+        aux_stream_list=["s0", "s1", "s2"],
+        ln_events=["e0", "e1", "e2", "e3"],
+    )
+    return SimpleNamespace(attn=attn)
+
+
+@pytest.fixture
+def select(monkeypatch):
+    """`index_select.select` of a layer, with side streams or without; the
+    forks it asks for."""
+    from vllm.models.deepseek_v41.amd import index_select
+
+    def go(layer, side_streams):
+        fork = _Fork()
+        monkeypatch.setattr(index_select, "execute_in_parallel", fork)
+        monkeypatch.setattr(
+            index_select,
+            "_side_streams",
+            lambda attn: attn.aux_stream_list if side_streams else None,
+        )
+        normed = torch.zeros(6, 16, dtype=torch.bfloat16, device="cuda")
+        index_select.select(layer, torch.arange(6), normed, normed)
+        return fork.forks
+
+    return go
+
+
+@needs_gpu
+def test_index_source_runs_its_chains_in_order_without_side_streams(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=True), False) == [(1, None, False)]
+    assert calls == [
+        ("compress", "rope", {}),
+        ("produce_k", "indexer_rope"),
+        "weights_proj",
+        "forward_q",
+        ("indexer_op", ("q", "q_scale")),
+    ]
+
+
+@needs_gpu
+def test_index_source_forks_its_query_chain(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=True), True) == [(1, ["s0"], True)]
+    assert calls[-1] == ("indexer_op", ("q", "q_scale"))
+
+
+@needs_gpu
+def test_index_consumer_has_one_chain(select):
+    calls: list = []
+    assert select(_index_layer(calls, source=False), True) == []
+    assert calls == ["weights_proj", "forward_q", ("indexer_op", ("q", "q_scale"))]
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("tuned", [False, True])
+@pytest.mark.parametrize("rows", [6, 24, 48])
+def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
+    """K1's QX8B region (an index source's E8M0 qr scale bytes) is placed after
+    every other region, so no region moves where it is not used, and it is
+    disjoint from them."""
+    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+
+    layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
+    off, nbytes = layout["qx8b"]
+    assert nbytes == rows * 1280 // 32
+    others = [(o, o + n) for k, (o, n) in layout.items() if k != "qx8b"]
+    assert off >= max(end for _, end in others)
+
+
+@pytest.mark.parametrize("takes", [True, False])
+def test_index_select_gives_the_indexer_k1s_mxfp8_qr(takes):
+    """K1's MXFP8 qr (data, scale bytes) is the indexer wq_b's input when that
+    projection reads a pre-quantized activation; else it gets the bf16 qr."""
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp8Dynamic,
+    )
+    from vllm.models.deepseek_v41.amd import index_select
+
+    seen: list = []
+
+    def forward_q(qr, scale, w, pos, rope):
+        seen.append(qr)
+        return ("q", "q_scale", w)
+
+    indexer = SimpleNamespace(
+        _mono_takes_mxfp8_qr=takes,  # as `_takes_mxfp8_qr` caches it
+        weights_proj=lambda x: ("weights", None),
+        forward_q=forward_q,
+        indexer_op=lambda *args: None,
+    )
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(
+            compressor=None, indexer=indexer, indexer_rotary_emb="rope"
+        )
+    )
+    normed = torch.zeros(6, 16, dtype=torch.bfloat16)
+    qr = torch.zeros(6, 1280, dtype=torch.bfloat16)
+    data = torch.zeros(6, 1280, dtype=torch.float8_e4m3fn)
+    scale = torch.zeros(6, 40, dtype=torch.uint8)
+    index_select.select(layer, torch.arange(6), normed, qr, (data, scale))
+    (got,) = seen
+    if not takes:
+        assert got is qr
+        return
+    assert isinstance(got, QuantizedActivation)
+    assert got.data is data and got.scale is scale
+    assert got.quant_key == kMxfp8Dynamic
+    assert got.orig_dtype == torch.bfloat16 and got.orig_shape == qr.shape
 
 
 def test_padded_decode_step_runs_mono(run):
@@ -394,7 +549,7 @@ def _target_model(monkeypatch, events, **attrs):
         **attrs,
     )
     cls = model_mod.DeepseekV4Model
-    model._run_layers = lambda *args: cls._run_layers(model, *args)
+    model._run_layers = lambda *args, **kwargs: cls._run_layers(model, *args, **kwargs)
     return cls, model, torch.zeros(M, 8)
 
 
@@ -419,6 +574,7 @@ def _draft_forward(monkeypatch, run, events):
     model = SimpleNamespace(
         layers=layers,
         use_sequence_parallel=False,
+        fused_glue=False,
         hc_mult=4,
         _mono_linked=True,
     )
@@ -545,6 +701,8 @@ def _indexer():
         (_decoder_layer(compressor=object()), "ffn"),
         (_decoder_layer(indexer=object()), "ffn"),
         (_decoder_layer(kv_cache_dtype="auto"), "ffn"),
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3", _plain_fp8_kv=True), "whole"),
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3"), "ffn"),
         (_decoder_layer(layer_id=40), None),
     ],
     ids=[
@@ -556,6 +714,8 @@ def _indexer():
         "compressor-only",
         "other-indexer",
         "kv",
+        "plain-fp8-kv",
+        "fp8-kv-without-plain-scales",
         "draft",
     ],
 )
@@ -575,6 +735,75 @@ def test_decode_step_runs_ffn_launch(run, mode):
     assert out == ("ffn outputs",) and len(calls) == 1
     assert calls[0][0][1].shape == (M, 5120)  # wo_b's unreduced output
     assert calls[0][1] == {"topk": TARGET_ROUTING[1]}
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("draft", [False, True])
+def test_merge_widths_cover_every_step_width(tp, draft):
+    """K2 of a layer and K1 of the next run as one launch at every step width
+    of 1..8 requests (6 rows a request, 5 for the draft's layers), and at the
+    one and two request widths of 6 drafts (7 and 14 rows, 6 and 12 for the
+    draft's layers)."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+    from vllm.models.deepseek_v41.amd.mono.layer import SLICES
+
+    step = 5 if draft else 6
+    widths = md.MERGE_WIDTHS[(tp, draft)]
+    six = step + 1
+    assert widths == tuple(sorted({*range(step, md.MAX_ROWS + 1, step), six, 2 * six}))
+    assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_ug_groups_are_one_or_two(tp):
+    from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at
+
+    groups = {ug_groups_at(tp, rows) for rows in range(1, md.MAX_ROWS + 1)}
+    assert groups <= {1, 2}
+    if tp == 2:  # the tuned ratio-2 builds are built for 2 groups
+        assert groups == {2}
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("rows", [6, 12, 24, 48])
+def test_down_y_units_and_lds_budget(monkeypatch, tp, rows):
+    """The MoE down stage by queue units (`moe.run_down_y`): its units tile the
+    hidden rows, its regions exist only with the flag, and its LDS fits."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import WAVES
+    from vllm.models.deepseek_v41.amd.mono.stages import moe
+    from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
+        MoeBuild,
+        route_shape,
+    )
+
+    d = Dims(tp)
+    tasks, blocks = moe.down_y_wave_tasks(d), moe.down_y_unit_blocks(d)
+    assert tasks % 2 == 0 and tasks // 2 <= moe.DOWN_R_MAX
+    assert blocks * WAVES * tasks == moe.DOWN_TASKS
+    key = MoeBuild(tokens=rows, tp=tp)
+    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "0")
+    assert not any(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
+    monkeypatch.setenv("DSV41_MONO_DOWN_Y", "1")
+    assert all(n in moe.scratch_layout(key) for n in ("dy", "sdo", "dnq"))
+    rs = route_shape(key)
+    assert moe.shared_down_units(rs) * moe.shared_down_tasks(rs) == moe.DOWN_TASKS
+    assert moe.stage_lds(rows, rs)["words"]["all"] * 4 <= 160 * 1024
+    # `load_mid_rows` polls code position p = group % 4 * steps + group // 4
+    steps, groups = d.inter // 128, d.inter // 32
+    assert {p % steps * 4 + p // steps for p in range(groups)} == set(range(groups))
+
+
+def test_record_view_covers_both_kv_layouts():
+    """The kernels index a cache as bytes: fp8_ds_mla records, or the rows of a
+    per-tensor fp8_e4m3 cache, in place."""
+    plain = torch.zeros(3, 32, md.PLAIN_ROW, dtype=torch.float8_e4m3fn)
+    view = md._record_view(plain, 32, md.PLAIN_ROW)
+    assert view.dtype == torch.uint8 and view.shape == plain.shape
+    assert view.data_ptr() == plain.data_ptr() and view.stride() == plain.stride()
+    records = torch.zeros(3, 32 * md.RECORD, dtype=torch.uint8)
+    assert md._record_view(records, 32).shape == (3, 32, md.RECORD)
 
 
 def test_ffn_layer_never_runs_whole(run):
@@ -641,6 +870,7 @@ def _deployment(monkeypatch, cdna=4, cus=256, tp=2, target=None):
     # create records --monokernel for the gfx942 helper ops. The test puts the
     # recorded value back afterwards, so that no later test sees this one's.
     monkeypatch.setattr(ops, "_monokernel", ops._monokernel)
+    monkeypatch.setattr(md, "_kv_plain", md._kv_plain)
     name = "vllm.models.deepseek_v41.amd.mono.runner"
     runner = ModuleType(name)
     runner.BLOCKS = 256  # type: ignore[attr-defined]
@@ -962,7 +1192,7 @@ def test_gfx942_indexer_runs_vllm_op_off_decode_steps(monkeypatch, case, gfx942_
         si, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata)
     )
     monkeypatch.setattr(si, "enabled", lambda: case != "without the flag")
-    calls = []
+    calls: list = []
 
     def vllm_op(*args, **kwargs):
         calls.append(("vllm", args, kwargs))
@@ -1172,7 +1402,7 @@ def test_dspark_speculator_asks_the_draft_model_first():
     buffers, so the loop would fail here."""
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-    calls = []
+    calls: list = []
 
     def sample_sequential(s, n, h):
         calls.append((s, n, h))
@@ -1261,3 +1491,79 @@ def test_dspark_draft_model_samples_with_fused_markov(
         ops.record_monokernel(_config(monokernel=False))
     assert got is taken
     assert launches == ([fused_markov.NUM_WARPS] * n_spec + [None] if taken else [])
+
+
+_TRACE = "trace replay, sampling masks or fp64 Gumbel noise"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({}, None),
+        ({"enable_batch_sharded_sampling": True}, "batch-sharded sampling"),
+        ({"enable_trace_replay": True}, _TRACE),
+        ({"return_sampling_mask": True}, _TRACE),
+        ({"use_fp64_gumbel": True}, _TRACE),
+        ({"compute_nans": True}, "NaN counting in logits"),
+        ({"fly_window_size": 4}, "adaptive verification or fly rejection"),
+        ({"rejection_sample_method": "fly"}, "adaptive verification or fly rejection"),
+    ],
+)
+def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
+    monkeypatch, change, reason
+):
+    """The gfx950 fused LM head serves no step of an engine whose sampler does
+    work the head does not do (it skips `Sampler.__call__` on the steps it
+    serves), nor of a batch-sharded one (the runner then samples itself)."""
+    import vllm.envs as envs
+    import vllm.platforms as platforms
+    from vllm.models.deepseek_v41.amd import model_state as ms
+
+    monkeypatch.setattr(ms, "step_glue_on", lambda: True)
+    monkeypatch.setattr(ms, "item_enabled", lambda item: True)
+    monkeypatch.delenv("VLLM_DSV41_MONO_STEP_GLUE", raising=False)
+    monkeypatch.setattr(
+        platforms,
+        "current_platform",
+        SimpleNamespace(is_rocm=lambda: True),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        envs,
+        "VLLM_COMPUTE_NANS_IN_LOGITS",
+        change.get("compute_nans", False),
+        raising=False,
+    )
+    state = object.__new__(ms.DeepseekV41RocmModelState)
+    state.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_batch_sharded_sampling=change.get(
+                "enable_batch_sharded_sampling", None
+            ),
+        ),
+        model_config=SimpleNamespace(
+            enable_trace_replay=change.get("enable_trace_replay", False),
+            return_sampling_mask=change.get("return_sampling_mask", False),
+            use_fp64_gumbel=change.get("use_fp64_gumbel", False),
+        ),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=False,
+            rejection_sample_method=change.get("rejection_sample_method", "synthetic"),
+            fly_window_size=change.get("fly_window_size"),
+        ),
+        watermark_config=None,
+    )
+    state.model = SimpleNamespace(
+        compute_logits_local=None,
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    got = state._mono_head_unsupported()
+    if reason is None:
+        assert got is None, got
+    else:
+        assert got is not None and got.startswith(reason), got
