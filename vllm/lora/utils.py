@@ -404,6 +404,64 @@ def get_adapter_absolute_path(lora_path: str) -> str:
     return local_snapshot_path
 
 
+SHARED_MOE_LORA_EXPERT_TARGETS = (
+    "experts.w1",
+    "experts.w2",
+    "experts.w3",
+)
+
+
+def has_dynamic_expert_target(target_modules: list[str] | None) -> bool:
+    return any(
+        target.startswith("experts.") or ".experts." in target
+        for target in target_modules or ()
+    )
+
+
+def uses_dynamic_expert_mapping(
+    is_3d_moe_weight: bool,
+    force_2d_moe: bool = False,
+    enable_moe_shared_loras: bool = False,
+) -> bool:
+    return not enable_moe_shared_loras and (force_2d_moe or not is_3d_moe_weight)
+
+
+def is_moe_lora_target(
+    module_name: str,
+    target_modules: list[str] | None,
+    packed_modules_mapping: dict[str, list[str]] | None,
+    *,
+    enable_moe_shared_loras: bool = False,
+    force_2d_moe: bool = False,
+    is_3d_moe_weight: bool = False,
+) -> bool:
+    """Return whether a MoE module is in the deployment-time LoRA targets.
+
+    This is the single target-selection rule used by both the LoRA manager and
+    the fused-MoE factory. The factory sees the model's raw packed mapping,
+    while the manager sees the processed mapping, so both callers pass their
+    own mapping and let this function apply the shared and dynamic expert
+    rules.
+    """
+    effective_mapping = packed_modules_mapping
+    if enable_moe_shared_loras:
+        effective_mapping = dict(effective_mapping or {})
+        effective_mapping["experts"] = list(SHARED_MOE_LORA_EXPERT_TARGETS)
+
+    if is_in_target_modules(module_name, target_modules, effective_mapping):
+        return True
+    if enable_moe_shared_loras:
+        return False
+    return (
+        module_name.rsplit(".", 1)[-1] == "experts"
+        and has_dynamic_expert_target(target_modules)
+        and uses_dynamic_expert_mapping(
+            is_3d_moe_weight,
+            force_2d_moe,
+        )
+    )
+
+
 def process_packed_modules_mapping(
     model: nn.Module,
     force_2d_moe: bool = False,
@@ -425,12 +483,10 @@ def process_packed_modules_mapping(
             # expert-projection (experts.w1/w2/w3) rather than a per-expert
             # tensor list, so the packed mapping references the three stack
             # names directly (drives expected_lora_modules and the packing).
-            packed_modules_mapping["experts"] = [
-                "experts.w1",
-                "experts.w2",
-                "experts.w3",
-            ]
-        elif (not model.is_3d_moe_weight) or force_2d_moe:
+            packed_modules_mapping["experts"] = list(SHARED_MOE_LORA_EXPERT_TARGETS)
+        elif uses_dynamic_expert_mapping(
+            model.is_3d_moe_weight, force_2d_moe, enable_moe_shared_loras
+        ):
             # Non-gated MoE yields two entries per expert (no w3); the
             # manager pads them to triplets before packing.
             packed_modules_mapping["experts"] = [

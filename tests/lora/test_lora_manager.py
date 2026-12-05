@@ -1413,3 +1413,48 @@ def test_target_modules_match_packed_runtime_modules(
         ],
         vllm_config=default_vllm_config,
     )
+
+
+@pytest.mark.skip_global_cleanup
+def test_manager_uses_shared_moe_target_rule(monkeypatch):
+    calls = []
+
+    def fake_rule(*args, **kwargs):
+        calls.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(
+        "vllm.lora.model_manager.is_moe_lora_target",
+        fake_rule,
+    )
+    manager = LoRAModelManager.__new__(LoRAModelManager)
+    manager.lora_config = LoRAConfig(
+        max_lora_rank=8,
+        target_modules=["experts.0.gate_proj"],
+    )
+    manager._is_moe = True
+    manager._enable_moe_shared_loras = False
+    manager._enable_mixed_moe_lora_format = False
+
+    class _MoEModel(nn.Module):
+        is_3d_moe_weight = True
+
+    manager.model = _MoEModel()
+    manager.packed_modules_mapping = {"experts": ["experts.0.gate_proj"]}
+    module_name = "model.layers.0.mlp.experts"
+
+    assert manager._match_target_modules(module_name)
+    assert calls == [
+        (
+            (
+                module_name,
+                ["experts.0.gate_proj"],
+                {"experts": ["experts.0.gate_proj"]},
+            ),
+            {
+                "enable_moe_shared_loras": False,
+                "force_2d_moe": False,
+                "is_3d_moe_weight": True,
+            },
+        )
+    ]

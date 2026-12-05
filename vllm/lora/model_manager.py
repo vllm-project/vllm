@@ -34,6 +34,7 @@ from vllm.lora.utils import (
     from_layer_logits_processor,
     get_supported_lora_modules,
     is_in_target_modules,
+    is_moe_lora_target,
     is_moe_model,
     is_supported_lora_module,
     process_packed_modules_mapping,
@@ -838,10 +839,19 @@ class LoRAModelManager:
             True if the module passes the filter, False otherwise.
 
         """
-        return is_in_target_modules(
+        if not self._is_moe:
+            return is_in_target_modules(
+                module_name,
+                self.lora_config.target_modules,
+                self.packed_modules_mapping,
+            )
+        return is_moe_lora_target(
             module_name,
             self.lora_config.target_modules,
             self.packed_modules_mapping,
+            enable_moe_shared_loras=self._enable_moe_shared_loras,
+            force_2d_moe=self._enable_mixed_moe_lora_format,
+            is_3d_moe_weight=self.model.is_3d_moe_weight,
         )
 
     def _get_punica_wrapper(self, module_name: str) -> PunicaWrapperBase | None:
