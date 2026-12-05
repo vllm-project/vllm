@@ -178,6 +178,14 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         dtype="bfloat16",
         max_model_len=4096,
     ),
+    "gemma3n": VitCudagraphTestConfig(
+        model="google/gemma-3n-E2B-it",
+        modalities=["image"],
+        image_prompt=gemma3_chat_template("<image_soft_token>What is in this image?"),
+        compilation_config_overrides={"encoder_cudagraph_token_budgets": [512]},
+        dtype="bfloat16",
+        max_model_len=4096,
+    ),
     "llama4": VitCudagraphTestConfig(
         model="meta-llama/Llama-4-Scout-17B-16E-Instruct",
         modalities=["image"],
@@ -1019,7 +1027,7 @@ def test_kimi_k3_vit_cudagraph_replay_and_threshold(
         max_model_len=config.max_model_len,
         max_num_seqs=config.max_num_seqs,
         limit_mm_per_prompt={"image": 1},
-        compilation_config=compilation_config,
+        compilation_config=compilation_config or {},
         **config.vllm_runner_kwargs,
     ) as vllm_model:
         results = vllm_model.llm.collective_rpc(
@@ -1235,3 +1243,258 @@ def test_lfm3_vl_conv2d_gather_isolates_frames_and_tail_padding(dist_init):
         swapped_out = conv(padded_x, conv_indices=padded_idx)[:n_valid]
         torch.testing.assert_close(swapped_out, swapped_eager, rtol=1e-3, atol=1e-3)
         assert not torch.allclose(swapped_out, eager, rtol=1e-2, atol=1e-2)
+
+
+def _save_minimal_gemma3n_config(
+    model_dir, *, processor_size: dict[str, int] | None = None
+) -> None:
+    import json
+
+    from transformers import Gemma3nConfig
+
+    cfg = Gemma3nConfig(
+        architectures=["Gemma3nForConditionalGeneration"],
+        text_config={
+            "num_hidden_layers": 1,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "vocab_size": 256,
+            "vocab_size_per_layer_input": 256,
+            "hidden_size_per_layer_input": 16,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "num_kv_shared_layers": 0,
+            "layer_types": ["full_attention"],
+            "activation_sparsity_pattern": [0.0],
+        },
+    )
+    cfg.save_pretrained(model_dir)
+    if processor_size is not None:
+        (model_dir / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "image_processor_type": "SiglipImageProcessorFast",
+                    "size": processor_size,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def _build_gemma3n_test_model(
+    model_dir,
+    *,
+    device,
+    limit_mm_per_prompt: dict[str, int],
+    mm_processor_kwargs: dict[str, object] | None = None,
+    compilation_config: dict[str, object] | None = None,
+    max_model_len: int = 512,
+):
+    import torch
+
+    from vllm.config import set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.models.gemma3n_mm import Gemma3nForConditionalGeneration
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    engine_kwargs: dict[str, object] = {
+        "model": str(model_dir),
+        "skip_tokenizer_init": True,
+        "dtype": "bfloat16",
+        "max_model_len": max_model_len,
+        "max_num_batched_tokens": max_model_len,
+        "limit_mm_per_prompt": limit_mm_per_prompt,
+    }
+    if mm_processor_kwargs is not None:
+        engine_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
+    if compilation_config is not None:
+        engine_kwargs["compilation_config"] = compilation_config
+    vllm_config = EngineArgs(**engine_kwargs).create_engine_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(device),
+    ):
+        model = Gemma3nForConditionalGeneration(vllm_config=vllm_config).eval()
+    if not isinstance(model.embed_vision, StageMissingLayer):
+        with torch.no_grad():
+            for parameter in model.embed_vision.parameters():
+                parameter.normal_(std=0.02)
+    return vllm_config, model
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.core_model
+def test_gemma3n_encoder_cudagraph_offline(dist_init, tmp_path):
+    """Exercise Gemma3n image encoder CUDA graph capture, replay, and fallback
+    on real vLLM configs and model constructors without checkpoint downloads."""
+    import torch
+
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    torch.manual_seed(42)
+    device = torch.device("cuda:0")
+    model_dir = tmp_path / "gemma3n_tiny"
+    _save_minimal_gemma3n_config(model_dir)
+
+    vllm_config, model = _build_gemma3n_test_model(
+        model_dir,
+        device=device,
+        limit_mm_per_prompt={"image": 2, "audio": 0},
+        mm_processor_kwargs={"size": {"height": 256, "width": 256}},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [512],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+    )
+    assert model.get_encoder_cudagraph_config().capture_axes == (((256, 256),),)
+    manager = EncoderCudaGraphManager(vllm_config, device, torch.bfloat16, model)
+    assert not manager.supports_batch("audio", {"input_features_padded": None})
+    assert not manager.supports_batch("image", {"image_embeds": None})
+    assert model.get_input_modality({"input_features_padded": None}) == "audio"
+    assert model.get_encoder_cudagraph_budget_range(vllm_config) == (256, 512)
+
+    pixels = torch.randn(2, 3, 256, 256, device=device)
+    assert model.select_encoder_cudagraph_items({"pixel_values": pixels}, [])[
+        "pixel_values"
+    ].shape == (0, 3, 256, 256)
+    assert (
+        model.select_encoder_cudagraph_items({"pixel_values": pixels}, [0, 1])[
+            "pixel_values"
+        ]
+        is pixels
+    )
+    torch.testing.assert_close(
+        model.select_encoder_cudagraph_items({"pixel_values": pixels}, [1, 0])[
+            "pixel_values"
+        ],
+        pixels[[1, 0]],
+    )
+    with torch.inference_mode():
+        assert (
+            model.encoder_eager_forward({"pixel_values": pixels}).dtype
+            == torch.bfloat16
+        )
+        empty = model.encoder_eager_forward({"pixel_values": pixels[:0]})
+        assert empty.shape == (0, model.config.text_config.hidden_size)
+        assert empty.dtype == torch.bfloat16
+
+        manager.capture(torch.cuda.graph_pool_handle())
+        retained = []
+        batches = [
+            torch.randn(1, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(2, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(3, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 3, 512, 512, device=device, dtype=torch.bfloat16),
+            [
+                torch.randn(3, 256, 256, device=device, dtype=torch.bfloat16),
+                torch.randn(3, 512, 512, device=device, dtype=torch.bfloat16),
+            ],
+        ]
+        for index, batch_pixels in enumerate(batches):
+            kwargs = {"pixel_values": batch_pixels}
+            before = manager.get_cumulative_stats()
+            actual = manager.execute(kwargs)
+            after = manager.get_cumulative_stats()
+            expected = model.encoder_eager_forward(kwargs)
+            torch.testing.assert_close(
+                torch.cat(actual), expected, rtol=1e-3, atol=1e-3
+            )
+            count = len(batch_pixels)
+            assert after["graph_hits"] - before["graph_hits"] == (
+                count if index < 3 else 0
+            )
+            assert after["graph_misses"] - before["graph_misses"] == (
+                0 if index < 3 else count
+            )
+            for previous, snapshot in retained:
+                torch.testing.assert_close(previous, snapshot, rtol=0, atol=0)
+            retained.extend((out, out.clone()) for out in actual)
+
+    # Disabling image inputs via limit_mm_per_prompt constructs StageMissingLayer
+    # towers through the real model constructor and skips capture cleanly.
+    disabled_cfg, disabled_model = _build_gemma3n_test_model(
+        model_dir,
+        device=device,
+        limit_mm_per_prompt={"image": 0, "audio": 0},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [128],
+        },
+    )
+    assert isinstance(disabled_model.vision_tower, StageMissingLayer)
+    assert isinstance(disabled_model.embed_vision, StageMissingLayer)
+    disabled = EncoderCudaGraphManager(
+        disabled_cfg, device, torch.bfloat16, disabled_model
+    )
+    assert disabled.config.modalities == []
+    disabled.capture(torch.cuda.graph_pool_handle())
+    assert disabled.get_cumulative_stats()["num_budgets"] == 0
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.core_model
+def test_gemma3n_encoder_cudagraph_capture_axis_resolution(dist_init, tmp_path):
+    """Verify capture axis resolution follows scoped-over-flat kwargs,
+    image processor SizeDict, and timm fallback on real constructed models."""
+    import torch
+
+    device = torch.device("cuda:0")
+    proc_dir = tmp_path / "with_processor"
+    _save_minimal_gemma3n_config(proc_dir, processor_size={"height": 448, "width": 512})
+    bare_dir = tmp_path / "without_processor"
+    _save_minimal_gemma3n_config(bare_dir)
+
+    cases = [
+        # Scoped images_kwargs.size overrides flat size.
+        (
+            proc_dir,
+            {
+                "size": {"height": 768, "width": 768},
+                "images_kwargs": {"size": {"height": 256, "width": 256}},
+            },
+            (256, 256),
+        ),
+        # Another scope shadows flat size, falling back to preprocessor_config.json.
+        (
+            proc_dir,
+            {
+                "size": {"height": 512, "width": 512},
+                "videos_kwargs": {"size": {"height": 256, "width": 256}},
+            },
+            (448, 512),
+        ),
+        # Real SiglipImageProcessor SizeDict from preprocessor_config.json.
+        (proc_dir, None, (448, 512)),
+        # Scoped shortest_edge and flat integer size.
+        (
+            bare_dir,
+            {"images_kwargs": {"size": {"shortest_edge": 384}}},
+            (384, 384),
+        ),
+        (bare_dir, {"size": 320}, (320, 320)),
+    ]
+    for model_dir, mm_kwargs, expected in cases:
+        _, model = _build_gemma3n_test_model(
+            model_dir,
+            device=device,
+            limit_mm_per_prompt={"image": 1, "audio": 0},
+            mm_processor_kwargs=mm_kwargs,
+        )
+        assert model.get_encoder_cudagraph_config().capture_axes == ((expected,),)
+
+    # Invalid sizes without a processor file fall back to timm default input_size.
+    for invalid in (True, 0, -16):
+        _, model = _build_gemma3n_test_model(
+            bare_dir,
+            device=device,
+            limit_mm_per_prompt={"image": 1, "audio": 0},
+            mm_processor_kwargs={"size": invalid},
+        )
+        fallback = tuple(model.vision_tower.timm_model.default_cfg["input_size"][-2:])
+        assert model.get_encoder_cudagraph_config().capture_axes == ((fallback,),)
