@@ -175,6 +175,10 @@ def build_offloading_config(
             (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
             default=worker_kv_bytes_per_block,
         )
+        # Model-specific transfer geometry supersedes device-pool-derived sizes,
+        # including the non-empty pipeline-stage metadata installed by EngineCore.
+        if kv_cache_config.offload_bytes_per_block is not None:
+            worker_kv_bytes_per_block = kv_cache_config.offload_bytes_per_block
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups
