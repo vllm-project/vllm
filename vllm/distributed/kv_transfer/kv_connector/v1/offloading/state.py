@@ -298,7 +298,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
 
 @dataclass(slots=True)
 class RequestGroupState:
-    offload_keys: Sequence[OffloadKey] = ()
+    offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
     # Number of offloaded chunks hit (including GPU prefix cache)
     # when the request first started
@@ -345,11 +345,27 @@ class RequestOffloadState:
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
 
-    _key_views_initialized: bool = field(default=False, init=False, repr=False)
-
     def __post_init__(self) -> None:
+        hashes = self.req.block_hashes
+        tokens_per_hash = self.config.tokens_per_hash
+        strides = {
+            g.group_idx: g.hashes_per_chunk for g in self.config.kv_group_configs
+        }
+        self.req_context.use_hash_positions(hashes, tokens_per_hash, strides)
+        # A streaming turn can replace hashes while managers still hold earlier keys.
+        remember_positions = (
+            (self.req_context, tokens_per_hash) if self.req.resumable else None
+        )
         self.group_states = tuple(
-            RequestGroupState() for _ in self.config.kv_group_configs
+            RequestGroupState(
+                _ChunkKeys(
+                    hashes,
+                    group_idx.to_bytes(4, "big"),
+                    stride,
+                    remember_positions=remember_positions,
+                )
+            )
+            for group_idx, stride in strides.items()
         )
         params = self.req.kv_transfer_params
 
@@ -376,33 +392,6 @@ class RequestOffloadState:
                 self.req.request_id,
                 self.max_offload_tokens,
             )
-
-    def initialize_offload_keys(self) -> None:
-        if self._key_views_initialized:
-            return
-        hashes = self.req.block_hashes
-        # Previously used keys can still need a position after lookahead rehashes.
-        remember_positions = (
-            (self.req_context, self.config.tokens_per_hash)
-            if self.req.resumable and self.config.num_hash_lookahead_tokens
-            else None
-        )
-        strides = {}
-        for config, group in zip(self.config.kv_group_configs, self.group_states):
-            if group.offload_keys:
-                continue
-            stride = config.hashes_per_chunk
-            group.offload_keys = _ChunkKeys(
-                hashes,
-                config.group_idx.to_bytes(4, "big"),
-                stride,
-                remember_positions=remember_positions,
-            )
-            strides[config.group_idx] = stride
-        self.req_context.use_hash_positions(
-            hashes, self.config.tokens_per_hash, strides
-        )
-        self._key_views_initialized = True
 
     def update_block_id_groups(
         self, new_block_id_groups: tuple[list[int], ...] | None

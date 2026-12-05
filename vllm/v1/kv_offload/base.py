@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -158,10 +158,6 @@ class ReqContext:
         self._tokens_per_hash = tokens_per_hash
         self._group_strides = strides
 
-    def invalidate_hash_positions(self) -> None:
-        self._hash_indices.clear()
-        self._indexed_hash_count = 0
-
     def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
         self._offload_key_positions[key] = end_token
 
@@ -173,8 +169,14 @@ class ReqContext:
         if stride is None:
             return None
         hashes = self._request_hashes
-        if self._indexed_hash_count > len(hashes):
-            self.invalidate_hash_positions()
+        # A chained hash covers the entire prefix, even if a streaming update
+        # replaced the tail and grew the list before this lookup.
+        last = self._indexed_hash_count - 1
+        if last >= 0 and (
+            last >= len(hashes) or self._hash_indices.get(hashes[last]) != last
+        ):
+            self._hash_indices.clear()
+            self._indexed_hash_count = 0
         block_hash = get_offload_block_hash(key)
         idx = self._hash_indices.get(block_hash)
         if idx is None and self._indexed_hash_count < len(hashes):
@@ -189,7 +191,7 @@ class ReqContext:
 
     def iter_offload_keys(
         self, end_token: int | None
-    ) -> Iterable[tuple[OffloadKey, int]]:
+    ) -> Iterator[tuple[OffloadKey, int]]:
         """Yield request keys through the given prefix, including partial chunks."""
         hashes = self._request_hashes
         stop = len(hashes)
