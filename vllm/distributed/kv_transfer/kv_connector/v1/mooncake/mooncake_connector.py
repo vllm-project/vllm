@@ -674,6 +674,8 @@ class MooncakeXferMetadata(
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
     requires_draft_context_kv: bool = False
+    speculative_method: str = ""
+    num_speculative_tokens: int = 0
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -1479,6 +1481,9 @@ class MooncakeConnectorWorker:
 
         self.vllm_config = vllm_config
         spec = vllm_config.speculative_config
+        self.speculative_method = spec.method if spec is not None else ""
+        self.num_speculative_tokens = spec.num_speculative_tokens if spec is not None else 0
+        self._has_mamba = kv_cache_config.has_mamba_layers
         self.projects_draft_context_kv = (
             spec is not None and spec.speculator_config.projects_context_kv
         )
@@ -1891,6 +1896,22 @@ class MooncakeConnectorWorker:
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
+        if self._has_mamba and (
+            meta.speculative_method != self.speculative_method
+            or meta.num_speculative_tokens != self.num_speculative_tokens
+        ):
+            msg = (
+                "Mooncake speculative configuration differs between prefill "
+                f"({self.speculative_method or 'disabled'}, {self.num_speculative_tokens}) "
+                f"and decode ({meta.speculative_method or 'disabled'}, "
+                f"{meta.num_speculative_tokens}); hybrid KV state shapes cannot be transferred."
+            )
+            logger.error(msg)
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=msg
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
         if meta.remote_tp_rank not in remote_tp_ranks:
             # This D worker does not pair with the P worker.
@@ -3524,6 +3545,8 @@ class MooncakeConnectorWorker:
                 kv_caches_base_addr=[],
                 block_lens=[],
                 kv_block_lens=[],
+                speculative_method=self.speculative_method,
+                num_speculative_tokens=self.num_speculative_tokens,
             )
         return MooncakeXferMetadata(
             remote_hostname=self.hostname,
@@ -3544,6 +3567,8 @@ class MooncakeConnectorWorker:
             ],
             registered_row_offsets=self.region_row_offsets,
             requires_draft_context_kv=self.projects_draft_context_kv,
+            speculative_method=self.speculative_method,
+            num_speculative_tokens=self.num_speculative_tokens,
         )
 
     def _validate_head_resharding_layout(

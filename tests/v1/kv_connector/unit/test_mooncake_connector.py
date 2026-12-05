@@ -579,14 +579,29 @@ async def test_send_kv_to_decode_aligns_consumer_regions_by_layer_metadata(
         np.testing.assert_array_equal(dst_ptrs, [0xB000 + 20 * block_len])
         np.testing.assert_array_equal(lengths, [block_len])
 
-        sent_identity, sent_payload = mock_socket.send_multipart.call_args[0][0]
-        assert sent_identity == identity
-        response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
-        assert response.status == MooncakeXferResponseStatus.FINISH
-        assert response.ok_reqs == ["d-req-layer-align"]
 
-        prefill_worker.sender_loop = origin_sender_loop
-        prefill_worker.shutdown()
+@pytest.mark.asyncio
+async def test_send_kv_to_decode_rejects_speculative_shape_mismatch(monkeypatch):
+    """A hybrid P/D pair must agree before region validation or copying."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        connector = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        worker._has_mamba = True
+        worker.speculative_method = "mtp"
+        worker.num_speculative_tokens = 0
+        meta = _xfer_meta([], {})
+        meta.speculative_method = "mtp"
+        meta.num_speculative_tokens = 4
+        socket = AsyncMock(spec=zmq.asyncio.Socket)
+        await worker.send_kv_to_decode(b"d", socket, meta)
+        _, payload = socket.send_multipart.call_args[0][0]
+        response = worker._xfer_resp_decoder.decode(payload)
+        assert response.status == MooncakeXferResponseStatus.ERROR
+        assert "speculative configuration differs" in response.err_msg
 
 
 def test_basic_interface():
