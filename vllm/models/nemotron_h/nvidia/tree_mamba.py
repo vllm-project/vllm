@@ -139,9 +139,12 @@ class TreeMambaMixer2(MambaMixer2):
         )
 
         # The conv outputs go to a tensor of their own, whose rows are 16-byte
-        # aligned as the state update requires of B and C. A request on the
-        # null block is skipped: its rows stay unwritten, and the state update
-        # stores nothing for it.
+        # aligned as the state update requires of B and C. The conv kernel
+        # stores every row of it: zeros for a request on the null block (the
+        # request of a capture or another dummy batch), for which the state
+        # update stores no state and computes the output rows from the zeros.
+        # Stock leaves the input row for a null-block request; the tree path
+        # writes zeros; both are defined, and neither reaches a real request.
         conv_state = (
             self.kv_cache[0]
             if is_conv_state_dim_first()

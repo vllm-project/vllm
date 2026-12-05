@@ -124,7 +124,8 @@ class TreeCausalConv1dKernel(VllmCuTeDSLJitKernel["TreeCausalConv1dKernel.Compil
             for tap in cutlass.range_constexpr(history):
                 sources[tap] = conv_src[req, node, tap]
 
-            # A request on the null block is skipped.
+            # A request on the null block has no line: nothing of it is read
+            # or written, and its rows of `out` get zeros.
             if line != NULL_BLOCK_ID:
                 raw = x[first_row + node, feature]
                 # The thread of node 0 carries over c_1 .. c_{history - 1}:
@@ -168,6 +169,9 @@ class TreeCausalConv1dKernel(VllmCuTeDSLJitKernel["TreeCausalConv1dKernel.Compil
                     if node == 0:
                         for k in cutlass.range_constexpr(history - 1):
                             conv_state[line, feature, k] = kept[k]
+            else:
+                # Zeros: the reader of `out` gets defined rows.
+                out[first_row + node, feature] = BFloat16(0.0)
 
             cute.arch.griddepcontrol_launch_dependents()
 
@@ -302,8 +306,8 @@ class TreeCausalConv1dKernel(VllmCuTeDSLJitKernel["TreeCausalConv1dKernel.Compil
         with the sum in fp32 in this order: `causal_conv1d_update` for
         `conv_src[b, i] = (i, .., i + H - 1)`. The line is left as
         `[c_1, .., c_{H-1}, x_0, .., x_{N-1}]`. A request whose line is the
-        null block is skipped: neither its line nor its rows of `out` are
-        written.
+        null block has no window: no line is read or written for it, and its
+        rows of `out` are zeros.
 
         Args:
             x: bf16 `[num_reqs * N, dim]`, unit stride along `dim`.
