@@ -372,7 +372,8 @@ message MediaItem {
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
-// `kwargs` is the MessagePack wire representation of one MmKwargsItem.
+// `kwargs` is the MessagePack wire representation of one MmKwargsItem. A
+// metadata-only Render response contains only its keep-on-CPU fields.
 message PreprocessedMediaFeatures {
   // Required inline payload. Cache-only references are not accepted.
   optional bytes kwargs = 1;

@@ -3354,6 +3354,7 @@ const RENDER_EOS_TOKEN_ID: u32 = 0xF010;
 struct FakeRenderBackend {
     tool_call_parser: ParserSelection,
     reasoning_parser: ParserSelection,
+    sampling_hints: SamplingHints,
 }
 
 impl TextBackend for FakeRenderBackend {
@@ -3364,6 +3365,10 @@ impl TextBackend for FakeRenderBackend {
                 .with_regular_token("</think>", 0xF002)
                 .with_special_token("<|im_end|>", RENDER_EOS_TOKEN_ID),
         )
+    }
+
+    fn sampling_hints(&self) -> vllm_text::Result<SamplingHints> {
+        Ok(self.sampling_hints.clone())
     }
 
     fn model_id(&self) -> &str {
@@ -3567,6 +3572,7 @@ async fn render_chat_echoes_structured_output_without_parsers() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
     let chat = pb::ChatRequest {
         tools: Vec::new(),
@@ -3978,6 +3984,7 @@ async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
     let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
         tool_call_parser: ParserSelection::None,
         reasoning_parser: ParserSelection::None,
+        ..Default::default()
     })));
 
     let status = service
@@ -3994,11 +4001,23 @@ async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
 async fn render_raw<S: crate::render::RenderContext>(
     service: &RenderServiceImpl<S>,
     request: pb::RenderRequest,
-) -> Result<pb::RenderResponse, tonic::Status> {
-    service
-        .render(tonic::Request::new(request))
-        .await
-        .map(tonic::Response::into_inner)
+) -> Result<pb::GenerateRequest, tonic::Status> {
+    let response = service.render(tonic::Request::new(request)).await?.into_inner();
+    Ok(response.generate_request.expect("generate_request"))
+}
+
+fn prompt_token_ids(request: &pb::GenerateRequest) -> Vec<u32> {
+    let Some(pb::generate_request::Prompt::TokenIds(token_ids)) = &request.prompt else {
+        panic!("expected token_ids: {:?}", request.prompt);
+    };
+    token_ids.ids.clone()
+}
+
+fn structured_output(request: &pb::GenerateRequest) -> Option<pb::StructuredOutput> {
+    request
+        .decoding
+        .as_ref()
+        .and_then(|decoding| decoding.structured_output.clone())
 }
 
 #[tokio::test]
@@ -4016,10 +4035,10 @@ async fn render_raw_chat_returns_rendered_prompt_token_ids_and_reasoning_gate() 
     let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
 
     assert_eq!(
-        rendered.prompt_token_ids,
+        prompt_token_ids(&rendered),
         render_token_ids("user: Weather in Paris?\nassistant:")
     );
-    assert_eq!(rendered.structured_output, None);
+    assert_eq!(structured_output(&rendered), None);
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
         gate_chat_template_kwargs(gate),
@@ -4076,12 +4095,12 @@ async fn render_raw_chat_parity_with_http_render_route() {
             .iter()
             .map(|id| id.as_u64().expect("token id u64") as u32)
             .collect();
-        assert_eq!(raw.prompt_token_ids, http_token_ids);
-        let structured_output: Option<StructuredOutputsParams> =
+        assert_eq!(prompt_token_ids(&raw), http_token_ids);
+        let http_structured_output: Option<StructuredOutputsParams> =
             serde_json::from_value(http["sampling_params"]["structured_outputs"].clone()).unwrap();
         assert_eq!(
-            raw.structured_output,
-            structured_output.as_ref().map(super::convert::structured_output_to_proto)
+            structured_output(&raw),
+            http_structured_output.as_ref().map(super::convert::structured_output_to_proto)
         );
         let gate = raw.engine_reasoning_gate.expect("reasoning gate");
         assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());
@@ -4240,9 +4259,197 @@ async fn render_raw_chat_accepts_lora_adapter_model() {
     let rendered = render_raw(&service, request).await.expect("render raw chat lora");
 
     assert_eq!(
-        rendered.prompt_token_ids,
+        prompt_token_ids(&rendered),
         render_token_ids("user: Weather in Paris?\nassistant:")
     );
+    assert_eq!(rendered.lora_name, "adapter-a");
+    assert_eq!(rendered.model, "");
+}
+
+/// The returned `GenerateRequest` gives the engine the sampling params of the
+/// chat route, and the worker its decode options.
+#[tokio::test]
+async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
+    for selection in [
+        serde_json::json!({
+            "logprobs": true,
+            "top_logprobs": 3,
+            "kv_transfer_params": {"do_remote_decode": true}
+        }),
+        serde_json::json!({
+            "logprobs": true,
+            "logprob_token_ids": [1, 2],
+            "prompt_logprobs": 2,
+            "ec_transfer_params": {"do_remote_encode": true}
+        }),
+    ] {
+        let state = Arc::new(render_state());
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "n": 2,
+            "temperature": 0.0,
+            "top_p": 0.9,
+            "top_k": 40,
+            "min_p": 0.05,
+            "seed": 7,
+            "max_completion_tokens": 64,
+            "min_tokens": 2,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25,
+            "repetition_penalty": 1.1,
+            "logit_bias": {"3": 1.5},
+            "allowed_token_ids": [1, 2, 3],
+            "bad_words": ["Paris"],
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "stop_token_ids": [5],
+            "ignore_eos": true,
+            "skip_special_tokens": false,
+            "thinking_token_budget": 16,
+            "watermarking": false,
+            "priority": 2,
+            "cache_salt": "tenant-a",
+            "session_id": "session-a"
+        });
+        body.as_object_mut().unwrap().extend(selection.as_object().unwrap().clone());
+        let body = serde_json::to_vec(&body).unwrap();
+
+        let chat_request = crate::routes::render::lower_chat_render_request(
+            state.as_ref(),
+            serde_json::from_slice(&body).unwrap(),
+            &axum::http::HeaderMap::new(),
+        )
+        .await
+        .expect("lower chat request")
+        .chat_request;
+        let text_request = (state.chat)
+            .prepare(chat_request, std::num::NonZeroU32::MIN, &state.text)
+            .await
+            .expect("prepare chat request")
+            .text_request;
+        let expected = state.text.prepare(text_request).expect("prepare text request");
+
+        let mut generate_request = render_raw(
+            &RenderServiceImpl::new(state.clone()),
+            pb::RenderRequest {
+                api: pb::Api::Chat as i32,
+                body,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("render raw chat");
+        let sampling = generate_request.sampling.as_mut().expect("sampling");
+        assert_eq!(sampling.num_sequences, 2);
+        // Inference.Generate does not fan out `n` yet.
+        sampling.num_sequences = 0;
+        let text_request =
+            super::convert::to_text_request(generate_request, false, &state.served_model_names)
+                .expect("generate request");
+        let actual = state.text.prepare(text_request).expect("prepare generate request");
+
+        assert_eq!(
+            actual.generate_request.sampling_params,
+            expected.generate_request.sampling_params
+        );
+        assert_eq!(
+            actual.text_request.decode_options,
+            expected.text_request.decode_options
+        );
+        assert_eq!(actual.generate_request.priority, 2);
+        assert_eq!(
+            actual.generate_request.cache_salt.as_deref(),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            actual.generate_request.session_id.as_deref(),
+            Some("session-a")
+        );
+    }
+}
+
+/// The worker resolves a setting the body omits from its own model defaults,
+/// which can differ from the defaults of the render side.
+#[tokio::test]
+async fn render_raw_chat_leaves_omitted_generation_settings_unset() {
+    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
+        sampling_hints: SamplingHints {
+            default_temperature: Some(0.6),
+            default_skip_special_tokens: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    })));
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}]
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+    let rendered = render_raw(&service, request).await.expect("render raw chat");
+
+    assert_eq!(
+        rendered,
+        pb::GenerateRequest {
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: render_token_ids("user: Weather in Paris?\nassistant:"),
+            })),
+            ..Default::default()
+        }
+    );
+}
+
+/// The chat route reads `vllm_xargs.session_id` as the session ID, so it is
+/// not an unknown `vllm_xargs` key.
+#[tokio::test]
+async fn render_raw_chat_reads_the_session_id_from_vllm_xargs() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "vllm_xargs": {"session_id": "session-a"}
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+    let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
+
+    assert_eq!(rendered.session_id.as_deref(), Some("session-a"));
+}
+
+/// A setting that `GenerateRequest` cannot carry fails instead of being
+/// dropped.
+#[tokio::test]
+async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
+    for (field, value) in [
+        (
+            "repetition_detection",
+            serde_json::json!({"max_pattern_size": 4, "min_count": 2}),
+        ),
+        ("vllm_xargs", serde_json::json!({"custom": 1})),
+        ("stream_interval", serde_json::json!(4)),
+        ("routed_experts_prompt_start", serde_json::json!(1)),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}]
+        });
+        body[field] = value;
+        let request = pb::RenderRequest {
+            api: pb::Api::Chat as i32,
+            body: serde_json::to_vec(&body).unwrap(),
+            ..Default::default()
+        };
+        let status = render_raw(&render_service(), request).await.expect_err(field);
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(status.message().contains(field), "{status:?}");
+    }
 }
 
 #[tokio::test]
@@ -4269,11 +4476,11 @@ async fn render_raw_chat_returns_parser_grammar_for_required_tool_choice() {
 
     let Some(pb::StructuredOutput {
         kind: Some(pb::structured_output::Kind::StructuralTag(structural_tag)),
-    }) = rendered.structured_output
+    }) = structured_output(&rendered)
     else {
         panic!(
             "expected a structural tag: {:?}",
-            rendered.structured_output
+            structured_output(&rendered)
         );
     };
     assert!(structural_tag.contains("get_weather"), "{structural_tag}");
@@ -4288,6 +4495,7 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
     for (mode, json_mode, return_mm_kwargs, includes_kwargs) in [
         (pb::MmPayload::Unspecified, "none", false, true),
         (pb::MmPayload::Tensors, "none", false, true),
+        (pb::MmPayload::Metadata, "none", false, true),
         (pb::MmPayload::None, "tensors", true, false),
     ] {
         let body = serde_json::json!({
@@ -4318,7 +4526,7 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
         assert_eq!(features.kwargs.is_some(), includes_kwargs, "{mode:?}");
         assert!(features.mm_hash.is_some());
         let identity = (
-            rendered.prompt_token_ids.clone(),
+            prompt_token_ids(&rendered),
             features.mm_hash.clone(),
             features.offset,
             features.length,
@@ -4332,8 +4540,38 @@ async fn render_raw_chat_uses_proto_mm_payload_only() {
 }
 
 #[tokio::test]
+async fn render_raw_chat_metadata_payload_returns_keep_on_cpu_kwargs() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
+            {"type": "text", "text": "Describe"}
+        ]}],
+    });
+    let rendered = render_raw(
+        &multimodal_render_service(),
+        pb::RenderRequest {
+            api: pb::Api::Chat as i32,
+            body: serde_json::to_vec(&body).unwrap(),
+            mm_payload: pb::MmPayload::Metadata as i32,
+        },
+    )
+    .await
+    .expect("Qwen test processor has keep-on-CPU metadata");
+
+    let [item] = rendered.media.as_slice() else {
+        panic!("expected one image")
+    };
+    let Some(pb::media_item::Source::Features(features)) = &item.source else {
+        panic!("expected preprocessed features");
+    };
+    let metadata = crate::mm_wire::decode_kwargs(features.kwargs.as_ref().unwrap()).unwrap();
+    assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
+}
+
+#[tokio::test]
 async fn render_raw_chat_rejects_unknown_mm_payload() {
-    for mm_payload in [3, 999] {
+    for mm_payload in [4, 999] {
         let status = render_raw(
             &render_service(),
             pb::RenderRequest {

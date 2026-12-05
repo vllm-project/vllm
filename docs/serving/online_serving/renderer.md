@@ -50,26 +50,42 @@ Choose returned multimodal data with the **proto `mm_payload` field**:
 | Value | Returned media |
 | --- | --- |
 | `MM_PAYLOAD_UNSPECIFIED` (default) | Same as `MM_PAYLOAD_TENSORS`. |
-| `MM_PAYLOAD_TENSORS` | Preprocessed inline tensors, hashes, and placeholder ranges. |
+| `MM_PAYLOAD_TENSORS` | Full preprocessed MessagePack kwargs, including tensors and processor metadata, plus hashes and placeholder ranges. |
+| `MM_PAYLOAD_METADATA` | MessagePack kwargs containing only processor metadata, plus hashes and placeholder ranges. |
 | `MM_PAYLOAD_NONE` | Hashes and placeholder ranges, without inline tensors. |
 
 The JSON body's `mm_payload` and `return_mm_kwargs` fields do not select the
 gRPC output mode. `MM_PAYLOAD_NONE` is useful for routing on the prompt layout;
 its media cannot be forwarded directly to `Inference.Generate` without tensor
-data. Metadata-only mode is currently available on the Python HTTP render routes
-([#65018](https://github.com/vllm-project/vllm/pull/65018)). The Rust gRPC
-service rejects unknown enum values. The existing typed `Render.RenderChat` RPC keeps its
-`omit_media_kwargs` boolean unchanged.
+data. `MM_PAYLOAD_METADATA` puts the MessagePack-encoded, `keep_on_cpu` subset
+of each processor item (for example `image_grid_thw`) in the existing
+`PreprocessedMediaFeatures.kwargs` field; it is an empty MessagePack map when
+the model has no such fields. It is intended for encode/prefill disaggregation
+and needs the consumer-side worker support tracked in #68713 and #66093. The
+service rejects unknown enum values. The existing typed `Render.RenderChat`
+RPC keeps its `omit_media_kwargs` boolean unchanged.
 
-The response returns prompt token IDs, an effective structured-output
-constraint, a reasoning gate, and preprocessed media. **It does not yet return
-lowered sampling or stopping parameters**, including temperature, max_tokens,
-stop, bad_words, or n. To preserve the request's generation behavior, supply
-equivalent generation parameters separately when constructing the
-`Inference.Generate` request. Copying only the render response is insufficient;
-for example, a temperature and multiple samples requested in JSON would not be
-preserved by those fields alone. This remaining contract work is tracked in
-[#65503](https://github.com/vllm-project/vllm/issues/65503).
+The response returns `generate_request`, the `GenerateRequest` to send to
+`Inference.Generate`. It holds the prompt token IDs, the effective
+structured-output constraint, the reasoning gate, the preprocessed media, and
+the sampling, decoding and stopping settings of the JSON body:
+
+- The caller sets `request_id` and the output selection
+  (`response.output_text`, `response.output_token_ids`). The body's fields
+  that only shape the client response, such as `stream`, `stream_options`,
+  `echo` and `return_token_ids`, are not carried.
+- A setting the body omits stays unset, and the worker resolves it from its
+  model defaults.
+- `lora_name` is the LoRA adapter that the body's `model` names, and `model` is
+  left empty.
+- `bad_words` are returned as `decoding.bad_words_token_ids`.
+- `stopping.stop_strings` needs `response.output_text` left on, so that the
+  worker matches the stop strings.
+- `sampling.num_sequences` carries `n`. `Inference.Generate` rejects a value
+  above 1.
+- A body that sets a sampling, decoding or stopping setting with no
+  `GenerateRequest` field, such as `repetition_detection` or a custom
+  `vllm_xargs` key, fails with `INVALID_ARGUMENT`.
 
 ## Get Responses prompt token IDs
 
