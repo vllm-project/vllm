@@ -5,7 +5,7 @@ meta:
   provider: "Moonshot AI"
   description: "2.8T-parameter native multimodal MoE with Kimi Delta Attention, sparse MLA, and a 1M-token context window"
   date_added: 2026-11-02
-  date_updated: 2026-11-27
+  date_updated: 2026-12-04
   tasks:
     - multimodal
     - text
@@ -16,6 +16,7 @@ meta:
   hardware:
     gb300: verified
     gb200: verified
+    b200: verified
     vr200: supported
     810e: verified
     m890: verified
@@ -159,7 +160,7 @@ variants:
     precision: mxfp4
     # 1561 GB of safetensors x 1.2.
     vram_minimum_gb: 1874
-    supported_hardware: [b300, gb300, gb200, vr200, mi355x, mi325x, 810e, m890, ironwood]
+    supported_hardware: [b300, b200, gb300, gb200, vr200, mi355x, mi325x, 810e, m890, ironwood]
     description: "MXFP4 routed-expert weights (~1.56 TB on disk); attention, shared experts and the vision tower stay in BF16."
     hardware_overrides:
       ppu:
@@ -227,17 +228,24 @@ strategy_hardware:
   # Multi-Node DEP has not been run on its own.
   multi_node_dep:
     gb300: supported
+  # One B200 node (1440 GB) is short of the checkpoint, so B200 serves only
+  # TP8 x PP2 over two nodes, the layout of the B200 AgentX preset.
+  multi_node_tp_pp:
+    b200: supported
   single_node_tp:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
   single_node_tep:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     # Selects deep_gemm_mega_moe and NVLink one-sided all-to-all.
     mi325x: unsupported
   multi_node_tp:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     # TPU offers only TP+EP (the validated layout); plain multi-node TP is
     # not offered there.
     ironwood: unsupported
@@ -247,6 +255,7 @@ strategy_hardware:
   pd_cluster:
     810e: unsupported
     m890: unsupported
+    b200: unsupported
     ironwood: unsupported
     mi325x: unsupported
 
@@ -258,6 +267,7 @@ strategy_min_gpus:
   # Every DEP rank holds the full non-expert weights; the qualified DEP pool
   # spans 16 GPUs. This is also the floor of a DEP PD pool.
   multi_node_dep: 16
+  multi_node_tp_pp: 16
   810e: 32
   m890: 32
   # Two GB200 trays (1536 GB) are short of the checkpoint; the qualified
@@ -292,6 +302,505 @@ hardware_overrides:
       VLLM_ENGINE_READY_TIMEOUT_S: "7200"
 
 presets:
+  mi355x_agentx_pd:
+    label: AgentX MoRI P/D
+    hardware: mi355x
+    strategy: pd_cluster
+    workload: Agentic (InferenceX AgentX)
+    description: >-
+      Five concurrency points using independent TP8 workers: EP8/DCP8 prefill, DCP1 specialized decode at
+      c8/c16, or DCP8 with distributed UMBP at c48/c64/c264. Repeat the per-replica commands as listed in the
+      runbook.
+    source:
+      label: 'InferenceX #5313'
+      href: https://github.com/SemiAnalysisAI/InferenceX/pull/5313
+      key: kimik3.1-fp4-mi355x-vllm-agentic-disagg-mtp
+      revision: c2fecaac7bf3f7c1d3c8f04f5e167d31fd3ab0b7
+    image:
+      vllm: >-
+        vllm/vllm-openai-rocm:kimi-k31-278c367@sha256:b600bb42f82e3ce0102eb10a8deb80d83b7f4f300da19e65271b828e1925b6d2
+      pip:
+        - vllm-router==0.1.17
+    select:
+      pd_router: vllm
+      pd_connector: moriio
+      frontend: python
+      kv_offload: 'off'
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: true
+        text_only: true
+        low_latency_decode: false
+        nvfp4_kv_cache: false
+        strict_tool_calls: false
+    args:
+      - '--served-model-name'
+      - moonshotai/Kimi-K3.1-Pro
+      - '--trust-remote-code'
+      - '--load-format'
+      - fastsafetensors
+      - '--language-model-only'
+      - '--max-model-len'
+      - '1048576'
+      - '--enable-prefix-caching'
+      - '--kv-cache-dtype'
+      - fp8
+      - '--attention-config'
+      - '{"indexer_kv_dtype":"mxfp4"}'
+      - '--prefix-match-unit'
+      - '1280'
+      - '--mamba-ssm-cache-dtype'
+      - float32
+      - '--mamba-cache-mode'
+      - align
+    env:
+      HIPBLASLT_WORKSPACE_SIZE: '98304'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_ROCM_USE_AITER_MOE_SITUV2: '1'
+      AITER_BF16_FP8_MOE_BOUND: '0'
+      VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: '1'
+      VLLM_SSM_CONV_STATE_LAYOUT: DS
+      VLLM_KV_CACHE_LAYOUT: BLHNC
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1200'
+      VLLM_FASTSAFETENSORS_QUEUE_SIZE: '-1'
+      PYTHONHASHSEED: '42'
+      THP_MEM_ALLOC_ENABLE: '1'
+      NCCL_DMABUF_ENABLE: '0'
+      MORI_IO_ENABLE_NOTIFICATION: '0'
+      MORI_IO_QP_MAX_SGE: '2'
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tep
+        tp: 8
+        args:
+          - '--moe-backend'
+          - aiter_mega_moe
+          - '--decode-context-parallel-size'
+          - '8'
+          - '--dcp-comm-backend'
+          - a2a
+        env:
+          VLLM_K3_SP_PREFILL: '1'
+          AITER_MEGA_MOE_PRELOAD: '1'
+          AITER_MEGA_LARGE_M: '1'
+          AITER_MEGA_LARGE_M_A4W4: '1'
+          VLLM_ROCM_K31_LATENT_UP_PROJ_DP: '1'
+          VLLM_ROCM_K31_SHARED_EXPERT_DP: '1'
+          VLLM_ROCM_DCP_A2A_CHUNK_ROWS: '2048'
+          VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES: '536870912'
+          VLLM_ROCM_DCP_AITER_ALLGATHER: '1'
+      decode:
+        nodes: 1
+        parallelism: tp
+        tp: 8
+        args:
+          - '--stream-interval'
+          - '10'
+          - '--moe-backend'
+          - auto
+    points:
+      c8:
+        label: '8'
+        concurrency: 8
+        description: 1P1D independent worker replicas; see runbook.
+        args:
+          - '--seed'
+          - '7'
+          - '--gpu-memory-utilization'
+          - '0.94'
+        env: &k31_mori_latency_env
+          MORI_IO_QP_MAX_CQE: '32768'
+          MORI_IO_QP_MAX_SEND_WR: '16384'
+          MORI_IO_SQ_BACKOFF_TIMEOUT_US: '50000'
+          VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+          ROCPROFILER_REGISTER_ENABLED: '0'
+          KV_OFFLOAD_BACKEND: none
+        roles:
+          prefill:
+            args:
+              - '--stream-interval'
+              - '10'
+              - '--cp-kv-cache-interleave-size'
+              - '1280'
+              - '--enforce-eager'
+              - '--max-num-seqs'
+              - '32'
+              - '--max-num-batched-tokens'
+              - '16384'
+              - '--long-prefill-token-threshold'
+              - '4096'
+              - '--additional-config'
+              - '{"kda_prefill_backend":"fused"}'
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MoRIIOConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"defer_timeout":3600,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}}
+            env:
+              VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: '1'
+              VLLM_ROCM_K31_MEGA_MOE_MTPR: '2048'
+              MORI_SHMEM_HEAP_SIZE: 4G
+              VLLM_ROCM_MEM_HEADROOM_GIB: '8'
+              VLLM_ROCM_DSA_DCP_PAD_KEY_GATHER: '1'
+              VLLM_KIMI_AKR: '0'
+          decode:
+            args:
+              - '--max-num-batched-tokens'
+              - '512'
+              - '--additional-config'
+              - '{"kda_prefill_backend":"fused","decode_backend":"latency_specialized"}'
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"use_dmabuf_kv":true,"write_prefill_dcp_size":8,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}}
+              - '--max-num-seqs'
+              - '1'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":16,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[2,4,6,8,10,12,14,16]}
+              - '--decode-context-parallel-size'
+              - '1'
+            env: &k31_mori_latency_decode_env
+              VLLM_KIMI_SD_DSA_PROLOGUE: '1'
+              VLLM_KIMI_SD_DSA_FRONT: '1'
+              VLLM_K31_DRAFT_MONO: '1'
+              VLLM_KIMI_SD_WIDE_DSA: 24:aiter,32:aiter,40:aiter
+              VLLM_KIMI_AKR: kda,moe
+              VLLM_KIMI_AKR_K1: '1'
+              VLLM_KIMI_AKR_KDA_DECODE: '0'
+              VLLM_KIMI_AKR_ROUTER: '0'
+              VLLM_KIMI_AKR_EXPERTS: '0'
+              VLLM_KIMI_AKR_LATENT_AR: '0'
+              VLLM_KIMI_AKR_SLOT_FOLD: '0'
+        json_args: &k31_mori_k7_spec
+          '--speculative-config':
+            num_speculative_tokens: 7
+      c16:
+        label: '16'
+        concurrency: 16
+        description: 1P2D independent worker replicas; see runbook.
+        args:
+          - '--seed'
+          - '7'
+        env: *k31_mori_latency_env
+        roles:
+          prefill:
+            args:
+              - '--stream-interval'
+              - '10'
+              - '--gpu-memory-utilization'
+              - '0.94'
+              - '--cp-kv-cache-interleave-size'
+              - '1280'
+              - '--enforce-eager'
+              - '--max-num-seqs'
+              - '32'
+              - '--max-num-batched-tokens'
+              - '16384'
+              - '--long-prefill-token-threshold'
+              - '4096'
+              - '--additional-config'
+              - '{"kda_prefill_backend":"fused"}'
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MoRIIOConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"defer_timeout":3600,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}}
+            env:
+              VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: '1'
+              VLLM_ROCM_K31_MEGA_MOE_MTPR: '2048'
+              MORI_SHMEM_HEAP_SIZE: 4G
+              VLLM_ROCM_MEM_HEADROOM_GIB: '8'
+              VLLM_ROCM_DSA_DCP_PAD_KEY_GATHER: '1'
+              VLLM_KIMI_AKR: '0'
+              NCCL_BUFFSIZE: '1048576'
+          decode:
+            args:
+              - '--max-num-batched-tokens'
+              - '512'
+              - '--additional-config'
+              - '{"kda_prefill_backend":"fused","decode_backend":"latency_specialized"}'
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"use_dmabuf_kv":true,"write_prefill_dcp_size":8,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}}
+              - '--gpu-memory-utilization'
+              - '0.95'
+              - '--max-num-seqs'
+              - '2'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":16,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[8,16]}
+              - '--decode-context-parallel-size'
+              - '1'
+            env: *k31_mori_latency_decode_env
+        json_args: *k31_mori_k7_spec
+      c48:
+        label: '48'
+        concurrency: 48
+        description: 1P3D independent worker replicas; see runbook.
+        args: &k31_mori_throughput_args
+          - '--gpu-memory-utilization'
+          - '0.95'
+          - '--seed'
+          - '42'
+          - '--additional-config'
+          - '{"kda_prefill_backend":"fused","k31_pd_preparation":true,"k31_sp_aux_projection":true}'
+          - '--cp-kv-cache-interleave-size'
+          - '1'
+          - '--prefix-cache-retention-interval'
+          - '0'
+        env: &k31_mori_throughput_env
+          VLLM_ROCM_AITER_MLA_ASM_PADDING: asm
+          VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+          HSA_NO_SCRATCH_RECLAIM: '0'
+          VLLM_USE_BREAKABLE_CUDAGRAPH: '0'
+          PYTORCH_CUDA_ALLOC_CONF: backend:native,expandable_segments:False
+          VLLM_ROCM_MEM_HEADROOM_GIB: '5'
+          MORI_DISABLE_AUTO_XGMI: '1'
+          OMP_NUM_THREADS: '8'
+          MORI_SHMEM_HEAP_SIZE: 3G
+          VLLM_ROCM_K31_MEGA_MOE_MTPR: '4096'
+          NCCL_BUFFSIZE: '1048576'
+          VLLM_ROCM_ALL_GATHER_USE_PYNCCL: '1'
+          VLLM_DCP_A2A_USE_PYNCCL: '1'
+          MORI_IO_SQ_BACKOFF_TIMEOUT_US: '500000'
+          MORI_IO_QP_MAX_SEND_WR: '8192'
+          MORI_IO_QP_MAX_CQE: '16384'
+          MORI_IO_LOG_LEVEL: info
+          MORI_IO_QP_MAX_RD_ATOMIC: '1'
+          UMBP_DRAM_HOST_REGISTER: '1'
+          MORI_UMBP_LOG_LEVEL: info
+          VLLM_KIMI_AKR_QGATHER: '0'
+          VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: '1024'
+          VLLM_ROCM_DCP_SHARDQ: '1'
+          VLLM_ROCM_MLA_FP8_KV: '1'
+          K31_EXPERIMENT_FP8_PV: '1'
+        roles:
+          prefill: &k31_mori_throughput_prefill
+            args:
+              - '--stream-interval'
+              - '1'
+              - '--max-num-seqs'
+              - '48'
+              - '--max-num-batched-tokens'
+              - '18432'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":4096,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[256,512,768,1024,1536,2048,3072,4096],"decode_cudagraph_capture_request_sizes":[]}
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"defer_timeout":300,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mode":"standalone","endpoint":"/logs/umbp/pool.sock","startup_timeout_ms":300000,"timeout_ms":300000,"lookup_timeout_ms":1000,"lookup_async":false,"lazy_offload":false,"enable_lookup":true,"save_decode_cache":true}}]}}
+              - '--scheduling-policy'
+              - shortest_prefill_first
+              - '--cache-aware-prefill-admission'
+              - '--kernel-config'
+              - '{"amd_kernels":{"disabled_routes":["moe","norm","overlap"]}}'
+            env:
+              VLLM_PREFILL_ADMISSION_SHARE: '0.5'
+          decode:
+            args:
+              - '--decode-context-parallel-size'
+              - '8'
+              - '--dcp-comm-backend'
+              - a2a
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mode":"standalone","endpoint":"/logs/umbp/pool.sock","startup_timeout_ms":300000,"timeout_ms":300000,"lookup_timeout_ms":1000,"lookup_async":false,"lazy_offload":false,"enable_lookup":true,"save_decode_cache":true}}]}}
+              - '--scheduling-policy'
+              - fcfs
+              - '--kernel-config'
+              - '{"amd_kernels":{"enabled":true}}'
+              - '--use-replayssm'
+              - '--watermark'
+              - '0.02'
+              - '--max-num-seqs'
+              - '5'
+              - '--max-num-batched-tokens'
+              - '30'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":30,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]}
+            env: &k31_mori_throughput_decode_env
+              VLLM_ROCM_DCP_AITER_ALLGATHER: '1'
+              VLLM_ROCM_DCP_VUP_RS: '1'
+              VLLM_ROCM_DSA_MULTISTREAM: '1'
+              AITER_MEGA_MOE_PRELOAD: '1'
+              AITER_MEGA_LARGE_M: '1'
+              AITER_MEGA_LARGE_M_A4W4: '1'
+              VLLM_ROCM_K31_LATENT_UP_PROJ_DP: '1'
+              VLLM_ROCM_K31_SHARED_EXPERT_DP: '1'
+              VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES: '536870912'
+              VLLM_ROCM_DCP_A2A_CHUNK_ROWS: '2048'
+        json_args: &k31_mori_k4_spec
+          '--speculative-config':
+            num_speculative_tokens: 4
+      c64:
+        label: '64'
+        concurrency: 64
+        description: 1P2D independent worker replicas; see runbook.
+        args: *k31_mori_throughput_args
+        env: *k31_mori_throughput_env
+        roles:
+          prefill: *k31_mori_throughput_prefill
+          decode:
+            args:
+              - '--decode-context-parallel-size'
+              - '8'
+              - '--dcp-comm-backend'
+              - a2a
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mode":"standalone","endpoint":"/logs/umbp/pool.sock","startup_timeout_ms":300000,"timeout_ms":300000,"lookup_timeout_ms":1000,"lookup_async":false,"lazy_offload":false,"enable_lookup":true,"save_decode_cache":true}}]}}
+              - '--scheduling-policy'
+              - fcfs
+              - '--kernel-config'
+              - '{"amd_kernels":{"enabled":true}}'
+              - '--use-replayssm'
+              - '--watermark'
+              - '0.02'
+              - '--max-num-seqs'
+              - '16'
+              - '--max-num-batched-tokens'
+              - '80'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":80,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80]}
+            env: *k31_mori_throughput_decode_env
+        json_args: *k31_mori_k4_spec
+      c264:
+        label: '264'
+        concurrency: 264
+        description: 2P3D independent worker replicas; see runbook.
+        args: *k31_mori_throughput_args
+        env: *k31_mori_throughput_env
+        roles:
+          prefill: *k31_mori_throughput_prefill
+          decode:
+            args:
+              - '--decode-context-parallel-size'
+              - '8'
+              - '--dcp-comm-backend'
+              - a2a
+              - '--kv-transfer-config'
+              - >-
+                {"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"connectors":[{"kv_connector":"MoRIIOConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"rdma","read_mode":false,"use_dmabuf_kv":true,"proxy_ip":"$ROUTER_HOST","proxy_ping_port":"36367","host_ip":"$PD_WORKER_HOST","http_port":"{port}","handshake_port":"26000","notify_port":"27000"}},{"kv_connector":"UMBPStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"mode":"standalone","endpoint":"/logs/umbp/pool.sock","startup_timeout_ms":300000,"timeout_ms":300000,"lookup_timeout_ms":1000,"lookup_async":false,"lazy_offload":false,"enable_lookup":true,"save_decode_cache":true}}]}}
+              - '--scheduling-policy'
+              - fcfs
+              - '--kernel-config'
+              - '{"amd_kernels":{"enabled":true}}'
+              - '--use-replayssm'
+              - '--watermark'
+              - '0.02'
+              - '--max-num-seqs'
+              - '96'
+              - '--max-num-batched-tokens'
+              - '480'
+              - '--compilation-config'
+              - >-
+                {"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","max_cudagraph_capture_size":480,"custom_ops":["+fused_rms_norm_gated"],"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,165,170,175,180,185,190,195,200,205,210,215,220,225,230,235,240,245,250,255,260,265,270,275,280,285,290,295,300,305,310,315,320,325,330,335,340,345,350,355,360,365,370,375,380,385,390,395,400,405,410,415,420,425,430,435,440,445,450,455,460,465,470,475,480]}
+            env: *k31_mori_throughput_decode_env
+        json_args: *k31_mori_k4_spec
+    remove_args:
+      - '--block-size'
+      - '--override-generation-config'
+    json_args:
+      '--speculative-config':
+        model: Inferact/Kimi-K3.1-Pro-DSpark
+        method: dspark
+        attention_backend: KIMI_K3_FLYDSL_SWA_GQA
+        draft_sample_method: probabilistic
+        rejection_sample_method: block
+    runbook: |
+      Select a point and keep each role at Nodes=1, TP=8. Each command starts one independent eight-GPU worker; repeat it on the P/D node counts below. P uses EP8/DCP8; GPU KV pools are auto-sized.
+
+      | Point | P × D nodes | K | P/D max seqs | P/D token budget | P/D GMU | D DCP | UMBP |
+      | --- | --- | ---: | --- | --- | --- | ---: | --- |
+      | c8 | 1 × 1 | 7 | 32 / 1 | 16384 / 512 | .94 / .94 | 1 | No |
+      | c16 | 1 × 2 | 7 | 32 / 2 | 16384 / 512 | .94 / .95 | 1 | No |
+      | c48 | 1 × 3 | 4 | 48 / 5 | 18432 / 30 | .95 / .95 | 8 | Yes |
+      | c64 | 1 × 2 | 4 | 48 / 16 | 18432 / 80 | .95 / .95 | 8 | Yes |
+      | c264 | 2 × 3 | 4 | 48 / 96 | 18432 / 480 | .95 / .95 | 8 | Yes |
+
+      ### Prerequisites
+
+      Use the preset's pinned image/runtime on every P/D and UMBP node, identical target/draft checkpoints, and `vllm-router==0.1.17` for the router. Prepare the environments before running the commands below; container creation and lifecycle are deployment-specific.
+
+      - Workers and pools need access to all eight GPUs, `/dev/kfd`, `/dev/dri`, `/dev/infiniband`, host networking/IPC, unlimited memlock and a verbs provider compatible with the NIC.
+      - Set `ROUTER_HOST` and each node's `PD_WORKER_HOST`. Export `NCCL_SOCKET_IFNAME`, `GLOO_SOCKET_IFNAME`, `NCCL_IB_HCA`, `IBDEVICES` and `MORI_RDMA_TC` for the local fabric **inside the worker/pool environments**; host exports are not inherited by containers automatically.
+      - For UMBP, make `/logs/umbp` a shared, deployment-isolated directory between the pool and worker on each node, with the same UID. If they use separate containers, bind-mount the same host directory into both.
+      - Allow router ports 8000/36367, worker ports 8001/8002, MoRIIO ports 26000–26007/27000–27007, and, for UMBP, master ports 25190/25191 and pool ports 25200/25300. Use one deployment per port set.
+
+      Start the router, then UMBP if selected, then P/D. Keep the supporting services running while serving.
+
+      ### Router
+
+      In the router environment with `vllm-router==0.1.17` installed, set `POINT` to the selected point (for example, `export POINT=c8`) and `ROUTER_HOST` to the router address. Use this command instead of the builder's generic Router command:
+
+      ```bash
+      case "$POINT" in
+        c8) policy=(--policy consistent_hash --prefill-policy consistent_hash --decode-policy consistent_hash) ;;
+        c16) policy=(--policy consistent_hash --prefill-policy consistent_hash --decode-policy cache_aware --balance-abs-threshold 4) ;;
+        c48|c64|c264) policy=(--policy kv_aware --prefill-policy kv_aware --decode-policy kv_aware --kv-aware-session-affinity-ttl-secs 1) ;;
+        *) echo 'Choose c8, c16, c48, c64 or c264'; exit 1 ;;
+      esac
+      vllm-router \
+        --vllm-pd-disaggregation --kv-connector moriio \
+        --vllm-discovery-address 0.0.0.0:36367 --host "$ROUTER_HOST" --port 8000 \
+        --worker-startup-timeout-secs 7200 "${policy[@]}"
+      ```
+
+      Workers register through MoRI discovery; no static worker list is needed.
+
+      ### UMBP (c48/c64/c264 only)
+
+      Skip this section for c8/c16. Start one master in the prepared runtime on the router host, and one pool on every P/D node:
+
+      ```bash
+      MORI_UMBP_LOG_LEVEL=info UMBP_ROUTE_PUT_SELECT_ALGO=random \
+        UMBP_ROUTE_PUT_NODE_AFFINITY=none umbp_master 0.0.0.0:25190 25191
+      ```
+
+      Before allocating pools, prepare THP on each allocated worker host:
+
+      ```bash
+      echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+      sync
+      echo 3 | sudo tee /proc/sys/vm/drop_caches
+      echo 1 | sudo tee /proc/sys/vm/compact_memory
+      ```
+
+      In each node's pool environment, set `ROUTER_HOST` and `PD_WORKER_HOST` as for its worker. Set `UMBP_DRAM_CAPACITY` to bytes that fit available host RAM, allowing for model loading and 2 GiB scratch. The example is 128 GiB; SA used 1,799,000,000,000 bytes per node. `PD_WORKER_HOST` uniquely identifies this node.
+
+      ```bash
+      export UMBP_DRAM_CAPACITY=137438953472
+      export UMBP_MASTER_ADDRESS="$ROUTER_HOST:25190" UMBP_NODE_ID="$PD_WORKER_HOST"
+      export UMBP_NODE_ADDRESS="$PD_WORKER_HOST" UMBP_IO_ENGINE_HOST="$PD_WORKER_HOST"
+      export UMBP_DISTRIBUTED_MEDIUM='DRAM' UMBP_DISTRIBUTED_DRAM_PAGE_SIZE='2097152' UMBP_DISTRIBUTED_LOCAL_FIRST='1'
+      export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES='0' UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH='0' UMBP_DISTRIBUTED_RANGED_WHOLE_OBJECT_CACHE='0'
+      export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES='2147483648' UMBP_DISTRIBUTED_RANGED_SCRATCH_USE_HUGEPAGES='0'
+      export UMBP_DRAM_HIGH_WM='.99' UMBP_DRAM_LOW_WM='.97' UMBP_SSD_ENABLED='0'
+      export UMBP_DRAM_USE_HUGEPAGES='0' UMBP_DRAM_PREFAULT='1' UMBP_HOST_USE_THP='1'
+      export UMBP_DRAM_MAX_MR_BYTES='549755813888' MORI_IO_QP_MAX_RD_ATOMIC='1'
+      export MORI_IO_RDMA_NIC_IDX='0' MORI_IO_NUM_NICS_PER_TRANSFER='1' HSA_NO_SCRATCH_RECLAIM='0'
+      export THP_MEM_ALLOC_ENABLE='1' MORI_DISABLE_AUTO_XGMI='1' OMP_NUM_THREADS='8'
+      export MORI_SHMEM_HEAP_SIZE='3G' MORI_IO_SQ_BACKOFF_TIMEOUT_US='500000' MORI_IO_QP_MAX_SEND_WR='8192'
+      export MORI_IO_QP_MAX_CQE='16384' MORI_IO_QP_MAX_SGE='2' MORI_IO_ENABLE_NOTIFICATION='0'
+      export MORI_IO_LOG_LEVEL='info' UMBP_DRAM_HOST_REGISTER='1' MORI_UMBP_LOG_LEVEL='info'
+      export UMBP_IO_ENGINE_PORT='25300' UMBP_PEER_SERVICE_PORT='25200' MORI_APP_LOG_LEVEL='info'
+      export UMBP_STANDALONE_ADDRESS='unix:///logs/umbp/pool.sock'
+      umask 077
+      umbp_standalone_server
+      ```
+
+      Wait for `[StandaloneServer] running on ... backend=configured`, the socket, and the THP coverage log. No hugetlb reservation is needed. NUMA placement follows the host default.
+
+      ### P/D workers
+
+      Once the router and any UMBP pools are ready, run the generated **Prefill** or **Decode** block on each node listed in the table. Use **pip / uv (ROCm)** display mode to copy the native command with its environment exports; skip installation when using the prepared runtime. Do not enable the builder's single-node UMBP option.
+
+      Check worker `/health`, router `/v1/models`, then send a request through port 8000. For UMBP, reuse `X-Session-ID` across a conversation and check lookup/store activity; health alone does not test KV transfer. Keep the router, master and pools running while serving.
+
+      Native ports, automatic packed-KV block sizing, host pool capacity and default NUMA placement differ from the SA deployment. Key model settings follow #5313; these standalone commands have not been re-benchmarked.
+
   # MI355X: the single-node vLLM AgentX lane kimik3.1-fp4-mi355x-vllm-agentic-dspark
   # of SemiAnalysisAI/InferenceX#5196, one point per benchmark concurrency. Every
   # point serves TP8 with the K3.1 DSpark draft (revision e4e6e626) with block
@@ -2655,12 +3164,122 @@ presets:
 
       Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
 
+  # B200: the vLLM AgentX lane of SemiAnalysisAI/InferenceX#5279, one point per
+  # benchmark concurrency. Low-latency decode inside a pipeline stage exists
+  # only in the image the preset pins.
+  b200_agentx:
+    label: "AgentX TP8 x PP2 + DCP8"
+    hardware: b200
+    strategy: multi_node_tp_pp
+    workload: "Agentic (InferenceX AgentX)"
+    description: "Concurrency 1 to 64 on two B200 nodes: one aggregated TP8 x PP2 + DCP8 engine on the low-latency decode backend, with the K3.1 DSpark draft (4 tokens) and KV offload to host DRAM."
+    source: { label: "InferenceX #5279", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5279", key: "kimik3.1-fp4-b200-dynamo-vllm-agentic-dspark-tp8pp2-agg", revision: "85c86ae80a42a8b8809a0e661b10637560859978" }
+    image: "vllm/vllm-openai:kimi-k31-x86_64-cu135-1ef4684@sha256:fa1abb0baf9f0a023ba50377648e401519922b9703124380f74ee840a64799bd"
+    # Low-latency decode is in args: the feature toggle covers the plain TP
+    # strategies only.
+    select:
+      nodes: 2
+      frontend: python
+      features: { tool_calling: true, reasoning: true, spec_decoding: true, text_only: true, low_latency_decode: false, nvfp4_kv_cache: false, strict_tool_calls: false }
+      dcp: 8
+      kv_offload: simple
+    args:
+      - "--decode-context-parallel-size"
+      - "8"
+      - "--dcp-comm-backend"
+      - "a2a"
+      - "--cp-kv-cache-interleave-size"
+      - "1"
+      - "--additional-config"
+      - '{"decode_backend":"latency_specialized"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-config"
+      - '{"indexer_kv_dtype":"mxfp4","tokenspeed_mla_min_split_kv":32}'
+      - "--mamba-ssm-cache-dtype"
+      - "float32"
+      - "--enable-prefix-caching"
+      - "--no-enable-flashinfer-autotune"
+      - "--stream-interval"
+      - "10"
+      - "--gpu-memory-utilization"
+      - "0.95"
+      - "--max-num-batched-tokens"
+      - "8192"
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_USE_DIRECT_DCP_A2A: "1"
+      VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
+      VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
+      VLLM_ALLREDUCE_USE_FLASHINFER: "1"
+      VLLM_USE_NCCL_SYMM_MEM: "0"
+      VLLM_ENABLE_GEMM_RS: "0"
+      VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: "0"
+      VLLM_XPU_PP_MICROBATCH: "0"
+      VLLM_PP_LAYER_PARTITION: "46,47"
+      TOKENSPEED_MLA_FP16_PARTIALS: "0"
+      NCCL_CUMEM_ENABLE: "1"
+      VLLM_RPC_TIMEOUT: "600000"
+    json_args:
+      "--speculative-config": *k31_gb200_spec
+      # 105 GiB of host DRAM per rank.
+      "--kv-transfer-config": { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: 112742379520, lazy_offload: false } }
+    # Capture sizes are every multiple of 5 rows (1 + 4 draft tokens per
+    # request) up to 5 x max-num-seqs.
+    points:
+      c1: &k31_b200_s16
+        label: "1"
+        concurrency: 1
+        description: "max-num-seqs 16."
+        args: ["--max-num-seqs", "16", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80]}']
+      c2: { <<: *k31_b200_s16, label: "2", concurrency: 2 }
+      c4: { <<: *k31_b200_s16, label: "4", concurrency: 4 }
+      c8: { <<: *k31_b200_s16, label: "8", concurrency: 8 }
+      c12: &k31_b200_s32
+        label: "12"
+        concurrency: 12
+        description: "max-num-seqs 32."
+        args: ["--max-num-seqs", "32", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160]}']
+      c16: { <<: *k31_b200_s32, label: "16", concurrency: 16 }
+      c20: { <<: *k31_b200_s32, label: "20", concurrency: 20 }
+      c24: { <<: *k31_b200_s32, label: "24", concurrency: 24 }
+      c28: { <<: *k31_b200_s32, label: "28", concurrency: 28 }
+      c32: &k31_b200_s64
+        label: "32"
+        concurrency: 32
+        description: "max-num-seqs 64."
+        args: ["--max-num-seqs", "64", "--compilation-config", '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,165,170,175,180,185,190,195,200,205,210,215,220,225,230,235,240,245,250,255,260,265,270,275,280,285,290,295,300,305,310,315,320]}']
+      c48: { <<: *k31_b200_s64, label: "48", concurrency: 48 }
+      c64: { <<: *k31_b200_s64, label: "64", concurrency: 64 }
+    runbook: |
+      The B200 AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-b200-dynamo-vllm-agentic-dspark-tp8pp2-agg`, [SemiAnalysisAI/InferenceX#5279](https://github.com/SemiAnalysisAI/InferenceX/pull/5279)): one engine serves prefill and decode across two 8-GPU B200 nodes, TP8 inside each node and PP2 across them, without expert parallelism. One B200 node (1440 GB) is short of the checkpoint, so each pipeline stage is one node. The lane ran the image digest the preset pins; running the low-latency decode backend inside a pipeline stage and switching off pipeline decode microbatching exist only in that image.
+
+      **Serving config.**
+      - **TP8 x PP2 + DCP8.** `VLLM_PP_LAYER_PARTITION=46,47` puts 46 of the 93 layers on the first stage. DCP8 shards the MLA latent and indexer-key caches across each TP group, with the A2A DCP backend, `--cp-kv-cache-interleave-size 1` and the direct DCP paths (`VLLM_USE_DIRECT_DCP_*`). FP8 MLA KV cache with an MXFP4 indexer key cache (`--attention-config`, which also sets `tokenspeed_mla_min_split_kv` to 32); FP32 KDA recurrent state.
+      - **Low-latency decode** (`--additional-config '{"decode_backend":"latency_specialized"}'`) runs pure decode steps on the fused path in both pipeline stages, with pipeline decode microbatching off (`VLLM_XPU_PP_MICROBATCH=0`). `--max-num-seqs` is 16 up to concurrency 8, 32 from 12 to 28 and 64 from 32, and each point captures `FULL_DECODE_ONLY` CUDA graphs at every multiple of 5 rows (1 + 4 draft tokens per request) up to that batch.
+      - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` with 4 tokens, probabilistic drafting and block rejection.
+      - **KV offload** to host DRAM through `SimpleCPUOffloadConnector` (the Simple option on the **KV Offload** row), 105 GiB per rank, with `lazy_offload` off.
+      - `--gpu-memory-utilization 0.95` and `--max-num-batched-tokens 8192`.
+
+      **Benchmark-only settings left out.** `--served-model-name` (the model ID), `--max-model-len 1048576` (the model's own context length), `--moe-backend auto` (vLLM's default selection), `VLLM_SERVER_DEV_MODE=1`, `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=600` (the benchmark client holds each session's connection across turns), `PYTHONHASHSEED=0`, the Hugging Face cache paths, and the job and benchmark-client settings.
+
+      ### Throughput measurement only (synthetic acceptance)
+
+      To measure throughput the AgentX way, replace real verification with synthetic acceptance at InferenceX's K3.1 DSpark golden acceptance length for 4 draft tokens, 3.46. Only `--speculative-config` changes:
+
+      ```bash
+      --speculative-config '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.46}'
+      ```
+
+      Synthetic acceptance skips real verification. Never use it to serve users or to evaluate accuracy.
+
 # DCP8 over the TP8 group (one B300 node, two GB300 trays, or one MI325X
 # node); on GB300 also DCP16 over a TP16 group of four trays (the AgentX
 # concurrency-1 preset).
 decode_context_parallel:
   sizes:
     b300: [8]
+    b200: [8]
     gb300: [8, 16]
     gb200: [8, 16]
     mi325x: [8]
@@ -2949,6 +3568,12 @@ guide: |
   pulls each request's KV from prefill over NIXL. Every PD worker sets
   `VLLM_SSM_CONV_STATE_LAYOUT=DS`: NIXL transfers the Kimi Delta Attention conv state in three
   reads, which needs that layout, and the NIXL connector refuses to start without it.
+
+
+  ## AMD MI355X: MoRI prefill/decode deployment
+
+  Select the [AgentX MoRI P/D preset](#preset-mi355x_agentx_pd) for the five InferenceX points.
+  Its runbook covers independent worker replicas, router policies and distributed UMBP startup.
 
   ## KV cache offloading
 
