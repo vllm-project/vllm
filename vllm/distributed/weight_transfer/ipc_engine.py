@@ -3,12 +3,12 @@
 """IPC-based weight transfer engine using CUDA IPC for communication."""
 
 import pickle
+import warnings
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, ClassVar, Self
 
 import pybase64 as base64
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
 from vllm import envs
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -21,14 +21,19 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitInfo,
     WeightTransferUpdateInfo,
 )
+from vllm.distributed.weight_transfer.packed_tensor import (
+    DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+    IpcHandleMap,
+    PackedIpcConsumer,
+    packed_ipc_producer,
+    rebuild_ipc_tensor,
+)
+from vllm.distributed.weight_transfer.packed_tensor import (
+    CudaIpcHandle as CudaIpcHandle,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-from vllm.distributed.weight_transfer.packed_tensor import (
-    DEFAULT_PACKED_BUFFER_SIZE_BYTES,
-    PackedIpcConsumer,
-    packed_ipc_producer,
-)
 
 
 @dataclass
@@ -57,13 +62,13 @@ class IPCWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     """Packed mode: the tensors that start in this chunk (`PackedIpcChunk`)."""
     dtype_names: list[str]
     shapes: list[list[int]]
-    ipc_handles: list[dict[str, tuple]] | dict[str, tuple] | None = None
-    """IPC handles mapping physical GPU UUID to rebuild_cuda_tensor args.
+    ipc_handles: list[IpcHandleMap] | IpcHandleMap | None = None
+    """CUDA IPC handles keyed by physical GPU UUID.
     For non-packed mode: list of per-parameter handle dicts.
     For packed mode: the packed buffer's handle dict in the first chunk of a
     transfer with bytes, else empty."""
     ipc_handles_pickled: str | None = None
-    """Base64-encoded pickled IPC handles, used for HTTP transport."""
+    """Deprecated base64-encoded pickle for legacy HTTP clients."""
     chunk_capacity: int | None = None
     """Packed mode: the chunk size in bytes, set on the first chunk."""
     last: bool = False
@@ -82,6 +87,12 @@ class IPCWeightTransferUpdateInfo(WeightTransferUpdateInfo):
                     "VLLM_ALLOW_INSECURE_SERIALIZATION=1"
                 )
 
+            warnings.warn(
+                "`ipc_handles_pickled` is deprecated. Send typed CUDA IPC handles "
+                "in `ipc_handles` instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             self.ipc_handles = pickle.loads(base64.b64decode(self.ipc_handles_pickled))
             self.ipc_handles_pickled = None
 
@@ -181,7 +192,7 @@ class IPCWeightTransferEngine(
         Args:
             update_info: IPC update info containing parameter names, dtypes, shapes,
                         and IPC handles. Each IPC handle is a mapping between physical
-                        GPU UUID and the rebuild_cuda_tensor args tuple.
+                        GPU UUID and the CUDA IPC handle.
 
         """
         # Use the worker's assigned device rather than the ambient current
@@ -217,19 +228,7 @@ class IPCWeightTransferEngine(
                 props = torch.cuda.get_device_properties(device_index)
                 physical_gpu_id = str(props.uuid)
 
-                if physical_gpu_id not in ipc_handle:
-                    raise ValueError(
-                        f"IPC handle not found for GPU UUID "
-                        f"{physical_gpu_id}. "
-                        f"Available UUIDs: {list(ipc_handle.keys())}"
-                    )
-
-                args = ipc_handle[physical_gpu_id]
-                list_args = list(args)
-                # Index 6 of the args from reduce_tensor is the device_index.
-                # We need to overwrite it with the receiver's device index.
-                list_args[6] = device_index
-                weight = rebuild_cuda_tensor(*list_args)
+                weight = rebuild_ipc_tensor(ipc_handle, physical_gpu_id, device_index)
                 weights.append((name, weight))
 
         self.model.load_weights(weights)
@@ -328,9 +327,9 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
 
     def _all_gather_and_merge_handles(
         self,
-        handles: list[dict[str, tuple]],
-    ) -> list[dict[str, tuple]]:
-        """Merge each index's {gpu_uuid: ipc_args} dicts across the trainer
+        handles: list[IpcHandleMap],
+    ) -> list[IpcHandleMap]:
+        """Merge each index's {gpu_uuid: handle} dicts across the trainer
         ranks (the default group) on the sender; no-op without a group."""
         if (
             not torch.distributed.is_initialized()
@@ -339,14 +338,14 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             return handles
 
         world_size = torch.distributed.get_world_size()
-        gathered: list[list[dict[str, tuple]] | None] = [None] * world_size
+        gathered: list[list[IpcHandleMap] | None] = [None] * world_size
         torch.distributed.all_gather_object(gathered, handles)
         torch.distributed.barrier()
 
         if self.is_sender:
-            merged: list[dict[str, tuple]] = []
+            merged: list[IpcHandleMap] = []
             for param_idx in range(len(handles)):
-                m: dict[str, tuple] = {}
+                m: IpcHandleMap = {}
                 for rank_handles in gathered:
                     if rank_handles is not None:
                         m.update(rank_handles[param_idx])
@@ -381,7 +380,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         names: list[str] = []
         dtype_names: list[str] = []
         shapes: list[list[int]] = []
-        ipc_handles: list[dict[str, tuple]] = []
+        ipc_handles: list[IpcHandleMap] = []
         weight_refs: list[torch.Tensor] = []
 
         for name, tensor in source.iter_full():
@@ -392,8 +391,9 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
 
             weight = tensor.detach().contiguous()
             weight_refs.append(weight)
-            _, ipc_args = reduce_tensor(weight)
-            ipc_handles.append({self.gpu_uuid: ipc_args})
+            ipc_handles.append(
+                {self.gpu_uuid: CudaIpcHandle.from_tensor(weight).to_dict()}
+            )
 
         # The worker reads over IPC, outside this stream's ordering.
         torch.accelerator.synchronize()
@@ -436,15 +436,14 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         names: list[str],
         dtype_names: list[str],
         shapes: list[list[int]],
-        ipc_handles: list[dict[str, tuple]] | dict[str, tuple],
+        ipc_handles: list[IpcHandleMap] | IpcHandleMap,
         chunk_capacity: int | None = None,
         last: bool = False,
     ) -> None:
         """Build one update payload and ship it via the client. Only the sender
         ships (non-sender ranks already contributed to the handle all-gather).
 
-        Emits raw `ipc_handles`; transports that cannot carry them natively
-        (HTTP/JSON) pickle them in their client (see `HTTPVLLMWeightSyncClient`).
+        Emits typed `ipc_handles` for both HTTP and Ray transports.
         """
         if not self.is_sender:
             return

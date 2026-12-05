@@ -28,15 +28,28 @@ if TYPE_CHECKING:
 def _json_safe_update_info(update_info: dict[str, Any]) -> dict[str, Any]:
     """Make an update_info dict JSON-serializable for HTTP transport.
 
-    CUDA IPC handles (`ipc_handles`) are tuples of non-JSON-native objects, so
-    over HTTP they are pickled+base64-encoded into `ipc_handles_pickled` (which
-    the worker auto-deserializes when `VLLM_ALLOW_INSECURE_SERIALIZATION=1`).
-    Other backends (NCCL) carry only JSON-native metadata and pass through
-    unchanged. Mirrors the old IPC `_do_send` HTTP branch.
+    Typed CUDA IPC handle dicts and other backends' metadata pass through.
+    Only legacy tuples require `ipc_handles_pickled`, which the worker
+    accepts when `VLLM_ALLOW_INSECURE_SERIALIZATION=1`.
     """
     ipc_handles = update_info.get("ipc_handles")
     if ipc_handles is None:
         return update_info
+
+    handle_maps = ipc_handles if isinstance(ipc_handles, list) else [ipc_handles]
+    has_tuple = False
+    for handle_map in handle_maps:
+        if not isinstance(handle_map, dict):
+            raise TypeError("`ipc_handles` must contain GPU UUID mappings")
+        for handle in handle_map.values():
+            if isinstance(handle, tuple):
+                has_tuple = True
+            elif not isinstance(handle, dict):
+                raise TypeError("CUDA IPC handles must be typed dicts or legacy tuples")
+    if not has_tuple:
+        return update_info
+    if update_info.get("ipc_handles_pickled") is not None:
+        raise ValueError("Cannot specify both `ipc_handles` and `ipc_handles_pickled`")
 
     import pickle
 
