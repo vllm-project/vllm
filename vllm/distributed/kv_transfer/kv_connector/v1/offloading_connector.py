@@ -223,8 +223,19 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.has_pending_push_work()
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.update_connector_output(connector_output)
+        self.scheduler.update_connector_output(connector_output)
+
+    def register_finished_partial_tail(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+        partial_tail_offloads: list[tuple[int, int, int]],
+    ) -> bool:
+        if not self._kv_transfer_config.is_kv_producer:
+            return False
+        return self.scheduler.register_finished_partial_tail(
+            request, block_ids, partial_tail_offloads
+        )
 
     def request_finished(
         self,
@@ -253,8 +264,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return "LBHNC"
 
     def reset_cache(self) -> bool | None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.reset_cache()
+        self.scheduler.reset_cache()
         return True
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -251,6 +252,31 @@ class SchedulerOffloadConfig(NamedTuple):
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
         )
+
+
+def resolve_partial_tail_sources(
+    config: SchedulerOffloadConfig,
+    boundary: int,
+    recurrent_sources: Mapping[int, int],
+    group_block_ids: Mapping[int, list[int]],
+) -> list[tuple[int, int]] | None:
+    """Resolve one source block per group at the exact token boundary."""
+    sources = []
+    for group in config.kv_group_configs:
+        block_index = (boundary - 1) // group.tokens_per_block
+        group_table = group_block_ids.get(group.group_idx, [])
+        if group.requires_cow_source:
+            block_id = recurrent_sources.get(group.group_idx, 0)
+            if block_id <= 0:
+                return None
+        else:
+            if block_index >= len(group_table):
+                return None
+            block_id = group_table[block_index]
+            if block_id <= 0:
+                return None
+        sources.append((block_id, block_index))
+    return sources
 
 
 @dataclass(slots=True)
