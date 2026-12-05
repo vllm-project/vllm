@@ -15,6 +15,10 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.platforms import current_platform
 
+# Twice GPT-2's largest tensor (147 MiB) plus the device memory a copier
+# reserves up front: 128 MiB on unified memory, cuFile's 384 MiB cache with GDS.
+_PLANNED_BUDGET = 1 << 30
+
 
 def _download_gpt2(tmpdir):
     huggingface_hub.constants.HF_HUB_OFFLINE = False
@@ -56,30 +60,41 @@ def test_fastsafetensors_model_loader(monkeypatch, queue_size):
         _assert_matches_safetensors(tmpdir)
 
 
+def _spy_parallel_loader(monkeypatch):
+    """Record each ParallelLoader and the keyword arguments it is built with."""
+    from fastsafetensors import parallel_loader
+
+    calls = []
+    real = parallel_loader.ParallelLoader
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        kwargs["loader"] = real(**kwargs)
+        return kwargs["loader"]
+
+    monkeypatch.setattr(parallel_loader, "ParallelLoader", spy)
+    return calls
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
 )
 def test_fastsafetensors_sub_shard_chunking(monkeypatch):
-    """A budget below the shard size must still yield identical tensors.
+    """A planned load splits a shard, keeps GDS, and yields identical tensors.
 
-    GPT-2 is a single 522 MiB shard whose largest tensor (wte.weight) is
-    147 MiB. The planner's floor is *twice* that, not once: it double-buffers
-    the transient copy, and does so even after collapsing the pipeline to
-    fully serial, so the smallest satisfiable budget is 2 x 147 = 294 MiB.
-
-    On unified-memory systems (DGX Spark) the copier first reserves 16 MiB per
-    DMA worker, 128 MiB by default. 512 MiB leaves 384 MiB there and 512 MiB
-    elsewhere, both above the floor and below the shard, forcing the planner
-    to split the shard. Below 294 MiB the plan is infeasible and the loader
-    raises rather than falling back, which test_fastsafetensors_budget_infeasible
-    covers.
+    GPT-2 is one 522 MiB shard whose largest tensor (wte.weight) is 147 MiB.
+    The budget exceeds the shard, so the split comes from the chunk cap of
+    twice the largest tensor.
     """
+    calls = _spy_parallel_loader(monkeypatch)
     monkeypatch.setenv(
-        "VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", str(512 * 1024 * 1024)
+        "VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", str(_PLANNED_BUDGET)
     )
     with tempfile.TemporaryDirectory() as tmpdir:
         _assert_matches_safetensors(tmpdir)
+    assert calls[0]["nogds"] is False
+    assert len(calls[0]["loader"].weight_files_batches) > 1
 
 
 @pytest.mark.skipif(
@@ -87,17 +102,10 @@ def test_fastsafetensors_sub_shard_chunking(monkeypatch):
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
 )
 def test_fastsafetensors_budget_infeasible(monkeypatch):
-    """A budget below the largest tensor must raise, not silently fall back.
+    """A budget no plan can satisfy must raise, not fall back to whole shards.
 
-    The planner's floor is set by the largest single tensor, not the shard: it
-    can always split a shard, but never a tensor, and it needs two transient
-    buffers for it. GPT-2's largest tensor (wte.weight) is 147 MiB, so no plan
-    can satisfy a 1 MiB budget; the error reports needing >= 2 x 147 MiB.
-
-    Falling back to whole-shard staging here would need a buffer at least as
-    large as the tensor the plan could not place, so it is more likely to run
-    out of memory, not less. The loader therefore raises with guidance naming
-    the way out. Note the iterator is a generator, so the plan is only built
+    A shard can be split but a tensor cannot, so 1 MiB cannot hold GPT-2's
+    147 MiB wte.weight. The iterator is a generator, so the plan is only built
     once iteration starts.
     """
     from fastsafetensors import BudgetInfeasibleError
@@ -117,41 +125,39 @@ def test_fastsafetensors_budget_infeasible(monkeypatch):
     not current_platform.is_cuda_alike(),
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
 )
-def test_fastsafetensors_accumulate_resident_skips_derived_budget(monkeypatch):
-    """A consumer that keeps less than it reads must not be planned for.
+@pytest.mark.parametrize("accumulate_resident", [True, None])
+def test_fastsafetensors_unmodelled_consumer_is_not_planned(
+    monkeypatch, accumulate_resident
+):
+    """No budget is derived for a consumer whose residency is not modelled.
 
-    The planner charges every byte read as resident, so a consumer whose
-    parameters materialize during the load -- online quantization stores a
-    smaller quantized parameter than the checkpoint bytes it consumes -- would
-    be over-charged and refused a load that fits. The derived budget is
-    therefore skipped for those; the same 1 MiB that makes
-    test_fastsafetensors_budget_infeasible raise must load here.
+    True is online quantization, which keeps less than it reads and would be
+    over-charged. None is a reload, where the consumer was never inspected; an
+    explicit budget still bounds its staging without charging what it reads.
     """
-    monkeypatch.delenv("VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", raising=False)
+    calls = _spy_parallel_loader(monkeypatch)
     with tempfile.TemporaryDirectory() as tmpdir:
         safetensors = _download_gpt2(tmpdir)
-        names = {
-            name
-            for name, _ in fastsafetensors_weights_iterator(
-                safetensors, True, accumulate_resident=True
+
+        monkeypatch.delenv("VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", raising=False)
+        assert list(
+            fastsafetensors_weights_iterator(
+                safetensors, True, accumulate_resident=accumulate_resident
             )
-        }
-    assert names
+        )
+        assert "device_memory_budget" not in calls[-1]
 
-
-def _spy_parallel_loader(monkeypatch):
-    """Record the keyword arguments each ParallelLoader is built with."""
-    from fastsafetensors import parallel_loader
-
-    calls = []
-    real = parallel_loader.ParallelLoader
-
-    def spy(**kwargs):
-        calls.append(kwargs)
-        return real(**kwargs)
-
-    monkeypatch.setattr(parallel_loader, "ParallelLoader", spy)
-    return calls
+        if accumulate_resident is None:
+            monkeypatch.setenv(
+                "VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", str(_PLANNED_BUDGET)
+            )
+            assert list(
+                fastsafetensors_weights_iterator(
+                    safetensors, True, accumulate_resident=None
+                )
+            )
+            assert calls[-1]["device_memory_budget"] == _PLANNED_BUDGET
+            assert calls[-1]["accumulate_resident"] is False
 
 
 @pytest.mark.skipif(
@@ -161,10 +167,9 @@ def _spy_parallel_loader(monkeypatch):
 def test_fastsafetensors_expert_filter_needs_per_expert_names(monkeypatch):
     """The expert filter applies only to checkpoints with per-expert names.
 
-    Filtering gives up broadcast loading, so a checkpoint with nothing to
-    filter must keep it. GPT-2 has no expert tensors: a rank that owns only
-    expert 0 is handed every tensor and the loader is left as configured. A
-    checkpoint that names its experts drops the weights of the others.
+    Filtering gives up broadcast loading, so GPT-2, which has no expert
+    tensors, must keep it. A checkpoint that names its experts drops the
+    weights of the ones this rank does not own.
     """
     from safetensors.torch import save_file
 
@@ -201,64 +206,3 @@ def test_fastsafetensors_expert_filter_needs_per_expert_names(monkeypatch):
         }
     assert filtered == {"layers.0.mlp.experts.0.w1.weight", "layers.0.attn.weight"}
     assert calls[-1]["all_local"] is True
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="fastsafetensors requires NVIDIA/AMD GPUs",
-)
-def test_fastsafetensors_uninspected_consumer_is_not_planned(monkeypatch):
-    """A consumer that was never inspected gets no derived budget.
-
-    Reload paths build a loader and call get_all_weights without load_weights,
-    so nothing established whether parameters materialize during the load. The
-    loader passes None for those: no budget is derived, and an explicit budget
-    still bounds staging without charging the bytes read as resident, which
-    would refuse a reload of any model larger than the budget.
-    """
-    from vllm.config.load import LoadConfig
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-
-    loader = DefaultModelLoader(LoadConfig(load_format="fastsafetensors"))
-    assert loader.params_materialize_during_load is None
-
-    calls = _spy_parallel_loader(monkeypatch)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        safetensors = _download_gpt2(tmpdir)
-
-        monkeypatch.delenv("VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", raising=False)
-        assert list(
-            fastsafetensors_weights_iterator(
-                safetensors, True, accumulate_resident=None
-            )
-        )
-        assert "device_memory_budget" not in calls[-1]
-
-        budget = 512 * 1024 * 1024
-        monkeypatch.setenv("VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", str(budget))
-        assert list(
-            fastsafetensors_weights_iterator(
-                safetensors, True, accumulate_resident=None
-            )
-        )
-        assert calls[-1]["device_memory_budget"] == budget
-        assert calls[-1]["accumulate_resident"] is False
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="fastsafetensors requires NVIDIA/AMD GPUs",
-)
-def test_fastsafetensors_planned_load_requests_gds(monkeypatch):
-    """A memory budget must not cost a single-rank load its GDS reads.
-
-    The GDS copier reads sub-shard chunks, so planning does not imply buffered
-    reads.
-    """
-    calls = _spy_parallel_loader(monkeypatch)
-    monkeypatch.setenv(
-        "VLLM_FASTSAFETENSORS_DEVICE_MEMORY_BUDGET", str(512 * 1024 * 1024)
-    )
-    with tempfile.TemporaryDirectory() as tmpdir:
-        _assert_matches_safetensors(tmpdir)
-    assert calls[0]["nogds"] is False

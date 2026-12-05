@@ -46,7 +46,8 @@ buffer at least as large as the tensor the plan could not place, and so is more
 likely to run out of memory rather than less.
 
 The plan's floor is twice the largest single tensor: a shard can always be
-split, a tensor cannot, and the copy is double-buffered. A checkpoint whose
+split, a tensor cannot, and the copy is double-buffered. GPUDirect Storage
+adds cuFile's device cache to that floor. A checkpoint whose
 largest tensor does not fit twice over in free device memory therefore cannot be
 loaded by this format at all. The default loader (`--load-format auto`) copies
 tensor by tensor from lazy mmap and needs no shard-sized staging buffer, so it
