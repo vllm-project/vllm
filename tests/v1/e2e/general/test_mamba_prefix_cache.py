@@ -555,7 +555,7 @@ def _run_mamba_prefix_cache_mrv2(
     additional_config: dict[str, Any] = GDN_PREFILL_CONFIG,
 ):
     backend = additional_config["gdn_prefill_backend"]
-    internal_checkpoints = backend in ("flashinfer", "sycl") or (
+    internal_checkpoints = backend in ("flashinfer", "sycl", "cutedsl") or (
         backend == "triton" and current_platform.is_cuda_alike()
     )
     global async_scheduling_mode
@@ -940,6 +940,26 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
         monkeypatch,
         async_scheduling=True,
         additional_config={"gdn_prefill_backend": "flashinfer"},
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(110)
+        )
+        and current_platform.get_cuda_runtime_major() >= 13
+    ),
+    reason="CuteDSL GDN prefill needs SM100/SM110 with CUDA 13.",
+)
+@create_new_process_for_each_test()
+def test_mamba_prefix_cache_mrv2_async_cutedsl(monkeypatch: pytest.MonkeyPatch):
+    _run_mamba_prefix_cache_mrv2(
+        monkeypatch,
+        async_scheduling=True,
+        additional_config={"gdn_prefill_backend": "cutedsl"},
     )
 
 

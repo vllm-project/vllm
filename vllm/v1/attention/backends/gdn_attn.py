@@ -389,10 +389,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         prefill_query_start_loc: torch.Tensor,
         prefill_query_start_loc_cpu: torch.Tensor,
         device: torch.device,
+        force_fla: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 
-        if self.gdn_prefill_backend == "cutedsl":
+        if self.gdn_prefill_backend == "cutedsl" and not force_fla:
             from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
                 prepare_metadata_cutedsl,
             )
@@ -703,13 +704,17 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if spec_sequence_masks_cpu is not None:
                 request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
-            if checkpoint is not None and self.gdn_prefill_backend == "aiter_flydsl":
-                # FlyDSL cannot store checkpoints, so this step runs the
+            if checkpoint is not None and self.gdn_prefill_backend in (
+                "aiter_flydsl",
+                "cutedsl",
+            ):
+                # FlyDSL and CuteDSL cannot store checkpoints, so this step runs the
                 # Triton/FLA prefill, which needs FLA's chunk metadata.
                 chunk_indices, chunk_offsets = self._build_chunk_metadata(
                     prefill_query_start_loc,
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
+                    force_fla=True,
                 )
 
         flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
