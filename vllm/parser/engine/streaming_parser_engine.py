@@ -222,6 +222,73 @@ class StreamingParserEngine:
         self._in_skipped_tool_span = False
         self._reset_args_state()
         self._reset_json_collection_state()
+        self._reset_code_context()
+        self._reset_pending_open()
+
+    def _reset_code_context(self) -> None:
+        # Markdown code context for `tool_start_requires_prose`: the open
+        # fenced block's backtick-run length, the open inline span's run
+        # length, and whether only whitespace has been seen since the last
+        # newline. Tracked from plain-state text only and reset at
+        # reasoning/content boundaries (each block is its own document).
+        self._md_fence_len = 0
+        self._md_inline_len = 0
+        self._md_at_line_start = True
+
+    def _reset_pending_open(self) -> None:
+        # `tool_start_lookahead` hold-state: the transition we deferred
+        # and the buffered post-open content. Reset by commit/cancel.
+        self._pending_open_transition: Transition | None = None
+        self._pending_open_terminal: str = ""
+        self._pending_open_value: str = ""
+        self._pending_open_token_count: int = 0
+        self._pending_open_content: list[tuple[str, int]] = []
+        self._pending_open_content_count: int = 0
+
+    def _start_pending_open(
+        self,
+        transition: Transition,
+        terminal: str,
+        value: str,
+        token_count: int,
+    ) -> None:
+        # Capture identity + literal so commit/cancel can replay or
+        # emit from the unchanged CONTENT state.
+        self._pending_open_transition = transition
+        self._pending_open_terminal = terminal
+        self._pending_open_value = value or self.config.terminal_literal(terminal) or ""
+        self._pending_open_token_count = token_count
+        self._pending_open_content = []
+        self._pending_open_content_count = 0
+
+    def _commit_pending_open(self) -> list[SemanticEvent]:
+        # Apply the held transition now that a structural token followed
+        # the open; replay buffered content in TOOL_NAME so func-name
+        # chunks route under the post-transition state.
+        transition = self._pending_open_transition
+        value = self._pending_open_value
+        token_count = self._pending_open_token_count
+        buffered = self._pending_open_content
+        self._reset_pending_open()
+        if transition is None:
+            return []
+        events = self._apply_transition(transition, value, token_count)
+        for chunk, count in buffered:
+            events.extend(self._emit_for_state(chunk, count))
+        return events
+
+    def _cancel_pending_open(self) -> list[SemanticEvent]:
+        # Emit the held literal as text plus the buffered content under
+        # CONTENT (state never moved), so callers see the full quoted
+        # region as one continuous text stream.
+        value = self._pending_open_value
+        token_count = self._pending_open_token_count
+        buffered = self._pending_open_content
+        self._reset_pending_open()
+        events = self._emit_for_state(value, token_count)
+        for chunk, count in buffered:
+            events.extend(self._emit_for_state(chunk, count))
+        return events
 
     def feed(
         self,
@@ -233,11 +300,15 @@ class StreamingParserEngine:
 
         # Fast path: skip scanner and lexer when the delta is plain
         # content with no special tokens and no terminal-starting chars.
+        # Skipped while `tool_start_lookahead` is holding an open — that
+        # path consults `_pending_open_content_count` per content delta
+        # and may need to cancel.
         if (
             delta_text
             and not self._lexer.buffer
             and not self._scanner._deferred_terminals
             and self._lexer._literal_first_chars.isdisjoint(delta_text)
+            and self._pending_open_transition is None
         ):
             has_special = False
             for tid in delta_token_ids:
@@ -256,7 +327,11 @@ class StreamingParserEngine:
         if len(scanner_items) == 1 and isinstance(scanner_items[0], TextChunk):
             item = scanner_items[0]
             lex_tokens = self._lexer.feed(item.text, item.token_texts, item.token_count)
-            if len(lex_tokens) == 1 and lex_tokens[0].terminal == CONTENT_TERMINAL:
+            if (
+                len(lex_tokens) == 1
+                and lex_tokens[0].terminal == CONTENT_TERMINAL
+                and self._pending_open_transition is None
+            ):
                 events = self._emit_for_state(
                     lex_tokens[0].value,
                     token_count=lex_tokens[0].token_count,
@@ -294,9 +369,20 @@ class StreamingParserEngine:
         return events
 
     def finish(self) -> list[SemanticEvent]:
+        # If a `tool_start_lookahead` open was still undecided at end of
+        # stream, treat it as prose (no structural marker arrived). Emit
+        # the buffered content as text first so the consumer sees the
+        # full quoted region as one continuous text stream.
+        pending_drain: list[SemanticEvent] = []
+        if self._pending_open_transition is not None:
+            pending_drain.extend(self._cancel_pending_open())
+
         events = self._process_scanner_items(self._scanner.flush_pending())
 
         events.extend(self._process_lex_tokens(self._lexer.flush()))
+
+        if pending_drain:
+            events = pending_drain + events
 
         if self._args_buffer:
             events.append(
@@ -383,6 +469,11 @@ class StreamingParserEngine:
 
     _REASONING_EVENTS = frozenset({EventType.REASONING_START, EventType.REASONING_END})
 
+    # Plain-content tokens that may follow a held `tool_start_lookahead`
+    # open while waiting on the next grammar token. Generous enough to
+    # survive a func-name word split across tiny streaming chunks.
+    _TOOL_START_LOOKAHEAD_CONTENT_LIMIT = 16
+
     def _compute_reasoning_markup_terminals(self) -> frozenset[str]:
         """Terminals the `skip_reasoning_parsing` bypass may neutralize.
 
@@ -413,19 +504,62 @@ class StreamingParserEngine:
     def _on_terminal(
         self, terminal: str, value: str, token_count: int = 0
     ) -> list[SemanticEvent]:
+        events: list[SemanticEvent] = []
+
+        # Resolve any held `tool_start_lookahead` open before consulting
+        # the transition table: `</tool_call>` cancels, any other
+        # terminal commits (real call ≥ one structural marker follows).
+        if self._pending_open_transition is not None:
+            if terminal == "TOOL_END":
+                events.extend(self._cancel_pending_open())
+                events.extend(self._emit_for_state(value, token_count))
+                return events
+            events.extend(self._commit_pending_open())
+
         key = (self.state, terminal)
         transition = self.config.transitions.get(key)
 
         if transition is None:
             if self._has_drops and terminal == DROP_TERMINAL:
-                return []
+                return events
             # The projected skip state may not define the wrapper closer.
             if self.skip_tool_parsing and terminal in self._tool_exit_terminals:
                 self._in_skipped_tool_span = False
-            return self._emit_for_state(value, token_count)
+            events.extend(self._emit_for_state(value, token_count))
+            return events
+
+        # A tool-opening terminal inside markdown code is a quotation, not a
+        # call: the model emits the same token for both, so only the code
+        # context distinguishes them. Emit the marker as literal text.
+        if (
+            self.config.tool_start_requires_prose
+            and self.state in self._PLAIN_STATES
+            and transition.next_state in self._TOOL_STATES
+            and (self._md_fence_len or self._md_inline_len)
+        ):
+            literal = value or self.config.terminal_literal(terminal) or ""
+            events.extend(self._emit_for_state(literal, token_count))
+            return events
+
+        # A tool-opening terminal in plain prose is held back when
+        # `tool_start_lookahead` is on, so the next grammar token can
+        # disambiguate a real call from a quoted marker. Skip the hold
+        # under `skip_tool_parsing` / `skip_reasoning_parsing` — those
+        # modes want tool blocks to flow through as content.
+        if (
+            self.config.tool_start_lookahead
+            and transition.next_state in self._TOOL_STATES
+            and self.state in self._PLAIN_STATES
+            and not (self._md_fence_len or self._md_inline_len)
+            and not self.skip_tool_parsing
+            and not self.skip_reasoning_parsing
+        ):
+            self._start_pending_open(transition, terminal, value, token_count)
+            return events
 
         if self.skip_reasoning_parsing and terminal in self._reasoning_markup_terminals:
-            return self._emit_for_state(value, token_count)
+            events.extend(self._emit_for_state(value, token_count))
+            return events
 
         if self.skip_tool_parsing and terminal in self._tool_terminals:
             # Inkling reuses one terminal for tool, text, and reasoning exits.
@@ -449,42 +583,97 @@ class StreamingParserEngine:
                 # hands the block to the tool pass.
                 if EventType.REASONING_END in transition.events:
                     self.state = ParserState.CONTENT
-                    return [
+                    events.append(
                         SemanticEvent(
                             EventType.REASONING_END,
                             value=value,
                             tool_index=self.tool_index,
                         ),
+                    )
+                    events.append(
                         SemanticEvent(
                             EventType.TEXT_CHUNK,
                             value=value,
                             tool_index=self.tool_index,
                         ),
-                    ]
+                    )
+                    return events
                 elif leaving_message_header:
                     self.state = ParserState.CONTENT
-                    return [
+                    events.append(
                         SemanticEvent(
                             EventType.TEXT_CHUNK,
                             value=value,
                             tool_index=self.tool_index,
-                        )
-                    ]
+                        ),
+                    )
+                    return events
                 content_type = self.config.content_events.get(self.state)
                 if content_type is not None:
-                    return [
+                    events.append(
                         SemanticEvent(
                             content_type, value=value, tool_index=self.tool_index
-                        )
-                    ]
-                return []
+                        ),
+                    )
+                    return events
+                return events
 
         if transition.skip_in_token_id_mode and self._ever_had_token_ids:
-            return self._emit_for_state(value, token_count)
+            events.extend(self._emit_for_state(value, token_count))
+            return events
 
-        return self._apply_transition(transition, value, token_count)
+        events.extend(self._apply_transition(transition, value, token_count))
+        return events
+
+    def _track_code_context(self, text: str) -> None:
+        """Update markdown code state from plain-state text.
+
+        A fenced block opens with a backtick run of 3+ at line start and
+        closes at line start with a run at least as long; elsewhere a
+        backtick run opens an inline span that the next equal-length run
+        closes. Inline spans reset at a newline so an unclosed one cannot
+        outlive its line and hide a real call.
+        """
+        i = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c == "\n":
+                self._md_inline_len = 0
+                self._md_at_line_start = True
+                i += 1
+                continue
+            if c == "`":
+                j = i
+                while j < n and text[j] == "`":
+                    j += 1
+                run = j - i
+                if self._md_fence_len:
+                    if self._md_at_line_start and run >= self._md_fence_len:
+                        self._md_fence_len = 0
+                elif self._md_at_line_start and run >= 3:
+                    self._md_fence_len = run
+                elif self._md_inline_len:
+                    if run == self._md_inline_len:
+                        self._md_inline_len = 0
+                else:
+                    self._md_inline_len = run
+                self._md_at_line_start = False
+                i = j
+                continue
+            if c not in " \t":
+                self._md_at_line_start = False
+            i += 1
 
     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+        # Either prose-position flag needs the markdown context tracked:
+        # `tool_start_requires_prose` cancels openers inside code, and
+        # `tool_start_lookahead`'s hold gate excludes them. Tracking on
+        # only one flag would leave the other reading stale state.
+        if (
+            self.config.tool_start_requires_prose or self.config.tool_start_lookahead
+        ) and self.state in self._PLAIN_STATES:
+            self._track_code_context(text)
         if self.state == ParserState.MESSAGE_HEADER:
             self._message_header_buffer += text
             self._message_header_token_count += token_count
@@ -517,6 +706,19 @@ class StreamingParserEngine:
     def _on_content(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
         if not text:
             return []
+        if self._pending_open_transition is not None:
+            # Buffer plain content while a `tool_start_lookahead` open is
+            # held. If the lookahead budget is exhausted, no structural
+            # terminal arrived — cancel and emit the buffered stream as
+            # text, including the held opener.
+            self._pending_open_content.append((text, token_count))
+            self._pending_open_content_count += 1
+            if (
+                self._pending_open_content_count
+                > self._TOOL_START_LOOKAHEAD_CONTENT_LIMIT
+            ):
+                return self._cancel_pending_open()
+            return []
         return self._emit_for_state(text, token_count)
 
     def _apply_transition(
@@ -529,6 +731,16 @@ class StreamingParserEngine:
         previous_state = self.state
         message_header = ""
         message_header_token_count = 0
+
+        # Reasoning and content are separate markdown documents: a fence left
+        # open in one must not hide (or reveal) a call in the other.
+        if (
+            (self.config.tool_start_requires_prose or self.config.tool_start_lookahead)
+            and previous_state in self._PLAIN_STATES
+            and transition.next_state in self._PLAIN_STATES
+            and previous_state is not transition.next_state
+        ):
+            self._reset_code_context()
 
         if (
             self.state == ParserState.TOOL_ARGS

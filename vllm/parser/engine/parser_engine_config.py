@@ -138,6 +138,28 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
+    # Recognize a tool-opening terminal only outside markdown code (an open
+    # fenced block or inline backtick span). GLM emits its call marker as one
+    # ordinary-vocab token even when quoting the wire format inside code, so
+    # the spelling cannot distinguish a call from a quotation; in code
+    # context the marker is literal text. Opt-in: configs that leave this
+    # False are unchanged.
+    tool_start_requires_prose: bool = False
+
+    # Defer a tool-opening terminal in plain prose until the next
+    # grammar token decides: structural markers commit, the close-only
+    # empty pattern cancels (real or quoted). Cost: a real zero-argument
+    # call cancels as if quoted.
+    tool_start_lookahead: bool = False
+
+    # Whether a THINK_START token counts as a reasoning-start boundary in
+    # `is_reasoning_end` (it re-opens reasoning after an end). Templates that
+    # repeat thinking blocks — and prompts whose tool-call examples precede
+    # the generation's opener — rely on it. GLM has no content -> reasoning
+    # transition, so a start token in content quotes the delimiter and must
+    # not undo the end; its config opts out.
+    reasoning_start_reopens: bool = True
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas
