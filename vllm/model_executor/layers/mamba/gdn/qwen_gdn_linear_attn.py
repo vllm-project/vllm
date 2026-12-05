@@ -461,14 +461,12 @@ def _resolve_gdn_prefill_backend(
         current_platform.is_device_capability_family(100)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
-    ):
-        supports_flashinfer = head_v_dim == 128
-        supports_cutedsl = True
-    elif (
+    ) or (
         current_platform.is_device_capability_family(110)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
+        supports_flashinfer = head_v_dim == 128
         supports_cutedsl = True
     elif (
         current_platform.is_device_capability_family(120)
