@@ -116,8 +116,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
-    kFp8StaticTokenSym,
     kInt8Static,
     kInt8StaticGroupScale,
     kMxfp8Dynamic,
@@ -634,7 +634,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         w2_input_scale: torch.Tensor,
     ):
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,
@@ -642,7 +642,6 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             w2_scale=w2_scale,
             w13_input_scale=w13_input_scale,
             w2_input_scale=w2_input_scale,
-            experts_cls=self.experts_cls,
         )
 
         # Replace parameters with updated versions. Note that this helper
@@ -1631,7 +1630,7 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
         layer.weight_block_size = self.weight_block_size
 
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.mxfp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -2829,7 +2828,7 @@ class KFp8StaticChannel(QuantKeyScheme):
     """Per-channel static FP8 weight (the 'PcPt' weight). Weight-role only —
     there is no static per-channel *activation* today."""
 
-    key = kFp8StaticTokenSym
+    key = kFp8StaticChannelSym
 
     def create_weights(self, layer, role, ctx, shapes, wl) -> None:
         if role is not WEIGHT:
@@ -3077,7 +3076,7 @@ SCHEME_FOR: dict[QuantKey | None, QuantKeyScheme] = {
     kNvfp4Static: KNvfp4Static(),
     kNvfp4Dynamic: KNvfp4Dynamic(),
     kFp8StaticTensorSym: KFp8StaticTensor(),
-    kFp8StaticTokenSym: KFp8StaticChannel(),
+    kFp8StaticChannelSym: KFp8StaticChannel(),
     kFp8Static128BlockSym: KFp8Block128(),
     kMxfp8Static: KMxfp8Static(),
     kInt8Static: KInt8Static(),
@@ -3296,7 +3295,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         return isinstance(w, QuantKey) and (
             w.dtype == FP4_DTYPE
             or (
-                w in (kFp8StaticTensorSym, kFp8StaticTokenSym)
+                w in (kFp8StaticTensorSym, kFp8StaticChannelSym)
                 and isinstance(self.kernel, CutlassFP8ScaledMMLinearKernel)
                 and type(self.fmt) is FormatScheme
             )
@@ -3368,7 +3367,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 raise RuntimeError(
                     f"{type(self.kernel).__name__} cannot use pre-processed weights"
                 )
-            if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticTokenSym):
+            if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticChannelSym):
                 layer.processed_weight_dims = (0, 1)
             elif self.spec.weight == kFp8Static128BlockSym:
                 logical_out = layer.output_size_per_partition
@@ -3456,7 +3455,7 @@ def resolve(algo: str, subcfg, prefix: str):
         # PcPt: per-channel static weight, dynamic per-token activation (W8A8).
         ctx = CkptCtx()
         return (
-            QuantSpec(weight=kFp8StaticTokenSym, activation=kFp8DynamicTokenSym),
+            QuantSpec(weight=kFp8StaticChannelSym, activation=kFp8DynamicTokenSym),
             ctx,
             None,
         )
