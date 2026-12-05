@@ -40,7 +40,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncOutput, async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
@@ -48,6 +49,7 @@ from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
@@ -656,6 +658,37 @@ def test_async_copy_to_np_does_not_alias_reused_buffer():
     buffer.fill_(1)
 
     assert snapshot.tolist() == [0, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA streams")
+def test_async_output_delivers_verified_tokens_once():
+    """A deferred proposal consumes a trimmed copy of the native samples."""
+    counts = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    output = AsyncOutput(
+        ModelRunnerOutput(req_ids=["verified", "incomplete-prefill"]),
+        SamplerOutput(
+            sampled_token_ids=torch.tensor([[11, 12, -1], [21, -1, -1]], device="cuda"),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=counts,
+            num_rejected=torch.tensor([1, 0], dtype=torch.int32, device="cuda"),
+        ),
+        counts,
+        main_stream=torch.cuda.current_stream(),
+        copy_stream=torch.cuda.Stream(),
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+    observed = []
+
+    def consume(tokens: list[list[int]]) -> None:
+        observed.append(tuple(tuple(row) for row in tokens))
+        tokens[0][0] = 99
+
+    output.on_sampled_tokens = consume
+    assert output.get_output().sampled_token_ids == [[11, 12], []]
+    assert output.get_output().sampled_token_ids == [[11, 12], []]
+    assert observed == [((11, 12), ())]
 
 
 @pytest.mark.parametrize(
