@@ -87,6 +87,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("moe_gptq_gemm_rdna3", torch::kCUDA, &moe_gptq_gemm_rdna3);
 #endif
 
+#ifdef VLLM_ROCM_GFX942
+  // W4A16 group-32 MoE GEMM for CDNA3 (gfx942) on the w4_cdna_pack layout.
+  rocm_ops.def(
+      "moe_w4_gemm_cdna(Tensor a, Tensor! c, Tensor wd, Tensor sz, "
+      "Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int a_div, int output_topk, "
+      "int block_size_m, bool act) -> ()");
+  rocm_ops.impl("moe_w4_gemm_cdna", torch::kCUDA, &moe_w4_gemm_cdna);
+#endif
+
 #ifdef VLLM_ROCM_GFX11
   // Fused int4 x int8 (W4A8) MoE decode for RDNA3/RDNA3.5 (gfx11).
   rocm_ops.def(
