@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         NixlBaseConnectorWorker,
     )
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -91,6 +91,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
+        return True
+
+    @property
+    def supports_transfer_polling(self) -> bool:
         return True
 
     def __init__(
@@ -139,12 +143,33 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "NixlConnector PCP producers do not support bidirectional KV transfer."
             )
 
+        if parallel_config.pipeline_parallel_size > 1:
+            if kv_role != "kv_producer":
+                raise NotImplementedError(
+                    "NIXL connectors support pipeline_parallel_size > 1 only for "
+                    "kv_producer. Use pipeline_parallel_size=1 for kv_consumer "
+                    "or kv_both."
+                )
+            if vllm_config.kv_transfer_config.get_from_extra_config(
+                "bidirectional_kv_xfer", False
+            ):
+                raise NotImplementedError(
+                    "NIXL connectors do not support bidirectional KV transfer with PP. "
+                    "Set pipeline_parallel_size=1 or disable bidirectional_kv_xfer."
+                )
+
         self.kv_cache_config = kv_cache_config
-        self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_transfer_config = vllm_config.kv_transfer_config
         # Subclasses must set self.connector_scheduler and self.connector_worker
         self.connector_scheduler: NixlBaseConnectorScheduler | None = None
         self.connector_worker: NixlBaseConnectorWorker | None = None
+
+    @property
+    def engine_id(self) -> EngineId:
+        # Read from the config, which a checkpoint restore updates.
+        engine_id = self.kv_transfer_config.engine_id
+        assert engine_id is not None
+        return engine_id
 
     ############################################################
     # Class Methods
@@ -206,6 +231,11 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
@@ -336,6 +366,18 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
 
+    def checkpoint_prepare(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_prepare()
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_restore()
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.checkpoint_restore()
+
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Get the KVConnector handshake metadata for this connector.
         This metadata is used for out-of-band connector handshake
@@ -382,6 +424,12 @@ class NixlPullConnector(NixlBaseConnector):
         # Sleep mode is only validated with the UCX backend.
         return kv_transfer_config.get_from_extra_config("backends", ["UCX"]) == ["UCX"]
 
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
+        # UCX state from before the capture breaks the restore, so the agent
+        # must be created at restore.
+        return vllm_config.model_config.checkpoint_prepare_on_startup
+
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None
         self.connector_worker.unregister_kv_caches()
@@ -407,10 +455,6 @@ class NixlPushConnector(NixlBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
-            raise ValueError(
-                "NixlPushConnector does not support decode_context_parallel_size > 1."
-            )
         self.connector_scheduler: NixlPushConnectorScheduler | None = None
         self.connector_worker: NixlPushConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:

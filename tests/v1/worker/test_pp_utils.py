@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PP helpers of the V2 model runner: which rows the sampled-token broadcast
-must carry, and which received tensors do not match their buffers."""
+"""Which rows the PP sampled-token broadcast must carry."""
 
 from unittest.mock import Mock
 
@@ -9,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -172,48 +172,33 @@ def test_finishing_prefill_row_does_not_drop_a_sibling_row():
 
 
 @pytest.mark.parametrize(
-    ("received_dtype", "buffer_dtype", "lossy"),
+    ("num_tokens", "sender_padded", "receiver_padded", "lines_up"),
     [
-        # An FP32 residual stream received into a model-dtype buffer.
-        (torch.float32, torch.bfloat16, True),
-        # Same width, but BF16 has fewer mantissa bits and FP16 less range.
-        (torch.float16, torch.bfloat16, True),
-        (torch.bfloat16, torch.float16, True),
-        (torch.bfloat16, torch.bfloat16, False),
-        (torch.bfloat16, torch.float32, False),
-        (torch.float8_e4m3fn, torch.bfloat16, False),
+        (5, 8, 8, True),
+        # TP rank 0 holds every token on both stages.
+        (2, 8, 16, True),
+        (5, 8, 16, False),
+        (9, 12, 16, False),
+        (3, 16, 8, False),
     ],
 )
-def test_warns_only_when_the_buffer_narrows(
-    caplog_vllm, received_dtype, buffer_dtype, lossy
+def test_sequence_shard_check_compares_both_stages_tp_split(
+    monkeypatch, num_tokens, sender_padded, receiver_padded, lines_up
 ):
-    """A stage boundary may widen a received tensor, but not round it silently."""
-    received = {"hidden_states": torch.zeros(4, 8, dtype=received_dtype)}
-    buffers = {"hidden_states": torch.zeros(4, 8, dtype=buffer_dtype)}
+    """A sequence-sharded stage reads the previous stage's TP rows as its own,
+    which is right only if both stages split the batch over TP alike."""
+    tp_size = 4
+    monkeypatch.setattr(
+        pp_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    handler = object.__new__(pp_utils.PPHandler)
+    handler.sequence_sharded = True
+    # What the previous stage sends: its rows, cut to the real tokens.
+    sent_rows = min(-(-sender_padded // tp_size), num_tokens)
+    received = IntermediateTensors({"hidden_states": torch.empty(sent_rows, 2)})
 
-    pp_utils.check_received_tensors(received, buffers)
-
-    warnings = [r.getMessage() for r in caplog_vllm.records if r.levelname == "WARNING"]
-    assert len(warnings) == int(lossy)
-    assert all("'hidden_states'" in w for w in warnings)
-
-
-def test_rejects_a_missing_or_reshaped_tensor():
-    """A missing tensor would leave the buffer stale, and a per-token shape that
-    broadcasts into the buffer would fill it with wrong values."""
-    buffers = {"hidden_states": torch.zeros(4, 2, 8)}
-
-    with pytest.raises(ValueError, match="does not send"):
-        pp_utils.check_received_tensors({}, buffers)
-    with pytest.raises(ValueError, match="per-token shape"):
-        pp_utils.check_received_tensors({"hidden_states": torch.zeros(4, 8)}, buffers)
-
-
-def test_warns_about_a_tensor_without_a_buffer(caplog_vllm):
-    """The per-step copy drops a received tensor that has no buffer."""
-    received = {"hidden_states": torch.zeros(4, 8), "ds_3": torch.zeros(4, 8)}
-
-    pp_utils.check_received_tensors(received, {"hidden_states": torch.zeros(4, 8)})
-
-    warnings = [r.getMessage() for r in caplog_vllm.records if r.levelname == "WARNING"]
-    assert len(warnings) == 1 and "'ds_3'" in warnings[0]
+    if lines_up:
+        handler.check_sequence_shard(received, num_tokens, receiver_padded)
+    else:
+        with pytest.raises(RuntimeError, match="pad every batch alike"):
+            handler.check_sequence_shard(received, num_tokens, receiver_padded)
