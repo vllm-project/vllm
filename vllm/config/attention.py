@@ -160,12 +160,12 @@ class AttentionConfig:
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
     tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (currently HY4) shard on
-    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
-    `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
-    local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its
-    indexer prefill this way and all-gathers the top-k back, with its
-    attention sharded by head."""
+    DCP). On ROCm, models that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3
+    DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
+    `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
+    gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
+    DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
+    all-gathers the top-k back, with its attention sharded by head."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded
@@ -184,6 +184,13 @@ class AttentionConfig:
     """Minimum number of tokens after a step's decodes (requests of at most
     1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
+
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Threshold the mean context length of a step's tokens after its decodes
+    (sequence length, weighted by query tokens) must exceed for
+    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention work to amortize the all-to-all exchanges. None skips the check.
+    Defaults to 4096 on ROCm and None elsewhere."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse

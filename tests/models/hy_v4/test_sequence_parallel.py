@@ -129,6 +129,7 @@ def test_ihc_shards_rows_and_preserves_generation(
                 "backend": backend,
                 "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": 64,
+                "sparse_mla_shard_q_min_avg_context": 1,
             },
             gpu_memory_utilization=0.1,
         ) as runner:
