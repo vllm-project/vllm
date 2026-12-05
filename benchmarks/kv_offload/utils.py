@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.request import urlopen
 
+from prometheus_client.parser import text_string_to_metric_families
+
 if TYPE_CHECKING:
     from benchmark_tiering import Scenario
 
@@ -431,7 +433,50 @@ class VLLMServer:
         self.stop()
 
 
-class GuideLLM:
+class BenchDriver:
+    def __init__(self, port: int) -> None:
+        self.port = port
+
+    def _scrape_counters(self) -> dict:
+        with urlopen(f"http://127.0.0.1:{self.port}/metrics", timeout=5) as response:
+            body = response.read().decode()
+        return {
+            (sample.name, tuple(sorted(sample.labels.items()))): sample.value
+            for family in text_string_to_metric_families(body)
+            if family.type == "counter"
+            for sample in family.samples
+            if sample.name == f"{family.name}_total"
+        }
+
+    @contextlib.contextmanager
+    def capture_metrics(self):
+        """Collect labeled counter deltas over a benchmark run."""
+        metrics = {}
+        before = None
+        try:
+            before = self._scrape_counters()
+        except (OSError, ValueError) as exc:
+            metrics["error"] = f"Before run: {exc}"
+        try:
+            yield metrics
+        finally:
+            try:
+                after = self._scrape_counters()
+            except (OSError, ValueError) as exc:
+                metrics.setdefault("error", f"After run: {exc}")
+            else:
+                if before is not None:
+                    metrics["counters"] = [
+                        {
+                            "name": name,
+                            "labels": dict(labels),
+                            "delta": value - before.get((name, labels), 0),
+                        }
+                        for (name, labels), value in sorted(after.items())
+                    ]
+
+
+class GuideLLM(BenchDriver):
     """Drives the guidellm load against a running server and parses metrics."""
 
     def __init__(
@@ -442,13 +487,13 @@ class GuideLLM:
         turns: int,
         random_seed: int,
     ) -> None:
-        self.port = port
+        super().__init__(port)
         self.max_seconds = max_seconds
         self.phases = phases
         self.turns = turns
         self.random_seed = random_seed
 
-    def run(self, spec: Scenario, log_path: Path) -> tuple[str, dict]:
+    def run(self, spec: Scenario, log_path: Path) -> tuple[str, dict, dict]:
         prefix_count = max(4 * spec.concurrency, 256)
         data = {
             "kind": "synthetic_text",
@@ -483,7 +528,7 @@ class GuideLLM:
             "--output",
             f"kind=json,path={log_path.parent / 'guidellm.json'}",
         ]
-        with log_path.open("w") as log:
+        with self.capture_metrics() as metrics, log_path.open("w") as log:
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
             try:
                 return_code = proc.wait()
@@ -498,7 +543,8 @@ class GuideLLM:
         if return_code != 0:
             raise subprocess.CalledProcessError(return_code, cmd)
         result = self._parse_report(log_path.with_name("guidellm.json"))
-        return self.status_from_request_totals(result["request_totals"]), result
+        status = self.status_from_request_totals(result["request_totals"])
+        return status, result, metrics
 
     @staticmethod
     def status_from_request_totals(request_totals: dict[str, int]) -> str:
