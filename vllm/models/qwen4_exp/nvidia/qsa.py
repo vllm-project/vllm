@@ -81,9 +81,9 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
-    qsa_nvfp4_triton_attention,
     qsa_store_nvfp4_cache,
 )
+from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton_attention
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,

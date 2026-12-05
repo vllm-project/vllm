@@ -103,7 +103,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
     if owner.impl.triton_nvfp4:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
             warmup_qsa_nvfp4_triton_attention,
         )
 

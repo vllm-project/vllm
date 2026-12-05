@@ -25,6 +25,9 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
+    qsa_nvfp4_triton_attention,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
@@ -725,7 +728,7 @@ def test_qsa_nvfp4_triton_reader_matches_reference(num_rows):
         2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
     )
     out = torch.empty_like(q)
-    qsa_nvfp4_ops.qsa_nvfp4_triton_attention(
+    qsa_nvfp4_triton_attention(
         q, k, v, blocks, table, token_to_req, positions, 4, out, gate
     )
     logical = _expand_qsa_indices_reference(
