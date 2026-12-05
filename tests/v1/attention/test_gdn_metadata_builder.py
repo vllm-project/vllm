@@ -12,6 +12,7 @@ import torch
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    CheckpointingMambaLayer,
     create_common_attn_metadata,
     create_vllm_config,
     register_mamba_layers,
@@ -155,8 +156,10 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    two_slot_layers: tuple[bool, ...] = (),
 ) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with minimal config."""
+    """Create a GDNAttentionMetadataBuilder with minimal config, after
+    registering one Mamba layer per `two_slot_layers` flag."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -170,6 +173,10 @@ def _create_gdn_builder(
             num_speculative_tokens=num_speculative_tokens,
             enable_adaptive_verification=adaptive_verification,
         )
+    forward_context = vllm_config.compilation_config.static_forward_context
+    for i, two_slot in enumerate(two_slot_layers):
+        forward_context[f"layer.{i}"] = layer = CheckpointingMambaLayer(None)
+        layer.use_two_slot_spec_state = two_slot
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=((16, 64),),
@@ -239,18 +246,28 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
 
+@pytest.mark.parametrize("two_slot", [False, True], ids=["per_token", "two_slot"])
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 @pytest.mark.parametrize("full_cuda_graph", [False, True])
 @pytest.mark.parametrize(
     "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
 )
 def test_update_block_table_matches_build(
-    test_case: GDNBuildTestCase, full_cuda_graph: bool, enable_prefix_caching: bool
+    test_case: GDNBuildTestCase,
+    full_cuda_graph: bool,
+    enable_prefix_caching: bool,
+    two_slot: bool,
 ):
-    """update_block_table() on another group's metadata matches build()."""
+    """update_block_table() on another group's metadata matches build(), and
+    spec decodes get one state column per window token, or two under a
+    two-slot verify."""
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
     src, dst, ref = (
-        _create_gdn_builder(test_case.num_speculative_tokens, full_cuda_graph)
+        _create_gdn_builder(
+            test_case.num_speculative_tokens,
+            full_cuda_graph,
+            two_slot_layers=(True,) if two_slot else (),
+        )
         for _ in range(3)
     )
     for builder in (src, dst, ref):
@@ -289,6 +306,27 @@ def test_update_block_table_matches_build(
         # FULL graph state indices land in this group's own buffers.
         if full_cuda_graph and meta.num_prefills == 0 and actual is not None:
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
+    if meta.spec_state_indices_tensor is not None:
+        width = 2 if two_slot else test_case.num_speculative_tokens + 1
+        assert meta.spec_state_indices_tensor.shape[1] == width
+
+
+@pytest.mark.parametrize(
+    ("two_slot_layers", "num_speculative_blocks"),
+    [((True, True), 1), ((True, False), 3), ((), 3)],
+)
+def test_two_slot_spec_state_reserves_one_draft_block(
+    two_slot_layers: tuple[bool, ...], num_speculative_blocks: int
+):
+    """A two-slot verify uses the running state slot and one record slot, so
+    when every Mamba layer has one, each request reserves one draft-state block
+    and spec decodes get two state columns, in FULL CUDA graph capture too."""
+    builder = _create_gdn_builder(3, True, two_slot_layers=two_slot_layers)
+    assert builder.num_speculative_blocks == num_speculative_blocks
+    batch = BatchSpec(seq_lens=[4] * 4, query_lens=[4] * 4)
+    meta = builder.build_for_cudagraph_capture(_common_attn_metadata(builder, batch))
+    assert meta.spec_state_indices_tensor is not None
+    assert meta.spec_state_indices_tensor.shape == (4, 1 + num_speculative_blocks)
 
 
 def test_has_initial_state_after_reclassification():
