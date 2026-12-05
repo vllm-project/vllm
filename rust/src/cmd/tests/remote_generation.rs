@@ -181,6 +181,10 @@ async fn remote_completion(
                 );
                 assert_eq!(sampling.logprobs, Some(1));
                 assert_eq!(sampling.prompt_logprobs, Some(1));
+                assert_eq!(
+                    serde_json::to_value(sampling.extra_args).unwrap(),
+                    json!({"example_extension": ["blue", u64::MAX, 1.0]})
+                );
                 let outputs: EngineCoreOutputs = RequestBatchOutputs {
                     outputs: [
                         (first_chunk, None, None, Some(logprobs(&[43]))),
@@ -232,6 +236,7 @@ async fn remote_completion(
         "prompt": [21, 43],
         "max_tokens": 4,
         "seed": 9_007_199_254_740_993_i64,
+        "vllm_xargs": {"example_extension": ["blue", u64::MAX, 1.0]},
         "presence_penalty": 0,
         "frequency_penalty": 0,
         "logprobs": 1,

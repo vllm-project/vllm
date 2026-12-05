@@ -81,6 +81,9 @@ pub(crate) fn to_grpc_request(
             prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
             ..Default::default()
         }),
+        extra_args_json: sampling_params
+            .extra_args
+            .map(|args| Value::Object(args.into_iter().collect()).to_string()),
         priority: request.priority,
         session_id: request.session_id,
         watermarking: Some(sampling_params.watermarking),
