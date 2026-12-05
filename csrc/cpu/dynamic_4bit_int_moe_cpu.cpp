@@ -2,6 +2,8 @@
 #include <ATen/Parallel.h>
 #include <torch/all.h>
 
+#include <vector>
+
 // _dyn_quant_matmul_4bit is only available on AArch64.
 #if defined(__aarch64__)
   #include <ATen/ops/_dyn_quant_matmul_4bit.h>
@@ -79,6 +81,10 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
   // expert_tokens = [tokens indices for expert 0, ...]
   // expert_gates = [router weights for tokens assigned to expert 0, ...]
   auto expert_tokens = at::empty({offsets[E]}, ids_c.options());
+  // pos[t * K + k] = row of Y_all holding token t's k-th expert output.
+  // Y_all is grouped by expert, so this mapping is only known here; keeping
+  // it lets the combine gather each token's rows directly.
+  std::vector<int64_t> pos(N);
   auto expert_gates = at::empty({offsets[E]}, gates_c.options());
   {
     c10::SmallVector<int64_t, 64> cursor(E, 0);
@@ -98,6 +104,7 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
               const int64_t p = offsets[e] + (cursor[e]++);
               tok_ptr[p] = t;
               gate_ptr[p] = gts_ptr[idx];
+              pos[idx] = p;
             }
           }
         });
@@ -160,16 +167,52 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
     }
   });
 
-  if (!apply_router_weight_on_input) {
-    Y_all = Y_all.mul(expert_gates.unsqueeze(1));
-  }
-  if (Y_all.scalar_type() != output_dtype) {
-    Y_all = Y_all.to(output_dtype);
-  }
-
-  auto out = at::zeros({T, hidden_size}, x.options());
-  out =
-      at::index_add(out, /*dim=*/0, /*index=*/expert_tokens, /*source=*/Y_all);
+  // out[t] = sum_k gate[t,k] * Y_all[pos[t,k]]. Summing straight into out
+  // avoids a gated copy of Y_all, a zero-filled output and index_add's
+  // generic scatter. The sum is kept in fp32 and rounded to the output dtype
+  // once, instead of after the gate multiply and after every partial sum.
+  auto out = at::empty({T, hidden_size}, x.options());
+  // Hidden is split into blocks so the fp32 accumulator fits on the stack and
+  // small batches still yield several work items.
+  constexpr int64_t kBlk = 512;
+  const int64_t nblk = (hidden_size + kBlk - 1) / kBlk;
+  const bool apply_gate = !apply_router_weight_on_input;
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::BFloat16, at::ScalarType::Half, Y_all.scalar_type(),
+      "moe_combine_src", [&] {
+        using src_t = scalar_t;
+        const auto* y_ptr = Y_all.data_ptr<src_t>();
+        const auto* g_ptr = gates_c.data_ptr<src_t>();
+        AT_DISPATCH_FLOATING_TYPES_AND2(
+            at::ScalarType::BFloat16, at::ScalarType::Half, output_dtype,
+            "moe_combine_dst", [&] {
+              auto* o_ptr = out.data_ptr<scalar_t>();
+              // Each item writes a disjoint slice of out and only reads shared
+              // inputs; the fixed k order makes results independent of the
+              // thread count. An item is only K * kBlk FMAs, so a grain of 4
+              // runs tiny batches inline and gives each thread several items.
+              at::parallel_for(0, T * nblk, 4, [&](int64_t b0, int64_t b1) {
+                float acc[kBlk];
+                for (int64_t b = b0; b < b1; ++b) {
+                  const int64_t t = b / nblk;
+                  const int64_t h0 = (b % nblk) * kBlk;
+                  const int64_t hn = std::min(kBlk, hidden_size - h0);
+                  for (int64_t h = 0; h < hn; ++h) acc[h] = 0.f;
+                  for (int64_t k = 0; k < K; ++k) {
+                    const int64_t idx = t * K + k;
+                    const float g =
+                        apply_gate ? static_cast<float>(g_ptr[idx]) : 1.f;
+                    const src_t* yr = y_ptr + pos[idx] * hidden_size + h0;
+                    for (int64_t h = 0; h < hn; ++h)
+                      acc[h] += g * static_cast<float>(yr[h]);
+                  }
+                  scalar_t* orow = o_ptr + t * hidden_size + h0;
+                  for (int64_t h = 0; h < hn; ++h)
+                    orow[h] = static_cast<scalar_t>(acc[h]);
+                }
+              });
+            });
+      });
 
   return out;
 }
