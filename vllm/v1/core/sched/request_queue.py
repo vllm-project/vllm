@@ -16,6 +16,9 @@ class SchedulingPolicy(Enum):
 
     FCFS = "fcfs"
     PRIORITY = "priority"
+    # Longest-prefix-match. The queue is a plain FCFS deque; the scheduler
+    # reorders it each step by cached-prefix depth (see Scheduler).
+    PEEK_LPM = "peek-lpm"
 
 
 class RequestQueue(ABC):
@@ -257,7 +260,9 @@ def create_request_queue(
     queue: RequestQueue
     if policy == SchedulingPolicy.PRIORITY:
         queue = PriorityRequestQueue()
-    elif policy == SchedulingPolicy.FCFS:
+    elif policy in (SchedulingPolicy.FCFS, SchedulingPolicy.PEEK_LPM):
+        # peek-lpm keeps arrival order in the queue and is reordered per step
+        # by the scheduler, so it rides on the FCFS deque.
         queue = FCFSRequestQueue()
     else:
         raise ValueError(f"Unknown scheduling policy: {policy}")
