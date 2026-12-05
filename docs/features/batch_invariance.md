@@ -164,6 +164,8 @@ When batch invariance is enabled, vLLM:
 9. On SM100, SM103 and SM107, runs the bf16 unquantized linear layers and the bf16 LM head on FlashInfer's
    batch-invariant GEMM (`mm_bf16(..., batch_invariant=True)`) instead of the Triton persistent matmul. It computes the
    same bits as the Triton kernel; the FlashInfer autotune pass at startup compiles its kernels before CUDA graph capture.
+10. On SM10x, runs NVFP4 (W4A4) and MXFP8 linear layers on FlashInfer's batch-invariant classes (`mm_fp4` / `mm_mxfp8`
+    with `batch_invariant=True`), ahead of CUTLASS NVFP4 and MXFP8 emulation.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

@@ -3,6 +3,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -23,6 +24,7 @@ from vllm.utils.flashinfer import (
     flashinfer_scaled_fp4_mm,
     has_flashinfer,
     has_flashinfer_b12x_gemm,
+    has_flashinfer_batch_invariant_gemm,
     has_flashinfer_bf16_fp4,
 )
 
@@ -119,6 +121,8 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
 
+    _MM_KWARGS: dict = {"backend": "cute-dsl"}
+
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic
 
@@ -162,7 +166,7 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
             layer.weight_scale,
             layer.alpha,
             qa.orig_dtype,
-            backend="cute-dsl",
+            **self._MM_KWARGS,
         )
 
         out = slice_nvfp4_output(out, output_size)
@@ -170,6 +174,28 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
         if bias is not None:
             out = out + bias
         return out.view(*qa.orig_shape[:-1], output_size)
+
+
+class FlashInferBatchInvariantNvFp4LinearKernel(FlashInferCuteDslNvFp4LinearKernel):
+    """FlashInfer's batch-invariant NVFP4 GEMM, `mm_fp4(..., batch_invariant=True)`,
+    under VLLM_BATCH_INVARIANT on SM10x. Every configuration of the class computes
+    the same bits, and none depends on the row count. It keeps the CuTe-DSL
+    kernel's layout: the CUTLASS-padded weight, 128x4 swizzled scales, and the
+    static global scales folded into `alpha`."""
+
+    _MM_KWARGS: dict = {"backend": "auto", "batch_invariant": True}
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not (envs.VLLM_BATCH_INVARIANT and has_flashinfer_batch_invariant_gemm()):
+            return False, "requires VLLM_BATCH_INVARIANT=1, SM10x and FlashInfer"
+        return True, None
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
 
 class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):

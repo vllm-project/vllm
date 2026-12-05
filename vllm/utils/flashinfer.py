@@ -1087,6 +1087,7 @@ if has_flashinfer():
         backend: str,
         block_size: int = 16,
         use_nvfp4: bool = True,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
@@ -1101,6 +1102,7 @@ if has_flashinfer():
             use_8x4_sf_layout=use_8x4_sf_layout,
             use_nvfp4=use_nvfp4,
             backend=backend,
+            batch_invariant=batch_invariant,
         )
 
     def flashinfer_mm_fp4_fake(
@@ -1114,6 +1116,7 @@ if has_flashinfer():
         backend: str,
         block_size: int = 16,
         use_nvfp4: bool = True,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         return torch.empty(A.shape[0], B.shape[1], dtype=dtype, device=A.device)
 
@@ -1293,6 +1296,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
@@ -1305,6 +1309,7 @@ if has_flashinfer():
             out_dtype=out_dtype,
             backend=backend,
             use_8x4_sf_layout=use_8x4_sf_layout,
+            batch_invariant=batch_invariant,
         )
 
     def mm_mxfp8_fake(
@@ -1315,6 +1320,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         # A is [m, k], B is [k, n] -> output [m, n]
         return torch.empty(A.shape[0], B.shape[1], dtype=out_dtype, device=A.device)
@@ -1367,6 +1373,7 @@ def flashinfer_scaled_fp4_mm(
     backend: str,
     block_size: int = 16,
     use_nvfp4: bool = True,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     assert a.ndim == 2 and b.ndim == 2
     assert block_scale_a.ndim == 2 and block_scale_b.ndim == 2
@@ -1393,6 +1400,7 @@ def flashinfer_scaled_fp4_mm(
         backend=backend,
         block_size=block_size,
         use_nvfp4=use_nvfp4,
+        batch_invariant=batch_invariant,
     )
 
 
