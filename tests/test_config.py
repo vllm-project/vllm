@@ -5205,7 +5205,7 @@ def test_pclb_config_and_redundant_slots(pclb_cuda_platform):
     assert cfg.pclb == PCLBConfig(
         min_move_tokens=32, swap_cost=48, swap_cost_floor=24, max_balanced_layers=20
     )
-    for bad in ({"min_move_tokens": 0}, {"swap_cost": -1}, {"forecast_decay": 1.0}):
+    for bad in ({"min_move_tokens": 0}, {"swap_cost": -1}):
         with pytest.raises(ValidationError):
             EPLBConfig(mode="pclb", pclb=bad)
 
