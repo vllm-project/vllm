@@ -435,13 +435,11 @@ class EplbState:
         the thread keeps running and FT recovery clears it, except after a
         policy process failure, which ends the thread.
         """
-        self.async_cycles_pending = 0
+        self.async_worker_error_lock = threading.Lock()
         """
-        Transfer cycles signalled to the async worker and not yet finished.
-        FT recovery waits for zero before it resets this state and rebuilds
-        the groups. Guarded by `async_cycle_done`.
+        Guards `async_worker_error` together with `ft_reset_epoch`, so the
+        worker never sets the error of a cycle FT recovery already interrupted.
         """
-        self.async_cycle_done = threading.Condition()
         self.device_index: int | None = None
         """
         Device index for the async EPLB worker thread.
@@ -1167,9 +1165,7 @@ class EplbState:
                 eplb_model_state.rebalanced = True
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile):
-            with self.async_cycle_done:
-                self.rearrange_event.record()
-                self.async_cycles_pending += 1
+            self.rearrange_event.record()
         return None
 
     def start_async_loop(

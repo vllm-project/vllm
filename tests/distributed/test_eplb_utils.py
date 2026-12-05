@@ -715,6 +715,18 @@ def _signal_rearrangement(state: EplbState) -> None:
     assert state.model_states["m"].rebalanced
 
 
+def _complete_rearrangement(run: SimpleNamespace) -> None:
+    """Signal a rearrangement and apply every layer of it."""
+    _signal_rearrangement(run.state)
+    num_layers = run.model_state.model.num_moe_layers
+    for _ in range(num_layers):
+        run.probe.expect("published")
+        run.state.step()
+    run.probe.expect("idle")
+    assert run.applied == list(range(num_layers))
+    assert not run.model_state.rebalanced
+
+
 def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb):
     """Under fault tolerance a worker failure must reach step(), or EPLB stalls
     silently with every rank waiting for the failed layer. The worker thread
@@ -729,31 +741,19 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     assert run.state.async_worker.is_alive()
 
     reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
-    assert run.state.async_worker_error is None
     assert not run.model_state.rebalanced
 
-    _signal_rearrangement(run.state)
-    num_layers = run.model_state.model.num_moe_layers
-    for _ in range(num_layers):
-        run.probe.expect("published")
-        run.state.step()
-    run.probe.expect("idle")
-
-    assert run.applied == list(range(num_layers))
-    assert not run.model_state.rebalanced
-    assert run.state.async_worker_error is None
+    _complete_rearrangement(run)
 
 
-def test_fault_tolerance_reset_refuses_a_running_async_eplb_cycle(
+def test_fault_tolerance_reset_drops_the_late_error_of_a_running_async_eplb_cycle(
     ft_async_eplb, monkeypatch
 ):
-    """FT recovery must not reset EPLB state while a transfer cycle still runs.
-
-    A cycle blocked on a failed peer ends late with an error. If the reset had
-    already cleared the error by then, the recovered engine would fault again.
+    """FT recovery does not wait for a transfer cycle blocked on a failed peer.
+    The cycle ends after the reset with an error, which must not fault the
+    recovered engine at its next rearrangement.
     """
     run = ft_async_eplb
-    run.state.parallel_config.cpu_distributed_timeout_seconds = 0
     blocked, release = threading.Event(), threading.Event()
     failing_transfer = async_worker.transfer_layer
 
@@ -764,17 +764,14 @@ def test_fault_tolerance_reset_refuses_a_running_async_eplb_cycle(
 
     monkeypatch.setattr(async_worker, "transfer_layer", blocked_transfer)
     _signal_rearrangement(run.state)
-    assert blocked.wait(_WorkerProbe.HANG_TIMEOUT_S)
-
-    runner = SimpleNamespace(eplb_state=run.state)
-    with pytest.raises(RuntimeError, match="still in a transfer cycle"):
-        reset_eplb_async_state(runner)
-
-    release.set()
+    try:
+        assert blocked.wait(_WorkerProbe.HANG_TIMEOUT_S)
+        reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
+    finally:
+        release.set()
     run.probe.expect("idle")
-    assert run.state.async_worker_error is run.failure
-    reset_eplb_async_state(runner)
-    assert run.state.async_worker_error is None
+
+    _complete_rearrangement(run)
 
 
 @pytest.mark.parametrize("worker_exited", [True, False])
@@ -782,13 +779,12 @@ def test_fault_tolerance_reset_keeps_the_error_of_a_failed_policy_process(
     ft_async_eplb, monkeypatch, worker_exited
 ):
     """A policy process failure ends the worker thread even under fault
-    tolerance, and nothing restarts it. Every FT reset must still succeed and
-    keep the error, so step() raises it at each rearrangement instead of
-    reporting a healthy EPLB with no worker. The thread is still alive while
-    it closes the policy process.
+    tolerance, and nothing restarts it. Every FT reset must keep the error, so
+    step() raises it at each rearrangement instead of reporting a healthy EPLB
+    with no worker. The thread is still alive while it closes the policy
+    process.
     """
     run = ft_async_eplb
-    run.state.parallel_config.cpu_distributed_timeout_seconds = 0
     worker = run.state.async_worker
     failure = EplbPolicyProcessError("injected policy failure")
     monkeypatch.setattr(
@@ -815,25 +811,8 @@ def test_fault_tolerance_reset_keeps_the_error_of_a_failed_policy_process(
             assert exc_info.value.__cause__.__cause__ is failure
 
             reset_eplb_async_state(runner)
-            assert run.state.async_worker_error is exc_info.value.__cause__
     finally:
         release.set()
-
-
-def test_fault_tolerance_reset_succeeds_after_failed_rearrange_signal(
-    ft_async_eplb, monkeypatch
-):
-    """A rearrange signal that fails queues no cycle, so the FT reset must not
-    wait for one."""
-    run = ft_async_eplb
-    run.state.parallel_config.cpu_distributed_timeout_seconds = 0
-    monkeypatch.setattr(
-        run.state.rearrange_event, "record", Mock(side_effect=RuntimeError("injected"))
-    )
-    with pytest.raises(RuntimeError, match="injected"):
-        _signal_rearrangement(run.state)
-
-    reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
 
 
 def test_rank_load_imbalance_is_per_layer():

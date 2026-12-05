@@ -41,8 +41,9 @@ SCALE_DOWN_DEADLINE_S = 20
 
 
 # Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
-# ``target=async_eplb``, the async EPLB worker's rebalance) to raise on ``rank``
-# once armed (via /collective_rpc). Gated on VLLM_FT_TEST_INJECT_FAULT.
+# ``target=async_eplb``, the async EPLB worker between two layer transfers) to
+# raise on ``rank`` once armed (via /collective_rpc). Gated on
+# VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
@@ -60,7 +61,7 @@ if _SPEC:
     _RANK = int(_f["rank"])
     _ARMED = [False]
     _TARGET = _f.get("target", "dp_sync")
-    _REBALANCES = [0]
+    _APPLIED_LAYERS = [0]
 
     def _arm():
         _ARMED[0] = True
@@ -85,24 +86,31 @@ if _SPEC:
         setattr(m, _ATTR, _wrapped)
 
     def _patch_eplb(m):
-        _orig = m.run_rebalance_experts
+        # The worker waits on this event until the main thread has applied a
+        # layer. Raising here fails the worker within one layer of arming; a
+        # cycle start can be a whole rebalance away.
+        class _FaultingEvent(m.CpuGpuEvent):
+            def wait(self, *args, **kwargs):
+                applied = super().wait(*args, **kwargs)
+                rank = m.get_eplb_group().device_group.rank()
+                if (
+                    applied
+                    and _TARGET == "async_eplb"
+                    and rank == _RANK
+                    and _ARMED[0]
+                ):
+                    _ARMED[0] = False
+                    raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+                return applied
 
-        def _wrapped(*args, **kwargs):
-            rank = m.get_eplb_group().device_group.rank()
-            if _TARGET == "async_eplb" and rank == _RANK and _ARMED[0]:
-                _ARMED[0] = False
-                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
-            return _orig(*args, **kwargs)
-
-        m.run_rebalance_experts = _wrapped
+        m.CpuGpuEvent = _FaultingEvent
 
     def _patch_eplb_state(m):
         _orig = m.EplbModelState._move_to_workspace
 
         def _wrapped(model_state, ep_rank):
             _orig(model_state, ep_rank)
-            # `rebalanced` is cleared once the last layer is applied.
-            _REBALANCES[0] += not model_state.rebalanced
+            _APPLIED_LAYERS[0] += 1
 
         m.EplbModelState._move_to_workspace = _wrapped
 
@@ -123,7 +131,7 @@ if _SPEC:
         e = sys.modules.get(_EPLB_MODULE)
         if (
             e is not None
-            and hasattr(e, "run_rebalance_experts")
+            and hasattr(e, "CpuGpuEvent")
             and not getattr(e, "_ft_patched", False)
         ):
             e._ft_patched = True
@@ -145,7 +153,7 @@ if _SPEC:
         ):
             w._ft_arm_patched = True
             w.Worker.arm_ft_fault_injection = lambda self, *a, **k: _arm()
-            w.Worker.ft_completed_rebalances = lambda self, *a, **k: _REBALANCES[0]
+            w.Worker.ft_applied_eplb_layers = lambda self, *a, **k: _APPLIED_LAYERS[0]
         return module
 
     builtins.__import__ = _hook
@@ -311,17 +319,18 @@ def _arm_ft_injection(servers) -> None:
         assert resp.status_code == 200, resp.text
 
 
-def _completed_rebalances(servers) -> list[int]:
-    """Async EPLB rebalances fully applied so far, one count per worker."""
+def _applied_eplb_layers(servers) -> list[int]:
+    """Async EPLB layers applied so far, one count per worker."""
     counts: list[int] = []
     for server in servers:
         resp = requests.post(
             server.url_for("collective_rpc"),
-            json={"method": "ft_completed_rebalances"},
+            json={"method": "ft_applied_eplb_layers"},
             timeout=10,
         )
         assert resp.status_code == 200, resp.text
-        counts.extend(resp.json()["results"])
+        # The dev RPC route returns scalars as strings.
+        counts.extend(int(n) for n in resp.json()["results"])
     return counts
 
 
@@ -451,14 +460,17 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     EOS is ignored so the stream must reach its fixed token count.
 
     With `target="async_eplb"` the fault is raised in rank 1's async EPLB
-    rebalance instead, so rank 0's worker is still blocked in that cycle's
-    first collective when retry arrives. Retry waits for it to time out, so
-    its late error cannot fault the recovered engine, and EPLB must resume.
+    worker between two layer transfers instead, so rank 0's worker blocks in
+    the next layer's collective until it times out. Whether that error lands
+    before or after retry, it must not fault the recovered engine, and EPLB
+    must resume.
     """
     _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
     faulted_rank = 1
-    max_tokens = 100
+    # The async EPLB fault lands up to a few layer transfers after arming, so
+    # that stream must run for longer.
+    max_tokens = 1000 if target == "async_eplb" else 100
     server_args = [
         "--fault-tolerance-config",
         '{"request_failure_policy": "recompute"}',
@@ -545,13 +557,14 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         assert finish_reasons == ["length"], finish_reasons
 
         if target == "async_eplb":
-            # EPLB resumes: every worker completes another rebalance.
+            # EPLB resumes: every worker applies another layer. A whole
+            # rebalance takes up to a minute, close to the deadline.
             all_servers = list(servers_by_rank.values())
-            before = _completed_rebalances(all_servers)
+            before = _applied_eplb_layers(all_servers)
             deadline = time.time() + FAULT_DETECTION_DEADLINE_S
             with _driving(*all_servers):
                 while not all(
-                    n > n0 for n, n0 in zip(_completed_rebalances(all_servers), before)
+                    n > n0 for n, n0 in zip(_applied_eplb_layers(all_servers), before)
                 ):
                     assert time.time() < deadline, "async EPLB did not resume"
                     time.sleep(1.0)
