@@ -2395,6 +2395,14 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
+            if (
+                self.is_mm_encoder_only
+                and self.ec_connector is not None
+                and self.ec_connector.reserve_cache_for_publication(request, i)
+            ):
+                mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                continue
+
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
             needs_readmission = (
