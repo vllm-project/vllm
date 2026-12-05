@@ -40,6 +40,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import (
+    DcpGather,
+    DcpGatherConfig,
+    GatherRemoteGeometry,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -237,6 +242,9 @@ class NixlBaseConnectorWorker:
     # Push additionally supports MLA HMA and packed PP; attention-only HMA
     # pull uses the shared layer pairing without these paths.
     _supports_pp_hma = False
+
+    # Non-DCP prefill -> token-interleaved DCP decode, when `dcp_gather` is set.
+    _dcp_gather: DcpGather | None = None
 
     def _compute_desc_ids(
         self,
@@ -1147,6 +1155,12 @@ class NixlBaseConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
         self._recv_failures: set[ReqId] = set()
         self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+
+        gather_config = DcpGatherConfig.from_kv_transfer_config(
+            vllm_config.kv_transfer_config
+        )
+        if gather_config.enabled:
+            self._dcp_gather = DcpGather(self, gather_config)
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -2193,6 +2207,8 @@ class NixlBaseConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+        if self._dcp_gather is not None:
+            self._dcp_gather.setup_local()
 
     def _ple_page_len(self) -> int:
         """Transfer length of one PLE state page.
@@ -2750,8 +2766,20 @@ class NixlBaseConnectorWorker:
             )
         # Keep the peer's regions that pair; descriptor ids index them.
         self._select_remote_regions(nixl_agent_meta, pairs.remote_regions)
+        gather_geometry = None
+        if self._dcp_gather is not None and self._dcp_gather.pairs_with(
+            nixl_agent_meta, remote_tp_size, remote_dcp_size, remote_pp_size
+        ):
+            # Attention pages are read whole through the staging buffer, at
+            # the prefill's page geometry (`gather_geometry`). The engine is
+            # registered with the local block size: the regular path (state
+            # pages) pairs prefill block j with local block j, and skips the
+            # block-size checks of DCP and hybrid pulls.
+            gather_geometry = GatherRemoteGeometry.of(nixl_agent_meta)
+            nixl_agent_meta.block_size = self.block_size
+            self._dcp_gather.add_engine(engine_id)
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+        elif self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
             self._split_remote_blocks(nixl_agent_meta)
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
@@ -2913,9 +2941,14 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL pull does not yet support a mixed-memory producer"
             )
+        remote_mem_type = remote_mem_types.pop()
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
-            remote_agent_name, blocks_data, mem_type=remote_mem_types.pop()
+            remote_agent_name, blocks_data, mem_type=remote_mem_type
         )
+        if gather_geometry is not None and self._dcp_gather is not None:
+            self._dcp_gather.setup_remote(
+                engine_id, remote_agent_name, gather_geometry, pairs, remote_mem_type
+            )
 
         return remote_agent_name
 
@@ -3031,7 +3064,12 @@ class NixlBaseConnectorWorker:
             f"DCP sizes must divide one another: local={self.dcp_size}, "
             f"remote={remote_dcp_size} (engine {remote_engine_id})."
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size:
+        # Gather pairs (dcp_gather.py) read whole prefill pages through the
+        # staging buffer; their state pages pair 1:1 by logical block.
+        gather = self._dcp_gather is not None and self._dcp_gather.has_engine(
+            remote_engine_id
+        )
+        if self._has_mamba and self.dcp_size != remote_dcp_size and not gather:
             raise RuntimeError(
                 "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
                 f"got local={self.dcp_size}, remote={remote_dcp_size}."
@@ -3094,6 +3132,7 @@ class NixlBaseConnectorWorker:
             )
         if (
             (self.dcp_size > 1 or remote_dcp_size > 1)
+            and not gather
             and not all(
                 stage.pairs.groups_match
                 for stage in self._remote_stages[remote_engine_id].values()
@@ -3108,9 +3147,13 @@ class NixlBaseConnectorWorker:
             )
         # DCP shards tokens across ranks at the logical block size, and reads
         # pair blocks by logical position.
-        if (self.dcp_size > 1 or remote_dcp_size > 1) and (
-            self.block_size * self._physical_blocks_per_logical_kv_block
-            != nixl_agent_meta.block_size * remote_physical_per_logical
+        if (
+            (self.dcp_size > 1 or remote_dcp_size > 1)
+            and not gather
+            and (
+                self.block_size * self._physical_blocks_per_logical_kv_block
+                != nixl_agent_meta.block_size * remote_physical_per_logical
+            )
         ):
             raise NotImplementedError("DCP requires matching P/D logical block sizes")
         if (
@@ -3236,7 +3279,11 @@ class NixlBaseConnectorWorker:
         # replication caps per-rank heads at 1 when tp > total_kv_heads
         # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
         local_regions = local_region_ids or range(len(self.block_len_per_layer))
-        if self._has_mamba and self.use_mla:
+        if gather:
+            # The prefill's pages hold DCP x our tokens (checked per region by
+            # DcpGather.setup_remote); state pages go by ssm_sizes as usual.
+            pass
+        elif self._has_mamba and self.use_mla:
             # Hybrid MLA+SSM (e.g. KimiLinear's KDA+MLA): regions are
             # kernel-granularity views of the mamba-unified page. The MLA
             # per-token page is TP-independent, so the block lengths must
@@ -3554,6 +3601,8 @@ class NixlBaseConnectorWorker:
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
         if newly_failed:
             self._recv_failures.update(newly_failed)
+        if self._dcp_gather is not None:
+            self._dcp_gather.advance(done_recving, newly_failed)
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
@@ -4514,6 +4563,8 @@ class NixlBaseConnectorWorker:
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
                 self.nixl_wrapper.release_dlist_handle(handle)
+        if self._dcp_gather is not None:
+            self._dcp_gather.release(engine_id)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)

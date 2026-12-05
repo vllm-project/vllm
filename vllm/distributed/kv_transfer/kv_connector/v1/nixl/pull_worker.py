@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RegionPairs,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import GatherJob
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     NixlConnectorMetadata,
@@ -21,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
+    TPMapping,
     _is_attention_spec,
 )
 from vllm.logger import init_logger
@@ -217,6 +219,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         plan = self.tp_mappings[engine_id]
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
+
+        if self._dcp_gather is not None and engine_id in self._dcp_gather.regions:
+            self._read_blocks_for_req_gather(req_id, meta, plan)
+            return
 
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
         different_block_sizes = (
@@ -537,6 +543,136 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                         self.xfer_stats.record_failed_notification()
 
+    def _read_blocks_for_req_gather(
+        self, req_id: str, meta: ReqMeta, plan: TPMapping
+    ) -> None:
+        """Read a request from a non-DCP prefill into this DCP rank.
+
+        Attention pages go through the gather staging (dcp_gather.py), state
+        pages through the regular hetero-TP read. The prefill is notified
+        once every read and scatter is done.
+        """
+        assert meta.remote is not None
+        gather = self._dcp_gather
+        assert gather is not None
+        engine_id = meta.remote.engine_id
+        remote_rank = plan.all_source_ranks[0]
+        local_ids = [list(group) for group in meta.local_block_ids]
+        remote_ids = [list(group) for group in meta.remote.block_ids]
+        computed = meta.local_num_computed_blocks
+        pairs_by_group: dict[int, list[tuple[int, int]]] = {}
+        direct_by_group: dict[int, list[tuple[int, int, int]]] = {}
+        for g in range(len(local_ids)):
+            if not _is_attention_spec(self._group_spec_types[g]):
+                continue
+            # `local_ids` already skips locally cached blocks, the remote list
+            # does not: local block i is remote block start + i.
+            start = computed[g] if computed else 0
+            if not self.kv_cache_config.transfer_groups[g].dcp_sharded:
+                # A prefill block holds DCP local blocks of this group.
+                direct = []
+                for i, local_block in enumerate(local_ids[g]):
+                    prefill_index, sub_block = divmod(start + i, self.dcp_size)
+                    if prefill_index >= len(remote_ids[g]):
+                        break
+                    if local_block != 0:
+                        direct.append(
+                            (local_block, sub_block, remote_ids[g][prefill_index])
+                        )
+                direct_by_group[g] = direct
+                local_ids[g] = []
+                remote_ids[g] = []
+                continue
+            remote_group = remote_ids[g][start:]
+            pairs_by_group[g] = [
+                (local_block, remote_block)
+                for local_block, remote_block in zip(local_ids[g], remote_group)
+                # The null block of a sliding window group holds nothing.
+                if local_block != 0
+            ]
+            if len(local_ids[g]) > len(remote_group):
+                logger.warning_once(
+                    "DCP gather: decode allocated %d blocks of group %d, the "
+                    "prefill sent %d; the rest stays unwritten.",
+                    len(local_ids[g]),
+                    g,
+                    len(remote_group),
+                )
+            local_ids[g] = []
+            remote_ids[g] = []
+        items = [
+            [
+                pair
+                for g in gather.local_region_groups[region.local_region]
+                for pair in pairs_by_group.get(g, ())
+            ]
+            for region in gather.regions[engine_id]
+        ]
+        direct_items = [
+            [
+                item
+                for g in gather.local_region_groups[region.local_region]
+                for item in direct_by_group.get(g, ())
+            ]
+            for region in gather.direct.get(engine_id, ())
+        ]
+
+        # The gather path requires a PP=1 prefill (DcpGather.pairs_with).
+        stage = self._single_remote_stage(engine_id)
+        remote_agent = self._remote_agents[engine_id][(stage.pp_rank, remote_rank)]
+        remote_request_id = meta.remote.request_id
+
+        def read(defer_notif: bool) -> bool:
+            return self._read_blocks(
+                read_spec=ReadSpec(remote_rank, local_ids, remote_ids),
+                dst_engine_id=engine_id,
+                request_id=req_id,
+                remote_request_id=remote_request_id,
+                local_xfer_side_handle=self.src_xfer_handles_by_block_size[
+                    self.block_size
+                ],
+                local_dram_handle=None,
+                remote_xfer_side_handle=stage.xfer_side_handles[remote_rank],
+                expected_consumers=plan.local_consumers,
+                awaiting_kvs=meta.awaiting_kvs,
+                region_pairs=stage.pairs,
+                remote_region_num_blocks=stage.region_num_blocks,
+                remote_agent=remote_agent,
+                defer_notif=defer_notif,
+            )
+
+        if not any(items) and not any(direct_items):
+            # Nothing staged: the regular read, or a full-hit notification.
+            read(defer_notif=False)
+            return
+
+        self._recving_transfers.setdefault(req_id, [])
+        if any(local_ids):
+            # The state read leaves the notification for the end of the gather.
+            if not read(defer_notif=True):
+                return
+        else:
+            notif_id = f"{meta.remote.request_id}:{plan.local_consumers}".encode()
+            self._pending_recv_notifs.setdefault(req_id, []).append(
+                (remote_agent, notif_id)
+            )
+        if any(direct_items) and not gather.post_direct(
+            req_id, engine_id, remote_rank, direct_items
+        ):
+            return
+        if any(items):
+            job = GatherJob(
+                req_id=req_id,
+                engine_id=engine_id,
+                remote_rank=remote_rank,
+                items=items,
+            )
+            gather.jobs[req_id] = job
+            if gather.owner:
+                gather.start_owner_job(job)
+            else:
+                gather.post_round(job)
+
     def _read_blocks(
         self,
         read_spec: ReadSpec,
@@ -551,6 +687,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        defer_notif: bool = False,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -679,14 +816,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_xfer_side_handle,
-                local_block_descs_ids,
-                remote_xfer_side_handle,
-                remote_block_descs_ids,
-                notif_msg=notif_id,
-            )
+            if defer_notif:
+                # Sent by get_transfer_results once the request is done.
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_xfer_side_handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                )
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (remote_agent, notif_id)
+                )
+            else:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_xfer_side_handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                    notif_msg=notif_id,
+                )
 
             # Begin async xfer.
             self.nixl_wrapper.transfer(handle)
@@ -785,9 +935,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        for agent_name, notifs in self.nixl_wrapper.get_new_notifs().items():
             for notif in notifs:
                 msg = notif.decode("utf-8")
+
+                # DCP gather owner mode: a peer rank's pages landed / failed.
+                if self._dcp_gather is not None and self._dcp_gather.on_peer_notif(
+                    agent_name, msg
+                ):
+                    continue
 
                 # Handle heartbeat messages from D-side.
                 if msg.startswith(HB_NOTIF_PREFIX):
