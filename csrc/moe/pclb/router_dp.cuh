@@ -270,6 +270,9 @@ struct DpQuotaParams {
   int32_t min_quota;  // smallest global move, in tokens
   int32_t iters;
   int32_t dp_spin_us;
+  // bit 1: fast_dp (u16-packed peer histogram, skip reading own board back,
+  // warp-0 register water-fill).
+  int32_t route_flags;
 };
 
 template <int kR, int kE, int kK, typename IndexT, bool kUsePDL>
@@ -410,12 +413,34 @@ __global__ void __launch_bounds__(kBlock)
                                  static_cast<int64_t>(p.layer) * kE;
 
   auto* own_b = reinterpret_cast<int32_t*>(p.boards[p.me]);
+  const bool fast_dp = (p.route_flags & 2) != 0;
   if (tid == 0) *p.bar_dev = 0;
-  for (int e = tid; e < kE; e += kBlock) {
-    const int32_t h = p.hist_scratch[e];
-    p.hist_scratch[e] = 0;
-    p.split_exact[e] = 0;
-    own_b[layer_dp_h_off + e] = h;
+  if (fast_dp) {
+    constexpr int kEHalf = kE >> 1;
+    for (int j = tid; j < kEHalf; j += kBlock) {
+      const int e0 = j << 1;
+      const int e1 = e0 + 1;
+      const int32_t h0 = p.hist_scratch[e0];
+      const int32_t h1 = p.hist_scratch[e1];
+      p.hist_scratch[e0] = 0;
+      p.hist_scratch[e1] = 0;
+      p.split_exact[e0] = 0;
+      p.split_exact[e1] = 0;
+      sPeerH[p.me][e0] = h0;
+      sPeerH[p.me][e1] = h1;
+      const uint32_t u0 =
+          static_cast<uint32_t>(h0 > 65535 ? 65535 : (h0 < 0 ? 0 : h0));
+      const uint32_t u1 =
+          static_cast<uint32_t>(h1 > 65535 ? 65535 : (h1 < 0 ? 0 : h1));
+      own_b[layer_dp_h_off + j] = static_cast<int32_t>(u0 | (u1 << 16));
+    }
+  } else {
+    for (int e = tid; e < kE; e += kBlock) {
+      const int32_t h = p.hist_scratch[e];
+      p.hist_scratch[e] = 0;
+      p.split_exact[e] = 0;
+      own_b[layer_dp_h_off + e] = h;
+    }
   }
   __syncthreads();
   __threadfence_system();
@@ -464,7 +489,28 @@ __global__ void __launch_bounds__(kBlock)
   // Gather every peer's histogram and directory entries.
   if (warp < kR) {
     const auto* pb = reinterpret_cast<const int32_t*>(p.boards[warp]);
-    wload_row<kE>(pb + layer_dp_h_off, sPeerH[warp], lane);
+    if (fast_dp) {
+      if (warp != p.me) {
+        constexpr int kEHalf = kE >> 1;
+        const auto* src_u4 =
+            reinterpret_cast<const uint4*>(pb + layer_dp_h_off);
+        constexpr int kNU4 = kEHalf >> 2;
+        for (int w = lane; w < kNU4; w += 32) {
+          const uint4 pv = __ldcg(src_u4 + w);
+          const int e_base = w << 3;
+          sPeerH[warp][e_base + 0] = static_cast<int32_t>(pv.x & 0xFFFFu);
+          sPeerH[warp][e_base + 1] = static_cast<int32_t>(pv.x >> 16);
+          sPeerH[warp][e_base + 2] = static_cast<int32_t>(pv.y & 0xFFFFu);
+          sPeerH[warp][e_base + 3] = static_cast<int32_t>(pv.y >> 16);
+          sPeerH[warp][e_base + 4] = static_cast<int32_t>(pv.z & 0xFFFFu);
+          sPeerH[warp][e_base + 5] = static_cast<int32_t>(pv.z >> 16);
+          sPeerH[warp][e_base + 6] = static_cast<int32_t>(pv.w & 0xFFFFu);
+          sPeerH[warp][e_base + 7] = static_cast<int32_t>(pv.w >> 16);
+        }
+      }
+    } else {
+      wload_row<kE>(pb + layer_dp_h_off, sPeerH[warp], lane);
+    }
     if (lane < kK) {
       const int buf_idx = p.dir_epoch & 1;
       const auto* dptr = reinterpret_cast<const int64_t*>(pb + off_dir) +
@@ -490,6 +536,7 @@ __global__ void __launch_bounds__(kBlock)
   }
   __syncthreads();
 
+  const int32_t bm = p.block_m > 1 ? p.block_m : 1;
   if (warp < kR) {
     const int base = warp * kEH;
     int64_t part = 0;
@@ -535,29 +582,65 @@ __global__ void __launch_bounds__(kBlock)
         }
       }
     }
-    // Sweep until no quota moves by half a block or more.
-    const int64_t stop_tol = (p.block_m > 1) ? (p.block_m >> 1) : 1;
-    for (int it = 0; it < p.iters && nv > 0; ++it) {
-      int64_t max_abs_dl = 0;
-      for (int i = 0; i < nv; ++i) {
-        const int hi = sQH[i], di = sQD[i];
-        int64_t nx = sX[i] + ((sLoad[hi] - sLoad[di]) >> 1);
-        nx = nx > 0 ? nx : 0;
-        nx = nx < sGE[i] ? nx : sGE[i];
-        const int64_t dl = nx - sX[i];
-        sLoad[hi] -= dl;
-        sLoad[di] += dl;
-        sX[i] = nx;
-        const int64_t adl = dl >= 0 ? dl : -dl;
-        if (adl > max_abs_dl) max_abs_dl = adl;
+    if (!fast_dp) {
+      // Sweep until no quota moves by half a block or more.
+      const int64_t stop_tol = (bm > 1) ? static_cast<int64_t>(bm >> 1) : 1LL;
+      for (int it = 0; it < p.iters && nv > 0; ++it) {
+        int64_t max_abs_dl = 0;
+        for (int i = 0; i < nv; ++i) {
+          const int hi = sQH[i], di = sQD[i];
+          int64_t nx = sX[i] + ((sLoad[hi] - sLoad[di]) >> 1);
+          nx = nx > 0 ? nx : 0;
+          nx = nx < sGE[i] ? nx : sGE[i];
+          const int64_t dl = nx - sX[i];
+          sLoad[hi] -= dl;
+          sLoad[di] += dl;
+          sX[i] = nx;
+          const int64_t adl = dl >= 0 ? dl : -dl;
+          if (adl > max_abs_dl) max_abs_dl = adl;
+        }
+        if (max_abs_dl < stop_tol) break;
       }
-      if (max_abs_dl < stop_tol) break;
     }
     sNV = nv;
   }
   __syncthreads();
 
-  const int32_t bm = p.block_m > 1 ? p.block_m : 1;
+  if (fast_dp && warp == 0) {
+    const int nv = sNV;
+    if (nv > 0) {
+      int32_t my_rload = (lane < kR) ? static_cast<int32_t>(sLoad[lane]) : 0;
+      const int hi_l = (lane < nv) ? sQH[lane] : 0;
+      const int di_l = (lane < nv) ? sQD[lane] : 0;
+      const int32_t cap_l = (lane < nv) ? static_cast<int32_t>(sGE[lane]) : 0;
+      int32_t x_l = 0;
+      const int32_t stop_tol = (bm > 1) ? (bm >> 1) : 1;
+      for (int it = 0; it < p.iters; ++it) {
+        int32_t max_abs_dl = 0;
+        for (int i = 0; i < nv; ++i) {
+          const int hi = __shfl_sync(0xffffffffu, hi_l, i);
+          const int di = __shfl_sync(0xffffffffu, di_l, i);
+          const int32_t cap = __shfl_sync(0xffffffffu, cap_l, i);
+          const int32_t xi = __shfl_sync(0xffffffffu, x_l, i);
+          const int32_t lhi = __shfl_sync(0xffffffffu, my_rload, hi);
+          const int32_t ldi = __shfl_sync(0xffffffffu, my_rload, di);
+          int32_t nx = xi + ((lhi - ldi) >> 1);
+          if (nx < 0) nx = 0;
+          if (nx > cap) nx = cap;
+          const int32_t dl = nx - xi;
+          if (lane == hi) my_rload -= dl;
+          if (lane == di) my_rload += dl;
+          if (lane == i) x_l = nx;
+          const int32_t adl = dl >= 0 ? dl : -dl;
+          if (adl > max_abs_dl) max_abs_dl = adl;
+        }
+        if (max_abs_dl < stop_tol) break;
+      }
+      if (lane < nv) sX[lane] = static_cast<int64_t>(x_l);
+    }
+  }
+  if (fast_dp) __syncthreads();
+
   if (tid < sNV) {
     const int e = sQE[tid];
     const int64_t h_tot = sGE[tid];

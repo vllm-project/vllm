@@ -103,10 +103,14 @@ void pclb_route_dp(torch::stable::Tensor& topk_ids,
   params.num_layers = static_cast<int32_t>(num_layers);
   params.board_epoch = static_cast<int32_t>(board_epoch & 0x7FFFFFFF);
   params.dir_epoch = static_cast<int32_t>(dir_epoch & 0x7FFFFFFF);
-  params.block_m = static_cast<int32_t>(block_m > 0 ? block_m : 1);
+  const int32_t raw_bm = static_cast<int32_t>(block_m & 0xFFFF);
+  const int32_t fast_flag = ((block_m >> 17) & 1) ? 2 : 0;
+  const int32_t iters_ovr = static_cast<int32_t>((block_m >> 20) & 0xF);
+  params.block_m = raw_bm > 0 ? raw_bm : 1;
   params.min_quota = static_cast<int32_t>(min_quota > 0 ? min_quota : 1);
-  params.iters = kWaterFillIters;
+  params.iters = iters_ovr > 0 ? iters_ovr : kWaterFillIters;
   params.dp_spin_us = static_cast<int32_t>(timeout_us > 0 ? timeout_us : 0);
+  params.route_flags = fast_flag;
   host::dispatch_topology_k(
       ep_size, num_experts, slots_per_rank, "pclb_route_dp",
       [&]<int kR, int kE, int kK>() {

@@ -53,6 +53,7 @@ __device__ __forceinline__ int32_t resident_expert(int32_t raw) {
 
 // No clamp; a must fit in uint32 when bm is not a power of 2.
 __device__ __forceinline__ int64_t floor_to_tile_i64(int64_t a, int32_t bm) {
+  if (a <= 0) return 0;
   if (bm <= 1) return a;
   if ((bm & (bm - 1)) == 0) return a & ~static_cast<int64_t>(bm - 1);
   return static_cast<int64_t>(
