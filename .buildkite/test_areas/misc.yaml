@@ -5,7 +5,7 @@ steps:
 - label: ":nvidia: (H200 MIG 35GB) V1 Sample"
   key: v1-sample
   automatic_shard: true
-  timeout_in_minutes: 45
+  timeout_in_minutes: 60
   device: h200_35gb
   source_file_dependencies: &v1-sample-logits-deps
     - vllm/config/

@@ -721,12 +721,8 @@ steps:
   - tests/models/test_dspark_mla.py
   - tests/models/transformers/test_layer_registry.py
   - tests/models/test_cohere2_moe_parallel_block.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
-  - tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
   - tests/models/deepseek_v41/test_quant_config.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
@@ -757,12 +753,8 @@ steps:
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe_parallel_block.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
-      tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
       tests/models/deepseek_v41/test_quant_config.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
@@ -844,8 +836,8 @@ steps:
   - pytest -v -s tests/models/glm5next -k specialized_decode
 
 # Single-GPU SM80/SM90 DeepSeek-V4.1 decode & quant kernel tests (<1 GiB VRAM)
-# run on 35GB H200 MIG instead of idling 7 of 8 H100s; pure-CPU files run in
-# basic-models-test-other-cpu.
+# plus host tests that import cuda.bindings run on 35GB H200 MIG instead of
+# idling 7 of 8 H100s; cuda-free CPU files run in basic-models-test-other-cpu.
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] DeepSeek-V4.1 SM80 and SM90 Decode (1 GPU)"
   key: dsv41-nvidia-sm80-sm90-decode-1gpu
   optional: true
@@ -864,11 +856,15 @@ steps:
   - >-
     pytest -v -s
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc_projection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/test_metadata_graph_state.py
+    tests/models/deepseek_v41/nvidia/test_mhc_dispatch.py
     tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py
     tests/models/deepseek_v41/nvidia/test_quantization.py
 
