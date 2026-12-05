@@ -708,20 +708,66 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW:
+        if SLIDING_WINDOW or USE_R_SWA:
             qpos_lo = q_block_local_idx * BLOCK_Q
-            dist = context_len + qpos_lo - seq_offset[:, None]
-            if USE_PER_SEQ_CAUSAL:
-                is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
-                sw_mask_v = tl.where(
-                    is_causal_seq,
-                    dist < SLIDING_WINDOW,
-                    (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW),
-                )
-            elif USE_CAUSAL:
-                sw_mask_v = dist < SLIDING_WINDOW
+            qpos_hi = tl.minimum(
+                qpos_lo + (BLOCK_M - 1) // num_queries_per_kv,
+                cur_batch_query_len - 1,
+            )
+            if CHUNK_LOOKBACK > -1:
+                first_chunk_key = (
+                    ((context_len + qpos_lo) // CHUNK_SIZE) - CHUNK_LOOKBACK
+                ) * CHUNK_SIZE
+                sw_mask_v = seq_offset[:, None] >= first_chunk_key
+            elif SLIDING_WINDOW > 0 and not USE_R_SWA:
+                left_ok = (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW
+                if USE_PER_SEQ_CAUSAL or (not USE_CAUSAL):
+                    right_ok = (
+                        seq_offset[:, None] - (context_len + qpos_hi)
+                    ) < SLIDING_WINDOW
+                    if USE_PER_SEQ_CAUSAL:
+                        is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
+                        sw_mask_v = tl.where(is_causal_seq, left_ok, left_ok & right_ok)
+                    else:
+                        sw_mask_v = left_ok & right_ok
+                else:
+                    sw_mask_v = left_ok
             else:
-                sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
+                sw_mask_v = tile_mask[:, None]
+            if USE_R_SWA:
+                prefix_len = tl.load(rswa_prefix_lens_ptr + seq_idx)
+                rswa_ok = (seq_offset[:, None] < prefix_len) | (
+                    (context_len + qpos_lo - seq_offset[:, None]) < R_SWA_WINDOW
+                )
+                sw_mask_v = sw_mask_v & rswa_ok
+            if USE_MM_PREFIX:
+                query_abs_lo = context_len + qpos_lo
+                query_abs_hi = context_len + qpos_hi
+                for i in range(MAX_MM_RANGES):
+                    range_start = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
+                    )
+                    range_end = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
+                    )
+                    intersects = (
+                        (range_start < range_end)
+                        & (range_start <= query_abs_hi)
+                        & (range_end >= query_abs_lo)
+                    )
+                    k_in_range = (
+                        (seq_offset[:, None] >= range_start)
+                        & (seq_offset[:, None] <= range_end)
+                        & intersects
+                    )
+                    if MM_PREFIX_CLAMP_SW and SLIDING_WINDOW > 0:
+                        k_in_range = k_in_range & (
+                            (context_len + qpos_lo - seq_offset[:, None])
+                            < SLIDING_WINDOW
+                        )
+                    sw_mask_v = sw_mask_v | k_in_range
+            if USE_TD:
+                sw_mask_v = sw_mask_v & tile_mask[:, None]
             V = tl.where(sw_mask_v, V, 0.0)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
