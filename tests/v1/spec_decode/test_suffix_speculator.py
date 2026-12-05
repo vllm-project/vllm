@@ -13,6 +13,8 @@ from vllm.platforms import current_platform
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("requires CUDA, ROCm or XPU", allow_module_level=True)
 
+from vllm.lora.request import LoRARequest  # noqa: E402
+from vllm.v1.core.sched.output import NewRequestData  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.suffix.speculator import (  # noqa: E402
     SuffixSpeculator,
 )
@@ -195,6 +197,72 @@ def test_corpus_draft_from_finished_response():
     drafts, num_valid = _propose(spec, rs, [1])
     assert num_valid[0] == 5
     assert drafts[0].tolist() == [10, 11, 12, 13, 14]
+
+
+def _admit(spec, slot, cache_salt=None, lora_request=None):
+    spec.add_request(
+        slot,
+        NewRequestData(
+            req_id=f"req-{slot}",
+            prompt_token_ids=[1],
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([],),
+            num_computed_tokens=0,
+            lora_request=lora_request,
+            prefill_token_ids=[1],
+            cache_salt=cache_salt,
+        ),
+    )
+
+
+_LORA_A = LoRARequest("a", 1, "/adapters/a")
+_LORA_B = LoRARequest("b", 2, "/adapters/b")
+
+
+@pytest.mark.parametrize(
+    ("writer", "reader", "shared"),
+    [
+        ({}, {}, True),
+        ({"cache_salt": "a"}, {"cache_salt": "a"}, True),
+        ({"cache_salt": "a"}, {"cache_salt": "b"}, False),
+        ({"cache_salt": "a"}, {}, False),
+        ({}, {"cache_salt": "a"}, False),
+        ({"lora_request": _LORA_A}, {"lora_request": _LORA_A}, True),
+        ({"lora_request": _LORA_A}, {"lora_request": _LORA_B}, False),
+        ({"lora_request": _LORA_A}, {}, False),
+    ],
+)
+def test_corpus_is_shared_only_within_an_isolation_key(writer, reader, shared):
+    """A request drafts from a finished response only when both carry the
+    prefix cache's isolation key: the same `cache_salt` and LoRA adapter."""
+    k, depth, max_reqs, max_len = 5, 8, 2, 128
+    spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
+    _admit(spec, 0, **writer)
+    _set(rs, 0, [1, 2, 3], [7, 8, 9, 10, 11, 12, 13, 14])
+    _finish(spec, rs, {"done": 0})
+    _admit(spec, 1, **reader)
+    _set(rs, 1, [50, 51], [7, 8, 9])
+    drafts, num_valid = _propose(spec, rs, [1])
+    if shared:
+        assert num_valid[0] == 5
+        assert drafts[0].tolist() == [10, 11, 12, 13, 14]
+    else:
+        assert num_valid[0] == 0
+
+
+def test_reused_slot_takes_the_new_requests_isolation_key():
+    k, depth, max_reqs, max_len = 5, 8, 2, 128
+    spec, rs = _make(k, depth, max_reqs, max_len, corpus_tokens=1024)
+    _admit(spec, 0, cache_salt="a")
+    _set(rs, 0, [1, 2, 3], [7, 8, 9, 10, 11, 12, 13, 14])
+    _finish(spec, rs, {"done": 0})
+    _admit(spec, 1, cache_salt="a")
+    _admit(spec, 1, cache_salt="b")
+    _set(rs, 1, [50, 51], [7, 8, 9])
+    _, num_valid = _propose(spec, rs, [1])
+    assert num_valid[0] == 0
 
 
 def test_longer_corpus_match_wins_over_local():

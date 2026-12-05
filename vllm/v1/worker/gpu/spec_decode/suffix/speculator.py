@@ -12,7 +12,8 @@ Extends the n-gram speculator with the two parts of SuffixDecoding
   device-resident token corpus. A hash index keyed on the last 2 and last 4
   tokens gives candidate positions, and each candidate is extended to the
   longest suffix match, so the index is only an entry point for suffix
-  matching.
+  matching. Requests only draft from responses with the same isolation key
+  as the prefix cache (`cache_salt` and LoRA adapter).
 
 The propose path never synchronizes with the host. Ingestion reads token
 history and lengths directly from `RequestState` and processes finished
@@ -22,8 +23,10 @@ TP rank holds an identical corpus without any collective.
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
@@ -123,8 +126,10 @@ def _suffix_local_scan_kernel(
 def _corpus_draft(
     row,
     seq_len,
+    namespace,
     table_ptr,
     corpus_ptr,
+    corpus_namespace_ptr,
     corpus_len,
     HASH_MUL: tl.constexpr,
     NUM_BUCKETS: tl.constexpr,
@@ -138,7 +143,8 @@ def _corpus_draft(
 
     Candidates are the slots of the request's 4-token and 2-token buckets.
     Each is verified and extended against the corpus, so hash collisions and
-    entries for overwritten documents only cost a slot. The draft is then
+    entries for overwritten documents only cost a slot; candidates in another
+    namespace's documents are rejected the same way. The draft is then
     chosen by frequency, as in SuffixDecoding: for each candidate match
     length L, the candidates matching at least L tokens vote token by token
     (prefix-consistent; ties go to the newest candidate), and the chain with
@@ -153,8 +159,9 @@ def _corpus_draft(
     tail = tl.load(
         row + tail_pos, mask=(d_iota < MAX_DEPTH) & (tail_pos >= 0), other=-2
     )
-    # Hash the trailing tokens newest-first, as ingestion does.
-    hv = tl.zeros((), tl.int64)
+    # Hash the trailing tokens newest-first from the namespace, as ingestion
+    # does.
+    hv = tl.zeros((), tl.int64) + namespace
     for d in tl.static_range(4):
         tok = tl.load(row + seq_len - 1 - d, mask=seq_len - 1 - d >= 0, other=0)
         hv = (hv ^ tok.to(tl.int64)) * HASH_MUL
@@ -178,7 +185,18 @@ def _corpus_draft(
     miss = (src != tail[None, :]).to(tl.int32)
     c_len = tl.sum((tl.cumsum(miss, axis=1) == 0).to(tl.int64), axis=1)
     nxt = tl.load(corpus_ptr + cpos, mask=(vals >= 0) & (cpos < corpus_len), other=-1)
-    ok = (vals >= 0) & (nxt >= 0) & (c_len >= key_len) & (seq_len >= key_len)
+    # A match never crosses a document separator, so the owner of cpos owns
+    # the whole match and its continuation.
+    owner = tl.load(
+        corpus_namespace_ptr + cpos, mask=(vals >= 0) & (cpos < corpus_len), other=0
+    )
+    ok = (
+        (vals >= 0)
+        & (nxt >= 0)
+        & (owner == namespace)
+        & (c_len >= key_len)
+        & (seq_len >= key_len)
+    )
     # Both buckets often hold the same position; count it once.
     dup = (
         (cpos[:, None] == cpos[None, :])
@@ -264,7 +282,9 @@ def _suffix_finalize_kernel(
     num_blocks,
     Lp1,
     corpus_ptr,  # *int32  [corpus_len]
+    corpus_namespace_ptr,  # *int64  [corpus_len]
     corpus_len,
+    req_namespace_ptr,  # *int64  [max_num_reqs]
     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
     drafts_ptr,  # *int64  [B, K]  (output)
     num_valid_ptr,  # *int32  [B]  (output)
@@ -309,8 +329,10 @@ def _suffix_finalize_kernel(
         g_len, g_draft, g_n = _corpus_draft(
             row,
             seq_len,
+            tl.load(req_namespace_ptr + req),
             table_ptr,
             corpus_ptr,
+            corpus_namespace_ptr,
             corpus_len,
             HASH_MUL,
             NUM_BUCKETS,
@@ -397,10 +419,11 @@ def _suffix_observe_kernel(
 def _suffix_ingest_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
-    docs_ptr,  # *int32  [F, 2]  (slot, start) of finished requests, sorted
+    docs_ptr,  # *int64  [F, 3]  (slot, start, namespace), sorted by request id
     num_docs,
     total_len_ptr,  # *int32  [max_num_reqs]
     corpus_ptr,  # *int32  [corpus_len]
+    corpus_namespace_ptr,  # *int64  [corpus_len]
     corpus_len,
     head_ptr,  # *int64  [1]  next write offset
     doc_seq_ptr,  # *int64  [1]  documents ingested so far
@@ -428,20 +451,21 @@ def _suffix_ingest_kernel(
     f = tl.program_id(0).to(tl.int64)
     blk = tl.program_id(1).to(tl.int64)
     cap = tl.cast(corpus_len, tl.int64)
-    req = tl.load(docs_ptr + 2 * f).to(tl.int64)
+    req = tl.load(docs_ptr + 3 * f).to(tl.int64)
+    namespace = tl.load(docs_ptr + 3 * f + 2).to(tl.int64)
     end = tl.load(total_len_ptr + req).to(tl.int64)
     # Keep the newest cap - 1 tokens of an over-long response.
-    start = tl.maximum(tl.load(docs_ptr + 2 * f + 1).to(tl.int64), end - (cap - 1))
+    start = tl.maximum(tl.load(docs_ptr + 3 * f + 1).to(tl.int64), end - (cap - 1))
     n = tl.maximum(end - start, 0)
     # Block 0 also writes the separator.
     if (blk > 0) & (blk * BLOCK >= n):
         return
     head = tl.load(head_ptr)
     for i in range(f):
-        req_i = tl.load(docs_ptr + 2 * i).to(tl.int64)
+        req_i = tl.load(docs_ptr + 3 * i).to(tl.int64)
         end_i = tl.load(total_len_ptr + req_i).to(tl.int64)
         start_i = tl.maximum(
-            tl.load(docs_ptr + 2 * i + 1).to(tl.int64), end_i - (cap - 1)
+            tl.load(docs_ptr + 3 * i + 1).to(tl.int64), end_i - (cap - 1)
         )
         n_i = tl.maximum(end_i - start_i, 0)
         head = tl.where(head + n_i + 1 > cap, 0, head) + n_i + 1
@@ -456,10 +480,10 @@ def _suffix_ingest_kernel(
     keep_sep = sep >= 0
     later = head + n + 1
     for g in range(f + 1, num_docs):
-        req_g = tl.load(docs_ptr + 2 * g).to(tl.int64)
+        req_g = tl.load(docs_ptr + 3 * g).to(tl.int64)
         end_g = tl.load(total_len_ptr + req_g).to(tl.int64)
         start_g = tl.maximum(
-            tl.load(docs_ptr + 2 * g + 1).to(tl.int64), end_g - (cap - 1)
+            tl.load(docs_ptr + 3 * g + 1).to(tl.int64), end_g - (cap - 1)
         )
         n_g = tl.maximum(end_g - start_g, 0)
         later = tl.where(later + n_g + 1 > cap, 0, later)
@@ -475,12 +499,14 @@ def _suffix_ingest_kernel(
 
     row = token_ids_ptr + req * token_ids_stride + start
     tl.store(corpus_ptr + pos, tl.load(row + j, mask=m), mask=keep)
+    tl.store(corpus_namespace_ptr + pos, namespace, mask=keep)
     # Index each position j under its preceding 2 and 4 tokens, when they lie
-    # in the document. Entries order by (document, position), so atomic_max
-    # keeps the newest occurrence regardless of execution order.
+    # in the document, hashed from the document's namespace. Entries order by
+    # (document, position), so atomic_max keeps the newest occurrence
+    # regardless of execution order.
     slot = doc_seq % SLOTS
     val = (doc_seq << 32) | pos
-    hv = tl.zeros([BLOCK], tl.int64)
+    hv = tl.zeros([BLOCK], tl.int64) + namespace
     for d in tl.static_range(4):
         t = tl.load(row + j - 1 - d, mask=m & (j - 1 - d >= 0), other=0)
         hv = (hv ^ t.to(tl.int64)) * HASH_MUL
@@ -496,6 +522,22 @@ def _suffix_ingest_kernel(
                 val,
                 mask=m & (j >= 4),
             )
+
+
+def _request_namespace(new_req_data: NewRequestData) -> int:
+    """Corpus namespace of a request, from the prefix cache's isolation keys
+    (`cache_salt` and the LoRA adapter); 0 for requests with neither.
+
+    The value seeds the index hash and must agree across TP ranks, so it is a
+    fixed digest rather than Python's `hash`.
+    """
+    lora = new_req_data.lora_request
+    salt = new_req_data.cache_salt or None
+    if lora is None and salt is None:
+        return 0
+    key = (salt, lora.lora_name, lora.lora_path) if lora else (salt, None, None)
+    digest = hashlib.blake2b(repr(key).encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=True) or 1
 
 
 class SuffixSpeculator(BaseSpeculator):
@@ -553,6 +595,16 @@ class SuffixSpeculator(BaseSpeculator):
         self.corpus = torch.full(
             (max(self.corpus_len, 1),), -1, dtype=torch.int32, device=device
         )
+        # Namespace of the document at each corpus position, and of the
+        # request in each slot (host copy, plus updates not yet on the device).
+        self.corpus_namespace = torch.zeros(
+            max(self.corpus_len, 1), dtype=torch.int64, device=device
+        )
+        self.req_namespace = torch.zeros(
+            self.max_num_reqs, dtype=torch.int64, device=device
+        )
+        self.req_namespace_np = np.zeros(self.max_num_reqs, dtype=np.int64)
+        self.pending_namespaces: dict[int, int] = {}
         self.table = torch.full(
             (2, self.num_buckets if self.has_corpus else 1, _BUCKET_SLOTS),
             -1,
@@ -604,10 +656,16 @@ class SuffixSpeculator(BaseSpeculator):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.enable_adaptive_verification:
             self.new_slots.append(req_index)
+        if self.has_corpus:
+            namespace = _request_namespace(new_req_data)
+            if namespace != self.req_namespace_np[req_index]:
+                self.req_namespace_np[req_index] = namespace
+                self.pending_namespaces[req_index] = namespace
 
     def reset_state(self) -> None:
         """Forget everything learned so far (used after the warmup requests)."""
         self.corpus.fill_(-1)
+        self.corpus_namespace.zero_()
         self.table.fill_(-1)
         self.corpus_head.zero_()
         self.doc_seq.zero_()
@@ -642,10 +700,10 @@ class SuffixSpeculator(BaseSpeculator):
             # assistant header) so the first response tokens are indexed by
             # the tokens that precede them.
             start = max(int(req_states.prompt_len.np[slot]) - _PROMPT_CONTEXT, 0)
-            docs += [slot, start]
+            docs += [slot, start, int(self.req_namespace_np[slot])]
         if not docs:
             return
-        num_docs = len(docs) // 2
+        num_docs = len(docs) // 3
         if self.num_docs + num_docs >= 1 << 31:
             # Index entries pack doc_seq into 31 bits; start a new index (the
             # corpus tokens stay, only their entries are dropped).
@@ -653,7 +711,7 @@ class SuffixSpeculator(BaseSpeculator):
             self.doc_seq.zero_()
             self.num_docs = 0
         self.num_docs += num_docs
-        docs_gpu = async_tensor_h2d(docs, self.device, torch.int32)
+        docs_gpu = async_tensor_h2d(docs, self.device, torch.int64)
         token_ids = self.req_states.all_token_ids.gpu
         _suffix_ingest_kernel[
             (num_docs, triton.cdiv(self.max_model_len, _INGEST_BLOCK))
@@ -664,6 +722,7 @@ class SuffixSpeculator(BaseSpeculator):
             num_docs,
             req_states.total_len.gpu,
             self.corpus,
+            self.corpus_namespace,
             self.corpus_len,
             self.corpus_head,
             self.doc_seq,
@@ -729,6 +788,16 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
+        if self.pending_namespaces:
+            slots = async_tensor_h2d(
+                list(self.pending_namespaces), self.device, torch.int64
+            )
+            namespaces = async_tensor_h2d(
+                list(self.pending_namespaces.values()), self.device, torch.int64
+            )
+            self.req_namespace.index_copy_(0, slots, namespaces)
+            self.pending_namespaces.clear()
+
         _suffix_local_scan_kernel[(num_reqs, self.n_blocks)](
             token_ids,
             token_ids.stride(0),
@@ -754,7 +823,9 @@ class SuffixSpeculator(BaseSpeculator):
             self.n_blocks,
             self.max_model_len + 1,
             self.corpus,
+            self.corpus_namespace,
             self.corpus.shape[0],
+            self.req_namespace,
             self.table,
             self.drafts,
             self.num_valid,

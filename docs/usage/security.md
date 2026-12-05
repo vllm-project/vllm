@@ -673,7 +673,7 @@ An attacker sharing the same backend can measure differences in Time to First To
 
 ### Cache Salting
 
-vLLM accepts an optional `cache_salt` parameter on requests. The salt is mixed into the hash of the first KV cache block, so only requests carrying the same salt can share cached prefix blocks. See [Automatic Prefix Caching](../design/prefix_caching.md) for the implementation details.
+vLLM accepts an optional `cache_salt` parameter on requests. The salt is mixed into the hash of the first KV cache block, so only requests carrying the same salt can share cached prefix blocks. See [Automatic Prefix Caching](../design/prefix_caching.md) for the implementation details. Suffix decoding scopes its cross-request corpus by the same salt and the LoRA adapter, so a request only drafts from responses of requests that could share its prefix cache (see [Suffix Decoding](../features/speculative_decoding/suffix.md)).
 
 `cache_salt` is accepted by the OpenAI-compatible chat completions, completions, responses, and pooling (embeddings, classification, scoring) endpoints, the Anthropic `/v1/messages` endpoint, the structured decisions `/v1/systemone` endpoint, and the generative scoring `/generative_scoring` endpoint.
 
