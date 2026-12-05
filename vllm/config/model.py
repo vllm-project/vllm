@@ -2825,6 +2825,9 @@ def _get_and_verify_max_len(
     encoder_config: dict[str, Any] | None = None,
 ) -> int:
     """Get and verify the model's maximum length."""
+    if max_model_len == -1:
+        max_model_len = None
+
     (derived_max_model_len, max_len_key) = (
         model_arch_config.derived_max_model_len_and_key
     )
@@ -2911,7 +2914,7 @@ def _get_and_verify_max_len(
     # If the user didn't specify `max_model_len` or specified -1 (auto-fit),
     # then use that derived from the model config as a default value.
     # When -1 is specified, the engine will later auto-fit to available memory.
-    if max_model_len is None or max_model_len == -1:
+    if max_model_len is None:
         # For LongRoPE, default to original_max_position_embeddings to avoid
         # performance degradation for shorter sequences
         if any(rp["rope_type"] == "longrope" for rp in rope_parameters):
