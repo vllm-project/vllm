@@ -16,9 +16,14 @@ The component is organized as a Cargo workspace with several crates, layered bot
 │                                 │  Python vLLM frontend subprocess
 │                                 │  Rust managed-engine serve mode
 │                                 │  Engine-free render mode
-├─────────────────────────────────┤
-│  vllm-server                    │  OpenAI-compatible HTTP API (axum)
-├─────────────────────────────────┤
+├────────────────┬────────────────┤
+│  vllm-server   │  vllm-models   │  vllm-server: OpenAI-compatible HTTP
+│                │                │  API (axum); vllm-models: model
+│                │                │  families (renderers, parsers,
+│                │                │  multimodal specs, tokenizer
+│                │                │  patterns) registered into the
+│                │                │  vllm-chat model registry
+├────────────────┴────────────────┤
 │  vllm-chat                      │  Chat completions: template rendering,
 │                                 │  structured assistant events,
 │                                 │  reasoning & tool parsing

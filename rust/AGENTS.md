@@ -21,7 +21,19 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-engine-core-client` | ZMQ transport and the MessagePack protocol to the engine core |
 | `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring |
 
-The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
+The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency. No generic crate depends on `vllm-models`, not even for tests; only `vllm-cmd` and `vllm-bench` do.
+
+A PR that touches only one family in `vllm-models` (`src/<family>/`, its row in `FAMILIES`, and its lines in the registry surface snapshot and selection table) is a model PR: its tests and replay validate it, and it gets a light review. A PR that touches a generic crate is a core PR. Do not fold a generic change into a model PR; land it first as its own model-neutral core PR.
+
+Each family is a private module in its own directory, `src/<family>/`: its `mod.rs` exposes `register`, and each kind it provides is a submodule (`renderer`, `reasoning`, `tool`, `unified`, `multimodal`). Every registered implementation has an inherent `pub fn create(ctx)` returning the erased type (`Result<Box<dyn ToolParser>>`, likewise for the other parser kinds, and `Result<DynChatRenderer>` for a renderer) and registers as `.register(name, Type::create)`. A family that defines a format others adopt exports the format's core and its configuration type as `pub(crate)` items; other families use only those exports, never internals, imports run one way, and a change to an exported item is the owner's model PR, reviewed with its users in view. `vllm-parser` holds only model-neutral building blocks, so a format a model defined stays in that model's family even when others adopt it; a family that reuses another family's parser unchanged does so by registered name, not by import.
+
+The extension SPI is the registries, the traits they hold, and domain primitives. Decide `pub` in a generic crate by who owns the invariant:
+
+1. **Internal mutable state or containers** (registry internals, stream state, queues): refuse. Offer a read-only accessor or a narrow trait instead.
+2. **Domain primitives and layer facades** with self-contained contracts (marker scanners, the delimited reasoning parser, JSON tool-call scaffolding, schema helpers): approve, so a family need not copy core logic.
+3. **Hooks carved into one built-in model** so a variant can reuse it: refuse by default. The variant copies the code into its own family, unless the difference is a dimension the family itself defines.
+
+Items public only so sibling crates can call them are not SPI: mark them `#[doc(hidden)]` or document them as internal. The built-in families are the fit test: an item no family needs has no evidence of being useful SPI.
 
 ## Design principles
 
