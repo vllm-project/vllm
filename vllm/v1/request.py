@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import numpy as np
 import torch
 
@@ -308,6 +309,16 @@ class Request:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:
             self.block_hashes.extend(self._block_hasher(self))
+
+    def update_lora_cache_key(self, lora_cache_key: str) -> None:
+        """Key this request's blocks for another version of its adapter's
+        weights."""
+        assert self.lora_request is not None
+        self.lora_request = msgspec.structs.replace(
+            self.lora_request, lora_cache_key=lora_cache_key
+        )
+        del self.block_hashes[:]
+        self.update_block_hashes()
 
     def truncate_block_hashes(
         self, hash_block_size: int, num_hash_lookahead_tokens: int

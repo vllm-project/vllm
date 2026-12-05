@@ -9,6 +9,11 @@ class LoadLoRAAdapterRequest(BaseModel):
     lora_path: str
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_cache_key: str | None = Field(
+        default=None,
+        description="Weight-version identifier for prefix caching. Change it when "
+        "replacing weights under the same adapter name and path.",
+    )
 
 
 class UnloadLoRAAdapterRequest(BaseModel):

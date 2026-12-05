@@ -243,6 +243,9 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        # lora_int_id -> lora_cache_key of the weights the adapter was last
+        # loaded with, for adapters loaded with one.
+        self._lora_cache_keys: dict[int, str] = {}
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -3327,6 +3330,7 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            self._apply_lora_cache_key(request)
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:
@@ -3622,6 +3626,42 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector.has_pending_push_work()
             )
         )
+
+    def _apply_lora_cache_key(self, request: Request) -> bool:
+        """Key the request for the weights its adapter currently has. Returns
+        whether its key changed."""
+        lora_request = request.lora_request
+        if lora_request is None:
+            return False
+        lora_cache_key = self._lora_cache_keys.get(lora_request.lora_int_id)
+        if lora_cache_key is None or lora_cache_key == lora_request.lora_cache_key:
+            return False
+        request.update_lora_cache_key(lora_cache_key)
+        return True
+
+    def update_lora_cache_key(
+        self, lora_int_id: int, lora_cache_key: str | None
+    ) -> None:
+        if lora_cache_key is None:
+            self._lora_cache_keys.pop(lora_int_id, None)
+            return
+        self._lora_cache_keys[lora_int_id] = lora_cache_key
+        timestamp = time.monotonic()
+        running = self.running
+        self.running = []
+        preempted = []
+        for request in running:
+            # A running request holds KV from the previous weights.
+            if self._apply_lora_cache_key(request):
+                preempted.append(request)
+            else:
+                self.running.append(request)
+        # Preempt in reverse order so the requests will be added back to the
+        # running queue in FIFO order.
+        for request in reversed(preempted):
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+        for request in self.requests.values():
+            self._apply_lora_cache_key(request)
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

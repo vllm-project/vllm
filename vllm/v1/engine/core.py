@@ -1264,10 +1264,18 @@ class EngineCore:
         return self.collective_rpc("compute_weight_checksums")
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
-        return self.model_executor.add_lora(lora_request)
+        loaded = self.model_executor.add_lora(lora_request)
+        if loaded and lora_request.lora_cache_key is not None:
+            self.scheduler.update_lora_cache_key(
+                lora_request.lora_int_id, lora_request.lora_cache_key
+            )
+        return loaded
 
     def remove_lora(self, lora_id: int) -> bool:
-        return self.model_executor.remove_lora(lora_id)
+        removed = self.model_executor.remove_lora(lora_id)
+        # Clear the override for either True or False; False can mean already absent.
+        self.scheduler.update_lora_cache_key(lora_id, None)
+        return removed
 
     def list_loras(self) -> set[int]:
         return self.model_executor.list_loras()
