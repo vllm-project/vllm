@@ -12,7 +12,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa import _is_sm120, _qsa_merge_splitk_kernel
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
@@ -286,8 +286,28 @@ def _qsa_nvfp4_splitk_kernel(
 
 
 def _select_triton_config(base_programs: int) -> tuple[int, int, int]:
-    """(block_n, target_splits, num_warps), tuned on GB10 (48 SMs) with cold
-    L2: about 100+ CTAs, then one split."""
+    """(block_n, target_splits, num_warps), tuned with cold L2. SM120 (RTX PRO
+    6000, 188 SMs) wants many more CTAs in flight than GB10 (48 SMs)."""
+    if _is_sm120():
+        if base_programs <= 2:
+            return 32, 64, 4
+        if base_programs <= 8:
+            return 32, 48, 8
+        if base_programs <= 16:
+            return 16, 32, 4
+        if base_programs <= 32:
+            return 16, 16, 4
+        if base_programs <= 64:
+            return 16, 8, 4
+        if base_programs <= 128:
+            return 16, 16, 2
+        if base_programs <= 256:
+            return 16, 8, 2
+        if base_programs <= 512:
+            return 16, 4, 2
+        if base_programs <= 1024:
+            return 16, 2, 2
+        return 16, 1, 4
     if base_programs <= 4:
         return 16, 48, 2
     if base_programs <= 8:
