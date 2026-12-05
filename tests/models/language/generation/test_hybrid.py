@@ -9,6 +9,7 @@ import pytest
 
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.utils import multi_gpu_test
+from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
 from vllm import LLM
 from vllm.config import CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
@@ -696,6 +697,67 @@ def test_apc_single_prompt_block_align_alignment(
                 name_0="vllm_no_cache",
                 name_1=f"vllm_cache_it_{r_idx + 1}",
             )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("model", [HYBRID_MODELS[0]])
+@pytest.mark.parametrize("max_tokens", [32])
+@pytest.mark.parametrize("num_logprobs", [5])
+def test_apc_draft_model_with_budget_equal_to_mamba_block(
+    vllm_runner,
+    example_prompts,
+    model: str,
+    max_tokens: int,
+    num_logprobs: int,
+) -> None:
+    """The draft model reserves one slot per request, so with the batch budget
+    equal to the Mamba block no step can fit a whole block. Prefill must still
+    progress and match the output without speculative decoding."""
+    prompts = [APC_MULTIPLY_BY * example_prompts[0]]
+    max_model_len = max(len(prompt) + max_tokens for prompt in prompts)
+    vllm_runner_kwargs = _get_vllm_runner_params(model, max_model_len)
+    vllm_runner_kwargs.update(
+        mamba_ssm_cache_dtype="float32",
+        enable_prefix_caching=True,
+        # Capturing CUDA graphs for a recurrent draft model is not supported.
+        enforce_eager=True,
+    )
+    with vllm_runner(**vllm_runner_kwargs) as vllm_model:
+        ref_outputs = vllm_model.generate_greedy_logprobs(
+            prompts, max_tokens, num_logprobs
+        )
+
+    vllm_runner_kwargs.update(
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 3,
+        },
+        disable_log_stats=False,
+    )
+    # The draft model's layers take part in the hybrid block size.
+    with vllm_runner(**vllm_runner_kwargs) as vllm_model:
+        block_size = vllm_model.llm.llm_engine.vllm_config.cache_config.block_size
+
+    vllm_runner_kwargs["max_num_batched_tokens"] = block_size
+    with vllm_runner(**vllm_runner_kwargs) as vllm_model:
+        vllm_config = vllm_model.llm.llm_engine.vllm_config
+        assert vllm_config.cache_config.block_size == block_size
+        assert vllm_config.cache_config.enable_prefix_caching
+        spec_outputs = vllm_model.generate_greedy_logprobs(
+            prompts, max_tokens, num_logprobs
+        )
+        num_draft_tokens = get_spec_decode_metric_value(
+            vllm_model.llm.get_metrics(), "vllm:spec_decode_num_draft_tokens"
+        )
+
+    check_logprobs_close(
+        outputs_0_lst=ref_outputs,
+        outputs_1_lst=spec_outputs,
+        name_0="no_spec",
+        name_1="draft_model",
+    )
+    assert num_draft_tokens > 0
 
 
 @pytest.mark.parametrize("model", [HYBRID_MODELS[0]])
