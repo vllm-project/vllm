@@ -588,6 +588,8 @@ class AsyncLLM(EngineClient):
                 )
 
             for child_request in child_requests:
+                # Children share the prompt (and its prefix cache) on one DP engine.
+                child_request.data_parallel_rank = child_requests[0].data_parallel_rank
                 await self.engine_core.add_request_async(child_request)
                 if self.log_requests:
                     logger.info("Added request %s.", child_request.request_id)

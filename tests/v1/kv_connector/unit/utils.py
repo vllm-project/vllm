@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
@@ -664,6 +664,7 @@ def make_nixl_scheduler(
     )
 
     sched = object.__new__(NixlConnectorScheduler)
+    sched._shared_prefills = {}
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
     sched._mamba_checkpoint_backoff = False
@@ -688,6 +689,7 @@ def make_nixl_scheduler(
     if heartbeat:
         sched._heartbeat_by_engine = {}
         sched._heartbeat_req_engine = {}
+        sched._heartbeat_refs = Counter()
         sched._last_heartbeat_time = 0.0
         sched._new_heartbeat_reqs = set()
         sched._kv_lease_duration = kv_lease_duration
@@ -783,6 +785,7 @@ def make_nixl_push_scheduler(
     # update_connector_output.
     sched._heartbeat_by_engine = {}
     sched._heartbeat_req_engine = {}
+    sched._heartbeat_refs = Counter()
     sched._last_heartbeat_time = 0.0
     sched._new_heartbeat_reqs = set()
     sched.blocks_per_sw = []

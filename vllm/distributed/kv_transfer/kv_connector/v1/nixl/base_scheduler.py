@@ -5,6 +5,7 @@
 import ipaddress
 import threading
 import time
+from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -146,6 +147,8 @@ class NixlBaseConnectorScheduler:
         self._last_heartbeat_time: float = 0.0
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
+        # Local requests sharing each remote request (e.g. parallel sampling).
+        self._heartbeat_refs = Counter[tuple[EngineId, ReqId]]()
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
@@ -299,15 +302,22 @@ class NixlBaseConnectorScheduler:
         extension = params.get("remote_lease_extension")
         if expiry is not None and extension:
             info.leases[remote_request_id] = (expiry, extension)
-        self._heartbeat_req_engine[request.request_id] = (
-            remote_engine_id,
-            remote_request_id,
-        )
-        self._new_heartbeat_reqs.add((remote_engine_id, remote_request_id))
+        key = (remote_engine_id, remote_request_id)
+        self._heartbeat_req_engine[request.request_id] = key
+        self._heartbeat_refs[key] += 1
+        self._new_heartbeat_reqs.add(key)
+
+    def may_load_async(self, request: "Request") -> bool:
+        params = request.kv_transfer_params
+        return bool(params and params.get("do_remote_prefill"))
 
     def _stop_heartbeat(self, req_id: ReqId) -> None:
         """Remove *req_id* from heartbeat tracking (if tracked)."""
         if key := self._heartbeat_req_engine.pop(req_id, None):
+            self._heartbeat_refs[key] -= 1
+            if self._heartbeat_refs[key] > 0:
+                return
+            del self._heartbeat_refs[key]
             self._new_heartbeat_reqs.discard(key)
             engine_id, remote_id = key
             if info := self._heartbeat_by_engine.get(engine_id):
@@ -699,7 +709,7 @@ class NixlBaseConnectorScheduler:
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         raise NotImplementedError
 
     def update_state_after_alloc(
