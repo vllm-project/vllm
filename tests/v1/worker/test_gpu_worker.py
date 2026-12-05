@@ -5,7 +5,7 @@ import gc
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -105,6 +105,27 @@ def test_sleep_preservation_allows_empty_draft_but_rejects_target_typo(
         worker._discardable_parameters(target)
 
 
+def test_checkpoint_restore_sets_kv_engine_id_before_the_connector(monkeypatch):
+    """The KV connector restores under the engine id the engine sent."""
+    worker = object.__new__(gpu_worker.Worker)
+    kv_transfer_config = SimpleNamespace(engine_id="source")
+    worker.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
+    seen = []
+    connector = MagicMock()
+    connector.checkpoint_restore.side_effect = lambda: seen.append(
+        kv_transfer_config.engine_id
+    )
+    monkeypatch.setattr(
+        gpu_worker, "checkpoint_restore_distributed_state", lambda: None
+    )
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: connector)
+
+    worker.checkpoint_restore("restored")
+
+    assert seen == ["restored"]
+
+
 def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
     """Profiling must use serving's thread count to keep Dynamo guards valid."""
     from torch._dynamo.testing import CompileCounter
@@ -130,6 +151,7 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
+        get_model=torch.nn.Module,
     )
     original_threads = torch.get_num_threads()
     try:
@@ -612,6 +634,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
                 pipeline_parallel_size=2, distributed_executor_backend="mp"
             ),
         ),
+        _pp_all_gather_tensors=None,
         model_runner=SimpleNamespace(execute_model=run_model, is_pooling_model=False),
         annotate_profile=lambda scheduler_output: nullcontext(),
         iteration_timer=None,
