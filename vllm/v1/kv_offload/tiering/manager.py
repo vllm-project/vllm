@@ -109,6 +109,8 @@ class RequestState:
     # Provenance of the request's hit keys: the lookup records promotions,
     # and the commit trims this to exactly the keys the load reads.
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+    # Commit pins held on readable chunks.
+    commit_pins: set[OffloadKey] = field(default_factory=set)
 
 
 class JobMetadata(NamedTuple):
@@ -178,10 +180,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
-        """Pin chunks for a CPU-to-secondary transfer.
+        """Pin chunks without recording a request access: for a
+        CPU-to-secondary transfer, or to hold a committed plan until its load.
 
-        Cascade reads are implementation details of tiering, not additional
-        request accesses, so they must not alter request-scoped recency.
+        Cascade reads and commit pins are implementation details of tiering,
+        not request accesses, so they must not alter request-scoped recency.
         """
         return self._prepare_load(keys, req_context, record_access=False)
 
@@ -588,6 +591,7 @@ class TieringOffloadingManager(OffloadingManager):
                 transfer_job.req_context,
                 True,
             )
+            self._pin_for_plans(successful_keys)
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -823,7 +827,9 @@ class TieringOffloadingManager(OffloadingManager):
         All-or-nothing: a set it cannot take is released and None returned.
 
         Runs while the request is considered for scheduling, before its device
-        blocks are allocated. An empty set releases the plan.
+        blocks are allocated; an unscheduled request's pins are released at
+        the end of the step. A repeat call reconciles the plan and re-pins
+        readable keys; an empty set releases it.
 
         Args:
             keys: Every key the load will read.
@@ -842,6 +848,8 @@ class TieringOffloadingManager(OffloadingManager):
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
+        # A key the re-commit dropped needs no protection.
+        self._unpin(state, [k for k in state.commit_pins if k not in wanted])
 
         # A recorded key can be evicted while the plan waits; check every key.
         for key in keys:
@@ -855,15 +863,43 @@ class TieringOffloadingManager(OffloadingManager):
             if not keys:
                 self._release_plan(req_id)
                 return None
+            self._pin_readable(state, keys)
             return {key: state.plan_sources[key] for key in keys}
 
         state.plan_sources.update(dict.fromkeys(new_keys, CacheHitSource.HOST))
+        self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 
+    def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
+        """Pin the plan's `keys` that are readable and not pinned yet."""
+        req_context = state.req_context
+        to_pin = [
+            key
+            for key in dict.fromkeys(keys)
+            if key not in state.commit_pins
+            and self.primary_tier.lookup(key, req_context) is LookupResult.HIT
+        ]
+        if not to_pin:
+            return
+        # Internal housekeeping; prepare_load records the request access.
+        self.primary_tier.prepare_read(to_pin, req_context)
+        state.commit_pins.update(to_pin)
+
+    def _unpin(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
+        """Release the plan's commit pins on `keys`; a load's own pins are
+        separate."""
+        to_release = [key for key in dict.fromkeys(keys) if key in state.commit_pins]
+        if not to_release:
+            return
+        state.commit_pins.difference_update(to_release)
+        # Drops the one reference `_pin_readable`'s prepare_read took per key.
+        self.primary_tier.complete_load(to_release, state.req_context)
+
     def _release_plan(self, req_id: str) -> None:
-        """Drop a request's recorded plan."""
+        """Drop a request's committed plan, releasing everything it took."""
         state = self._req_state.get(req_id)
         if state is not None:
+            self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
 
     def _initiate_promotion(
@@ -921,6 +957,31 @@ class TieringOffloadingManager(OffloadingManager):
         entry.chunk_ids.extend(store_spec.chunk_ids)
         return True
 
+    def _plans_containing(
+        self, keys: Collection[OffloadKey]
+    ) -> list[tuple[RequestState, list[OffloadKey]]]:
+        """Committed plans holding any of `keys`, each with those keys."""
+        plans: list[tuple[RequestState, list[OffloadKey]]] = []
+        for state in self._req_state.values():
+            if not state.plan_sources:
+                continue
+            common = [key for key in keys if key in state.plan_sources]
+            if common:
+                plans.append((state, common))
+        return plans
+
+    def _plan_has_pending_key(self, state: RequestState) -> bool:
+        """Whether a committed key is still being written into the primary."""
+        return any(
+            self.primary_tier.lookup(key, state.req_context) is LookupResult.HIT_PENDING
+            for key in state.plan_sources
+        )
+
+    def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
+        """Pin newly readable chunks for every plan that committed them."""
+        for state, plan_keys in self._plans_containing(keys):
+            self._pin_readable(state, plan_keys)
+
     def _flush_pending_promotions(self) -> None:
         """Submit one batched submit_load() per (tier, request).
 
@@ -966,6 +1027,11 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
+        state = self._req_state.get(req_context.req_id)
+        if state is not None:
+            # The load pins its own chunks below; the plan's pins can go.
+            self._unpin(state, list(state.commit_pins))
+            state.plan_sources.clear()
         return self.primary_tier.prepare_load(keys, req_context)
 
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
@@ -1143,6 +1209,8 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
         )
+        if success:
+            self._pin_for_plans(keys)
 
         req_id = req_context.req_id
         state = self._req_state[req_id]
@@ -1237,6 +1305,8 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
         state.is_finished = True
+        # A plan that never reached prepare_load gives its pins back now.
+        self._release_plan(req_context.req_id)
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
     def _maybe_finalize_request(
@@ -1308,6 +1378,18 @@ class TieringOffloadingManager(OffloadingManager):
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
         # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
+        # A plan whose request was not scheduled this step must not hold pins
+        # while it waits for device blocks. A plan still waiting for one of its
+        # chunks to land (its own promotion, or another request's promotion or
+        # store) keeps them: it waits on data, and dropping the pins only
+        # invites evictions that the next commit would have to repair.
+        live = context.live_plan_req_ids
+        for req_id, req_state in self._req_state.items():
+            if req_id in live or not req_state.commit_pins:
+                continue
+            if self._plan_has_pending_key(req_state):
+                continue
+            self._unpin(req_state, list(req_state.commit_pins))
         self.primary_tier.on_schedule_end(context)
         for tier in self.secondary_tiers:
             tier.on_schedule_end(context)
@@ -1391,6 +1473,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._pending_load_submissions.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
+            state.commit_pins.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
