@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -3127,3 +3128,41 @@ def test_store_trigger_and_success_are_keyword_only():
             keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_cpu_slab_is_reused_only_after_its_last_reader(policy):
+    manager = CPUOffloadingManager(
+        num_chunks=2,
+        cache_policy=policy,
+        slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1}),
+    )
+    ctx = make_req_context()
+    small = to_keys([1, 2])
+    large = make_offload_key(b"large", 1)
+    replacement = make_offload_key(b"replacement", 1)
+    trigger = StoreTrigger.ON_COMPUTE
+
+    verify_store_output(
+        manager.prepare_store(small, ctx, trigger=trigger),
+        ExpectedPrepareStoreOutput([1, 2], [0, 1], []),
+    )
+    manager.complete_store(small, ctx, trigger=trigger)
+    assert manager.prepare_store([large], ctx, trigger=trigger) is not None
+    manager.prepare_load(small[:1], ctx)
+
+    # Neither a slab with a reader nor a slab with an in-flight store is free.
+    blocked = manager.prepare_store([replacement], ctx, trigger=trigger)
+    assert blocked is not None and blocked.keys_to_retry == [replacement]
+    assert not blocked.keys_to_store and not blocked.evicted_keys
+    manager.complete_load(small[:1], ctx)
+    store = manager.prepare_store([replacement], ctx, trigger=trigger)
+    assert store is not None
+    assert set(store.evicted_keys) == set(small)
+    verify_load_output(store.store_spec, [0])
+    manager.complete_store([replacement], ctx, trigger=trigger, success=False)
+    assert manager.lookup(replacement, ctx) is LookupResult.MISS
+    verify_store_output(
+        manager.prepare_store(small, ctx, trigger=trigger),
+        ExpectedPrepareStoreOutput([1, 2], [0, 1], []),
+    )

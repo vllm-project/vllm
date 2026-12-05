@@ -458,6 +458,7 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        slab_sharing=vllm_config.cache_config.slab_sharing,
     )
 
 

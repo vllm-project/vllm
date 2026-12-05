@@ -177,7 +177,7 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float16"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, slabs_per_chunk=1),
+        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=2,

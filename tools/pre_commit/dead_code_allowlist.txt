@@ -446,7 +446,6 @@ vllm/v1/pool/metadata.py:unused-method:PoolingMetadata.get_prompt_token_ids
 vllm/v1/simple_kv_offload/copy_backend.py:unused-attribute:DmaCopyBackend._load_stream
 vllm/v1/simple_kv_offload/copy_backend.py:unused-attribute:DmaCopyBackend._store_stream
 vllm/v1/simple_kv_offload/disk_backend.py:unused-attribute:DiskBackend._load_stream
-vllm/v1/simple_kv_offload/disk_backend.py:unused-attribute:DiskBackend._per_tensor_bpb
 vllm/v1/simple_kv_offload/disk_backend.py:unused-attribute:DiskBackend._store_stream
 vllm/v1/utils.py:unused-attribute:APIServerProcessManager.listen_address
 vllm/v1/utils.py:unused-attribute:APIServerProcessManager.sock

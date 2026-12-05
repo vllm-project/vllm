@@ -342,9 +342,8 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return cdiv(
-                max(num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0),
-                self.kv_cache_group.blocks_per_slab,
+            return max(
+                num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
             )
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
@@ -361,26 +360,24 @@ class SingleTypeKVCacheManager(ABC):
             0,
         )
 
-        # Among the `new_computed_blocks`, the first `num_skipped_blocks` worth
-        # of blocks are skipped; `num_req_blocks` of those may already be in
-        # `req_to_blocks`, so only skip the remainder from `new_computed_blocks`.
-        num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
-
-        # If a computed block is an eviction candidate (in the free queue and
-        # ref_cnt == 0), it will be removed from the free queue when touched by
-        # the allocated request, so we must count it in the free-capacity check.
-        num_evictable_blocks = self.block_pool.get_num_free_slabs_of(
-            new_computed_blocks[num_skipped_new_computed_blocks:]
-        )
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
             # Reserve the extra block that allocate_new_blocks pulls for the
             # partial-hit CoW redirect.
             num_new_blocks += 1
-        # A request takes whole slabs and holds the blocks it has yet to use.
-        return (
-            cdiv(num_new_blocks, self.kv_cache_group.blocks_per_slab)
-            + num_evictable_blocks
-        )
+        return num_new_blocks
+
+    def last_block(self, request_id: str) -> KVCacheBlock | None:
+        """The request's last block unless null, near which new blocks go."""
+        blocks = self.req_to_blocks.get(request_id)
+        return blocks[-1] if blocks and not blocks[-1].is_null else None
+
+    def blocks_to_touch(
+        self, new_computed_blocks: Sequence[KVCacheBlock], total_computed_tokens: int
+    ) -> Sequence[KVCacheBlock]:
+        """The prefix hits `add_local_computed_blocks` touches, for the
+        coordinator to count against this manager's block pool."""
+        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
+        return new_computed_blocks[max(num_skipped_tokens // self.block_size, 0) :]
 
     def add_local_computed_blocks(
         self,
@@ -478,6 +475,7 @@ class SingleTypeKVCacheManager(ABC):
         if num_external_computed_tokens <= 0:
             return
 
+        near = self.last_block(request_id)
         req_blocks = self.req_to_blocks[request_id]
         num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
         # Connectors skip the nulls and load only the backed blocks.
@@ -487,7 +485,7 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -513,6 +511,7 @@ class SingleTypeKVCacheManager(ABC):
         # A partial hit redirects the shared tail to a private CoW block, taken
         # with the new blocks as get_num_blocks_to_allocate reserved it.
         partial_hit = self._partial_hit_reqs.pop(request_id, None)
+        near = self.last_block(request_id)
         req_blocks = self.req_to_blocks[request_id]
         # The nulls are new block-table entries the worker must append too.
         null_blocks = [self._null_block] * max(
@@ -525,7 +524,7 @@ class SingleTypeKVCacheManager(ABC):
             num_new_blocks += 1
         if num_new_blocks == 0:
             return null_blocks
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        new_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
         if partial_hit is not None:
             self._apply_cow(request_id, *partial_hit, new_blocks[0])
             self.new_block_ids.append(new_blocks[0].block_id)
@@ -1457,10 +1456,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
         )
-        return cdiv(
-            max(num_required_blocks - num_held_blocks, 0),
-            self.kv_cache_group.blocks_per_slab,
-        )
+        return max(num_required_blocks - num_held_blocks, 0)
 
     @classmethod
     def find_longest_cache_hit(
@@ -2270,10 +2266,10 @@ class MambaManager(SingleTypeKVCacheManager):
             and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
         ):
             # Mamba can't rely on blocks generated by other requests in the current step
-            # To put it in the next step, we return num_gpu_blocks + 1 so
-            # that kv_cache_manager will think there is no enough blocks to allocate now
-            # and don't schedule it in the current step.
-            return self.block_pool.num_gpu_blocks + 1
+            # To put it in the next step, we ask for more blocks than the pool
+            # can give, so that kv_cache_manager will think there is no enough
+            # blocks to allocate now and don't schedule it in the current step.
+            return 2 * len(self.block_pool.blocks)
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -2326,15 +2322,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_prompt_tokens,
                 retention_interval,
             )
-            num_new_blocks = (
+            return (
                 num_table_new_blocks
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
             )
-            num_evictable_computed_blocks = self.block_pool.get_num_free_slabs_of(
-                new_computed_blocks
-            )
-            return num_new_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -2354,6 +2346,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
+            near = self.last_block(request_id)
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
@@ -2413,7 +2406,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 1 if blocks_allocated else 1 + self.num_speculative_blocks
             )
             assert num_table_new_blocks <= max_table_new_blocks
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, near)
             returned_blocks = req_blocks[prev_block_len:]
             if partial_hit is not None:
                 block_idx, source_block = partial_hit
@@ -2500,7 +2493,8 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if ckpt_pos == 0:
             return None
-        block = self.block_pool.get_new_blocks(1)[0]
+        near = self.last_block(request.request_id) if request is not None else None
+        block = self.block_pool.get_new_blocks(1, near)[0]
         offset = ckpt_pos - total_computed_tokens
         if request is not None:
             if (
@@ -2978,7 +2972,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_tokens += self.coordinator.import_step_tokens
             available -= self.coordinator.reserved_import_pages
             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
-        required = super().get_num_blocks_to_allocate(
+        num_blocks = super().get_num_blocks_to_allocate(
             request_id,
             num_tokens,
             new_computed_blocks,
@@ -2986,12 +2980,21 @@ class HiSparseSourceManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
+        required = self.block_pool.get_num_slabs_to_allocate(
+            [(num_blocks, self.last_block(request_id))], new_computed_blocks
+        )
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
         if required > available:
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
         return 0
+
+    def blocks_to_touch(
+        self, new_computed_blocks: Sequence[KVCacheBlock], total_computed_tokens: int
+    ) -> Sequence[KVCacheBlock]:
+        # Counted against the private host pool above.
+        return ()
 
     def allocate_external_computed_blocks(
         self,
@@ -3222,7 +3225,9 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         num_new_blocks = self.blocks_per_request - len(req_blocks)
         if num_new_blocks <= 0:
             return []
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        new_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.last_block(request_id)
+        )
         req_blocks.extend(new_blocks)
         return new_blocks
 
@@ -3291,12 +3296,13 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         """Reserve a writable final page; earlier imported pages stay on host."""
         assert num_external_computed_tokens > 0
         num_tokens = num_local_computed_tokens + num_external_computed_tokens
+        near = self.last_block(request_id)
         blocks = self.req_to_blocks[request_id]
         tail_page = (num_tokens - 1) // self.block_size
         if len(blocks) <= tail_page:
             blocks.extend([self._null_block] * (tail_page + 1 - len(blocks)))
         if self.get_resident_page(request_id, tail_page) is None:
-            blocks[tail_page] = self.block_pool.get_new_blocks(1)[0]
+            blocks[tail_page] = self.block_pool.get_new_blocks(1, near)[0]
 
     def add_local_computed_blocks(
         self,
@@ -3322,7 +3328,9 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         num_new_blocks = cdiv(num_tokens, self.block_size) - len(req_blocks)
         if num_new_blocks <= 0:
             return []
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        new_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.last_block(request_id)
+        )
         req_blocks.extend(new_blocks)
         return new_blocks
 

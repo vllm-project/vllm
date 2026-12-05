@@ -11,8 +11,8 @@ from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 ReqId = str
 # A block of a KV cache group: (group id, block id).
 GroupBlock = tuple[int, int]
-# A block of a block pool: (blocks per slab, block id). The groups holding as
-# many blocks per slab share the pool.
+# A block of a block pool: (pool key, block id). Groups bound to one pool share
+# its key.
 PoolBlock = tuple[int, int]
 
 

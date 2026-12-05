@@ -129,6 +129,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
     ) -> None:
+        blocks_per_chunk = self._config.blocks_per_chunk
         for req_id in chain(
             scheduler_output.num_scheduled_tokens,
             scheduler_output.finished_req_ids or (),
@@ -218,7 +219,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 is_sliding_window = (
                     group_config.sliding_window_size_in_chunks is not None
                 )
-                blocks_per_chunk = group_config.blocks_per_chunk
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None

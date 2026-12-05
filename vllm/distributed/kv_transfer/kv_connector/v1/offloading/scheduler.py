@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -42,6 +43,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -341,26 +343,13 @@ class OffloadingConnectorScheduler:
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
-        # Block IDs are pool-local. Track every group sharing a pool with an
-        # offloaded group so other-pool allocations cannot trigger its fences.
-        offload_pool_kinds = {
-            kv_cache_config.kv_cache_groups[group.group_idx].host_resident
-            for group in self.config.kv_group_configs
-        }
-        self._groups_sharing_offload_pool = frozenset(
-            group_idx
-            for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
-            if group.host_resident in offload_pool_kinds
-        )
-        # Groups holding as many blocks per slab share a pool, so a block is
-        # keyed by (blocks per slab, block id).
-        self._blocks_per_slab = tuple(
-            group.blocks_per_slab for group in kv_cache_config.kv_cache_groups
-        )
-        self._pools_blocks_per_slab = frozenset(
-            self._blocks_per_slab[group_idx]
-            for group_idx in self._groups_sharing_offload_pool
-        )
+        # Block IDs are pool-local: a block is keyed by its pool, the first
+        # group bound to it (until bound, one pool for the host groups and one
+        # for the device groups). Only the pools of offloaded groups are fenced.
+        self._host_pool_keys = [
+            int(group.host_resident) for group in kv_cache_config.kv_cache_groups
+        ]
+        self._set_pool_keys(self._host_pool_keys)
         self.manager: OffloadingManager = spec.get_manager()
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
@@ -553,25 +542,38 @@ class OffloadingConnectorScheduler:
             if not pending:
                 del self._block_id_to_pending_jobs[bid]
 
-    def _add_write_candidates(self, group_idx: int, block_ids: Iterable[int]) -> None:
-        """Add blocks of a group that may be written in the current step.
+    def _set_pool_keys(self, pool_keys: list[int]) -> None:
+        self._pool_keys = pool_keys
+        self._offload_pool_keys = {
+            pool_keys[group.group_idx] for group in self.config.kv_group_configs
+        }
 
-        Writing a block takes its slab from every other pool, so their blocks
-        in the slab are added too."""
-        if group_idx not in self._groups_sharing_offload_pool:
-            return
-        blocks_per_slab = self._blocks_per_slab[group_idx]
-        candidates = self._current_batch_write_candidate_block_ids
-        for bid in block_ids:
-            if bid == 0:
-                continue
-            candidates.add((blocks_per_slab, bid))
-            slab = bid // blocks_per_slab
-            for other in self._pools_blocks_per_slab - {blocks_per_slab}:
-                candidates.update(
-                    (other, other_bid)
-                    for other_bid in range(slab * other, (slab + 1) * other)
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence[BlockPool]) -> None:
+        # Host groups take blocks from their own pool, whichever they bind.
+        first_group: dict[tuple[BlockPool, int], int] = {}
+        pool_keys = [
+            first_group.setdefault(entry, i)
+            for i, entry in enumerate(zip(gpu_block_pools, self._host_pool_keys))
+        ]
+        self._set_pool_keys(pool_keys)
+        # A pool reuses its blocks under the ids the write candidates name;
+        # only another device pool reuses their memory under other ids.
+        device_pool_keys = {
+            key for key, host in zip(pool_keys, self._host_pool_keys) if not host
+        }
+        if len(device_pool_keys) > 1:
+            for key in device_pool_keys & self._offload_pool_keys:
+                gpu_block_pools[key].reclaimed_block_listeners.append(
+                    partial(self._add_write_candidates, key)
                 )
+
+    def _add_write_candidates(self, group_idx: int, block_ids: Iterable[int]) -> None:
+        """Add blocks of a group that may be written in the current step."""
+        pool_key = self._pool_keys[group_idx]
+        if pool_key in self._offload_pool_keys:
+            self._current_batch_write_candidate_block_ids.update(
+                (pool_key, bid) for bid in block_ids if bid != 0
+            )
 
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
@@ -934,7 +936,7 @@ class OffloadingConnectorScheduler:
 
         # A boundary past the block of anchor_boundary also loads that
         # block's complete chunk. Look it up once, and only if it is needed.
-        # block_size is a full-attention chunk's tokens, so this is a chunk
+        # Partial tails use one block per chunk, so a block index is a chunk
         # index.
         bridge_chunk_idx = anchor_boundary // block_size
         bridge_boundary = (bridge_chunk_idx + 1) * block_size
@@ -1393,13 +1395,13 @@ class OffloadingConnectorScheduler:
                 assert (
                     num_pending_gpu_blocks
                     <= group_config.sliding_window_size_in_chunks
-                    * group_config.blocks_per_chunk
+                    * self.config.blocks_per_chunk
                     + 1
                 )
 
             if num_pending_gpu_blocks:
                 start_chunk_idx = (
-                    load_start_gpu_block_idx // group_config.blocks_per_chunk
+                    load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
                 group_keys_to_load = self._group_load_keys(
                     req_status,
@@ -1541,7 +1543,7 @@ class OffloadingConnectorScheduler:
                 for i, config_group_idx in enumerate(self._sliding_window_groups):
                     group_state = req_status.group_states[config_group_idx]
                     group_config = self.config.kv_group_configs[config_group_idx]
-                    blocks_per_slab = self._blocks_per_slab[group_config.group_idx]
+                    pool_key = self._pool_keys[group_config.group_idx]
                     first_live_idxs = (
                         handler.first_live_chunk_idx(req_status, config_group_idx)
                         for handler in self._store_handlers.values()
@@ -1551,7 +1553,7 @@ class OffloadingConnectorScheduler:
                             (idx for idx in first_live_idxs if idx is not None),
                             default=0,
                         )
-                        * group_config.blocks_per_chunk
+                        * self.config.blocks_per_chunk
                     )
                     end = ends[i] if ends is not None else len(group_state.block_ids)
                     if limit is not None:
@@ -1560,7 +1562,7 @@ class OffloadingConnectorScheduler:
                         end = min(end, limit_chunks * blocks_per_chunk)
                     for j in range(start, end):
                         if (
-                            blocks_per_slab,
+                            pool_key,
                             group_state.block_ids[j],
                         ) in self._current_batch_write_candidate_block_ids:
                             group_state.block_ids[j] = 0
@@ -1581,11 +1583,11 @@ class OffloadingConnectorScheduler:
             keys=tuple(dict.fromkeys(keys)),
             is_store=True,
             deferred_fence_block_ids=[
-                (self._blocks_per_slab[group_idx], bid)
+                (self._pool_keys[group_idx], bid)
                 for group_idx, bid in deferred_fence_block_ids or ()
             ],
             fenced_block_ids=[
-                (self._blocks_per_slab[group_idx], bid)
+                (self._pool_keys[group_idx], bid)
                 for group_idx, bid in fenced_block_ids or ()
             ],
             trigger=trigger,

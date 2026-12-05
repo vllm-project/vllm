@@ -131,6 +131,7 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            slab_sharing=kv_cache_config.slab_sharing,
         )
 
         self.single_type_managers = tuple(
@@ -167,7 +168,7 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
     ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
+        """Get the number of free slabs allocating for the request takes.
 
         Args:
             request_id: The request ID.
@@ -193,15 +194,20 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
 
         Returns:
-            The number of blocks to allocate.
+            The number of free slabs to take.
 
         """
-        num_blocks_to_allocate = 0
+        # Each group's new blocks with its last block, and the prefix hits to
+        # touch, by block pool.
+        demand: dict[BlockPool, list[tuple[int, KVCacheBlock | None]]] = {}
+        hit_blocks: dict[BlockPool, list[KVCacheBlock]] = {}
         for i, manager in enumerate(self.single_type_managers):
+            pool = manager.block_pool
+            hits: Sequence[KVCacheBlock] = ()
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -211,7 +217,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -223,15 +229,17 @@ class KVCacheCoordinator(ABC):
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
                 )
+                hits = manager.blocks_to_touch(
+                    new_computed_blocks[i], total_computed_tokens
+                )
+            elif (
+                reservation := manager.get_num_blocks_to_reserve(request_id, num_tokens)
+                if apply_admission_cap
+                else None
+            ) is not None:
+                num_blocks = reservation
             else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -241,7 +249,17 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-        return num_blocks_to_allocate
+                hits = manager.blocks_to_touch(
+                    new_computed_blocks[i], total_computed_tokens
+                )
+            near = manager.last_block(request_id)
+            demand.setdefault(pool, []).append((num_blocks, near))
+            hit_blocks.setdefault(pool, []).extend(hits)
+        sole_pool = sum(any(n for n, _ in d) for d in demand.values()) <= 1
+        return sum(
+            pool.get_num_slabs_to_allocate(demand[pool], hit_blocks[pool], sole_pool)
+            for pool in demand
+        )
 
     def allocate_new_computed_blocks(
         self,

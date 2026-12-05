@@ -3376,6 +3376,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     )
     spec = MagicMock()
     spec.config = make_offloading_config()
+    spec.blocks_per_chunk = 1
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=8, mmap_region=_mock_mmap_region(8)
     )

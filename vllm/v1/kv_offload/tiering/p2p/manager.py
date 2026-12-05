@@ -375,6 +375,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         config_fields = FileMapper.from_offloading_spec(
             root_dir="",
             offloading_spec=offloading_spec,
+            blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
         ).get_run_config()
         self._control: ControlTransport = ZmqTransport(self._local_id, host, port)

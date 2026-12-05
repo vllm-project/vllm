@@ -36,6 +36,7 @@ class FSOffloadingSpec(OffloadingSpec):
         self.file_mapper = FileMapper.from_offloading_spec(
             root_dir=root_dir,
             offloading_spec=self,
+            blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,
         )
 
