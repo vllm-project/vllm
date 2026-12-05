@@ -2315,7 +2315,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the far smaller L2 (4 MiB on gfx950), which would disable the
     # fastpath on every real lm_head shard. Set a value explicitly to
     # override the hardware-derived cap; set it very large (e.g. 2**60)
-    # to disable the guard.
+    # to disable the guard. Unset on gfx942, the cap applies at n = 5 only:
+    # there wvSplitK beats the generic GEMM at n = 2..4 on large weights.
     "VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES": lambda: int(
         os.getenv("VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES", "0")
     ),
