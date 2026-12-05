@@ -912,14 +912,17 @@ def run_back(c, key, bid):
     # wo_a: every token tile of its group's XO rows, the next tile's in flight;
     # tuned at some widths (``plan.ardy_tiles``) a tile once its own tokens' XO
     # is in, its flags published at its end, wo_b taking it once every task did
-    ntiles = ardy_tiles(s, c["tuned"])
+    ntiles = ardy_tiles(s, c["tuned"], key.tp)
     per_tile = ntiles > 1
+    # TP4: wo_a waits on every token's combine flags up front, so the next tile's
+    # XO rows are in flight under this tile's GEMV (wo_b still takes tile 0 early)
+    woa_all = per_tile and key.tp == 4
     hpc = heads // COMB_HEADS
     ccopy = flag_copy(c, bid, flag_stride(s * hpc))
     acopy = flag_copy(c, bid, woa_tasks * ntiles)
     if has_woa:
         grp = woa_t // (woa_tasks // groups)
-        n0 = tiles[0][1] if per_tile else s
+        n0 = tiles[0][1] if per_tile and not woa_all else s
         await_flags(c, c["crdy"], n0, lambda u: on_copy(ccopy, u * hpc) + grp)
         stamp(c, 9)
         xo = (
@@ -935,7 +938,7 @@ def run_back(c, key, bid):
         regs = rows_loads(c, *xo, *tiles[0])
         for ti in range_constexpr(len(tiles)):
             t0, n = tiles[ti]
-            if const_expr(per_tile and ti > 0):
+            if const_expr(per_tile and not woa_all and ti > 0):
                 await_flags(
                     c,
                     c["crdy"],
@@ -944,7 +947,7 @@ def run_back(c, key, bid):
                 )
                 regs = rows_loads(c, *xo, t0, n)
             rows_store(c, regs, group_k // 4, group_k // 32, c["xl"], c["xsl"], n)
-            ahead = ti + 1 < len(tiles) and not per_tile
+            ahead = ti + 1 < len(tiles) and (not per_tile or woa_all)
             if const_expr(ahead):
                 regs = rows_loads(c, *xo, *tiles[ti + 1])
             stage_woa(c, woa_t, ops, t0, n, settle=c["tuned"] and ahead)

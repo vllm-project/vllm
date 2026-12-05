@@ -166,6 +166,67 @@ class Mailbox:
         return outs
 
 
+# ---------------------------------------------------------------- tag-free words
+# A peer all-gather of bf16 pairs through the mailbox sends a tag word with every
+# 32-bit payload. Where a region is all zero whenever a launch starts, the tag is
+# not needed: a word is stored bitwise inverted (0 = not written yet), a consumer
+# polls until none of its words is 0, then writes 0 back.
+# - 0 stands for the payload 0xFFFFFFFF, two bf16 with every bit set (NaNs with an
+#   all-ones payload), which no bf16 sum or rounding of these values produces. Were
+#   one to occur, the consumer would spin: a hang, never a wrong value.
+# - Every word a launch writes is read, and reset, by that launch on the rank
+#   holding it, and the parity double buffer (`layer`) orders the reset before the
+#   next same-parity launch's writes, as it does the tags of the tagged regions.
+def dense_put(a, i, words):
+    """Words (1 or 2) at word `i` of tag-free region `a`, inverted, system scope."""
+    enc = [fx.Int32(w) ^ fx.Int32(-1) for w in words]
+    v = enc[0] if len(enc) == 1 else fx.Vector.from_elements(enc, fx.Int32)
+    bo.buffer_store(v, rsrc(a.value), i, cache_modifier=CM_SYS)
+
+
+def dense_poll(specs, batch=POLL_MAX):
+    """`Mailbox.poll` of tag-free words: specs = [(Addr, word index, nwords in
+    {1, 2})]. Re-loads all until none is 0 (one round trip after the last
+    producer lands), zeroes the words read, and returns them decoded."""
+    if const_expr(len(specs) == 0):
+        return []
+    if const_expr(len(specs) > batch):
+        return dense_poll(specs[:batch], batch) + dense_poll(specs[batch:], batch)
+    nw = sum(n for _, _, n in specs)
+
+    def load_all():
+        words = []
+        for a, i, n in specs:
+            r = bo.buffer_load(
+                rsrc(a.value),
+                fx.Int32(i),
+                vec_width=n,
+                dtype=T.i32,
+                cache_modifier=CM_SYS,
+            )
+            words += [fx.Int32(r)] if n == 1 else [fx.Vector(r)[e] for e in range(n)]
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = v[0] == fx.Int32(0)
+        for e in range_constexpr(1, nw):
+            bad = bad | (v[e] == fx.Int32(0))
+        return bad
+
+    v = _spin(load_all, pending)
+    outs, e = [], 0
+    for a, i, n in specs:
+        zero = (
+            fx.Int32(0)
+            if n == 1
+            else fx.Vector.from_elements([fx.Int32(0)] * n, fx.Int32)
+        )
+        bo.buffer_store(zero, rsrc(a.value), i, cache_modifier=CM_SYS)
+        outs.append([v[e + q] ^ fx.Int32(-1) for q in range(n)])
+        e += n
+    return outs
+
+
 @traced
 def publish(put, a, i, v, who):
     """This CTA's plain stores made readable by every CTA, then (thread `who`)

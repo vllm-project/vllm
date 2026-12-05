@@ -27,8 +27,8 @@ new, reading vLLM's KV records and weights as loaded.
 - Steps: decode only (FULL graph or eager), M <= 48 rows (8 requests x 6
   DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm), text tokens (the
   routing bias is `e_score_correction_bias`).
-- Tuned builds (`MonoBuild.tuned`): the target's compress-ratio-2 layers at TP2
-  on gfx950 compile paths tuned for those step widths, bit-exact against the
+- Tuned builds (`MonoBuild.tuned`): the target's compress-ratio-2 layers at TP2,
+  and at TP4 for steps of up to 24 rows, on gfx950 compile paths tuned for those step widths, bit-exact against the
   generic code that every other build compiles unchanged; they have a scratch
   layout of their own. At TP4 and TP8 every layer's K1 (the DSpark draft's too)
   takes its tuned paths (`MonoBuild.tuned_front`), and so does the FFN seam of
@@ -81,6 +81,8 @@ new, reading vLLM's KV records and weights as loaded.
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
   peer regions alternate by epoch parity, and a rank cannot run two steps ahead
   of a peer (each step's reduce waits on every rank's push).
+  The TP4 tuned build's two all-gathers (FFN seam, MoE) push tag-free words
+  instead (`common/sync.py`, `dense_put`), in regions past the tagged ones.
 
 ## Numerics (the vLLM path each stage reproduces)
 

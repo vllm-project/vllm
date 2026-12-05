@@ -404,8 +404,9 @@ def _check_layers(rank: int, tp: int, device) -> None:
     u8 = lambda t: t.view(torch.uint8)  # noqa: E731
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
     # the tuned builds' reference (``MonoBuild.generic``): at TP2 the ratio-2
-    # steps take the tuned paths, 12 rows the small-width ones, 36 a partial
-    # last token tile; their outputs must match the generic builds' bit for bit.
+    # steps take the tuned paths (at TP4 those of up to 24 rows), 12 rows the
+    # small-width ones, 36 a partial last token tile; their outputs must match
+    # the generic builds' bit for bit.
     generic = (
         DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, generic=True)
         if runner.build(1, 2).tuned_front
@@ -425,7 +426,13 @@ def _check_layers(rank: int, tp: int, device) -> None:
     # ``moe.down_round_pipe``, which the random routing never reaches)
     for ratio, R, T, hot in (
         (1, 1, 6, False),
+        (1, 2, 6, False),
+        (1, 3, 6, False),
+        (0, 4, 6, False),
+        (2, 1, 6, False),
         (2, 2, 6, False),
+        (2, 3, 6, False),
+        (2, 4, 6, False),
         (2, 6, 6, False),
         (2, 8, 6, False),
         (2, 6, 6, True),
@@ -650,18 +657,21 @@ def test_mono_decode_layer_matches_vllm(monkeypatch: pytest.MonkeyPatch, tp: int
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.skipif(not shutil.which("llvm-objdump"), reason="needs llvm-objdump")
 def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
-    """TP4 K2 at 14 rows, where the MoE push's peer bases spilled: no scratch."""
+    """TP4 K2 at 14 rows, where the MoE push's peer bases spilled, and at 24 (the
+    tuned build's widest, with its router weights held across the seam): no
+    scratch."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, build_mono_k2
     from vllm.models.minimax_m3.amd.specialized_decode.mono.residency import code_object
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
-    k2 = build_mono_k2(MonoBuild(14, 4, 2))
-    flyc.compile(k2, *[0] * (k2.func.__code__.co_argcount - 1))
-    elf = code_object(k2._last_compiled[1]._ir_text)
-    isa = subprocess.check_output(["llvm-objdump", "-d", "-"], input=elf)
-    assert b"scratch_" not in isa
+    for rows in (14, 24):
+        k2 = build_mono_k2(MonoBuild(rows, 4, 2))
+        flyc.compile(k2, *[0] * (k2.func.__code__.co_argcount - 1))
+        elf = code_object(k2._last_compiled[1]._ir_text)
+        isa = subprocess.check_output(["llvm-objdump", "-d", "-"], input=elf)
+        assert b"scratch_" not in isa, rows
 
 
 # ---------------------------------------------------------------- gfx942

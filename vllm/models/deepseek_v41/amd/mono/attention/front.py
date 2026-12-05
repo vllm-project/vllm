@@ -729,6 +729,9 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
                 bops = wqb_weights()
             stage_wqkv(c, task, part, kops, t0, n, has_wqkv)
     stamp(c, 2)
+    late = c.get("after_wqkv_part")  # the caller's work held back from the part
+    if const_expr(late is not None):
+        late()
 
     # ---- q / kv norms, KV insert
     for t in range(first_task(bid, QKV0), s, BLOCKS):
