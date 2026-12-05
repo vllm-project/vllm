@@ -89,8 +89,8 @@ mod tests {
         DsmlParserTestExt as _, collect_stream, decode, dedicated, ordinary, tokenizer,
     };
     use super::DeepSeekV4ToolParser;
+    use crate::tool::test_utils::assert_tool_framing_preserves_body_whitespace_with;
     use crate::tool::test_utils::{decode_ids, test_tools};
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
     use crate::tool::{ToolParser, ToolParserContext, ToolParserOutput};
 
     fn build_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {

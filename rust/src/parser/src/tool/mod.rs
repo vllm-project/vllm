@@ -3,20 +3,19 @@
 
 //! Streaming tool parsers for chat completions.
 
-#[macro_use]
-pub(crate) mod error;
 mod arguments;
 mod deepseek_dsml;
 pub(crate) mod deepseek_json;
+mod error;
 mod glm_xml;
 mod hy;
-pub(crate) mod json;
+pub mod json;
 mod kimi_k2;
 mod mimo;
 mod minimax_m2;
 mod minimax_m3;
 mod mistral;
-mod parameters;
+pub mod parameters;
 mod qwen_coder;
 mod seed_oss;
 mod step5;
@@ -25,12 +24,11 @@ pub mod test_utils;
 use std::collections::{BTreeMap, btree_map};
 use std::sync::Once;
 
-pub use arguments::JsonStyle;
-pub(crate) use arguments::OpenToolCall;
+pub use arguments::{ArgumentsWriter, JsonStyle, OpenToolCall};
 use auto_impl::auto_impl;
 pub use deepseek_dsml::{DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser};
 pub use deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
-pub use error::{Result, ToolParserError};
+pub use error::{Result, ToolParserError, parsing_failed};
 pub use glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 pub(crate) use hy::{HyDialect, HyToolMarkers, HyToolParser};
 pub use json::{
@@ -329,7 +327,7 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
 
 /// Warn that a request's answer constraint is ignored because its tool
 /// choice obliges a call, as the Python frontend does.
-pub(crate) fn warn_answer_ignored_once() {
+pub fn warn_answer_ignored_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         warn!("structured outputs are ignored because tool_choice forces a tool call");

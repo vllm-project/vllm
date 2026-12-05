@@ -29,22 +29,30 @@ use super::utils::{
     JsonObjectScanState, json_str, parse_buffered_event, safe_text_len, safe_text_len_mul,
     take_json_object,
 };
-use super::{Result, ToolCallDelta, ToolParserError, ToolParserOutput};
+use super::{Result, ToolCallDelta, ToolParserError, ToolParserOutput, parsing_failed};
 
-pub(crate) type JsonToolInput<'i> = Partial<&'i str>;
+/// Streaming input of the JSON tool-call event parsers.
+pub type JsonToolInput<'i> = Partial<&'i str>;
 
+/// The markers and keys of one model's marker-wrapped JSON tool-call format.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct JsonToolCallConfig {
+pub struct JsonToolCallConfig {
+    /// Human-readable parser name used in error messages.
     pub parser_name: &'static str,
+    /// Marker that opens a tool call.
     pub start_marker: &'static str,
     /// Start marker with its fixed preceding framing, matched alongside the
     /// bare start marker.
     pub framed_start_marker: Option<&'static str>,
+    /// Marker that closes a tool call.
     pub end_marker: &'static str,
     /// Whitespace inside the tool-call markers: after the start marker and
     /// before the end marker.
     pub marker_whitespace: JsonToolCallWhitespace,
+    /// Separator between consecutive calls inside one marker pair, if the
+    /// format lists several calls there.
     pub delimiter: Option<&'static str>,
+    /// JSON key naming the called function.
     pub name_key: &'static str,
     /// Candidate JSON keys naming the arguments payload, tried in order.
     /// Most parsers use a single key like `["arguments"]`, but some accept
@@ -52,9 +60,12 @@ pub(crate) struct JsonToolCallConfig {
     pub arguments_key: &'static [&'static str],
 }
 
+/// Whitespace a format allows inside its tool-call markers.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum JsonToolCallWhitespace {
+pub enum JsonToolCallWhitespace {
+    /// Any whitespace, including none.
     Optional,
+    /// Exactly this text, as the chat template renders it.
     Exact(&'static str),
 }
 
@@ -65,19 +76,28 @@ enum JsonToolCallMode {
     Arguments { json_scan: JsonObjectScanState },
 }
 
+/// One event of the marker-wrapped JSON tool-call grammar. `len` counts the
+/// bytes of text or arguments the event covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JsonToolCallEvent {
+pub enum JsonToolCallEvent {
+    /// Text outside any tool call.
     Text { len: usize },
+    /// The start marker and its whitespace.
     ToolCallStart,
+    /// The call's opening `{` through the colon after its arguments key.
     ToolCallHeader { function_name: String },
+    /// Raw arguments JSON text.
     Arguments { len: usize },
+    /// The call's closing `}` and the separator before another call inside
+    /// the same markers.
     ToolCallDelimiter,
+    /// The call's closing `}`, the whitespace, and the end marker.
     ToolCallEnd,
 }
 
 /// Tool parser core for marker-wrapped JSON tool calls.
 #[derive(Debug)]
-struct JsonToolCallParser {
+pub struct JsonToolCallParser {
     config: JsonToolCallConfig,
     buffer: String,
     mode: JsonToolCallMode,
@@ -87,7 +107,7 @@ struct JsonToolCallParser {
 
 impl JsonToolCallParser {
     /// Create a marker-wrapped JSON tool-call parser.
-    fn new(config: JsonToolCallConfig) -> Self {
+    pub fn new(config: JsonToolCallConfig) -> Self {
         Self {
             config,
             buffer: String::new(),
@@ -97,7 +117,8 @@ impl JsonToolCallParser {
         }
     }
 
-    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+    /// Parse one chunk, appending the committed events to `output`.
+    pub fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.buffer.push_str(&chunk.text);
         let config = self.config;
 
@@ -111,7 +132,9 @@ impl JsonToolCallParser {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<ToolParserOutput> {
+    /// Flush buffered text at end of stream; an open tool call is an
+    /// [`ToolParserError::IncompleteToolCall`].
+    pub fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match &self.mode {
             JsonToolCallMode::Text => output.push_text(&self.buffer),
@@ -174,7 +197,9 @@ impl JsonToolCallParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    /// Reset to the text state and return the buffered, unparsed text, as
+    /// [`super::ToolParser::reset`].
+    pub fn reset(&mut self) -> String {
         self.mode = JsonToolCallMode::Text;
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
@@ -227,7 +252,7 @@ fn tool_call_start_event(
 
 /// Parse a marker-wrapped JSON tool-call header before the raw arguments
 /// payload.
-pub(crate) fn tool_call_header_event(
+pub fn tool_call_header_event(
     input: &mut JsonToolInput<'_>,
     config: JsonToolCallConfig,
 ) -> ModalResult<JsonToolCallEvent> {
@@ -312,7 +337,7 @@ fn parse_arguments_event(
 }
 
 /// Parse a raw JSON arguments delta.
-fn argument_delta_event(
+pub fn argument_delta_event(
     input: &mut JsonToolInput<'_>,
     json_scan: &mut JsonObjectScanState,
 ) -> ModalResult<JsonToolCallEvent> {

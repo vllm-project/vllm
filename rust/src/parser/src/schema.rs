@@ -21,7 +21,7 @@ static ANY_SCHEMA: Value = Value::Bool(true);
 
 /// A tool's parameters schema, which local `$ref`s resolve against.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SchemaRoot<'a> {
+pub struct SchemaRoot<'a> {
     schema: &'a Value,
 }
 
@@ -46,14 +46,14 @@ impl Eq for SchemaRoot<'_> {}
 /// One option of a value: a single JSON type under a narrowed schema, a
 /// constant, or any value of the type.
 #[derive(Debug, Clone)]
-pub(crate) struct SchemaOption<'a> {
-    pub(crate) ty: JsonType,
-    pub(crate) source: OptionSource<'a>,
+pub struct SchemaOption<'a> {
+    pub ty: JsonType,
+    pub source: OptionSource<'a>,
 }
 
 /// Where a [`SchemaOption`] comes from.
 #[derive(Debug, Clone)]
-pub(crate) enum OptionSource<'a> {
+pub enum OptionSource<'a> {
     /// A schema, of which the option takes the values of its type; [`narrow`]
     /// sets that type on it.
     Schema(&'a Map<String, Value>),
@@ -76,7 +76,7 @@ pub enum JsonType {
 }
 
 impl<'a> SchemaRoot<'a> {
-    pub(crate) fn new(schema: &'a Value) -> Self {
+    pub fn new(schema: &'a Value) -> Self {
         Self { schema }
     }
 
@@ -87,7 +87,7 @@ impl<'a> SchemaRoot<'a> {
 
     /// The parameters schema after following `$ref`s and single-schema
     /// `allOf`s.
-    pub(crate) fn resolved(&self) -> &'a Value {
+    pub fn resolved(&self) -> &'a Value {
         self.resolve(self.schema)
     }
 
@@ -125,7 +125,7 @@ impl<'a> SchemaRoot<'a> {
     /// alternatives would otherwise expand once per path to it, exponentially
     /// in the nesting. A schema that constrains nothing, or whose references
     /// only lead back into it, yields [`Self::any`].
-    pub(crate) fn options(&self, schema: &'a Value) -> Vec<SchemaOption<'a>> {
+    pub fn options(&self, schema: &'a Value) -> Vec<SchemaOption<'a>> {
         let mut expansion = Expansion::default();
         let mut options = self.options_at(schema, 0, &mut expansion);
         if options.is_empty() && expansion.skipped {
@@ -250,7 +250,7 @@ impl<'a> SchemaOption<'a> {
 
 /// `schema` with its `type` set to the canonical name of `ty`, copied only
 /// when that changes it.
-pub(crate) fn narrow(schema: &Map<String, Value>, ty: JsonType) -> Cow<'_, Map<String, Value>> {
+pub fn narrow(schema: &Map<String, Value>, ty: JsonType) -> Cow<'_, Map<String, Value>> {
     if schema.get("type").and_then(Value::as_str) == Some(ty.name()) {
         Cow::Borrowed(schema)
     } else {
@@ -285,7 +285,7 @@ impl JsonType {
     }
 
     /// Schema accepting every JSON value of this type.
-    pub(crate) fn any_schema(self) -> Value {
+    pub fn any_schema(self) -> Value {
         match self {
             Self::Object => json!({ "type": "object", "additionalProperties": true }),
             Self::Array => json!({ "type": "array", "items": true }),
@@ -319,7 +319,7 @@ impl JsonType {
         })
     }
 
-    pub(crate) fn of_value(value: &Value) -> Self {
+    pub fn of_value(value: &Value) -> Self {
         match value {
             Value::String(_) => Self::String,
             Value::Number(number) if number.is_f64() => Self::Number,

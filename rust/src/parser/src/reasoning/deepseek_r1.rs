@@ -58,7 +58,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::DeepSeekR1ReasoningParser;
-    use crate::reasoning::tests::{content_str, fake_tokenizer, push_str};
+    use crate::reasoning::test_utils::{content_str, fake_tokenizer, push_str};
 
     #[test]
     fn deepseek_r1_without_prompt_markers_expects_start_token() {

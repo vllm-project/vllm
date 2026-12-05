@@ -10,7 +10,7 @@ use winnow::token::{literal, rest, take_until, take_while};
 
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
-use super::{JsonStyle, Result, ToolCallDelta, ToolParserError, ToolParserOutput};
+use super::{JsonStyle, Result, ToolCallDelta, ToolParserError, ToolParserOutput, parsing_failed};
 use crate::tool::Tool;
 
 mod glm45_moe;

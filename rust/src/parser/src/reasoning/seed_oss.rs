@@ -49,7 +49,7 @@ mod tests {
 
     use super::SeedOssReasoningParser;
     use crate::reasoning::ReasoningParser;
-    use crate::reasoning::tests::{
+    use crate::reasoning::test_utils::{
         SEED_THINK_END_ID, SEED_THINK_START_ID, content_str, decode, fake_tokenizer, push_str,
         reasoning_str,
     };

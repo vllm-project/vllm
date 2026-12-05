@@ -15,7 +15,9 @@ use winnow::token::{literal, rest, take_until};
 use self::structural_tag::HyStructuralTagBuilder;
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len, take_until_marker};
-use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput, parsing_failed,
+};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 /// Wire-level HY tool-call dialect.

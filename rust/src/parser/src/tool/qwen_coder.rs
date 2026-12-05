@@ -16,7 +16,7 @@ use super::utils::{
 };
 use super::{
     JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
-    ToolParserOutput,
+    ToolParserOutput, parsing_failed,
 };
 use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::{StructuralTagBuilder, Tool};
@@ -410,9 +410,9 @@ mod tests {
 
     use super::{Qwen3CoderToolParser, TOOL_CALL_END, TOOL_CALL_START, Tool, ToolParser};
     use crate::tool::test_utils::{
-        collect_attributed_stream, decode_ids, split_by_chars, test_tools,
+        assert_tool_framing_preserves_body_whitespace_with, collect_attributed_stream, decode_ids,
+        split_by_chars, test_tools,
     };
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
     use crate::tool::{Result, ToolParserContext, ToolParserOutput};
 
     #[test]

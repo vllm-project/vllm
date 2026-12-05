@@ -13,7 +13,7 @@ use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
 use super::{
     JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
-    ToolParserOutput,
+    ToolParserOutput, parsing_failed,
 };
 use crate::output_grammar::{self, OutputGrammarContext, OutputGrammarError};
 use crate::tool::{StructuralTagBuilder, Tool};
@@ -319,8 +319,8 @@ mod tests {
 
     use super::{MinimaxM2ToolParser, TOOL_CALL_END, TOOL_CALL_START, ToolParser};
     use crate::tool::ToolParserTestExt as _;
+    use crate::tool::test_utils::assert_tool_framing_preserves_body_whitespace;
     use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace;
 
     fn build_tool_block(invokes: &[(&str, Vec<(&str, &str)>)]) -> String {
         let invokes = invokes

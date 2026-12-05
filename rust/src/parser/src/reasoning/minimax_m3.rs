@@ -123,7 +123,7 @@ mod tests {
 
     use super::MiniMaxM3ReasoningParser;
     use crate::reasoning::ReasoningParser;
-    use crate::reasoning::tests::{
+    use crate::reasoning::test_utils::{
         MM_THINK_END_ID, MM_THINK_START_ID, content_str, decode, fake_tokenizer, push_str,
         reasoning_str,
     };

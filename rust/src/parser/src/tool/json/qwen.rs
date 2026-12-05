@@ -77,8 +77,8 @@ mod tests {
     use vllm_tokenizer::DecodedText;
 
     use super::Qwen3JsonToolParser;
+    use crate::tool::test_utils::assert_tool_framing_preserves_body_whitespace;
     use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace;
     use crate::tool::{ToolParser, ToolParserOutput, ToolParserTestExt as _};
 
     fn build_tool_call(function_name: &str, arguments: &str) -> String {

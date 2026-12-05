@@ -48,7 +48,7 @@ impl ToolParser for Glm45MoeToolParser {
 #[cfg(test)]
 mod tests {
     use super::Glm45MoeToolParser;
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace;
+    use crate::tool::test_utils::assert_tool_framing_preserves_body_whitespace;
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {

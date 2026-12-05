@@ -61,8 +61,8 @@ impl ToolParser for MiMoToolParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::test_utils::assert_tool_framing_preserves_body_whitespace;
     use crate::tool::test_utils::{collect_stream, split_by_chars, test_tokenizer};
-    use crate::tool::tests::assert_tool_framing_preserves_body_whitespace;
     use crate::tool::{Tool, ToolParserTestExt as _};
     use serde_json::{Value, json};
 

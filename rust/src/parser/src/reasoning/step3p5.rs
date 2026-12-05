@@ -61,7 +61,7 @@ mod tests {
 
     use super::Step3p5ReasoningParser;
     use crate::reasoning::ReasoningParser;
-    use crate::reasoning::tests::{
+    use crate::reasoning::test_utils::{
         THINK_START_ID, content_str, fake_tokenizer, push_str, reasoning_str,
     };
 

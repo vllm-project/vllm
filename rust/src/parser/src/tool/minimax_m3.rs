@@ -16,7 +16,7 @@ use super::utils::{
 };
 use super::{
     JsonStyle, OpenToolCall, Result, ToolParser, ToolParserContext, ToolParserError,
-    ToolParserOutput,
+    ToolParserOutput, parsing_failed,
 };
 use crate::tool::Tool;
 use crate::utils::recursion::ParserRecursionGuard;

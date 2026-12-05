@@ -63,7 +63,7 @@ mod tests {
 
     use super::Qwen3ReasoningParser;
     use crate::reasoning::ReasoningParser;
-    use crate::reasoning::tests::{
+    use crate::reasoning::test_utils::{
         SPECIAL_BOUNDARY_ID, THINK_END_ID, THINK_START_ID, content_str, fake_tokenizer, push_str,
         reasoning_str,
     };

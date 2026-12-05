@@ -29,6 +29,8 @@ mod mistral;
 mod qwen3;
 mod seed_oss;
 mod step3p5;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_utils;
 
 use auto_impl::auto_impl;
 use thiserror::Error;
@@ -40,7 +42,7 @@ use crate::output_grammar::{self, OutputGrammarContext};
 pub use self::cohere_cmd::CohereCmdReasoningParser;
 pub use self::deepseek_r1::DeepSeekR1ReasoningParser;
 pub use self::deepseek_v3::DeepSeekV3ReasoningParser;
-pub(crate) use self::delimited::{
+pub use self::delimited::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, last_reasoning_boundary,
 };
 pub use self::glm45::Glm45ReasoningParser;
@@ -96,7 +98,7 @@ impl ReasoningDelta {
     ///
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens are attributed to the current state.
-    pub(crate) fn push_reasoning(&mut self, piece: DecodedText) {
+    pub fn push_reasoning(&mut self, piece: DecodedText) {
         if piece.is_empty() {
             return;
         }
@@ -110,7 +112,7 @@ impl ReasoningDelta {
     ///
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens are attributed to the current state.
-    pub(crate) fn push_content(&mut self, piece: DecodedText) {
+    pub fn push_content(&mut self, piece: DecodedText) {
         if piece.is_empty() {
             return;
         }

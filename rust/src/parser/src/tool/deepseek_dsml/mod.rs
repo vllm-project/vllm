@@ -12,7 +12,7 @@ use super::utils::{
     Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
 };
-use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
+use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput, parsing_failed};
 use crate::tool::Tool;
 
 mod deepseek_v32;

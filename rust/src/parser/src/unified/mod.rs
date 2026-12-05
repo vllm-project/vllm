@@ -334,14 +334,14 @@ impl UnifiedParserError {
 }
 
 /// Returns the ID for the given token, or an error if it's not found.
-fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u32> {
+pub fn token_id(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<u32> {
     tokenizer.token_to_id(token).ok_or_else(|| UnifiedParserError::MissingToken {
         token: token.to_string(),
     })
 }
 
 /// Resolves `token` to a [`MarkerToken`], or an error if it's not found.
-fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
+pub fn marker_token(tokenizer: &dyn vllm_tokenizer::Tokenizer, token: &str) -> Result<MarkerToken> {
     Ok(MarkerToken {
         id: token_id(tokenizer, token)?,
         text: token.to_string(),
