@@ -116,6 +116,12 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --enable-expert-parallel         # Enable expert parallelism
 ```
 
+### DeepSeek-V4.1-Flash long prefill on H20
+
+On one eight-GPU H20 node, use `--tensor-parallel-size 8 --enable-expert-parallel --additional-config '{"shard_mhc_prefill": true}'` to distribute the model's mHC residual rows during large prefill steps. The option applies to the default Hopper attention backend with DP, PP and context parallel sizes of one, using ordinary TP without LoRA, microbatching, batch invariance or fused mHC all-reduce. It supports speculation off and DSpark with fixed or adaptive verification.
+
+The decision uses the total scheduled token rows in a model step. Steps below 4,096 rows keep the standard execution path. Measure prompt latency and output throughput at the deployment's concurrency before enabling this option.
+
 ### MoRI EP (ROCm)
 
 `--all2all-backend mori` moves MoE tokens with MoRI. It runs MoRI EPv2 (`mori.ops.dispatch_combine_v2`, which reads and writes peer GPU memory directly through a MoRI CCO symmetric-memory window) where EPv2 is supported, and MoRI EPv1 otherwise.

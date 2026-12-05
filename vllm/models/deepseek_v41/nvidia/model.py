@@ -41,7 +41,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -144,6 +144,33 @@ if typing.TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# Large target prefill steps amortize the two normalized-input gathers per layer.
+_MHC_PREFILL_MIN_ROWS = 4096
+
+
+def _can_shard_prefill_mhc(config: VllmConfig, fused_reduce: bool) -> bool:
+    parallel = config.parallel_config
+    spec = config.speculative_config
+    return (
+        isinstance(config.additional_config, dict)
+        and config.additional_config.get("shard_mhc_prefill") is True
+        and is_hopper()
+        and config.attention_config.backend is None
+        and parallel.tensor_parallel_size == 8
+        and parallel.enable_expert_parallel
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.use_ubatching
+        and not _use_sequence_parallel(config)
+        and not fused_reduce
+        and not envs.VLLM_BATCH_INVARIANT
+        and config.lora_config is None
+        and (spec is None or spec.use_dspark())
+    )
+
+
 class DeepseekV4MoE(DeepseekV4MoEBase):
     def __init__(
         self,
@@ -172,6 +199,26 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             reduce_results=reduce_results,
             image_sentinel_lo=IMAGE_SENTINEL_BASE_ID,
         )
+
+    def forward_row_shard(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        mega_gate_metadata: MegaGateRoutingMetadata | None,
+    ) -> torch.Tensor:
+        # Native MegaMoE and pluggable runners own their output reduction.
+        if (
+            not self.use_native_mega_moe
+            and type(self.experts) is MoERunner
+            and input_ids is not None
+        ):
+            return self.experts.forward_with_output_layout(
+                hidden_states=hidden_states,
+                router_logits=hidden_states,
+                input_ids=input_ids,
+                shard_output=True,
+            )
+        return sp_shard(self(hidden_states, input_ids, mega_gate_metadata))
 
     def defer_finalize(self) -> None:
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
@@ -365,6 +412,19 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
         return False
     logger.info_once("To disable DeepSeek-V4.1 GEMM-RS, set VLLM_ENABLE_GEMM_RS=0.")
     return True
+
+
+def _apply_engram(
+    engram: Engram,
+    residual: torch.Tensor,
+    hashes: torch.Tensor,
+    mask: torch.Tensor | None,
+    shard_mhc_rows: bool,
+) -> torch.Tensor:
+    if shard_mhc_rows:
+        residual = sp_all_gather(residual)[: hashes.shape[0]]
+    residual = engram(residual, hashes[:, engram.layer_hash_index], mask)
+    return sp_shard(residual) if shard_mhc_rows else residual
 
 
 class DeepseekV4DecoderLayer(nn.Module):
@@ -602,6 +662,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         engram_mask: torch.Tensor | None = None,
         *,
         capture_previous_aux: bool = False,
+        shard_mhc_rows: bool = False,
         mega_gate_metadata: MegaGateRoutingMetadata | None = None,
     ) -> tuple[
         torch.Tensor | MoEOutput,
@@ -658,10 +719,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             else:
                 residual = x
                 if self.engram is not None and engram_hashes is not None:
-                    residual = self.engram(
+                    residual = _apply_engram(
+                        self.engram,
                         residual,
-                        engram_hashes[:, self.engram.layer_hash_index],
+                        engram_hashes,
                         engram_mask,
+                        shard_mhc_rows,
                     )
                 post_mix, res_mix, x, attn_pre = mhc_pre(
                     residual,
@@ -689,10 +752,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
             if capture_previous_aux:
                 previous_aux = previous_post.mean(dim=1)
-            residual = self.engram(
-                previous_post,
-                engram_hashes[:, self.engram.layer_hash_index],
-                engram_mask,
+            residual = _apply_engram(
+                self.engram, previous_post, engram_hashes, engram_mask, shard_mhc_rows
             )
             del previous_post
             post_mix, res_mix, x, attn_pre = mhc_pre(
@@ -736,10 +797,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             if capture_previous_aux:
                 previous_aux = aux
 
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel or shard_mhc_rows:
             x = sp_all_gather(x)[: positions.shape[0]]
 
-        x = self.attn(positions, x, None)
+        if shard_mhc_rows and isinstance(self.attn, DeepseekV4FlashMLAAttention):
+            x = self.attn.forward_row_shard(positions, x)
+        else:
+            x = self.attn(positions, x, None)
+            if shard_mhc_rows:
+                x = sp_shard(x)
         # With GEMM-RS bound, the attention output is already this rank's
         # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
         if self.use_sequence_parallel and self.attn.gemm_rs is None:
@@ -767,7 +833,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_ffn_boundary_weight,
         )
-        if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
+        if shard_mhc_rows:
+            x = sp_all_gather(x)[: positions.shape[0]]
+            x = self.ffn.forward_row_shard(x, input_ids, mega_gate_metadata)
+        elif self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
         else:
@@ -924,6 +993,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.fuse_mhc_all_reduce = (
             (mhc_overlap or ampere_mhc_overlap) and fused_all_reduce
         ) or ampere_all_reduce
+        self.shard_prefill_mhc = _can_shard_prefill_mhc(
+            vllm_config, self.fuse_mhc_all_reduce
+        )
         if use_ampere_mhc():
             prepare_ampere_mhc(config.hidden_size)
         if self.fuse_mhc_all_reduce:
@@ -1327,6 +1399,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if self.use_sequence_parallel:
                 pre_mix = sp_shard(pre_mix)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+        shard_mhc_rows = (
+            self.shard_prefill_mhc
+            and full_num_tokens >= _MHC_PREFILL_MIN_ROWS
+            and self.decoder_replay_start > self.start_layer
+        )
+        if shard_mhc_rows:
+            hidden_states = sp_shard(hidden_states)
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
             range(self.start_layer, self.decoder_replay_start),
             hidden_states,
@@ -1339,9 +1418,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             aux_hidden_by_layer,
             engram_hashes,
             engram_mask,
+            shard_mhc_rows=shard_mhc_rows,
         )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
+            # Replay selects its own rows and consumes replicated boundary tensors.
+            if shard_mhc_rows:
+                assert isinstance(hidden_states, torch.Tensor)
+                hidden_states, residual, post_mix, res_mix, pre_mix = (
+                    sp_all_gather(t)[:full_num_tokens]
+                    for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                )
+                shard_mhc_rows = False
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
                 positions,
@@ -1361,6 +1449,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 res_mix,
                 aux_hidden_by_layer,
                 full_num_tokens,
+                shard_mhc_rows=shard_mhc_rows,
             )
 
         aux_hidden_states = [
@@ -1405,7 +1494,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert pre_mix is not None
         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
-        if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
+        if (
+            self.use_sequence_parallel or shard_mhc_rows
+        ) and self._mtp_hidden_buffer is None:
             # Without MTP, gather only the collapsed and normalized hidden states.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         if len(aux_hidden_states) > 0:
@@ -1439,6 +1530,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         aux_hidden_by_layer: dict[int, torch.Tensor],
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
+        *,
+        shard_mhc_rows: bool = False,
     ) -> tuple[
         torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
@@ -1459,12 +1552,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     engram_hashes,
                     engram_mask,
                     capture_previous_aux=idx in self.aux_hidden_state_layers,
+                    shard_mhc_rows=shard_mhc_rows,
                     mega_gate_metadata=mega_gate_metadata,
                 )
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel:
+                if self.use_sequence_parallel or shard_mhc_rows:
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
@@ -1479,6 +1573,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         res_mix: torch.Tensor,
         aux_hidden_by_layer: dict[int, torch.Tensor],
         full_num_tokens: int,
+        *,
+        shard_mhc_rows: bool = False,
     ) -> torch.Tensor:
         # Without a successor boundary, the last layer finalized its own MoE.
         assert isinstance(hidden_states, torch.Tensor)
@@ -1488,7 +1584,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)
-            if self.use_sequence_parallel:
+            if self.use_sequence_parallel or shard_mhc_rows:
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states

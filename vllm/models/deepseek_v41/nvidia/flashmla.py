@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm.models.deepseek_v4.nvidia.ops.o_proj import compute_fp8_einsum_recipe
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.common.ops import (
@@ -88,6 +89,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return dsv41_o_proj(self, attn_out, positions)
+
+    def forward_row_shard(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """Project to the TP-local token rows needed by the mHC boundary."""
+        attn_out = self._attention_output(positions, hidden_states)
+        partial = dsv41_o_proj(self, attn_out, positions, self.wo_b.forward_partial)
+        return sp_reduce_scatter(partial)
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:

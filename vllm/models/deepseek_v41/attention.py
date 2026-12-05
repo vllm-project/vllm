@@ -784,6 +784,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        attn_out = self._attention_output(positions, hidden_states)
+        return self._o_proj(attn_out, positions)
+
+    def _attention_output(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
         # The eager attention region writes into a caller-owned buffer
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
         # projected afterwards follow the interface contract above.
@@ -806,7 +812,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             positions,
             attn_out,
         )
-        return self._o_proj(attn_out, positions)
+        return attn_out
 
     def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
         """Write only the KV `forward` writes (SWA KV, compressed KV, index K),
