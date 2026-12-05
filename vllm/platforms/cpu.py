@@ -48,12 +48,6 @@ _TRITON_CPU_KERNEL_HEURISTICS = {
     "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": {
         "BLOCK_SIZE": 1024
     },
-    # Smaller tiles compile and run faster on CPU.
-    "vllm.v1.sample.ops.topk_topp_triton._topk_topp_kernel": {
-        "BLOCK_SIZE": 256,
-        "BLOCK_SIZE_TRUNC": 128,
-        "num_warps": 4,
-    },
 }
 
 

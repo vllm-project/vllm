@@ -39,7 +39,9 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.multimodal.utils import encode_image_url, encode_video_url
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -89,14 +91,18 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.tool_server = MagicMock()
-    serving.online_renderer = MagicMock()
+    config = ChatTemplateConfig(trust_request_chat_template=True)
+    renderer = MagicMock(chat_template_config=config)
+    serving.online_renderer = MagicMock(renderer=renderer, chat_template_config=config)
     serving.online_renderer.create_error_response = (
         OnlineRenderer.create_error_response.__get__(serving.online_renderer)
     )
     serving.online_renderer.validate_chat_template = (
         OnlineRenderer.validate_chat_template.__get__(serving.online_renderer)
     )
-    serving.online_renderer.trust_request_chat_template = True
+    renderer.validate_chat_template = BaseRenderer.validate_chat_template.__get__(
+        renderer
+    )
     serving.online_renderer.parser = None
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
@@ -158,7 +164,7 @@ async def test_scale_out_reuses_token_counting_effort_probe(
     renderer = MagicMock()
     renderer.model_config.is_encoder_decoder = False
     renderer.model_config.get_diff_sampling_param.return_value = {}
-    renderer.chat_template = None
+    renderer.chat_template_config.chat_template = None
 
     async def render_chat(request, raw_request=None, **kwargs):
         if request.reasoning_effort == "none":
@@ -442,9 +448,19 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     serving = _build_serving_render(monkeypatch)
     online = serving.online_renderer
     online.parser = MagicMock(reasoning_parser_cls=object)
-    online.chat_template = None
-    online.chat_template_content_format = "auto"
-    online.default_chat_template_kwargs = {"enable_thinking": True}
+    online.chat_template_config.chat_template = None
+    online.chat_template_config.chat_template_content_format = "auto"
+    online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
+    monkeypatch.setattr(
+        online.renderer,
+        "resolve_chat_params",
+        BaseRenderer.resolve_chat_params.__get__(online.renderer),
+    )
+    monkeypatch.setattr(
+        online.renderer,
+        "resolve_responses_chat_params",
+        BaseRenderer.resolve_responses_chat_params.__get__(online.renderer),
+    )
     monkeypatch.setattr(
         online,
         "effective_chat_template_kwargs",

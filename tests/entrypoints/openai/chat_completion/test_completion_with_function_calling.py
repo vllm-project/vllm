@@ -11,6 +11,7 @@ import pytest_asyncio
 
 # downloading lora to test lora requests
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
+from vllm.platforms import current_platform
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
@@ -172,6 +173,10 @@ def watermarked_server():
         "--watermark-config",
         '{"algorithm":"gumbel","key":42}',
     ] + ROCM_EXTRA_ARGS
+    if current_platform.is_xpu():
+        # The gumbel sampler's profiling peak scales with max_num_seqs and
+        # leaves no KV cache within 0.4 of a 24 GB XPU.
+        args += ["--max-num-seqs", "64"]
 
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server

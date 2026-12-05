@@ -93,6 +93,27 @@ def _constrain_sm12x_block_m(num_rows: int, num_experts: int) -> None:
     )
 
 
+# gfx942 has no FP4 instructions, so the mxfp4 matmul upcasts inside the kernel and
+# the default tiles are slow. Use a small tile for decode-sized batches and a
+# block_m=64 tile above that. Tiles and the 512-row switch were swept on MI325X
+# with gpt-oss-20b and -120b (M * top_k rows, i.e. 128 tokens at top-4).
+_GFX942_DECODE_MAX_ROWS = 512
+_GFX942_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
+_GFX942_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 128, "num_warps": 8}
+
+
+def _constrain_gfx942_tiles(num_rows: int) -> None:
+    """Pin the matmul tiles for the following calls on gfx942 (triton_kernels 3.8)."""
+    from vllm.platforms.rocm import on_gfx942
+
+    if on_gfx942():
+        update_opt_flags_constraints(
+            _GFX942_DECODE_TILES
+            if num_rows <= _GFX942_DECODE_MAX_ROWS
+            else _GFX942_BATCH_TILES
+        )
+
+
 def _patch_make_bitmatrix_metadata() -> None:
     """Monkey-patch make_bitmatrix_metadata to support non-power-of-2 top_k.
 
@@ -630,6 +651,7 @@ def triton_kernel_moe_forward(
     unpadded_K_w1=None,
     unpadded_N_w2=None,
     unpadded_K_w2=None,
+    routing_replay_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sm_first = not renormalize
 
@@ -639,7 +661,12 @@ def triton_kernel_moe_forward(
     # three separate kernels used by the generic path below.
     # Only available in the legacy (v3.5.1) API; the v3.6.0+ path inlines
     # equivalent logic via SparseMatrix in `make_routing_data`.
-    if triton_kernels_version == "3.5.1" and expert_map is None:
+    # The fused routing kernel does not return the selected expert ids.
+    if (
+        triton_kernels_version == "3.5.1"
+        and expert_map is None
+        and routing_replay_out is None
+    ):
         from triton_kernels.routing import routing as fused_routing
 
         routing_data, gather_idx, scatter_idx = fused_routing(
@@ -662,6 +689,9 @@ def triton_kernel_moe_forward(
             topk_ids_raw = topk_result.indx
         else:
             topk_weights, topk_ids_raw, _ = topk_result
+
+        if routing_replay_out is not None:
+            routing_replay_out[: topk_ids_raw.shape[0]].copy_(topk_ids_raw)
 
         if expert_map is not None:
             # topk_ids_raw contains global expert IDs - remap to local.
@@ -745,6 +775,7 @@ def triton_kernel_fused_experts(
         # an external combine.
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
+        _constrain_gfx942_tiles(M * topk)
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1333,6 +1364,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             # no in-kernel scatter+reduce); combine via external index_add.
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
+            _constrain_gfx942_tiles(M * topk)
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
@@ -1598,6 +1630,9 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         return True
 
+    def supports_routing_replay_capture(self) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -1631,4 +1666,5 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             expert_map=expert_map,
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            routing_replay_out=routing_replay_out,
         )

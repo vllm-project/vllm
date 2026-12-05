@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 asynk-strim-attr.workspace = true
 futures.workspace = true
-prost-types.workspace = true
 serde_json.workspace = true
 thiserror-ext.workspace = true
 tokio.workspace = true

@@ -74,23 +74,39 @@ from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
-from vllm.renderers import TokenizeParams
+from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
 pytestmark = pytest.mark.skip_global_cleanup
 
 
+def _mock_responses_renderer(
+    *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
+) -> MagicMock:
+    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
+    return renderer
+
+
 def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
-    renderer.trust_request_chat_template = True
-    renderer.reasoning_effort_map = {}
+    renderer.renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(trust_request_chat_template=True)
+    )
+    renderer.renderer.validate_chat_template = (
+        BaseRenderer.validate_chat_template.__get__(renderer.renderer)
+    )
     return renderer
 
 
@@ -351,19 +367,26 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {"server_default": "kept"}
-    renderer.parser = None
-    preprocess_chat = AsyncMock(
+    base_renderer = _mock_responses_renderer(
+        is_mistral_tokenizer=False,
+        chat_template_config=ChatTemplateConfig(
+            chat_template="server-template",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"server_default": "kept"},
+        ),
+    )
+    renderer = OnlineRenderer(
+        model_config=MockModelConfig(),
+        renderer=base_renderer,
+        request_logger=None,
+    )
+    render_chat = AsyncMock(
         return_value=(
-            [],
+            [[]],
             [tokens_input([11, 12, 13], cache_salt="request-salt")],
         )
     )
-    monkeypatch.setattr(renderer, "preprocess_chat", preprocess_chat)
+    monkeypatch.setattr(base_renderer, "render_chat_async", render_chat)
     previous_messages = [
         {"role": "system", "content": "old instructions"},
         {"role": "user", "content": "first"},
@@ -410,11 +433,11 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert previous_messages[0]["content"] == "old instructions"
     assert previous_outputs[0].content[0].text == "prior answer"
 
-    preprocess_kwargs = preprocess_chat.call_args.kwargs
-    assert preprocess_kwargs["default_template"] == "server-template"
-    assert preprocess_kwargs["default_template_content_format"] == "string"
-    assert preprocess_kwargs["default_template_kwargs"]["server_default"] == "kept"
-    assert preprocess_kwargs["default_template_kwargs"]["request_default"] == "kept"
+    chat_params = render_chat.call_args.args[1]
+    assert chat_params.chat_template == "server-template"
+    assert chat_params.chat_template_content_format == "string"
+    assert chat_params.chat_template_kwargs["server_default"] == "kept"
+    assert chat_params.chat_template_kwargs["request_default"] == "kept"
 
 
 _REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
@@ -455,18 +478,16 @@ async def test_online_renderer_tool_search_output_follows_template(
 
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = None
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = None
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.model_config = MockModelConfig()
-    renderer.renderer = MagicMock(spec=HfRenderer)
+    renderer.renderer = MagicMock(
+        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    )
     renderer.renderer.tokenizer = MagicMock()
     renderer.exclude_tools_when_tool_choice_none = exclude_tools
-    monkeypatch.setattr(
-        online_renderer_module,
-        "resolve_chat_template",
-        MagicMock(return_value=chat_template),
-    )
+    renderer.renderer.resolve_chat_template.return_value = chat_template
     monkeypatch.setattr(
         online_renderer_module,
         "resolve_chat_template_content_format",
@@ -515,10 +536,8 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(),
+        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)
@@ -612,11 +631,11 @@ async def test_online_renderer_rejects_untrusted_responses_chat_template(
 ):
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = "server-template"
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.exclude_tools_when_tool_choice_none = False
-    renderer.trust_request_chat_template = False
+    renderer.chat_template_config.trust_request_chat_template = False
     renderer.parser = None
     preprocess_chat = AsyncMock(
         return_value=([], [tokens_input([1])]),
@@ -684,10 +703,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     renderer.parser = StubParser
     renderer.model_config = SimpleNamespace(max_model_len=100)
     tokenizer = SimpleNamespace(truncation_side="left")
-    renderer.renderer = SimpleNamespace(
-        tokenizer=tokenizer,
-        get_tokenizer=lambda: tokenizer,
-    )
+    renderer.renderer.tokenizer = tokenizer
+    monkeypatch.setattr(renderer.renderer, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -718,9 +735,7 @@ async def test_online_renderer_applies_responses_token_budget_to_harmony_prompt(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=5)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1, 2, 3, 4, 5, 6],
@@ -749,9 +764,7 @@ async def test_online_renderer_renders_harmony_continuation_with_call_linkage(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -840,9 +853,7 @@ async def test_online_renderer_preserves_missing_harmony_builtin_tool_behavior(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -967,7 +978,7 @@ class TestInitializeToolSessions:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -979,8 +990,6 @@ class TestInitializeToolSessions:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
             tool_server=tool_server,
         )
 
@@ -1149,9 +1158,7 @@ class TestInitializeToolSessions:
             lambda messages: [1, 2, 3, 4],
         )
         online_renderer = serving_responses_instance.online_renderer
-        online_renderer.renderer = SimpleNamespace(
-            tokenizer=SimpleNamespace(truncation_side="left")
-        )
+        online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
         serving_responses_instance.online_renderer.render_responses_harmony_messages = (
             OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
         )
@@ -1350,7 +1357,7 @@ class TestValidateGeneratorInput:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1360,8 +1367,6 @@ class TestValidateGeneratorInput:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         return instance
@@ -1410,7 +1415,7 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     tokenizer = _Qwen3FakeTokenizer()
     engine_client.renderer.get_tokenizer.return_value = tokenizer
@@ -1420,8 +1425,6 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="qwen3",
     )
     return serving, tokenizer
@@ -1802,15 +1805,13 @@ def _make_serving_instance(
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     return OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser=reasoning_parser,
         enable_auto_tools=tool_parser is not None,
         tool_parser=tool_parser,

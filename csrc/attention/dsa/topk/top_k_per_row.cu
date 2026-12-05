@@ -749,10 +749,10 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
   const cudaStream_t stream = get_current_cuda_stream();
   const auto numColumns = logits.size(1);
 
-  // True if seqLens is 2D (B, next_n): each logit row has its own pre-computed
-  // effective seq_len. False if seqLens is 1D (B,): all rows in a batch share
-  // the same seq_len and the kernel computes the per-row offset itself.
-  int seqLensIs2D = seqLens.dim() == 2 ? 1 : 0;
+  // True if seqLens holds one effective length per logit row, false if it
+  // holds one per request and the kernel derives the per-row offsets. A
+  // (B, 1) tensor is per-request despite its rank, so count the elements.
+  int seqLensIs2D = seqLens.numel() == numRows ? 1 : 0;
 
 #ifdef USE_ROCM
   const bool useGfx950DeviceLengthAwareTopK512 =

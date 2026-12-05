@@ -174,7 +174,7 @@ mod tests {
     use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer};
     use xgrammar_structural_tag::ToolChoice;
     use xgrammar_structural_tag::builders::ReasoningMode;
-    use xgrammar_structural_tag::format::Format;
+    use xgrammar_structural_tag::format::{Format, TagBoundary};
 
     use super::CombinedParser;
     use crate::output_grammar::{
@@ -272,10 +272,48 @@ mod tests {
                 );
                 assert_eq!(
                     normalize_builder_parity(actual.format),
-                    normalize_builder_parity(expected),
+                    normalize_builder_parity(match_reasoning_by_tokens(expected)),
                     "{name} {mode:?} {tool_choice:?}"
                 );
             }
+        }
+    }
+
+    /// The reasoning body, which leaves reasoning only through the end token.
+    fn reasoning_body() -> Format {
+        Format::any_tokens_excluding(&["</think>"])
+    }
+
+    /// Rewrite a builder's `<think>` ... `</think>` reasoning tag into the
+    /// token-matched block the delimited reasoning parsers build.
+    fn match_reasoning_by_tokens(format: Format) -> Format {
+        match format {
+            Format::Tag(tag) if tag.end == "</think>".into() => {
+                let TagBoundary::Text(begin) = &tag.begin else {
+                    panic!("builder reasoning begins with text");
+                };
+                let mut elements = Vec::new();
+                if let Some(before) = begin.strip_suffix("<think>") {
+                    if !before.is_empty() {
+                        elements.push(Format::const_string(before));
+                    }
+                    elements.push(Format::token("<think>"));
+                } else {
+                    assert_eq!(begin, "", "unexpected builder reasoning begin");
+                }
+                elements.extend([reasoning_body(), Format::token("</think>")]);
+                Format::sequence(elements)
+            }
+            Format::Optional(mut optional) => {
+                optional.content = Box::new(match_reasoning_by_tokens(*optional.content));
+                Format::Optional(optional)
+            }
+            Format::Sequence(mut sequence) => {
+                sequence.elements =
+                    sequence.elements.into_iter().map(match_reasoning_by_tokens).collect();
+                Format::Sequence(sequence)
+            }
+            format => format,
         }
     }
 
@@ -559,7 +597,9 @@ mod tests {
         let actual = parser.build_output_grammar(&ctx).unwrap().unwrap();
         let expected = Format::sequence(vec![
             Format::optional(Format::sequence(vec![
-                Format::tag("<think>", Format::any_text(), "</think>"),
+                Format::token("<think>"),
+                reasoning_body(),
+                Format::token("</think>"),
                 Format::const_string("\n\n"),
             ])),
             visible,
@@ -583,13 +623,22 @@ mod tests {
         let visible = Format::const_string("answer");
 
         // GLM-4.5/4.6 thinking prompts leave the whole reasoning opener to generation.
-        for (prompt, begin) in [(vec![], "\n<think>"), (vec![256], "")] {
+        for (prompt, begin) in [
+            (
+                vec![],
+                vec![Format::const_string("\n"), Format::token("<think>")],
+            ),
+            (vec![256], vec![]),
+        ] {
             let mut parser = Glm45ReasoningParser::new(Arc::new(tokenizer())).unwrap();
             parser.initialize(&prompt).unwrap();
-            let reasoning = Format::sequence(vec![
-                Format::tag(begin, Format::any_text(), "</think>"),
+            let mut reasoning = begin;
+            reasoning.extend([
+                reasoning_body(),
+                Format::token("</think>"),
                 Format::const_string("\n"),
             ]);
+            let reasoning = Format::sequence(reasoning);
             let reasoning = if prompt.is_empty() {
                 Format::optional(reasoning)
             } else {
@@ -622,7 +671,8 @@ mod tests {
             nemotron.wrap_visible_format(&ctx, &visible).unwrap(),
             Some(Format::sequence(vec![
                 Format::sequence(vec![
-                    Format::tag("", Format::any_text(), "</think>"),
+                    reasoning_body(),
+                    Format::token("</think>"),
                     Format::const_string("\n"),
                 ]),
                 visible.clone(),
@@ -634,7 +684,7 @@ mod tests {
         assert_eq!(
             step3.wrap_visible_format(&ctx, &visible).unwrap(),
             Some(Format::sequence(vec![
-                Format::tag("", Format::any_text(), "</think>"),
+                Format::sequence(vec![reasoning_body(), Format::token("</think>")]),
                 visible,
             ]))
         );
@@ -736,7 +786,9 @@ mod tests {
         let reasoning = |visible| {
             Format::sequence(vec![
                 Format::optional(Format::sequence(vec![
-                    Format::tag("<think>", Format::any_text(), "</think>"),
+                    Format::token("<think>"),
+                    reasoning_body(),
+                    Format::token("</think>"),
                     Format::const_string("\n\n"),
                 ])),
                 visible,

@@ -13,10 +13,7 @@ layer stages both once in `process_weights_after_loading`.
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-
-logger = init_logger(__name__)
 
 # Head counts the kernel is instantiated for (Kimi-K3 has 96 KDA heads, so this
 # covers TP1/2/4/8).

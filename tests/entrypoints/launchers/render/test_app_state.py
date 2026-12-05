@@ -48,10 +48,19 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
     class _Derenderer(_CaptureKwargs):
         captured = []
 
+    class _BaseRenderer:
+        def set_chat_template_config(self, config):
+            pass
+
+        def set_mm_request_policy(self, policy):
+            pass
+
     async def _noop_async(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(app_state_mod, "renderer_from_config", lambda cfg: object())
+    monkeypatch.setattr(
+        app_state_mod, "renderer_from_config", lambda cfg: _BaseRenderer()
+    )
     monkeypatch.setattr(app_state_mod, "OnlineRenderer", _Renderer)
     monkeypatch.setattr(app_state_mod, "OnlineDerenderer", _Derenderer)
     monkeypatch.setattr(app_state_mod, "ServingTokenization", lambda *a, **kw: object())

@@ -1,6 +1,8 @@
 # auto (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   triggered_tags [`<｜DSML｜tool_calls>`] excluding [`<think>`, `</think>`] stop_after_first
     tag `<｜DSML｜tool_calls>\n` .. `</｜DSML｜tool_calls>`
       tags_with_separator `` at_least_one
@@ -9,7 +11,9 @@ sequence
 
 # required (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   sequence
     `\n\n<｜DSML｜tool_calls>\n`
     tags_with_separator `` at_least_one
@@ -19,7 +23,9 @@ sequence
 
 # named (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   sequence
     `\n\n<｜DSML｜tool_calls>\n`
     tag `<｜DSML｜invoke name="get_weather">\n` deepseek_xml({ location: string }) `</｜DSML｜invoke>\n`
@@ -27,12 +33,16 @@ sequence
 
 # none_schema (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   json({ answer: string })
 
 # auto_schema_content, auto_schema_calls (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   or
     sequence
       `\n\n<｜DSML｜tool_calls>\n`

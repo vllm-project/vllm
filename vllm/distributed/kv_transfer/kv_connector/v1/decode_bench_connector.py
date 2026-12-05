@@ -155,13 +155,18 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: DecodeBenchConnectorWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = DecodeBenchConnectorScheduler(
+            self.connector_scheduler = self._make_scheduler(
                 vllm_config, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = DecodeBenchConnectorWorker(
                 vllm_config, kv_cache_config
             )
+
+    def _make_scheduler(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "DecodeBenchConnectorScheduler":
+        return DecodeBenchConnectorScheduler(vllm_config, kv_cache_config)
 
     # ==============================
     # Worker-side methods
@@ -320,18 +325,26 @@ class DecodeBenchConnectorScheduler:
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        """Called after blocks are allocated. Store the block IDs so we can
-        fill them with dummy values.
-
-        Supports both single- and multi-group KV cache configurations.
-        """
-        req_id = request.request_id
-
         if num_external_tokens == 0:
             return
+        self._queue_fill(
+            request.request_id,
+            blocks,
+            num_external_tokens,
+            num_local_computed_tokens=request.num_tokens - 1 - num_external_tokens,
+        )
+        self._filled_requests.add(request.request_id)
 
-        total_computed_tokens = request.num_tokens - 1
-        num_local_computed_tokens = total_computed_tokens - num_external_tokens
+    def _queue_fill(
+        self,
+        req_id: str,
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        *,
+        num_local_computed_tokens: int,
+    ) -> None:
+        """Record allocated block IDs for the synthetic KV fill."""
+        total_computed_tokens = num_local_computed_tokens + num_external_tokens
         block_ids_per_group_list: list[list[int]] = []
         for group_idx, (
             group,
@@ -382,7 +395,6 @@ class DecodeBenchConnectorScheduler:
                 )
             block_ids_per_group_list.append(block_ids)
         block_ids_per_group = tuple(block_ids_per_group_list)
-        self._filled_requests.add(req_id)
         if self.startup_fill and not any(block_ids_per_group):
             return
 

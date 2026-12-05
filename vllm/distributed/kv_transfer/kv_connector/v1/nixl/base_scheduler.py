@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base scheduler-side logic for the NIXL connector."""
 
+import ipaddress
 import threading
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import msgspec
+import psutil
 import zmq
 
 from vllm import envs
@@ -75,6 +77,8 @@ class NixlBaseConnectorScheduler:
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
         self.side_channel_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
+        # (interface, family) of the side-channel host, set by checkpoint prepare.
+        self._side_channel_interface: tuple[str, int] | None = None
         self.side_channel_port = (
             envs.VLLM_NIXL_SIDE_CHANNEL_PORT
             + vllm_config.parallel_config.data_parallel_index
@@ -175,6 +179,15 @@ class NixlBaseConnectorScheduler:
                 "kv_recompute_threshold", 64
             )
         )
+        # Opt-in: widen the backoff down to the last Mamba prefix-cache
+        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
+        # the decoder then prefills the tail inside its decode steps. P and D
+        # must agree on it (push mode's compatibility hash includes it).
+        self._mamba_checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
+        )
 
         # Bi-directional KV transfer feature supports KV block
         # transfers from D node to P node
@@ -203,6 +216,47 @@ class NixlBaseConnectorScheduler:
         if self._nixl_handshake_listener_t is not None:
             self._nixl_handshake_listener_t.join()
             self._nixl_handshake_listener_t = None
+
+    def checkpoint_prepare(self) -> None:
+        # Stop the handshake listener, which is bound to this pod's address.
+        self.shutdown()
+        self._side_channel_interface = next(
+            (
+                (name, addr.family)
+                for name, addrs in psutil.net_if_addrs().items()
+                for addr in addrs
+                if addr.address.split("%")[0] == self.side_channel_host
+            ),
+            None,
+        )
+
+    def checkpoint_restore(self) -> None:
+        # The next handshake metadata restarts the listener.
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None and kv_transfer_config.engine_id
+        self.engine_id = kv_transfer_config.engine_id
+        # An interface address moves to this pod's address on the same
+        # interface. A hostname is kept.
+        if self._side_channel_interface is not None:
+            name, family = self._side_channel_interface
+            addresses = [
+                addr.address.split("%")[0]
+                for addr in psutil.net_if_addrs().get(name, [])
+                if addr.family == family
+            ]
+            if self.side_channel_host not in addresses:
+                routable = [
+                    address
+                    for address in addresses
+                    if not (ip := ipaddress.ip_address(address)).is_link_local
+                    and not ip.is_loopback
+                ]
+                if not routable:
+                    raise RuntimeError(
+                        f"Side-channel interface {name} has no address after restore"
+                    )
+                self.side_channel_host = routable[0]
+        self._stop_event.clear()
 
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""
@@ -335,7 +389,7 @@ class NixlBaseConnectorScheduler:
             )
 
         # Only start the listener when we have metadata to serve.
-        if self._nixl_handshake_listener_t is None:
+        if self._nixl_handshake_listener_t is None and self._handshake_data:
             ready_event = threading.Event()
             self._nixl_handshake_listener_t = threading.Thread(
                 target=self._nixl_handshake_listener,
@@ -350,7 +404,14 @@ class NixlBaseConnectorScheduler:
                 name="nixl_handshake_listener",
             )
             self._nixl_handshake_listener_t.start()
-            ready_event.wait()  # Wait for listener ZMQ socket to be ready.
+            # The thread exits if it cannot bind, so do not wait forever.
+            while not ready_event.wait(timeout=1):
+                if not self._nixl_handshake_listener_t.is_alive():
+                    self._nixl_handshake_listener_t = None
+                    raise RuntimeError(
+                        "NIXL handshake listener failed to bind "
+                        f"{self.side_channel_host}:{self.side_channel_port}"
+                    )
 
     @staticmethod
     def _nixl_handshake_listener(
@@ -417,14 +478,18 @@ class NixlBaseConnectorScheduler:
 
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
-        recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
-        model down to the last checkpoint a local prefill would cache. P then
-        backs off up to one block and sends a state that sits on a checkpoint;
-        D recomputes the tail and caches that state, so later D-local turns of
-        the conversation hit it."""
+        recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+        is widened for a prefix-cached Mamba model down to the last checkpoint
+        a local prefill would cache. P then backs off up to one block and sends
+        a state that sits on a checkpoint; D recomputes the tail and caches
+        that state, so later D-local turns of the conversation hit it. Without
+        it, D holds no prefix-cached state for the prompt, but its steps stay
+        decode-only."""
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
+        if not self._mamba_checkpoint_backoff:
+            return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
@@ -467,7 +532,8 @@ class NixlBaseConnectorScheduler:
                 "Prefiller stopped at %d of %d prompt tokens, but this decoder "
                 "expected %d; outputs are correct but the transferred state may "
                 "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size and speculative config.",
+                "version, block size, speculative config and "
+                "mamba_checkpoint_backoff setting.",
                 remote_num_tokens,
                 num_prompt_tokens,
                 expected,

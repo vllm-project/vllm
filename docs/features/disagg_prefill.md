@@ -35,6 +35,9 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both"},{"kv_connector":"ExampleConnector","kv_role":"kv_both","kv_connector_extra_config":{"shared_storage_path":"local_storage"}}]}}'
   ```
 
+  Each child connector inherits the parent `engine_id` unless its configuration
+  explicitly sets `engine_id`.
+
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
   ```bash
@@ -48,6 +51,20 @@ Now supports 9 types of connectors:
   ```bash
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
+
+## Benchmarking long-prefix prefill
+
+`PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
+Set `uncached_prompt_tokens` to a positive integer and disable automatic prefix caching.
+Prompts at or below that length are computed in full. Use one output token to measure prefill in isolation.
+The connector shares `fill_mean`, `fill_std`, and `startup_fill` with `DecodeBenchConnector`.
+
+```bash
+vllm serve "$MODEL" --no-enable-prefix-caching \
+  --kv-transfer-config '{"kv_connector":"PrefillBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"uncached_prompt_tokens":2048}}'
+vllm bench serve --model "$MODEL" --dataset-name random \
+  --random-input-len 131072 --random-output-len 1 --ignore-eos
+```
 
 ## Reusing prefill token ids on decode
 

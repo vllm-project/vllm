@@ -1,6 +1,6 @@
 # NCCL M2N Engine
 
-The `nccl_m2n` weight transfer engine uses [NCCL M2N](https://github.com/NVIDIA/nccl-extensions) to **reshard** weights between two disjoint meshes of GPUs — the trainer and the inference workers — in a single collective per parameter. Unlike the broadcast-based [NCCL engine](nccl.md), the trainer sends its local shard as-is: no full tensor is ever materialized on the training side, whatever its parallelism layout.
+The `nccl_m2n` weight transfer engine uses [NCCL M2N](https://github.com/NVIDIA/nccl-extensions) to **reshard** weights between two disjoint meshes of GPUs — the trainer and the inference workers — in a single collective per parameter. Unlike the broadcast-based [NCCL engine](nccl.md), the trainer sends its local shard as-is: the transport does not require a trainer-side gather. A source may still gather internally when its declared layout requires it.
 
 ## When to Use NCCL M2N
 
@@ -16,21 +16,29 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 
 ## How It Works
 
-1. A `StatelessProcessGroup` exchanges metadata and the NCCL unique ID. The trainer ranks and all inference workers then create **one** `nccl.core.Communicator`: trainer ranks occupy `[0, T)` and workers `[T, T + N)`. The communicator is passed directly to each M2N collective.
-2. At the init handshake the trainer ships the full transfer plan: the session-wide destination mesh, then each parameter's name, dtype, shape, source mesh, and source placements. The workers resolve the matching **destination placements** and publish them over the data-plane communicator; the meshes themselves are declared, not negotiated.
-3. Each round, both sides issue one `reshard` per parameter in the same order. Every rank in the communicator participates in every reshard, so — as with the NCCL engine — the worker must be inside `update_weights` while the trainer sends. The trainer engine handles that concurrency itself.
+1. **Init:** trainers declare their source layout. All ranks agree on the source plan, the NCCL unique ID and runtime readiness before creating the communicator. Workers refuse pipeline parallelism, models that `check_plannable` rejects, and parameters with no placement on the declared mesh within M2N limits. Init does not touch the model.
+2. **First update:** workers plan destinations from the model's own loaders, and all ranks agree one placement per parameter on the declared mesh. Later updates reuse the plan.
+3. **Updates:** `trainer_init` performs the first full update before returning. Every update streams weights in declaration order between `start_reload` and `finish_reload`.
 
-### Destination resolution
+**Pause generation during weight updates, including the initial sync in `trainer_init`.**
 
-A parameter is resharded **directly into the live vLLM parameter** when its checkpoint name maps 1:1 onto a model parameter whose shape is either identical to the checkpoint shape (replicated) or differs on exactly one dim by the tensor-parallel factor. That rank then only ever receives its own shard.
+- A failed init leaves the current weights serving.
+- A failed update leaves the model incomplete until a full update succeeds; resend every parameter, since retrying finish alone is not supported.
+- If the initial placement agreement is rejected, both sides release their transport and `trainer_init` can be retried. After any other failure, call `shutdown_weight_transfer_engine` on the workers before initializing again; workers still inside an update refuse it until `finish_weight_update` ends that update.
 
-Anything else falls back to receiving the full tensor and letting `load_weights` do the sharding, exactly as the NCCL engine does for every parameter. The fallback covers:
+### Receiver loading
 
-- fused parameters (`qkv_proj`, `gate_up_proj`, MoE `w13`/`w2`), whose checkpoint names do not name a model parameter
-- quantized models, where the weight loader does more than a sharded copy
-- pipeline-parallel deployments
+The shared plan determines where checkpoint bytes belong, including fused parameters:
 
-Correctness never depends on a parameter resolving. The engine logs how many parameters took each path at init.
+- **Direct:** receive into one contiguous destination in the wire dtype.
+- **Staged:** receive a supported box into reusable storage, then copy into the planned views. Copies preserve loader casts and strides.
+- **Fallback:** receive a full tensor and yield it to a single lazy `model.load_weights(...)` call.
+
+All declared names keep their place in the collective sequence. A worker that needs nothing of a name receives into scratch storage without copying it into the model. Trainers consume all of `iter_local()`, including any owner-side collectives.
+
+The destination mesh is common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` declares it, with axis 0 replicating and axis 1 sharding; omitted, it is `(num_workers, 1)`. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh factorization are not supported.
+
+With the default `(num_workers, 1)` mesh every TP rank receives full tensors through staging; pass `dst_mesh_dims=(dp, tp)` for direct TP-sharded receives.
 
 ## Configuration
 
@@ -50,7 +58,7 @@ vllm serve my-model --weight-transfer-config '{"backend": "nccl_m2n"}'
 
 ## Trainer Side
 
-The trainer uses the stateful trainer engine. m2n plans each reshard from the parameter's source layout, which a [`WeightSource`](base.md#parammeta-ownership-and-layout) declares on its `ParamMeta` (`owners`, `mesh_shape`, `placements`), and sends what `iter_local()` yields: each rank's **local shard**, never a `full_tensor()`. `ModuleSource` covers the common case: it reads each parameter's device mesh and placements.
+The trainer uses the stateful trainer engine. m2n plans each reshard from the parameter's source layout, which a [`WeightSource`](base.md#parammeta-ownership-and-layout) declares on its `ParamMeta` (`owners`, `mesh_shape`, `placements`), and sends what `iter_local()` yields: each rank's **local tensor**. `ModuleSource` covers the common case: it reads each parameter's device mesh and placements.
 
 ```python
 from vllm.distributed.weight_transfer import (
@@ -89,14 +97,15 @@ See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runna
 
 ## Limitations
 
-- vLLM validates tensor-rank and dtype support while agreeing on the complete
-  plan; the installed M2N runtime validates them again for each reshard.
+- vLLM validates tensor rank and dtype support at init; the installed M2N
+  runtime validates them again for each reshard.
 - **No pipeline-parallel trainers.** Every parameter must be owned by all trainer ranks, in rank order (`owners` unset or `(0, ..., T-1)`), with a 1-D or 2-D mesh. Partitioned owners, such as one group per pipeline stage, are rejected at init.
 - `Partial` placements cannot be sent as shards. `ModuleSource` declares such a parameter replicated and gathers it in `iter_local()`.
-- Models with known model-level checkpoint preprocessing use the full-tensor
-  fallback for the affected module.
+- Requires a model that reloads directly. Layerwise reload, online quantization, EPLB, draft updates and pipeline-parallel inference workers are refused.
+- Each update must resend all declared weights.
+- A model that `plan_loads` or `check_plannable` refuses cannot use `nccl_m2n`; there is no whole-model `load_weights` fallback.
 - A reshard cannot be issued from inside a CUDA graph capture (weight updates run outside capture, so this only matters for custom callers).
 - vLLM checks every parameter's shard overlap against conservative 16-source
-  and 64-target capacities before committing the plan. The installed M2N
+  and 64-target capacities at init. The installed M2N
   runtime remains authoritative and validates each reshard again.
 - Each communicator holds a cached staging pool (~256 MiB by default: 4 channels x 64 MiB).

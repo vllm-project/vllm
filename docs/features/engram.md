@@ -22,6 +22,7 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | --- | --- | --- |
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
+| `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
 startup, as does running on a non-CUDA-alike platform.

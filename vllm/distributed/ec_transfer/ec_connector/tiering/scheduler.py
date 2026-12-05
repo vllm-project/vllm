@@ -144,20 +144,26 @@ class ECTieringScheduler(ECCPUScheduler):
             ),
         )
 
-    def update_state_after_alloc(self, request: Request, index: int) -> None:
+    def reserve_load(self, request: Request, index: int) -> None:
         feature = request.mm_features[index]
         # Caller-supplied text embeddings use the runner's passthrough path.
         if feature.modality == "prompt_embeds":
             return
-        super().update_state_after_alloc(request, index)
+        super().reserve_load(request, index)
+        if self._tiering_manager is not None:
+            # The CPU scheduler acquired the H2D pin before we release ours.
+            self._tiering_manager.release_prefetch(
+                request.request_id, feature.identifier
+            )
+
+    def prepare_local_save(self, request: Request, index: int) -> None:
+        feature = request.mm_features[index]
+        if feature.modality == "prompt_embeds":
+            return
+        super().prepare_local_save(request, index)
         if self._tiering_manager is None:
             return
-        # The CPU scheduler has acquired the H2D pin before we release ours.
-        self._tiering_manager.release_prefetch(
-            request.request_id, request.mm_features[index].identifier
-        )
-        if not self._is_producer:
-            return
+        self._tiering_manager.release_prefetch(request.request_id, feature.identifier)
         if feature.identifier not in self._pending_saves:
             return
         self._tiering_manager.register_cpu_save(

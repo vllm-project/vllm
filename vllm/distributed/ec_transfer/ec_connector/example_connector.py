@@ -134,16 +134,8 @@ class ECExampleConnector(ECConnectorBase):
         self,
         identifier: str,
     ) -> bool:
-        """Check if cache exist externally for the media.
-
-        Args:
-            identifier (str): the identifier of the media.
-
-        Returns:
-            Bool indicate that media exists in cache or not
-
-        """
-        return self._found_match_for_mm_data(identifier)
+        """Return whether this connector can load the item from shared storage."""
+        return self.is_consumer and self._found_match_for_mm_data(identifier)
 
     def update_state_after_alloc(
         self,
@@ -152,11 +144,13 @@ class ECExampleConnector(ECConnectorBase):
     ) -> None:
         """Update ECConnector state after encoder cache allocation."""
         mm_hash = request.mm_features[index].identifier
-        # Only load cache if it is consumer and cache exists
-        if not self.is_consumer or not self.has_cache_item(mm_hash):
+        if not self.has_cache_item(mm_hash):
             return
         num_encoder_token = request.get_num_encoder_embeds(index)
         self._mm_datas_need_loads[mm_hash] = num_encoder_token
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        return self._mm_datas_need_loads.pop(identifier, None) is not None
 
     def build_connector_meta(
         self,

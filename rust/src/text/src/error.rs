@@ -90,6 +90,10 @@ pub enum ErrorKind {
     /// with the canonical offending parameter name when attributable to a
     /// single field.
     InvalidRequest { param: Option<&'static str> },
+    /// The request is well-formed but names content that cannot be used,
+    /// such as a media URL that cannot be fetched (HTTP 422 / gRPC
+    /// `INVALID_ARGUMENT`).
+    Unprocessable,
     /// The request could not be taken now, so retrying later may succeed
     /// (HTTP 503 / gRPC `UNAVAILABLE`).
     Unavailable,

@@ -64,10 +64,7 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-    ConversationMessage,
-)
+from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -133,9 +130,6 @@ class OpenAIServingChat(GenerateBaseServing):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -146,7 +140,6 @@ class OpenAIServingChat(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         enable_per_request_metrics: bool = False,
     ) -> None:
         super().__init__(
@@ -158,10 +151,6 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.trust_request_chat_template = trust_request_chat_template
-        self.default_chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
         self.enable_log_deltas = enable_log_deltas
 
@@ -201,15 +190,9 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
-        )
+        return self.renderer.resolve_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
 
     def _make_parser(
         self,
@@ -266,7 +249,11 @@ class OpenAIServingChat(GenerateBaseServing):
         }
 
     async def render_chat_request(
-        self, request: ChatCompletionRequest, tok_params: TokenizeParams | None = None
+        self,
+        request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
@@ -285,7 +272,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        return await self.online_renderer.render_chat(request, tok_params=tok_params)
+        return await self.online_renderer.render_chat(
+            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def create_chat_completion(
         self,

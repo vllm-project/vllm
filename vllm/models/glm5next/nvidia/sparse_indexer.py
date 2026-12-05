@@ -11,7 +11,6 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     fused_mqa_topk_chunk,
@@ -60,7 +59,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
 
-logger = init_logger(__name__)
 
 # The specialized decode's kpool stage (specialized_decode/kpool.py), when
 # installed: CuTe kernels for the decode kernels below inside planned steps.

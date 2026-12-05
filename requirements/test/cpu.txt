@@ -2297,6 +2297,7 @@ huggingface-hub==2.4.0 \
     #   accelerate
     #   datasets
     #   evaluate
+    #   kernels
     #   open-clip-torch
     #   peft
     #   segmentation-models-pytorch
@@ -2714,6 +2715,61 @@ kaleido==0.2.1 \
     --hash=sha256:ca6f73e7ff00aaebf2843f73f1d3bacde1930ef5041093fe76b83a15785049a7 \
     --hash=sha256:ecc72635860be616c6b7161807a65c0dbd9b90c6437ac96965831e2e24066552
     # via genai-perf
+kernels==0.19.1 \
+    --hash=sha256:09c8bc3cc5f4a7fb959bcfc2a2e0010360474f1fa6009dcf53c1084192365ba5 \
+    --hash=sha256:0b048108bbbc2eccb23dc570501b9ad9d8aab5f8bedfb32bcbc8e461374f1a61 \
+    --hash=sha256:0b1006bc4ecd7b5ab1f458df8137f093e32eaf1085fcea929c0a241f3aff93eb \
+    --hash=sha256:134d91da324de51b4b27987270d4126e888f0dbc8f2a80fa53048d3043cbcc35 \
+    --hash=sha256:13511f9c9b7056a7b2faa49f56cace926226baa4ad77818c397e7e9b055d08cd \
+    --hash=sha256:1a460f443030fcb83dac1e47c64e23c8dff577c385fab10b9cb72a10c94437d3 \
+    --hash=sha256:1c65f6bd3dfa2376d9e667d10e1f28a2c3b337f337a5bdbd6d9586734a0040e1 \
+    --hash=sha256:1dad7611673d8ed6f0e82707e1081d55f755520925667b959e1c2fed34af634c \
+    --hash=sha256:2690906566772ee7d1e57be64a2d0c2ddf6d8f3943c24b832fac8e3ed693f45d \
+    --hash=sha256:271b08f3d7d4f0c2d8e7e8743d64e669b31429d74871c21dd3d94a46a1c1874a \
+    --hash=sha256:3540d2401f44ac31aba2e2451e373470450cf5a78e985398655f2dbf4b9c0fb0 \
+    --hash=sha256:35e90d2dc1d78d67d2caf1e14aa6b3c41b6c3c6bcc3be8f5d1884785fc50bbd5 \
+    --hash=sha256:3b2f4eddecc1e6bdd8268bc55311c813813370e8ff19e55103d2efadb474885a \
+    --hash=sha256:426c7453ad1afd8eface86b04e095830f1b9e135ac9af74712eeb88c5852d045 \
+    --hash=sha256:4842c28b354d458e6588c5482456426adbb671c98089561b5f31db533a646df8 \
+    --hash=sha256:545579f895aca11926c4a4d63d93543336e198aa81de9ee7584337fd8678d31d \
+    --hash=sha256:5714ba55371766e1182b449d28e4a80088e18a5d862762ca2e76f81551d958d5 \
+    --hash=sha256:5af5a17d7e895ccd166fc3722013ea7d96912c655884882b0b39a52b2fe49aff \
+    --hash=sha256:6014725d49f707c30679c11d5965f1105d6447cd2753c8df8eb82fc858b9ecd1 \
+    --hash=sha256:62807b368aad6050856c415236f102a0338a281b54768342337222aed9fe1f98 \
+    --hash=sha256:6356f358d3428065d625a3bdedec452758acb00aac0b695b85005283b8245d91 \
+    --hash=sha256:69f4c8295e9076cb35e424b8333b8433f486b9c0a3c386a5ff1e3d58ee0b278f \
+    --hash=sha256:6cd75b2f5cc0cad9698e28e0302f08a90344f6b3f015ebc022c68e0e35acf8c6 \
+    --hash=sha256:778c2929bc74d6d65489e9b5cd664d4b4a3c428aeb838c6a9e9519f19941aa8e \
+    --hash=sha256:867a7b9c8d1016f9f9acf29a50b561e3406e85cbe3682b1e4ce8064d3c621851 \
+    --hash=sha256:86950bdaead9890c68e9e87aed507167590f46e55994d08e9061db9150b2c173 \
+    --hash=sha256:869aad3433f8d6ea69cdb2d748bff061a57b990f26dedabf61a08dbeb6e84b30 \
+    --hash=sha256:8e178538498fe58787682f3a49e1f871eef80388f39411baf939b9a282f521ee \
+    --hash=sha256:8eec572d215891985060eb049daead5aa2bceb26f02b3cf747c1cca6ed844b6f \
+    --hash=sha256:96fd10ee949e65c3da53c0638884cfbf4bd03addc8e12230bfe652bce242ddae \
+    --hash=sha256:988d04dcc54c4210b50b1a86544a9968e8735daf90069b20a607e97de7063527 \
+    --hash=sha256:9b81d33859cd62c9a0f5686df4df8185da8f3d34e33d310a5f21dd2a0fe83ef7 \
+    --hash=sha256:9f2c0a7254f72235bb404c6cde4dfd8e49a41d92bc7e155bcc1000ec01536cc2 \
+    --hash=sha256:a57a93e16cd04bc3c74f36713ad869e71c61fa47b7a246913171a3394419ce54 \
+    --hash=sha256:a69fa15f53e72953b43e61320f314505a1ecfd68d5e4c121b7c196a5fd0f14e4 \
+    --hash=sha256:a8caf7655e2af041c58566cbae7cb932876988d18b558255411271020f5e6ba2 \
+    --hash=sha256:a8d4763dc29d05b37458067f9700d494352c011abba4ed17c10952cc6edb5129 \
+    --hash=sha256:a9202e8a0d741b1911ccb5a4f8abc41b16adc9700028909dc0f91cfea19e8d53 \
+    --hash=sha256:bc4710069ab6955a9ae46f8a3565f5cf472edc5b5025e29b88cfc7e928aa5edd \
+    --hash=sha256:c12fe88a23b688d6c3bb79fc2e9c5e92258792bf5f09186171ba036f9e8c20c4 \
+    --hash=sha256:cac1314bf738971153e43b70cd600da2422c1228ffcbf3a642e13b3f7ecbc0ab \
+    --hash=sha256:cdf7512e994c4b578e7b4a75185bc20f2f891c3e050e5c9ad2c3725b04e2c037 \
+    --hash=sha256:d1ecc0fd9b8eb79fbeeec6bd3d0c9dee3fe4795882e5e5f73b12f2d4c628c7cf \
+    --hash=sha256:dbfbf575b5525e44231716d2a958bef31a55b0d4e2ce113dc224f31409abe3e3 \
+    --hash=sha256:e0e08d194cae55be9f9384bb2a634379157be4654b5dc773ae1afb1988a31e1c \
+    --hash=sha256:e17104ea57199cac5fa61623c2dbc0a643a902e3c0acdefc574c332a57e0266c \
+    --hash=sha256:e199efcb0d39ef0071c6443b2bace48d831115a5b9e057959d6589a8be9f1518 \
+    --hash=sha256:e2ad8debe889601dc120af50123cfd905edd25817e421f37bebe0cc555d261fe \
+    --hash=sha256:e8673403ea80d735be0fe39d1b9ecea65e4e54ca289bd2bc7837bf14d2ff1443 \
+    --hash=sha256:ee301b1165faf7fa7fd88afad8488597d4d36ff312217a07fcddcd6ff2c1098e \
+    --hash=sha256:ef17f07c799993bbc6c1a92df14e252e029f9fd35b35f0bf783cc1cf100037f5 \
+    --hash=sha256:f908c9e84c567850bcf14e8e9ee800c5596792c85f672a89470fe7c226d0883f \
+    --hash=sha256:fb3ca2bcdf783e52cacc9b129cdd0e5ea8ebf3fd58b733c09a4370e7e703ecf6
+    # via transformers
 kiwisolver==1.5.1 \
     --hash=sha256:007a5553dfc4f4e8d184f588a0200e2cd4b63a59cc8796df3c39909e679dc7a0 \
     --hash=sha256:0324cd2567259b7a095f6cf18a52b0ffc6f3de9e69528ff1bc0e7a37bd43ff1a \
@@ -4177,6 +4233,7 @@ packaging==26.3 \
     #   evaluate
     #   fastparquet
     #   huggingface-hub
+    #   kernels
     #   lazy-loader
     #   matplotlib
     #   optuna
@@ -5671,6 +5728,7 @@ pyyaml==6.0.3 \
     #   datasets
     #   genai-perf
     #   huggingface-hub
+    #   kernels
     #   optuna
     #   peft
     #   ray
@@ -7145,6 +7203,10 @@ tokenizers==0.23.3 \
     #   -r requirements/test/../common.txt
     #   cohere
     #   transformers
+tomlkit==0.15.3 \
+    --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1 \
+    --hash=sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81
+    # via kernels
 torch==2.14.0+cpu \
     --hash=sha256:019463a7566401db8b1ed142026086db8fa680abda49ec41a60a8718d88e891d \
     --hash=sha256:07aefe1a437b6f1b41b0cba15e16583e2f43549ec9d062fcea8e7981a78e014a \
@@ -7279,9 +7341,9 @@ traitlets==5.16.1 \
     # via
     #   jupyter-client
     #   jupyter-core
-transformers==5.24.1 \
-    --hash=sha256:505b39d3e45a3715f3acb81b858eb245ce1a462373b7f99e26f0dcd41ed4cd0f \
-    --hash=sha256:71fae247d9ad61f553fb84de2089f427f5ff2c080686f9deb51e660487e8c270
+transformers==5.25.1 \
+    --hash=sha256:2663b9160b61c67dc4d2f37b72686bf1a9266d678632451314ff810b513f0e7c \
+    --hash=sha256:9fa2d4745d7adc0162afcd0a9b520dd8eed3b1e354c44e820c637abc1c0d821c
     # via
     #   -r requirements/test/../common.txt
     #   -r requirements/test/cuda.in

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 parking_lot.workspace = true
 rmp-serde.workspace = true
 thiserror.workspace = true

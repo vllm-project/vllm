@@ -63,13 +63,43 @@ _CACHED_MARKER_KEY = "_vllm_space_marker_cache"
 _NOT_CACHED = "__not_computed__"
 
 
-def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
-    """Read the space marker from the tokenizer's pre_tokenizer config.
+# Decoder steps that keep spaces as they are.
+_SPACE_KEEPING_DECODER_STEPS = ("ByteFallback", "Fuse")
 
-    Only Metaspace pre_tokenizers (used by SentencePiece-based models like
-    Llama, Mistral, T5) have a replacement character whose leading instance
-    gets stripped by decode(). ByteLevel (GPT-2), BertPreTokenizer (BERT),
-    and others do not have this issue.
+
+def _decoder_strips_marker(config: dict, marker: str) -> bool:
+    """Whether decode() turns the marker into a space and strips the first one.
+
+    A Prepend normalizer only describes encoding, so the decoder must undo it.
+    Only one layout is accepted, the one Llama-style tokenizer.json files
+    use: Replace(marker -> " "), then only steps that keep spaces, then
+    Strip(" ") at the start. Any other step could add or remove the space.
+    """
+    decoder = config.get("decoder") or {}
+    steps = decoder.get("decoders", [decoder])
+    if len(steps) < 2:
+        return False
+    first, *middle, last = steps
+    return (
+        first.get("type") == "Replace"
+        and (first.get("pattern") or {}).get("String") == marker
+        and first.get("content") == " "
+        and all(step.get("type") in _SPACE_KEEPING_DECODER_STEPS for step in middle)
+        and last.get("type") == "Strip"
+        and last.get("content") == " "
+        and last.get("start", 0) >= 1
+    )
+
+
+def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
+    """Read the space marker from the tokenizer's config.
+
+    SentencePiece-based tokenizers (Llama, Mistral, T5) have a replacement
+    character whose leading instance gets stripped by decode(). Newer
+    tokenizer.json files declare it in a Metaspace pre_tokenizer; older
+    Llama-style ones in a Prepend normalizer, whose decoder turns it back
+    into a space and strips the first one. ByteLevel (GPT-2),
+    BertPreTokenizer (BERT), and others do not have this issue.
 
     Returns the marker character, or None if decode() is safe for single
     tokens.
@@ -96,6 +126,14 @@ def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
                 for sub in pre.get("pretokenizers", []):
                     if sub.get("type") == "Metaspace":
                         result = sub.get("replacement", "▁")
+                        break
+            if result is None:
+                norm = config.get("normalizer") or {}
+                for sub in norm.get("normalizers", [norm]):
+                    if sub.get("type") == "Prepend":
+                        marker = sub.get("prepend")
+                        if marker and _decoder_strips_marker(config, marker):
+                            result = marker
                         break
 
     setattr(tokenizer, _CACHED_MARKER_KEY, result)
@@ -164,10 +202,14 @@ def convert_ids_list_to_tokens(
     if marker is None:
         return [tokenizer.decode([tid]) or "" for tid in token_ids]
     raw_tokens = tokenizer.convert_ids_to_tokens(token_ids)
-    return [
-        _restore_leading_spaces(raw, tokenizer.decode([tid]) or "", marker)
-        for tid, raw in zip(token_ids, raw_tokens)
-    ]
+    tokens = []
+    for tid, raw in zip(token_ids, raw_tokens):
+        token_str = tokenizer.decode([tid]) or ""
+        # An id outside the tokenizer's vocabulary has no raw piece.
+        if raw is not None:
+            token_str = _restore_leading_spaces(raw, token_str, marker)
+        tokens.append(token_str)
+    return tokens
 
 
 # Based on

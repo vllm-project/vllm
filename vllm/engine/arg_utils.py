@@ -682,6 +682,7 @@ class EngineArgs:
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
     lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
@@ -706,6 +707,9 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1626,6 +1630,9 @@ class EngineArgs:
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
         lora_group.add_argument(
+            "--max-expert-lora-rank", **lora_kwargs["max_expert_lora_rank"]
+        )
+        lora_group.add_argument(
             "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
         )
         lora_group.add_argument(
@@ -1826,6 +1833,18 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-hold",
+            **scheduler_kwargs["enable_prefill_hold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-max-wait",
+            **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
             "--cache-aware-admission-window",
@@ -2726,6 +2745,9 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            enable_prefill_hold=self.enable_prefill_hold,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+            prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
@@ -2743,6 +2765,7 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,

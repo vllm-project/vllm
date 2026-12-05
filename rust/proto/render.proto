@@ -128,7 +128,13 @@ message ChatRequest {
   // Per-request Jinja chat template override.
   optional string chat_template = 7;
   // Additional keyword arguments passed to the chat template.
-  google.protobuf.Struct chat_template_kwargs = 8;
+  oneof chat_template_kwargs_encoding {
+    // To be deprecated in favor of `chat_template_kwargs_json`: `Struct`
+    // numbers are doubles, so integers beyond 2^53 lose precision.
+    google.protobuf.Struct chat_template_kwargs = 8;
+    // A JSON object.
+    string chat_template_kwargs_json = 13;
+  }
   // Model-specific reasoning effort, such as "low" or "high".
   optional string reasoning_effort = 9;
   // Served model name. Empty means the default model.

@@ -5,6 +5,7 @@ from argparse import Namespace
 from typing import Final
 
 import pytest
+import requests
 import schemathesis
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, settings
@@ -28,6 +29,7 @@ from ...utils import RemoteOpenAIServer
 
 MODEL_NAME = "HuggingFaceTB/SmolVLM-256M-Instruct"
 MAXIMUM_IMAGES = 2
+MAX_NUM_SEQS = 5
 _ROCM_TIMEOUT_MULTIPLIER = 3 if current_platform.is_rocm() else 1
 DEFAULT_TIMEOUT_SECONDS: Final[int] = 10 * _ROCM_TIMEOUT_MULTIPLIER
 LONG_TIMEOUT_SECONDS: Final[int] = 60 * _ROCM_TIMEOUT_MULTIPLIER
@@ -111,14 +113,53 @@ def server():
         "--max-model-len",
         "2048",
         "--max-num-seqs",
-        "5",
+        str(MAX_NUM_SEQS),
         "--enforce-eager",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
     ]
+    # A fuzzed `n` above `--max-num-seqs` waits in the queue for longer than
+    # the request timeout, so reject it instead.
+    env = {"VLLM_MAX_N_SEQUENCES": str(MAX_NUM_SEQS)}
 
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, args, env_dict=env) as remote_server:
         yield remote_server
+
+
+_MESSAGE = {"role": "user", "content": "Hi"}
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        ("v1/completions", {"prompt": "Hi", "max_tokens": 1}, "top_k"),
+        ("v1/completions", {"prompt": "Hi", "max_tokens": 1}, "stream_interval"),
+        ("v1/chat/completions", {"messages": [_MESSAGE], "max_tokens": 1}, "top_k"),
+        (
+            "v1/chat/completions",
+            {"messages": [_MESSAGE], "max_tokens": 1},
+            "stream_interval",
+        ),
+        (
+            "v1/chat/completions/batch",
+            {"messages": [[_MESSAGE]], "max_tokens": 1},
+            "top_k",
+        ),
+        ("v1/messages", {"messages": [_MESSAGE], "max_tokens": 1}, "top_k"),
+        ("v1/responses", {"input": "Hi", "max_output_tokens": 1}, "top_k"),
+    ],
+)
+def test_out_of_range_int_is_a_client_error(server, path, body, field):
+    """Ints above the int64 range used to pass validation and then fail to
+    serialize for the engine, so the server answered with an empty 500."""
+    body = {"model": MODEL_NAME, **body}
+    url = server.url_for(path)
+
+    accepted = requests.post(url, json={**body, field: 2**63 - 1}, timeout=60)
+    assert accepted.status_code == 200, accepted.text
+
+    rejected = requests.post(url, json={**body, field: 2**64}, timeout=60)
+    assert rejected.status_code == 400, rejected.text
 
 
 @pytest.fixture(scope="module")

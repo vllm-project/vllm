@@ -418,6 +418,231 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4),
         2: SkinnyGemmConfig(2, 64, 2, k_unroll=2),
     },
+    # --- Qwen4-35B-A3B (hidden_size=2048) TP=1 and TP=2 shapes ---
+    # shared_expert.down_proj (TP=2).
+    (2048, 256): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=256),
+        3: SkinnyGemmConfig(3, 64, 1, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=2),
+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4),
+        8: SkinnyGemmConfig(8, 32, 1, k_unroll=2, vector_width=4),
+        12: SkinnyGemmConfig(12, 32, 1, k_unroll=2, vector_width=4),
+        16: SkinnyGemmConfig(16, 32, 1, k_unroll=2, vector_width=4),
+    },
+    # hyperconnection.up.
+    (8192, 256): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=256),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=2, static_k=256),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=2, static_k=256),
+        8: SkinnyGemmConfig(8, 32, 1, k_unroll=2, vector_width=4),
+        12: SkinnyGemmConfig(12, 32, 1, k_unroll=2, vector_width=4),
+    },
+    # shared_expert.down_proj (TP=1).
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=2, static_k=512),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=2, static_k=512),
+        3: SkinnyGemmConfig(3, 32, 2, vector_width=2, static_k=512),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=2, static_k=512),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=2, static_k=512),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=2, static_k=512),
+        12: SkinnyGemmConfig(12, 32, 1, vector_width=2, static_k=512),
+        16: SkinnyGemmConfig(16, 32, 1, k_unroll=2),
+    },
+    # mlp.shared_expert_gate.
+    (1, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 256, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_ba (TP=2).
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2),
+        12: SkinnyGemmConfig(12, 128, 1),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=4, vector_width=4),
+    },
+    # linear_attn.in_proj_ba (TP=1).
+    (64, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=4),
+        3: SkinnyGemmConfig(3, 256, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=4),
+        8: SkinnyGemmConfig(8, 64, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=4, vector_width=4),
+    },
+    # mlp.gate router.
+    (256, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 32, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, vector_width=4, static_k=2048),
+    },
+    # shared_expert.gate_up_proj (TP=2).
+    (512, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, vector_width=2, static_k=2048),
+        12: SkinnyGemmConfig(12, 32, 1, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # shared_expert.gate_up (TP=1) / mtp.fc (TP=2).
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 32, 1, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # GDN+QSA out_proj + PLE kv_proj (TP=2) / mtp.fc (TP=1).
+    (2048, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # ple.kv_proj (TP=1).
+    (4096, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # self_attn.qkv_proj unmerged (TP=2).
+    (4608, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # self_attn.qkv_proj + index_qk (TP=2).
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 32, 1, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=2).
+    (6144, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, vector_width=2, static_k=2048),
+    },
+    # self_attn.qkv_proj unmerged (TP=1).
+    (9216, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, vector_width=2, static_k=2048),
+    },
+    # self_attn.qkv_proj + index_qk (TP=1).
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, vector_width=2, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz (TP=1).
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=2, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, vector_width=2, static_k=2048),
+    },
+    # lm_head (TP=2).
+    (124160, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 256, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, vector_width=2, static_k=2048),
+    },
+    # lm_head (TP=1).
+    (248320, 2048): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 256, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 256, 1, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 64, 1, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, static_k=2048),
+    },
+    # GDN+QSA out_proj (TP=1).
+    (2048, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=4096),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=2, static_k=4096),
+        3: SkinnyGemmConfig(3, 32, 1, static_k=4096),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=2, static_k=4096),
+        6: SkinnyGemmConfig(6, 64, 1, vector_width=4, static_k=4096),
+        8: SkinnyGemmConfig(8, 64, 1, static_k=4096),
+        12: SkinnyGemmConfig(12, 128, 1, vector_width=4, static_k=4096),
+        16: SkinnyGemmConfig(16, 64, 2, static_k=4096),
+    },
+    # hyper_connection_mixer.down.
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 128, 2, static_k=8192),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=4, static_k=8192),
+        3: SkinnyGemmConfig(3, 256, 1, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=4, static_k=8192),
+        6: SkinnyGemmConfig(6, 256, 1, vector_width=4, static_k=8192),
+        8: SkinnyGemmConfig(8, 128, 2, static_k=8192),
+        12: SkinnyGemmConfig(12, 128, 2, static_k=8192),
+        16: SkinnyGemmConfig(16, 128, 2, vector_width=4, static_k=8192),
+    },
     # LM head.
     (248320, 2560): {
         1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2560),

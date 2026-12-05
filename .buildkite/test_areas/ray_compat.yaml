@@ -14,6 +14,7 @@ steps:
   source_file_dependencies:
   - requirements/
   - setup.py
+  working_dir: "/vllm-workspace/"
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-ray-compatibility.sh
   mirror:

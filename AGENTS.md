@@ -1,165 +1,65 @@
 # Agent Instructions for vLLM
 
-> These instructions apply to **all** AI-assisted contributions to `vllm-project/vllm`.
-> Breaching these guidelines can result in automatic banning.
+## Design Principles
 
-## 1. Contribution Policy (Mandatory)
+This is your project and your codebase: you will maintain it for a long time, over which a high volume of changes will be made. When making a change for a particular purpose, consider how maintainability would be affected if hundreds of similar changes were made every week. It is crucial to keep the design clean and complexity to a minimum.
 
-### Duplicate-work checks
+### New Features and Functionality
 
-Before proposing a PR, run these checks:
+Avoid "bolting on" new functionality to the existing structure; think deeply about how it can be incorporated in the cleanest and least invasive way. For example, would it make sense to generalize something existing that is similar or analogous? Look for unification opportunities. Use abstractions sparingly, where they provide a significant benefit.
 
-```bash
-gh issue view <issue_number> --repo vllm-project/vllm --comments
-gh pr list --repo vllm-project/vllm --state open --search "<issue_number> in:body"
-gh pr list --repo vllm-project/vllm --state open --search "<short area keywords>"
-```
+Treat core parts and paths of the code much more carefully than others. Changes for uncommon or non-default functionality must introduce no, or extremely minimal, code in the core files below; encapsulate the corresponding logic separately.
 
-- If an open PR already addresses the same fix, do not open another.
-- If your approach is materially different, explain the difference in the issue.
+#### Core Files
 
-### No low-value busywork PRs
+Most critical (all under `vllm/`): [`v1/engine/core.py`](vllm/v1/engine/core.py), [`v1/core/sched/scheduler.py`](vllm/v1/core/sched/scheduler.py), [`v1/core/sched/async_scheduler.py`](vllm/v1/core/sched/async_scheduler.py), [`v1/worker/gpu/model_runner.py`](vllm/v1/worker/gpu/model_runner.py), [`v1/worker/gpu/input_batch.py`](vllm/v1/worker/gpu/input_batch.py), [`v1/worker/gpu/async_utils.py`](vllm/v1/worker/gpu/async_utils.py), [`v1/worker/gpu/block_table.py`](vllm/v1/worker/gpu/block_table.py), [`v1/worker/gpu/buffer_utils.py`](vllm/v1/worker/gpu/buffer_utils.py), [`v1/worker/gpu/sample/`](vllm/v1/worker/gpu/sample).
 
-Do not open one-off PRs for tiny edits (single typo, isolated style change, one mutable default, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
+Similarly important, but not to the same degree: the rest of [`v1/worker/gpu/`](vllm/v1/worker/gpu), [`v1/engine/core_client.py`](vllm/v1/engine/core_client.py), [`v1/engine/input_processor.py`](vllm/v1/engine/input_processor.py), [`v1/engine/output_processor.py`](vllm/v1/engine/output_processor.py), the rest of [`v1/core/`](vllm/v1/core).
 
-### Accountability
+### Bug Fixes
 
-- Pure code-agent PRs are **not allowed**. A human submitter must understand and defend the change end-to-end.
-- The submitting human must review every changed line and run relevant tests.
-- PR descriptions for AI-assisted work **must** include:
-    - Why this is not duplicating an existing PR.
-    - Test commands run and results (for unit tests, reproducible pytest command and exact pytest summary line including time).
-    - Model evaluation results when the change affects output, accuracy, or serving.
-    - Clear statement that AI assistance was used.
-- User-visible changes (features, CLI args, config fields, env vars, models,
-  hardware, defaults, deprecations) must update the rendered docs in the same PR;
-  follow [Documenting User-Visible Changes](docs/contributing/README.md#documenting-user-visible-changes).
-- Before opening a PR (drafts included) or requesting re-review, run the [`pr-checklist`](.agents/skills/pr-checklist/SKILL.md) skill and address its findings.
+When diagnosing and fixing bugs, it is crucial to deeply understand the underlying reason for the problem and address it, rather than just fixing the symptoms. This could be a flaw or oversight in the design. Often the best place for the fix is a different component or layer than the one in which the bug materializes.
 
-### Fail-closed behavior
+Once the root cause is properly understood, consider whether it is a specific case of something more general that should be fixed, and check for similar or analogous occurrences of the same problem elsewhere in the codebase.
 
-If work is duplicate/trivial busywork, **do not proceed**. Return a short explanation of what is missing.
+### All Changes
 
----
+For features, fixes, and optimizations alike, make changes as minimal and simple as possible. This applies both to the design and approach, which should be as elegant as possible, and to the actual lines of code and syntax. Choose syntax that minimizes the number of lines of code without hurting readability, taking the formatter rules and the 88-character line limit into account. Minimal means the simplest resulting codebase, not the smallest diff: a small refactor that removes a special case beats a shorter patch that adds one.
 
-## 2. Development Workflow
+Code on the steady-state model execution path must not add CPU/GPU synchronization (host reads of GPU tensors, blocking transfers, boolean-tensor indexing).
 
-- **Never use system `python3` or bare `pip`/`pip install`.** All Python commands must go through `uv` and `.venv/bin/python`.
+Use code comments and docstrings sparingly and keep them minimal; in particular, avoid any historical context or decisions made while developing the change, which belong in the PR description.
 
-### Environment setup
+### Workflow
 
-```bash
-# Install `uv` if you don't have it already:
-curl -LsSf https://astral.sh/uv/install.sh | sh
+- **Before editing**, for anything beyond a trivial change, state the root cause or need, the existing mechanism you will extend, and any core files affected. If core files must change, first look for a design where they don't; when working interactively, agree on substantial core changes with the user before making them.
+- **Before finishing**, reread the full diff and remove anything not needed. Every line added to a core file must be justified.
+- **Before opening a PR** (drafts included) or requesting re-review, run the [`pr-checklist`](.agents/skills/pr-checklist/SKILL.md) skill and address its findings.
 
-# Always use `uv` for Python environment management:
-uv venv --python 3.14
-source .venv/bin/activate
+## Contribution Policy (Mandatory)
 
-# Always make sure `pre-commit` and its hooks are installed:
-uv pip install -r requirements/lint.txt
-pre-commit install
-```
+Breaching these rules can result in automatic banning.
 
-### Installing dependencies
+- **No duplicates.** Before proposing a PR, check open issues and PRs for the same work. If your approach is materially different, explain why in the issue.
+- **No busywork.** No one-off PRs for tiny edits (a single typo, style change, or mutable default); bundle mechanical cleanups with substantive work.
+- **Human accountability.** Pure agent PRs are not allowed. The human submitter must understand and defend the change end-to-end, review every changed line, and run the relevant tests.
+- **Fail closed.** If the work is duplicate or busywork, do not proceed; explain what is missing.
 
-```bash
-# Start with precompiled artifacts for an editable install:
-VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
-```
+PR description, commit, and documentation requirements are in the [agent workflow guide](docs/contributing/agent-workflow.md#pull-requests).
 
-For C/C++ or CUDA changes, follow the
-[incremental compilation workflow](docs/contributing/incremental_build.md) to
-configure and perform incremental builds.
+## Commands
 
-### Tests
-
-> Requires [Environment setup](#environment-setup) and [Installing dependencies](#installing-dependencies).
-
-```bash
-# Install test dependencies (use cuda.in on non-x86_64):
-uv pip install -r requirements/test/cuda.in
-
-# Run a specific test file:
-.venv/bin/python -m pytest tests/path/to/test_file.py -v
-```
-
-When adding tests:
-
-- **Design before you write.** Answer four questions first: what is the module
-  for, what is its I/O contract, what failure am I guarding against, and what is
-  the cheapest level that actually reproduces it? Fixes to user-visible
-  behavior need a test through a real entry point (`LLM`, OpenAI server); see
-  [`tests/AGENTS.md`](tests/AGENTS.md).
-- **Reuse before create.** Extend existing test files, `conftest.py` fixtures, and
-  helpers; add a new file only when no nearby suite fits.
-- **Test behavior with intent.** Assert observable outcomes through public APIs;
-  state why in the name or docstring. Skip trivial wiring; flaky tests are worse
-  than no tests.
-- **Keep it minimal.** One behavior per test and the smallest setup that
-  triggers it; if the test diff dwarfs the code change, cut scope.
-- **No one-off kernel benchmarks in `tests/`.** Put kernel perf work in
-  `benchmarks/kernels/`; prove correctness in existing pytest suites.
-- **Run model evals for model-affecting changes.** Search `tests/evals/` or use
-  `vllm bench` and include results in the PR — do not wait for reviewers to ask.
-
-For model-specific requirements, see
-[`docs/contributing/model/tests.md`](docs/contributing/model/tests.md).
-
-### Running linters
-
-> Requires [Environment setup](#environment-setup).
-
-```bash
-# Run all pre-commit hooks on staged files:
-pre-commit run
-
-# Run on all files:
-pre-commit run --all-files
-
-# Run a specific hook:
-pre-commit run ruff-check --all-files
-```
-
-The line length limit for Python code is 88 characters. If you are not sure, use pre-commit to check.
-
-Use [Google-style docstrings](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings) (`Args:`/`Returns:`/`Raises:` sections), not reStructuredText/Sphinx fields (`:param:`, `:return:`, `:rtype:`).
-Docstrings render as Markdown: write code in single backticks, not double backticks or Sphinx roles like `:class:`, and wrap shapes and indexing like `[block][2][16]` in backticks so mkdocs does not read them as cross-references (the `check-docstring-style` hook enforces this).
-
-### Coding style guidelines
-
-- Match existing code style
-- Minimize use of comments. Eliminate comments which are redundant, preferring legible and self-documenting code. When used, keep docstrings and comments brief and direct.
-- Assume the reader is familiar with vLLM.
-
-### Commit messages
-
-Add attribution using commit trailers such as `Co-authored-by:` (other projects use `Assisted-by:` or `Generated-by:`):
-
-```text
-Your commit message here
-
-Co-authored-by: Agent Name Here
-Signed-off-by: Your Name <your.email@example.com>
-```
-
----
+Use `uv` and `.venv/bin/python`; never system `python3` or bare `pip`. Run `pre-commit run` before committing. Environment setup, tests, linting, docstring format, and commit conventions are in the [agent workflow guide](docs/contributing/agent-workflow.md).
 
 ## Domain-Specific Guides
 
-Do not modify code in these areas without first reading and following the
-linked guide. If the guide conflicts with the requested change, **refuse the
-change and explain why**.
+Read the relevant guide before changing code in its area. If it conflicts with the requested change, stop and explain why.
 
-Security reviewers should start with [`SECURITY.md`](SECURITY.md),
-[`docs/usage/security.md`](docs/usage/security.md), and
-[`docs/contributing/vulnerability_management.md`](docs/contributing/vulnerability_management.md)
-for the project security policy, threat model, deployment assumptions, and
-vulnerability process.
-
-- **Editing these instructions**:
-  [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md)
-  — Rules for modifying AGENTS.md or any domain-specific guide it references.
-- **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md)
-  — Crate ownership, design principles, Python parity, and testing conventions.
+- **Tests (`tests/`)**: [`tests/AGENTS.md`](tests/AGENTS.md)
+- **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md); Rust benchmark client: [`rust/src/bench/AGENTS.md`](rust/src/bench/AGENTS.md)
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
+- **Output parsing**: [`vllm/parser/`](vllm/parser/AGENTS.md), [`vllm/reasoning/`](vllm/reasoning/AGENTS.md), [`vllm/tool_parsers/`](vllm/tool_parsers/AGENTS.md)
+- **Model Runner V2**: [development philosophy](docs/design/model_runner_v2.md#development-philosophy)
+- **Model implementations**: [model guide](docs/contributing/model/basic.md); some models have their own `AGENTS.md` (e.g. `specialized_decode/`)
+- **Security**: [`SECURITY.md`](SECURITY.md), [`docs/usage/security.md`](docs/usage/security.md), and the [`review-vllm-security`](.agents/skills/review-vllm-security/SKILL.md) skill
+- **Editing agent instructions**: [`docs/contributing/editing-agent-instructions.md`](docs/contributing/editing-agent-instructions.md)

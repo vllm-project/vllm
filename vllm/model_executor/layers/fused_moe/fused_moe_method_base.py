@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -21,8 +20,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
-
-logger = init_logger(__name__)
 
 
 class FusedMoEMethodBase(QuantizeMethodBase):

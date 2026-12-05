@@ -1046,6 +1046,7 @@ class EmbeddingGemma2Model(nn.Module, SupportsMultiModal, VllmModelForPooling):
     """Multimodal pooling embedding model supporting text, vision, and audio."""
 
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = _embedding_gemma2_weights_mapper()
     packed_modules_mapping = {

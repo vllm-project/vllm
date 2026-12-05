@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static32,
     kInt4Static32Asym,
     kInt8Dynamic32Sym,
+    kInt8Static32Sym,
     kInt8StaticChannelSym,
     kLutBStatic,
     kMxfp4Dynamic,
@@ -56,7 +57,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     # Dynamic per-32-element int8 activations (RDNA3 MXFP4 W4A8 GEMV and
     # int4 MoE decode).
     "int8_per_group_32": kInt8Dynamic32Sym,
-    # Load-time MXFP4-to-int4 for Kimi-K3 on gfx942.
+    # Symmetric int4 with a scale per 32 input channels (MoE weights).
     "int4_per_group_32": kInt4Static32,
     # Asymmetric uint4 with a scale and zero point per 32 input channels.
     "int4_per_group_32_asym": kInt4Static32Asym,
@@ -67,6 +68,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
 _WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Static,
     "mxfp4": kMxfp4Static,
+    "int8_per_group_32": kInt8Static32Sym,
 }
 
 

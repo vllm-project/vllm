@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Math utility functions for vLLM."""
 
+import math
 from bisect import bisect_left
 
 # Approximate value of 1/ln(2), used for log/exp base conversion
@@ -43,3 +44,13 @@ def round_up_to(values: list[int], n: int) -> int | None:
     """Round `n` up to the smallest member of sorted `values` >= n, or None."""
     i = bisect_left(values, n)
     return values[i] if i < len(values) else None
+
+
+def is_non_negative_number(x: int | float) -> bool:
+    """Return whether `x` is a finite, non-negative int or float (excluding bool)."""
+    return (
+        not isinstance(x, bool)
+        and isinstance(x, (int, float))
+        and math.isfinite(x)
+        and x >= 0
+    )

@@ -25,7 +25,6 @@ from transformers import Gemma3TextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import (
     Attention,
@@ -58,8 +57,6 @@ from .utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
-
-logger = init_logger(__name__)
 
 
 class Gemma3MLP(nn.Module):

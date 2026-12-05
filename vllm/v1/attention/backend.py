@@ -488,6 +488,11 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads `rswa_window` from model config."""
 
+    mamba_prefill_checkpoints: dict[int, tuple[int, int]] | None = None
+    """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
+    this KV cache group, planned by the scheduler. `None` when no row exports
+    a checkpoint."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -558,6 +563,16 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
+            mamba_prefill_checkpoints=(
+                {
+                    row: ckpt
+                    for row, ckpt in self.mamba_prefill_checkpoints.items()
+                    if row < num_actual_reqs
+                }
+                or None
+                if self.mamba_prefill_checkpoints is not None
+                else None
+            ),
         )
 
 
@@ -948,6 +963,14 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         """Whether this implementation supports fused QKNorm+MRoPE+KVCache."""
         return False
 
+    def fused_v_norm_kvcache_supported(self):
+        """Whether the QKNorm+RoPE+KVCache fusion may also apply a weightless
+        V-norm (e.g. Gemma4) on the KV-cache write. The fused graph keeps
+        un-normed V, so only implementations that read V solely from the KV
+        cache may return True.
+        """
+        return False
+
     def set_interleaved_v_cache(self):
         """Opt this implementation into the interleaved V-cache layout for all of
         its cache writers and readers. QkNormRopeKvCacheFusionPass calls this
@@ -981,12 +1004,15 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         layer_slot_mapping: torch.Tensor,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ):
         """If `fused_qk_norm_rope_kvcache_supported` returns True, this method
         will be called by the fused custom op. Applies QK-norm + RoPE and
         writes K/V to the KV cache. Results are written to the pre-allocated
         q_out and k_out tensors, and to q_out_fp8 (Q statically quantized by
         q_scale) when set; V is split from QKV at the graph level.
+        With v_norm, V is weightless-RMS-normed before the KV-cache write
+        (only called when `fused_v_norm_kvcache_supported` returns True).
         """
         raise NotImplementedError
 

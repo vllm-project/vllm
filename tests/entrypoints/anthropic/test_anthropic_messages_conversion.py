@@ -61,6 +61,8 @@ from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers import BaseRenderer
+from vllm.renderers.types import ChatTemplateConfig
 
 _convert = AnthropicServingMessages.to_chat_completion_request
 _img_url = AnthropicServingMessages._convert_image_source_to_url
@@ -1524,18 +1526,12 @@ class TestDetectMergeInlineSystem:
         import vllm.entrypoints.anthropic.serving as serving_mod
         from vllm.renderers.hf import HfRenderer
 
-        monkeypatch.setattr(
-            serving_mod, "resolve_chat_template", lambda *a, **kw: resolved
-        )
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
         renderer = MagicMock(spec=HfRenderer)
         renderer.tokenizer = MagicMock()
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
-            chat_template=None,
-            model_config=None,
-        )
+        renderer.resolve_chat_template.return_value = resolved
+        online_renderer = SimpleNamespace(renderer=renderer)
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
             is expected
@@ -1565,8 +1561,6 @@ class TestDetectMergeInlineSystem:
             model_config=model_config,
             renderer=renderer_from_config(VllmConfig(model_config=model_config)),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
@@ -1575,13 +1569,19 @@ class TestDetectMergeInlineSystem:
 
     def test_non_jinja_probe_uses_server_chat_template(self):
         """Renderers that honor --chat-template (e.g. Cohere) probe with it."""
-        renderer = MagicMock()
-        renderer.render_messages.side_effect = ValueError
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
+        config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
             default_chat_template_kwargs={"thinking": False},
+        )
+        renderer = MagicMock(chat_template_config=config)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
+        renderer.render_messages.side_effect = ValueError
+        online_renderer = SimpleNamespace(
+            renderer=renderer,
+            chat_template_config=config,
         )
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
@@ -1598,13 +1598,18 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
-            default_chat_template_kwargs={},
+            chat_template_config=ChatTemplateConfig(
+                chat_template=None,
+                chat_template_content_format="auto",
+                default_chat_template_kwargs={},
+            ),
         )
         assert AnthropicServingMessages._should_merge_inline_system(online_renderer)
         assert "--chat-template" not in mock_logger.warning_once.call_args.args[0]

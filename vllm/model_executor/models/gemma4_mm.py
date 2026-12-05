@@ -84,6 +84,7 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -1710,7 +1711,7 @@ class Gemma4ForConditionalGeneration(
             if self._enable_mm_lora:
                 max_batch_size = len(items)
             else:
-                free, total = torch.accelerator.get_memory_info()
+                free, total = device_memory_info()
                 max_batch_size = min(
                     len(items),
                     self._encoder_chunk(
@@ -1847,7 +1848,7 @@ class Gemma4ForConditionalGeneration(
         total_frames = pixel_values.shape[0]
         if total_frames == 0 or len(fc_list) == 0:
             return []
-        free, total = torch.accelerator.get_memory_info()
+        free, total = device_memory_info()
         max_batch_size = min(
             total_frames,
             self._encoder_chunk(

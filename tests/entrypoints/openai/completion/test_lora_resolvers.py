@@ -150,8 +150,6 @@ def mock_serving_setup():
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     serving_completion = OpenAIServingCompletion(
         mock_engine, models, online_renderer=online_renderer, request_logger=None

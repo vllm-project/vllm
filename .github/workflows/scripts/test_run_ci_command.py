@@ -15,14 +15,19 @@ from run_ci_command import (
     CI_AUTHORIZED_COMMENT_MARKER,
     COMMAND_CANCEL_AMD_CI,
     COMMAND_CANCEL_CI,
+    COMMAND_CANCEL_INTEL_CI,
     COMMAND_RETRY_AMD_FAILED,
     COMMAND_RETRY_FAILED,
+    COMMAND_RETRY_INTEL_FAILED,
     COMMAND_RUN_AMD_CI,
     COMMAND_RUN_AMD_CI_ALL,
     COMMAND_RUN_AMD_CI_NIGHTLY,
     COMMAND_RUN_CI,
     COMMAND_RUN_CI_ALL,
     COMMAND_RUN_CI_NIGHTLY,
+    COMMAND_RUN_INTEL_CI,
+    COMMAND_RUN_INTEL_CI_ALL,
+    COMMAND_RUN_INTEL_CI_NIGHTLY,
     RETRY_STATES,
     ROCM_BUILD_SH,
     ROCM_CACHE_CHECK_KEY,
@@ -374,6 +379,11 @@ class RunCiCommandTest(unittest.TestCase):
             COMMAND_RUN_CI_NIGHTLY,
             COMMAND_RETRY_FAILED,
             COMMAND_CANCEL_CI,
+            COMMAND_RUN_INTEL_CI,
+            COMMAND_RUN_INTEL_CI_ALL,
+            COMMAND_RUN_INTEL_CI_NIGHTLY,
+            COMMAND_RETRY_INTEL_FAILED,
+            COMMAND_CANCEL_INTEL_CI,
             COMMAND_RUN_AMD_CI,
             COMMAND_RUN_AMD_CI_ALL,
             COMMAND_RUN_AMD_CI_NIGHTLY,
@@ -397,6 +407,7 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertIsNone(parse_command("/amdci run"))
         self.assertIsNone(parse_command("/ci run --allow-stale all"))
         self.assertIsNone(parse_command("/amd-ci run --allow-stale please"))
+        self.assertIsNone(parse_command("/intel-ci run please"))
 
     def test_surrounding_whitespace_is_ignored(self) -> None:
         self.assertEqual(parse_command("/ci run\r\n"), COMMAND_RUN_CI)
@@ -404,7 +415,14 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertEqual(parse_command("/amd-ci retry\n"), COMMAND_RETRY_AMD_FAILED)
 
     def test_ci_command_attempts_are_detected(self) -> None:
-        for body in ("/ci", "/ci rn", "/CI run", "/amd-ci run please", " /ci\nrun"):
+        for body in (
+            "/ci",
+            "/ci rn",
+            "/CI run",
+            "/amd-ci run please",
+            "/intel-ci run please",
+            " /ci\nrun",
+        ):
             with self.subTest(body=body):
                 self.assertTrue(is_ci_command_attempt(body))
         for body in ("", "LGTM", "/cifoo", "/amdci run", "please /ci run"):
@@ -439,6 +457,11 @@ class RunCiCommandTest(unittest.TestCase):
             (COMMAND_RUN_CI_NIGHTLY, "ci"),
             (COMMAND_RETRY_FAILED, "ci"),
             (COMMAND_CANCEL_CI, "ci"),
+            (COMMAND_RUN_INTEL_CI, "intel-ci"),
+            (COMMAND_RUN_INTEL_CI_ALL, "intel-ci"),
+            (COMMAND_RUN_INTEL_CI_NIGHTLY, "intel-ci"),
+            (COMMAND_RETRY_INTEL_FAILED, "intel-ci"),
+            (COMMAND_CANCEL_INTEL_CI, "intel-ci"),
             (COMMAND_RUN_AMD_CI, "amd-ci"),
             (COMMAND_RUN_AMD_CI_ALL, "amd-ci"),
             (COMMAND_RUN_AMD_CI_NIGHTLY, "amd-ci"),
@@ -1017,6 +1040,32 @@ class RunCiCommandTest(unittest.TestCase):
                 self.assertEqual(command_env, expected_env)
                 self.assertIn("Buildkite AMD CI #123", github.comments[0])
 
+    def test_intel_run_variants_set_buildkite_environment(self) -> None:
+        cases = (
+            (COMMAND_RUN_INTEL_CI, {}),
+            (COMMAND_RUN_INTEL_CI_ALL, {"RUN_ALL": "1"}),
+            (
+                COMMAND_RUN_INTEL_CI_NIGHTLY,
+                {"RUN_ALL": "1", "NIGHTLY": "1"},
+            ),
+        )
+        for command, expected_env in cases:
+            with self.subTest(command=command):
+                github = FakeGitHub()
+                buildkite = FakeBuildkite([[], []])
+
+                run(make_event(command), github, buildkite)
+
+                payload = buildkite.created_builds[0]
+                self.assertEqual(payload["message"], f"PR #42 {command} by @reviewer")
+                command_env = {
+                    key: value
+                    for key, value in payload["env"].items()
+                    if key in {"RUN_ALL", "NIGHTLY"}
+                }
+                self.assertEqual(command_env, expected_env)
+                self.assertIn("Buildkite Intel CI #123", github.comments[0])
+
     def test_unapproved_authors_are_denied_without_buildkite(self) -> None:
         github = FakeGitHub(
             permission="read",
@@ -1047,6 +1096,20 @@ class RunCiCommandTest(unittest.TestCase):
 
         self.assertEqual(buildkite.list_calls, [])
         self.assertIn("`/amd-ci run`", github.comments[0])
+        self.assertNotIn("`/ci run`", github.comments[0])
+
+    def test_unapproved_author_gets_intel_specific_guidance(self) -> None:
+        github = FakeGitHub(
+            permission="read",
+            pr=make_pr(),
+            review_decision="REVIEW_REQUIRED",
+        )
+        buildkite = FakeBuildkite()
+
+        run(make_event(COMMAND_RUN_INTEL_CI, "author"), github, buildkite)
+
+        self.assertEqual(buildkite.list_calls, [])
+        self.assertIn("`/intel-ci run`", github.comments[0])
         self.assertNotIn("`/ci run`", github.comments[0])
 
     def test_untrusted_approval_cannot_launch_ci(self) -> None:
@@ -1090,6 +1153,12 @@ class RunCiCommandTest(unittest.TestCase):
         self.assertIn("`/amd-ci run` starts AMD CI only", comment)
         self.assertIn("`/amd-ci retry` retries failed jobs in AMD CI", comment)
         self.assertIn("`/amd-ci cancel` does the same for AMD CI only", comment)
+        self.assertIn("`/intel-ci run` starts Intel CI only", comment)
+        self.assertIn("`/intel-ci retry` retries failed jobs in Intel CI", comment)
+        self.assertIn(
+            "`/intel-ci cancel` cancels scheduled or running Intel CI",
+            comment,
+        )
         self.assertIn("CI build for the current PR head", comment)
         self.assertIn("only jobs that failed in the latest earlier CI build", comment)
         self.assertNotIn(COMMAND_RUN_CI_ALL, comment)

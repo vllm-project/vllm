@@ -11,8 +11,8 @@ use winnow::stream::{Partial, Stream};
 
 use super::json::MistralJsonArrayToolParser;
 use super::utils::{
-    Attributed, AttributedExt, JsonObjectScanState, Marker, MarkerScanState, MarkerStream, Scan,
-    SpecialToken, incomplete, parse_buffered_event_attributed, safe_text_len, scan_markers,
+    Attributed, AttributedExt, JsonObjectScanState, Marker, MarkerScanState, MarkerStream,
+    MarkerToken, Scan, incomplete, parse_buffered_event_attributed, safe_text_len, scan_markers,
     take_json_object, take_until_marker,
 };
 use super::{Result, Tool, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
@@ -35,16 +35,16 @@ struct MistralMarkers {
 impl MistralMarkers {
     /// Resolve both markers, or `None` when the tokenizer predates `[ARGS]`.
     fn new(tokenizer: &dyn Tokenizer) -> Option<Self> {
-        let special = |text: &str| {
-            tokenizer.token_to_id(text).map(|id| SpecialToken {
+        let marker_token = |text: &str| {
+            tokenizer.token_to_id(text).map(|id| MarkerToken {
                 text: text.to_string(),
                 id,
             })
         };
         Some(Self {
-            tool_calls: Marker::special(&special(TOOL_CALLS)?),
-            args: Marker::special(&special(ARGS)?),
-            call_id: special(CALL_ID).map(|token| Marker::special(&token)),
+            tool_calls: Marker::token(&marker_token(TOOL_CALLS)?),
+            args: Marker::token(&marker_token(ARGS)?),
+            call_id: marker_token(CALL_ID).map(|token| Marker::token(&token)),
         })
     }
 }

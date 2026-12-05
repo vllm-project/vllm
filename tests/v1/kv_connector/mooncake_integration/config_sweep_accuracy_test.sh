@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Utility to run Mooncake P/D integration tests sequentially with varying TP
 # configurations.
-SCRIPT="v1/kv_connector/mooncake_integration/run_accuracy_test.sh"
-IMPORT_CANARY="v1/kv_connector/mooncake_integration/test_mooncake_imports.py"
+SCRIPT="tests/v1/kv_connector/mooncake_integration/run_accuracy_test.sh"
+IMPORT_CANARY="tests/v1/kv_connector/mooncake_integration/test_mooncake_imports.py"
 
 echo "=== Running Mooncake import canary ==="
 python3 -m pytest -s -x "${IMPORT_CANARY}"

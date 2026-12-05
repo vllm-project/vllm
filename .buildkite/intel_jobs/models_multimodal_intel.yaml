@@ -22,9 +22,8 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "qwen2" &&
-      pytest -v -s models/multimodal/generation/test_ultravox.py -m core_model'
+      'pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "qwen2" &&
+      pytest -v -s tests/models/multimodal/generation/test_ultravox.py -m core_model'
 
 - label: ":intel: (BMG) Multi-Modal Models (Standard) 2: qwen3 + gemma"
   key: multi-modal-models-standard-2-qwen3-gemma
@@ -46,10 +45,9 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "qwen3 or gemma" &&
-      pytest -v -s models/multimodal/generation/test_mm_prefix_lm.py -m core_model &&
-      pytest -v -s models/multimodal/generation/test_qwen2_5_vl.py -m core_model'
+      'pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "qwen3 or gemma" &&
+      pytest -v -s tests/models/multimodal/generation/test_mm_prefix_lm.py -m core_model &&
+      pytest -v -s tests/models/multimodal/generation/test_qwen2_5_vl.py -m core_model'
 
 - label: ":intel: (BMG) Multi-Modal Models (Standard) 3: llava + qwen2_vl"
   key: multi-modal-models-standard-3-llava-qwen2-vl
@@ -64,10 +62,9 @@ steps:
   - vllm/
   - tests/models/multimodal
   commands:
-    - cd tests
-    - pytest -v -s models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
-    - pytest -v -s models/multimodal/generation/test_gemma_ragged_audio.py -m core_model
-    - pytest -v -s models/multimodal/generation/test_qwen2_vl.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
+    - pytest -v -s tests/models/multimodal/generation/test_gemma_ragged_audio.py -m core_model
+    - pytest -v -s tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
 
 - label: ":intel: (BMG) Multi-Modal Models (Standard) 4: other + whisper"
   key: multi-modal-models-standard-4-other-whisper
@@ -89,19 +86,46 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s
-      models/multimodal
+      'pytest -v -s
+      tests/models/multimodal
       -m core_model
-      --ignore models/multimodal/generation/test_common.py
-      --ignore models/multimodal/generation/test_ultravox.py
-      --ignore models/multimodal/generation/test_qwen2_5_vl.py
-      --ignore models/multimodal/generation/test_qwen2_vl.py
-      --ignore models/multimodal/generation/test_whisper.py
-      --ignore models/multimodal/generation/test_gemma_ragged_audio.py
-      --ignore models/multimodal/generation/test_memory_leak.py
-      --ignore models/multimodal/processing
+      --ignore tests/models/multimodal/generation/test_common.py
+      --ignore tests/models/multimodal/generation/test_ultravox.py
+      --ignore tests/models/multimodal/generation/test_qwen2_5_vl.py
+      --ignore tests/models/multimodal/generation/test_qwen2_vl.py
+      --ignore tests/models/multimodal/generation/test_whisper.py
+      --ignore tests/models/multimodal/generation/test_gemma_ragged_audio.py
+      --ignore tests/models/multimodal/generation/test_memory_leak.py
+      --ignore tests/models/multimodal/generation/test_vit_cudagraph.py
+      --ignore tests/models/multimodal/processing
       --deselect="tests/models/multimodal/generation/test_moss_audio.py::test_moss_audio_parallel_smoke"'
+
+- label: ":intel: (BMG) Multi-Modal ViT CUDA Graph"
+  key: multi-modal-vit-cudagraph
+  timeout_in_minutes: 60
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  optional: true
+  source_file_dependencies:
+  - vllm/
+  - tests/models/multimodal
+  commands:
+    - cd tests
+    - >-
+      pytest -v -s models/multimodal/generation/test_vit_cudagraph.py -m core_model
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[kimi_k3]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[kimi_k3]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minimax_m3]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[minimax_m3]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minicpmv_25]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[minicpmv_25]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minicpmv_26]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[minicpmv_26]"
+      --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_eonly_vit_cudagraph_outputs[qwen3_5]"
 
 - label: ":intel: (BMG) Multi-Modal Processor" # 44min
   key: multi-modal-processor
@@ -118,10 +142,9 @@ steps:
   - tests/models/registry.py
   commands:
     - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB"
-    - cd tests
     - >-
       pytest -v -s
-      models/multimodal/processing/test_tensor_schema.py
+      tests/models/multimodal/processing/test_tensor_schema.py
       --deselect="tests/models/multimodal/processing/test_tensor_schema.py::test_model_tensor_schema[deepseek-ai/DeepSeek-V4.1-Flash]"
       --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
   parallelism: 4
@@ -149,5 +172,4 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s models/multimodal/test_mapping.py'
+      'pytest -v -s tests/models/multimodal/test_mapping.py'

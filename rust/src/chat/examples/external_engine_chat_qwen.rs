@@ -73,6 +73,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: CLIENT_INDEX,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;

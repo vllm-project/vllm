@@ -724,3 +724,53 @@ def test_pynvvc_frames_normalized_to_nhwc(layout: str):
     assert out.shape == (n, h, w, c)
     assert out.is_contiguous()
     assert torch.equal(out, nhwc)  # content preserved / correctly transposed
+
+
+def _jpeg_sequence_b64(count: int, side: int) -> str:
+    """A `video/jpeg` payload: `count` identical JPEG frames, comma separated."""
+    buf = io.BytesIO()
+    Image.new("RGB", (side, side), color=(0, 0, 0)).save(buf, format="JPEG")
+    b64 = pybase64.b64encode(buf.getvalue()).decode()
+    return ",".join([b64] * count)
+
+
+def test_video_jpeg_budget_rejects_before_stacking(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`np.stack` allocates a second copy of every frame.
+
+    ImageMediaIO charges each decoded frame as `w * h * 4`; the stacked array is
+    `w * h * 3` per frame on top of that. A budget that covers only the frames
+    must still refuse the sequence.
+    """
+    side, count = 32, 4
+    frame_bytes = side * side * 4
+    stacked_bytes = side * side * 3 * count
+    monkeypatch.setattr(
+        envs,
+        "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
+        frame_bytes * count + stacked_bytes - 1,
+    )
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=count)
+
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+        video_io.load_base64("video/jpeg", _jpeg_sequence_b64(count, side))
+
+
+def test_video_jpeg_budget_charges_stacked_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    side, count = 32, 4
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 1 << 20)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=count)
+
+    frames, metadata = video_io.load_base64(
+        "video/jpeg", _jpeg_sequence_b64(count, side)
+    ).media
+
+    assert frames.shape == (count, side, side, 3)
+    assert metadata["video_backend"] == "jpeg_sequence"
+    # Per-frame decodes plus the stacked output.
+    assert budget.used == side * side * 4 * count + frames.nbytes

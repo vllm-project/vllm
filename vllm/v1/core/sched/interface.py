@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
@@ -270,6 +270,20 @@ class SchedulerInterface(ABC):
     def shutdown(self) -> None:
         """Shutdown the scheduler."""
         raise NotImplementedError
+
+    def collect_dp_state(self) -> Sequence[float] | None:
+        """Collect optional per-rank scheduler state to all-gather across DP
+        ranks this step. Called once per step before the DP state sync and may
+        consume per-step state. Returning a non-None sequence forces a DP state
+        sync on every step, so a scheduler must return a fixed-length sequence
+        on every rank and step, or always None (the default)."""
+        return None
+
+    def update_dp_state(  # noqa: B027
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        """Apply every rank's `collect_dp_state` result, in rank order, from a
+        DP state sync. `all_idle` is True when no rank has unfinished work."""
 
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None

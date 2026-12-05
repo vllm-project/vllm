@@ -891,7 +891,7 @@ class TestInkling2Rendering:
         request = ChatCompletionRequest(
             model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
         )
-        params = request.build_chat_params(None, "auto").with_defaults({"tools": tools})
+        params = request.build_chat_params().with_defaults({"tools": tools})
         renderer = InklingRenderer.__new__(InklingRenderer)
         renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
             FakeInkling2HfTokenizer(), split_special_tokens=True

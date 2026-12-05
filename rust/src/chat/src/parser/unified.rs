@@ -6,9 +6,9 @@
 use std::sync::{Arc, LazyLock};
 
 pub use vllm_parser::unified::{
-    BeamUnifiedParser, Gemma4UnifiedParser, HfTemplateError, HfUnifiedParser, HyV3UnifiedParser,
-    HyV4UnifiedParser, InklingUnifiedParser, KimiK3UnifiedParser, MuseUnifiedParser,
-    ResponseTemplate, UnifiedParser,
+    BeamUnifiedParser, ErgoUnifiedParser, Gemma4UnifiedParser, HarmonyUnifiedParser,
+    HfTemplateError, HfUnifiedParser, HyV3UnifiedParser, HyV4UnifiedParser, InklingUnifiedParser,
+    KimiK3UnifiedParser, MuseUnifiedParser, ResponseTemplate, UnifiedParser,
 };
 use vllm_tokenizer::DynTokenizer;
 
@@ -18,6 +18,7 @@ use crate::request::ChatTool;
 
 /// Canonical public names for registered unified parsers.
 pub mod names {
+    pub const ERGO: &str = "ergo";
     pub const GEMMA4: &str = "gemma4";
     pub const HY_V3: &str = "hy_v3";
     pub const HY_V4: &str = "hy_v4";
@@ -26,6 +27,10 @@ pub mod names {
     pub const MUSE: &str = "muse";
     /// Alias of [`MUSE`]: the parser name of the original Muse Spark plugin.
     pub const MUSE_SPARK: &str = "musespark";
+    /// Harmony (gpt-oss), under Python's reasoning parser name.
+    pub const OPENAI_GPTOSS: &str = "openai_gptoss";
+    /// Alias of [`OPENAI_GPTOSS`]: Python's gpt-oss tool parser name.
+    pub const OPENAI: &str = "openai";
 
     /// Executes the checkpoint's Hugging Face `response_template`; built from the
     /// model's template, never by the parser's named constructor.
@@ -59,6 +64,7 @@ impl UnifiedParserFactory {
     pub fn new() -> Self {
         let mut factory = Self::default();
 
+        factory.register_parser::<ErgoUnifiedParser>(names::ERGO);
         factory.register_parser::<Gemma4UnifiedParser>(names::GEMMA4);
         factory.register_parser::<HyV3UnifiedParser>(names::HY_V3);
         factory.register_parser::<HyV4UnifiedParser>(names::HY_V4);
@@ -66,6 +72,8 @@ impl UnifiedParserFactory {
         factory.register_parser::<KimiK3UnifiedParser>(names::KIMI_K3);
         factory.register_parser::<MuseUnifiedParser>(names::MUSE);
         factory.register_alias(names::MUSE_SPARK, names::MUSE);
+        factory.register_parser::<HarmonyUnifiedParser>(names::OPENAI_GPTOSS);
+        factory.register_alias(names::OPENAI, names::OPENAI_GPTOSS);
         // Opt-in only: no model patterns map to it.
         factory.register_creator(names::HF, |tools, tokenizer, response_template| {
             Ok(Box::new(HfUnifiedParser::new(
@@ -83,6 +91,7 @@ impl UnifiedParserFactory {
         });
 
         factory
+            .register_pattern("amazon-fmr/ergo", names::ERGO)
             .register_pattern("gemma-4", names::GEMMA4)
             .register_pattern("gemma4", names::GEMMA4)
             .register_pattern("hy3", names::HY_V3)
@@ -90,7 +99,8 @@ impl UnifiedParserFactory {
             .register_pattern("inkling", names::INKLING)
             .register_pattern("kimi-k3", names::KIMI_K3)
             .register_pattern("kimi_k3", names::KIMI_K3)
-            .register_pattern("muse-spark", names::MUSE);
+            .register_pattern("muse-spark", names::MUSE)
+            .register_pattern("gpt-oss", names::OPENAI_GPTOSS);
 
         factory
     }
@@ -184,6 +194,40 @@ mod tests {
                 names::INKLING,
                 &[],
                 Arc::new(inkling_tokenizer()),
+                &Err(HfTemplateError::Missing),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn factory_registers_ergo() {
+        let factory = UnifiedParserFactory::new();
+        let tokenizer = [
+            "<ctrl0>",
+            "<ctrl1>",
+            "<ctrl2>",
+            "<ctrl3>",
+            "<ctrl4>",
+            "<ctrl100>",
+            "<eos>",
+        ]
+        .into_iter()
+        .zip(256..)
+        .fold(TestTokenizer::new(), |tokenizer, (token, id)| {
+            tokenizer.with_special_token(token, id)
+        });
+
+        let model_id = "Amazon-FMR/Ergo";
+        assert_eq!(factory.resolve_name_for_model(model_id), Some(names::ERGO));
+        assert_eq!(
+            crate::ParserSelection::Auto.resolve_reasoning_name(model_id),
+            Some(names::ERGO)
+        );
+        factory
+            .create(
+                names::ERGO,
+                &[],
+                Arc::new(tokenizer),
                 &Err(HfTemplateError::Missing),
             )
             .unwrap();

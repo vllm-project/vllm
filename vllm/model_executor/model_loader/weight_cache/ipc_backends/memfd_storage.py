@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import mmap
 import os
 import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -19,12 +22,13 @@ from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
 from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils import (
     SharedFileDescriptor,
 )
-from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
 
-def _unregister(mapping: mmap.mmap) -> None:
+def _unregister(runtime: DeviceRuntime, mapping: mmap.mmap) -> None:
     # The finalizer holds the mmap until the last tensor view releases its storage.
-    host_unregister(ctypes.addressof(ctypes.c_char.from_buffer(mapping)))
+    runtime.unregister_host(ctypes.addressof(ctypes.c_char.from_buffer(mapping)))
 
 
 @dataclass(slots=True)
@@ -45,14 +49,40 @@ class MemfdStorageEntry:
     def rebuild(self, device_index: int, cache: dict | None = None) -> StorageRecord:
         mapping = mmap.mmap(self.fd.fileno(), self.nbytes)
         buffer = (ctypes.c_ubyte * self.nbytes).from_buffer(mapping)
-        if not host_register(ctypes.addressof(buffer), self.nbytes):
+        runtime = get_device_runtime()
+        if not runtime.register_host(ctypes.addressof(buffer), self.nbytes):
             del buffer
             mapping.close()
             raise ValueError("Could not register pinned CPU weights")
-        finalizer = weakref.finalize(buffer, _unregister, mapping)
+        finalizer = weakref.finalize(buffer, _unregister, runtime, mapping)
         finalizer.atexit = False  # type: ignore[misc]
         tensor = torch.frombuffer(buffer, dtype=torch.uint8)
         return StorageRecord(owner=tensor, storage=tensor.untyped_storage())
+
+
+def collect_shared_host_entries(
+    tensors: Mapping[str, torch.Tensor],
+    manifest: Mapping[str, Any],
+    storages: Sequence[torch.UntypedStorage],
+) -> dict[int, MemfdStorageEntry]:
+    """Adopt backing FDs for shared host tensors carrying `shared_host_file`."""
+    entries: dict[int, MemfdStorageEntry] = {}
+    try:
+        for name, tensor in tensors.items():
+            if (backing := getattr(tensor, "shared_host_file", None)) is None:
+                continue
+            index = manifest["tensors"][name]["storage"]
+            if index in entries:
+                continue
+            shared_fd = SharedFileDescriptor(
+                fcntl.fcntl(backing.fileno(), fcntl.F_DUPFD_CLOEXEC, 0)
+            )
+            entries[index] = MemfdStorageEntry(shared_fd, storages[index].nbytes())
+    except BaseException:
+        for entry in entries.values():
+            entry.fd.close()
+        raise
+    return entries
 
 
 def materialize_pinned_cpu_storages(

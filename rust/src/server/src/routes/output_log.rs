@@ -5,6 +5,7 @@
 //! `RequestLogger.log_outputs`.
 
 use tracing::{debug, info};
+use vllm_chat::{AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _};
 
 use crate::config::OutputLogConfig;
 
@@ -74,9 +75,128 @@ pub(crate) fn chat_output_text<'a>(
     }
 }
 
+/// Describe a finished assistant message for the log like
+/// [`chat_output_text`].
+pub(crate) fn assistant_output_text(message: &[AssistantContentBlock]) -> String {
+    chat_output_text(
+        &message.text(),
+        message.tool_calls().map(|call| (call.name.as_str(), call.arguments.as_str())),
+    )
+}
+
+/// Visible output of one decoded chat update, logged as one delta line by
+/// `--enable-log-outputs`.
+#[derive(Debug, Default)]
+pub(crate) struct UpdateOutput {
+    content: String,
+    reasoning: String,
+    pub(crate) tool_arguments: String,
+}
+
+impl UpdateOutput {
+    /// Record one visible text or reasoning block delta.
+    pub(crate) fn push_block_delta(&mut self, kind: AssistantBlockKind, delta: &str) {
+        match kind {
+            AssistantBlockKind::Text => self.content.push_str(delta),
+            AssistantBlockKind::Reasoning => self.reasoning.push_str(delta),
+            AssistantBlockKind::ToolCall => {
+                unreachable!("tool calls must flow through dedicated tool-call events")
+            }
+        }
+    }
+
+    /// Append output released after this update ended.
+    fn append(&mut self, other: Self) {
+        self.content.push_str(&other.content);
+        self.reasoning.push_str(&other.reasoning);
+        self.tool_arguments.push_str(&other.tool_arguments);
+    }
+
+    /// Describe the update like Python: content, `[reasoning: ...]` and
+    /// `[tool_calls: <arguments>]` joined by spaces. `None` when nothing was
+    /// visible.
+    fn describe(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.content.is_empty() {
+            parts.push(self.content.clone());
+        }
+        if !self.reasoning.is_empty() {
+            parts.push(format!("[reasoning: {}]", self.reasoning));
+        }
+        if !self.tool_arguments.is_empty() {
+            parts.push(format!("[tool_calls: {}]", self.tool_arguments));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// Per-update delta logging of one chat stream (`--enable-log-deltas`).
+///
+/// Each update is held until the next one ends or the stream finishes, so the
+/// last delta line carries the finish reason: `vllm-chat` emits `Done` after
+/// the last update's `LogprobsDelta`, and a parser may release held-back output
+/// in between, which belongs to that last update.
+#[derive(Debug)]
+pub(crate) struct StreamDeltaLog {
+    /// Where the deltas are logged.
+    log_outputs: OutputLogConfig,
+    /// Output of the update in progress.
+    pub(crate) current: UpdateOutput,
+    /// The last ended update and its output token IDs.
+    ended: Option<(UpdateOutput, Vec<u32>)>,
+}
+
+impl StreamDeltaLog {
+    pub(crate) fn new(log_outputs: OutputLogConfig) -> Self {
+        Self {
+            log_outputs,
+            current: UpdateOutput::default(),
+            ended: None,
+        }
+    }
+
+    /// End the update in progress, whose output token IDs are `token_ids`,
+    /// and log the update before it.
+    pub(crate) fn end_update(&mut self, token_ids: &[u32]) {
+        if let Some((output, token_ids)) = self.ended.take()
+            && let Some(delta) = output.describe()
+        {
+            self.log_outputs.log(LoggedOutput::StreamDelta, &delta, Some(&token_ids), None);
+        }
+        self.ended = Some((std::mem::take(&mut self.current), token_ids.to_vec()));
+    }
+
+    /// Log the held update, with the stream's finish reason when it finished.
+    pub(crate) fn finish(&mut self, finish_reason: Option<&str>) {
+        let (mut output, token_ids) = match self.ended.take() {
+            Some((output, token_ids)) => (output, Some(token_ids)),
+            None => (UpdateOutput::default(), None),
+        };
+        output.append(std::mem::take(&mut self.current));
+        if let Some(delta) = output.describe() {
+            self.log_outputs.log(
+                LoggedOutput::StreamDelta,
+                &delta,
+                token_ids.as_deref(),
+                finish_reason,
+            );
+        }
+    }
+}
+
+impl Drop for StreamDeltaLog {
+    /// A stream that fails or is dropped before `Done` still logs the output
+    /// already sent to the client.
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::chat_output_text;
+    use vllm_chat::AssistantBlockKind;
+
+    use super::{UpdateOutput, chat_output_text};
 
     #[test]
     fn chat_output_text_prefers_content_then_describes_tool_calls() {
@@ -90,5 +210,27 @@ mod tests {
             r#"[tool_calls: get_weather({"city": "Paris"}), get_time({})]"#
         );
         assert_eq!(chat_output_text("", []), "");
+    }
+
+    #[test]
+    fn update_output_describes_parts_and_appends_released_output() {
+        let mut update = UpdateOutput::default();
+        assert_eq!(update.describe(), None);
+        update.push_block_delta(AssistantBlockKind::Reasoning, "Need tool.");
+        update.push_block_delta(AssistantBlockKind::Text, "Hello");
+        update.tool_arguments.push_str("{\"city\": ");
+        assert_eq!(
+            update.describe().as_deref(),
+            Some("Hello [reasoning: Need tool.] [tool_calls: {\"city\": ]")
+        );
+
+        // Output a parser releases at finish continues the same parts.
+        let mut released = UpdateOutput::default();
+        released.push_block_delta(AssistantBlockKind::Text, "<tool_ca");
+        update.append(released);
+        assert_eq!(
+            update.describe().as_deref(),
+            Some("Hello<tool_ca [reasoning: Need tool.] [tool_calls: {\"city\": ]")
+        );
     }
 }

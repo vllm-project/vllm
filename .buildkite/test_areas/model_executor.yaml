@@ -76,11 +76,12 @@ steps:
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
+  working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
-  - pytest -v -s model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
-  - pytest -v -s entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+  - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
+  - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   dind: false
   depends_on:
   - image-build-amd
@@ -111,15 +112,16 @@ steps:
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_reload_refit.py
+  working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - >-
     pytest -v -s
-    model_executor/model_loader/test_direct_reload.py
-    model_executor/model_loader/test_load_plan.py
+    tests/model_executor/model_loader/test_direct_reload.py
+    tests/model_executor/model_loader/test_load_plan.py
   - >-
-    pytest -v -s model_executor/model_loader/test_reload_refit.py
+    pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
 
 - label: ":nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases"
@@ -156,11 +158,12 @@ steps:
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
   - tests/model_executor/model_loader/test_reload_refit.py
+  working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - >-
-    pytest -v -s model_executor/model_loader/test_reload_refit.py
+    pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "slow_test and not distributed" --timeout=900 --timeout-method=thread
 
 - label: ":nvidia: (2xB200) [Nightly] Weight Reload Refit"
@@ -171,9 +174,10 @@ steps:
   optional: true
   timeout_in_minutes: 45
   source_file_dependencies: *weight-reload-refit-nightly-deps
+  working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - >-
-    pytest -v -s model_executor/model_loader/test_reload_refit.py
+    pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m distributed --timeout=1500 --timeout-method=thread

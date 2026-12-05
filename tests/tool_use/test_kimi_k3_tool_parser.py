@@ -745,10 +745,7 @@ def test_adjust_request_rejects_named_tool_choice(tool_request):
 def test_responses_chat_params_carries_tool_choice_metadata():
     request = _responses_request(tool_choice="required")
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.tool_choice == "required"
 
@@ -758,10 +755,7 @@ def test_responses_chat_params_keeps_template_tool_choice_when_api_auto():
         update={"chat_template_kwargs": {"tool_choice": "required"}}
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"
@@ -822,10 +816,7 @@ def test_responses_named_tool_choice_uses_xtml_parser():
 def test_chat_params_carries_tool_choice_metadata():
     request = _request().model_copy(update={"tool_choice": "required"})
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.tool_choice == "required"
 
@@ -837,10 +828,7 @@ def test_chat_params_carries_response_format_metadata():
         response_format={"type": "json_object"},
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.response_format is request.response_format
     assert chat_params.tool_choice is None
@@ -854,10 +842,7 @@ def test_chat_params_keeps_template_tool_choice_when_api_auto():
         }
     )
 
-    chat_params = request.build_chat_params(
-        default_template=None,
-        default_template_content_format="auto",
-    )
+    chat_params = request.build_chat_params()
 
     assert chat_params.chat_template_kwargs["tool_choice"] == "required"
     assert chat_params.tool_choice == "auto"

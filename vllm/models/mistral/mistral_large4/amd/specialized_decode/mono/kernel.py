@@ -963,13 +963,6 @@ def build_ml4_monokernel(
                 fx.Int64(addr),
             )
 
-        def _ld_pair(addr, scope):
-            """One (value, tag) pair as a single 64-bit relaxed atomic load: never hoisted,
-            coherent at `scope` (agent -> sc1, system -> sc0 sc1)."""
-            return fx.generic_load(
-                _qptr(addr), memory_order=fx.AtomicOrdering.Monotonic, syncscope=scope
-            )
-
         def poll(specs, scope="agent", batch=POLL_MAX):
             """Batched poll of mailbox pairs: `specs` = [(base_addr, pair index, npairs in {1, 2})].
 
@@ -1568,16 +1561,6 @@ def build_ml4_monokernel(
                     bf16_round(
                         v * pick(x_scales, n) * ld_f32(scale_rsrc, row_base + rl)
                     ),
-                )
-
-            return f
-
-        def emit_ptpc_weight(stride, row_base, scale_rsrc):
-            def f(rl, n, v):
-                lds_st(
-                    outs,
-                    n * stride + rl,
-                    bf16_round(v * ld_f32(scale_rsrc, row_base + rl)),
                 )
 
             return f
@@ -2290,12 +2273,6 @@ def build_ml4_monokernel(
                                     lds_ld(outs, tid),
                                 )
             stamp("qkv_a", t, 4)
-
-        def ld_qa(sks):
-            v = get2_many(
-                [(mb("q_a"), s * Q_LORA + k + j) for s, k in sks for j in (0, 2)]
-            )
-            return [list(v[2 * i]) + list(v[2 * i + 1]) for i in range(len(sks))]
 
         # ===================== 2. ML4 (no q-LoRA): one CTA per sample publishes RMSNorm(x) * g_in (q_b input) and, with
         # the indexer, LayerNorm(that, eps 1e-6) * w + b (ML4's indexer q_input_norm; index_q input).  ``g_q`` points at

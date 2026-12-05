@@ -10,6 +10,8 @@ from enum import Enum
 
 # Logical dim indices in the 5D stride permutation [L, B, H, N, C] (see: RFC #42082).
 _DIM_L, _DIM_B, _DIM_H, _DIM_N, _DIM_C = 0, 1, 2, 3, 4
+# Dim indices of a per-layer `[B, H, N, C]` cache view.
+_LAYER_DIM_B, _LAYER_DIM_H, _LAYER_DIM_N, _LAYER_DIM_C = 0, 1, 2, 3
 
 
 class KVCacheLayout(Enum):

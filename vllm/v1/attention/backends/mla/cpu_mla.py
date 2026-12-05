@@ -32,7 +32,6 @@ import torch
 
 from vllm import _cpu_ops as ops
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonBackend,
     MLACommonImpl,
@@ -43,8 +42,6 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
-
-logger = init_logger(__name__)
 
 
 class CPUMLABackend(MLACommonBackend):

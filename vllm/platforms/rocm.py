@@ -673,6 +673,7 @@ class RocmPlatform(Platform):
         "lut_b_moe",
         "online",
         "gpt_oss_mxfp4",
+        "inkling2",
     ]
 
     @classmethod
@@ -689,6 +690,10 @@ class RocmPlatform(Platform):
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
         pass
+
+    @classmethod
+    def get_hisparse_backend_cls(cls) -> str | None:
+        return "vllm.v1.hisparse.backend.ROCmHiSparseBackend"
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:

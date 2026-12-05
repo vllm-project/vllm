@@ -8,13 +8,16 @@
 //! per-engine series at startup.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use prometheus_client::registry::Registry;
 use rmpv::Value as OpaqueValue;
 use serde::{Deserialize, Serialize};
 
 use crate::EngineLabels;
+use crate::buckets::BucketConfig;
 
+mod hisparse;
 mod mooncake;
 mod mooncake_store;
 mod nixl;
@@ -22,6 +25,8 @@ mod offloading;
 mod simple_cpu_offload;
 mod umbp;
 
+use hisparse::HiSparseMetrics;
+pub use hisparse::HiSparseStats;
 use mooncake::MooncakeTransferMetrics;
 pub use mooncake::MooncakeTransferStats;
 use mooncake_store::MooncakeStoreMetrics;
@@ -55,6 +60,8 @@ pub struct MultiConnectorStats {
     pub simple_cpu_offload: Option<SimpleCpuOffloadStats>,
     #[serde(rename = "OffloadingConnector")]
     pub offloading: Option<OffloadingStats>,
+    #[serde(rename = "HiSparseConnector")]
+    pub hisparse: Option<HiSparseStats>,
     /// Child connector payloads without a Rust telemetry implementation.
     #[serde(flatten)]
     pub other: BTreeMap<String, OpaqueValue>,
@@ -79,6 +86,7 @@ pub enum KvConnectorStats {
     SimpleCpuOffload(SimpleCpuOffloadStats),
     /// After `SimpleCpuOffload`, whose payloads share its envelope.
     Offloading(OffloadingStats),
+    HiSparse(HiSparseStats),
     Multi(Box<MultiConnectorStats>),
     Other(BTreeMap<String, OpaqueValue>),
 }
@@ -93,6 +101,7 @@ pub(super) struct KvConnectorMetrics {
     umbp: UmbpMetrics,
     simple_cpu_offload: SimpleCpuOffloadMetrics,
     offloading: OffloadingMetrics,
+    hisparse: HiSparseMetrics,
 }
 
 /// One engine's KV connector recording. The families stay unresolved, so a
@@ -109,7 +118,7 @@ impl KvConnectorHandles {
 }
 
 impl KvConnectorMetrics {
-    pub(super) fn register(registry: &mut Registry) -> Self {
+    pub(super) fn register(registry: &mut Registry, buckets: &Arc<BucketConfig>) -> Self {
         Self {
             mooncake_store: MooncakeStoreMetrics::register(registry),
             mooncake_transfer: MooncakeTransferMetrics::register(registry),
@@ -117,6 +126,7 @@ impl KvConnectorMetrics {
             umbp: UmbpMetrics::register(registry),
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
             offloading: OffloadingMetrics::register(registry),
+            hisparse: HiSparseMetrics::register(registry, buckets),
         }
     }
 
@@ -135,6 +145,7 @@ impl KvConnectorMetrics {
                 self.simple_cpu_offload.record(labels, stats)
             }
             KvConnectorStats::Offloading(stats) => self.offloading.record(labels, stats),
+            KvConnectorStats::HiSparse(stats) => self.hisparse.record(labels, stats),
             KvConnectorStats::Multi(stats) => self.record_multi(labels, stats),
             KvConnectorStats::Other(_) => {}
         }
@@ -158,6 +169,9 @@ impl KvConnectorMetrics {
         }
         if let Some(offloading) = &stats.offloading {
             self.offloading.record(labels, offloading);
+        }
+        if let Some(hisparse) = &stats.hisparse {
+            self.hisparse.record(labels, hisparse);
         }
     }
 }

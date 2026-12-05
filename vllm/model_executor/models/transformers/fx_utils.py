@@ -112,7 +112,17 @@ class _MetaAttribute(_MetaProxy, fx.proxy.Attribute):
                 self.meta = getattr(root_meta, attr)
 
 
-class _AllLeafTracer(fx.Tracer):
+class _Tracer(fx.Tracer):
+    """Tracer that traces through modules outside the root, which fx can't record
+    (e.g. the `nn.Module` wrappers `kernels` makes of global functions)."""
+
+    def call_module(self, module, forward, args, kwargs):
+        if module not in self.submodule_paths:
+            return forward(*args, **kwargs)
+        return super().call_module(module, forward, args, kwargs)
+
+
+class _AllLeafTracer(_Tracer):
     """Tracer that treats every submodule as a leaf.
 
     Each child stays one `call_module` node, so matching sees the module's own
@@ -283,6 +293,92 @@ def trace(module: nn.Module, seq_len: int = 8) -> fx.Graph | None:
         return getattr(tracer, "graph", None)
     finally:
         module.training = training
+
+
+class _HeadTrace(nn.Module):
+    def __init__(self, model: nn.Module, projection: nn.Module):
+        super().__init__()
+        self.head = model
+        self.projection = projection
+
+    def forward(self, x):
+        return self.head(inputs_embeds=x).logits
+
+
+def trace_tokenwise_head(
+    model: nn.Module, projection: nn.Module
+) -> tuple[fx.GraphModule, dict[str, str]]:
+    root = _HeadTrace(model, projection)
+    try:
+        graph = _Tracer().trace(root)
+    except Exception as e:
+        raise ValueError("Could not trace the output head for LoRA") from e
+
+    input_node, *ops, output = graph.nodes
+    if (
+        not ops
+        or (projection_node := ops.pop()).op != "call_module"
+        or projection_node.target != "projection"
+        or output.args != (projection_node,)
+        or not isinstance(hidden := projection_node.args[0], fx.Node)
+    ):
+        raise ValueError(
+            "LoRA requires the output projection to return logits directly"
+        )
+    projection_node.replace_all_uses_with(hidden)
+    graph.erase_node(projection_node)
+
+    modules: dict[str, nn.Module] = {}
+    renames: dict[str, str] = {}
+    for node in ops:
+        if node.op == "call_function" and node.target in (
+            F.gelu,
+            F.relu,
+            F.silu,
+            torch.tanh,
+            torch.sigmoid,
+            operator.mul,
+        ):
+            continue
+        if (
+            is_fn(node, operator.getitem)
+            and node.args[0] is input_node
+            and isinstance(indices := node.args[1], tuple)
+            and all(s in (slice(None), slice(0, None)) for s in indices)
+        ):
+            node.replace_all_uses_with(input_node)
+            graph.erase_node(node)
+            continue
+        if node.op != "call_module":
+            raise ValueError(
+                f"Unsupported operation in token-wise LoRA head: {node.target}"
+            )
+        path = str(node.target)
+        layer = root.get_submodule(path)
+        if isinstance(layer, nn.Linear):
+            kind = "dense"
+        elif isinstance(layer, nn.LayerNorm) and len(layer.normalized_shape) == 1:
+            kind = "norm"
+        else:
+            raise ValueError(f"Unsupported layer in token-wise LoRA head: {path}")
+
+        path = path.removeprefix("head.")
+        if path not in renames:
+            name = path.rsplit(".", 1)[-1]
+            if "lm_head" in name or name in modules:
+                name = f"{kind}_{len(modules)}"
+                while name in modules:
+                    name += "_"
+            modules[name] = layer
+            renames[path] = name
+        node.target = renames[path]
+
+    transform = fx.GraphModule(modules, graph)
+    if set(root.parameters()) != set(transform.parameters()) or set(
+        root.buffers()
+    ) != set(transform.buffers()):
+        raise ValueError("LoRA head has weights outside the token-wise transform")
+    return transform, renames
 
 
 def recover_forward(cls: type[nn.Module]) -> tuple[ast.FunctionDef, Callable]:

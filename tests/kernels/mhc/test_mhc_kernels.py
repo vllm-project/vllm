@@ -1149,6 +1149,29 @@ def test_mhc_post_tilelang(num_tokens, hidden_size, hc_mult):
 
 
 @pytest.mark.skipif(
+    not (current_platform.is_rocm() and HAS_AITER_MHC),
+    reason="ROCm AITER MHC support required",
+)
+@pytest.mark.parametrize("num_tokens", [1, 5, 160, 640])
+def test_mhc_post_rocm_aiter(num_tokens):
+    """`MHCPostOp`'s ROCm path, which the DeepSeek-V4.1 DSpark draft also takes for
+    its last post-mix, at the draft's row counts (5 rows per request)."""
+    torch.set_default_device(DEVICE)
+    set_random_seed(0)
+    hidden_size, hc_mult = 5120, 4
+
+    x = torch.randn((num_tokens, hidden_size), dtype=torch.bfloat16)
+    residual = torch.randn((num_tokens, hc_mult, hidden_size), dtype=torch.bfloat16)
+    post_layer_mix = torch.randn((num_tokens, hc_mult, 1), dtype=torch.float32)
+    comb_res_mix = torch.randn((num_tokens, hc_mult, hc_mult), dtype=torch.float32)
+
+    ref = mhc_post_ref(x, residual, post_layer_mix, comb_res_mix)
+    out = torch.ops.vllm.mhc_post_aiter(x, residual, post_layer_mix, comb_res_mix)
+
+    torch.testing.assert_close(out, ref, atol=1e-3, rtol=2**-7)
+
+
+@pytest.mark.skipif(
     not HAS_TILELANG_MHC,
     reason="TileLang MHC support required",
 )

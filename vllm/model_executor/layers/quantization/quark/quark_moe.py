@@ -970,7 +970,7 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
 
     def _setup_kernel(self, layer: RoutedExperts) -> None:
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -978,7 +978,6 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
             w2_scale=layer.w2_weight_scale,
             w13_input_scale=layer.w13_input_scale,
             w2_input_scale=layer.w2_input_scale,
-            experts_cls=self.experts_cls,
         )
         replace_parameter(layer, "w13_weight", w13)
         replace_parameter(layer, "w2_weight", w2)
@@ -1832,6 +1831,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=w2_bias,
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
+                activation=self.moe.activation,
             )
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
@@ -1910,6 +1910,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 swiglu_limit=getattr(layer, "swiglu_limit", None),
                 layer=layer,
+                moe_config=self.moe,
+                activation_key=self.activation_quant_key,
             )
 
         # Emulation and other schemes
@@ -2100,7 +2102,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         layer.weight_block_size = self.weight_block_size
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.mxfp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,

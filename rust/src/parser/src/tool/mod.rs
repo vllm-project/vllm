@@ -226,7 +226,7 @@ pub trait ToolParser: Send {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
-        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)
+        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)
     }
 
     /// Build the visible language with the request's answer constraint
@@ -319,7 +319,7 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
 
 /// Warn that a request's answer constraint is ignored because its tool
 /// choice obliges a call, as the Python frontend does.
-fn warn_answer_ignored_once() {
+pub(crate) fn warn_answer_ignored_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         warn!("structured outputs are ignored because tool_choice forces a tool call");

@@ -117,7 +117,13 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
 from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
-from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import StorageEntry
+from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
+    StorageEntry,
+    StorageRecord,
+)
+from vllm.model_executor.model_loader.weight_cache.ipc_backends.memfd_storage import (
+    collect_shared_host_entries,
+)
 from vllm.model_executor.model_loader.weight_cache.ipc_backends.serial_utils import (
     recv_msg,
     send_msg,
@@ -153,7 +159,7 @@ from vllm.model_executor.model_loader.weight_cache.warmup_cache.flashinfer_autot
     FlashInferWarmupCache,
 )
 from vllm.model_executor.model_loader.weight_cache.weight_seed.loader import (
-    PeerModelLoader,
+    load_peer_model,
 )
 from vllm.model_executor.model_loader.weight_cache.weight_seed.seed import (
     WEIGHT_COPY_LEASE_TIMEOUT_S,
@@ -302,17 +308,29 @@ class WeightCacheDaemon:
         tensors, kinds, aliases = collect_tensors(self.model)
         manifest, source_storages = build_manifest(tensors, kinds)
         attrs = export_model_attrs(self.model)
-        from vllm.compilation.wrapper import remove_bytecode_hooks
-        from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
+        shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
+        try:
+            for index in shared_entries:
+                source_storages[index] = torch.UntypedStorage(0)
+            from vllm.compilation.wrapper import remove_bytecode_hooks
+            from vllm.model_executor.layers.rotary_embedding import _ROPE_DICT
 
-        remove_bytecode_hooks(self.model)
-        self.model = None
-        self.vllm_config.compilation_config.static_forward_context.clear()
-        _ROPE_DICT.clear()
-        del tensors, kinds
-        gc.collect()
-        torch.accelerator.empty_cache()
-        storages = self.backend.materialize(source_storages)
+            remove_bytecode_hooks(self.model)
+            self.model = None
+            self.vllm_config.compilation_config.static_forward_context.clear()
+            _ROPE_DICT.clear()
+            del tensors, kinds
+            gc.collect()
+            torch.accelerator.empty_cache()
+            storages = self.backend.materialize(source_storages)
+            for index, entry in shared_entries.items():
+                storages[index] = StorageRecord(
+                    owner=entry, storage=torch.UntypedStorage(0)
+                )
+        except BaseException:
+            for entry in shared_entries.values():
+                entry.fd.close()
+            raise
         self.state = WeightCacheState(
             storages=storages,
             manifest=manifest,
@@ -363,7 +381,6 @@ class WeightCacheDaemon:
         vllm_config = self.vllm_config
         model_config = self.model_config
         load_config = vllm_config.load_config
-        loader = get_model_loader(load_config)
         device_config = vllm_config.device_config
         target_device = torch.device(
             device_config.device if load_config.device is None else load_config.device
@@ -371,16 +388,21 @@ class WeightCacheDaemon:
         # Attention backends may take workspace at construction, like in the
         # engine's worker init.
         init_workspace_manager(target_device)
-        if isinstance(loader, PeerModelLoader):
+        if self.d2d.seeds_weights:
             # The daemon is both ends of the weights kind: it fetches this
             # rank's shard from its source over its own D2D endpoint, and
-            # the loader installs the payload into a model.
+            # load_peer_model installs the payload into a model.
             payload = self.d2d.fetch(self.weight_seed, self)
             # The weights kind answers a payload or an error, never a miss.
             assert payload is not None
-            return loader.load_model(
-                vllm_config, model_config, payload=payload, transport=self.d2d
+            return load_peer_model(
+                vllm_config,
+                model_config,
+                is_draft=self.is_draft,
+                payload=payload,
+                transport=self.d2d,
             )
+        loader = get_model_loader(load_config)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = loader.create_model(vllm_config, model_config)

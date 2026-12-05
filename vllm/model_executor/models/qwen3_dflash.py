@@ -543,7 +543,8 @@ class DFlashQwen3Model(nn.Module):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        embeds = self.embed_tokens(input_ids)
+        # A shared target embedding may be wider (Ergo embeds in fp32).
+        embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)

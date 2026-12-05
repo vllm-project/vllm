@@ -16,7 +16,6 @@ from typing_extensions import override
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.torch_utils import PIN_MEMORY
@@ -34,8 +33,6 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVCacheSpec
-
-logger = init_logger(__name__)
 
 FP8_DTYPE = current_platform.fp8_dtype()
 

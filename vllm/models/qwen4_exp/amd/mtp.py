@@ -150,7 +150,7 @@ def _make_draft_vllm_config(
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
             )
-        if draft_quant_config.get_name() == "quark":
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
             draft_quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
@@ -422,6 +422,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                quant_config=self.quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
 

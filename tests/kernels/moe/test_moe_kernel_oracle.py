@@ -512,7 +512,7 @@ def _oot_experts(weight_key) -> type[TritonExperts]:
             return key == weight_key
 
         @staticmethod
-        def convert_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
+        def prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, a13, a2):
             return w13, w2.transpose(1, 2), w13_scale, w2_scale * 2
 
     return OOTExperts
@@ -583,19 +583,11 @@ def test_fp8_oot_backend_resolves_weight_block_shape(oot_backends):
 @pytest.mark.usefixtures("default_vllm_config")
 def test_fp8_oot_backend_converts_weights(oot_backends):
     """The FP8 oracle applies the selected experts' conversion."""
-    backend, experts_cls = _select_fp8("foo")
+    _, experts_cls = _select_fp8("foo")
     w13, w2 = torch.empty(2, 16, 4), torch.empty(2, 4, 8)
     scale = torch.ones(2)
     new_w13, new_w2, new_w13_scale, new_w2_scale = convert_to_fp8_moe_kernel_format(
-        backend,
-        torch.nn.Module(),
-        w13,
-        w2,
-        scale,
-        scale,
-        None,
-        None,
-        experts_cls=experts_cls,
+        experts_cls, torch.nn.Module(), w13, w2, scale, scale, None, None
     )
     assert new_w13 is w13
     assert new_w2.shape == (2, 8, 4)
@@ -1038,3 +1030,42 @@ def test_hpc_clamp_rejected_during_backend_selection():
     )
     assert not supported
     assert reason is not None and "SwiGLU clamp" in reason
+
+
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
+def test_aiter_unquantized_clamp_requires_bf16(in_dtype):
+    """AITER drops (or rejects) the clamp for unquantized fp16, so selection
+    must exclude it there and leave bf16 to its other checks."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterUnquantizedExperts,
+    )
+
+    config = make_dummy_moe_config(
+        hidden_dim=128, intermediate_size=128, in_dtype=in_dtype
+    )
+    config.swiglu_limit = 10.0
+    supported, reason = AiterUnquantizedExperts.is_supported_config(
+        AiterUnquantizedExperts,
+        config,
+        None,
+        None,
+        AiterUnquantizedExperts.activation_format(),
+    )
+    clamp_rejected = not supported and "SwiGLU clamp" in (reason or "")
+    assert clamp_rejected == (in_dtype == torch.float16)
+
+
+def test_fp8_weights_without_prepare_hook_are_unchanged():
+    """`prepare_fp8_weights` is optional: experts without it keep the loaded
+    weights."""
+    assert not hasattr(TritonExperts, "prepare_fp8_weights")
+    weights = (
+        torch.empty(2, 16, 4),
+        torch.empty(2, 4, 8),
+        torch.ones(2),
+        torch.ones(2),
+    )
+    converted = convert_to_fp8_moe_kernel_format(
+        TritonExperts, torch.nn.Module(), *weights, None, None
+    )
+    assert all(a is b for a, b in zip(converted, weights, strict=True))

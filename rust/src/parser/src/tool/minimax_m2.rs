@@ -130,7 +130,7 @@ impl ToolParser for MinimaxM2ToolParser {
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
         let Some(format) =
-            output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)?
+            output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)?
         else {
             return Ok(None);
         };

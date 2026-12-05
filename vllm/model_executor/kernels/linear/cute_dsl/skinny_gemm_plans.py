@@ -474,6 +474,15 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         2: SkinnyGemmConfig(2, 128, 4, k_unroll=4),
         4: SkinnyGemmConfig(4, 32, 2, k_unroll=4, vector_width=4),
     },
+    # Qwen4MoE (H=2048) TP1 GDN in_proj_qkvz and QSA qkv_proj+indexer.
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=4, vector_width=8, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=8, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=4, static_k=2048),
+    },
 }
 
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[

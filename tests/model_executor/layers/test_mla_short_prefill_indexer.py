@@ -288,13 +288,17 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         num_decode_tokens=int(batch_kind == "mixed"),
     )
     mla_metadata.num_actual_tokens = num_tokens
+    indexer_slot = torch.ones(num_tokens, dtype=torch.long)
     runtime_mode = CUDAGraphMode.FULL if batch_kind == "full" else CUDAGraphMode.NONE
     monkeypatch.setattr(
         rocm,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata={MLA_LAYER: None if batch_kind == "dummy" else mla_metadata},
-            slot_mapping={MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long)},
+            slot_mapping={
+                MLA_LAYER: torch.zeros(num_tokens, dtype=torch.long),
+                INDEXER_LAYER: indexer_slot,
+            },
             cudagraph_runtime_mode=runtime_mode,
         ),
     )
@@ -344,7 +348,9 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         layer_name=MLA_LAYER,
         indexer=SimpleNamespace(
             k_norm=SimpleNamespace(weight=None, bias=None, eps=1e-6),
-            k_cache=SimpleNamespace(kv_cache=k_cache, uses_shuffled_layout=False),
+            k_cache=SimpleNamespace(
+                kv_cache=k_cache, uses_shuffled_layout=False, prefix=INDEXER_LAYER
+            ),
             softmax_scale=1.0,
             n_head=2,
             head_dim=4,
@@ -384,7 +390,12 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _run_indexer=call("run_indexer"),
         forward_impl=call("dense_mha"),
         _build_q_for_attn=call("build_q"),
-        impl=SimpleNamespace(forward_mqa=call("sparse_mqa", (None, None))),
+        hisparse_cache=None,
+        impl=SimpleNamespace(
+            forward_mqa=call("sparse_mqa", (None, None)),
+            prepare_for_batch=lambda attn_metadata: None,
+            record_logical_topk_ready=lambda: None,
+        ),
         _compute_uv_out=call("uv_out"),
     )
 
@@ -405,6 +416,9 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
     assert norm_rope["has_indexer"]
     assert norm_rope["index_k"] is index_k
     assert norm_rope["indexer_k_cache"] is (None if batch_kind == "dummy" else k_cache)
+    assert norm_rope["indexer_slot_mapping"] is (
+        None if batch_kind == "dummy" else indexer_slot
+    )
 
     assert observed["fused_q"]["has_indexer"] is not should_skip
     assert (observed["fused_q"]["index_q"] is None) is should_skip

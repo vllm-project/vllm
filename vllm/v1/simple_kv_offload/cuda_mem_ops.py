@@ -9,10 +9,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 # CUmemcpySrcAccessOrder values (CUDA driver API). STREAM(1): source read in
 # stream order, safe when the source may still be written. ANY(3): source may

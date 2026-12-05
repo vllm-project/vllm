@@ -73,6 +73,13 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
                 activation_key=quant_config._fp8_dynamic_input_key(input_quant),
             )
 
+        if quant_config._is_mxfp4(weight_quant) and input_quant is None:
+            from vllm.model_executor.layers.quantization.mxfp4 import (
+                PackedMxfp4MoEMethod,
+            )
+
+            return PackedMxfp4MoEMethod(layer.moe_config)
+
         if quant_config._is_mxfp4(weight_quant):
             from .compressed_tensors_moe_w4a4_mxfp4 import (
                 CompressedTensorsW4A4Mxfp4MoEMethod,

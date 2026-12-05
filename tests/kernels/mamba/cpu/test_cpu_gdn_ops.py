@@ -500,6 +500,62 @@ def test_chunk_gated_delta_rule_cpu(
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_chunk_gdn_checkpoints_match_prefix_state(state_dtype: torch.dtype) -> None:
+    # Only the second request has a checkpoint. Its cache slot is padded and
+    # is separate from the slots holding the two final states.
+    lengths = [17, 145]
+    q, k, v, a, b, A_log, dt_bias = gdn_inputs(sum(lengths), (2, 4), (64, 64))
+    g, beta = ref_gdn_gating(A_log, a, b, dt_bias)
+    inputs = (q, k, v, g.unsqueeze(0), beta.unsqueeze(0))
+    backing = torch.randn(4, 5, 64, 64, dtype=state_dtype)
+    state = backing[:, :4]
+    original = state.clone()
+    offsets = torch.tensor([0, 128], dtype=torch.int32)
+    slots = torch.tensor([0, 3], dtype=torch.int32)
+    starts = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
+    running = torch.tensor([1, 2], dtype=torch.int32)
+
+    def run(
+        tensors, pool, starts, running, checkpoint_offsets=None, checkpoint_slots=None
+    ):
+        q, k, v, g, beta = tensors
+        return ops.chunk_gated_delta_rule_cpu(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            pool,
+            True,
+            starts,
+            False,
+            True,
+            running,
+            checkpoint_offsets=checkpoint_offsets,
+            checkpoint_slots=checkpoint_slots,
+        )[0]
+
+    ref_final = original.clone()
+    ref_out = run(inputs, ref_final, starts, running)
+    prefix = [t[:, lengths[0] : lengths[0] + 128] for t in inputs]
+    ref_checkpoint = original[2:3].clone()
+    run(prefix, ref_checkpoint, starts.new_tensor([0, 128]), running.new_zeros(1))
+
+    out = run(
+        inputs,
+        state,
+        starts,
+        running,
+        checkpoint_offsets=offsets,
+        checkpoint_slots=slots,
+    )
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(state[:3], ref_final[:3], rtol=0, atol=0)
+    torch.testing.assert_close(state[3], ref_checkpoint[0], rtol=0, atol=0)
+
+
 # (total_tokens, split) pairs mimicking where chunked prefill breaks a sequence
 # across two scheduler steps: chunk-aligned and non-aligned splits.
 TWO_CALL_SPLITS = [

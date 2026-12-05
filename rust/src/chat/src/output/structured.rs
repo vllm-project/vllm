@@ -262,10 +262,12 @@ pub(crate) async fn structured_chat_event_stream(
         match event {
             AssistantEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
             } => {
                 y.yield_ok(ChatEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -645,6 +647,7 @@ mod tests {
         let events = stream::iter(vec![
             Ok(AssistantEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             }),
             Ok(AssistantEvent::TextDelta {

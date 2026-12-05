@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 use uuid::Uuid;
-use vllm_llm::{Error as LlmError, GenerateRequest};
+use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
 use vllm_proto as pb;
 
 /// Encode an already lowered token request for a remote generation RPC.
@@ -18,20 +18,11 @@ pub(crate) fn to_grpc_request(
         .reasoning_parser_kwargs
         .filter(|k| !k.chat_template_kwargs.is_empty())
         .map(|kwargs| {
-            let kwargs = kwargs.chat_template_kwargs;
-            if !kwargs.values().all(numbers_fit_protobuf_struct) {
-                return Err(LlmError::Unsupported {
-                    field: "chat_template_kwargs number outside protobuf Struct precision",
-                });
-            }
-            Ok(prost_types::Struct {
-                fields: kwargs
-                    .into_iter()
-                    .map(|(key, value)| (key, json_to_proto_value(&value)))
-                    .collect(),
-            })
-        })
-        .transpose()?;
+            pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                Value::Object(kwargs.chat_template_kwargs.into_iter().collect()).to_string(),
+            )
+        });
+    let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -46,9 +37,16 @@ pub(crate) fn to_grpc_request(
             seed: sampling_params.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: sampling_params.presence_penalty,
-            frequency_penalty: sampling_params.frequency_penalty,
+            presence_penalty: Some(sampling_params.presence_penalty),
+            frequency_penalty: Some(sampling_params.frequency_penalty),
             repetition_penalty: sampling_params.repetition_penalty,
+            repetition_detection: sampling_params.repetition_detection.map(|r| {
+                pb::RepetitionDetectionParams {
+                    max_pattern_size: r.max_pattern_size,
+                    min_pattern_size: r.min_pattern_size,
+                    min_count: r.min_count,
+                }
+            }),
             allowed_token_ids: sampling_params.allowed_token_ids.unwrap_or_default(),
             logit_bias: sampling_params.logit_bias.unwrap_or_default(),
             bad_words_token_ids: sampling_params
@@ -77,6 +75,10 @@ pub(crate) fn to_grpc_request(
             output_text: Some(false),
             output_token_ids: true,
             prompt_token_ids: true,
+            output_logprobs: sampling_params.logprobs.is_some() || logprob_token_ids.is_some(),
+            output_candidates: candidates_to_proto(sampling_params.logprobs, logprob_token_ids),
+            prompt_logprobs: sampling_params.prompt_logprobs.is_some(),
+            prompt_candidates: candidates_to_proto(sampling_params.prompt_logprobs, None),
             ..Default::default()
         }),
         priority: request.priority,
@@ -90,57 +92,147 @@ pub(crate) fn to_grpc_request(
         engine_reasoning_gate: (request.reasoning_ended.is_some() || kwargs.is_some()).then_some(
             pb::EngineReasoningGate {
                 reasoning_ended: request.reasoning_ended,
-                chat_template_kwargs: kwargs,
+                chat_template_kwargs_encoding: kwargs,
             },
         ),
         ..Default::default()
     })
 }
 
-fn numbers_fit_protobuf_struct(value: &Value) -> bool {
-    match value {
-        // Struct stores numbers as f64. Compare integer values in i128 so even
-        // a u64::MAX rounded up to 2^64 is detected.
-        Value::Number(n) => n.as_i128().is_none_or(|i| i as f64 as i128 == i),
-        Value::Array(items) => items.iter().all(numbers_fit_protobuf_struct),
-        Value::Object(fields) => fields.values().all(numbers_fit_protobuf_struct),
-        _ => true,
-    }
+/// Select the candidates to return besides the sampled or prompt token. Token
+/// IDs take precedence, as the worker derives their count.
+fn candidates_to_proto(
+    count: Option<i32>,
+    token_ids: Option<Vec<u32>>,
+) -> Option<pb::CandidateTokens> {
+    use pb::candidate_tokens::Select;
+
+    let select = match (token_ids, count) {
+        (Some(ids), _) => Select::TokenIds(pb::TokenIds { ids }),
+        (None, None | Some(0)) => return None,
+        (None, Some(-1)) => Select::All(true),
+        (None, Some(count)) => Select::TopN(count as u32),
+    };
+    Some(pb::CandidateTokens {
+        select: Some(select),
+    })
 }
 
-fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
-    use prost_types::value::Kind;
-    let kind = match v {
-        serde_json::Value::Null => Kind::NullValue(0),
-        serde_json::Value::Bool(b) => Kind::BoolValue(*b),
-        serde_json::Value::Number(n) => Kind::NumberValue(n.as_f64().unwrap_or(0.0)),
-        serde_json::Value::String(s) => Kind::StringValue(s.clone()),
-        serde_json::Value::Array(arr) => Kind::ListValue(prost_types::ListValue {
-            values: arr.iter().map(json_to_proto_value).collect(),
-        }),
-        serde_json::Value::Object(map) => Kind::StructValue(prost_types::Struct {
-            fields: map.iter().map(|(k, v)| (k.clone(), json_to_proto_value(v))).collect(),
-        }),
-    };
-    prost_types::Value { kind: Some(kind) }
+/// Rebuild logprobs from the parallel per-token arrays of a `PromptInfo` or
+/// `SequenceOutput`. `None` when the message carries no logprobs.
+pub(crate) fn logprobs_from_proto(
+    token_ids: &[u32],
+    logprobs: &[f32],
+    ranks: &[u32],
+    candidates: &[pb::CandidateTokenInfo],
+) -> Result<Option<Logprobs>, LlmError> {
+    if logprobs.is_empty() && ranks.is_empty() && candidates.is_empty() {
+        return Ok(None);
+    }
+    let len = token_ids.len();
+    if logprobs.len() != len
+        || ranks.len() != len
+        || !(candidates.is_empty() || candidates.len() == len)
+    {
+        return Err(LlmError::Remote {
+            message: "logprobs, ranks and candidate_tokens must align with token_ids".to_owned(),
+        });
+    }
+    let positions = (0..len)
+        .map(|index| {
+            let token = TokenLogprob {
+                token_id: token_ids[index],
+                logprob: logprobs[index],
+                rank: ranks[index],
+            };
+            let candidates = candidates.get(index).into_iter().flat_map(|info| &info.tokens);
+            PositionLogprobs {
+                entries: std::iter::once(token)
+                    .chain(candidates.map(|candidate| TokenLogprob {
+                        token_id: candidate.id,
+                        logprob: candidate.logprob,
+                        rank: candidate.rank,
+                    }))
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Some(Logprobs { positions }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::numbers_fit_protobuf_struct;
+    use std::collections::HashMap;
+
+    use serde_json::json;
+    use uuid::Uuid;
+    use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+    use vllm_proto::candidate_tokens::Select;
+
+    use super::*;
 
     #[test]
-    fn template_kwargs_require_exact_numbers_in_protobuf_struct() {
-        use serde_json::json;
-        assert!(numbers_fit_protobuf_struct(
-            &json!({"nested": [1.0, 0.25, 1u64 << 63]})
-        ));
-        for integer in [
-            json!(9_007_199_254_740_993u64),
-            json!(-9_007_199_254_740_993i64),
-            json!(u64::MAX),
+    fn logprob_counts_and_token_ids_select_candidates() {
+        for (count, token_ids, expected) in [
+            (None, None, None),
+            (Some(0), None, None),
+            (Some(5), None, Some(Select::TopN(5))),
+            (Some(-1), None, Some(Select::All(true))),
+            (
+                Some(2),
+                Some(vec![7, 9]),
+                Some(Select::TokenIds(pb::TokenIds { ids: vec![7, 9] })),
+            ),
         ] {
-            assert!(!numbers_fit_protobuf_struct(&json!({"nested": [integer]})));
+            let candidates = candidates_to_proto(count, token_ids);
+            assert_eq!(candidates.and_then(|c| c.select), expected);
         }
+    }
+
+    #[test]
+    fn logprobs_must_align_with_token_ids() {
+        let candidates = [pb::CandidateTokenInfo::default()];
+        assert!(logprobs_from_proto(&[1], &[], &[], &[]).unwrap().is_none());
+        assert!(logprobs_from_proto(&[1], &[-0.5], &[1], &[]).unwrap().is_some());
+        for (logprobs, ranks, candidates) in [
+            (&[-0.5][..], &[1][..], &candidates[..]),
+            (&[-0.5, -0.5], &[1], &[]),
+            (&[-0.5, -0.5], &[1, 1], &candidates),
+            (&[], &[], &candidates),
+        ] {
+            assert!(logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).is_err());
+        }
+    }
+
+    #[test]
+    fn template_kwargs_keep_exact_numbers() {
+        let kwargs = json!({"nested": [u64::MAX, -9_007_199_254_740_993i64, 1.0]});
+        let request = GenerateRequest {
+            request_id: String::new(),
+            prompt_token_ids: vec![1],
+            sampling_params: Default::default(),
+            mm_features: None,
+            arrival_time: None,
+            cache_salt: None,
+            trace_headers: None,
+            priority: 0,
+            data_parallel_rank: None,
+            session_id: None,
+            kv_hints: None,
+            reasoning_parser_kwargs: Some(ReasoningParserKwargs {
+                chat_template_kwargs: HashMap::from([("kwargs".to_string(), kwargs.clone())]),
+            }),
+            reasoning_ended: None,
+            lora_request: None,
+        };
+
+        let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+        let Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+            json,
+        )) = grpc.engine_reasoning_gate.unwrap().chat_template_kwargs_encoding
+        else {
+            panic!("expected chat_template_kwargs_json");
+        };
+        assert_eq!(json, json!({"kwargs": kwargs}).to_string());
     }
 }

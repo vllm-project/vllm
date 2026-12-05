@@ -431,6 +431,7 @@ async fn chat_streams_text_events() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs: None,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),
@@ -1404,6 +1405,7 @@ async fn chat_stream_and_collect_preserve_prompt_and_sample_logprobs() {
         ChatEvent::Start {
             prompt_token_ids,
             prompt_logprobs,
+            ..
         } => {
             assert_eq!(
                 prompt_token_ids.len(),

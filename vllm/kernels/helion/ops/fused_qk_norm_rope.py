@@ -7,7 +7,6 @@ from typing import Any
 import torch
 
 from vllm.kernels.helion.case_key import CaseKey
-from vllm.logger import init_logger
 from vllm.utils.import_utils import has_helion
 
 if not has_helion():
@@ -22,8 +21,6 @@ import helion.language as hl
 from vllm import ir
 from vllm.kernels.helion.register import register_kernel
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
-
-logger = init_logger(__name__)
 
 
 def _compute_cos_sin_cache(

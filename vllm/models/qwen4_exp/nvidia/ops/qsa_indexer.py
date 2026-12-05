@@ -38,7 +38,10 @@ def _qsa_mqa_paged_uniform_kernel(
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ) -> None:
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
     DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
@@ -65,6 +68,8 @@ def _qsa_mqa_paged_uniform_kernel(
     query_offset = n // NUM_HEADS_PADDED
     head = n % NUM_HEADS_PADDED
     valid_query = (query_offset < DECODE_QUERY_LEN) & (head < NUM_HEADS)
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     query = tl.load(
         q_ptr
         + (request * DECODE_QUERY_LEN + query_offset)[None, :] * stride_q_row
@@ -109,7 +114,14 @@ def _qsa_mqa_paged_uniform_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["num_rows", "query_offset"])
+@triton.jit(
+    do_not_specialize=["num_rows", "query_offset"],
+    do_not_specialize_on_alignment=[
+        "page_table_ptr",
+        "query_start_loc_ptr",
+        "visible_blocks_ptr",
+    ],
+)
 def _qsa_mqa_paged_prefill_kernel(
     q_ptr,
     k_cache_ptr,
@@ -221,61 +233,57 @@ def _qsa_mqa_paged_prefill_kernel(
 
 
 @triton.jit
-def _expand_qsa_indices_kernel(
-    block_indices_ptr,
-    query_positions_ptr,
-    visible_blocks_ptr,
-    output_ptr,
-    stride_blocks_row,
-    stride_blocks_column,
-    stride_output_row,
-    stride_output_column,
+def qsa_selection_count(
+    position, BLOCK_TOPK: tl.constexpr, COMPRESS_RATIO: tl.constexpr
+):
+    """Valid tokens of a row: its selected complete blocks plus the open group's
+    causal tail. `position` is the row's query position (-1 for padding)."""
+    seq_len = tl.maximum(position.to(tl.int32) + 1, 0)
+    complete_blocks = tl.minimum(seq_len // COMPRESS_RATIO, BLOCK_TOPK)
+    tail_count = seq_len % COMPRESS_RATIO
+    return complete_blocks * COMPRESS_RATIO + tail_count
+
+
+@triton.jit
+def qsa_selected_tokens(
+    block_ids_row_ptr,
+    position,
+    columns,
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
-    COLUMN_BLOCK: tl.constexpr,
-) -> None:
-    OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
-    row = tl.program_id(0)
-    columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
-    query_position = tl.load(query_positions_ptr + row)
-    visible_blocks = tl.load(visible_blocks_ptr + row)
-    complete_blocks = tl.minimum(visible_blocks, BLOCK_TOPK)
-    expanded_count = complete_blocks * COMPRESS_RATIO
-    tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
-    tail_count = (query_position + 1) - tail_start
+):
+    """Logical token of each selection column, -1 where none.
 
+    A row selects up to BLOCK_TOPK compressed blocks (block IDs, -1 padded,
+    valid entries first) plus the open group's causal tail. Column c is token
+    c % COMPRESS_RATIO of the (c // COMPRESS_RATIO)-th selected block; the tail
+    follows the last selected block. Width: BLOCK_TOPK * COMPRESS_RATIO +
+    COMPRESS_RATIO - 1.
+    """
+    seq_len = tl.maximum(position.to(tl.int32) + 1, 0)
+    visible = seq_len // COMPRESS_RATIO
+    expanded_count = tl.minimum(visible, BLOCK_TOPK) * COMPRESS_RATIO
+    tail_start = visible * COMPRESS_RATIO
+    tail_count = seq_len - tail_start
     is_expanded = columns < expanded_count
-    block_rank = columns // COMPRESS_RATIO
-    offset = columns % COMPRESS_RATIO
-    safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
     block = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_rank * stride_blocks_column,
+        block_ids_row_ptr + tl.minimum(columns // COMPRESS_RATIO, BLOCK_TOPK - 1),
         mask=is_expanded,
         other=-1,
     )
-    expanded = block * COMPRESS_RATIO + offset
     tail_offset = columns - expanded_count
-    is_tail = (
-        (columns >= expanded_count)
-        & (tail_offset < tail_count)
-        & (tail_offset < COMPRESS_RATIO - 1)
+    is_tail = (columns >= expanded_count) & (tail_offset < tail_count)
+    token = tl.where(
+        is_expanded,
+        block * COMPRESS_RATIO + columns % COMPRESS_RATIO,
+        tail_start + tail_offset,
     )
-    token = tl.where(is_expanded, expanded, tail_start + tail_offset)
-    valid = (columns < OUTPUT_WIDTH) & (is_expanded | is_tail) & (token >= 0)
-    tl.store(
-        output_ptr + row * stride_output_row + columns * stride_output_column,
-        tl.where(valid, token, -1),
-        mask=columns < OUTPUT_WIDTH,
-    )
-    # TRAILING COUNT COLUMN: the packed buffer is OUTPUT_WIDTH+1 wide; the
-    # last column holds this row's valid-entry count (expanded blocks plus
-    # causal tail). It is NOT a token index — the sparse attention kernel
-    # reads it as the row's tile-loop bound.
-    if tl.program_id(1) == 0:
-        tl.store(
-            output_ptr + row * stride_output_row + OUTPUT_WIDTH * stride_output_column,
-            expanded_count + tail_count,
-        )
+    return tl.where((is_expanded | is_tail) & (token >= 0), token, -1)
+
+
+def qsa_selection_width(block_topk: int, compress_ratio: int) -> int:
+    """Selection columns per row: the selected blocks' tokens plus the tail."""
+    return block_topk * compress_ratio + compress_ratio - 1
 
 
 def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
@@ -289,6 +297,13 @@ def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
     return 8
 
 
+def _use_decode_pdl(num_requests: int, columns: int, tiles_per_program: int) -> bool:
+    if not current_platform.is_arch_support_pdl():
+        return False
+    programs = num_requests * triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program)
+    return programs <= 8192
+
+
 def _qsa_decode_warmup_profiles(
     max_dql: int,
     max_num_reqs: int,
@@ -298,12 +313,13 @@ def _qsa_decode_warmup_profiles(
     profiles: list[tuple[int, int]] = []
     for dql in range(1, max_dql + 1):
         max_reqs = min(max_num_reqs, max_num_batched_tokens // dql)
-        requests_by_grouping: dict[int, int] = {}
+        requests_by_key: dict[tuple[int, bool], int] = {}
         for num_requests in range(1, max_reqs + 1):
             tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-            requests_by_grouping.setdefault(tiles_per_program, num_requests)
+            use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+            requests_by_key.setdefault((tiles_per_program, use_pdl), num_requests)
         profiles.extend(
-            (dql, num_requests) for num_requests in requests_by_grouping.values()
+            (dql, num_requests) for num_requests in requests_by_key.values()
         )
     return tuple(profiles)
 
@@ -349,6 +365,7 @@ def warmup_qsa_mqa_paged_decode(
             shape=(num_rows, columns),
         )
         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+        use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
         _qsa_mqa_paged_uniform_kernel.warmup(
             q_ptr,
             k_cache_ptr,
@@ -369,6 +386,7 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
+            launch_pdl=use_pdl,
             # tuned on GB300
             num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
             grid=(
@@ -439,40 +457,6 @@ def _prefill_logits(
         num_warps=num_warps,
     )
     return logits
-
-
-def expand_qsa_block_indices(
-    block_indices: torch.Tensor,
-    query_positions: torch.Tensor,
-    visible_blocks: torch.Tensor,
-    compress_ratio: int,
-    token_topk: int,
-    out: torch.Tensor,
-) -> None:
-    """Expand compressed blocks and compact the causal tail of the open group."""
-    assert token_topk % compress_ratio == 0
-    block_topk = token_topk // compress_ratio
-    output_width = token_topk + compress_ratio - 1
-    assert block_indices.shape == (query_positions.numel(), block_topk)
-    assert visible_blocks.shape == query_positions.shape
-    # +1: the packed buffer's trailing column holds each row's valid-entry
-    # count (never a token index); the index region below only writes
-    # columns [0, output_width).
-    assert out.shape == (block_indices.shape[0], output_width + 1)
-    column_block = 256
-    grid = (block_indices.shape[0], triton.cdiv(output_width, column_block))
-    _expand_qsa_indices_kernel[grid](
-        block_indices,
-        query_positions,
-        visible_blocks,
-        out,
-        *block_indices.stride(),
-        *out.stride(),
-        BLOCK_TOPK=block_topk,
-        COMPRESS_RATIO=compress_ratio,
-        COLUMN_BLOCK=column_block,
-        num_warps=4,
-    )
 
 
 def qsa_prefill_logits_width(
@@ -639,6 +623,9 @@ def qsa_select_paged_decode(
 ) -> None:
     """Score and select compressed blocks for a request-major decode batch.
 
+    When PDL is active, `visible_blocks` is read before `gdc_wait()`, so the
+    preceding kernel must not modify `visible_blocks`.
+
     Args:
         q: Query tensor shaped `[num_requests * decode_query_len, heads,
             head_dim]`.
@@ -664,6 +651,7 @@ def qsa_select_paged_decode(
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+    use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
     grid = (
         num_requests,
         triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
@@ -686,6 +674,7 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
+        launch_pdl=use_pdl,
         # tuned on GB300
         num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
     )
@@ -780,7 +769,9 @@ def qsa_select_paged_prefill(
 
 
 __all__ = [
-    "expand_qsa_block_indices",
+    "qsa_selected_tokens",
+    "qsa_selection_count",
+    "qsa_selection_width",
     "qsa_select_paged_decode",
     "qsa_select_paged_prefill",
     "warmup_qsa_mqa_paged_decode",
