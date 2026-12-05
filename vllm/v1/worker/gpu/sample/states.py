@@ -83,13 +83,16 @@ class SamplingStates:
         logits: torch.Tensor,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
+        src: torch.Tensor | None = None,
     ) -> None:
         temp_np = self.temperature.np[idx_mapping_np]
         if np.all((temp_np == 0.0) | (temp_np == 1.0)):
             # No request requires temperature. Skip the kernel launch.
+            if src is not None:
+                logits.copy_(src)
             return
 
-        apply_temperature(logits, expanded_idx_mapping, self.temperature.gpu)
+        apply_temperature(logits, expanded_idx_mapping, self.temperature.gpu, src)
 
     def apply_min_p(
         self,
