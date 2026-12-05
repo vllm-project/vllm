@@ -1431,6 +1431,114 @@ def test_online_requantized_moe_padding(
     torch.testing.assert_close(padded_w2, expected_w2, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("source_key", "params_dtype", "quantized"),
+    [
+        pytest.param(kNvfp4Static, torch.bfloat16, True, id="listed-format"),
+        pytest.param(kMxfp8Static, torch.bfloat16, False, id="other-format"),
+        pytest.param(None, torch.bfloat16, True, id="listed-unquantized-dtype"),
+        pytest.param(None, torch.float16, False, id="other-unquantized-dtype"),
+    ],
+)
+def test_requantize_from_selects_checkpoint_formats(
+    source_key, params_dtype: torch.dtype, quantized: bool, default_vllm_config
+) -> None:
+    """Only checkpoint layers in a listed format or dtype get the online target."""
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    base = (
+        UnquantizedLinearMethod()
+        if source_key is None
+        else Mock(requantization_source_key=Mock(return_value=source_key))
+    )
+    quant_config = Mock(packed_modules_mapping={})
+    quant_config.get_quant_method.return_value = base
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        quant_config_args(linear="fp8_per_tensor", requantize_from=["nvfp4", "bf16"])
+    )
+    layer = ColumnParallelLinear.__new__(ColumnParallelLinear)
+    layer.params_dtype = params_dtype
+
+    method = resolve_quant_method(quant_config, layer, "model.layers.0.mlp.down_proj")
+
+    if quantized:
+        assert isinstance(method, Fp8PerTensorOnlineLinearMethod)
+        expected_source = None if source_key is None else base
+        assert method.requantization_source is expected_source
+    else:
+        assert method is base
+
+
+@pytest.mark.parametrize(
+    ("layer_cls", "spec", "prefix"),
+    [
+        pytest.param(RoutedExperts, "moe", "model.layers.0.mlp.experts", id="moe"),
+        pytest.param(
+            ColumnParallelLinear, "linear", "model.layers.0.mlp.down_proj", id="linear"
+        ),
+    ],
+)
+def test_requantize_from_rebuilds_rejected_layer_outside_source_scope(
+    layer_cls, spec: str, prefix: str
+) -> None:
+    """A rejected checkpoint method is rebuilt as the layer's own method, not as
+    a dequantization-only source (which skips its kernel selection)."""
+    built_in_source_scope = []
+    built = []
+
+    def get_quant_method(layer, prefix):
+        built_in_source_scope.append(is_requantization_source())
+        built.append(Mock(requantization_source_key=Mock(return_value=kNvfp4Static)))
+        return built[-1]
+
+    quant_config = Mock(packed_modules_mapping={})
+    quant_config.get_quant_method.side_effect = get_quant_method
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        quant_config_args(**{spec: "fp8_per_tensor"}, requantize_from=["mxfp8"])
+    )
+    layer = layer_cls.__new__(layer_cls)
+
+    method = resolve_quant_method(quant_config, layer, prefix)
+
+    assert built_in_source_scope == [True, False]
+    assert method is built[-1]
+
+
+@pytest.mark.parametrize(
+    ("weight_key", "source_key"),
+    [
+        pytest.param(kMxfp8Static, kMxfp8Static, id="mxfp8"),
+        pytest.param(kNvfp4Static, kNvfp4Static, id="nvfp4"),
+        pytest.param(kFp8StaticTensorSym, kFp8StaticTensorSym, id="fp8"),
+    ],
+)
+def test_modelopt_linear_requantization_source_key(weight_key, source_key) -> None:
+    """ModelOpt linear layers report their checkpoint weight format."""
+    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
+    method.wkey = SimpleNamespace(key=weight_key)
+
+    assert method.requantization_source_key(Mock()) is source_key
+
+
+def test_dequantizing_methods_report_their_weight_key() -> None:
+    """A method that implements `dequantize_weight` reports its `weight_quant_key`
+    as its requantization source; one that cannot dequantize reports None."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
+        CompressedTensorsW8A8Fp8MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkW8A8Fp8MoEMethod,
+    )
+
+    for cls in (Fp8MoEMethod, CompressedTensorsW8A8Fp8MoEMethod, QuarkW8A8Fp8MoEMethod):
+        method = cls.__new__(cls)
+        method.weight_quant_key = kFp8StaticTensorSym  # type: ignore[attr-defined]
+        assert method.requantization_source_key(Mock()) is kFp8StaticTensorSym
+
+    method = UnquantizedLinearMethod()
+    method.weight_quant_key = kFp8StaticTensorSym  # type: ignore[attr-defined]
+    assert method.requantization_source_key(Mock()) is None
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda() or current_platform.is_rocm())
     or not is_quant_method_supported("fp8"),
