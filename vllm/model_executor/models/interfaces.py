@@ -1423,6 +1423,12 @@ class SupportsTranscription(Protocol):
     supports_diarized_transcription: ClassVar[bool] = False
     """Enables the `diarized_json` response format for the model."""
 
+    supports_previous_chunk_context: ClassVar[bool] = False
+    """Whether the model can consume the previous chunk's transcript through
+    ``SpeechToTextParams.previous_text`` when building its generation prompt.
+    Models that opt in must keep the injected context within their decoder
+    prompt budget."""
+
     supports_explicit_language_detection: ClassVar[bool] = False
     """
     Transcription models that require an explicit language detection step

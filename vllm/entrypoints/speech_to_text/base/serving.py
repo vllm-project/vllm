@@ -8,7 +8,7 @@ import zlib
 from collections.abc import AsyncGenerator, Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
-from typing import Final, Literal, TypeAlias, TypeVar, cast
+from typing import Any, Final, Literal, TypeAlias, TypeVar, cast
 
 import numpy as np
 from fastapi import Request
@@ -273,6 +273,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         audio_data: bytes,
         request_id: str,
         data_parallel_rank: int | None = None,
+        previous_text: str = "",
     ) -> tuple[list[EngineInput], float, list[float]]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
@@ -309,6 +310,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 stt_config=self.asr_config,
                 model_config=self.model_config,
                 task_type=self.task_type,
+                previous_text=previous_text,
             )
             prompt = self.model_cls.get_generation_prompt(stt_params)
 
@@ -324,6 +326,149 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
 
         return engine_inputs, duration, chunk_start_offsets
+
+    @staticmethod
+    def _truncate_previous_context(text: str, tokenizer: Any, max_tokens: int) -> str:
+        """Keep the tail of a transcript within the decoder prompt budget.
+
+        Whisper's decoder prompt is limited to 224 tokens; keeping the most
+        recent tokens preserves the words closest to the next chunk boundary.
+        """
+        if max_tokens <= 0 or not text:
+            return ""
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+        if len(token_ids) <= max_tokens:
+            return text
+        return tokenizer.decode(
+            token_ids[-max_tokens:], skip_special_tokens=True
+        ).strip()
+
+    def _uses_previous_chunk_context(self, request: SpeechToTextRequest) -> bool:
+        """Whether this request chains previous transcripts into prompts."""
+        return (
+            getattr(self.asr_config, "enable_previous_chunk_context", False)
+            and getattr(self.model_cls, "supports_previous_chunk_context", False)
+            and getattr(self.asr_config, "allow_audio_chunking", False)
+            and not getattr(request, "use_beam_search", False)
+        )
+
+    async def _chained_preprocess_and_generate(
+        self,
+        *,
+        audio_data: bytes,
+        request: SpeechToTextRequest,
+        request_id: str,
+        raw_request: Request,
+        lora_request: Any,
+        data_parallel_rank: int | None,
+        sampling_params: SamplingParams,
+    ) -> tuple[
+        list[EngineInput],
+        float,
+        list[float],
+        list[list[RequestOutput]],
+        list[str],
+    ]:
+        """Generate chunks serially with previous-transcript context.
+
+        Returns engine inputs, total duration, chunk offsets, the real
+        per-chunk RequestOutputs (so logprobs/timestamps survive for
+        verbose_json), and per-chunk engine request ids. The caller then
+        wraps each output list into a generator, keeping the rest of the
+        response-building path unchanged.
+        """
+        chunks, duration_s = await self._decode_and_chunk_speech_async(audio_data)
+        chunk_start_offsets: list[float] = [0.0]
+        for chunk in chunks[:-1]:
+            chunk_start_offsets.append(
+                chunk_start_offsets[-1] + chunk.shape[-1] / self.asr_config.sample_rate
+            )
+
+        if request.language is None and getattr(
+            self.model_cls, "supports_explicit_language_detection", False
+        ):
+            request.language = await self._detect_language(
+                chunks[0],
+                f"{request_id}-lang_detect",
+                data_parallel_rank=data_parallel_rank,
+            )
+
+        engine_inputs: list[EngineInput] = []
+        all_outputs: list[list[RequestOutput]] = []
+        engine_request_ids: list[str] = []
+        previous_text = ""
+
+        for idx, chunk in enumerate(chunks):
+            chunk_request_id = request_id if len(chunks) == 1 else f"{request_id}-{idx}"
+            stt_params = request.build_stt_params(
+                audio=chunk,
+                stt_config=self.asr_config,
+                model_config=self.model_config,
+                task_type=self.task_type,
+                previous_text=previous_text,
+            )
+            prompt = self.model_cls.get_generation_prompt(stt_params)
+            parsed_prompt: DictPrompt
+            if request.response_format == "verbose_json":
+                parsed_prompt = parse_enc_dec_prompt(prompt)
+                parsed_prompt = self._preprocess_verbose_prompt(parsed_prompt)
+            else:
+                parsed_prompt = parse_model_prompt(self.model_config, prompt)
+
+            engine_input = (await self.renderer.render_cmpl_async([parsed_prompt]))[0]
+            self._log_inputs(
+                chunk_request_id,
+                engine_input,
+                params=sampling_params,
+                lora_request=lora_request,
+            )
+            trace_headers = (
+                None
+                if raw_request is None
+                else await self._get_trace_headers(raw_request.headers)
+            )
+            generator = self.engine_client.generate(
+                engine_input,
+                sampling_params,
+                chunk_request_id,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                data_parallel_rank=data_parallel_rank,
+            )
+            engine_request_ids.append(chunk_request_id)
+            engine_inputs.append(engine_input)
+
+            chunk_outputs: list[RequestOutput] = []
+            try:
+                async for op in generator:
+                    chunk_outputs.append(op)
+            except asyncio.CancelledError:
+                await asyncio.gather(
+                    self.engine_client.abort(engine_request_ids),
+                    return_exceptions=True,
+                )
+                raise
+            all_outputs.append(chunk_outputs)
+            previous_text = self._truncate_previous_context(
+                "".join(op.outputs[0].text for op in chunk_outputs).strip(),
+                self.tokenizer,
+                self.asr_config.previous_context_max_tokens,
+            )
+
+        return (
+            engine_inputs,
+            duration_s,
+            chunk_start_offsets,
+            all_outputs,
+            engine_request_ids,
+        )
+
+    @staticmethod
+    async def _replay_outputs(
+        outputs: list[RequestOutput],
+    ) -> AsyncGenerator[RequestOutput, None]:
+        for op in outputs:
+            yield op
 
     def _preprocess_verbose_prompt(self, prompt: EncoderDecoderDictPrompt):
         dec_prompt = prompt["decoder_prompt"]
@@ -494,104 +639,143 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
-        (
-            engine_inputs,
-            duration_s,
-            chunk_start_offsets,
-        ) = await self._preprocess_speech_to_text(
-            request=request,
-            audio_data=audio_data,
-            request_id=request_id,
-            data_parallel_rank=data_parallel_rank,
-        )
+        use_previous_context = self._uses_previous_chunk_context(request)
 
-        # Schedule the request and get the result generator.
+        # Chained mode needs sampling params before the (serial) preprocess,
+        # because generation happens inside the loop. Beam search is excluded
+        # by _uses_previous_chunk_context.
         max_model_len = self.model_config.max_model_len
-        list_result_generator: list[AsyncGenerator[RequestOutput, None]] | None = None
-
-        input_len = (
-            SpeechToTextBaseServing._get_decoder_prompt_len(engine_inputs)
-            if request.use_beam_search
-            else 0
-        )
-
-        # Unlike most decoder-only models, whisper generation length is not
-        # constrained by the size of the input audio, which is mapped to a
-        # fixed-size log-mel-spectogram. Still, allow for fewer tokens to be
-        # generated by respecting the extra completion tokens arg.
-        # A checkpoint's default output limit is for a chunk, not a whole recording
         is_chunked = self.asr_config.max_audio_clip_s is not None
-        max_tokens = get_max_tokens(
-            max_model_len,
-            request.max_completion_tokens,
-            input_len,
-            self.default_sampling_params if is_chunked else {},
-        )
 
-        if request.use_beam_search:
-            sampling_params = request.to_beam_search_params(
+        if use_previous_context:
+            max_tokens = get_max_tokens(
+                max_model_len,
+                request.max_completion_tokens,
+                0,
+                self.default_sampling_params if is_chunked else {},
+            )
+            sampling_params = request.to_sampling_params(
                 max_tokens, self.default_sampling_params
             )
+            if request.response_format == "verbose_json":
+                sampling_params.logprobs = 1
+
+            (
+                engine_inputs,
+                duration_s,
+                chunk_start_offsets,
+                all_outputs,
+                engine_request_ids,
+            ) = await self._chained_preprocess_and_generate(
+                audio_data=audio_data,
+                request=request,
+                request_id=request_id,
+                raw_request=raw_request,
+                lora_request=lora_request,
+                data_parallel_rank=data_parallel_rank,
+                sampling_params=sampling_params,
+            )
+            list_result_generator: list[AsyncGenerator[RequestOutput, None]] = [
+                self._replay_outputs(outputs) for outputs in all_outputs
+            ]
         else:
-            sampling_params = request.to_sampling_params(
-                max_tokens,
-                self.default_sampling_params,
+            (
+                engine_inputs,
+                duration_s,
+                chunk_start_offsets,
+            ) = await self._preprocess_speech_to_text(
+                request=request,
+                audio_data=audio_data,
+                request_id=request_id,
+                data_parallel_rank=data_parallel_rank,
             )
 
-        if request.response_format == "verbose_json":
-            sampling_params.logprobs = 1
+            # Schedule the request and get the result generator.
+            input_len = (
+                SpeechToTextBaseServing._get_decoder_prompt_len(engine_inputs)
+                if request.use_beam_search
+                else 0
+            )
 
-        engine_request_ids = [
-            request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
-            for idx in range(len(engine_inputs))
-        ]
-        list_result_generator = []
-        try:
-            for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
-                self._log_inputs(
-                    request_id_item,
-                    engine_input,
-                    params=sampling_params,
-                    lora_request=lora_request,
+            # Unlike most decoder-only models, whisper generation length is not
+            # constrained by the size of the input audio, which is mapped to a
+            # fixed-size log-mel-spectogram. Still, allow for fewer tokens to be
+            # generated by respecting the extra completion tokens arg.
+            # A checkpoint's default output limit is for a chunk, not a whole recording
+            max_tokens = get_max_tokens(
+                max_model_len,
+                request.max_completion_tokens,
+                input_len,
+                self.default_sampling_params if is_chunked else {},
+            )
+
+            if request.use_beam_search:
+                sampling_params = request.to_beam_search_params(
+                    max_tokens, self.default_sampling_params
+                )
+            else:
+                sampling_params = request.to_sampling_params(
+                    max_tokens,
+                    self.default_sampling_params,
                 )
 
-                trace_headers = (
-                    None
-                    if raw_request is None
-                    else await self._get_trace_headers(raw_request.headers)
-                )
+            if request.response_format == "verbose_json":
+                sampling_params.logprobs = 1
 
-                if isinstance(sampling_params, BeamSearchParams):
-                    generator = self.beam_search(
-                        prompt=engine_input,
-                        params=sampling_params,
-                        request_id=request_id_item,
-                        lora_request=lora_request,
-                        trace_headers=trace_headers,
-                        data_parallel_rank=data_parallel_rank,
-                    )
-                else:
-                    generator = self.engine_client.generate(
-                        engine_input,
-                        sampling_params,
+            engine_request_ids = [
+                request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
+                for idx in range(len(engine_inputs))
+            ]
+            list_result_generator = []
+            try:
+                for request_id_item, engine_input in zip(
+                    engine_request_ids, engine_inputs
+                ):
+                    self._log_inputs(
                         request_id_item,
+                        engine_input,
+                        params=sampling_params,
                         lora_request=lora_request,
-                        trace_headers=trace_headers,
-                        data_parallel_rank=data_parallel_rank,
                     )
 
-                list_result_generator.append(generator)
-        except asyncio.CancelledError:
-            logger.info(
-                "Request %s cancelled; aborting %d transcription engine request(s).",
-                request_id,
-                len(engine_request_ids),
-            )
-            await asyncio.gather(
-                self.engine_client.abort(engine_request_ids),
-                return_exceptions=True,
-            )
-            raise
+                    trace_headers = (
+                        None
+                        if raw_request is None
+                        else await self._get_trace_headers(raw_request.headers)
+                    )
+
+                    if isinstance(sampling_params, BeamSearchParams):
+                        generator = self.beam_search(
+                            prompt=engine_input,
+                            params=sampling_params,
+                            request_id=request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+                    else:
+                        generator = self.engine_client.generate(
+                            engine_input,
+                            sampling_params,
+                            request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+
+                    list_result_generator.append(generator)
+            except asyncio.CancelledError:
+                logger.info(
+                    "Request %s cancelled; aborting %d transcription engine "
+                    "request(s).",
+                    request_id,
+                    len(engine_request_ids),
+                )
+                await asyncio.gather(
+                    self.engine_client.abort(engine_request_ids),
+                    return_exceptions=True,
+                )
+                raise
 
         separator = asr_inter_chunk_separator(
             request.language, self.model_cls.no_space_languages
