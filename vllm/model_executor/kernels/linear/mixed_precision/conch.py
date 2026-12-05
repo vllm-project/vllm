@@ -6,7 +6,7 @@ from typing import Final, cast
 
 import torch
 
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.scalar_type import scalar_types
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
@@ -128,13 +128,13 @@ class ConchLinearKernel(MPLinearKernel):
             )
 
         def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
             x.data = x.data.contiguous()
             return x
 
         def transform_w_s(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
             x.data = x.data.contiguous()
             return x
@@ -143,7 +143,7 @@ class ConchLinearKernel(MPLinearKernel):
             # Zero points are stored PACKED as [N//pack_factor, K//G]
             # The Conch kernel expects UNPACKED zeros: [K//G, N]
             # We need to unpack and reorder
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             packed = x.data  # shape: [N//pack_factor, K//G], dtype: int32
 
             # Determine packing based on weight bit width

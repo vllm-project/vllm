@@ -13,7 +13,7 @@ from vllm.model_executor.layers.quantization.utils.machete_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.platforms import current_platform
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
@@ -65,7 +65,7 @@ class MacheteLinearKernel(MPLinearKernel):
         c = self.config
 
         def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
             x.data = ops.machete_prepack_B(
                 x.data.t().contiguous().t(),
@@ -76,13 +76,13 @@ class MacheteLinearKernel(MPLinearKernel):
             return x
 
         def transform_w_s(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
             x.data = x.data.contiguous()
             return x
 
         def transform_w_zp(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=1)
             x_unpacked = unpack_quantized_values_into_int32(
                 x.data, c.weight_type, packed_dim=1

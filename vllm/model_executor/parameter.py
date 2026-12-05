@@ -3,7 +3,7 @@
 
 from collections.abc import Callable, Hashable
 from fractions import Fraction
-from typing import Any
+from typing import Any, TypeVar
 from weakref import WeakValueDictionary
 
 import torch
@@ -519,9 +519,12 @@ class SharedWeightParameter(BasevLLMParameter):
         )
 
 
+_ParameterT = TypeVar("_ParameterT", bound=Parameter)
+
+
 def permute_param_layout_(
-    param: BasevLLMParameter, input_dim: int, output_dim: int, **kwargs
-) -> BasevLLMParameter:
+    param: _ParameterT, input_dim: int, output_dim: int, **kwargs
+) -> _ParameterT:
     """Permute a parameter's layout to the specified input and output dimensions,
     useful for forcing the parameter into a known layout, for example, if I need
     a packed (quantized) weight matrix to be in the layout
@@ -565,12 +568,17 @@ def permute_param_layout_(
         ), "permute_param_layout_ currently doesn't support repacking"
 
     param.data = param.data.permute(*perm)
-    if hasattr(param, "_input_dim"):
-        param._input_dim = input_dim
-    if hasattr(param, "_output_dim"):
-        param._output_dim = output_dim
-    if "packed_dim" in kwargs and hasattr(param, "_packed_dim"):
-        param._packed_dim = kwargs["packed_dim"]
+    for attr, val in (
+        ("input_dim", input_dim),
+        ("output_dim", output_dim),
+        *((("packed_dim", kwargs["packed_dim"]),) if "packed_dim" in kwargs else ()),
+    ):
+        if hasattr(param, f"_{attr}"):
+            setattr(param, f"_{attr}", val)
+        elif hasattr(param, attr) and not isinstance(
+            getattr(type(param), attr, None), property
+        ):
+            setattr(param, attr, val)
 
     return param
 

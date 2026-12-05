@@ -8,7 +8,7 @@ from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     pack_quantized_values_into_int32,
 )
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -111,14 +111,14 @@ class ExllamaLinearKernel(MPLinearKernel):
             replace_parameter(layer, self.w_zp_name, zeros)
 
         def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
             x_cont = x.data.contiguous()
             ops.gptq_shuffle(x_cont, c.weight_type.size_bits)
             return x_cont
 
         def transform_w_s(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
             x.data = x.data.contiguous()
             return x.to(dtype=c.act_type)

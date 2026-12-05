@@ -19,7 +19,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     query_marlin_supported_quant_types,
     unpack_cols,
 )
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -90,7 +90,7 @@ class MarlinLinearKernel(MPLinearKernel):
             self.w_zp_name = "w_zp"
 
         def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
             x.data = ops.gptq_marlin_repack(
                 marlin_pad_qweight(
@@ -103,7 +103,7 @@ class MarlinLinearKernel(MPLinearKernel):
             return x
 
         def transform_w_s(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
             x.data = marlin_permute_scales(
                 marlin_pad_scales(

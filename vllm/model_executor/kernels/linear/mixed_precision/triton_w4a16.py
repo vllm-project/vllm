@@ -22,7 +22,7 @@ Checkpoint layout from compressed_tensors_wNa16 create_weights:
 import torch
 
 from vllm.model_executor.layers.quantization.utils import replace_parameter
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.triton_utils import tl, triton
@@ -419,7 +419,7 @@ class TritonW4A16LinearKernel(MPLinearKernel):
         #
         # Simple approach: unpack → transpose the full [N, K] → repack as [K, N//8].
         # This is done CPU-side at load time (one-time cost).
-        def repack_w_q(x: BasevLLMParameter) -> BasevLLMParameter:
+        def repack_w_q(x: torch.nn.Parameter) -> torch.nn.Parameter:
             bits = self.config.weight_type.size_bits
             pack = 32 // bits
             mask = (1 << bits) - 1
@@ -444,7 +444,7 @@ class TritonW4A16LinearKernel(MPLinearKernel):
             x.data = w_repacked.contiguous()
             return x
 
-        def repack_w_s(x: BasevLLMParameter) -> BasevLLMParameter:
+        def repack_w_s(x: torch.nn.Parameter) -> torch.nn.Parameter:
             # x.data is [N, K//G] fp16, bring to [K//G, N]
             permute_param_layout_(x, input_dim=1, output_dim=0)
             x.data = x.data.t().contiguous()
