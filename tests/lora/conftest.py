@@ -262,6 +262,14 @@ def qwen3_guard_new_zealand_lora_files():
 
 
 @pytest.fixture(scope="session")
+def roberta_finance_lora_files():
+    return hf_api().snapshot_download(
+        repo_id="subin/twitter-roberta-finance-head-lora",
+        allow_patterns=["adapter_config.json", "adapter_model.safetensors"],
+    )
+
+
+@pytest.fixture(scope="session")
 def skywork_qwen3_reward_lora_files():
     return hf_api().snapshot_download(
         repo_id="vllm/skywork-qwen3-0.6b-reward-lora",

@@ -19,6 +19,7 @@ from vllm.lora.layers import (
     FusedMoEWithLoRA,
     LoRAMapping,
     LoRAMappingType,
+    ReplicatedLinearWithLoRA,
     TokenClassificationHeadWithLoRA,
 )
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
@@ -497,6 +498,16 @@ class LoRAModelManager:
                     getattr(module, "embedding_modules", None) or ()
                 )
 
+        # Linears in the classifier, such as RoBERTa's classifier.dense, see
+        # one row per request.
+        classifier = (
+            self.model.pooler.get_classifier()
+            if self._pooling_task == "classify"
+            else None
+        )
+        request_level_ids = (
+            {id(m) for m in classifier.modules()} if classifier is not None else set()
+        )
         named_modules = list(self.model.named_modules(remove_duplicate=False))
         runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
         # MoERunner aliases block modules. Visit them last so that the block path,
@@ -589,6 +600,10 @@ class LoRAModelManager:
                     packed_moduled_lst,
                     self.model.config,
                 )
+                if id(module) in request_level_ids and isinstance(
+                    new_module, ReplicatedLinearWithLoRA
+                ):
+                    new_module.request_level = True
             new_module = replace_submodule(self.model, module_name, new_module)
 
             if is_classifier_head and isinstance(

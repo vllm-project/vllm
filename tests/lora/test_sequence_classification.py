@@ -14,21 +14,25 @@ from vllm.lora.request import LoRARequest
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 NATIVE_MODEL_NAME = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
 BERT_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L6-v2"
+ROBERTA_MODEL_NAME = "cardiffnlp/twitter-roberta-base-sentiment-latest"
 PROMPTS = {
     "star_trek": "Does warp drive appear in Star Trek?",
     "new_zealand": "Wellington is the capital of New Zealand.",
+    "finance": "$AAPL beats earnings estimates and raises full-year guidance.",
 }
 EXPECTED_OUT = {
     "star_trek": [13.6640625, -13.6640625],
     "new_zealand": [-4.80078125, 8.6171875],
     "native": [-1.52734375],
+    "finance": [-2.8126, 0.3474, 2.6300],
+    "finance_lora": [-2.2724, -1.2302, 3.6017],
 }
 
 
 def _classify_logits(
     llm: LLM,
     prompts: list[str],
-    requests: LoRARequest | list[LoRARequest],
+    requests: LoRARequest | list[LoRARequest | None],
 ) -> torch.Tensor:
     params = [PoolingParams(task="classify", use_activation=False) for _ in prompts]
     outputs = llm.classify(
@@ -148,6 +152,39 @@ def test_lora_on_unsupported_module_is_rejected(vllm_runner, tmp_path) -> None:
             LoRARequest("encoder", 2, encoder_adapter)
         )
         assert set(runner.llm.llm_engine.list_loras()) == {2}
+
+
+def test_lora_on_multi_layer_head(
+    vllm_runner,
+    roberta_finance_lora_files: str,
+) -> None:
+    # RoBERTa's head is classifier.dense, tanh, classifier.out_proj, and the
+    # adapter has LoRA on both linears.
+    prompt = PROMPTS["finance"]
+    with vllm_runner(
+        ROBERTA_MODEL_NAME,
+        runner="pooling",
+        dtype="float16",
+        enable_lora=True,
+        max_lora_rank=8,
+        enforce_eager=True,
+        max_model_len=512,
+        gpu_memory_utilization=0.3,
+        enable_chunked_prefill=None,
+    ) as runner:
+        lora = LoRARequest("finance", 1, roberta_finance_lora_files)
+        actual = _classify_logits(
+            runner.llm, [prompt, prompt, prompt], [lora, None, lora]
+        )
+
+    expected_lora = EXPECTED_OUT["finance_lora"]
+    expected_base = EXPECTED_OUT["finance"]
+    torch.testing.assert_close(
+        actual,
+        torch.tensor([expected_lora, expected_base, expected_lora]),
+        atol=2e-2,
+        rtol=2e-2,
+    )
 
 
 def _test_batched_loras(

@@ -9,6 +9,7 @@ from torch import nn
 from transformers import RobertaConfig
 
 from vllm.config import ModelConfig, PoolerConfig, VllmConfig
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.pooler import (
     BgeM3Pooler,
     BOSEOSFilter,
@@ -96,13 +97,24 @@ class RobertaEmbedding(nn.Module):
 class RobertaClassificationHead(nn.Module):
     """Head for sentence-level classification tasks."""
 
-    def __init__(self, model_config: "ModelConfig"):
+    def __init__(self, model_config: "ModelConfig", prefix: str = ""):
         super().__init__()
         config = model_config.hf_config
         head_dtype = model_config.head_dtype
-        self.dense = nn.Linear(config.hidden_size, config.hidden_size, dtype=head_dtype)
-        self.out_proj = nn.Linear(
-            config.hidden_size, config.num_labels, dtype=head_dtype
+        # ReplicatedLinear so that LoRA adapters can target the head.
+        self.dense = ReplicatedLinear(
+            config.hidden_size,
+            config.hidden_size,
+            params_dtype=head_dtype,
+            return_bias=False,
+            prefix=maybe_prefix(prefix, "dense"),
+        )
+        self.out_proj = ReplicatedLinear(
+            config.hidden_size,
+            config.num_labels,
+            params_dtype=head_dtype,
+            return_bias=False,
+            prefix=maybe_prefix(prefix, "out_proj"),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -309,7 +321,9 @@ class RobertaForSequenceClassification(nn.Module, SupportsCrossEncoding, Support
             prefix=maybe_prefix(prefix, "bert"),
             embedding_class=self.embedding_class,
         )
-        self.classifier = RobertaClassificationHead(vllm_config.model_config)
+        self.classifier = RobertaClassificationHead(
+            vllm_config.model_config, prefix=maybe_prefix(prefix, "classifier")
+        )
 
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
