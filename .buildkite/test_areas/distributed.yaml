@@ -678,6 +678,8 @@ steps:
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/v1/distributed/test_dbo.py
+    # nccl.m2n uses ncclDevCommCreate, which requires NVLink/SM90+.
+    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
   mirror:
     amd:
       automatic_shard: true
@@ -751,7 +753,6 @@ steps:
     - export NCCL_CUMEM_HOST_ENABLE=0
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
-    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
   mirror:
     amd:
       automatic_shard: true

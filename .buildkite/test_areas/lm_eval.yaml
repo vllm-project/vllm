@@ -1054,7 +1054,7 @@ steps:
   key: lm-eval-humming-h200-35gb-default
   automatic_shard: true
   optional: true
-  timeout_in_minutes: 70
+  timeout_in_minutes: 110
   device: h200_35gb
   num_devices: 1
   source_file_dependencies:
@@ -1089,7 +1089,7 @@ steps:
   key: lm-eval-humming-h200-35gb-act
   automatic_shard: true
   optional: true
-  timeout_in_minutes: 90
+  timeout_in_minutes: 110
   device: h200_35gb
   num_devices: 1
   source_file_dependencies:

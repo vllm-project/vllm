@@ -983,30 +983,7 @@ steps:
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
 
-# Small-model SM90 batch-invariance suites (<=8 GiB) run on 35GB H200 MIG;
-# DeepSeek-V2-Lite BF16 & Qwen3-30B-A3B FP8 (~30 GiB weights at util=0.5) stay on H100.
-# No AMD mirror: amd-batch-invariance-h100 and amd-batch-invariance-b200 already cover these suites on ROCm (vision_fa3 is CUDA-only).
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Batch Invariance"
-  key: batch-invariance-h200-35gb
-  automatic_shard: true
-  timeout_in_minutes: 60
-  device: h200_35gb
-  optional: true
-  source_file_dependencies:
-    - vllm/v1/attention
-    - vllm/model_executor/layers
-    - vllm/lora/ops/triton_ops
-    - vllm/model_executor/kernels/linear
-    - vllm/model_executor/determinism
-    - tests/v1/determinism/
-  working_dir: "/vllm-workspace/"
-  commands:
-    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - pytest -v -s tests/v1/determinism/test_batch_invariance.py
-    - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
-    - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
-
-- label: ":nvidia: (H100) [Nightly] Batch Invariance (Large Models)"
+- label: ":nvidia: (H100) [Nightly] Batch Invariance"
   key: batch-invariance-h100
   automatic_shard: true
   timeout_in_minutes: 60
@@ -1022,6 +999,9 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - pytest -v -s tests/v1/determinism/test_batch_invariance.py
+    - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
   mirror:
@@ -1190,7 +1170,10 @@ steps:
   - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
-    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py
+    # Partition by backend so automatic sharding splits the 12 cases (~45m total) into 3 shards.
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASH_ATTN
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASHINFER
+    - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k "not FLASH_ATTN and not FLASHINFER"
   mirror:
     amd:
       automatic_shard: true
