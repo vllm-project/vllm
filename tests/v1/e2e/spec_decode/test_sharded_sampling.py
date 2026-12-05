@@ -9,6 +9,8 @@ each request a different number of logits rows, so the shard plan's
 per-request arithmetic and the rejection sampler are both exercised.
 """
 
+import json
+
 import pytest
 import torch
 
@@ -16,7 +18,12 @@ from tests.utils import wait_for_memory_to_settle
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
-from .utils import _skip_if_insufficient_gpus_for_tp, get_test_prompts, greedy_sampling
+from .utils import (
+    _skip_if_insufficient_gpus_for_tp,
+    get_spec_decode_metric_value,
+    get_test_prompts,
+    greedy_sampling,
+)
 
 # Even with in-process scheduling, near-tie tokens still flip on up to 3 of 20
 # prompts in CI, greedy and seeded. A sharding bug diverges wholesale instead.
@@ -180,3 +187,79 @@ def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
                 f"{name}: {len(divergent)}/{len(ref_outputs)} prompts diverged "
                 f"at {divergent}, beyond near-tie noise"
             )
+
+
+@pytest.mark.parametrize("num_prompts", [3, 9])
+def test_inkling2_dspark_sharded_sampling_equivalence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, num_prompts: int
+):
+    """Inkling2 (random weights), whose DSpark draft runs its own recurrent
+    Markov head, drafts and samples the same with the sequential sampling and
+    the draft logits cache batch-sharded. Probabilistic drafting, because
+    random-weight greedy drafts are never accepted. 3 requests stay below two
+    per rank, where the sharded loop falls back to the replicated one."""
+    from tests.models.inkling2.test_model import TINY_CONFIG
+
+    tp_size = 2
+    _skip_if_insufficient_gpus_for_tp(tp_size)
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    # Odd counts, so one rank drafts a padding slot.
+    prompts = [
+        {"prompt_token_ids": list(range(2 + 50 * i, 9 + 50 * i + 3 * i))}
+        for i in range(num_prompts)
+    ]
+    sampling_params = SamplingParams(
+        temperature=1.0,
+        seed=33,
+        max_tokens=32,
+        ignore_eos=True,
+        detokenize=False,
+    )
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        m.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+        def run(disable_sharding: bool):
+            llm = LLM(
+                model=str(tmp_path),
+                load_format="dummy",
+                skip_tokenizer_init=True,
+                tokenizer_mode="hf",
+                limit_mm_per_prompt={"image": 0},
+                tensor_parallel_size=tp_size,
+                enable_batch_sharded_sampling=not disable_sharding,
+                speculative_config={
+                    "method": "dspark",
+                    "num_speculative_tokens": 7,
+                    "draft_sample_method": "probabilistic",
+                },
+                max_model_len=2048,
+                max_num_seqs=len(prompts),
+                gpu_memory_utilization=0.3,
+                disable_log_stats=False,
+            )
+            try:
+                for state in llm.llm_engine.collective_rpc(_dspark_sharding_state):
+                    # (draft logits cache sharded, sequential loop sharded)
+                    assert state == (not disable_sharding, not disable_sharding)
+                outputs = llm.generate(prompts, sampling_params)
+                metrics = llm.get_metrics()
+                counts = [
+                    get_spec_decode_metric_value(metrics, f"vllm:spec_decode_{name}")
+                    for name in ("num_draft_tokens", "num_accepted_tokens")
+                ]
+                return [list(o.outputs[0].token_ids) for o in outputs], counts
+            finally:
+                llm.llm_engine.engine_core.shutdown()
+                del llm
+                torch.accelerator.empty_cache()
+                cleanup_dist_env_and_memory()
+                wait_for_memory_to_settle()
+
+        ref_tokens, ref_counts = run(disable_sharding=True)
+        shard_tokens, shard_counts = run(disable_sharding=False)
+
+    assert ref_counts[1] > 0, "no draft token was accepted"
+    assert shard_tokens == ref_tokens
+    assert shard_counts == ref_counts
