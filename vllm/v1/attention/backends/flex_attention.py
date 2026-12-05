@@ -30,6 +30,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
+    canonicalize_singleton_dim_strides,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -1361,6 +1362,9 @@ class FlexAttentionImpl(AttentionImpl):
             else:
                 attn_metadata.block_mask = attn_metadata.build_block_mask()
 
+        # A layer may pass the query as a strided view (e.g. a slice of a
+        # fused qkv output). Dynamo guards on strides, so normalize it.
+        query = canonicalize_singleton_dim_strides(query.contiguous())
         if self.attn_type == AttentionType.ENCODER_ONLY:
             query, key_tensor, value_tensor = map(
                 lambda x: self.view_as_4d(x).permute(0, 2, 1, 3),
