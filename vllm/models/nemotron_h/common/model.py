@@ -94,6 +94,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.worker.gpu.spec_decode.solospec.interface import SoloSpecDraft
 
 
@@ -102,6 +103,23 @@ def _uses_solospec(vllm_config: VllmConfig) -> bool:
     mixers and attention layers are then built for the draft pass too."""
     speculative_config = vllm_config.speculative_config
     return speculative_config is not None and speculative_config.method == "solospec"
+
+
+def _uses_tree_verification(vllm_config: VllmConfig | None = None) -> bool:
+    """Whether the speculator proposes draft trees (LiteTree, declared by
+    the draft checkpoint): the Mamba mixers and the attention backend are then
+    the subclasses that also verify the rows of a decode step as a draft
+    tree. Asked of `vllm_config`, or of the current config when none is
+    given."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config()
+    speculative_config = vllm_config.speculative_config
+    # The flag is a bool of the speculator's config class. `is True` keeps a
+    # config that is not a real one (the mock of a test) on the stock classes.
+    return (
+        speculative_config is not None
+        and speculative_config.speculator_config.proposes_draft_trees is True
+    )
 
 
 class NemotronHMLP(nn.Module):
@@ -407,6 +425,10 @@ class NemotronHMambaDecoderLayer(nn.Module):
             from .solospec_mamba import SoloSpecMambaMixer2
 
             mixer_cls = SoloSpecMambaMixer2
+        elif _uses_tree_verification():
+            from ..nvidia.tree_mamba import TreeMambaMixer2
+
+            mixer_cls = TreeMambaMixer2
         self.mixer = mixer_cls(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
@@ -497,11 +519,15 @@ class NemotronHAttention(nn.Module):
         # Get per-layer sliding window from config (for heterogeneous models)
         sliding_window = getattr(config, "sliding_window", None)
 
-        attn_backend = None
+        attn_backend: type[AttentionBackend] | None = None
         if _uses_solospec(get_current_vllm_config()):
             from ..nvidia.solospec_attention import SoloSpecFlashInferBackend
 
             attn_backend = SoloSpecFlashInferBackend
+        elif _uses_tree_verification():
+            from ..nvidia.tree_attention import TreeVerifyFlashInferBackend
+
+            attn_backend = TreeVerifyFlashInferBackend
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -853,9 +879,10 @@ class NemotronHForCausalLM(
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
 
     @staticmethod
-    def _solospec_model_state_cls() -> type:
-        """The model state that hosts the SoloSpec carry. It is this model's
-        `get_model_state_cls` only with SoloSpec (see `__init__`)."""
+    def _model_state_cls() -> type:
+        """The model state that hosts the speculator add-ons (the SoloSpec
+        carry, tree verification). It is this model's `get_model_state_cls`
+        only when one of them is on (see `__init__`)."""
         from .model_state import NemotronHModelState
 
         return NemotronHModelState
@@ -878,12 +905,14 @@ class NemotronHForCausalLM(
         self.quant_config = vllm_config.quant_config
 
         super().__init__()
+        if _uses_solospec(vllm_config) or _uses_tree_verification(vllm_config):
+            # Only then does the model pick its model state: without the hook,
+            # every model runner (the CPU one too) picks its own Mamba-hybrid
+            # model state, and the CPU model runner refuses a model that has
+            # `get_model_state_cls`.
+            self.get_model_state_cls = self._model_state_cls
         self.config = config
         self.scheduler_config = scheduler_config
-        if _uses_solospec(vllm_config):
-            # Only with SoloSpec: without the hook, every model runner (the
-            # CPU one too) picks its own Mamba-hybrid model state.
-            self.get_model_state_cls = self._solospec_model_state_cls
         self.model = NemotronHModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )

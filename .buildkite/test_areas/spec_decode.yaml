@@ -17,14 +17,15 @@ steps:
     - vllm/models/hy_v4/nvidia/dfly.py
     - vllm/models/hy_v4/nvidia/dfly_speculator.py
     - vllm/models/hy_v4/common/
-    - vllm/models/qwen4_exp/
     - vllm/models/nemotron_h/
+    - vllm/models/qwen4_exp/
     - vllm/platforms/
     - vllm/sampling_params.py
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
     - tests/v1/spec_decode
+    - tests/models/nemotron_h/utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn

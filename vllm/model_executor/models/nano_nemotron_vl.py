@@ -1005,6 +1005,7 @@ class NemotronH_Nano_VL_V2(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
         # The language model's own model state, which hosts speculator add-ons
+        # (the SoloSpec carry, tree verification): it keeps it under this wrapper.
         if hasattr(self.language_model, "get_model_state_cls"):
             self.get_model_state_cls = self.language_model.get_model_state_cls
         llm_dtype = self.language_model.config.dtype
