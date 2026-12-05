@@ -3,6 +3,7 @@
 """Integration tests for shutdown behavior, timeout, and signal handling."""
 
 import asyncio
+import os
 import signal
 import subprocess
 import sys
@@ -14,9 +15,12 @@ import httpx
 import openai
 import psutil
 import pytest
+from fastapi import Request
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
+from vllm.entrypoints.serve.instrumentator.health import health
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -253,6 +257,63 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
 
     return_code = proc.wait(timeout=_PROCESS_EXIT_TIMEOUT)
     assert return_code is not None
+
+
+class HealthThenTerminate:
+    """Keep the probe in flight until it has written the 503 and sent SIGTERM."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/health-and-terminate":
+            await self.app(scope, receive, send)
+            return
+        title = f"{envs.VLLM_PROCESS_NAME_PREFIX}::EngineCore"
+        (engine,) = [
+            p for p in psutil.Process().children() if p.cmdline()[:1] == [title]
+        ]
+        engine.kill()
+        request = Request(scope, receive)
+        async with asyncio.timeout(_SHUTDOWN_DETECTION_TIMEOUT):
+            while (response := await health(request)).status_code != 503:
+                await asyncio.sleep(0.01)
+        await response(scope, receive, send)
+        print("Health returned 503; sending SIGTERM", flush=True)
+        signal.raise_signal(signal.SIGTERM)
+
+
+def test_shutdown_on_engine_failure_after_health_check():
+    """SIGTERM after a failed health check preserves the EngineCore failure."""
+    args = [
+        "--dtype=float16",
+        "--max-model-len=128",
+        "--enforce-eager",
+        "--gpu-memory-utilization=0.1",
+        "--max-num-seqs=2",
+        "--middleware",
+        f"{__name__}.HealthThenTerminate",
+    ]
+    repo_root = str(Path(__file__).resolve().parents[3])
+    pythonpath = os.pathsep.join(filter(None, (repo_root, os.getenv("PYTHONPATH"))))
+    with (
+        RemoteOpenAIServer(
+            MODEL_NAME,
+            args,
+            env_dict={
+                "PYTHONPATH": pythonpath,
+                "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": "0",
+            },
+        ) as server,
+        httpx.Client(
+            timeout=_SHUTDOWN_DETECTION_TIMEOUT + 2, trust_env=False
+        ) as client,
+    ):
+        process = server.proc
+        assert client.get(server.url_for("health-and-terminate")).status_code == 503
+        status = process.wait(timeout=_PROCESS_EXIT_TIMEOUT)
+        print(f"EngineCore SIGKILL -> /health 503 -> API SIGTERM -> exit {status}")
+        assert status == 1
 
 
 @pytest.mark.asyncio
