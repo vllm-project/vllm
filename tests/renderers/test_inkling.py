@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
     _HfBackedTmlTokenizer,
@@ -902,6 +903,41 @@ class TestInkling2Rendering:
             _INKLING2_ID_TO_SPECIAL.get(tid, chr(tid))
             for tid in renderer._render(messages, params)
         ) == (expected + "<|message_user|><|content_text|>q<|end_message|>")
+
+    @pytest.mark.parametrize(
+        "request_fields",
+        [
+            {"tool_choice": "required"},
+            {
+                "tool_choice": {"type": "function", "function": {"name": "search"}},
+                "parallel_tool_calls": False,
+            },
+            {"parallel_tool_calls": False},
+            {"tool_choice": "none"},
+        ],
+    )
+    def test_tokenize_renders_tool_choice_like_chat_completions(self, request_fields):
+        """`/tokenize` must render the prompt the chat route generates from."""
+        messages = [{"role": "user", "content": "q"}]
+        tools = [_WEATHER_TOOL, _SEARCH_TOOL]
+        renderer = InklingRenderer.__new__(InklingRenderer)
+        renderer._inkling_tokenizer = _HfBackedTmlTokenizer(
+            FakeInkling2HfTokenizer(), split_special_tokens=True
+        )
+        renderer._is_inkling2 = True
+
+        def render(request):
+            params = request.build_chat_params(None, "auto").with_defaults(
+                {"tools": tools}
+            )
+            return renderer._render(messages, params)
+
+        fields = dict(
+            model=INKLING2_TOKENIZER, messages=messages, tools=tools, **request_fields
+        )
+        assert render(TokenizeChatRequest(**fields)) == render(
+            ChatCompletionRequest(**fields)
+        )
 
     def test_responses_named_tool_choice_matches_chat_completions(self):
         def render(tool_choice):

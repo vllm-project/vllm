@@ -93,11 +93,13 @@ class ServingTokenization(BaseServing):
                 return rendered
             _, engine_inputs = rendered
         elif isinstance(request, TokenizeChatRequest):
-            tool_dicts = (
-                None
-                if request.tools is None
-                else [tool.model_dump() for tool in request.tools]
-            )
+            if request.tools is None or (
+                request.tool_choice == "none"
+                and self.online_renderer.exclude_tools_when_tool_choice_none
+            ):
+                tool_dicts = None
+            else:
+                tool_dicts = [tool.model_dump() for tool in request.tools]
             error_check_ret = self.online_renderer.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
