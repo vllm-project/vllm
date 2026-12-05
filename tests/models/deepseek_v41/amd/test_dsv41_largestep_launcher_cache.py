@@ -33,6 +33,7 @@ def test_run_compiled_compiles_once_for_repeated_calls(monkeypatch):
     """
     import sys
     import types
+    from typing import Any, cast
 
     class _Compiled:
         def __init__(self):
@@ -41,17 +42,21 @@ def test_run_compiled_compiles_once_for_repeated_calls(monkeypatch):
         def __call__(self, *args):
             self.calls += 1
 
-    calls = {"compile": 0, "compiled": _Compiled()}
+    compiled = _Compiled()
+    compiles = [0]
 
     def _compile(launcher, *args):
-        calls["compile"] += 1
-        return calls["compiled"]
+        compiles[0] += 1
+        return compiled
 
-    compiler = types.ModuleType("flydsl.compiler")
+    # Typed as Any so mypy accepts attributes on a module stub. Assigning to a
+    # bare ModuleType is an attr-defined error, and ruff rewrites setattr into
+    # exactly that assignment, so the cast is the only form both accept.
+    compiler = cast(Any, types.ModuleType("flydsl.compiler"))
     compiler.compile = _compile
-    utils = types.ModuleType("flydsl.utils")
+    utils = cast(Any, types.ModuleType("flydsl.utils"))
     utils.env = types.SimpleNamespace(compile=types.SimpleNamespace(compile_only=False))
-    flydsl = types.ModuleType("flydsl")
+    flydsl = cast(Any, types.ModuleType("flydsl"))
     flydsl.compiler = compiler
     flydsl.utils = utils
     for name, mod in (
@@ -68,16 +73,16 @@ def test_run_compiled_compiles_once_for_repeated_calls(monkeypatch):
 
     launcher = _Launcher()
     _run_compiled(launcher, 1, 2, 3)
-    assert calls["compile"] == 1, "the first call must compile"
+    assert compiles[0] == 1, "the first call must compile"
     _run_compiled(launcher, 1, 2, 3)
-    assert calls["compile"] == 1, "the second call must reuse the cache"
-    assert calls["compiled"].calls == 1, (
+    assert compiles[0] == 1, "the second call must reuse the cache"
+    assert compiled.calls == 1, (
         "flyc.compile executes once, so only the second call launches"
     )
 
     other = _Launcher()
     _run_compiled(other, 1, 2, 3)
-    assert calls["compile"] == 2, "a second launcher compiles on its own"
+    assert compiles[0] == 2, "a second launcher compiles on its own"
 
 
 def test_the_block_routes_every_launcher_through_run_compiled():
