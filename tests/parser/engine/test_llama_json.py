@@ -447,3 +447,13 @@ def test_search_name_scans_each_char_once():
         assert slot.search_name(pattern) is None
     # A full search per chunk would scan about 200 * 200 / 2 chunks.
     assert pattern.scanned <= 3 * len(slot.args)
+
+
+@pytest.mark.parametrize("end_token", ["<|eom_id|>", "<|eot_id|>", "<|end_of_text|>"])
+def test_parse_drops_output_end_token_after_tool_call(parser, mock_request, end_token):
+    model_output = f'{TOOL_START}{{"name": "f", "arguments": {{}}}}{end_token}'
+
+    _, content, tool_calls = parser.parse(model_output, mock_request)
+
+    assert content is None
+    assert [tool_call.name for tool_call in tool_calls] == ["f"]

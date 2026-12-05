@@ -278,6 +278,12 @@ class Plamo3Parser(ParserEngine):
             return None
         return delta
 
+    def _take_trailing_content(self) -> str:
+        trailing_content = super()._take_trailing_content()
+        if self.skip_tool_parsing:
+            return trailing_content
+        return self._strip_unfinished_marker(trailing_content) or ""
+
     def _handle_arg_chunk(
         self,
         event: SemanticEvent,
