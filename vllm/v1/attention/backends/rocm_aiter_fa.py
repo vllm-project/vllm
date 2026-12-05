@@ -3,7 +3,7 @@
 """Attention layer with AiterFlashAttention."""
 
 from dataclasses import dataclass, field, replace
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -45,6 +45,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVQuantMode,
     is_quantized_kv_cache,
 )
 
@@ -68,6 +69,20 @@ def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bo
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+# KV cache block size of the NHD views the FlyDSL decode reads.
+FLYDSL_PA_DECODE_BLOCK_SIZE = 64
+
+
+def _flydsl_kv_cache_dtype_ok() -> bool:
+    # The cache spec stores every FP8 format as uint8, so read the format from
+    # the config: the kernel reads e4m3.
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config is not None and vllm_config.cache_config.cache_dtype in (
+        "fp8",
+        "fp8_e4m3",
+    )
 
 
 if current_platform.is_rocm():
@@ -360,6 +375,10 @@ class AiterFlashAttentionDecodeMetadata:
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
     verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    # GPU work plan for the FlyDSL paged-attention decode, if it takes this
+    # batch, and the uniform query length it was planned for.
+    flydsl_plan: Any | None = None
+    flydsl_query_len: int = 1
 
 
 @dataclass(slots=True)
@@ -621,6 +640,9 @@ class AiterFlashAttentionMetadataBuilder(
         self.num_heads_kv = self.model_config.get_num_kv_heads(self.parallel_config)
         self.headdim = self.model_config.get_head_size()
         self.block_size = kv_cache_spec.block_size
+        # The FlyDSL plan must match the KV cache it reads, not the model config.
+        self._kv_cache_num_heads = kv_cache_spec.num_kv_heads
+        self._kv_cache_head_size = kv_cache_spec.head_size
         # Sliding window size to be used with the AOT scheduler will be
         # populated on first build() call.
         self.aot_sliding_window: tuple[int, int] | None = None
@@ -636,6 +658,17 @@ class AiterFlashAttentionMetadataBuilder(
         swa_tables_needed = False
         fp8_query: list[bool] = []
         windowed: list[bool] = []
+        # FlyDSL decode work plans, one per (decode batch size, query length) up
+        # to the largest CUDA graph capture size. A captured graph keeps reading
+        # the buffers of the plan of its batch shape, which build() refreshes in
+        # place. No graph is captured above that size.
+        self.use_flydsl_pa_decode = False
+        flydsl_max_query_lens: list[int] = []
+        flydsl_num_queries_per_kv: set[int] = set()
+        self._flydsl_plans: dict[tuple[int, int], Any] = {}
+        self._flydsl_max_graph_tokens = max(
+            vllm_config.compilation_config.cudagraph_capture_sizes or (), default=0
+        )
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -669,11 +702,36 @@ class AiterFlashAttentionMetadataBuilder(
                 )
                 fp8_layer = False
             fp8_query.append(fp8_layer)
+            if layer.impl.use_flydsl_pa_decode:
+                self.use_flydsl_pa_decode = True
+                flydsl_max_query_lens.append(layer.impl.flydsl_max_query_len)
+                flydsl_num_queries_per_kv.add(layer.impl.num_queries_per_kv)
             if (
                 layer.kv_sharing_target_layer_name is not None
                 or layer.kv_cache_update_bypass
             ):
                 kv_sharing_shape = (layer.impl.num_kv_heads, layer.impl.head_size)
+
+        # The layers share one work plan, whose budget depends on the GQA ratio.
+        if len(flydsl_num_queries_per_kv) > 1:
+            logger.warning_once(
+                "FlyDSL paged-attention decode needs one GQA ratio per KV cache "
+                "group, got %s; using the default decode path.",
+                tuple(sorted(flydsl_num_queries_per_kv)),
+            )
+            self.use_flydsl_pa_decode = False
+        # The kernel reads 64-token kernel blocks; a group that runs other
+        # backends' smaller blocks keeps the default decode.
+        if self.use_flydsl_pa_decode and self.block_size != FLYDSL_PA_DECODE_BLOCK_SIZE:
+            logger.warning_once(
+                "FlyDSL paged-attention decode needs 64-token kernel blocks, got "
+                "%d for this KV cache group; using the default decode path.",
+                self.block_size,
+            )
+            self.use_flydsl_pa_decode = False
+        # Longest uniform query every FlyDSL layer of the group takes.
+        self._flydsl_max_query_len = min(flydsl_max_query_lens, default=0)
+        self._flydsl_num_queries_per_kv = min(flydsl_num_queries_per_kv, default=1)
 
         while len(sliding_window_configs) > 0:
             sliding_window_config = sliding_window_configs.pop()
@@ -820,6 +878,62 @@ class AiterFlashAttentionMetadataBuilder(
             )
         self.k_scale, self.v_scale = k_scale_tables, v_scale_tables
 
+    def _flydsl_takes_decodes(
+        self,
+        decode_query_lens: torch.Tensor,
+        max_query_len: int,
+        num_decode_tokens: int,
+        causal: bool | torch.Tensor,
+    ) -> bool:
+        """Whether the FlyDSL decode can take this batch's decodes.
+
+        It needs one query length for every sequence (single-token decode, or
+        speculative verify steps of the same width). Rows of length 0 are full
+        CUDA graph padding at the end of the batch; the padded token count
+        keeps the query rows uniform.
+        """
+        if not self.use_flydsl_pa_decode or max_query_len > self._flydsl_max_query_len:
+            return False
+        if max_query_len == 1:
+            return num_decode_tokens == decode_query_lens.numel()
+        # The kernel masks every request causally; a tensor may mark some
+        # requests non-causal.
+        return (
+            causal is True
+            and num_decode_tokens == decode_query_lens.numel() * max_query_len
+            and bool(
+                ((decode_query_lens == max_query_len) | (decode_query_lens == 0)).all()
+            )
+        )
+
+    def _flydsl_plan(
+        self, seq_lens: torch.Tensor, num_decodes: int, query_len: int
+    ) -> Any:
+        """Return the work plan for this decode batch.
+
+        Batches up to the largest CUDA graph capture size keep one plan per
+        (batch size, query length), refreshed in place, which the target model
+        and the draft passes share; the refresh is a GPU kernel that reads
+        seq_lens in stream order, so a plan the previous forward still reads is
+        only overwritten after it. Larger batches never replay a graph and get a
+        fresh plan, so the cache stays bounded.
+        """
+        key = (num_decodes, query_len)
+        cached = num_decodes * query_len <= self._flydsl_max_graph_tokens
+        plan = rocm_aiter_ops.flydsl_pa_decode_plan(
+            seq_lens,
+            self._kv_cache_num_heads,
+            kv_dtype=current_platform.fp8_dtype(),
+            head_size=self._kv_cache_head_size,
+            block_size=FLYDSL_PA_DECODE_BLOCK_SIZE,
+            num_queries_per_kv=self._flydsl_num_queries_per_kv,
+            query_length=query_len,
+            plan=self._flydsl_plans.get(key) if cached else None,
+        )
+        if cached:
+            self._flydsl_plans[key] = plan
+        return plan
+
     def build(
         self,
         common_prefix_len: int,
@@ -883,7 +997,8 @@ class AiterFlashAttentionMetadataBuilder(
 
         decode_metadata = None
         if num_decodes > 0:
-            decode_max_query_len = query_lens_cpu[:num_decodes].max().item()
+            decode_query_lens = query_lens_cpu[:num_decodes]
+            decode_max_query_len = int(decode_query_lens.max())
             swa_block_table, swa_seq_lens, swa_max_seq_len = None, None, 0
             if decode_max_query_len == 1:
                 swa_block_table, swa_seq_lens, swa_max_seq_len = (
@@ -907,12 +1022,26 @@ class AiterFlashAttentionMetadataBuilder(
                     self._verify_kv_heads,
                     self._verify_map_buffers,
                 )
+            flydsl_plan = None
+            if self._flydsl_takes_decodes(
+                decode_query_lens,
+                decode_max_query_len,
+                num_decode_tokens,
+                common_attn_metadata.causal,
+            ):
+                flydsl_plan = self._flydsl_plan(
+                    common_attn_metadata.seq_lens[:num_decodes],
+                    num_decodes,
+                    decode_max_query_len,
+                )
             decode_metadata = AiterFlashAttentionDecodeMetadata(
                 max_query_len=decode_max_query_len,
                 swa_block_table=swa_block_table,
                 swa_seq_lens=swa_seq_lens,
                 swa_max_seq_len=swa_max_seq_len,
                 verify_map=verify_map,
+                flydsl_plan=flydsl_plan,
+                flydsl_query_len=decode_max_query_len,
             )
 
         prefill_metadata = None
@@ -1099,7 +1228,31 @@ class AiterFlashAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        # FlyDSL decode only takes 64-token pages of an FP8 e4m3 cache in the
+        # unshuffled layout. Other caches keep the 16/32-token blocks that the
+        # other decode kernels need.
+        if (
+            isinstance(kv_cache_spec, AttentionSpec)
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and rocm_aiter_ops.is_flydsl_pa_decode_enabled()
+            and _flydsl_kv_cache_dtype_ok()
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            and rocm_aiter_ops.flydsl_pa_decode_max_query_len(
+                current_platform.fp8_dtype(),
+                kv_cache_spec.head_size,
+                FLYDSL_PA_DECODE_BLOCK_SIZE,
+                num_queries_per_kv=1,
+            )
+            > 0
+        ):
+            return [16, 32, FLYDSL_PA_DECODE_BLOCK_SIZE]
         return [16, 32]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        if rocm_aiter_ops.is_flydsl_pa_decode_enabled() and _flydsl_kv_cache_dtype_ok():
+            return max(default_block_size, FLYDSL_PA_DECODE_BLOCK_SIZE)
+        return super().get_preferred_block_size(default_block_size)
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
@@ -1232,6 +1385,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
+        self.flydsl_max_query_len = 0
+        self.use_flydsl_pa_decode = self._supports_flydsl_pa_decode()
 
         self._fast_verify = _uses_fast_verify(
             get_current_vllm_config_or_none(), kv_cache_dtype
@@ -1284,6 +1439,46 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 "query_start_loc with causal=True, which is incorrect for "
                 "cross-attention."
             )
+
+    def _supports_flydsl_pa_decode(self) -> bool:
+        if not rocm_aiter_ops.is_flydsl_pa_decode_enabled():
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        assert vllm_config is not None
+        block_size = vllm_config.cache_config.block_size
+        fp8_kv_cache = self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+        if fp8_kv_cache:
+            self.flydsl_max_query_len = rocm_aiter_ops.flydsl_pa_decode_max_query_len(
+                current_platform.fp8_dtype(),
+                self.head_size,
+                FLYDSL_PA_DECODE_BLOCK_SIZE,
+                self.num_queries_per_kv,
+            )
+        requirements = {
+            "a KV cache block size that is a multiple of 64": (
+                block_size % FLYDSL_PA_DECODE_BLOCK_SIZE == 0
+            ),
+            "an FP8 (e4m3) KV cache": fp8_kv_cache,
+            "a head size and query heads per KV head that AITER's NHD decode "
+            "supports": self.flydsl_max_query_len > 0,
+            "no ALiBi": self.alibi_slopes is None,
+            "no logits soft cap": self.logits_soft_cap == 0,
+            "no sliding window": self.sliding_window[0] == -1,
+            "no attention sinks": self.sinks is None,
+            "the unshuffled KV cache layout": (
+                not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            ),
+        }
+        missing = [req for req, ok in requirements.items() if not ok]
+        if missing:
+            logger.warning_once(
+                "FlyDSL paged-attention decode requires %s; using the default "
+                "decode path for this layer.",
+                ", ".join(missing),
+            )
+            return False
+        logger.info_once("Using FlyDSL paged-attention decode for ROCM_AITER_FA.")
+        return True
 
     def _get_kv_cache_descales(
         self,
@@ -1705,6 +1900,28 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.decode_metadata.verify_map,
                 )
             ):
+                return output
+
+            if (
+                self.use_flydsl_pa_decode
+                and attn_metadata.decode_metadata.flydsl_plan is not None
+                and attn_metadata.decode_metadata.flydsl_query_len
+                <= self.flydsl_max_query_len
+                and key_cache.shape[1] == FLYDSL_PA_DECODE_BLOCK_SIZE
+            ):
+                rocm_aiter_ops.flydsl_pa_decode(
+                    output=output[:num_decode_tokens],
+                    query=query[:num_decode_tokens],
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    seq_lens=attn_metadata.seq_lens[:num_decodes],
+                    block_table=attn_metadata.block_table[:num_decodes],
+                    scale=self.scale,
+                    k_scale=layer._k_scale,
+                    v_scale=layer._v_scale,
+                    work_plan=attn_metadata.decode_metadata.flydsl_plan,
+                    query_length=attn_metadata.decode_metadata.flydsl_query_len,
+                )
                 return output
 
             # Use unified_attention for the decodes the paged kernels can't
