@@ -30,6 +30,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
 )
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -464,11 +465,10 @@ def test_shared_host_pool_tracks_successful_registrations(
         lambda *args: ((0, page), (page, 3 * page)),
     )
     cudart = MagicMock()
-    cudart.cudaHostRegister.side_effect = [
-        SimpleNamespace(value=int(fail_registration == i)) for i in (1, 2)
-    ]
-    cudart.cudaHostUnregister.return_value = SimpleNamespace(value=0)
-    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    cudart.cudaHostRegister.side_effect = [int(fail_registration == i) for i in (1, 2)]
+    cudart.cudaHostUnregister.return_value = 0
+    cudart.cudaGetErrorString.return_value = "invalid argument"
+    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
