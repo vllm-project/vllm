@@ -325,6 +325,12 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, requested_gib):
         "free_device_memory",
         Platform.free_device_memory,
     )
+    # An integrated GPU would report the host's available memory instead.
+    from vllm.utils import mem_utils
+
+    monkeypatch.setattr(
+        mem_utils.current_platform, "is_integrated_gpu", lambda *args: False
+    )
     monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 2 * gib)
     monkeypatch.setattr(
         extensible_kv_cache, "measure_kv_cache_bytes", lambda **kwargs: 5 * gib
@@ -351,13 +357,13 @@ def test_measured_sizing_caps_torch_memory(monkeypatch, requested_gib):
     )
 
     assert num_blocks == 4
-    # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1; a
-    # 9 GiB budget also leaves free the 1 GiB of the 10 free at startup.
-    left_free = (
-        2 * gib
-        - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-        - (10 - requested_gib) * gib
-    )
+    # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
+    left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    if requested_gib == 9:
+        # The 1 GiB free at startup but outside the budget stays free, less
+        # the non-torch reserve it holds: torch can still grow by the 1 GiB
+        # transient peak that sizing kept free.
+        left_free = gib
     assert limits == [2 * gib + left_free]
 
 
