@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +76,9 @@ def make_humming_moe_quant_config(
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
     humming_configs: dict[str, "LayerConfig"] | None = None,
+    *,
+    activation_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
+    weight_keys: tuple[QuantKey | None, QuantKey | None] | None = None,
 ) -> HummingMoEQuantConfig:
     assert humming_configs is not None
     if quant_dtype is None:
@@ -86,6 +90,8 @@ def make_humming_moe_quant_config(
     return HummingMoEQuantConfig.from_group_shapes(
         quant_dtype=quant_dtype,
         weight_dtype=weight_dtype,
+        activation_key=activation_keys,
+        weight_key=weight_keys,
         activation_group_shape=activation_group_shape,
         weight_group_shape=weight_group_shape,
         w1_scale=w1_scale,
@@ -102,6 +108,18 @@ def make_humming_moe_quant_config(
         w1_humming_config=humming_configs["w13"],
         w2_humming_config=humming_configs["w2"],
     )
+
+
+def _optional_quant_key(
+    convert: Callable[[Any, torch.dtype], QuantKey | None],
+    schema: Any,
+    param_dtype: torch.dtype,
+) -> QuantKey | None:
+    try:
+        return convert(schema, param_dtype)
+    except KeyError:
+        # Humming can execute formats outside the QuantKey mappings.
+        return None
 
 
 def get_humming_moe_quant_config(
@@ -140,7 +158,6 @@ def get_humming_moe_quant_config(
 
     weight_scale_group_size = weight_schema.weight_scale_group_size
     weight_scale_group_size_n = weight_schema.weight_scale_group_size_n
-    weight_group_shape: tuple[int, ...] = ()
     if weight_scale_group_size_n > 1:
         weight_group_shape = GroupShape(
             row=weight_scale_group_size,
@@ -151,9 +168,27 @@ def get_humming_moe_quant_config(
     else:
         weight_group_shape = GroupShape(row=weight_scale_group_size, col=1)
 
+    a1_key, a2_key = (
+        _optional_quant_key(
+            humming_schema.input_schema_to_quant_key,
+            layer.input_schemas[name],
+            layer.params_dtype,
+        )
+        for name in ("w13", "w2")
+    )
+    w1_key, w2_key = (
+        _optional_quant_key(
+            humming_schema.weight_schema_to_quant_key,
+            layer.weight_schemas[name],
+            layer.params_dtype,
+        )
+        for name in ("w13", "w2")
+    )
     config = make_humming_moe_quant_config(
         quant_dtype=q_dtype,
         weight_dtype=str(weight_schema.b_dtype),
+        activation_keys=(a1_key, a2_key),
+        weight_keys=(w1_key, w2_key),
         weight_group_shape=weight_group_shape,
         activation_group_shape=activation_group_shape,
         w1_scale=get_live_param(layer, "w13_weight_scale"),

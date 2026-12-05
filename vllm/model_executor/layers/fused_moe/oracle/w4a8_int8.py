@@ -129,6 +129,8 @@ def select_w4a8_int8_moe_backend(
 
 def make_w4a8_int8_moe_quant_config(
     block_shape: tuple[int, int] | None = None,
+    *,
+    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Create FusedMoEQuantConfig for W4A8 Int8 MoE.
 
@@ -136,6 +138,7 @@ def make_w4a8_int8_moe_quant_config(
         block_shape: Quantization block shape (row, col).
                     For channel-wise: (-1, 1) or None
                     For group-wise: (1, group_size)
+        weight_key: Logical quantization key used for backend selection.
 
     Returns:
         FusedMoEQuantConfig with appropriate settings for W4A8 Int8
@@ -144,6 +147,7 @@ def make_w4a8_int8_moe_quant_config(
     # The kernel quantizes activations and consumes prepacked weights.
     return FusedMoEQuantConfig.make(
         block_shape=list(block_shape) if block_shape is not None else None,
+        weight_key=weight_key,
     )
 
 

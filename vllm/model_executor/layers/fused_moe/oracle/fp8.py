@@ -29,6 +29,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     create_fp8_quant_key,
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
+    kFp8StaticTensorSym,
+    kMxfp8Static,
 )
 from vllm.model_executor.utils import (
     refill_derived,
@@ -614,7 +617,21 @@ def make_fp8_moe_quant_config(
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.
     if fp8_backend == Fp8MoeBackend.MARLIN or fp8_backend == Fp8MoeBackend.CPU:
+        weight_key = None
+        if fp8_backend == Fp8MoeBackend.MARLIN:
+            # Marlin casts and expands scales for its kernel layout.
+            if block_shape == [1, 32]:
+                weight_key = kMxfp8Static
+            elif block_shape is not None:
+                weight_key = create_fp8_quant_key(
+                    static=True, group_shape=GroupShape(*block_shape)
+                )
+            else:
+                weight_key = (
+                    kFp8StaticChannelSym if per_out_ch_quant else kFp8StaticTensorSym
+                )
         return fp8_w8a16_moe_quant_config(
+            weight_key=weight_key,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_bias=w1_bias,

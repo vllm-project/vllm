@@ -56,15 +56,19 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kInt4Static,
     kInt4Static32,
     kInt4Static32Asym,
     kInt4StaticAsym,
+    kInt4W4A8StaticChannelSym,
+    kInt4W4A8StaticGroup128Sym,
     kInt8Static,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
+    kMxfp8Static,
     kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
@@ -438,6 +442,35 @@ def test_deepgemm_fp8_schema_uses_logical_key_for_packed_scales(
 
 
 @pytest.mark.parametrize(
+    ("block_shape", "per_out_ch_quant", "expected_key"),
+    [
+        (None, False, kFp8StaticTensorSym),
+        (None, True, kFp8StaticChannelSym),
+        ([128, 128], False, kFp8Static128BlockSym),
+        ([1, 32], False, kMxfp8Static),
+    ],
+)
+def test_marlin_schema_preserves_logical_fp8_weight_key(
+    block_shape: list[int] | None, per_out_ch_quant: bool, expected_key: QuantKey
+) -> None:
+    scale = torch.ones(1, dtype=torch.bfloat16)
+    config = make_fp8_moe_quant_config(
+        Fp8MoeBackend.MARLIN,
+        scale,
+        scale,
+        None,
+        None,
+        block_shape=block_shape,
+        per_out_ch_quant=per_out_ch_quant,
+    )
+
+    assert config.quant_schema.weight_key == expected_key
+    assert config.quant_schema.activation_key is None
+    assert config.use_fp8_w8a16
+    assert config.w1_scale is scale
+
+
+@pytest.mark.parametrize(
     ("num_bits", "group_size", "expected_key"),
     [
         (4, 32, kInt4Static32),
@@ -554,16 +587,25 @@ def test_opaque_legacy_weight_dtype_is_not_dropped(codec: str) -> None:
     assert config.weight_quant_dtype == codec
 
 
-@pytest.mark.parametrize("group_shape", [GroupShape.PER_CHANNEL, GroupShape(1, 128)])
-def test_prepacked_weight_shape_is_static_metadata(group_shape: GroupShape) -> None:
-    config = make_w4a8_int8_moe_quant_config(block_shape=group_shape)
+@pytest.mark.parametrize(
+    "weight_key", [kInt4W4A8StaticChannelSym, kInt4W4A8StaticGroup128Sym]
+)
+def test_prepacked_w4a8_preserves_weight_key_and_legacy_layout(
+    weight_key: QuantKey,
+) -> None:
+    group_shape = weight_key.scale.group_shape
+    config = make_w4a8_int8_moe_quant_config(
+        block_shape=group_shape, weight_key=weight_key
+    )
 
     assert config.quant_schema.a1.key is None
-    assert config.quant_schema.w1.key is None
+    assert config.quant_schema.weight_key == weight_key
     assert config.quant_schema.a1.group_shape == group_shape
     assert config.quant_schema.w1.group_shape == group_shape
     assert config.block_shape == list(group_shape)
     assert config.is_quantized is False
+    assert config.weight_quant_dtype is None
+    assert config.use_int8_w8a16 is False
 
 
 def test_alignment_shape_cannot_duplicate_key_shape() -> None:
