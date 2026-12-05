@@ -1348,6 +1348,12 @@ class EngineCore:
             # grammar compilation is async. Scheduler always checks grammar
             # compilation status before scheduling request.
             self.structured_output_manager.grammar_init(req)
+        if req.prompt_embeds is not None:
+            # The step that admits this request broadcasts its prompt_embeds
+            # to the workers, and they can't start it until the broadcast
+            # lands. Copy the tensor into the broadcast's shared memory now
+            # (typically on the input thread) rather than on that step.
+            self.model_executor.prestage_broadcast_tensor(req.prompt_embeds)
         return req, request.current_wave
 
     def _eep_scale_up_before_kv_init(self):

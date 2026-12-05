@@ -1509,3 +1509,159 @@ def test_arena_broadcast():
         timeout=180,
         mp_context=mp.get_context("spawn"),
     )
+
+
+# ------------------- ShmTensorArena prestaging tests -------------------
+
+
+def _arena_stub_roundtrip(writer: ShmTensorArena, reader: ShmTensorArena, obj):
+    """Pickle through the arena pickler and rebuild on `reader`; also returns
+    the slots that `write_tensor` copied into while pickling."""
+    data, buffers, written = _dumps_arena(obj, writer)
+    return pickle.loads(data, buffers=buffers), written
+
+
+def test_arena_prestage_is_single_use(monkeypatch):
+    """Once the stub is out the readers own the slot's release, so a second
+    broadcast of the same tensor (e.g. a preempted request being rescheduled)
+    must not reuse it: it is written again, to another slot."""
+    writer, (reader,) = _make_arena(n_reader=1)
+    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
+    monkeypatch.setitem(
+        shm_tensor_arena._TENSOR_ARENAS, reader.shared_memory.name, reader
+    )
+    embeds = torch.randn(512, 512)
+    assert writer.prestage_tensor(embeds)
+    first, written = _arena_stub_roundtrip(writer, reader, embeds)
+    assert written == []
+    second, written = _arena_stub_roundtrip(writer, reader, embeds)
+    assert len(written) == 1
+    assert first.data_ptr() != second.data_ptr()
+    assert torch.equal(first, embeds) and torch.equal(second, embeds)
+    del first, second
+    _drain(reader)
+
+
+def test_arena_prestage_is_capped_so_step_tensors_keep_slots(monkeypatch):
+    """Prestaged slots are held for as long as their request waits to be
+    scheduled, so they are capped: tensors only known at broadcast time can
+    still get a slot."""
+    writer, _ = _make_arena(n_reader=1, slot_bytes=4 << 20, n_slots=4)
+    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
+    assert writer.max_prestaged == 2
+    held = [torch.randn(512, 512) for _ in range(3)]
+    assert [writer.prestage_tensor(t) for t in held] == [True, True, False]
+    # The remaining slots are still available to the step.
+    assert writer.write_tensor(held[2]) is not None
+    assert writer.write_tensor(held[2]) is not None
+    assert writer.write_tensor(held[2]) is None
+
+
+def test_arena_prestaged_slot_is_reclaimed_when_tensor_is_dropped(monkeypatch):
+    """A request aborted (or rejected) before it is scheduled never reaches
+    the readers, so nobody would release its slot: the writer takes it back
+    once the tensor is freed."""
+    writer, _ = _make_arena(n_reader=1, slot_bytes=4 << 20, n_slots=2)
+    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
+    assert writer.max_prestaged == 1
+    t = torch.randn(512, 512)
+    assert writer.prestage_tensor(t)
+    other = torch.randn(512, 512)
+    assert not writer.prestage_tensor(other)  # cap reached
+    del t
+    assert writer.prestage_tensor(other)  # cap and slot both freed
+    del other
+    # Both slots are writable again.
+    big = torch.randn(512, 512)
+    assert writer.write_tensor(big) is not None
+    assert writer.write_tensor(big) is not None
+
+
+def test_arena_prestage_copy_in_flight_reserves_its_slot(monkeypatch):
+    """Prestaging runs on the input thread while the step loop writes other
+    tensors. A slot being copied into still has written=0 in the shared
+    metadata, so the step's write must be kept off it by the writer itself."""
+    writer, (reader,) = _make_arena(n_reader=1, slot_bytes=4 << 20, n_slots=2)
+    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
+    in_copy, resume = threading.Event(), threading.Event()
+    orig_slot = writer._slot
+
+    def slot_paused_on_input_thread(idx, nbytes):
+        if threading.current_thread() is input_thread:
+            in_copy.set()
+            assert resume.wait(timeout=10)
+        return orig_slot(idx, nbytes)
+
+    monkeypatch.setattr(writer, "_slot", slot_paused_on_input_thread)
+    embeds = torch.randn(512, 512)
+    pixels = torch.randn(512, 512)
+    input_thread = threading.Thread(target=writer.prestage_tensor, args=(embeds,))
+    input_thread.start()
+    assert in_copy.wait(timeout=10)
+    try:
+        # The prestage copy is now parked mid-flight; the step writes meanwhile.
+        step_idx = writer.write_tensor(pixels)
+        # With every other slot taken, the one mid-copy must not look free.
+        assert writer.write_tensor(pixels) is None
+    finally:
+        resume.set()
+        input_thread.join(timeout=10)
+
+    (entry,) = writer._prestaged.values()
+    prestaged_idx = entry[1]
+    assert step_idx is not None and step_idx != prestaged_idx
+    assert torch.equal(_get_view(reader, prestaged_idx, embeds), embeds)
+    assert torch.equal(_get_view(reader, step_idx, pixels), pixels)
+    assert not writer._claimed
+    gc.collect()
+    _drain(reader)
+
+
+def test_arena_prestage_hits_through_request_and_scheduler_output(monkeypatch):
+    """The engine prestages `Request.prompt_embeds` when the request arrives
+    and the scheduler later broadcasts it inside `NewRequestData`. Prestaging
+    is keyed on the tensor object, so it only pays off if that same object
+    survives `EngineCoreRequest` -> `Request` -> `NewRequestData`."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.request import Request
+
+    writer, (reader,) = _make_arena(n_reader=1)
+    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
+    monkeypatch.setitem(
+        shm_tensor_arena._TENSOR_ARENAS, reader.shared_memory.name, reader
+    )
+    embeds = torch.randn(512, 1024).to(torch.bfloat16)  # 1MiB
+    core_request = EngineCoreRequest(
+        request_id="embeds-req",
+        prompt_token_ids=None,
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        prompt_embeds=embeds,
+    )
+    # What `EngineCore.preprocess_add_request` does on the input thread.
+    request = Request.from_engine_core_request(core_request, block_hasher=None)
+    assert request.prompt_embeds is not None
+    assert writer.prestage_tensor(request.prompt_embeds)
+
+    # What the scheduler does on the step that admits the request.
+    new_req = NewRequestData.from_request(
+        request, block_ids=([],), prefill_token_ids=request.prefill_token_ids
+    )
+    data, buffers, written = _dumps_arena([new_req], writer)
+
+    # No copy at broadcast time, and the payload carries only the stub.
+    assert written == []
+    assert not writer._prestaged
+    assert len(data) + sum(b.nbytes for b in buffers) < embeds.numel() * 2
+    (out,) = pickle.loads(data, buffers=buffers)
+    assert torch.equal(out.prompt_embeds, embeds)
+    del out
+    gc.collect()
+    _drain(reader)
