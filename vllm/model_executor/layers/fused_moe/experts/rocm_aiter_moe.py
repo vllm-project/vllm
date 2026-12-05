@@ -255,7 +255,7 @@ def aiter_moe_pads(
     So both stage 1 kernels expect the undoubled pad. Recheck these lines on an
     AITER bump.
     """
-    if activation == MoEActivation.SITU:
+    if activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL):
         return hidden_pad, intermediate_pad
     double = (
         tp_size == 1
@@ -274,6 +274,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.RELU2_NO_MUL: "relu2",
 }
 
 
@@ -451,6 +452,8 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:
@@ -565,6 +568,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -798,6 +802,27 @@ class AiterMxfp4Experts(AiterExperts):
     MXFP4-quantized dynamic activations. gfx950-only (not gfx1250)."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        if (
+            moe_config.activation == MoEActivation.RELU2_NO_MUL
+            and activation_key == kMxfp4Dynamic
+        ):
+            return False, (
+                "kernel does not support fp4-activation relu2 (no AITER "
+                "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
+                "instead)"
+            )
+        return super().is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_quant_scheme(
