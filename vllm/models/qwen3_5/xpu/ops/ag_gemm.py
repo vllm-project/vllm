@@ -45,9 +45,7 @@ class BF16AgGemm(AgGemm):
     def should_run(self, x: torch.Tensor, linear: LinearBase) -> bool:
         weight = linear.weight
         return (
-            x.shape[0] >= self.min_tokens
-            and x.dtype == weight.dtype == torch.bfloat16
-            and not torch.cuda.is_current_stream_capturing()
+            x.shape[0] >= self.min_tokens and x.dtype == weight.dtype == torch.bfloat16
         )
 
     def __call__(
