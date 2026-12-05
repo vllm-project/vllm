@@ -279,7 +279,7 @@ def bmm_a16(
     )
     args = (act, row_index, expert_scale, weight, weight_scale, out, tiles)
     if gemv:
-        grid = (plan.max_ctas, triton.cdiv(n, cfg["BN"]))
+        grid: tuple[int, ...] = (plan.max_ctas, triton.cdiv(n, cfg["BN"]))
         _a16_gemv_kernel[grid](*args, ROWS=rows, **common)
     else:
         grid = (plan.max_ctas, triton.cdiv(tile, cfg["BM"]), triton.cdiv(n, cfg["BN"]))
