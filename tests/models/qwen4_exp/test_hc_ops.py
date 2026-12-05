@@ -10,6 +10,7 @@ from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
     hc_up_gate_mix_small_m,
 )
 from vllm.models.qwen4_exp.nvidia.ops.hc import (
+    GatedSharedMoEOutput,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
@@ -155,6 +156,36 @@ def test_hc_combine_norm_unit_injection(num_tokens: int) -> None:
     torch.testing.assert_close(actual_norm, expected_norm)
 
 
+@pytest.mark.parametrize("hidden", [2560, 2048])
+@pytest.mark.parametrize("num_tokens", [1, 4, 33, 1025])
+@pytest.mark.parametrize("with_injection", [True, False])
+@pytest.mark.parametrize("fused_norm", [True, False])
+def test_hc_combine_gated_shared(
+    hidden: int, num_tokens: int, with_injection: bool, fused_norm: bool
+) -> None:
+    # The fused add skips the unfused tail's BF16 roundings, so compare within
+    # BF16 tolerance.
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
+    routed = torch.randn(num_tokens, hidden, **kwargs)
+    shared = torch.randn(num_tokens, hidden, **kwargs)
+    shared_gate = torch.randn(num_tokens, 1, **kwargs) * 4
+    residual = torch.randn(num_tokens, HC * hidden, **kwargs)
+    injection = torch.randn(num_tokens, HC, **kwargs) if with_injection else None
+    weight = torch.randn(HC * hidden, **kwargs)
+    gated = GatedSharedMoEOutput(routed, shared, shared_gate)
+    block_output = F.sigmoid(shared_gate) * shared + routed
+
+    if fused_norm:
+        actual = hc_combine_norm(residual, gated, injection, weight, EPS, HC)
+        expected = hc_combine_norm(residual, block_output, injection, weight, EPS, HC)
+    else:
+        actual = (hc_combine(residual, gated, injection, HC),)
+        expected = (hc_combine(residual, block_output, injection, HC),)
+    for a, e in zip(actual, expected):
+        torch.testing.assert_close(a, e, atol=6e-2, rtol=2e-2)
+
+
 @requires_sm90
 @pytest.mark.parametrize("num_tokens", [1, 3, 5, 17, 48])
 def test_hc_down_silu_fused(num_tokens: int) -> None:
@@ -180,32 +211,35 @@ def test_hc_down_silu_fused(num_tokens: int) -> None:
 # One M per config the cost model picks on 148-152 SMs (1-SM split-K 16/8, 2-SM
 # split-K 5/2/2, persistent BM 64/128 x BN 112/176), mostly with M tails.
 # M = 40000 runs several tiles per CTA pair, so both TMEM accumulators get reused.
+@pytest.mark.parametrize("hidden,rank", [(2560, 320), (2048, 256)])
 @pytest.mark.parametrize(
     "num_tokens", [1, 129, 384, 1025, 2048, 4097, 5000, 8192, 40000]
 )
-def test_hc_down_silu_sm100(num_tokens: int) -> None:
+def test_hc_down_silu_sm100(hidden: int, rank: int, num_tokens: int) -> None:
+    hd = HC * hidden
+    down_n = rank + HC + (-(rank + HC)) % 16
     gen = torch.Generator(device="cuda").manual_seed(num_tokens)
     kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
-    xn = torch.randn(num_tokens, HYPER_HIDDEN_SIZE, **kwargs)
-    w_down = torch.randn(DOWN_N, HYPER_HIDDEN_SIZE, **kwargs) * HYPER_HIDDEN_SIZE**-0.5
+    xn = torch.randn(num_tokens, hd, **kwargs)
+    w_down = torch.randn(down_n, hd, **kwargs) * hd**-0.5
     # The padding rows must never contribute to the outputs.
-    w_down[LORA_RANK + HC :] = float("nan")
+    w_down[rank + HC :] = float("nan")
 
     actual_lr, actual_inj = hc_down_silu_sm100(xn, w_down)
 
     # fp32 reference: the kernel applies SiLU on the fp32 accumulator, before
     # the bf16 cast.
     down_ref = F.linear(xn.float(), w_down.float())
-    lr_ref = down_ref[:, :LORA_RANK] / HC
+    lr_ref = down_ref[:, :rank] / HC
     expected_lr = (lr_ref * torch.sigmoid(lr_ref)).bfloat16()
-    expected_inj = down_ref[:, LORA_RANK : LORA_RANK + HC].bfloat16()
+    expected_inj = down_ref[:, rank : rank + HC].bfloat16()
     torch.testing.assert_close(actual_lr, expected_lr, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
 
 
-# (hidden, rank, dtype): the model's shape, and one the generic kernels also take
-# (rank 96 skips the shared-memory row padding).
-MODEL_SHAPE = (HIDDEN_SIZE, LORA_RANK, torch.bfloat16)
+# (hidden, rank, dtype): the models' shapes, and one the generic kernels also
+# take (rank 96 skips the shared-memory row padding).
+MODEL_SHAPES = [(2560, 320, torch.bfloat16), (2048, 256, torch.bfloat16)]
 OTHER_SHAPE = (1024, 96, torch.float16)
 # The serving cutoff and the Blackwell CTA-pair boundary.
 LARGE_M = [1, 512, 1023, 1599, 1600, 4097]
@@ -216,23 +250,19 @@ SMALL_M = [1, 9, 17, 32, 64]
 @pytest.mark.parametrize(
     "kernel,num_tokens,shape",
     [
-        pytest.param(
-            hc_up_gate_mix_tcgen05,
-            m,
-            MODEL_SHAPE,
-            marks=requires_tcgen05,
-        )
+        pytest.param(hc_up_gate_mix_tcgen05, m, s, marks=requires_tcgen05)
         for m in LARGE_M
+        for s in MODEL_SHAPES
     ]
     + [
         pytest.param(hc_up_gate_mix_triton, m, s)
         for m in LARGE_M
-        for s in (MODEL_SHAPE, OTHER_SHAPE)
+        for s in MODEL_SHAPES + [OTHER_SHAPE]
     ]
     + [
         pytest.param(hc_up_gate_mix_small_m, m, s)
         for m in SMALL_M
-        for s in (MODEL_SHAPE, OTHER_SHAPE)
+        for s in MODEL_SHAPES + [OTHER_SHAPE]
     ],
 )
 def test_hc_up_gate_mix(kernel, num_tokens: int, shape) -> None:
