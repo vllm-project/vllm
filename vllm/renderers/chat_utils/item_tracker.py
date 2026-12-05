@@ -20,6 +20,7 @@ from typing import (
 )
 
 from vllm.config import ModelConfig
+from vllm.config.multimodal import ImageDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.logger import init_logger
@@ -234,11 +235,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        image_count: int | None = None,
     ):
         super().__init__()
 
         self._model_config = model_config
         self._media_io_kwargs = media_io_kwargs
+        self.image_count = image_count
 
         self._items_by_modality = defaultdict[str, list[_T]](list)
         # Track original modality for each vision_chunk item (image or video)
@@ -258,6 +261,12 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
     def get_num_items(self, modality: ModalityStr) -> int:
         return len(self._items_by_modality.get(modality, ()))
+
+    def image_side_limits(self) -> ImageDummyOptions | None:
+        mm_config = self.model_config.multimodal_config
+        if mm_config is None:
+            return None
+        return mm_config.get_image_side_limits()
 
     @cached_property
     def model_cls(self) -> type[SupportsMultiModal]:

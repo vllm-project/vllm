@@ -18,6 +18,18 @@ from vllm.utils.mem_constants import MiB_bytes
 _T = TypeVar("_T")
 
 
+def _decoded_budget_error(limit: int, used: int | None = None) -> str:
+    usage = "" if used is None else f" ({used} bytes)"
+    return (
+        "Request decoded media exceeds "
+        f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit}{usage}. "
+        "This budget is independent of --limit-mm-per-prompt, which "
+        "counts items per prompt. Images are charged at width*height*4 "
+        "bytes before the processor resizes them, so a prompt under the "
+        "item limit can still be rejected here."
+    )
+
+
 class MediaDecodedBudget:
     """Thread-safe decoded-media byte accumulator for one request."""
 
@@ -37,10 +49,7 @@ class MediaDecodedBudget:
                 available = limit - self.used - self._reserved
                 if available >= max_bytes or self._reserved == 0:
                     if available <= 0:
-                        raise ValueError(
-                            "Request decoded media exceeds "
-                            "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
-                        )
+                        raise ValueError(_decoded_budget_error(limit))
                     reserved = min(max_bytes, available)
                     self._reserved += reserved
                     return reserved
@@ -56,11 +65,7 @@ class MediaDecodedBudget:
             try:
                 used = self.used + decoded_bytes
                 if decoded_bytes > reserved or used > limit:
-                    raise ValueError(
-                        "Request decoded media exceeds "
-                        f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit} "
-                        f"({used} bytes)."
-                    )
+                    raise ValueError(_decoded_budget_error(limit, used))
                 self.used = used
             finally:
                 self._condition.notify_all()
@@ -78,11 +83,7 @@ class MediaDecodedBudget:
                 self._condition.wait()
             used = self.used + decoded_bytes
             if used > limit:
-                raise ValueError(
-                    "Request decoded media exceeds "
-                    f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit} "
-                    f"({used} bytes)."
-                )
+                raise ValueError(_decoded_budget_error(limit, used))
             self.used = used
 
 

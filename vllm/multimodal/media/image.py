@@ -33,9 +33,43 @@ logger = init_logger(__name__)
 
 MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generated/numpy.lib.format.html#format-version-1-0
 
+# Request media_io_kwargs must not override these server-side limits.
+IMAGE_SIDE_LIMIT_KWARGS = frozenset(
+    {"max_side", "many_threshold", "many_max_side", "image_count"}
+)
+
 # Image decoding backends selectable via
 # `--media-io-kwargs '{"image": {"image_backend": ...}}'`.
 IMAGE_BACKENDS = ("pil", "torchcodec")
+
+
+def reject_image_side(
+    width: int,
+    height: int,
+    *,
+    max_side: int | None,
+    many_threshold: int | None,
+    many_max_side: int | None,
+    image_count: int | None,
+) -> None:
+    """Reject an image whose longer side exceeds the configured cap."""
+    limit = max_side
+    option = "max_side"
+    if (
+        many_threshold is not None
+        and many_max_side is not None
+        and image_count is not None
+        and image_count > many_threshold
+        and (max_side is None or many_max_side < max_side)
+    ):
+        limit = many_max_side
+        option = "many_max_side"
+    if limit is None or max(width, height) <= limit:
+        return
+    raise ValueError(
+        f"Image dimensions {width}x{height} exceed the maximum side of "
+        f"{limit} px (--limit-mm-per-prompt image {option})."
+    )
 
 
 class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
@@ -50,6 +84,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         *,
         decoded_budget: MediaDecodedBudget | None = None,
         max_filesize_mb: int | float | None = 256,
+        max_side: int | None = None,
+        many_threshold: int | None = None,
+        many_max_side: int | None = None,
+        image_count: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(max_filesize_mb=max_filesize_mb)
@@ -58,6 +96,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # (i.e. no conversion, alpha channel is preserved as-is).
         self.image_mode = image_mode
         self.decoded_budget = decoded_budget
+        self.max_side = max_side
+        self.many_threshold = many_threshold
+        self.many_max_side = many_max_side
+        self.image_count = image_count
 
         # The torchcodec backend returns CHW uint8 tensors instead of PIL
         # images, for the images it supports.
@@ -134,6 +176,14 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
                     f"the maximum of {max_pixels} pixels. Set "
                     f"VLLM_MAX_IMAGE_PIXELS to increase this limit."
                 )
+            reject_image_side(
+                w,
+                h,
+                max_side=self.max_side,
+                many_threshold=self.many_threshold,
+                many_max_side=self.many_max_side,
+                image_count=self.image_count,
+            )
             if self.decoded_budget is not None:
                 self.decoded_budget.charge(w * h * 4)
             if (

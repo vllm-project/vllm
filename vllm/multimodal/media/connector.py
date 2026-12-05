@@ -23,6 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from urllib3.util import Url, parse_url
 
 import vllm.envs as envs
+from vllm.config.multimodal import ImageDummyOptions
 from vllm.connections import (
     HTTPConnection,
     MediaDownloadSizeExceededError,
@@ -39,7 +40,7 @@ from vllm.utils.registry import ExtensionManager
 
 from .audio import AudioEmbeddingMediaIO, AudioMediaIO
 from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
-from .image import ImageEmbeddingMediaIO, ImageMediaIO
+from .image import IMAGE_SIDE_LIMIT_KWARGS, ImageEmbeddingMediaIO, ImageMediaIO
 from .video import VideoEmbeddingMediaIO, VideoMediaIO
 
 logger = init_logger(__name__)
@@ -231,6 +232,8 @@ class MediaConnector:
         allowed_media_domains: list[str] | None = None,
         decoded_budget: MediaDecodedBudget | None = None,
         download_budget: MediaRequestDownloadBudget | None = None,
+        image_count: int | None = None,
+        image_side_limits: ImageDummyOptions | None = None,
     ) -> None:
         """Args:
         media_io_kwargs: Additional args passed to process media
@@ -272,6 +275,8 @@ class MediaConnector:
         self.allowed_media_domains = allowed_media_domains
         self.decoded_budget = decoded_budget
         self.download_budget = download_budget
+        self.image_count = image_count
+        self.image_side_limits = image_side_limits
 
         # Media download cache (opt-in via VLLM_MEDIA_CACHE)
         self._media_cache_dir: str | None = None
@@ -301,10 +306,27 @@ class MediaConnector:
                     media_cache,
                 )
 
-    def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:
+    def _image_io(
+        self, image_mode: str | None = "RGB", *, side_limits: bool = False
+    ) -> ImageMediaIO:
+        image_kwargs = {
+            key: value
+            for key, value in self.media_io_kwargs.get("image", {}).items()
+            if key not in IMAGE_SIDE_LIMIT_KWARGS
+        }
+        limit_kwargs: dict[str, Any] = {}
+        if side_limits and self.image_side_limits is not None:
+            limits = self.image_side_limits
+            limit_kwargs = {
+                "max_side": limits.max_side,
+                "many_threshold": limits.many_threshold,
+                "many_max_side": limits.many_max_side,
+                "image_count": self.image_count,
+            }
         return ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
+            **({"image_mode": image_mode} | image_kwargs),
             decoded_budget=self.decoded_budget,
+            **limit_kwargs,
         )
 
     def _get_cached_bytes(self, url: str) -> bytes | None:
@@ -609,7 +631,7 @@ class MediaConnector:
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = self._image_io(image_mode)
+        image_io = self._image_io(image_mode, side_limits=True)
 
         try:
             return self.load_from_url(
@@ -633,7 +655,7 @@ class MediaConnector:
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = self._image_io(image_mode)
+        image_io = self._image_io(image_mode, side_limits=True)
 
         try:
             return await self.load_from_url_async(

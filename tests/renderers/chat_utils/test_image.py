@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import warnings
+from io import BytesIO
 
+import pybase64
 import pytest
 import torch
+from PIL import Image
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
@@ -1457,5 +1460,104 @@ def test_parse_chat_messages_multiple_images_interleave_with_placeholders(
                 }
             ],
             phi3v_model_config_mm_interleaved,
+            content_format="string",
+        )
+
+
+def _png_data_url(width: int, height: int) -> str:
+    buffer = BytesIO()
+    Image.new("RGB", (width, height), (1, 2, 3)).save(buffer, format="PNG")
+    payload = pybase64.b64encode(buffer.getvalue()).decode()
+    return f"data:image/png;base64,{payload}"
+
+
+def _image_messages(url: str, count: int) -> list:
+    content: list = [
+        {"type": "image_url", "image_url": {"url": url}} for _ in range(count)
+    ]
+    content.append({"type": "text", "text": "Describe the images."})
+    return [{"role": "user", "content": content}]
+
+
+@pytest.fixture(scope="function")
+def phi3v_model_config_side_limits():
+    return ModelConfig(
+        PHI3V_MODEL_ID,
+        runner="generate",
+        trust_remote_code=True,
+        limit_mm_per_prompt={
+            "image": {
+                "count": 3,
+                "max_side": 8000,
+                "many_threshold": 2,
+                "many_max_side": 32,
+            },
+        },
+    )
+
+
+def test_count_chat_images_before_decode():
+    """Pixel images are counted before decode. Embeddings are not."""
+    from vllm.renderers.chat_utils.chat_message import count_chat_images
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,aa"},
+                },
+                {"type": "text", "text": "hi"},
+                {"type": "image_pil", "image_pil": None},
+            ],
+        },
+        {"role": "user", "content": "plain text"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,bb"},
+                {"image_url": "data:image/png;base64,cc"},
+                {"type": "image_embeds", "image_embeds": "abc"},
+            ],
+        },
+    ]
+    assert count_chat_images(messages) == 4
+    assert count_chat_images([{"role": "user", "content": "none"}]) == 0
+
+
+def test_parse_chat_messages_many_image_side_limit(phi3v_model_config_side_limits):
+    """Two images under max_side load; a third crosses many_max_side."""
+    url = _png_data_url(64, 8)
+    _, mm_data, _ = parse_chat_messages(
+        _image_messages(url, 2),
+        phi3v_model_config_side_limits,
+        content_format="string",
+    )
+    assert_mm_data_is_image_input(mm_data, 2)
+    with pytest.raises(ValueError, match="image many_max_side"):
+        parse_chat_messages(
+            _image_messages(url, 3),
+            phi3v_model_config_side_limits,
+            content_format="string",
+        )
+
+
+@pytest.mark.asyncio
+async def test_parse_chat_messages_many_image_side_limit_async(
+    phi3v_model_config_side_limits,
+):
+    """Async parsing uses the same per-request side limit."""
+    url = _png_data_url(64, 8)
+    _, mm_data, _ = await parse_chat_messages_async(
+        _image_messages(url, 2),
+        phi3v_model_config_side_limits,
+        content_format="string",
+    )
+    assert_mm_data_is_image_input(mm_data, 2)
+    with pytest.raises(ValueError, match="image many_max_side"):
+        await parse_chat_messages_async(
+            _image_messages(url, 3),
+            phi3v_model_config_side_limits,
             content_format="string",
         )
