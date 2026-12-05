@@ -8,7 +8,7 @@ ARG TRITON_VERSION=3.9.0+git0a6e13e6.rocm${ROCM_SDK_VERSION}
 ARG APEX_VERSION=1.13.0+rocm${ROCM_SDK_VERSION}
 
 
-ARG FA_BRANCH="98c1cee0ed59307833841cdbf567fe336ceec13a"
+ARG FA_BRANCH="a135446e"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
 ARG AITER_BRANCH="v0.1.30.post2"
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
