@@ -256,6 +256,8 @@ class InklingMultiTokenPredictor(nn.Module):
 
 
 class InklingMTP(nn.Module, SupportsMultiModalEmbeddings):
+    # its loader bypasses the weight loaders of same-shape (TP 1) parameters
+    reloads_online_quant_layerwise = True
     hf_to_vllm_mapper = _TmlForCausalLMBase.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={"model.mtp.": "model."},
     )

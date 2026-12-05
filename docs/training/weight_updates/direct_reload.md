@@ -30,21 +30,28 @@ refuses, the server refuses to start.
 
 ## Online Quantization
 
-With `VLLM_RELOAD_MODE=direct`, the
+When direct reload applies, the
 [online quantization](../../features/quantization/online.md) schemes below quantize
 each high-precision tensor as it is loaded, into the layout of the matching
 pre-quantized checkpoint; the trainer keeps sending BF16 weights under their
 checkpoint names.
 
 ```bash
-VLLM_RELOAD_MODE=direct vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_block
+vllm serve Qwen/Qwen3-30B-A3B --quantization fp8_per_block \
+    --weight-transfer-config '{"backend": "nccl"}'
 ```
 
 | `--quantization` | Linear layers | MoE layers |
 | - | - | - |
 | `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel`, `mxfp8` | Supported | Supported |
-| `mxfp4` (`--quantization-config.moe mxfp4`) | Refused | Supported |
+| `mxfp4` (`--quantization-config.moe mxfp4`) | No (layerwise) | Supported |
 | `nvfp4_per_token` | Stay BF16 | Supported |
+
+`fp8_per_tensor` quantizes each shard of a merged layer (QKV, gate/up) as it
+arrives, then requantizes the layer to one scale, so its values differ slightly
+from the online method's single quantization of the merged weight. MXFP4 MoE
+layers pick their kernel as an MXFP4 checkpoint does, so their activation
+format can differ from the online method's.
 
 With NVFP4, the w1 and w3 (gate and up) weights of an expert share one global
 scale, so both must arrive in the same update (between one
@@ -56,12 +63,21 @@ arrives, and an update that delivers only one of them fails at finish.
 
 - Weight offloading, `torchao` quantization, and `draft_lm_head_quantization`.
 - LoRA, in `auto` mode only.
-- Online quantization. With `VLLM_RELOAD_MODE=direct` the schemes in the table
-  above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,
-  `int8_per_channel_weight_only`, `lut_b_moe`, a quantized lm_head, activation
-  overrides, `hadamard_size`, re-quantization of checkpoint-quantized layers,
-  gpt-oss models, and `fp8_per_block` linear layers whose tensor-parallel
-  shards are not multiples of 128.
+- Online quantization, unless the config lets every online layer quantize on
+  load: schemes from the table above for `--quantization` or the
+  `linear`/`moe` specs, no `targets`, activation override or `hadamard_size`,
+  a text-only model, and for `fp8_per_block` MLP and attention widths that
+  split into whole 128 blocks per TP shard (a draft is checked against its
+  target's widths). Also layerwise: EPLB, online
+  quantization composed with a pre-quantized checkpoint, and model classes
+  that load some layers around their weight loaders (gpt-oss, OpenAI Privacy
+  Filter, Step3, K2 Horizon, Nemotron-Parse, Muse Spark, Inkling and MiMo-V2
+  MTP drafts). A model the check misses still starts when a layer is left
+  online, and its first weight update fails; a load around a quantizing loader
+  fails at startup, since the model would serve unquantized values. Start
+  either with `VLLM_RELOAD_MODE=layerwise`. `VLLM_RELOAD_MODE=direct` decides
+  per layer (the listed classes keep the online methods) and refuses online
+  layers.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.

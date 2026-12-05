@@ -1168,7 +1168,10 @@ class Base(
             converter = pattern_to_converter[converter_pattern]
             quant_method = getattr(loader[0], "quant_method", None)
             # Online quantization loads unquantized weights and quantizes them after
-            online = getattr(quant_method, "uses_meta_device", False)
+            # or as they load (`quantizes_on_load`)
+            online = getattr(quant_method, "uses_meta_device", False) or getattr(
+                loader[0], "quantizes_on_load", False
+            )
             if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
                 # Unlike a split's (above), a join's other tensors aren't converted
                 if len(converter.target_patterns) < 2:

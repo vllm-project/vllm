@@ -426,6 +426,34 @@ class TestRefusals:
         with pytest.raises(RuntimeError, match="online quantization"):
             _cold_start(_checkpoint())
 
+    def test_load_bypassing_online_quantization_refused(self, monkeypatch):
+        # a model writing the weight without its loader leaves it unquantized
+        init = _ToyModel.__init__
+
+        def with_bypass(self):
+            init(self)
+            self.online.weight.weight_loader = default_weight_loader
+
+        monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
+            _cold_start(_checkpoint())
+
+        # a mixed model (it cannot update) must not serve them either
+        def mixed_with_bypass(self):
+            with_bypass(self)
+            self._unreloadable = "a mixed model"
+
+        monkeypatch.setattr(_ToyModel, "__init__", mixed_with_bypass)
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
+            _cold_start(_checkpoint())
+        monkeypatch.setattr(_ToyModel, "__init__", with_bypass)
+        # after a dummy start (nothing loaded), the first update checks it
+        with _DEVICE:
+            model = _ToyModel()
+        process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
+        with pytest.raises(RuntimeError, match="not loaded through the weight loaders"):
+            _reload(model, _checkpoint())
+
     @pytest.mark.parametrize("method_cls", ["HummingLinearMethod", "HummingMoEMethod"])
     def test_humming_refused(self, monkeypatch, method_cls):
         # its post-load processing runs only once per quant method
@@ -797,8 +825,16 @@ def test_auto_refused_model_reloads_layerwise(monkeypatch):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     config = _config(weight_transfer_config=_IPC)
     monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    # with a layer quantized on load it can reload neither way: it starts,
+    # and its first update fails
+    mixed = _ToyModel()
+    mixed.proj.shared_expert_online_loader = object()  # refused in direct mode
+    record_checkpoint_layout(mixed)
+    with pytest.raises(RuntimeError, match="VLLM_RELOAD_MODE=layerwise"):
+        start_reload(mixed)
     target = _ToyModel()
-    target.proj.shared_expert_online_loader = object()  # refused in direct mode
+    target.proj.shared_expert_online_loader = object()
+    target.online.quantizes_on_load = False
     record_checkpoint_layout(target)
     calls = []
     monkeypatch.setattr(

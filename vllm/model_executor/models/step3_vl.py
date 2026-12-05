@@ -496,6 +496,7 @@ class Step3VLForConditionalGeneration(
     )
 
     supports_encoder_tp_data = True
+    reloads_online_quant_layerwise = True  # as its Step3 text model
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

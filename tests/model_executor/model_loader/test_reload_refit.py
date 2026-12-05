@@ -7,7 +7,8 @@ reloads B and then A through the worker's weight-update session, in
 device-tensor chunks, optionally inside a level-2 sleep. After each reload,
 on every rank:
 - every tensor and scalar reachable from the model equals the reference
-  (B: a fresh engine started in layerwise mode; A: its own cold start);
+  (B: a fresh engine started in layerwise mode, or in the default mode for
+  online quantization; A: its own cold start);
 - no tensor moved; cold-start storages are kept alive, so a free and
   reallocation shows as a move;
 - no allocator block appeared or disappeared, and the peak stays bounded;
@@ -447,6 +448,19 @@ REFIT_CASES = [
     # TRT-LLM MXFP4 permute indices)
     RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
     RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
+    # online quantization reloads directly through the checkpoint methods
+    RefitCase(
+        "qwen3",
+        "bf16-online-fp8",
+        "Qwen/Qwen3-0.6B",
+        engine=dict(quantization="fp8_per_tensor"),
+    ),
+    RefitCase(
+        "deepseek-v3",
+        "bf16-online-fp8-block",
+        DEEPSEEK_V3,
+        engine=dict(quantization="fp8_per_block"),
+    ),
     # two GPUs
     *(
         RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
@@ -513,7 +527,9 @@ async def test_refit_equals_fresh(
     folder_a, folder_b, unchanged = checkpoints(case)
 
     if case.reference_key not in references:
-        async with _engine(folder_b, case, "layerwise", monkeypatch) as fresh:
+        # layerwise would build the online methods, not the checkpoint ones
+        fresh_mode = "auto" if "online" in case.quant else "layerwise"
+        async with _engine(folder_b, case, fresh_mode, monkeypatch) as fresh:
             # generate first: lazily cached attributes are then set everywhere
             fresh_tokens = await _generate(fresh, case)
             fresh_digests, _, _ = zip(*await _rpc(fresh, _inspect))

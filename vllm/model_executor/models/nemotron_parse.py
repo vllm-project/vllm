@@ -619,6 +619,8 @@ class RadioWithNeck(nn.Module):
 )
 class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
     supports_mm_device_do_normalize = True
+    # `RadioWithNeck.sum_proj` loads with `default_weight_loader`
+    reloads_online_quant_layerwise = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

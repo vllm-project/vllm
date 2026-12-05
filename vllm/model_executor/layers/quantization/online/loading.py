@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+import copy
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import Any
 
@@ -24,8 +27,12 @@ def _load_quantized(layer: torch.nn.Module, name: str, *scale_names: str):
     """Load `(values, *scales)` as a checkpoint of that layout is loaded."""
     load = getattr(getattr(layer, name), "weight_loader", default_weight_loader)
     layer.quantizes_on_load = True
+    # which of these ran: cold start checks no load bypassed them
+    loaded = layer.__dict__.setdefault("_quantized_on_load", {})
+    loaded[name] = False
 
     def load_quantized(param, quantized, *args, **kwargs):
+        loaded[name] = True
         values, *scales = quantized
         for scale_name, scale in zip(scale_names, scales):
             scale_param = getattr(layer, scale_name)
@@ -107,6 +114,123 @@ def _nvfp4_on_load(layer: torch.nn.Module, method: Any) -> None:
     method.process_weights_after_loading = process_weights_after_loading
 
 
+_keep_online_methods: ContextVar[bool] = ContextVar(
+    "keep_online_methods", default=False
+)
+
+
+@contextmanager
+def keep_online_methods() -> Iterator[None]:
+    """Build with the online methods (layerwise reload): for model classes
+    that load around their weight loaders, and the weight cache's layout."""
+    token = _keep_online_methods.set(True)
+    try:
+        yield
+    finally:
+        _keep_online_methods.reset(token)
+
+
+def keeps_online_methods() -> bool:
+    return _keep_online_methods.get()
+
+
+def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
+    """Whether `checkpoint_method` has a method for this weight key (shapes,
+    activation and Hadamard aside); keep in sync with it."""
+    from vllm.model_executor.layers.quantization.utils import quant_utils as qu
+
+    both = (
+        qu.kFp8StaticTensorSym,
+        qu.kFp8Static128BlockSym,
+        qu.kFp8StaticChannelSym,
+        qu.kMxfp8Static,
+    )
+    return weight in both or (is_moe and weight in (qu.kMxfp4Static, qu.kNvfp4Static))
+
+
+# configs with layers one head count wide (mamba heads, per-head attention gates)
+_PER_HEAD_KEYS = (
+    "mamba_num_heads",
+    "mamba_n_heads",
+    "n_mamba_heads",
+    "mamba_d_state",
+    "ssm_state_size",
+    "state_size",
+    "use_head_wise_attn_gate",
+    "gating",
+)
+
+
+def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
+    """Whether the config's MLP, attention and GDN widths split into whole 128
+    blocks per TP shard (block FP8 checkpoint methods); unreadable ones do not."""
+    get = partial(getattr, hf_config)
+    try:
+        heads, kv_heads = get("num_attention_heads", 0), get("num_key_value_heads", 0)
+        head_dim = get("head_dim", None) or (heads and get("hidden_size") // heads)
+        mlp = [v for k, v in vars(hf_config).items() if k.endswith("intermediate_size")]
+        mlp.append(get("intermediate_size", 0))  # may be an attribute_map alias
+        # GDN merges per-head b/a projections (linear_num_value_heads wide)
+        gdn = get("linear_num_value_heads", 0)
+        widths = [*mlp, heads * head_dim, kv_heads * head_dim, gdn]
+        if tp_size > 1 and any(getattr(hf_config, k, None) for k in _PER_HEAD_KEYS):
+            return False  # mamba in_proj and per-head gates shard to heads / tp
+        if (get("q_lora_rank", None) or 0) % 128:  # MLA's fused q/kv-a, not split
+            return False
+        flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
+        return all(w % (128 * tp_size) == 0 for w in flat if w)
+    except Exception:  # remote-code configs may raise anything
+        return False
+
+
+def _block_shapes_fit(layer: torch.nn.Module) -> bool:
+    """Whether the block FP8 checkpoint linear method accepts this layer's shards."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        validate_fp8_block_shape,
+    )
+
+    try:
+        validate_fp8_block_shape(
+            layer,
+            layer.input_size,
+            layer.output_size,
+            # a replicated layer has not set its input partition yet
+            getattr(layer, "input_size_per_partition", layer.input_size),
+            layer.output_partition_sizes,
+            [128, 128],
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _moe_block_shapes_fit(moe: Any) -> bool:
+    """Whether the block FP8 checkpoint MoE method accepts these experts' shards,
+    refining or padding its blocks as it would."""
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        resolve_fp8_moe_weight_block_shape,
+    )
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        validate_fp8_block_shape_moe,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+    )
+
+    trial = copy.copy(moe)  # padding the shards resizes the config
+    try:
+        _, refine = resolve_fp8_moe_weight_block_shape(
+            trial, [128, 128], kFp8Dynamic128Sym, True
+        )
+        if refine is None:
+            validate_fp8_block_shape_moe(
+                trial.intermediate_size_per_partition, [128, 128]
+            )
+    except ValueError:
+        return False
+    return True
+
+
 def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
     """The pre-quantized checkpoint method that `spec` stands for, if any."""
     from compressed_tensors.quantization import QuantizationArgs
@@ -131,6 +255,10 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
         return None
     weight, ckpt = spec.weight, modelopt.CkptCtx()
     block = weight == qu.kFp8Static128BlockSym
+    if block and not (
+        _moe_block_shapes_fit(moe) if is_moe else _block_shapes_fit(layer)
+    ):
+        return None  # the online method pads partial blocks
     if weight in (qu.kFp8StaticTensorSym, qu.kFp8Static128BlockSym):
         cfg = fp8.Fp8Config(weight_block_size=[128, 128] if block else None)
         method = fp8.Fp8MoEMethod(cfg, layer) if is_moe else fp8.Fp8LinearMethod(cfg)
