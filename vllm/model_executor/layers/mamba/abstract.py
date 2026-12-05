@@ -30,12 +30,15 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     requires_grid_checkpoint_alignment: bool = False
 
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        """Bind runtime state views or unpack a raw `[B, 1, 1, C]` int8 page.
 
         Each block's `C` bytes hold the layer's states (e.g. conv, ssm)
         packed back to back by dtype/shape.
         """
+        if isinstance(kv_cache, tuple):
+            self.kv_cache = kv_cache
+            return
         pages = kv_cache.squeeze(dim=(1, 2))
         states: list[torch.Tensor] = []
         offset = 0
