@@ -189,7 +189,7 @@ Enable it on **every** instance that shares a secondary tier. The canonical form
 
 Requirements and limitations:
 
-- Supported layers: full and sliding-window attention whose KV heads divide evenly across TP ranks, and MLA attention. Per-token-head KV-cache quantization isn't supported.
+- Supported layers: full, sliding-window, and chunked-local attention with compatible KV head counts, and MLA attention. Mixed chunked-local/full-attention models are supported. Per-token-head KV-cache quantization isn't supported.
 - Tensor parallelism only: pipeline parallelism, prefill context parallelism (PCP), and decode context parallelism (DCP) are not supported, and the offload workers must be exactly the TP group.
 - Packed and cross-layer KV cache layouts are not supported.
 - Among the built-in specs, only `TieringOffloadingSpec` supports it. Others, including `CPUOffloadingSpec` and `FSOffloadingSpec`, fail at startup; for direct storage, use `TieringOffloadingSpec` with an `fs` secondary tier instead.

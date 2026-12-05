@@ -226,6 +226,7 @@ def build_offloading_config(
             if not (
                 issubclass(group.manager_cls, FullAttentionManager)
                 or issubclass(group.manager_cls, SlidingWindowManager)
+                or issubclass(group.manager_cls, ChunkedLocalAttentionManager)
             ):
                 return False
             return (

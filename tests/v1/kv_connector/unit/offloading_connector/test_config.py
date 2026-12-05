@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    derive_canonical_mappings,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -25,6 +29,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     HiSparseResidentManager,
     MambaManager,
@@ -41,8 +46,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheStage,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+)
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -1244,6 +1255,102 @@ def test_canonical_layout_gate(kv_cache_groups, certified):
     assert _parallelism_agnostic(kv_cache_groups, canonical=True) is certified
 
 
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_chunked_local_canonical_gate(tp_size, hybrid):
+    """Chunked-local head shards are portable only with canonical storage."""
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=4 // tp_size,
+        head_size=128,
+        dtype=torch.float32,
+    )
+    specs: list[KVCacheSpec | KVCacheLayerConfig] = [
+        ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=128)
+    ]
+    if hybrid:
+        specs.append(replace(_full_attention_spec(), num_kv_heads=4 // tp_size))
+    kv_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=_groups(*specs)
+    )
+    for canonical in (False, True):
+        config = _make_vllm_config(
+            tensor_parallel_size=tp_size,
+            extra_config={"canonical_layout": canonical},
+        )
+        assert (
+            build_offloading_config(config, kv_config).parallel.is_parallelism_agnostic
+            is canonical
+        )
+
+
+@pytest.mark.parametrize(
+    "unsupported", ["heads", "quantization", "mamba", "pp", "pcp", "dcp"]
+)
+def test_chunked_local_canonical_gate_rejects_unsupported(unsupported):
+    """Adding a spec type must retain per-layer and topology restrictions."""
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float32,
+    )
+    config = _make_vllm_config(
+        tensor_parallel_size=2, extra_config={"canonical_layout": True}
+    )
+    if unsupported == "heads":
+        spec = replace(spec, num_kv_heads=1)
+    elif unsupported == "quantization":
+        spec = replace(spec, kv_quant_mode=KVQuantMode.FP8_PER_TOKEN_HEAD)
+    elif unsupported in ("pp", "pcp", "dcp"):
+        axis = {"pp": "pipeline", "pcp": "prefill_context", "dcp": "decode_context"}
+        setattr(config.parallel_config, f"{axis[unsupported]}_parallel_size", 2)
+        if unsupported != "dcp":
+            config.parallel_config.world_size = 4
+    groups = _groups(
+        ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=128)
+    )
+    if unsupported == "mamba":
+        groups.extend(_make_mamba_hybrid_kv_cache_config().kv_cache_groups)
+    kv_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups)
+    assert not build_offloading_config(
+        config, kv_config
+    ).parallel.is_parallelism_agnostic
+
+
+def test_chunked_local_canonical_rejects_uncertified_runtime_layout():
+    """A static portability claim cannot admit opaque bytes into a shared tier."""
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float32,
+    )
+    config = _make_vllm_config(
+        tensor_parallel_size=2,
+        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
+    )
+    kv_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=_groups(
+            ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=128)
+        ),
+    )
+    offload_config = build_offloading_config(config, kv_config)
+    assert offload_config.parallel.is_parallelism_agnostic
+    # The shape is recognized, but K/V are interleaved along the token axis.
+    cache = torch.zeros(2, 16, 2, 2, 128).permute(0, 2, 1, 3, 4)
+    mapping = derive_canonical_mappings(config, kv_config, {"l0": cache})["l0"]
+    assert not mapping.parallelism_agnostic
+    kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(cache, spec.page_size_bytes)],
+        group_data_refs=[[CanonicalKVCacheRef(0, spec.page_size_bytes, mapping)]],
+    )
+    with pytest.raises(RuntimeError, match="could not certify every layer"):
+        TieringOffloadingSpec(offload_config)._validate_canonical_refs(kv_caches)
+
+
 @pytest.mark.parametrize(
     ("spec"),
     [_SWA_MLA_SPEC, _mla_spec(tokens_per_state=2)],
@@ -1343,7 +1450,10 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
     [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],
     ids=["sharded", "fully-replicated", "partially-replicated", "noncanonical"],
 )
-def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, canonical):
+@pytest.mark.parametrize("chunked_local", [False, True])
+def test_canonical_gqa_file_size_matches_across_tp(
+    total_kv_heads, tp_size, canonical, chunked_local
+):
     """A shared file namespace must not grow when TP replicates KV heads."""
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
@@ -1363,7 +1473,16 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     kv_config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"],
+                ChunkedLocalAttentionManager.layer_config(
+                    cache_spec, attention_chunk_size=128
+                )
+                if chunked_local
+                else cache_spec,
+            )
+        ],
     )
     off_config = build_offloading_config(config, kv_config)
     off = TieringOffloadingSpec(off_config)
