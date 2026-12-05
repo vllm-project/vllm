@@ -17,7 +17,8 @@ configs with `assert_reload`, so elsewhere a silently skipped reload
 
 Covers both KV offloading connectors (OffloadingConnector and
 SimpleCPUOffloadConnector) across five architecture families, plus
-UMBPStoreConnector on ROCm for Gemma 4 and Qwen 3.8:
+UMBPStoreConnector on ROCm for Gemma 4, Qwen 3.8, GLM-5.3 (sparse MLA with
+MTP) and GLM-5.3-Flash (hybrid KDA with MTP):
   - Hybrid Mamba (NemotronH: attention + Mamba)
   - Heterogeneous head dim (Gemma 4)
   - Hybrid GDN (Qwen 3.5: attention + GatedDeltaNet)
@@ -305,6 +306,94 @@ MODELS = [
             startup_timeout=2400,
         ),
         id="umbp-qwen3.8-flash-next-fp8",
+        marks=pytest.mark.skipif(
+            not (current_platform.is_rocm() and mori_has_umbp()),
+            reason="requires ROCm and MORI built with UMBP",
+        ),
+    ),
+    pytest.param(
+        OffloadingModelConfig(
+            id="umbp-glm-5.3-fp8",
+            model="zai-org/GLM-5.3",
+            connector="UMBPStoreConnector",
+            # Thinking is always on for this model, so it needs chat mode
+            # and an output budget large enough to reach the answer.
+            # Scores 0.990 on 4x MI350X.
+            accuracy_threshold=0.90,
+            assert_reload=True,
+            max_tokens=1024,
+            use_chat_completions=True,
+            extra_server_args=[
+                "--tensor-parallel-size",
+                "4",
+                "--tokenizer-mode",
+                "glm5_next",
+                "--kv-cache-dtype",
+                "fp8_e4m3",
+                "--speculative-config.method",
+                "mtp",
+                "--speculative-config.num_speculative_tokens",
+                "5",
+                "--reasoning-parser",
+                "glm47",
+                "--linear-backend",
+                "aiter",
+                "--moe-backend",
+                "aiter",
+            ],
+            env_dict={
+                "VLLM_ROCM_USE_AITER": "1",
+                "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS": "1",
+                "VLLM_USE_RUST_FRONTEND": "1",
+            },
+            cpu_offload_gib=16,
+            startup_timeout=2400,
+        ),
+        id="umbp-glm-5.3-fp8",
+        marks=pytest.mark.skipif(
+            not (current_platform.is_rocm() and mori_has_umbp()),
+            reason="requires ROCm and MORI built with UMBP",
+        ),
+    ),
+    pytest.param(
+        OffloadingModelConfig(
+            id="umbp-glm-5.3-flash-fp8",
+            model="zai-org/GLM-5.3-Flash",
+            connector="UMBPStoreConnector",
+            # Block size is 1152 (Mamba align): 5-shot prompts (~650 tokens)
+            # never fill a block, so 12 shots are used as for Qwen 3.8.
+            # Thinking is always on, so it needs chat mode and an output
+            # budget large enough to reach the answer.
+            # Scores 0.985-0.990 on 4x MI350X.
+            num_shots=12,
+            accuracy_threshold=0.90,
+            assert_reload=True,
+            max_tokens=1024,
+            use_chat_completions=True,
+            extra_server_args=[
+                "--tensor-parallel-size",
+                "4",
+                "--tokenizer-mode",
+                "glm5_next",
+                "--speculative-config.method",
+                "mtp",
+                "--speculative-config.num_speculative_tokens",
+                "5",
+                "--reasoning-parser",
+                "glm47",
+                "--attention-backend",
+                "ROCM_AITER_MLA_SPARSE",
+            ],
+            env_dict={
+                "VLLM_ROCM_USE_AITER": "1",
+                "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS": "1",
+                "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA": "1",
+                "VLLM_USE_RUST_FRONTEND": "1",
+            },
+            cpu_offload_gib=16,
+            startup_timeout=2400,
+        ),
+        id="umbp-glm-5.3-flash-fp8",
         marks=pytest.mark.skipif(
             not (current_platform.is_rocm() and mori_has_umbp()),
             reason="requires ROCm and MORI built with UMBP",
