@@ -926,6 +926,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Gemma4ForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-E2B-it",
     ),
+    "Gemma4ForSlotDecision": _HfExamplesInfo(
+        "baselabs/bison-1",
+        max_model_len=4096,
+    ),
     "Gemma4UnifiedForConditionalGeneration": _HfExamplesInfo(
         "google/gemma-4-12B-it",
     ),
@@ -1393,6 +1397,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "baselabs/elephant-1",
         extras={"mammoth": "baselabs/mammoth-1"},
         max_model_len=4096,
+    ),
+    "Qwen4MoeForConditionalGeneration": _HfExamplesInfo(
+        "Qwen/Qwen4-35B-A3B",
+        trust_remote_code=True,
+        extras={"fp8": "Qwen/Qwen4-35B-A3B-FP8"},
     ),
     "Qwen4ExpForConditionalGeneration": _HfExamplesInfo(
         "",
