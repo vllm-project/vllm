@@ -360,6 +360,7 @@ if TYPE_CHECKING:
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: bool = True
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
+    VLLM_XPU_QWEN4_QSA_SYCL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
@@ -2459,6 +2460,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_XPU_USE_SAMPLER_KERNEL": lambda: bool(
         int(os.getenv("VLLM_XPU_USE_SAMPLER_KERNEL", "1"))
+    ),
+    # Run Qwen4Exp QSA sparse attention over a BF16 KV cache with the
+    # vllm-xpu-kernels SYCL op when the installed vllm-xpu-kernels provides it.
+    # 0 keeps the Triton kernel.
+    "VLLM_XPU_QWEN4_QSA_SYCL": lambda: bool(
+        int(os.getenv("VLLM_XPU_QWEN4_QSA_SYCL", "1"))
     ),
     # Kernel backend for INC weight-only intN (WNA16) linear layers on XPU.
     # "auto" keeps the default preference order (ARK when importable, else the
