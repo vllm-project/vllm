@@ -310,7 +310,9 @@ def FusedMoEFactory(
         placement_strategy=vllm_config.parallel_config.expert_placement_strategy,
         enable_eplb=eplb_state is not None,
         num_fused_shared_experts=num_fused_shared_experts,
-        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled() and is_act_and_mul,
+        # AITER's only non-gated MoE is the gate-only ReLU² one.
+        rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled()
+        and (is_act_and_mul or moe_activation == MoEActivation.RELU2_NO_MUL),
     )
 
     # TODO(bnell): we should not have to create a router if the kernel is

@@ -1984,6 +1984,31 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2.is_shuffled = True
             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
+        if activation == MoEActivation.RELU2_NO_MUL:
+            # Gate-only W1 (no gate/up halves): both GEMMs take AITER's
+            # non-gate/up A16W4 layout, as the CK-Tile ReLU² stage 1 expects.
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, False
+            )
+            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w2_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.reshape(-1, w13_scale_raw.shape[-1]), num_experts, False
+            )
+            w2_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w2_scale_raw.reshape(-1, w2_scale_raw.shape[-1]), num_experts, False
+            )
+            w13.is_shuffled = True
+            w2.is_shuffled = True
+            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
         import os
 
         # Interleaved a16w4 only (DeepSeekV4 etc.). AITER uses this bound to
@@ -2428,6 +2453,12 @@ def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> tuple[QuantKey | None, QuantKey | None]:
+    # Both backends use AiterMxfp4Experts but execute different precisions.
+    if mxfp4_backend in (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+    ):
+        return kMxfp4Static, _backend_activation_key(mxfp4_backend)
     for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
         if experts_cls._supports_quant_scheme(weight_key, activation_key):
             return weight_key, activation_key
