@@ -21,7 +21,10 @@ Couvre :
      feedback de réparation (mesuré 04/12 : l'ajouter au prompt a basculé un
      booléen juste en faux) ;
   6. HTTP : spec invalide → 200 `stage: reject`, hors compteur en sonde ;
-  7. /openapi.json publie `spec` dans le schéma de /v1/task.
+  7. /openapi.json publie `spec` dans le schéma de /v1/task ;
+  8. #694 : sous `verbatim`, un nombre absent des Données est refusé même
+     s'il est dans l'enum (le verbatim ne couvrait que les chaînes) ;
+     `verbatim:false` en dispense.
 
 Exécution : python -m pytest myia_vllm/scripts/testing/test_voltron_extract_spec.py -v
 Preuve rouge : VOLTRON_SERVER_SRC=<serveur sans spec> python test_voltron_extract_spec.py
@@ -187,6 +190,50 @@ def test_openapi_publie_spec():
         "application/json"]["schema"]["properties"]
     assert "spec" in props, sorted(props)
     assert "pattern" in props["spec"]["description"], props["spec"]
+
+
+def test_nombre_absent_de_la_source_rejete_meme_dans_enum():
+    """#694 : sous `verbatim`, un nombre absent des Données est refusé, même
+    s'il figure dans l'enum.
+
+    Mesuré 04/12 18:0xZ (service :5029, `main` 6919e8ba3b) : `spec = {montant:
+    {enum: [999]}}` sur une source qui dit 1250 → tour 1 le modèle extrait 1250,
+    le gate le refuse (hors enum), le feedback porte l'enum, tour 2 le modèle
+    écrit 999 — absent de la source — et le gate l'ACCEPTAIT : une extraction
+    juste devenue fausse et valide (`ok:true`, 2 tours). Cause : `verbatim` ne
+    vérifiait que les chaînes. Un nombre doit figurer dans les Données, même
+    règle de bornes que le contrat `numbers`.
+    """
+    facture = "La facture F-22 s'eleve a 1250 euros, payee le 3 mars."
+    scratch = tempfile.mkdtemp(prefix="vhs_")
+    mod = load_module(scratch)
+    # 1. le reproducer : 999 dans l'enum, absent de la source ⇒ refusé
+    _c, gate, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
+                           spec={"montant": {"enum": [999]}})
+    ok, why = gate('{"montant": 999}')
+    assert ok is False and "999" in why, (ok, why)
+    # 1250, la vraie valeur, reste refusé par l'enum seul (inchangé)
+    ok, why = gate('{"montant": 1250}')
+    assert ok is False and "spec" in why, (ok, why)
+    # 2. sans enum non plus : un nombre inventé ne passe pas
+    _c, g_int, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
+                            spec={"montant": {"type": "integer"}})
+    assert g_int('{"montant": 1250}')[0] is True, g_int('{"montant": 1250}')
+    ok, why = g_int('{"montant": 999}')
+    assert ok is False and "999" in why, (ok, why)
+    # 3. la vraie valeur, dans l'enum ⇒ acceptée ; 1250.0 = 1250
+    _c, g_ok, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=True,
+                           spec={"montant": {"enum": [1250]}})
+    assert g_ok('{"montant": 1250}')[0] is True, g_ok('{"montant": 1250}')
+    assert g_ok('{"montant": 1250.0}')[0] is True, g_ok('{"montant": 1250.0}')
+    # 4. décimal : la source écrit « , », le JSON rend « . » — même nombre
+    _c, g_dec, _p = gate_of(mod, data="montant 12,5 euros", fields=["montant"],
+                            verbatim=True, spec={"montant": {"type": "number"}})
+    assert g_dec('{"montant": 12.5}')[0] is True, g_dec('{"montant": 12.5}')
+    # 5. `verbatim:false` en dispense : c'est son sens (valeurs reconstruites)
+    _c, g_libre, _p = gate_of(mod, data=facture, fields=["montant"], verbatim=False,
+                              spec={"montant": {"enum": [999]}})
+    assert g_libre('{"montant": 999}')[0] is True, g_libre('{"montant": 999}')
 
 
 if __name__ == "__main__":
