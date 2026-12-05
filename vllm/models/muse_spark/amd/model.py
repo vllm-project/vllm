@@ -59,7 +59,7 @@ from vllm.models.muse_spark.common.layers import (
     materialize_residual_path_constants,
     norm_then_gated_residual,
 )
-from vllm.models.muse_spark.common.moe import MuseSparkMoEConfig, MuseSparkRouter
+from vllm.models.muse_spark.common.moe import MuseSparkRouter
 from vllm.models.muse_spark.common.ops.fused_qk_norm_rope_kv import (
     supports_fused_kv_insert,
 )
@@ -77,6 +77,7 @@ from vllm.transformers_utils.configs.muse_spark import (
     MuseSparkTextConfig,
 )
 
+from . import mega_moe
 from . import ulysses_sp as usp
 from .decode_moe import MuseSparkDecodeMoE
 from .mono import MuseSparkMono, maybe_attach_mono
@@ -84,7 +85,9 @@ from .muse_moe_runner import (
     MuseMoERunner,
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
+    MuseSparkQuarkOCPMXFusedMoE,
     MuseSparkRoutedExperts,
+    MuseSparkUnquantizedFusedMoE,
     token_sharded_moe_output,
 )
 from .ops.fused_norm_expand import fused_rmsnorm_expand
@@ -99,6 +102,9 @@ logger = init_logger(__name__)
 
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
 _ROUTER_BF16X3_MIN_TOKENS = 16
+# Batches of at least this many tokens run the MoE through AITER MegaMoE
+# (`--moe-backend aiter_mega_moe`); smaller ones through the AITER MXFP4 experts.
+_MEGA_MOE_MIN_TOKENS = 4096
 
 
 def _supports_router_bf16x3_device() -> bool:
@@ -263,6 +269,11 @@ class MuseSparkMoE(nn.Module):
             token_sharded_stream_supported(vllm_config)
             and vllm_config.parallel_config.enable_expert_parallel
         )
+        # The drafter's MoE layers never take MegaMoE.
+        is_draft = isinstance(config, MuseSparkDSparkConfig)
+        if not is_draft:
+            mega_moe.validate_mega_moe_config(vllm_config, self.defer_reduce)
+        self.use_mega_moe = not is_draft and mega_moe.mega_moe_requested(vllm_config)
 
         self.ep_size = get_ep_group().device_group.size()
         self.n_routed_experts = config.num_local_experts
@@ -316,6 +327,7 @@ class MuseSparkMoE(nn.Module):
         )
 
         hidden_size = config.moe_hidden_size
+        self.moe_hidden_size = hidden_size
         self.pooler: ReplicatedLinear | None = _pooling_projection(
             config.hidden_size, hidden_size, f"{prefix}.pooler"
         )
@@ -368,10 +380,78 @@ class MuseSparkMoE(nn.Module):
             routed_experts_cls=self.post_norm_routed_experts_cls,
             runner_cls=self.post_norm_runner_cls,
             runner_args={"post_expert_norm": self.post_expert_norm},
-            moe_config_cls=MuseSparkMoEConfig,
+            moe_config_cls=(
+                mega_moe.MuseSparkMegaMoEConfig
+                if self.use_mega_moe
+                else mega_moe.MuseSparkRocmMoEConfig
+            ),
             reduce_results=not self.defer_reduce,
         )
+        quant_method = self.experts.routed_experts.quant_method
+        if self.use_mega_moe and not isinstance(
+            quant_method, MuseSparkQuarkOCPMXFusedMoE
+        ):
+            # MXFP4 checkpoints keep some layers' experts BF16 (Muse Spark Open:
+            # layers 0 and 61); those layers run without MegaMoE.
+            if quant_config is None or not isinstance(
+                quant_method, MuseSparkUnquantizedFusedMoE
+            ):
+                raise NotImplementedError(
+                    "--moe-backend aiter_mega_moe requires MXFP4 (W4A4) experts; "
+                    f"got {type(quant_method).__name__}."
+                )
+            self.use_mega_moe = False
         self.decode_moe = MuseSparkDecodeMoE.create(self)
+        self._mega_vllm_config = vllm_config if self.use_mega_moe else None
+        self._mega_moe: mega_moe.MuseSparkMegaMoE | None = None
+
+    def _mega_moe_for(self, shard: TokenShard) -> mega_moe.MuseSparkMegaMoE | None:
+        """The layer's MegaMoE when this batch takes it, else None. The choice
+        depends only on the batch size, so every EP rank makes the same one."""
+        if (
+            shard.num_tokens < _MEGA_MOE_MIN_TOKENS
+            or self._mega_vllm_config is None
+            or self.is_sequence_parallel
+        ):
+            return None
+        if self._mega_moe is not None:
+            return self._mega_moe
+        weights = getattr(self.experts.routed_experts, "mega_moe_weights", None)
+        if weights is None:
+            return None
+        norm = self.post_expert_norm
+        assert norm is not None
+        self._mega_moe = mega_moe.MuseSparkMegaMoE(
+            self._mega_vllm_config,
+            num_experts=self.num_experts,
+            top_k=self.top_k,
+            hidden_size=self.moe_hidden_size,
+            intermediate_size=self.intermediate_size,
+            weights=weights,
+            norm_weight=norm.weight.data,
+            norm_gain_center=norm.gain_center,
+            norm_eps=norm.variance_epsilon,
+        )
+        return self._mega_moe
+
+    def _forward_mega_moe(
+        self, hidden_states: torch.Tensor, mega, max_tokens: int
+    ) -> torch.Tensor:
+        """This rank's rows through MegaMoE: no gather of pooled rows or
+        router logits, no reduce-scatter of the output."""
+        router_logits = self._router_logits(hidden_states)
+        if self.pooler is not None:
+            hidden_states, _ = self.pooler(hidden_states)
+        if self.pre_expert_norm is not None:
+            hidden_states = self.pre_expert_norm(hidden_states)
+        topk_weights, topk_ids = self.moe_router._compute_routing(
+            hidden_states, router_logits, torch.int32
+        )
+        experts_out = mega(hidden_states, topk_weights, topk_ids, max_tokens)
+        if self.unpooler is None:
+            return experts_out.clone()
+        experts_out, _ = self.unpooler(experts_out)
+        return experts_out
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -449,13 +529,18 @@ class MuseSparkMoE(nn.Module):
         if norm is None:
             return hidden_states
         if self._experts_take_expanded_input and hidden_states.is_contiguous():
+            quant_method = self.experts.routed_experts.quant_method
+            # Only the MXFP4 experts have the one-row-per-token path.
+            staged = isinstance(
+                quant_method, MuseSparkQuarkOCPMXFusedMoE
+            ) and quant_method.uses_staged_moe(hidden_states.shape[0])
             return fused_rmsnorm_expand(
                 hidden_states,
                 norm.weight if norm.has_weight else None,
                 norm.variance_epsilon,
                 norm.fused_gain_center,
                 norm.applies_weight_before_norm and norm.has_weight,
-                self.top_k,
+                1 if staged else self.top_k,
             )
         return norm(hidden_states)
 
@@ -505,6 +590,8 @@ class MuseSparkMoE(nn.Module):
             )
             if kernels is not None:
                 return self.decode_moe(self, hidden_states, kernels, shard)
+        if shard is not None and (mega := self._mega_moe_for(shard)) is not None:
+            return self._forward_mega_moe(hidden_states, mega, shard.rows)
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
