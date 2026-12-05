@@ -21,6 +21,7 @@ Usage:
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 4 --mtp 1 2 3 --out F.json
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 1 4 --out F.json
     python tools/tune_flashinfer_bf16_gemm.py --model M --tp 1 --gpus 8 --out F.json
+    python tools/tune_flashinfer_bf16_gemm.py --validate-only --mtp 1 2 --out F.json
 
 --tp only selects the shapes (how the weights are split); the GEMMs are tuned one
 at a time, so any TP size can be tuned on one GPU. With --gpus N the shapes are
@@ -43,6 +44,18 @@ the L2 flush and the launch are outside the timed interval. A sample whose clock
 cannot be confirmed stops the shape: the comparison is not finished, so no winner
 of it is saved, and the shape is tried again.
 
+Validation: every winner is checked right after its shape is tuned, outside the
+timed profiling, and the final file again in a separate clean process. A check
+runs the tuned M through `mm_bf16` with tuning off and the production settings,
+and records what actually happens: the autotuner's selection and cache misses,
+any profiling, the runner and tactic handed to the backend, whether cuBLASLt ran
+the descriptor, which cuDNN plan executed and whether it failed and fell back.
+It passes only if the expected runner and tactic ran, nothing was profiled, no
+fallback happened and the result matches `torch.mm`. A point that fails is
+reported and left out of the file, so a rerun tunes it again, and the script
+exits with a nonzero status. `--validate-only` checks an existing file the same
+way without changing it.
+
 Files tuned by earlier versions of this script (FlashInfer's own cold-L2 timing)
 are not upgraded in place: the points a file already holds are kept and never
 measured again. Regenerate them from scratch: remove the output file and its
@@ -60,6 +73,7 @@ import statistics
 import subprocess
 import sys
 import time
+import warnings
 from datetime import timedelta
 
 import regex as re
@@ -558,6 +572,349 @@ def throttle_aware_profiling(clock: SmClock):
         tuner_cls._profile_single_kernel = original
 
 
+# Relative L2 error against torch.mm above which a result counts as wrong.
+VALIDATION_RTOL = 1e-2
+# Messages FlashInfer emits when a tactic does not run as selected.
+_FALLBACK_MESSAGES = (
+    "falling back",
+    "fall back",
+    "rejected",
+    "did not match",
+    "failed",
+)
+
+
+def _norm(tactic):
+    """A tactic as nested tuples, so JSON lists, tuples and dataclasses compare."""
+    if hasattr(tactic, "__dataclass_fields__"):
+        tactic = tuple(getattr(tactic, f) for f in tactic.__dataclass_fields__)
+    if isinstance(tactic, (list, tuple)):
+        return tuple(_norm(x) for x in tactic)
+    return tactic
+
+
+@contextlib.contextmanager
+def execution_trace():
+    """Record what one `mm_bf16` call actually did, for `check_execution`.
+
+    Wraps, for the duration of the block, the FlashInfer functions on the path
+    from the autotuner's lookup to the kernel launch; each wrapper calls the
+    original unchanged. Yields the list of events of the block.
+    """
+    import flashinfer.gemm.gemm_base as gb
+    from flashinfer.autotuner import AutoTuner, TunableRunner
+
+    events: list[tuple] = []
+    tuner = AutoTuner.get()
+    tuner_cls = type(tuner)
+    saved = {
+        "choose_one": tuner.choose_one,
+        "profile": tuner_cls._profile_single_kernel,
+        "call": TunableRunner.__call__,
+        "lt": gb._check_cublaslt_descriptor_ran,
+        "plan": gb._get_cudnn_plan_index_for_tactic,
+        "exec": gb.execute_cudnn_gemm_bf16_graph_override_shape,
+        "plain": gb._cudnn_gemm_bf16,
+    }
+
+    def choose_one(custom_op, runners, config, inputs, *a, **kw):
+        misses = tuner.stats.cache_misses
+        runner, tactic = saved["choose_one"](
+            custom_op, runners, config, inputs, *a, **kw
+        )
+        events.append(
+            (
+                "chosen",
+                type(runner).__name__,
+                _norm(tactic),
+                tuner.stats.cache_misses - misses,
+            )
+        )
+        return runner, tactic
+
+    def profile(self, *a, **kw):
+        events.append(("profiled",))
+        return saved["profile"](self, *a, **kw)
+
+    def call(self, inputs, **kw):
+        events.append(("ran", type(self).__name__, _norm(kw.get("tactic", -1))))
+        return saved["call"](self, inputs, **kw)
+
+    def lt(used_descriptor, tactic):
+        events.append(("cublaslt_descriptor_used", bool(used_descriptor)))
+        return saved["lt"](used_descriptor, tactic)
+
+    def plan(graph, tactic):
+        index = saved["plan"](graph, tactic)
+        executed = None
+        if index >= 0:
+            try:
+                engine, knobs = graph.get_engine_and_knobs_at_index(index)
+                items = (knobs or {}).items()
+                executed = (
+                    int(engine),
+                    tuple(sorted((int(a), int(b)) for a, b in items)),
+                )
+            except (AttributeError, RuntimeError) as e:
+                executed = f"unknown ({e})"
+        events.append(("cudnn_plan", index, executed))
+        return index
+
+    def execute(*a, **kw):
+        try:
+            return saved["exec"](*a, **kw)
+        except Exception as e:
+            events.append(("cudnn_failed", f"{type(e).__name__}: {e}"[:300]))
+            raise
+
+    def plain(*a, **kw):
+        events.append(("cudnn_fallback_graph",))
+        return saved["plain"](*a, **kw)
+
+    tuner.choose_one = choose_one
+    tuner_cls._profile_single_kernel = profile
+    TunableRunner.__call__ = call
+    gb._check_cublaslt_descriptor_ran = lt
+    gb._get_cudnn_plan_index_for_tactic = plan
+    gb.execute_cudnn_gemm_bf16_graph_override_shape = execute
+    gb._cudnn_gemm_bf16 = plain
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            yield events
+        events.extend(("warning", str(w.message)[:300]) for w in caught)
+    finally:
+        del tuner.choose_one
+        tuner_cls._profile_single_kernel = saved["profile"]
+        TunableRunner.__call__ = saved["call"]
+        gb._check_cublaslt_descriptor_ran = saved["lt"]
+        gb._get_cudnn_plan_index_for_tactic = saved["plan"]
+        gb.execute_cudnn_gemm_bf16_graph_override_shape = saved["exec"]
+        gb._cudnn_gemm_bf16 = saved["plain"]
+
+
+def check_execution(expected: tuple, events: list[tuple], rel_err: float) -> list[str]:
+    """Why a traced call did not run the expected (runner, tactic) correctly;
+    empty if it did."""
+    runner, tactic = expected[0], _norm(expected[1])
+    problems = []
+    chosen = [e for e in events if e[0] == "chosen"]
+    ran = [e for e in events if e[0] == "ran"]
+    if not chosen:
+        problems.append("the autotuner made no selection")
+    elif chosen[0][3] or (chosen[0][2] == -1 and tactic != -1):
+        problems.append(
+            "the autotuner found no cache entry (cache miss): "
+            f"{chosen[0][1]} {chosen[0][2]}"
+        )
+    elif chosen[0][1:3] != (runner, tactic):
+        problems.append(f"the autotuner selected {chosen[0][1]} {chosen[0][2]}")
+    if any(e[0] == "profiled" for e in events):
+        problems.append("profiling ran during the check")
+    if not ran:
+        problems.append("no runner was called")
+    elif ran[0][1:] != (runner, tactic):
+        problems.append(f"{ran[0][1]} {ran[0][2]} ran instead")
+    for e in events:
+        if e[0] == "cublaslt_descriptor_used" and not e[1]:
+            problems.append(
+                "cuBLASLt rejected the descriptor; its heuristic default ran"
+            )
+        elif (
+            e[0] == "cudnn_plan"
+            and e[2] is not None
+            and runner == "CudnnBf16GemmRunner"
+            and e[2] != tactic
+        ):
+            problems.append(f"cuDNN executed plan {e[2]}")
+        elif e[0] == "cudnn_plan" and e[1] < 0 and tactic != -1:
+            problems.append("cuDNN built no plan for the tactic; its default plan ran")
+        elif e[0] == "cudnn_failed":
+            problems.append(f"cuDNN execution failed: {e[1]}")
+        elif e[0] == "cudnn_fallback_graph":
+            problems.append("cuDNN fell back to its default graph")
+        elif e[0] == "warning" and any(m in e[1].lower() for m in _FALLBACK_MESSAGES):
+            problems.append(f"FlashInfer warned: {e[1]}")
+    if not rel_err <= VALIDATION_RTOL:  # also catches NaN
+        problems.append(f"relative error {rel_err:.3g} against torch.mm")
+    return list(dict.fromkeys(problems))
+
+
+def validation_context(buckets: tuple[int, ...]):
+    """The lookup context of vLLM's bf16 GEMMs: tuning off, every bucket a key."""
+    from flashinfer import autotune
+
+    return autotune(
+        tune_mode=False,
+        tuning_buckets=buckets,
+        round_up=True,
+        use_custom_bucket_mapper=True,
+    )
+
+
+def validate_point(
+    a: torch.Tensor, w: torch.Tensor, m: int, expected: tuple
+) -> list[str]:
+    """Run one tuned point as vLLM would and check what ran (`check_execution`)."""
+    from flashinfer import mm_bf16
+
+    with execution_trace() as events:
+        try:
+            out = mm_bf16(
+                a[:m], w.T, None, pdl=True, out_dtype=torch.bfloat16, backend="auto"
+            )
+            torch.accelerator.synchronize()
+        except Exception as e:
+            return [f"mm_bf16 raised {type(e).__name__}: {e}"[:400]]
+    ref = torch.mm(a[:m], w.T).float()
+    rel_err = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+    return check_execution(expected, events, rel_err)
+
+
+def tuned_entries(path: str) -> dict[tuple[int, int, int], tuple[str, str, object]]:
+    """(N, K, M) -> (file key, runner, tactic) of the bf16 GEMM entries of a file."""
+    from flashinfer.autotuner.autotuner import _json_to_tactic
+
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as f:
+        data = json.load(f)
+    entries = {}
+    for key, value in data.items():
+        if not key.startswith("('bf16_gemm_pdl'"):
+            continue
+        match = _POINT.search(key)
+        if match and match.group(2) == match.group(3):
+            m, k, _, n = map(int, match.groups())
+            entries[(n, k, m)] = (key, value[0], _json_to_tactic(value[1]))
+    return entries
+
+
+def drop_entries(path: str, keys: set[str]) -> None:
+    """Remove entries from a tuning file, so that they count as not measured."""
+    with open(path) as f:
+        data = json.load(f)
+    if not keys & set(data):
+        return
+    for key in keys:
+        data.pop(key, None)
+    with open(f"{path}.tmp", "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(f"{path}.tmp", path)
+
+
+def report_invalid(path: str, invalid: list[dict]) -> None:
+    for x in invalid:
+        print(
+            f"INVALID M={x['m']} N={x['n']} K={x['k']}: expected {x['runner']} "
+            f"{x['tactic']}: {'; '.join(x['problems'])}",
+            flush=True,
+        )
+    with open(f"{path}.invalid.json", "w") as f:
+        json.dump(invalid, f, indent=1, default=str)
+
+
+def validate_shape(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    buckets: tuple[int, ...],
+    entries: dict[tuple[int, int, int], tuple[str, str, object]],
+) -> list[dict]:
+    """Check every tuned M of one (N, K); the failures, as dicts."""
+    n, k = w.shape
+    invalid = []
+    with torch.inference_mode(), validation_context(buckets):
+        for m in buckets:
+            entry = entries.get((n, k, m))
+            if entry is None:
+                problems = ["no entry in the tuning file"]
+                runner, tactic, key = None, None, None
+            else:
+                key, runner, tactic = entry
+                problems = validate_point(a, w, m, (runner, tactic))
+            if problems:
+                invalid.append(
+                    dict(
+                        m=m,
+                        n=n,
+                        k=k,
+                        runner=runner,
+                        tactic=tactic,
+                        key=key,
+                        problems=problems,
+                    )
+                )
+    return invalid
+
+
+def load_tuning_file(path: str, as_vllm: bool) -> bool:
+    """Load a tuning file with FlashInfer's load_configs, or as vLLM serving
+    does (`as_vllm`), which accepts other library versions than the tuning's."""
+    from flashinfer.autotuner import AutoTuner
+
+    if not as_vllm:
+        return bool(AutoTuner.get().load_configs(path))
+    import tempfile
+    from pathlib import Path
+
+    from vllm.utils.flashinfer import _bf16_tuning_path_for_this_gpu
+
+    with tempfile.TemporaryDirectory() as workdir:
+        copy = _bf16_tuning_path_for_this_gpu(Path(path), Path(workdir))
+        return bool(AutoTuner.get().load_configs(str(copy)))
+
+
+def validate_file(
+    path: str, buckets: tuple[int, ...], drop_invalid: bool, as_vllm: bool = False
+) -> int:
+    """Check every expected point of a tuning file in this (fresh) process:
+    every (N, K) of the file at every bucket. Returns the number of failures."""
+    start = time.perf_counter()
+    entries = tuned_entries(path)
+    if not load_tuning_file(path, as_vllm):
+        print(f"INVALID: FlashInfer did not load {path}", flush=True)
+        return max(1, len(entries))
+    shapes = sorted({(n, k) for n, k, _ in entries})
+    invalid: list[dict] = []
+    for n, k in shapes:
+        a = torch.randn(max(buckets), k, device="cuda", dtype=torch.bfloat16) * 0.1
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
+        invalid += validate_shape(a, w, buckets, entries)
+        del a, w
+    seconds = time.perf_counter() - start
+    print(
+        f"validated {len(shapes) * len(buckets)} points of {path} in a fresh process "
+        f"in {seconds:.1f} s: {len(invalid)} invalid",
+        flush=True,
+    )
+    if invalid:
+        report_invalid(path, invalid)
+        if drop_invalid:
+            drop_entries(path, {x["key"] for x in invalid if x["key"]})
+    return len(invalid)
+
+
+def validate_in_fresh_process(args: argparse.Namespace) -> None:
+    """Check the final file in a clean process: no autotuner state, cuDNN graph or
+    cuBLASLt algorithm cache of the tuning process. Points that fail are removed
+    from the file (a rerun tunes them again) and the script exits nonzero."""
+    command = [
+        sys.executable,
+        __file__,
+        "--validate-only",
+        "--drop-invalid",
+        "--mtp",
+        *map(str, args.mtp),
+        "--out",
+        args.out,
+    ]
+    code = subprocess.run(command).returncode
+    if code:
+        sys.exit(
+            f"validation of {args.out} failed; rerun to tune the invalid points again"
+        )
+
+
 def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
     from flashinfer import autotune, mm_bf16
     from flashinfer.autotuner import AutoTuner
@@ -567,23 +924,35 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
     clock = SmClock(torch.accelerator.current_device_index())
     start = time.perf_counter()
     failed = []
-    with (
-        torch.inference_mode(),
-        throttle_aware_profiling(clock),
-        # Every bucket is profiled and keyed on its own, as vLLM looks it up.
-        autotune(
-            tune_mode=True,
-            cache=args.out,
-            tuning_buckets=buckets,
-            round_up=True,
-            use_custom_bucket_mapper=True,
-        ),
-    ):
-        for i, (n, k) in enumerate(shapes):
-            t = time.perf_counter()
-            samples, waited = clock.samples, clock.wait_s
-            a = torch.randn(buckets[-1], k, device="cuda", dtype=torch.bfloat16) * 0.1
-            w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
+    invalid: list[dict] = []
+    rejected: set[str] = set()
+    validation_s = 0.0
+    tuner = AutoTuner.get()
+    if os.path.isfile(args.out):
+        tuner.load_configs(args.out)  # the points measured before are kept
+
+    def checkpoint() -> None:
+        # Saved after every shape, so it survives a kill. The tuner keeps the
+        # rejected winners in memory, so they are removed from every save.
+        tuner.save_configs(args.out)
+        drop_entries(args.out, rejected)
+
+    for i, (n, k) in enumerate(shapes):
+        t = time.perf_counter()
+        samples, waited = clock.samples, clock.wait_s
+        a = torch.randn(buckets[-1], k, device="cuda", dtype=torch.bfloat16) * 0.1
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
+        with (
+            torch.inference_mode(),
+            throttle_aware_profiling(clock),
+            # Every bucket is profiled and keyed on its own, as vLLM looks it up.
+            autotune(
+                tune_mode=True,
+                tuning_buckets=buckets,
+                round_up=True,
+                use_custom_bucket_mapper=True,
+            ),
+        ):
             for attempt in range(1, CLOCK_ATTEMPTS + 1):
                 try:
                     mm_bf16(
@@ -598,29 +967,46 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
                     print(f"n={n} k={k} attempt {attempt}: {e}", flush=True)
             else:
                 failed.append((n, k))
-            AutoTuner.get().save_configs(args.out)  # checkpoint, kept if we are killed
-            seconds = round(time.perf_counter() - t, 1)
-            print(
-                f"[{i + 1}/{len(shapes)}] n={n} k={k} {seconds} s, "
-                f"{clock.samples - samples} samples after "
-                f"{clock.wait_s - waited:.1f} s of clock waits",
-                flush=True,
-            )
-            del a, w
-            torch.accelerator.empty_cache()
+        checkpoint()
+        # Check the new winners before they count as measured: tuning off, as
+        # vLLM runs them, outside the timed profiling.
+        v = time.perf_counter()
+        bad = validate_shape(
+            a,
+            w,
+            tuple(m for m in buckets if (n, k, m) in tuned_entries(args.out)),
+            tuned_entries(args.out),
+        )
+        validation_s += time.perf_counter() - v
+        if bad:
+            invalid += bad
+            rejected |= {x["key"] for x in bad}
+            checkpoint()
+        seconds = round(time.perf_counter() - t, 1)
+        print(
+            f"[{i + 1}/{len(shapes)}] n={n} k={k} {seconds} s, "
+            f"{clock.samples - samples} samples after "
+            f"{clock.wait_s - waited:.1f} s of clock waits, validated in "
+            f"{time.perf_counter() - v:.1f} s ({len(bad)} invalid)",
+            flush=True,
+        )
+        del a, w
+        torch.accelerator.empty_cache()
     total = time.perf_counter() - start
     elapsed = timedelta(seconds=round(total))
     print(
         f"tuned {len(shapes) - len(failed)} shapes in {elapsed} ({total:.0f} s) -> "
         f"{args.out}; {clock.samples} samples, every one after a confirmed SM clock "
         f"(lowest {clock.min_confirmed_mhz} of {clock.max_mhz} MHz, longest wait "
-        f"{clock.max_wait_s:.2f} s)"
+        f"{clock.max_wait_s:.2f} s); winner validation {validation_s:.1f} s"
     )
     release_cudnn_graphs()
-    if failed:
+    if invalid:
+        report_invalid(args.out, invalid)
+    if failed or invalid:
         sys.exit(
-            f"SM clock not recovered for {failed}; their unfinished M buckets have "
-            f"no winner. Rerun to continue."
+            f"SM clock not recovered for {failed}, {len(invalid)} winners invalid; "
+            "those M buckets have no winner in the file. Rerun to tune them again."
         )
 
 
@@ -696,6 +1082,7 @@ def tune_on_gpus(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> Non
             __file__,
             "--shapes-json",
             shapes_file,
+            "--worker",
             "--mtp",
             *map(str, args.mtp),
             "--out",
@@ -750,7 +1137,34 @@ def main() -> None:
     parser.add_argument(
         "--shapes-json", default="", help="JSON list of [n, k] replacing the model"
     )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="check every point of --out (as run after tuning) and exit nonzero "
+        "if any fails; --mtp must match the tuning",
+    )
+    # Internal: a --gpus worker (the parent validates the merged file), and
+    # removal of invalid points by the fresh-process validation after tuning.
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--drop-invalid", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--as-vllm",
+        action="store_true",
+        help="with --validate-only: load the file as vLLM serving does, which "
+        "accepts library versions other than the tuning's (only the GPU must match)",
+    )
+    # Internal (tests): the buckets of --validate-only instead of --mtp's.
+    parser.add_argument("--buckets", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.validate_only:
+        buckets = (
+            tuple(int(m) for m in args.buckets.split(","))
+            if args.buckets
+            else buckets_for(args.mtp)
+        )
+        torch.accelerator.set_device_index(0)
+        invalid = validate_file(args.out, buckets, args.drop_invalid, args.as_vllm)
+        sys.exit(1 if invalid else 0)
     shapes = collect_shapes(args)
     buckets = buckets_for(args.mtp)
     extra = sorted(extra_buckets(args.mtp))
@@ -770,12 +1184,13 @@ def main() -> None:
         f"{done} of {points} points already measured, {len(todo)} of "
         f"{len(shapes)} shapes still have something to measure"
     )
-    if not todo:
-        return
-    if args.gpus > 1:
-        tune_on_gpus(args, todo)
-    else:
-        tune(args, todo)
+    if todo:
+        if args.gpus > 1:
+            tune_on_gpus(args, todo)
+        else:
+            tune(args, todo)
+    if not args.worker:
+        validate_in_fresh_process(args)
 
 
 if __name__ == "__main__":
