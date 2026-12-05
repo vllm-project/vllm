@@ -1198,6 +1198,63 @@ def test_maybe_use_skinny_gemm(
     assert getattr(layer, "use_skinny_gemm", False) is expected
 
 
+# Dense Qwen3 shapes planned on DGX Spark (GB10, SM121): (N, K) -> token counts.
+QWEN3_SM121_SELECTIONS = {
+    (151936, 1024): {1, 2, 4, 16},  # Qwen3-0.6B LM head
+    (151936, 2560): {1},  # Qwen3-4B LM head
+    (151936, 4096): {1},  # Qwen3-8B LM head
+    (151936, 5120): {1},  # Qwen3-14B/32B LM head
+    (248320, 4096): {1},  # Qwen3.5-9B LM head
+    (248320, 5120): {1},  # Qwen3.5/3.6/3.8-27B LM head
+    (1024, 2048): {1, 2, 4, 8, 16},  # Qwen3-0.6B o
+    (4096, 12288): {1},  # Qwen3-8B down
+}
+
+
+@pytest.mark.parametrize("n,k", sorted(QWEN3_SM121_SELECTIONS))
+def test_sm121_qwen3_plan_selection(
+    monkeypatch: pytest.MonkeyPatch, n: int, k: int
+) -> None:
+    """Qwen3-4B and larger plan only one token on SM121 (more regressed end to
+    end); SM120 is unmeasured and keeps cuBLAS. CPU-only."""
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (12, 1)
+    )
+    plan = skinny_plans.get_skinny_gemm_plan(n, k)
+    assert plan is not None
+    assert set(plan) == QWEN3_SM121_SELECTIONS[(n, k)]
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (12, 0)
+    )
+    assert skinny_plans.get_skinny_gemm_plan(n, k) is None
+
+
+@pytest.mark.parametrize(
+    "n,k,num_tokens,config",
+    [
+        pytest.param(n, k, num_tokens, config, id=f"{n}x{k}-m{num_tokens}")
+        for (n, k), shape_plans in skinny_plans.SM121_SKINNY_GEMM_PLANS.items()
+        for num_tokens, config in shape_plans.items()
+    ],
+)
+def test_sm121_skinny_gemm_plans_match_linear(
+    n: int, k: int, num_tokens: int, config: SkinnyGemmConfig
+) -> None:
+    """Every SM121 plan entry agrees with F.linear within BF16 GEMM tolerance."""
+    _require_capability_and_cute((12, 1))
+    torch.manual_seed(n + k + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.05
+
+    output = skinny_plans.shape_dynamic_skinny_gemm(x, weight, config)
+
+    reference = x.float() @ weight.float().t()
+    torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=5e-2)
+
+
 def test_glm52_q_b_nonpacked_single_row_falls_back() -> None:
     _require_sm103_and_cute()
     spec = glm52_gemm.GLM52_Q_B_PROJECTION
