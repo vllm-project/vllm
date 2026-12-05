@@ -26,6 +26,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,10 @@ import pytest
 from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    push_scheduler,
+    push_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
@@ -59,9 +64,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 from .utils import (
+    create_model_runner_output,
     create_request,
+    create_scheduler,
+    create_vllm_config,
     expand_strided_descs,
     make_nixl_push_scheduler,
     region_pairs_by_index,
@@ -355,6 +364,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
         w._pending_d_registrations = {}
+        w._armed_pushes = set()
+        w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -2311,3 +2322,88 @@ def test_push_handshake_rejects_different_block_sizes(
 
     with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
         worker._validate_remote_parallel_config(metadata)
+
+
+def _far_push_scheduler(num_blocks: int = 10000, async_scheduling: bool = False):
+    cfg = create_vllm_config(kv_connector="NixlPushConnector", kv_role="kv_producer")
+    cfg.scheduler_config.async_scheduling = async_scheduling
+    cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+    with patch.object(push_scheduler, "current_platform", cuda):
+        return create_scheduler(cfg, num_blocks=num_blocks)
+
+
+class TestFarPush:
+    def test_arms_on_last_prefill_chunk(self):
+        sched = _far_push_scheduler()
+        sched.add_request(
+            create_request(request_id=1, num_tokens=150, do_remote_decode=True)
+        )
+        metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
+        assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
+        assert len(metas[2].push_armed_blocks["id-1"][0]) == 10
+
+    def test_finish_commits_or_cancels_armed_push(self):
+        sched = _far_push_scheduler()
+        req_ok = create_request(request_id=2, num_tokens=20, do_remote_decode=True)
+        req_abort = create_request(request_id=3, num_tokens=20, do_remote_decode=True)
+        for req in (req_ok, req_abort):
+            sched.add_request(req)
+        out = sched.schedule()
+        assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
+        sched.finish_requests(req_abort.request_id, RequestStatus.FINISHED_ABORTED)
+        sched.update_from_output(out, create_model_runner_output([req_ok]))
+        meta = sched.schedule().kv_connector_metadata
+        assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed
+        assert meta.push_finished_blocks == {} and meta.push_armed_blocks == {}
+
+    def test_async_scheduling_fences_armed_request(self):
+        sched = _far_push_scheduler(num_blocks=5, async_scheduling=True)
+        assert sched.defer_block_free
+        sched.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
+        prefill = create_request(request_id=2, num_tokens=48, do_remote_decode=True)
+        sched.add_request(prefill)
+        assert sched.schedule().kv_connector_metadata.push_armed_blocks
+        sched.schedule()
+        assert prefill.status == RequestStatus.RUNNING
+
+    def test_wait_for_save_gates_armed_push(self, monkeypatch: pytest.MonkeyPatch):
+        w, order, cuda = _StubWriterWorker.fresh(), [], MagicMock()
+        w.device_id = 2
+        ev = SimpleNamespace(
+            record=lambda: order.append("record"),
+            synchronize=lambda: order.append("sync"),
+        )
+        monkeypatch.setattr(push_worker, "current_platform", cuda)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+        meta = NixlConnectorMetadata()
+        meta.push_armed_blocks = {"req-a": ([1, 2],)}
+        w.wait_for_save(meta)
+        assert w._finished_blocks_inbox.get_nowait() == ("req-a", ([1, 2],))
+        assert w._armed_pushes == {"req-a"}
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
+        monkeypatch.setattr(
+            w, "_xfer_blocks_for_req", lambda **kw: order.append("write")
+        )
+        _real_do_start_push_kv(w, "req-a", ([1, 2],), _registration_data("req-a"))
+        assert order == ["record", "sync", "write"]
+        cuda.set_device.assert_called_once_with(2)
+
+    def test_armed_push_commit_and_cancel_release(self):
+        pw = TestPushWriterNotifs._pollable_worker()
+        pw._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        for rid, h in (("req", 101), ("req2", 102)):
+            pw._reqs_to_process.add(rid)
+            pw._armed_pushes.add(rid)
+            pw._sending_transfers[rid], pw._inflight_pushes[rid] = [h], "decode-engine"
+        pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: (
+            "DONE" if h == 101 else "PROC"
+        )
+        assert pw.get_transfer_results().finished_sending == set()
+        settle = NixlConnectorMetadata()
+        settle.reqs_to_send = {"req": time.perf_counter() + 30}
+        settle.reqs_not_processed = {"req2"}
+        pw.start_load_kv(settle)
+        assert pw.get_transfer_results().finished_sending == {"req"}
+        pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: "ERR"
+        assert pw.get_transfer_results().finished_sending == {"req2"}

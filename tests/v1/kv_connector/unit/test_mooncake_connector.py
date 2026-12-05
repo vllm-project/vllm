@@ -3839,3 +3839,149 @@ def test_sleep_unregisters_and_restores_kv_caches():
         worker.restore_kv_caches()
         worker.restore_kv_caches()
         reg.assert_called_once_with([raw.data_ptr()], [raw.nbytes])
+
+
+def _far_mooncake_scheduler(num_blocks: int = 10000, async_scheduling: bool = False):
+    cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    cfg.scheduler_config.async_scheduling = async_scheduling
+    cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+    with patch.object(mooncake_connector, "current_platform", cuda):
+        return create_scheduler(cfg, num_blocks=num_blocks)
+
+
+def _far_mc_req(request_id: int, num_tokens: int):
+    req = create_request(
+        request_id=request_id, num_tokens=num_tokens, do_remote_decode=True
+    )
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["transfer_id"] = f"xfer-{request_id}"
+    return req
+
+
+@contextlib.contextmanager
+def _far_mc_worker():
+    cfg = _make_worker_vllm_config("kv_producer")
+    cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True), set_device=MagicMock())
+    with (
+        set_current_vllm_config(cfg),
+        patch_worker_dependencies(),
+        patch.object(mooncake_connector, "current_platform", cuda),
+    ):
+        w = MooncakeConnector(
+            cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert w is not None
+        w.kv_caches_base_addr, w.block_len_per_layer = [0x1000], [4096]
+        w.kv_block_len_per_layer, w.registered_layer_indices = [4096], [0]
+        w.registered_layer_names = ["model.layers.0.self_attn"]
+        orig_loop, w.sender_loop = w.sender_loop, asyncio.get_running_loop()
+        pull = _xfer_meta(
+            [
+                _region(
+                    0x2000,
+                    block_len=4096,
+                    row_offset=-1,
+                    layer_name="model.layers.0.self_attn",
+                    layer_index=0,
+                )
+            ],
+            {"d-req-1": ("xfer-1", [[20, 21]])},
+        )
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        try:
+            yield w, sock, pull
+        finally:
+            w.sender_loop = orig_loop
+            w.shutdown()
+
+
+def test_far_arms_on_last_prefill_chunk():
+    sched = _far_mooncake_scheduler()
+    sched.add_request(_far_mc_req(1, 150))
+    metas = [sched.schedule().kv_connector_metadata for _ in range(3)]
+    assert metas[0].reqs_to_send == {"id-1": ("xfer-1", [])}
+    assert [m.reqs_to_arm for m in metas[:2]] == [{}, {}]
+    assert len(metas[2].reqs_to_arm["id-1"][1][0]) == 10
+
+
+def test_far_finish_commits_or_cancels_armed_send():
+    sched = _far_mooncake_scheduler()
+    req_ok, req_abort = _far_mc_req(2, 20), _far_mc_req(3, 20)
+    for req in (req_ok, req_abort):
+        sched.add_request(req)
+    out = sched.schedule()
+    assert set(out.kv_connector_metadata.reqs_to_arm) == {"id-2", "id-3"}
+    sched.finish_requests(req_abort.request_id, RequestStatus.FINISHED_ABORTED)
+    sched.update_from_output(out, create_model_runner_output([req_ok]))
+    meta = sched.schedule().kv_connector_metadata
+    assert meta.reqs_to_send == {} and meta.reqs_to_commit == {"xfer-2"}
+    assert meta.reqs_not_processed == {"xfer-3"} and {"id-2", "id-3"} <= set(
+        sched.requests
+    )
+
+
+def test_far_async_scheduling_fences_armed_request():
+    sched = _far_mooncake_scheduler(num_blocks=5, async_scheduling=True)
+    assert sched.defer_block_free
+    sched.add_request(create_request(request_id=1, num_tokens=16, max_tokens=8))
+    prefill = _far_mc_req(2, 48)
+    sched.add_request(prefill)
+    assert sched.schedule().kv_connector_metadata.reqs_to_arm
+    sched.schedule()
+    assert prefill.status == RequestStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_far_worker_sends_after_forward_and_reports_on_commit():
+    order: list[str] = []
+    event = SimpleNamespace(
+        record=lambda: order.append("record"), synchronize=lambda: order.append("sync")
+    )
+    arm, commit = MooncakeConnectorMetadata(), MooncakeConnectorMetadata()
+    arm.reqs_to_arm, commit.reqs_to_commit = (
+        {"p-req-1": ("xfer-1", [[10, 11]])},
+        {"xfer-1"},
+    )
+    with _far_mc_worker() as (w, sock, pull_meta):
+        with (
+            patch("torch.cuda.Event", return_value=event),
+            patch.object(
+                w, "_send_blocks", side_effect=lambda *_: order.append("send")
+            ),
+        ):
+            pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
+            await asyncio.sleep(0.01)
+            w.wait_for_save(arm)
+            await asyncio.wait_for(pull, timeout=5)
+            assert order == ["record", "sync", "send"]
+            assert await w.fetch_finished_sending_reqs() == set()
+        await w.record_send_reqs(commit)
+        assert await w.fetch_finished_sending_reqs() == {"p-req-1"}
+
+
+@pytest.mark.asyncio
+async def test_far_worker_cancel_idle_and_inflight():
+    started, release = threading.Event(), threading.Event()
+
+    def blocking_send(*_: object) -> None:
+        started.set()
+        release.wait(5)
+
+    cancel = MooncakeConnectorMetadata()
+    cancel.reqs_not_processed = {"xfer-1"}
+    with (
+        _far_mc_worker() as (w, sock, pull_meta),
+        patch.object(w, "_send_blocks", side_effect=blocking_send),
+    ):
+        await w._arm_send_reqs({"p-req-1": ("xfer-1", [[10, 11]])}, MagicMock())
+        await w.record_send_reqs(cancel)
+        assert await w.fetch_finished_sending_reqs() == {"p-req-1"}
+
+        await w._arm_send_reqs({"p-req-1": ("xfer-1", [[10, 11]])}, MagicMock())
+        pull = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_meta))
+        assert await asyncio.to_thread(started.wait, 5)
+        await w.record_send_reqs(cancel)
+        assert await w.fetch_finished_sending_reqs() == set()
+        release.set()
+        await asyncio.wait_for(pull, timeout=5)
+        assert await w.fetch_finished_sending_reqs() == {"p-req-1"}

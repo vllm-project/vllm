@@ -29,6 +29,7 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
+    ForwardAnchoredSends,
     TransferTopology,
     check_compressed_kernel_split,
     get_current_attn_backends,
@@ -759,6 +760,9 @@ class SendBlockMeta:
     need_send: int = 0
     sent: int = 0
     sending: int = 0
+    cancelled: bool = False
+    # Armed before request_finished(): completion is reported on commit.
+    awaiting_commit: bool = False
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -767,6 +771,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         # See comments in MooncakeBootstrapServer.
         self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
         self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        # P side: prompt blocks whose last prefill chunk runs this step, sent
+        # once its forward completes; committed or cancelled after finish.
+        self.reqs_to_arm: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
+        self.reqs_to_commit: set[TransferId] = set()
         self.reqs_not_processed: set[TransferId] = set()
         # D side: lease renewals to send this step, by remote P engine.
         self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
@@ -999,8 +1007,17 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """MooncakeConnector does not save explicitly."""
         pass
 
+    @property
+    def sends_kv_before_finish(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.far.enabled
+        )
+
     def wait_for_save(self):
-        pass
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
+        self.connector_worker.wait_for_save(self._connector_metadata)
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Return worker-local transfer stats since the last call.
@@ -1089,6 +1106,13 @@ class MooncakeConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[TransferId] = set()
+        self._reqs_to_commit: set[TransferId] = set()
+        self.far = ForwardAnchoredSends(
+            kv_cache_config,
+            enabled=self.is_kv_producer
+            and not self._has_mamba
+            and current_platform.is_cuda_alike(),
+        )
 
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
@@ -1357,6 +1381,7 @@ class MooncakeConnectorScheduler:
             else:
                 # Add an empty list to worker to create event.
                 self._reqs_need_send[request.request_id] = (request, [])
+                self.far.track(request)
 
     def build_connector_meta(
         self,
@@ -1402,6 +1427,13 @@ class MooncakeConnectorScheduler:
                     load_remote_cache=False,
                 )
             self._reqs_need_send.clear()
+            for req, prompt_blocks in self.far.arm(scheduler_output):
+                assert req.kv_transfer_params is not None
+                meta.reqs_to_arm[req.request_id] = (
+                    req.kv_transfer_params["transfer_id"],
+                    self.get_sw_clipped_blocks(prompt_blocks),
+                )
+            meta.reqs_to_commit, self._reqs_to_commit = self._reqs_to_commit, set()
             meta.reqs_not_processed = self._reqs_not_processed
             self._reqs_not_processed = set()
 
@@ -1444,11 +1476,16 @@ class MooncakeConnectorScheduler:
 
         assert not self.is_kv_consumer
 
+        was_armed = self.far.finish(request)
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Also include the case of a P/D Prefill request with immediate
             # block free (eg abort). Stop tracking this request.
             self._reqs_not_processed.add(params["transfer_id"])
-            return False, None
+            return was_armed, None
+        if was_armed:
+            # The worker holds the armed send's completion until committed.
+            self._reqs_to_commit.add(params["transfer_id"])
+            return True, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
@@ -1613,6 +1650,11 @@ class MooncakeConnectorWorker:
                 thread_name_prefix="vllm-mooncake-sender",
                 initializer=self._bind_sender_thread_device,
             )
+            self._event_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="vllm-mooncake-kv-ready",
+                initializer=self._bind_sender_thread_device,
+            )
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
                 self.num_sender_workers,
@@ -1732,6 +1774,7 @@ class MooncakeConnectorWorker:
         self.async_zmq_ctx.term()
         if not self.is_kv_consumer:
             self._sender_executor.shutdown(wait=False)
+            self._event_executor.shutdown(wait=False)
             if self.sender_loop.is_running():
                 self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
                 self._sender_listener_t.join()
@@ -2044,8 +2087,11 @@ class MooncakeConnectorWorker:
             for task in done:
                 d_req_id, send_meta = task.result()
                 del pending_reqs[d_req_id]
-                # Do we still in reqs_need_send (not expired)?
-                if send_meta.transfer_id in self.reqs_need_send:
+                # Do we still in reqs_need_send (not expired or cancelled)?
+                if (
+                    send_meta.transfer_id in self.reqs_need_send
+                    and not send_meta.cancelled
+                ):
                     # Mark it sending to avoid expiration.
                     send_meta.sending += 1
                     if not send_meta.need_send:
@@ -2102,6 +2148,14 @@ class MooncakeConnectorWorker:
 
             for d_req_id, send_meta in ready_reqs:
                 send_meta.sending -= 1
+                if send_meta.cancelled:
+                    if (
+                        send_meta.sending == 0
+                        and self.reqs_need_send.pop(send_meta.transfer_id, None)
+                        is not None
+                    ):
+                        self.finished_sending_reqs.add(send_meta.p_req_id)
+                    continue
 
                 if d_req_id in err_req_set:
                     continue
@@ -2109,6 +2163,7 @@ class MooncakeConnectorWorker:
                 send_meta.sent += 1
                 if (
                     send_meta.sent == send_meta.need_send
+                    and not send_meta.awaiting_commit
                     and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
                 ):
                     self.finished_sending_reqs.add(send_meta.p_req_id)
@@ -3289,10 +3344,60 @@ class MooncakeConnectorWorker:
                         local_block_ids=[],
                         ready=asyncio.Event(),
                     )
+        for transfer_id in metadata.reqs_to_commit:
+            send_meta = self.reqs_need_send[transfer_id]
+            send_meta.awaiting_commit = False
+            if send_meta.need_send and send_meta.sent == send_meta.need_send:
+                # D pulled everything before request_finished() committed it.
+                del self.reqs_need_send[transfer_id]
+                self.finished_sending_reqs.add(send_meta.p_req_id)
+            else:
+                send_meta.expire_time = time.perf_counter() + (
+                    self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                )
         for transfer_id in metadata.reqs_not_processed:
-            aborted_meta = self.reqs_need_send.pop(transfer_id, None)
-            if aborted_meta is not None:
-                assert not aborted_meta.ready.is_set()
+            aborted_meta = self.reqs_need_send.get(transfer_id)
+            if aborted_meta is None:
+                continue
+            if aborted_meta.sending:
+                aborted_meta.cancelled = True  # the in-flight pull reports it
+                continue
+            del self.reqs_need_send[transfer_id]
+            if aborted_meta.awaiting_commit:
+                # Armed: the scheduler holds its blocks until reported.
+                self.finished_sending_reqs.add(aborted_meta.p_req_id)
+
+    async def _arm_send_reqs(
+        self,
+        reqs_to_arm: dict[ReqId, tuple[TransferId, list[list[int]]]],
+        kv_ready: torch.cuda.Event,
+    ):
+        armed = []
+        for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
+            send_meta = self.reqs_need_send.setdefault(
+                transfer_id,
+                SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event()),
+            )
+            send_meta.p_req_id = p_req_id
+            send_meta.local_block_ids = block_ids
+            send_meta.awaiting_commit = True
+            armed.append(send_meta)
+        await self.sender_loop.run_in_executor(
+            self._event_executor, kv_ready.synchronize
+        )
+        for send_meta in armed:
+            # Skip sends cancelled while the forward was still running.
+            if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
+                send_meta.ready.set()
+
+    def wait_for_save(self, metadata: MooncakeConnectorMetadata):
+        if not metadata.reqs_to_arm:
+            return
+        kv_ready = torch.cuda.Event(blocking=True)
+        kv_ready.record()
+        asyncio.run_coroutine_threadsafe(
+            self._arm_send_reqs(metadata.reqs_to_arm, kv_ready), self.sender_loop
+        )
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
@@ -3313,7 +3418,9 @@ class MooncakeConnectorWorker:
             )
 
         if not self.is_kv_consumer and (
-            metadata.reqs_to_send or metadata.reqs_not_processed
+            metadata.reqs_to_send
+            or metadata.reqs_not_processed
+            or metadata.reqs_to_commit
         ):
             asyncio.run_coroutine_threadsafe(
                 self.record_send_reqs(metadata), self.sender_loop

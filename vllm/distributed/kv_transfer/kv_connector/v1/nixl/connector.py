@@ -468,17 +468,30 @@ class NixlPushConnector(NixlBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    @property
+    def sends_kv_before_finish(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.far.enabled
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """Drive push processing on the worker.
 
         The worker enqueues registrations / finished blocks for the
-        background `nixl-push-writer` thread; the writer issues the
-        WRITE transfers and polls NIXL notifs without further
-        engine-thread involvement.
+        background `nixl-push-writer` thread; armed blocks are handed over
+        in `wait_for_save`. The writer issues the WRITE transfers and polls
+        NIXL notifs without further engine-thread involvement.
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def wait_for_save(self):
+        super().wait_for_save()
+        assert self.connector_worker is not None
+        assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        self.connector_worker.wait_for_save(self._connector_metadata)
 
 
 # Backward compatibility: NixlConnector is the pull-based connector.

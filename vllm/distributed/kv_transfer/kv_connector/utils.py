@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
@@ -28,6 +29,8 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -817,3 +820,54 @@ class CircuitBreaker:
     def record_success(self) -> None:
         self._failures = 0
         self._open_until = 0.0
+
+
+class ForwardAnchoredSends:
+    """Producer sends armed on a request's last prefill step, gated on a
+    forward-completion CUDA event and reported once `request_finished()`
+    commits or cancels."""
+
+    def __init__(self, kv_cache_config: KVCacheConfig, enabled: bool):
+        self.enabled = enabled
+        self._kv_cache_config = kv_cache_config
+        self._pending: dict[str, Request] = {}
+        self._armed: set[str] = set()
+
+    def track(self, request: "Request") -> None:
+        if self.enabled and request.max_tokens == 1 and not request.resumable:
+            self._pending[request.request_id] = request
+
+    def arm(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> Iterator[tuple["Request", tuple[list[int], ...]]]:
+        """Yield tracked requests finishing prefill this step with prompt blocks."""
+        if not self._pending:
+            return
+        block_state = scheduler_output.kv_connector_block_state
+        assert block_state is not None
+        groups = self._kv_cache_config.kv_cache_groups
+        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+            req = self._pending.get(req_id)
+            if (
+                req is None
+                or req.num_computed_tokens + num_tokens < req.num_prompt_tokens
+            ):
+                continue
+            block_ids = block_state.get_block_ids(req_id)
+            assert block_ids is not None
+            del self._pending[req_id]
+            self._armed.add(req_id)
+            yield (
+                req,
+                tuple(
+                    blocks[: cdiv(req.num_prompt_tokens, g.block_size)]
+                    for blocks, g in zip(block_ids, groups)
+                ),
+            )
+
+    def finish(self, request: "Request") -> bool:
+        """Stop tracking `request`; return whether its send was armed."""
+        self._pending.pop(request.request_id, None)
+        was_armed = request.request_id in self._armed
+        self._armed.discard(request.request_id)
+        return was_armed
