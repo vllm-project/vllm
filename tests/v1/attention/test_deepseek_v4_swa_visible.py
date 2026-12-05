@@ -911,6 +911,7 @@ class _StubLinear(torch.nn.Module):
 
 def _prefix_replay_attention_cls():
     from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.sparse_mla import DeepseekV41SparseSWABackend
 
     class _Backend:
         @staticmethod
@@ -919,6 +920,7 @@ def _prefix_replay_attention_cls():
 
     class Layer(DeepseekV4Attention):
         backend_cls = _Backend
+        swa_backend_cls = DeepseekV41SparseSWABackend
 
         @classmethod
         def get_padded_num_q_heads(cls, num_heads: int) -> int:
