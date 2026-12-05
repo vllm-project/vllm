@@ -178,6 +178,17 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         dtype="bfloat16",
         max_model_len=4096,
     ),
+    "gemma3-transformers": VitCudagraphTestConfig(
+        model="google/gemma-3-4b-it",
+        modalities=["image"],
+        image_prompt=gemma3_chat_template("<start_of_image>What is in this image?"),
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [512],
+        },
+        dtype="bfloat16",
+        max_model_len=4096,
+        vllm_runner_kwargs={"model_impl": "transformers"},
+    ),
     "llama4": VitCudagraphTestConfig(
         model="meta-llama/Llama-4-Scout-17B-16E-Instruct",
         modalities=["image"],

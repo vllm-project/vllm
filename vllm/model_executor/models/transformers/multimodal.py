@@ -65,6 +65,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 
 from .base import Base
+from .encoder_cudagraph import EncoderCudaGraphMixin
 from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
@@ -1213,13 +1214,17 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 )
 
         hf_inputs.pop("input_ids")
+        # Same as no mask, which spares the vision tower from building one
+        mask = hf_inputs.get("pixel_attention_mask")
+        if isinstance(mask, torch.Tensor) and mask.all():
+            del hf_inputs["pixel_attention_mask"]
 
         return self._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, hf_inputs
         )
 
 
-class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
+class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)

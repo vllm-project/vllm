@@ -37,6 +37,8 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `MiniCPMV` | `MiniCPMV2.5` | ✅︎ | ❌︎ | ❌︎ |
 | `MiniCPMV` | `MiniCPMV2.6`, `MiniCPMV4.0` | ✅︎ | ✅︎ | ❌︎ |
 
+Models run with the [Transformers modeling backend](../models/supported_models.md#transformers) support image graphs when their processor splits images into fixed-size tiles that each become the same number of tokens (e.g. Gemma 3, LLaVA-1.5). Other layouts log a warning and run the encoder eagerly.
+
 Audio encoders use the same manager and protocol:
 
 | Architecture | Models | Graph scope | Attention backends |
