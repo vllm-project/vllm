@@ -68,7 +68,6 @@ def test_bert_model_runner_v2(
             torch.testing.assert_close(hf_output, vllm_output, atol=3.2e-2, rtol=1e-3)
 
 
-@pytest.mark.core_model
 def test_gliner2_decide_scores_label_markers(vllm_runner) -> None:
     """STEP returns one raw scalar per [L] in prompt order, even in a mixed batch."""
     prompts = [
@@ -89,9 +88,8 @@ def test_gliner2_decide_scores_label_markers(vllm_runner) -> None:
             pooling_params=PoolingParams(step_tag_id=marker, use_activation=False),
         )
 
-    # CPU FP32 reference: tokenize each prompt separately, run HF DebertaV2Model
-    # with encoder.* weights, then apply classifier.0 -> ReLU -> classifier.2
-    # from the same checkpoint to last_hidden_state at each [L].
+    # CPU FP32 reference: score each prompt's [L] tokens with HF DeBERTa and the
+    # checkpoint's classifier.
     reference = [[-3.691011, 3.755066], [], [4.195556]]
     for output, logits in zip(outputs, reference, strict=True):
         expected = torch.tensor(logits).reshape(-1, 1)
