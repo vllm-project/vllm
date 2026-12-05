@@ -465,28 +465,38 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 remote_block_size,
                 req_id,
             )
-            # Get side handles.
-            if tp_ratio < 0 and (not self.use_mla or len(read_specs) > 1):
-                # Remote tp_size > local tp_size: we must perform multiple
-                # reads. Get the memory chunk onto which we will write to.
-                split_key = (tp_ratio, remote_block_size)
-                local_xfer_side_handle = self.src_xfer_handles_by_tp_ratio[split_key][i]
-                local_dram_handle = (
-                    self._dram_src_handles_by_tp_ratio[split_key][i]
-                    if self._mixed_mem_types
-                    else None
-                )
+            # Get side handles. A spec with no blocks to read (e.g. a
+            # notify-only entry for a request rejected while the engine is
+            # paused) only notifies the remote, so no handle is needed --
+            # and none may exist, e.g. after checkpoint prepare discarded
+            # the KV cache and its handles.
+            if any(spec.local_block_ids):
+                if tp_ratio < 0 and (not self.use_mla or len(read_specs) > 1):
+                    # Remote tp_size > local tp_size: we must perform multiple
+                    # reads. Get the memory chunk onto which we will write to.
+                    split_key = (tp_ratio, remote_block_size)
+                    local_xfer_side_handle = self.src_xfer_handles_by_tp_ratio[
+                        split_key
+                    ][i]
+                    local_dram_handle = (
+                        self._dram_src_handles_by_tp_ratio[split_key][i]
+                        if self._mixed_mem_types
+                        else None
+                    )
+                else:
+                    # Single read from remote, we write to the whole memory region.
+                    # Also handle remote block size different from local block size.
+                    local_xfer_side_handle = self.src_xfer_handles_by_block_size[
+                        remote_block_size
+                    ]
+                    local_dram_handle = (
+                        self._dram_src_handles_by_block_size[remote_block_size]
+                        if self._mixed_mem_types
+                        else None
+                    )
             else:
-                # Single read from remote, we write to the whole memory region.
-                # Also handle remote block size different from local block size.
-                local_xfer_side_handle = self.src_xfer_handles_by_block_size[
-                    remote_block_size
-                ]
-                local_dram_handle = (
-                    self._dram_src_handles_by_block_size[remote_block_size]
-                    if self._mixed_mem_types
-                    else None
-                )
+                local_xfer_side_handle = None
+                local_dram_handle = None
 
             # Read every stage of the remote rank; each holds a slice of the
             # layers when the remote is pipeline-parallel.
@@ -543,7 +553,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         dst_engine_id: str,
         request_id: str,
         remote_request_id: str,
-        local_xfer_side_handle: int,
+        local_xfer_side_handle: int | None,
         local_dram_handle: int | None,
         remote_xfer_side_handle: int,
         expected_consumers: int,
