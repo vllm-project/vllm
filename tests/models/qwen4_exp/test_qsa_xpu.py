@@ -535,3 +535,96 @@ def test_xpu_qsa_sycl_declines_fp8_cache():
         positions=p["positions"],
         compress_ratio=p["compress_ratio"],
     )
+
+
+@pytest.mark.parametrize(
+    "rows,requests,page_size,heads,kv_heads",
+    [(1, 1, 64, 16, 2), (8, 4, 64, 16, 2), (300, 3, 64, 16, 2), (16, 4, 16, 8, 1)],
+)
+def test_xpu_qsa_sycl_int8_matches_triton_on_dequantized_cache(
+    rows, requests, page_size, heads, kv_heads
+):
+    """An int8_per_token_head cache, written by the per-token-head writer, gives
+    what the Triton kernel gives over the same K/V dequantized to BF16."""
+    from vllm.models.qwen4_exp.xpu.ops.qsa import qsa_sparse_paged_attention
+    from vllm.models.qwen4_exp.xpu.ops.qsa_sycl import (
+        int8_per_token_head_slot_size,
+        split_int8_per_token_head_cache,
+        sycl_qsa_available,
+        try_sycl_qsa_sparse_paged_attention,
+    )
+    from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
+        triton_reshape_and_cache_flash_per_token_head_quant,
+    )
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    if not sycl_qsa_available():
+        pytest.skip("vllm-xpu-kernels has no Qwen4Exp QSA SYCL op")
+    p = _sycl_qsa_problem(rows, requests, page_size, heads, kv_heads)
+    num_pages, _, _, head_dim = p["k_cache"].shape
+    kv_cache = torch.zeros(
+        num_pages,
+        kv_heads,
+        page_size,
+        int8_per_token_head_slot_size(head_dim),
+        dtype=torch.int8,
+        device="xpu",
+    )
+    k8, v8, k_scales, v_scales = split_int8_per_token_head_cache(kv_cache)
+    triton_reshape_and_cache_flash_per_token_head_quant(
+        p["k_cache"].reshape(-1, kv_heads, head_dim),
+        p["v_cache"].reshape(-1, kv_heads, head_dim),
+        k8,
+        v8,
+        k_scales,
+        v_scales,
+        torch.arange(num_pages * page_size, device="xpu"),
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+    )
+    sycl_out = torch.empty_like(p["q"])
+    assert try_sycl_qsa_sparse_paged_attention(
+        p["q"],
+        k8,
+        v8,
+        p["indices"],
+        p["block_table"],
+        p["token_to_req"],
+        sycl_out,
+        output_gate=p["output_gate"],
+        positions=p["positions"],
+        compress_ratio=p["compress_ratio"],
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+    )
+    triton_out = qsa_sparse_paged_attention(
+        p["q"],
+        (k8.float() * k_scales[..., None]).to(torch.bfloat16),
+        (v8.float() * v_scales[..., None]).to(torch.bfloat16),
+        p["indices"],
+        p["block_table"],
+        p["token_to_req"],
+        output_gate=p["output_gate"],
+        positions=p["positions"],
+        compress_ratio=p["compress_ratio"],
+    )
+    torch.testing.assert_close(sycl_out, triton_out, atol=2e-2, rtol=2e-2)
+
+
+def test_xpu_qsa_sycl_int8_needs_scales():
+    from vllm.models.qwen4_exp.xpu.ops.qsa_sycl import (
+        try_sycl_qsa_sparse_paged_attention,
+    )
+
+    p = _sycl_qsa_problem(4, 2, 64, 16, 2)
+    assert not try_sycl_qsa_sparse_paged_attention(
+        p["q"],
+        p["k_cache"].to(torch.int8),
+        p["v_cache"].to(torch.int8),
+        p["indices"],
+        p["block_table"],
+        p["token_to_req"],
+        torch.empty_like(p["q"]),
+        output_gate=p["output_gate"],
+        positions=p["positions"],
+        compress_ratio=p["compress_ratio"],
+    )
