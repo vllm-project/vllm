@@ -17,6 +17,7 @@ from vllm.model_executor.kernels.linear import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
     EmulationMxfp8LinearKernel,
+    FlashInferBatchInvariantMxfp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     FlashInferTrtllmMxfp8LinearKernel,
@@ -126,6 +127,11 @@ def _patch_cuda_platform(capability: int):
         patch.object(
             MarlinMxfp8LinearKernel, "is_supported", return_value=(True, None)
         ),
+        patch.object(
+            FlashInferBatchInvariantMxfp8LinearKernel,
+            "is_supported",
+            return_value=(False, "off unless a test turns it on"),
+        ),
     ):
         platform._enum = PlatformEnum.CUDA
         yield
@@ -196,6 +202,31 @@ def test_batch_invariance_selects_batch_invariant_kernel(
         kernel = init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
 
     assert type(kernel) is expected_kernel_cls
+
+
+@pytest.mark.parametrize("capability", [100, 103])
+def test_batch_invariance_prefers_flashinfer_batch_invariant_kernel(
+    monkeypatch, capability
+):
+    """On SM10x with FlashInfer's batch-invariant class, VLLM_BATCH_INVARIANT
+    selects it ahead of Humming and Emulation."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with (
+        _patch_cuda_platform(capability),
+        patch(
+            "vllm.model_executor.layers.quantization.utils.humming.priority."
+            "prefers_humming",
+            return_value=False,
+        ),
+        patch.object(
+            FlashInferBatchInvariantMxfp8LinearKernel,
+            "is_supported",
+            return_value=(True, None),
+        ),
+    ):
+        kernel = init_mxfp8_linear_kernel(weight_shape=_SUPPORTED_SHAPE)
+
+    assert type(kernel) is FlashInferBatchInvariantMxfp8LinearKernel
 
 
 # (N, K) that the patched AITER config lookup reports as tuned.

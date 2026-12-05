@@ -129,6 +129,7 @@ from vllm.model_executor.kernels.linear.mxfp8.emulation import (
     EmulationMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+    FlashInferBatchInvariantMxfp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     FlashInferTrtllmMxfp8LinearKernel,
@@ -167,6 +168,7 @@ from vllm.model_executor.kernels.linear.nvfp4.fbgemm import (
 )
 from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferB12xNvFp4LinearKernel,
+    FlashInferBatchInvariantNvFp4LinearKernel,
     FlashInferCudnnNvFp4LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -603,6 +605,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
 # in priority/performance order (when available)
 _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        FlashInferBatchInvariantMxfp8LinearKernel,
         FlashInferCutedslMxfp8LinearKernel,
         FlashInferCutlassMxfp8LinearKernel,
         MarlinMxfp8LinearKernel,
@@ -1356,14 +1359,17 @@ def init_nvfp4_linear_kernel(
     )
 
     # VLLM_BATCH_INVARIANT forces deterministic execution: Humming for W4A16,
-    # otherwise CUTLASS, or emulation where CUTLASS is unsupported. It
-    # overrides --linear-backend.
+    # otherwise FlashInfer's batch-invariant GEMM on SM10x, then CUTLASS, or
+    # emulation where neither is supported. It overrides --linear-backend.
     force_kernel: type[NvFp4LinearKernel] | None = None
     quantization = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
     linear_backend = _get_linear_backend(quantization=quantization)
     if envs.VLLM_BATCH_INVARIANT:
         if use_a16:
             force_kernel, bi_backend = HummingNvFp4LinearKernel, "humming"
+        elif FlashInferBatchInvariantNvFp4LinearKernel.is_supported()[0]:
+            force_kernel = FlashInferBatchInvariantNvFp4LinearKernel
+            bi_backend = "flashinfer_cutedsl"
         else:
             cutlass_supported, reason = CutlassNvFp4LinearKernel.is_supported()
             if cutlass_supported:
@@ -1571,6 +1577,7 @@ __all__ = [
     "FlashInferMxFp4LinearKernel",
     "MarlinMxFp4LinearKernel",
     "Rdna3W4A8MxFp4LinearKernel",
+    "FlashInferBatchInvariantMxfp8LinearKernel",
     "FlashInferCutedslMxfp8LinearKernel",
     "FlashInferCutlassMxfp8LinearKernel",
     "FlashInferTrtllmMxfp8LinearKernel",
@@ -1581,6 +1588,7 @@ __all__ = [
     "CutlassNvFp4LinearKernel",
     "EmulationNvFp4LinearKernel",
     "FbgemmNvFp4LinearKernel",
+    "FlashInferBatchInvariantNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4W4A16LinearKernel",
     "FlashInferB12xNvFp4LinearKernel",
