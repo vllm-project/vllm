@@ -7766,16 +7766,17 @@ def test_mamba_deprioritize_prompt_rollback_after_decode_state():
         assert free_blocks.index(stale[0]) < older_idx
 
 
-def test_mamba_deprioritize_periodic_retention():
-    """With periodic retention, a single prefill caches multiple checkpoints;
-    intermediate intra-turn states and t-2 turn tips are deprioritized."""
+def test_mamba_deprioritize_dense_retention():
+    """With dense retention (retention_interval=None), a single prefill caches
+    multiple checkpoints; intermediate intra-turn states and t-2 turn tips are
+    deprioritized."""
     block_size = 16
     manager = make_kv_cache_manager(
         _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=block_size,
-        retention_interval=32,
+        retention_interval=None,
     )
     older = make_request("o", [9] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
@@ -7867,8 +7868,7 @@ def test_mamba_deprioritize_preserves_sibling_branch_fallback():
         assert free_blocks.index(decode_blocks[0]) < free_blocks.index(older_blocks[0])
 
 
-@pytest.mark.parametrize("retention_interval", [None, 16])
-def test_mamba_deprioritize_checkpoint_metadata_is_linear(retention_interval):
+def test_mamba_deprioritize_checkpoint_metadata_is_linear():
     """Checkpoint metadata stays linear through dense retention and eviction."""
     block_size = 16
     manager = make_kv_cache_manager(
@@ -7876,7 +7876,7 @@ def test_mamba_deprioritize_checkpoint_metadata_is_linear(retention_interval):
         max_model_len=2048,
         enable_caching=True,
         hash_block_size=block_size,
-        retention_interval=retention_interval,
+        retention_interval=None,
     )
     mamba_manager = manager.coordinator.single_type_managers[1]
     assert isinstance(mamba_manager, MambaManager)

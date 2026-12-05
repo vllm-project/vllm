@@ -2528,13 +2528,13 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
-        if (
-            self.prefix_caching
-            and (tip := self._req_tip.get(request_id)) is not None
-            and self.block_pool.get_cached_block(tip[1], [self.kv_cache_group_id])
-            is not None
-        ):
-            return max(cached, tip[0])
+        if self.prefix_caching and (req_tips := self._req_tip.get(request_id)):
+            gids = [self.kv_cache_group_id]
+            for num_tokens, block_hash in sorted(req_tips.items(), reverse=True):
+                if num_tokens <= cached:
+                    break
+                if self.block_pool.get_cached_block(block_hash, gids) is not None:
+                    return num_tokens
         return cached
 
     def _relocate_speculative_block(
