@@ -190,3 +190,27 @@ class TestGlobalMetadataStateAllocation:
         free_after_release = state.rank_metadata[0].get_free_page_count()
 
         assert free_after_release == free_after_alloc + 1
+
+
+def test_initialize_rank_rejects_page_count_change():
+    state = GlobalMetadataState()
+    state.initialize_rank(0, 4, "schema-a")
+
+    with pytest.raises(ValueError, match="pages"):
+        state.initialize_rank(0, 8, "schema-a")
+
+
+def test_initialize_rank_rejects_layout_schema_change():
+    state = GlobalMetadataState()
+    state.initialize_rank(0, 4, "schema-a")
+
+    with pytest.raises(ValueError, match="fingerprint"):
+        state.initialize_rank(0, 4, "schema-b")
+
+
+def test_initialize_rank_accepts_same_schema_on_restart():
+    state = GlobalMetadataState()
+    state.initialize_rank(0, 4, "schema-a")
+    state.initialize_rank(0, 4, "schema-a")
+
+    assert state.rank_metadata[0].free_pages == [0, 1, 2, 3]

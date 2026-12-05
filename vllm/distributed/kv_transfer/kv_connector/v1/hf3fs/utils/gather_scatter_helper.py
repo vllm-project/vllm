@@ -223,14 +223,13 @@ def gather_kv_caches(
 class CopyBufferAllocator:
     """Memory pool for tensor buffers to avoid frequent allocation/deallocation."""
 
-    def __init__(
-        self, device: torch.device, dtype: torch.dtype, shape: list, max_count: int
-    ):
-        self._shape = shape
+    def __init__(self, device: torch.device, page_bytes: int, max_count: int):
+        self._page_bytes = page_bytes
         self._max_count = max_count
         self._device = device
         self._free_buffers = [
-            torch.empty(shape, dtype=dtype, device=device) for _ in range(max_count)
+            torch.empty(page_bytes, dtype=torch.uint8, device=device)
+            for _ in range(max_count)
         ]
         self._inuse_count = 0
 

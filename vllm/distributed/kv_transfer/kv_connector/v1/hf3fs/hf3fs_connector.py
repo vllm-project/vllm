@@ -107,6 +107,129 @@ def _ptrs_to_int64(ptrs: list[int]) -> list[int]:
     return [p - (1 << 64) if p >= (1 << 63) else p for p in ptrs]
 
 
+@dataclass
+class HF3FSKVCacheLayout:
+    """Description of one homogeneous KV-cache region in a storage page."""
+
+    layer_names: tuple[str, ...]
+    shape_per_layer: tuple[int, ...]
+    cache_strides: tuple[int, ...]
+    dtype: torch.dtype
+    num_heads: int
+    block_size: int
+    content_dim: int
+    total_tokens: int
+    byte_offset: int
+    byte_size: int
+    cache_ptrs: torch.Tensor
+
+    @property
+    def shape_per_page(self) -> tuple[int, ...]:
+        return (
+            len(self.layer_names),
+            self.num_heads,
+            self.block_size,
+            self.content_dim,
+        )
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _build_kv_cache_layouts(
+    kv_caches: dict[str, torch.Tensor],
+) -> tuple[list[HF3FSKVCacheLayout], int]:
+    """Build page regions for the distinct KV-cache layouts.
+
+    Each registered layer retains a page region, including layers that share
+    a physical cache view. This preserves the existing page format for
+    homogeneous KV-cache layouts and keeps old page indices valid.
+    """
+    if not kv_caches:
+        raise ValueError("HF3FS requires at least one KV cache")
+
+    grouped_caches: dict[
+        tuple[tuple[int, ...], tuple[int, ...], torch.dtype],
+        list[tuple[str, torch.Tensor]],
+    ] = {}
+    device = next(iter(kv_caches.values())).device
+
+    for layer_name, cache in kv_caches.items():
+        if cache.device != device:
+            raise ValueError(
+                "HF3FS requires all KV caches to be on the same device, got "
+                f"{device} and {cache.device} for {layer_name}."
+            )
+        if cache.ndim != 4:
+            raise ValueError(
+                "HF3FS expects each KV cache to use a [B, H, N, C] view, got "
+                f"{tuple(cache.shape)} for {layer_name}."
+            )
+
+        shape = tuple(cache.shape)
+        strides = tuple(cache.stride())
+        grouped_caches.setdefault((shape, strides, cache.dtype), []).append(
+            (layer_name, cache)
+        )
+
+    layouts: list[HF3FSKVCacheLayout] = []
+    byte_offset = 0
+    grouped_items = list(grouped_caches.items())
+    if len(grouped_items) > 1:
+        grouped_items.sort(key=lambda item: (item[0][0], item[0][1], str(item[0][2])))
+        grouped_items = [
+            (key, sorted(layers, key=lambda item: item[0]))
+            for key, layers in grouped_items
+        ]
+
+    for (shape, strides, dtype), layers in grouped_items:
+        num_blocks, num_heads, block_size, content_dim = shape
+        element_size = layers[0][1].element_size()
+        byte_offset = _align_up(byte_offset, element_size)
+        byte_size = len(layers) * num_heads * block_size * content_dim * element_size
+        ptrs = _ptrs_to_int64([cache.data_ptr() for _, cache in layers])
+        cache_ptrs = torch.tensor(ptrs, dtype=torch.int64, device=device)
+        layouts.append(
+            HF3FSKVCacheLayout(
+                layer_names=tuple(name for name, _ in layers),
+                shape_per_layer=shape,
+                cache_strides=strides,
+                dtype=dtype,
+                num_heads=num_heads,
+                block_size=block_size,
+                content_dim=content_dim,
+                total_tokens=num_blocks * block_size,
+                byte_offset=byte_offset,
+                byte_size=byte_size,
+                cache_ptrs=cache_ptrs,
+            )
+        )
+        byte_offset += byte_size
+
+    return layouts, byte_offset
+
+
+def _compute_kv_cache_layout_fingerprint(
+    layouts: list[HF3FSKVCacheLayout], bytes_per_page: int
+) -> str:
+    schema = (
+        bytes_per_page,
+        tuple(
+            (
+                layout.layer_names,
+                layout.shape_per_layer,
+                layout.cache_strides,
+                str(layout.dtype),
+                layout.byte_offset,
+                layout.byte_size,
+            )
+            for layout in layouts
+        ),
+    )
+    return hashlib.sha256(repr(schema).encode("utf-8")).hexdigest()
+
+
 # ============================================================================
 # Async Operation Management
 # ============================================================================
@@ -119,8 +242,6 @@ class AsyncOperationManager:
         # Store connector reference and extract commonly used attributes
         self._connector = connector
         self._device = connector._device
-        self._dtype = connector._dtype
-        self._shape_per_page = connector._shape_per_page
         self._bytes_per_page = connector._bytes_per_page
         self._rank = connector._rank
         self._numjobs = connector._numjobs
@@ -150,14 +271,12 @@ class AsyncOperationManager:
         # Buffer allocators for data copying
         self._save_buffer_allocator = CopyBufferAllocator(
             self._device,
-            self._dtype,
-            self._shape_per_page,
+            self._bytes_per_page,
             self._max_device_buffer_count,
         )
         self._load_buffer_allocator = CopyBufferAllocator(
             self._device,
-            self._dtype,
-            self._shape_per_page,
+            self._bytes_per_page,
             self._max_device_buffer_count,
         )
 
@@ -533,7 +652,7 @@ class HF3FSKVConnector(KVConnectorBase_V1):
 
         if self._role == KVConnectorRole.SCHEDULER:
             self._scheduling_states: dict[str, RequestSchedulingState] = {}
-            self._metadata_client = Hf3fsMetadataClient()
+            self._metadata_client = Hf3fsMetadataClient(self._metadata_server_url)
             self._metadata_client.initialize(0, role="scheduler")
 
         atexit.register(self.close)
@@ -558,40 +677,20 @@ class HF3FSKVConnector(KVConnectorBase_V1):
         self._async_manager = AsyncOperationManager(self)
 
     def _setup_kv_cache_config(self):
-        first_cache = next(iter(self._kv_caches.values()))
-        self._device = first_cache.device
-        self._dtype = first_cache.dtype
-        element_size = first_cache.element_size()
-
-        # Standardized per-layer [B, H, N, C] view; MLA is just H == 1 with the
-        # latent vector as the content dim.
-        assert len(first_cache.shape) == 4, (
-            f"expected a [B, H, N, C] KV cache view, got {tuple(first_cache.shape)}"
+        self._kv_cache_layouts, self._bytes_per_page = _build_kv_cache_layouts(
+            self._kv_caches
         )
-        num_blocks, num_heads, block_size, content_dim = first_cache.shape
-        cache_strides = first_cache.stride()
-        assert all(
-            cache.shape == first_cache.shape and cache.stride() == cache_strides
-            for cache in self._kv_caches.values()
-        ), "HF3FS requires uniform KV cache shapes and strides."
-
-        self._local_total_tokens = num_blocks * block_size
-        self._local_block_size = block_size
-        self._num_heads = num_heads
-        self._content_dim = content_dim
-        self._kv_cache_strides = cache_strides
-
-        layer_block_size = num_heads * block_size * content_dim * element_size
-        self._bytes_per_page = layer_block_size * len(self._kv_caches)
-        self._shape_per_page = [
-            len(self._kv_caches),
-            num_heads,
-            block_size,
-            content_dim,
-        ]
-
-        ptrs = _ptrs_to_int64([cache.data_ptr() for cache in self._kv_caches.values()])
-        self._kvcache_ptrs = torch.tensor(ptrs, dtype=torch.int64, device=self._device)
+        self._layout_fingerprint = _compute_kv_cache_layout_fingerprint(
+            self._kv_cache_layouts, self._bytes_per_page
+        )
+        self._device = self._kv_cache_layouts[0].cache_ptrs.device
+        if any(
+            layout.block_size != self._block_size for layout in self._kv_cache_layouts
+        ):
+            raise ValueError(
+                "HF3FS requires every KV cache layout to use the connector "
+                f"block size {self._block_size}."
+            )
 
     def _setup_storage_clients(self):
         os.makedirs(self._storage_path, exist_ok=True)
@@ -623,8 +722,13 @@ class HF3FSKVConnector(KVConnectorBase_V1):
 
             # Initialize metadata client
             num_pages = self._file_size // self._bytes_per_page
-            self._metadata_client = Hf3fsMetadataClient()
-            self._metadata_client.initialize(self._rank, num_pages, role="worker")
+            self._metadata_client = Hf3fsMetadataClient(self._metadata_server_url)
+            self._metadata_client.initialize(
+                self._rank,
+                num_pages,
+                role="worker",
+                layout_fingerprint=self._layout_fingerprint,
+            )
         except Exception as e:
             logger.error("HF3FS client initialization failed: %s", e)
             raise
@@ -1004,30 +1108,37 @@ class HF3FSKVConnector(KVConnectorBase_V1):
         self, block_ids: list[int], block_buffers, operation: str
     ):
         for buffer_tensor, block_id in zip(block_buffers, block_ids):
-            start_idx = block_id * self._local_block_size
-            token_indices = list(range(start_idx, start_idx + self._local_block_size))
-            if operation == "gather":
-                gather_scatter_helper.gather_kv_caches(
-                    self._kvcache_ptrs,
-                    self._local_total_tokens,
-                    buffer_tensor,
-                    token_indices,
-                    self._local_block_size,
-                    self._num_heads,
-                    self._content_dim,
-                    self._kv_cache_strides,
+            for layout in self._kv_cache_layouts:
+                layout_buffer = buffer_tensor.narrow(
+                    0, layout.byte_offset, layout.byte_size
                 )
-            else:
-                gather_scatter_helper.scatter_kv_caches(
-                    self._kvcache_ptrs,
-                    self._local_total_tokens,
-                    buffer_tensor,
-                    token_indices,
-                    self._local_block_size,
-                    self._num_heads,
-                    self._content_dim,
-                    self._kv_cache_strides,
+                layout_buffer = layout_buffer.view(layout.dtype).view(
+                    layout.shape_per_page
                 )
+                start_idx = block_id * layout.block_size
+                token_indices = list(range(start_idx, start_idx + layout.block_size))
+                if operation == "gather":
+                    gather_scatter_helper.gather_kv_caches(
+                        layout.cache_ptrs,
+                        layout.total_tokens,
+                        layout_buffer,
+                        token_indices,
+                        layout.block_size,
+                        layout.num_heads,
+                        layout.content_dim,
+                        layout.cache_strides,
+                    )
+                else:
+                    gather_scatter_helper.scatter_kv_caches(
+                        layout.cache_ptrs,
+                        layout.total_tokens,
+                        layout_buffer,
+                        token_indices,
+                        layout.block_size,
+                        layout.num_heads,
+                        layout.content_dim,
+                        layout.cache_strides,
+                    )
 
     def _compute_prefix_hash(
         self, token_ids: list[int], previous_hash: str = ""

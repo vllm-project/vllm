@@ -28,6 +28,7 @@ class RankFileMetadata:
     rank_id: int
     num_pages: int
     free_pages: list[int]
+    layout_fingerprint: str | None = None
 
     def allocate_pages(self, num_pages: int) -> list[int]:
         """Allocate specified number of free pages."""
@@ -89,14 +90,33 @@ class GlobalMetadataState:
             self.key_metadata.clear()
             logger.info("Cleared all metadata state")
 
-    def initialize_rank(self, rank: int, num_pages: int) -> None:
-        """Initialize a new rank with specified number of pages."""
+    def initialize_rank(
+        self,
+        rank: int,
+        num_pages: int,
+        layout_fingerprint: str | None = None,
+    ) -> None:
+        """Initialize a rank and validate its persistent page schema."""
         with self.global_lock:
-            if rank not in self.rank_metadata:
-                self.rank_metadata[rank] = RankFileMetadata(
-                    rank, num_pages, list(range(num_pages))
-                )
-                logger.info("Initialized rank %s with %s pages", rank, num_pages)
+            if rank in self.rank_metadata:
+                metadata = self.rank_metadata[rank]
+                if metadata.num_pages != num_pages:
+                    raise ValueError(
+                        f"Rank {rank} was initialized with {metadata.num_pages} "
+                        f"pages, got {num_pages}"
+                    )
+                if metadata.layout_fingerprint != layout_fingerprint:
+                    raise ValueError(
+                        f"Rank {rank} layout fingerprint mismatch: "
+                        f"expected {metadata.layout_fingerprint}, "
+                        f"got {layout_fingerprint}"
+                    )
+                return
+
+            self.rank_metadata[rank] = RankFileMetadata(
+                rank, num_pages, list(range(num_pages)), layout_fingerprint
+            )
+            logger.info("Initialized rank %s with %s pages", rank, num_pages)
 
     def allocate_pages_for_keys(
         self, rank: int, keys: list[tuple[str, str]]
@@ -260,6 +280,7 @@ class Hf3fsMetadataServer:
         data = await self._read_json(request)
         role = data.get("role", "worker")
         num_pages = data.get("num_pages", 0)
+        layout_fingerprint = data.get("layout_fingerprint")
 
         if role == "scheduler":
             return ORJSONResponse(
@@ -267,7 +288,7 @@ class Hf3fsMetadataServer:
             )
 
         if role == "worker" and num_pages > 0:
-            self.state.initialize_rank(rank, num_pages)
+            self.state.initialize_rank(rank, num_pages, layout_fingerprint)
             return ORJSONResponse(
                 {"message": f"Rank {rank} initialized with {num_pages} pages"}
             )
@@ -444,9 +465,22 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
             logger.error("Failed to POST to %s after retries: %s", endpoint, e)
             raise RuntimeError(f"Failed to connect to metadata server: {e}") from e
 
-    def initialize(self, rank: int, num_pages: int = 0, role: str = "worker") -> None:
-        """Initialize a rank with specified number of pages."""
-        self._post(f"rank/{rank}/initialize", {"num_pages": num_pages, "role": role})
+    def initialize(
+        self,
+        rank: int,
+        num_pages: int = 0,
+        role: str = "worker",
+        layout_fingerprint: str | None = None,
+    ) -> None:
+        """Initialize a rank with pages and a persistent layout schema."""
+        self._post(
+            f"rank/{rank}/initialize",
+            {
+                "num_pages": num_pages,
+                "role": role,
+                "layout_fingerprint": layout_fingerprint,
+            },
+        )
 
     def allocate_pages_for_keys(
         self, rank: int, keys: list[tuple[str, str]]
