@@ -1482,9 +1482,6 @@ class DeepseekV2Model(nn.Module):
             llama_4_scaling = None
 
         aux_hidden_states = []
-        # Track the layout explicitly: shapes cannot distinguish a full input
-        # from a padded sequence-parallel shard (e.g. single-token decode,
-        # where both have one row).
         hidden_states_are_sequence_parallel = False
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
@@ -1519,25 +1516,18 @@ class DeepseekV2Model(nn.Module):
             )
             hidden_states_are_sequence_parallel = layer.use_sequence_parallel_moe
 
-        if not get_pp_group().is_last_rank:
-            if self.layers[self.end_layer - 1].use_sequence_parallel_moe:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                combined_states = torch.cat([hidden_states, residual], dim=-1)
-                combined_states = tensor_model_parallel_all_gather(combined_states, 0)
-                combined_states = combined_states[: positions.shape[0]]
-                hidden_states, residual = combined_states.split(
-                    [self.hidden_size, self.hidden_size], dim=-1
-                )
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
-
+        # Both the final norm and PP transport need full-token tensors.
         if hidden_states_are_sequence_parallel:
             combined_states = torch.cat([hidden_states, residual], dim=-1)
             combined_states = tensor_model_parallel_all_gather(combined_states, 0)
             combined_states = combined_states[: positions.shape[0]]
             hidden_states, residual = combined_states.split(
                 [self.hidden_size, self.hidden_size], dim=-1
+            )
+
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, "residual": residual}
             )
 
         if self.end_layer in self.aux_hidden_state_layers:
