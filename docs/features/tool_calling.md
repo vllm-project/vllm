@@ -245,6 +245,9 @@ step in their creation*.
 
 Flags: `--tool-call-parser hermes`
 
+Function names in Hermes tool-call JSON are decoded in both streaming and
+non-streaming responses, including JSON escapes such as `\u0075` in `lookup`.
+
 ### Mistral Models (`mistral`)
 
 Supported models:
