@@ -5587,6 +5587,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
 
     scheduler.perf_metrics = None
+    scheduler.prefill_hold = None
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
