@@ -242,3 +242,92 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
 
     assert layer_configs["target"].spec.dcp_sharded
     assert layer_configs["draft"].spec.dcp_sharded == (draft_dcp_size == 4)
+
+
+def test_resolve_sm100_dflash_and_dspark_attention_backend(monkeypatch):
+    from vllm.v1.attention.backends import fa_utils
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+        resolve_sm100_dflash_attention_backend,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
+        _resolve_dspark_attention_backend,
+    )
+
+    non_mla_draft = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_dflash"),
+        use_mla=False,
+    )
+    mla_draft = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="deepseek_v4"),
+        use_mla=True,
+    )
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda x: x == 100
+    )
+    monkeypatch.setattr(fa_utils, "is_fa_version_supported", lambda v: v == 4)
+
+    # Non-MLA Qwen3 DFlash/DSpark draft defaults to FLASH_ATTN (FA4) on SM100.
+    assert (
+        resolve_sm100_dflash_attention_backend(non_mla_draft, None)
+        == AttentionBackendEnum.FLASH_ATTN
+    )
+    assert (
+        _resolve_dspark_attention_backend(non_mla_draft, None, None)
+        == AttentionBackendEnum.FLASH_ATTN
+    )
+
+    # Explicit override is always preserved.
+    assert (
+        resolve_sm100_dflash_attention_backend(
+            non_mla_draft, AttentionBackendEnum.FLASHINFER
+        )
+        == AttentionBackendEnum.FLASHINFER
+    )
+    assert (
+        _resolve_dspark_attention_backend(
+            non_mla_draft, AttentionBackendEnum.FLASHINFER, None
+        )
+        == AttentionBackendEnum.FLASHINFER
+    )
+
+    # MLA drafts and non-SM100 GPUs stay on default (None).
+    assert resolve_sm100_dflash_attention_backend(mla_draft, None) is None
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda _: False
+    )
+    assert resolve_sm100_dflash_attention_backend(non_mla_draft, None) is None
+    assert _resolve_dspark_attention_backend(non_mla_draft, None, None) is None
+
+
+def test_worker_base_set_kv_cache_layout_propagates_to_detached_draft_cache_config():
+    from vllm.config import CacheConfig
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    target_cache_cfg = CacheConfig()
+    draft_layer_cache_cfg = CacheConfig(cache_dtype="auto")
+    draft_impl_cache_cfg = CacheConfig(cache_dtype="auto")
+
+    draft_layer = SimpleNamespace(
+        cache_config=draft_layer_cache_cfg,
+        impl=SimpleNamespace(cache_config=draft_impl_cache_cfg),
+    )
+    worker = object.__new__(WorkerBase)
+    worker.cache_config = target_cache_cfg
+    worker.vllm_config = SimpleNamespace(
+        cache_config=target_cache_cfg,
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=0),
+        compilation_config=SimpleNamespace(
+            static_forward_context={"draft_model.layers.0.self_attn": draft_layer}
+        ),
+    )
+
+    worker.set_kv_cache_layout("LBNHC", 16)
+
+    assert target_cache_cfg.get_resolved_kv_cache_layout() == KVCacheLayout.LBNHC
+    assert draft_layer_cache_cfg.get_resolved_kv_cache_layout() == KVCacheLayout.LBNHC
+    assert draft_impl_cache_cfg.get_resolved_kv_cache_layout() == KVCacheLayout.LBNHC
+    assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 16
