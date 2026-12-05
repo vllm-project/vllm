@@ -2007,6 +2007,18 @@ def test_one_sided_all2all_default_on_hgx_needs_ranks_placed_by_vllm(
     assert config.all2all_backend == "allgather_reducescatter"
 
 
+def test_world_size_within_dp_excludes_external_launcher_dp(monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    # __post_init__ overwrites this for external launchers; restore it after.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+        distributed_executor_backend="external_launcher",
+    )
+    assert (config.world_size, config.world_size_within_dp) == (4, 2)
+
+
 def test_one_sided_all2all_default_on_hgx_accepts_ray(hgx_host):
     """Ray may serve a single node too. Its placement is unknown at config time,
     so the one-sided manager checks the node count once the workers start."""

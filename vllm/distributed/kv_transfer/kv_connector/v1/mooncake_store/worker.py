@@ -1826,7 +1826,7 @@ class MooncakeStoreWorker:
 
         # Start lookup server on rank 0 for scheduler-side prefix queries
         self.lookup_server: LookupKeyServer | None = None
-        if vllm_config.parallel_config.rank == 0:
+        if parallel_config.rank % parallel_config.world_size_within_dp == 0:
             self.lookup_server = LookupKeyServer(self, vllm_config)
 
         kv_event_config = vllm_config.kv_events_config

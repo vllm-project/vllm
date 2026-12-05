@@ -448,6 +448,7 @@ def _make_vllm_config(
             pipeline_parallel_size=pipeline_parallel_size,
             tensor_parallel_size=tensor_parallel_size,
             rank=rank,
+            world_size_within_dp=pipeline_parallel_size * tensor_parallel_size,
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
@@ -3142,6 +3143,30 @@ def test_requester_worker_init_prefers_local_hostname_override(
     assert store.setup.call_args.args[0] == "worker-a:50053"
 
 
+def test_lookup_server_starts_on_each_dp_replica_rank_0(tmp_path, monkeypatch):
+    """Global rank 2 leads the second DP replica of 2 ranks."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=2)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+    config = _make_vllm_config(rank=2, tensor_parallel_size=2)
+
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
+
+    assert w.lookup_server is not None
+
+
 def test_requester_worker_init_skips_disk_budget_when_offload_disabled(
     tmp_path,
     monkeypatch,
@@ -4931,7 +4956,9 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             prefix_match_unit=prefix_match_unit,
         ),
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_world_size, world_size=dcp_world_size
+            decode_context_parallel_size=dcp_world_size,
+            world_size=dcp_world_size,
+            world_size_within_dp=dcp_world_size,
         ),
     )
     with patch(
@@ -5002,7 +5029,9 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         cache_config=SimpleNamespace(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, world_size=1, world_size_within_dp=1
+        ),
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."

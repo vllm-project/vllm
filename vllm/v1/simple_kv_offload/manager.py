@@ -273,8 +273,9 @@ class SimpleCPUOffloadScheduler:
         self._interval_load_blocks_completed = 0
 
         # For TP/PP: track partial store completions across steps.
-        # Events must be reported by all world_size workers before considered complete.
-        self._expected_worker_count = vllm_config.parallel_config.world_size
+        # Events must be reported by all workers of this DP replica before
+        # considered complete.
+        self._expected_worker_count = vllm_config.parallel_config.world_size_within_dp
         self._store_event_pending_counts: dict[int, int] = {}
 
     @staticmethod
