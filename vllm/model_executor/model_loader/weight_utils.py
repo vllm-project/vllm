@@ -1537,6 +1537,13 @@ def finalize_model_weights(
             with device_loading_context(module, device):
                 hook()
 
+    # QuACK NVFP4 SwiGLU fusion: weight operands of NVFP4 gate_up layers are
+    # built or refreshed here, once the weights are in their final storage. A
+    # no-op unless that fusion is enabled.
+    from vllm.model_executor.layers.quack_swiglu import refresh_nvfp4_gate_up_weights
+
+    refresh_nvfp4_gate_up_weights(model)
+
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     """Default weight loader."""

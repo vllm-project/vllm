@@ -198,8 +198,46 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     ]
                 self.passes += [RMSNormQuantFusionPass(config)]
 
+            if self.pass_config.fuse_gemm_swiglu_quack:
+                from vllm.model_executor.layers.quack_swiglu import (
+                    quack_swiglu_available,
+                )
+
+                if envs.VLLM_BATCH_INVARIANT:
+                    # The fused and unfused paths round differently, so a
+                    # token's output would depend on its step's batch size.
+                    logger.warning_once(
+                        "fuse_gemm_swiglu_quack is disabled with "
+                        "VLLM_BATCH_INVARIANT=1."
+                    )
+                elif quack_swiglu_available():
+                    from .fusion.quack_swiglu_fusion import QuackSwigluFusionPass
+
+                    self.passes += [QuackSwigluFusionPass(config)]
+                else:
+                    logger.warning_once(
+                        "fuse_gemm_swiglu_quack needs SM100/SM103 and "
+                        "quack-kernels; the fusion is disabled."
+                    )
+
             if self.pass_config.fuse_act_quant:
                 self.passes += [ActivationQuantFusionPass(config)]
+                if (
+                    self.pass_config.fuse_gemm_swiglu_quack
+                    and not envs.VLLM_BATCH_INVARIANT
+                ):
+                    from vllm.model_executor.layers.quack_swiglu import (
+                        quack_nvfp4_swiglu_available,
+                    )
+
+                    if quack_nvfp4_swiglu_available():
+                        # Matches the fused SiLU-and-mul + NVFP4 quant that
+                        # ActivationQuantFusionPass just produced.
+                        from .fusion.quack_swiglu_fusion import (
+                            QuackNvfp4SwigluFusionPass,
+                        )
+
+                        self.passes += [QuackNvfp4SwigluFusionPass(config)]
                 if (
                     rocm_aiter_ops.is_enabled()
                     or rocm_aiter_ops.is_rdna_aiter_enabled()
