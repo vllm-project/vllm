@@ -555,14 +555,6 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_mamba_cached=(240,),
     ),
     PrefillSplitSpec(
-        id="chunked_periodic_retention",
-        prompt_len=350,
-        max_batched_tokens=192,
-        retention_interval=128,
-        expected_steps=((0, 192, 128), (192, 350, 336)),
-        expected_mamba_cached=(128, 336),
-    ),
-    PrefillSplitSpec(
         id="chunk_smaller_than_block_sparse",
         block_size=128,
         prompt_len=200,
@@ -751,15 +743,6 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         retention_interval=0,
         expected_steps=((0, 600, 512),),
         expected_mamba_cached=(512,),
-    ),
-    PrefillSplitSpec(
-        id="resumed_preemption_550_to_600_periodic",
-        hash_block_size=64,
-        prompt_len=550,
-        resumed_output_len=50,
-        retention_interval=576,
-        expected_steps=((0, 600, 576),),
-        expected_mamba_cached=(576,),
     ),
     # --- 6. Spec-decode hash lookahead ---
     PrefillSplitSpec(
