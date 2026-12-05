@@ -179,6 +179,7 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
     draft_model_config = SimpleNamespace(
         hf_config=hf_config,
         get_hidden_size=lambda: 64,
+        get_inputs_embeds_size=lambda: 64,
         get_vocab_size=lambda: 32,
     )
     speculative_config = SimpleNamespace(
@@ -218,6 +219,8 @@ def test_mm_support_configured_after_model_load(monkeypatch):
     checked_configs = []
 
     class _ModelConfig:
+        enable_prompt_embeds = False
+
         @property
         def supports_multimodal_inputs(self):
             checked_configs.append(self)
@@ -234,6 +237,7 @@ def test_mm_support_configured_after_model_load(monkeypatch):
         speculator.max_num_tokens = 4
         speculator.max_num_reqs = 2
         speculator.hidden_size = 3
+        speculator.inputs_embeds_size = 3
         speculator.dtype = torch.float32
         speculator.draft_model_config = draft_model_config
         speculator.supports_mm_inputs = False
@@ -265,10 +269,13 @@ def test_load_model_keeps_mm_support_for_capable_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(
+            supports_multimodal_inputs=True, enable_prompt_embeds=False
+        )
     )
     speculator.max_num_tokens = 4
     speculator.hidden_size = 3
+    speculator.inputs_embeds_size = 3
     speculator.dtype = torch.float32
     speculator.device = torch.device("cpu")
     draft_model = _MultimodalDraftModel()
@@ -288,7 +295,9 @@ def test_load_model_disables_mm_support_for_text_only_drafter(monkeypatch):
     speculator.use_acceptance_estimator = False
     speculator.use_draft_logits = False
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(
+            supports_multimodal_inputs=True, enable_prompt_embeds=False
+        )
     )
     draft_model = _TextOnlyDraftModel()
     speculator.test_draft_model = draft_model
@@ -320,12 +329,15 @@ def test_multi_module_mm_support_configured_after_model_load(monkeypatch):
     speculator.use_draft_logits = False
     speculator.cached_draft_input_embeds = None
     speculator.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+        model_config=SimpleNamespace(
+            supports_multimodal_inputs=True, enable_prompt_embeds=False
+        )
     )
     speculator.max_num_tokens = 4
     speculator.max_num_reqs = 2
     speculator.num_speculative_steps = 3
     speculator.hidden_size = 3
+    speculator.inputs_embeds_size = 3
     speculator.dtype = torch.float32
     speculator.device = torch.device("cpu")
     draft_model = _MultimodalDraftModel()
