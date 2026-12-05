@@ -314,3 +314,19 @@ def test_hybrid_test_deps_check_script_runs_the_check():
     else:
         assert result.returncode == 1
         assert "do not match the pins" in result.stderr
+
+
+def test_cpu_test_cmake_lock_is_hashed_and_installed_with_require_hashes():
+    """The CPU test image installs cmake from a hash-locked requirements file."""
+    lock = (ROOT / "requirements/test/cmake.txt").read_text()
+    requirement_blocks = [
+        block for block in re.split(r"\n(?=\S)", lock) if not block.startswith("#")
+    ]
+    assert len(requirement_blocks) == 1
+    assert re.match(r"cmake==\S+ \\\n", requirement_blocks[0]), requirement_blocks[0]
+    assert "--hash=sha256:" in requirement_blocks[0], requirement_blocks[0]
+    dockerfile = (ROOT / "docker/Dockerfile.cpu").read_text()
+    assert (
+        "uv pip install --require-hashes --no-deps -r requirements/test/cmake.txt"
+        in dockerfile
+    )

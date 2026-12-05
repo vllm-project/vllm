@@ -217,6 +217,18 @@ repos:
       files: ^(requirements/(common|cpu|test/(cuda|cpu))\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
       exclude: ^requirements/test/cuda\.txt$
     - id: pip-compile
+      alias: pip-compile-cmake
+      name: pip-compile-cmake
+      args: [
+        --generate-hashes,
+        --no-deps,
+        requirements/test/cmake.in,
+        -o, requirements/test/cmake.txt,
+        --python-platform, x86_64-manylinux_2_28,
+        --python-version, "3.14",
+      ]
+      files: ^requirements/test/cmake\.(in|txt)$
+    - id: pip-compile
       alias: pip-compile-docs
       name: pip-compile-docs
       args: [
