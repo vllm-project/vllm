@@ -517,9 +517,12 @@ class Qwen4ExpModel(nn.Module):
         # the MTP proposer shares it with the draft.
         self.topk_indices_buffer: torch.Tensor | None
         if self._qsa_layer_ids:
-            self.topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                get_qsa_topk_buffer_width(config),
+            self.topk_indices_buffer = torch.full(
+                (
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    get_qsa_topk_buffer_width(config),
+                ),
+                -1,
                 dtype=torch.int32,
             )
         else:
@@ -602,9 +605,12 @@ class Qwen4ExpModel(nn.Module):
             return
         for buffer in buffers:
             if buffer is not None and buffer.is_meta:
-                torch.utils.swap_tensors(
-                    buffer, torch.empty_like(buffer, device=device)
+                materialized = (
+                    torch.full_like(buffer, -1, device=device)
+                    if buffer is self.topk_indices_buffer
+                    else torch.empty_like(buffer, device=device)
                 )
+                torch.utils.swap_tensors(buffer, materialized)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

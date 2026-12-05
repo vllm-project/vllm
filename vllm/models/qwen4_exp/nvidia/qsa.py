@@ -1068,14 +1068,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         positions_buffer = self.topk_positions_buffer
+        logical_positions = indexer_metadata.logical_positions[:num_tokens]
         if positions_buffer is None:
-            selected_positions = indexer_metadata.logical_positions[:num_tokens]
-        else:
-            if not self.indexer.skip_topk:
-                positions_buffer[:num_tokens].copy_(
-                    indexer_metadata.logical_positions[:num_tokens]
-                )
+            selected_positions = logical_positions
+        elif not self.indexer.skip_topk:
+            positions_buffer[:num_tokens].copy_(logical_positions)
             selected_positions = positions_buffer[:num_tokens]
+        else:
+            # Padded CUDA graph replay leaves padding rows untouched by
+            # compact_topk_indices; mask them inert (-1) via logical_positions.
+            selected_positions = torch.where(
+                logical_positions >= 0,
+                positions_buffer[:num_tokens],
+                -1,
+            )
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]

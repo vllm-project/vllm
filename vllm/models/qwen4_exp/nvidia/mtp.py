@@ -212,8 +212,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         topk_positions_buffer = None
         if getattr(config, "indexer_n_heads", None) is not None:
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            topk_indices_buffer = torch.empty(
-                max_tokens, get_qsa_topk_buffer_width(config), dtype=torch.int32
+            topk_indices_buffer = torch.full(
+                (max_tokens, get_qsa_topk_buffer_width(config)),
+                -1,
+                dtype=torch.int32,
             )
             # Draft-only: the position each top-k row was selected at, kept
             # with the rows across index-sharing steps.
@@ -224,7 +226,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 else draft_vllm_config.model_config.hf_config
             )
             if getattr(draft_hf_config, "index_share_for_mtp_iteration", False):
-                topk_positions_buffer = torch.empty(max_tokens, dtype=torch.int64)
+                topk_positions_buffer = torch.full((max_tokens,), -1, dtype=torch.int64)
         self.topk_indices_buffer = topk_indices_buffer
         self.topk_positions_buffer = topk_positions_buffer
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
@@ -323,7 +325,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         for buffer in buffers:
             if buffer is not None and buffer.is_meta:
                 torch.utils.swap_tensors(
-                    buffer, torch.empty_like(buffer, device=device)
+                    buffer, torch.full_like(buffer, -1, device=device)
                 )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
