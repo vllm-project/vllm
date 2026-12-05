@@ -294,3 +294,63 @@ def test_fa4_hd256_varlen_with_paged_kv(
         soft_cap=soft_cap,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("fa_version", [2, 3])
+@torch.inference_mode()
+def test_varlen_paged_kv_rejects_short_block_table(fa_version: int) -> None:
+    """Regression test for #70762: reject block_table narrower than max_seqlen_k."""
+    if not is_fa_version_supported(fa_version):
+        pytest.skip(
+            f'FA{fa_version} unsupported: "{fa_version_unsupported_reason(fa_version)}"'
+        )
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+
+    num_heads, head_size, page_size, num_blocks = 2, 128, 16, 32
+    q = torch.randn(16, num_heads, head_size, dtype=torch.float16)
+    k_buf = torch.randn(
+        num_blocks, page_size, num_heads, head_size, dtype=torch.float16
+    )
+    v_buf = torch.randn(
+        num_blocks, page_size, num_heads, head_size, dtype=torch.float16
+    )
+    cu_seqlens_q = torch.tensor([0, 16], dtype=torch.int32)
+
+    # Moderate sentinel adjacent to a 2-column slice (would gather unrelated
+    # memory instead of raising if the wrapper omitted the width check).
+    flat = torch.full((2 + 64,), num_blocks + 2, dtype=torch.int32)
+    short_bt = flat[:2].view(1, 2)
+    short_bt[0, 0] = 0
+    short_bt[0, 1] = 1
+
+    with pytest.raises(ValueError, match="block_table"):
+        flash_attn_varlen_func(
+            q=q,
+            k=k_buf,
+            v=v_buf,
+            max_seqlen_q=16,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_k=page_size * 8,
+            seqused_k=torch.tensor([page_size * 8], dtype=torch.int32),
+            causal=False,
+            block_table=short_bt,
+            fa_version=fa_version,
+        )
+
+    # Exact capacity (2 * 16 == 32) must still succeed.
+    exact_len = page_size * 2
+    out = flash_attn_varlen_func(
+        q=q,
+        k=k_buf,
+        v=v_buf,
+        max_seqlen_q=16,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=exact_len,
+        seqused_k=torch.tensor([exact_len], dtype=torch.int32),
+        causal=False,
+        block_table=short_bt,
+        fa_version=fa_version,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
