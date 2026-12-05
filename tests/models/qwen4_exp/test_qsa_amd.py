@@ -897,6 +897,109 @@ def test_qsa_sparse_paged_attention_matches_reference(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+class _SplitKLaunchSpy:
+    """Records (block_n, num_warps, num_splits) of each split-K launch."""
+
+    def __init__(self, kernel) -> None:
+        self.kernel = kernel
+        self.profiles: list[tuple[int, int, int]] = []
+
+    def __getitem__(self, grid):
+        launcher = self.kernel[grid]
+
+        def launch(*args, **kwargs):
+            self.profiles.append(
+                (kwargs["BLOCK_N"], kwargs["num_warps"], kwargs["NUM_SPLITS"])
+            )
+            return launcher(*args, **kwargs)
+
+        return launch
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("use_fp8", [False, True], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("rdna4", [False, True], ids=["shared", "rdna4"])
+@pytest.mark.parametrize(
+    "num_rows,num_query_heads,num_kv_heads,rdna4_profile,shared_profile",
+    [
+        # Ids give programs (rows x KV heads); profiles are (block_n, warps,
+        # splits). RDNA4: decode (<= 32 programs) aims at 256 programs with
+        # four warps, larger sizes at 2048 programs with two warps, 64 splits
+        # at most, rounded up to a power of two.
+        pytest.param(1, 8, 1, (16, 4, 64), (16, 4, 64), id="tp2_p1"),
+        pytest.param(8, 8, 1, (16, 4, 32), (16, 4, 64), id="tp2_p8"),
+        pytest.param(32, 8, 1, (16, 4, 8), (64, 2, 8), id="tp2_p32"),
+        pytest.param(128, 8, 1, (16, 2, 16), (64, 2, 8), id="tp2_p128"),
+        pytest.param(256, 8, 1, (16, 2, 8), (64, 2, 8), id="tp2_p256"),
+        pytest.param(512, 8, 1, (16, 2, 4), (64, 2, 4), id="tp2_p512"),
+        pytest.param(520, 8, 1, (16, 2, 4), (64, 2, 1), id="tp2_p520"),
+        pytest.param(1024, 8, 1, (16, 2, 2), (64, 2, 1), id="tp2_p1024"),
+        pytest.param(2048, 8, 1, (16, 2, 1), (64, 2, 1), id="tp2_p2048"),
+        pytest.param(8, 16, 2, (16, 4, 16), (16, 4, 32), id="tp1_p16"),
+        pytest.param(64, 4, 1, (16, 2, 32), (64, 2, 8), id="tp4_p64"),
+    ],
+)
+def test_qsa_sparse_paged_attention_rdna4_launch_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    rdna4: bool,
+    use_fp8: bool,
+    num_rows: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    rdna4_profile: tuple[int, int, int],
+    shared_profile: tuple[int, int, int],
+) -> None:
+    # Profile selection is forced for any ROCm GPU; the kernel then has to
+    # match the reference with whichever profile was picked.
+    monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: 0)
+    monkeypatch.setattr(qsa_ops, "on_rdna4", lambda: rdna4)
+    spy = _SplitKLaunchSpy(qsa_ops._qsa_sparse_paged_gqa_splitk_kernel)
+    monkeypatch.setattr(qsa_ops, "_qsa_sparse_paged_gqa_splitk_kernel", spy)
+    set_random_seed(0)
+    head_dim, page_size, num_tokens, selection_width = 256, 16, 4096, 2048
+    num_pages = num_tokens // page_size
+    q = torch.randn(
+        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    kv_cache = torch.randn(
+        num_pages,
+        page_size,
+        num_kv_heads,
+        2 * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    if use_fp8:
+        kv_cache = kv_cache.to(current_platform.fp8_dtype())
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    ref_k, ref_v = (k_cache.float(), v_cache.float()) if use_fp8 else (k_cache, v_cache)
+    block_table = torch.randperm(num_pages, device="cuda").to(torch.int32)[None]
+    logical_indices = (
+        torch.rand(num_rows, num_tokens, device="cuda")
+        .argsort(dim=1)[:, :selection_width]
+        .to(torch.int32)
+    )
+    token_to_req = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+
+    actual = qsa_ops.qsa_sparse_paged_attention(
+        q, k_cache, v_cache, logical_indices, block_table, token_to_req
+    )
+
+    assert spy.profiles == [rdna4_profile if rdna4 else shared_profile]
+    # The reference loops over rows, so compare an evenly spaced subset.
+    rows = torch.arange(0, num_rows, max(1, num_rows // 32), device="cuda")
+    expected = _qsa_sparse_paged_attention_reference(
+        q[rows],
+        ref_k,
+        ref_v,
+        logical_indices[rows],
+        block_table,
+        token_to_req[rows],
+        head_dim**-0.5,
+    )
+    torch.testing.assert_close(actual[rows], expected, rtol=2e-2, atol=2e-2)
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
 def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:

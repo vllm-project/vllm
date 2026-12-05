@@ -13,7 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_rdna4
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -1258,6 +1258,14 @@ def qsa_sparse_paged_attention(
         if cdna_version == 4 and base_programs <= 128:
             target_splits = triton.next_power_of_2(-(-1024 // base_programs))
             partial_warps = 4
+    elif on_rdna4():
+        # Measured on R9700 (gfx1201): 16-wide tiles win at every size, decode
+        # (<= 32 programs) wants about 256 programs, prefill about 2048.
+        block_n = 16
+        decode = base_programs <= 32
+        programs = 256 if decode else 2048
+        target_splits = min(64, triton.next_power_of_2(-(-programs // base_programs)))
+        partial_warps = 4 if decode else 2
     # The shared profiles were tuned on GB300 for the Qwen-Air TP1, TP2, and TP4
     # attention shapes. Narrow tiles favor decode; wide tiles improve throughput
     # for prefill.
