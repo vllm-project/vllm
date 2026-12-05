@@ -57,9 +57,8 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     verify_marlin_supported,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kInt4StaticGroupScale,
-    kInt8StaticGroupScale,
+    kInt4Static,
+    kInt8Static,
 )
 from vllm.model_executor.parameter import (
     ChannelQuantScaleParameter,
@@ -520,15 +519,12 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.quant_config = quant_config
         if self.quant_config.quant_type.size_bits == 4:
-            quant_type = scalar_types.uint4b8
-            scale = kInt4StaticGroupScale
+            weight_key = kInt4Static
         elif self.quant_config.quant_type.size_bits == 8:
-            quant_type = scalar_types.uint8b128
-            scale = kInt8StaticGroupScale
+            weight_key = kInt8Static
         else:
             raise ValueError("AutoGPTQMoEMethod only supports int4 and int8 now.")
         self.use_marlin = True
-        weight_key = QuantKey(quant_type, scale)
 
         self.wna16_moe_backend, self.experts_cls = select_wna16_moe_backend(
             moe,

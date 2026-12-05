@@ -699,6 +699,12 @@ def make_fp8_moe_quant_config(
         block_shape=block_shape,
         per_act_token_quant=per_act_token_quant,
         per_out_ch_quant=per_out_ch_quant,
+        # DeepGEMM may pack the FP32 scales into int32 for execution.
+        weight_key=(
+            kFp8Static128BlockSym
+            if fp8_backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM)
+            else None
+        ),
         # TRTLLM fp8-block consumes activation scales as [K/128, M]; emit them
         # transposed from the quant kernel instead of copying afterwards.
         is_scale_transposed=(

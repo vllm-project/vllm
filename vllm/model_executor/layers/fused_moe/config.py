@@ -25,8 +25,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     ScaleDesc,
+    kInt4Static,
     kInt4Static32GroupScale,
     kInt4StaticGroupScale,
+    kInt8Static,
     kInt8StaticGroupScale,
 )
 from vllm.platforms import current_platform
@@ -660,8 +662,10 @@ def _static_quant_desc(
     desc: FusedMoEQuantDesc,
     *,
     is_activation: bool,
+    key: QuantKey | None = None,
 ) -> FusedMoEStaticQuantDesc:
-    key = _static_quant_key(dtype, shape, desc, is_activation=is_activation)
+    if key is None:
+        key = _static_quant_key(dtype, shape, desc, is_activation=is_activation)
     alignment_shape = None
     if shape is None and key is not None:
         alignment_shape = _NO_GROUP_SHAPE
@@ -987,6 +991,8 @@ class FusedMoEQuantConfig:
         gemm1_beta: float | None = None,
         gemm1_clamp_limit: float | None = None,
         *,
+        activation_key: QuantKey | None = None,
+        weight_key: QuantKey | None = None,
         deferred_activation_key: QuantKey | None = None,
         mx_alignment: int = 0,
     ) -> "FusedMoEQuantConfig":
@@ -1028,6 +1034,8 @@ class FusedMoEQuantConfig:
         - gemm1_alpha: Optional MXFP4 TRTLLM SwiGLU alpha parameter.
         - gemm1_beta: Optional MXFP4 TRTLLM SwiGLU beta parameter.
         - gemm1_clamp_limit: Optional MXFP4 TRTLLM SwiGLU clamp limit.
+        - activation_key, weight_key: Explicit schema keys. If omitted, infer
+          the keys from the legacy dtypes, group shapes, and scales.
         - deferred_activation_key: Optional quantization applied to unquantized
           input by the experts or before dispatch.
         - mx_alignment: Padding alignment for MX activation scales.
@@ -1074,6 +1082,8 @@ class FusedMoEQuantConfig:
             w2_zp=w2_zp,
             w1_bias=w1_bias,
             w2_bias=w2_bias,
+            activation_key=activation_key,
+            weight_key=weight_key,
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
             is_scale_transposed=is_scale_transposed,
@@ -1095,6 +1105,8 @@ class FusedMoEQuantConfig:
         weight_dtype: torch.dtype | str | None = None,
         activation_group_shape: GroupShape | None = None,
         weight_group_shape: GroupShape | None = None,
+        activation_key: QuantKey | None = None,
+        weight_key: QuantKey | None = None,
         a1_scale: torch.Tensor | None = None,
         a2_scale: torch.Tensor | None = None,
         a1_gscale: torch.Tensor | None = None,
@@ -1127,16 +1139,32 @@ class FusedMoEQuantConfig:
         )
         schema = FusedMoEQuantSchema(
             a1=_static_quant_desc(
-                quant_dtype, activation_group_shape, a1, is_activation=True
+                quant_dtype,
+                activation_group_shape,
+                a1,
+                is_activation=True,
+                key=activation_key,
             ),
             a2=_static_quant_desc(
-                quant_dtype, activation_group_shape, a2, is_activation=True
+                quant_dtype,
+                activation_group_shape,
+                a2,
+                is_activation=True,
+                key=activation_key,
             ),
             w1=_static_quant_desc(
-                weight_dtype, weight_group_shape, w1, is_activation=False
+                weight_dtype,
+                weight_group_shape,
+                w1,
+                is_activation=False,
+                key=weight_key,
             ),
             w2=_static_quant_desc(
-                weight_dtype, weight_group_shape, w2, is_activation=False
+                weight_dtype,
+                weight_group_shape,
+                w2,
+                is_activation=False,
+                key=weight_key,
             ),
             deferred_activation_key=deferred_activation_key,
             is_scale_swizzled=is_scale_swizzled,
@@ -1167,10 +1195,13 @@ def fp8_w8a8_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    weight_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     """Construct a quant config for fp8 activations and fp8 weights."""
     return FusedMoEQuantConfig.make(
         current_platform.fp8_dtype(),
+        weight_key=weight_key,
         w1_scale=w1_scale,
         g1_alphas=g1_alphas,
         w2_scale=w2_scale,
@@ -1227,25 +1258,20 @@ def gptq_marlin_moe_quant_config(
     w2_bias: torch.Tensor | None = None,
 ):
     """Construct a quant config for gptq marlin quantization."""
-    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
-
     w_shape = None if group_size == -1 else GroupShape(row=1, col=group_size)
 
-    # Activations are NOT quantized for GPTQ (fp16/bf16)
-    a_shape = w_shape  # Same as weight shape for alignment
-
-    # Determine weight dtype
-    weight_dtype: torch.dtype | str
+    # AutoGPTQ uses symmetric packed weights. A backend can still need
+    # explicit zero points at runtime.
     if weight_bits == 4:
-        weight_dtype = "int4"
+        weight_key = kInt4Static
     elif weight_bits == 8:
-        weight_dtype = torch.int8
+        weight_key = kInt8Static
     else:
         raise ValueError(f"Unsupported weight_bits: {weight_bits}")
 
     return FusedMoEQuantConfig.from_group_shapes(
-        weight_dtype=weight_dtype,
-        activation_group_shape=a_shape,
+        weight_key=weight_key,
+        activation_group_shape=w_shape,
         weight_group_shape=w_shape,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
@@ -1390,10 +1416,13 @@ def nvfp4_moe_quant_config(
     gemm1_alpha: float | None = None,
     gemm1_beta: float | None = None,
     gemm1_clamp_limit: float | None = None,
+    *,
+    activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
-    """Construct a quant config for mxfp4 activations and nvp4 weights."""
+    """Construct a quant config for NVFP4 activations and weights."""
     return FusedMoEQuantConfig.make(
         "nvfp4",
+        activation_key=activation_key,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         w1_bias=w1_bias,

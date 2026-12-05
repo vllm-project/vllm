@@ -378,6 +378,7 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     def get_fused_moe_quant_config(self, layer: torch.nn.Module) -> FusedMoEQuantConfig:
         return make_nvfp4_moe_quant_config(
             backend=self.nvfp4_backend,
+            activation_key=self.activation_quant_key,
             w13_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             w13_scale_2=layer.w13_weight_scale_2,

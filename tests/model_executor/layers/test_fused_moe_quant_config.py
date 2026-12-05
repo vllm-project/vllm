@@ -31,12 +31,20 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
     Int4EmulationTritonExperts,
 )
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+    Fp8MoeBackend,
+    make_fp8_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     make_wna16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     make_mxfp4_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    NvFp4MoeBackend,
+    make_nvfp4_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     make_w4a8_int8_moe_quant_config,
@@ -58,6 +66,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kNvfp4Dynamic,
+    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
@@ -313,18 +322,27 @@ def test_schema_preserves_legacy_shape_absence() -> None:
     assert config.quant_schema.w1.legacy_group_shape is None
 
 
-def test_schema_keeps_unquantized_alignment_for_gptq() -> None:
+@pytest.mark.parametrize(
+    "weight_bits, weight_key", [(4, kInt4Static), (8, kInt8Static)]
+)
+@pytest.mark.parametrize("group_size", [-1, 128])
+def test_gptq_schema_keeps_packed_key_and_alignment(
+    weight_bits: int, weight_key: QuantKey, group_size: int
+) -> None:
+    scale = torch.ones(1, dtype=torch.float16)
+    # CPU kernels may also need explicit zero points for symmetric weights.
+    zp = torch.zeros(1, dtype=torch.int32)
     config = gptq_marlin_moe_quant_config(
-        _scale(), _scale(), weight_bits=4, group_size=128
+        scale, scale, weight_bits, group_size, w1_zp=zp, w2_zp=zp
     )
 
     assert config.quant_dtype is None
-    assert config.weight_quant_dtype == "int4"
-    assert config.block_shape == [1, 128]
-    assert config.is_quantized is False
-    assert config.use_int4_w4a16 is True
-    assert config.quant_schema.a1.key is None
-    assert config.quant_schema.a1.alignment_shape == GroupShape(1, 128)
+    assert config.weight_quant_dtype == ("int4" if weight_bits == 4 else torch.int8)
+    assert config.block_shape == (None if group_size == -1 else [1, group_size])
+    assert config.quant_schema.activation_key is None
+    assert config.quant_schema.weight_key == weight_key
+    assert config.quant_schema.w1.has_zero_point
+    assert config.w1_zp is zp
 
 
 def test_canonical_quant_keys() -> None:
@@ -368,6 +386,27 @@ def test_canonical_quant_keys() -> None:
     assert mxfp4_mxfp8.quant_schema.weight_key == kMxfp4Static
 
 
+@pytest.mark.parametrize("activation_key", [kNvfp4Dynamic, kNvfp4DynamicToken])
+def test_nvfp4_schema_preserves_activation_outer_scale(
+    activation_key: QuantKey,
+) -> None:
+    scale = _scale()
+    config = make_nvfp4_moe_quant_config(
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        scale,
+        scale,
+        scale,
+        scale,
+        scale,
+        scale,
+        activation_key=activation_key,
+    )
+
+    assert config.quant_schema.activation_key == activation_key
+    assert config.quant_schema.weight_key == kNvfp4Static
+    assert config.is_per_tensor
+
+
 def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
     config = make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.DEEPGEMM_MXFP4, _scale(), _scale()
@@ -380,6 +419,22 @@ def test_deepgemm_mxfp4_config_uses_native_fp8_activations() -> None:
     assert config.block_shape == [128, 128]
     assert config.quant_schema.w1.legacy_group_shape is None
     assert config.quant_schema.w2.legacy_group_shape is None
+
+
+@pytest.mark.parametrize(
+    "backend", [Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM]
+)
+def test_deepgemm_fp8_schema_uses_logical_key_for_packed_scales(
+    backend: Fp8MoeBackend,
+) -> None:
+    packed_scale = torch.ones(1, dtype=torch.int32)
+    config = make_fp8_moe_quant_config(
+        backend, packed_scale, packed_scale, None, None, block_shape=[128, 128]
+    )
+
+    assert config.quant_schema.weight_key == kFp8Static128BlockSym
+    assert config.quant_schema.activation_key == kFp8Dynamic128Sym
+    assert config.w1_scale is config.w2_scale is packed_scale
 
 
 @pytest.mark.parametrize(
