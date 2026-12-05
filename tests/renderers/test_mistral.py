@@ -19,7 +19,6 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.generate.base.protocol import (
     ResponseFormat as OpenAIResponseFormat,
 )
-from vllm.multimodal.image import normalize_image
 from vllm.multimodal.utils import encode_image_url
 from vllm.renderers import ChatParams
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
@@ -251,7 +250,9 @@ def test_render_chat_image_pil_matches_image_url(
     pil_part: dict[str, Any] = {"image_pil": image}
     if part_type is not None:
         pil_part["type"] = part_type
-    url = encode_image_url(normalize_image(image))
+    # The Mistral path decodes images without EXIF normalization (matching
+    # mistral_common), so both parts must render the stored pixel layout.
+    url = encode_image_url(image)
     pil_prompt = render(pil_part)
     url_prompt = render({"type": "image_url", "image_url": {"url": url}})
 

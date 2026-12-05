@@ -35,7 +35,6 @@ from transformers.tokenization_mistral_common import MistralCommonBackend
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.multimodal.image import normalize_image
 from vllm.multimodal.utils import encode_image_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.protocol import TokenizerLike
@@ -127,9 +126,10 @@ def _image_pil_parts_to_urls(
             and part.get("type") in (None, "image_pil")
             and (image := part.get("image_pil")) is not None
         ):
-            # Apply EXIF orientation so mistral-common counts image tokens for
-            # the same size vLLM's vision processor sees.
-            url = encode_image_url(normalize_image(image))
+            # Encode the stored pixels as-is: for mistral models, vLLM decodes
+            # images without EXIF normalization to match mistral_common, so
+            # mistral-common must count image tokens for the stored layout.
+            url = encode_image_url(image)
             return {"type": "image_url", "image_url": {"url": url}}
         return part
 

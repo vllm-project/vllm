@@ -47,6 +47,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
     def __init__(
         self,
         image_mode: str | None = "RGB",
+        normalize_orientation: bool = True,
         *,
         decoded_budget: MediaDecodedBudget | None = None,
         max_filesize_mb: int | float | None = 256,
@@ -58,6 +59,11 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # (i.e. no conversion, alpha channel is preserved as-is).
         self.image_mode = image_mode
         self.decoded_budget = decoded_budget
+        # Whether to normalize EXIF orientation so pixel data matches visual
+        # display. Must stay disabled when the image is also decoded by the
+        # Mistral chat template, which does not apply EXIF normalization;
+        # otherwise the two decodes disagree on the image token grid.
+        self.normalize_orientation = normalize_orientation
 
         # The torchcodec backend returns CHW uint8 tensors instead of PIL
         # images, for the images it supports.
@@ -71,6 +77,15 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             logger.warning_once(
                 "image_backend='torchcodec' requires torchcodec >= 0.16; "
                 "falling back to Pillow."
+            )
+            backend = "pil"
+        if backend == "torchcodec" and not normalize_orientation:
+            # torchcodec always applies EXIF orientation while decoding, so it
+            # cannot serve the Mistral path, which must keep the stored pixel
+            # layout to match the mistral_common decode.
+            logger.warning_once(
+                "image_backend='torchcodec' always applies EXIF orientation; "
+                "falling back to Pillow because normalize_orientation=False."
             )
             backend = "pil"
         self.image_backend = backend
@@ -144,7 +159,9 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             ):
                 io_config = self._io_config(image.mode != self.image_mode)
                 return MediaWithBytes(tensor, data, io_config)
-            image = normalize_image(image)
+            if self.normalize_orientation:
+                image = normalize_image(image)
+
             image.load()
             converted = self._convert_image_mode(image)
         # Pillow raises SyntaxError (not OSError) for broken PNG chunks and
