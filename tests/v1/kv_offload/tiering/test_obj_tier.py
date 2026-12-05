@@ -39,7 +39,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
-from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
+from vllm.v1.kv_offload.tiering.obj.config import InfiniaStoreConfig, ObjStoreConfig
 from vllm.v1.kv_offload.tiering.obj.manager import (
     _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES,
     ObjectStoreSecondaryTierManager,
@@ -100,6 +100,13 @@ _STORE_CONFIG = {
     "endpoint_override": "mock:9000",
     "access_key": "mock-access",
     "secret_key": "mock-secret",
+}
+
+_INFINIA_STORE_CONFIG = {
+    "cluster": "mock-cluster",
+    "tenant": "mock-tenant",
+    "subtenant": "mock-subtenant",
+    "dataset": "mock-dataset",
 }
 
 _BLOCK_ELEMENTS = 256
@@ -245,12 +252,17 @@ def _make_tier(
     offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
+    client: str = "nixl-obj",
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
     if primary_kv_view is None:
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
+    if store_config is None:
+        store_config = (
+            _INFINIA_STORE_CONFIG if client == "nixl-infinia" else _STORE_CONFIG
+        )
     with (
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config",
@@ -267,7 +279,8 @@ def _make_tier(
             offloading_spec=offloading_spec,
             primary_kv_view=primary_kv_view,
             tier_type="obj",
-            store_config=store_config or _STORE_CONFIG,
+            store_config=store_config,
+            client=client,
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
@@ -907,6 +920,102 @@ class TestObjStoreConfig:
         )
         with pytest.raises(ValueError, match="reserved object store parameters"):
             cfg.to_nixl_params()
+
+
+class TestInfiniaStoreConfig:
+    def test_required_identity_fields_included(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+        )
+        params = cfg.to_nixl_params()
+        assert params == {
+            "cluster": "c",
+            "tenant": "t",
+            "subtenant": "st",
+            "dataset": "ds",
+        }
+
+    def test_optional_tuning_params_omitted_when_empty(self):
+        cfg = InfiniaStoreConfig(cluster="c", tenant="t", subtenant="st", dataset="ds")
+        params = cfg.to_nixl_params()
+        for key in (
+            "sthreads",
+            "num_buffers",
+            "num_ring_entries",
+            "coremasks",
+            "use_dmabuf",
+            "max_retries",
+            "batch_size",
+        ):
+            assert key not in params
+
+    def test_optional_tuning_params_included_when_set(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            sthreads="4",
+            num_buffers="16",
+            num_ring_entries="256",
+            coremasks="0xff",
+            use_dmabuf="true",
+            max_retries="3",
+            batch_size="32",
+        )
+        params = cfg.to_nixl_params()
+        assert params["sthreads"] == "4"
+        assert params["num_buffers"] == "16"
+        assert params["num_ring_entries"] == "256"
+        assert params["coremasks"] == "0xff"
+        assert params["use_dmabuf"] == "true"
+        assert params["max_retries"] == "3"
+        assert params["batch_size"] == "32"
+
+
+def test_infinia_backend_creates_infinia_nixl_backend():
+    # io_threads is OBJ-only; the INFINIA plugin does not accept
+    # num_threads, so a non-default io_threads must not leak into its params.
+    tier, agent = _make_tier(client="nixl-infinia", io_threads=3)
+
+    assert tier._backend_name == "INFINIA"
+    assert tier._mem_type == "OBJ"
+    assert agent.created_backends == [
+        (
+            "INFINIA",
+            {
+                "cluster": "mock-cluster",
+                "tenant": "mock-tenant",
+                "subtenant": "mock-subtenant",
+                "dataset": "mock-dataset",
+            },
+        )
+    ]
+    tier.shutdown()
+
+
+def test_infinia_backend_store_and_lookup_roundtrip():
+    """client="nixl-infinia" exercises the same submit/lookup state machine
+    as the default nixl-obj backend, routed through the INFINIA NIXL
+    backend."""
+    tier, _ = _make_tier(client="nixl-infinia")
+    try:
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        results = drain(tier)
+        assert len(results) == 1
+        assert results[0].success
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
+    finally:
+        tier.shutdown()
+
+
+def test_unsupported_client_raises_at_construction():
+    with pytest.raises(ValueError, match="Unsupported client"):
+        _make_tier(client="bogus", store_config={})
 
 
 def test_obj_tier_passes_accelerated_params_to_nixl_backend():
