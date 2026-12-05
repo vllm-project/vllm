@@ -407,6 +407,12 @@ class SamplingParams(
     _all_stop_token_ids: set[int] = msgspec.field(default_factory=set)
     _watermarking_skipped: bool = False
     _stop_token_ids_set: frozenset[int] = msgspec.field(default_factory=frozenset)
+    _watermark_context_start: int | None = None
+    """Engine-internal. Index into the submitted prompt where generated
+    tokens begin. Only set by beam search, whose per-step requests carry the
+    beam-so-far as their prompt; watermark contexts must treat those tokens
+    as generated history rather than prompt. `None` falls back to the request
+    prompt length, which is the correct boundary for every ordinary request."""
 
     # Fields used to construct logits processors
     structured_outputs: StructuredOutputsParams | None = None
@@ -949,6 +955,20 @@ class SamplingParams(
             return copy.copy(self)
 
         return copy.deepcopy(self)
+
+    def clone_with_watermark_context_start(
+        self, watermark_context_start: int | None
+    ) -> "SamplingParams":
+        """Deep-copy self with a fresh `_watermark_context_start`.
+
+        Engine-internal helper for beam search, which submits one 1-token
+        request per beam whose prompt is the beam-so-far: each copy carries
+        its own context start, so a deep copy is always made regardless of
+        `skip_clone`.
+        """
+        params = copy.deepcopy(self)
+        params._watermark_context_start = watermark_context_start
+        return params
 
     def verify(
         self,
