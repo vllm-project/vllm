@@ -116,10 +116,17 @@ from vllm.v1.worker.workspace import current_workspace_manager
 # Availability is checked centrally via rocm_aiter_ops; the actual function
 # references are imported here so that they can be called without per-call
 # import overhead.
-GDN_AITER_TRITON_AVAILABLE = (
-    rocm_aiter_ops.are_gdn_triton_kernels_available()
-    or rocm_aiter_ops.are_rdna_gdn_triton_kernels_available()
+GDN_AITER_TRITON_AVAILABLE = rocm_aiter_ops.are_gdn_triton_kernels_available()
+GDN_RDNA_AITER_TRITON_AVAILABLE = (
+    rocm_aiter_ops.are_rdna_gdn_triton_kernels_available()
 )
+if GDN_RDNA_AITER_TRITON_AVAILABLE:
+    from aiter.ops.triton.conv.causal_conv1d_update_single_token import (
+        causal_conv1d_update_single_token as gdn_rdna_aiter_causal_conv1d_update,
+    )
+    from aiter.ops.triton.gated_delta_net.fused_rearrange_sigmoid_gdr import (
+        fused_rearrange_sigmoid_gated_delta_rule as gdn_rdna_aiter_gdr_decode,
+    )
 
 if GDN_AITER_TRITON_AVAILABLE:
     from aiter.ops.triton.causal_conv1d_update_single_token import (
@@ -3010,6 +3017,36 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
+        if GDN_RDNA_AITER_TRITON_AVAILABLE and not self.use_replayssm:
+            mixed_qkv_non_spec = gdn_rdna_aiter_causal_conv1d_update(
+                mixed_qkv,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=state_indices,
+                validate_data=False,
+            )
+            non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
+            gdn_rdna_aiter_gdr_decode(
+                A_log=self.A_log,
+                a=a,
+                b=b,
+                dt_bias=self.dt_bias,
+                qkv=mixed_qkv_non_spec,
+                key_dim=self.key_dim // self.tp_size,
+                value_dim=self.value_dim // self.tp_size,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                scale=self.head_k_dim**-0.5,
+                initial_state=ssm_state,
+                inplace_final_state=True,
+                cu_seqlens=non_spec_query_start_loc[: attn_metadata.num_decodes + 1],
+                ssm_state_indices=state_indices,
+                use_qk_l2norm_in_kernel=True,
+                core_attn_out=core_attn_out[:num_actual_tokens].reshape(-1),
+            )
+            return
         mixed_qkv_non_spec = causal_conv1d_update(
             mixed_qkv,
             conv_state,
