@@ -88,6 +88,7 @@ class WNA16MoEBackend(Enum):
     # Int8 activations per 32 values (kInt8Dynamic32Sym) for up to 64 tokens.
     RDNA3_INT4_INT8 = "RDNA3_INT4_INT8"
     AITER = "AITER"
+    CDNA = "CDNA"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -158,6 +159,12 @@ def backend_to_kernel_cls(
         )
 
         return [AiterInt4Experts]
+    elif backend == WNA16MoEBackend.CDNA:
+        from vllm.model_executor.layers.fused_moe.experts.cdna_w4a16_moe import (
+            CdnaWNA16Experts,
+        )
+
+        return [CdnaWNA16Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -176,7 +183,11 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
         # Gated on gfx942 by _supports_current_device().
-        *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
+        *(
+            [WNA16MoEBackend.CDNA, WNA16MoEBackend.AITER]
+            if current_platform.is_rocm()
+            else []
+        ),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,
@@ -240,6 +251,23 @@ def _backend_incompatibility_reason(
             return "group activation ordering is not supported"
         if quant_config.strategy != QuantizationStrategy.GROUP:
             return "only group-wise scales are supported"
+
+    if backend == WNA16MoEBackend.CDNA:
+        if not isinstance(quant_config, QuantizationArgs):
+            return "only compressed-tensors checkpoints are supported"
+        if may_have_bias:
+            return "expert bias is not supported"
+        if quant_config.num_bits != 4 or quant_config.group_size != 32:
+            return "only 4-bit weights with group size 32 are supported"
+        if quant_config.actorder == "group":
+            return "group activation ordering is not supported"
+        if moe_config.in_dtype != torch.float16:
+            return "only float16 activations are supported"
+        if (
+            moe_config.hidden_dim % 512
+            or moe_config.intermediate_size_per_partition % 512
+        ):
+            return "hidden and intermediate sizes must be multiples of 512"
 
     if backend == WNA16MoEBackend.AITER:
         # Checkpoint formats keep the backends they were validated on.
@@ -574,6 +602,9 @@ def make_wna16_moe_kernel(
     backend: WNA16MoEBackend = WNA16MoEBackend.MARLIN,
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> mk.FusedMoEKernel:
+    from vllm.model_executor.layers.fused_moe.experts.cdna_w4a16_moe import (
+        CdnaWNA16Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
         CPUExpertsInt4,
     )
@@ -599,7 +630,7 @@ def make_wna16_moe_kernel(
     # Currently, we only support TrtLlmMxint4ExpertsMonolithic, MarlinExperts,
     # BatchedMarlinExperts, XPUExpertsWNA16, CPUExpertsInt4,
     # ZentorchExpertsWNA16, the Humming grouped/indexed experts,
-    # Int4EmulationTritonExperts and AiterInt4Experts
+    # Int4EmulationTritonExperts, AiterInt4Experts and CdnaWNA16Experts
     allowed_experts: tuple[type[mk.FusedMoEExperts], ...] = (
         MarlinExperts,
         BatchedMarlinExperts,
@@ -612,6 +643,7 @@ def make_wna16_moe_kernel(
         Rdna3WNA16Experts,
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
+        CdnaWNA16Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
@@ -1090,6 +1122,40 @@ def _process_weights_aiter(
     w13.is_shuffled = True
     w2.is_shuffled = True
     return w13, w2, w13_scale, w2_scale, None, None, None, None
+
+
+def _process_weights_cdna(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w13_qzeros: torch.Tensor | None = None,
+    w2_qzeros: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor,  # w13_qweight
+    torch.Tensor,  # w2_qweight
+    torch.Tensor,  # w13_scales
+    torch.Tensor,  # w2_scales
+    torch.Tensor | None,  # w13_qzeros
+    torch.Tensor | None,  # w2_qzeros
+    torch.Tensor | None,  # w13_bias
+    torch.Tensor | None,  # w2_bias
+]:
+    """CDNA3 (gfx942) W4A16 weight post-processing.
+
+    Repacks the canonical N-first weights into the MFMA kernel layout
+    (`w4_cdna_pack`), w13 with gate/up interleaved for the fused activation.
+    The zero points are folded into the scale words; the returned zero-point
+    tensors are empty.
+    """
+    from vllm.model_executor.layers.fused_moe.experts.cdna_w4a16_moe import (
+        w4_cdna_pack,
+    )
+
+    w13_q, w13_sz = w4_cdna_pack(w13, w13_scale, w13_qzeros, interleave=True)
+    w2_q, w2_sz = w4_cdna_pack(w2, w2_scale, w2_qzeros, interleave=False)
+    empty = w13.new_empty(0)
+    return (w13_q, w2_q, w13_sz, w2_sz, empty, empty, None, None)
 
 
 def _process_weights_cpu(
@@ -1829,6 +1895,10 @@ def convert_to_wna16_moe_kernel_format(
         )
     elif backend == WNA16MoEBackend.AITER:
         return _process_weights_aiter(w13, w2, w13_scale, w2_scale)
+    elif backend == WNA16MoEBackend.CDNA:
+        return _process_weights_cdna(
+            w13, w2, w13_scale, w2_scale, w13_qzeros, w2_qzeros
+        )
     elif backend == WNA16MoEBackend.CPU:
         return _process_weights_cpu(
             quant_config,

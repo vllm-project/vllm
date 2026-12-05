@@ -48,6 +48,12 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk);
 
+void moe_w4_gemm_cdna(torch::Tensor a, torch::Tensor c, torch::Tensor wd,
+                      torch::Tensor sz, torch::Tensor topk_weights,
+                      torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+                      torch::Tensor num_tokens_post_padded, int64_t a_div,
+                      int64_t output_topk, int64_t block_size_m, bool act);
+
 void moe_w4a8_decode_rdna3(
     at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,
     const at::Tensor& topk_weights, const std::optional<at::Tensor>& expert_map,
