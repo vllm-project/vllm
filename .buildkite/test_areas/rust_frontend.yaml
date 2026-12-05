@@ -62,7 +62,8 @@ steps:
 
   # - pytest -v -s entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
   # test_shutdown_on_engine_failure launches the Python API server directly, not the Rust frontend.
-  - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure"
+  # The Rust frontend closes its listener when shutdown starts instead of answering 503.
+  - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure and not draining_rejects_new_requests"
   - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py
   - pytest -v -s tests/entrypoints/openai/test_return_tokens_as_ids.py
   - pytest -v -s tests/entrypoints/serve/instrumentator/test_uds.py

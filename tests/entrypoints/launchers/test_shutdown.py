@@ -562,6 +562,71 @@ async def test_request_rejection_during_shutdown():
 
 
 @pytest.mark.asyncio
+async def test_draining_rejects_new_requests_with_503():
+    """While in-flight requests drain, a new request gets a retryable 503
+    instead of a 500 from the engine client that is already shut down (#70844).
+    """
+    shutdown_timeout = 60
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "4096",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        str(shutdown_timeout),
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client()
+        proc = remote_server.proc
+        child_pids = _get_child_pids(proc.pid)
+
+        # Long enough to still be generating while the new requests arrive.
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=4000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+        proc.send_signal(signal.SIGTERM)
+
+        async def new_request() -> httpx.Response:
+            # A rejection closes its connection, so use a new one each time.
+            async with httpx.AsyncClient() as http_client:
+                return await http_client.post(
+                    remote_server.url_for("v1", "completions"),
+                    json={"model": MODEL_NAME, "prompt": "Hello", "max_tokens": 1},
+                )
+
+        # Requests that arrive before the signal is handled are still served.
+        deadline = time.monotonic() + _SHUTDOWN_DETECTION_TIMEOUT
+        response = await new_request()
+        while response.status_code == 200 and time.monotonic() < deadline:
+            response = await new_request()
+
+        assert response.status_code == 503, response.text
+        assert response.headers["connection"] == "close"
+
+        async with httpx.AsyncClient() as http_client:
+            health = await http_client.get(remote_server.url_for("health"))
+        assert health.status_code == 200
+
+        completion = await inflight_request
+        assert completion.choices[0].finish_reason == "length"
+
+        _wait_for_server_exit(proc, shutdown_timeout)
+        await _assert_children_cleaned_up(child_pids)
+
+
+@pytest.mark.asyncio
 async def test_multi_api_server_shutdown():
     """Verify shutdown works with multiple API servers."""
     server_args = [
