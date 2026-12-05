@@ -207,6 +207,37 @@ def test_num_tokens_for_dispatch_uses_largest_pcp_rank(
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    ("pcp_world_size", "num_scheduled_tokens", "is_prefilling", "expected"),
+    [
+        (2, [1, 1, 1], [False, False, False], 2),
+        (4, [1, 1, 1], [False, False, False], 1),
+        (4, [1] * 9, [False] * 9, 3),
+        (2, [8], [True], 1),
+        (2, [3, 8], [False, True], 2),
+    ],
+)
+def test_num_reqs_for_dispatch_uses_largest_pcp_rank(
+    pcp_world_size, num_scheduled_tokens, is_prefilling, expected
+):
+    """FULL decode graphs hold a rank-local batch, so dispatch must compare
+    their request capacity with the largest rank-local request count, not the
+    global one (else sharded decodes never fit and fall back to eager)."""
+    manager = PCPManager(
+        pcp_world_size=pcp_world_size,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=True,
+    )
+
+    actual = manager.get_num_reqs_for_dispatch(
+        np.asarray(num_scheduled_tokens, dtype=np.int32),
+        np.asarray(is_prefilling, dtype=np.bool_),
+    )
+
+    assert actual == expected
+
+
 def test_graph_padding_cannot_be_smaller_than_largest_pcp_rank(monkeypatch):
     manager = PCPManager(
         pcp_world_size=2,
