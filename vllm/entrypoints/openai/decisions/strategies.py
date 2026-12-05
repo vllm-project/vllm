@@ -1691,15 +1691,17 @@ class KnowLineStrategy(ReadStrategy):
             raise StructuredDecisionError(
                 "a read is the reply's first token, so thinking must be off"
             )
-        return {
-            **self.context.default_chat_template_kwargs,
-            # Trusted request templates take precedence over the server template.
-            "chat_template": self.context.chat_template,
-            **(chat_template_kwargs or {}),
-            "add_generation_prompt": True,
-            "tokenize": False,
-            "enable_thinking": False,
-        }
+        params = self.context.online_renderer.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_kwargs={
+                    **(chat_template_kwargs or {}),
+                    "add_generation_prompt": True,
+                    "tokenize": False,
+                    "enable_thinking": False,
+                }
+            )
+        )
+        return params.chat_template_kwargs | {"chat_template": params.chat_template}
 
     def _as_trained(self, question: Question) -> Question:
         """Use the trained labels and options for OpenAI decisions questions."""

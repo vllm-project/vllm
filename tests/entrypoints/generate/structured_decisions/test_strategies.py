@@ -296,21 +296,14 @@ def make_online_renderer(model_config, tokenizer, request, trust_template=False)
         ),
         tokenizer,
     )
-    engine = MagicMock(spec=EngineClient)
-    engine.errored = False
-    engine.model_config = model_config
-    engine.renderer = renderer
-    engine.input_processor = MagicMock()
     renderer.set_chat_template_config(
-        ChatTemplateConfig(trust_request_chat_template=getattr(request, "param", False))
+        ChatTemplateConfig(trust_request_chat_template=trust_template)
     )
-    online_renderer = OnlineRenderer(
+    request.addfinalizer(renderer.shutdown)
+    return OnlineRenderer(
         model_config,
         renderer,
         request_logger=None,
-    )
-    yield engine, online_renderer
-    renderer.shutdown()
     )
 
 
@@ -1796,7 +1789,7 @@ def knowline_context(knowline_renderer, request):
     engine.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False)
     )
-    return ReadContext(engine, knowline_renderer, None, "auto", {})
+    return ReadContext(engine, knowline_renderer)
 
 
 @pytest.fixture
@@ -1879,16 +1872,14 @@ def test_knowline_disabled_endpoints(
         engine.model_config = llama
     state = State()
     state.online_renderer = knowline_context.online_renderer
-    with caplog.at_level(logging.DEBUG, logger=logger):
-        strategy = init_decisions_state(
-            engine,
-            state,
-            Namespace(chat_template_content_format="auto"),
-            None,
-            template,
-            {},
-            ("generate",),
+    if template is not None:
+        monkeypatch.setattr(
+            state.online_renderer.renderer,
+            "chat_template_config",
+            ChatTemplateConfig(chat_template=template),
         )
+    with caplog.at_level(logging.DEBUG, logger=logger):
+        strategy = init_decisions_state(engine, state, None, ("generate",))
     assert strategy is state.openai_serving_decisions is None
     assert any(
         r.name == logger and r.levelno == level and reason in r.getMessage()
