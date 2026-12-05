@@ -52,12 +52,10 @@ from vllm.renderers import (
     ChatParams,
     ReasoningEffort,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
     has_non_text_content,
 )
 from vllm.sampling_params import (
@@ -671,39 +669,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return parser.is_reasoning_end(prompt_token_ids)
         return None
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
-        reasoning_effort = map_reasoning_effort(
-            self.reasoning_effort, reasoning_effort_map
-        )
-
+    def build_chat_params(self) -> ChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
-            reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
-            chat_template=self.chat_template or default_template,
-            chat_template_content_format=default_template_content_format,
+            chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a
