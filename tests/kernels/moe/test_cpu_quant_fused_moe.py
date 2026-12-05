@@ -764,6 +764,70 @@ def test_mxfp4_cpu_zero_codes_mixed_with_nonzero(e8m0):
     torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("M", [4, 64])
+def test_mxfp4_cpu_fused_moe_topk_sum_in_fp32(M):
+    """The top-k sum does not round each weighted expert output to bf16.
+
+    Expert 0 returns exactly +128 and expert 1 exactly -128 at feature m of
+    one-hot token m (E2M1 codebook weights: gate 32.0, where SiLU is the
+    identity in fp32; identity up projection; w2 = +-4 * identity). With
+    routing weights 0.7003 and 0.6997 (swapped on odd tokens) the output is
+    +-128 * 0.0006 = +-0.0768; rounding each weighted output to bf16 first
+    gives 89.5 - 89.5 = 0.0. Given the fp32 routing weights every step is
+    exact, so the result must equal the bf16 rounding of the exact value.
+    """
+    N = K = 64
+    E = 2
+    dtype = torch.bfloat16
+
+    a = torch.eye(K, dtype=dtype)[:M].contiguous()
+
+    def pack(codes):
+        return (codes[..., 0::2] | (codes[..., 1::2] << 4)).contiguous()
+
+    # E2M1 codes: 0b0010 = 1.0, 0b0110 = 4.0, 0b1110 = -4.0
+    gate = torch.full((E, N, K), 0b0110, dtype=torch.uint8)
+    up = torch.eye(N, K, dtype=torch.uint8).mul(0b0010).expand(E, N, K)
+    w1q = pack(torch.cat([gate, up], dim=1))
+    # gate = 4.0 * 2^3 = 32.0, up = 1.0
+    w1s = torch.cat(
+        [torch.full((E, N, K // 32), 130), torch.full((E, N, K // 32), 127)], dim=1
+    ).to(torch.uint8)
+    eye = torch.eye(K, N, dtype=torch.uint8)
+    w2q = pack(torch.stack([eye * 0b0110, eye * 0b1110]))
+    w2s = torch.full((E, K, N // 32), 127, dtype=torch.uint8)
+
+    topk_ids = torch.tensor([[0, 1]], dtype=torch.int32).expand(M, 2).contiguous()
+    topk_weight = torch.tensor(
+        [[0.7003, 0.6997], [0.6997, 0.7003]], dtype=torch.float32
+    ).repeat(M // 2, 1)
+
+    # 32 * (+-4) = +-128 per expert, weighted and summed in float64
+    expected = 128.0 * (topk_weight[:, 0].double() - topk_weight[:, 1].double())
+    ref_out = torch.zeros(M, K, dtype=torch.float64)
+    ref_out[torch.arange(M), torch.arange(M)] = expected
+
+    pw1, pw1s = _prepack_mxfp4_experts(w1q, w1s)
+    pw2, pw2s = _prepack_mxfp4_experts(w2q, w2s)
+    out = torch.empty_like(a)
+    ops.fused_experts_cpu(
+        out,
+        a,
+        pw1,
+        pw2,
+        topk_weight,
+        topk_ids,
+        ops.CPUQuantMethod.MXFP4,
+        pw1s,
+        pw2s,
+        None,
+        None,
+        None,
+    )
+
+    torch.testing.assert_close(out, ref_out.to(dtype), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("M", [1, 32])
 @pytest.mark.parametrize("N,K,E,topk", [(128, 128, 4, 2), (64, 64, 4, 2)])
 @pytest.mark.parametrize("seed", [0])

@@ -213,11 +213,10 @@ void fused_experts_fp_kernel_impl(
           /*   do_unpack    */ do_unpack);
 
       // 2.b copy from C to ic2 in original order
-      //   and also mul topk_weights in float32
+      //   topk_weights are applied in float32 in stage 3
       for (int64_t m = 0; m < m_size; ++m) {
         int32_t index = A_ids[m];
-        float weight = topk_weights[index];
-        copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+        copy_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, n_size);
       }
     });
 
@@ -225,11 +224,11 @@ void fused_experts_fp_kernel_impl(
       at::native::cpublas::brgemm_release();
     }
   });
-  // stage 3: out = intermediate_cache2.sum(dim=1)
-  //   from [M, topk, K] to [M, K]
+  // stage 3: out = (intermediate_cache2 * topk_weights).sum(dim=1)
+  //   from [M, topk, K] to [M, K], in float32
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      sum_stub(output + m * K, ic2 + m * topk * K, topk, K);
+      weighted_sum_stub(output + m * K, ic2 + m * topk * K, topk_weights + m * topk, topk, K);
     }
   });
 }
