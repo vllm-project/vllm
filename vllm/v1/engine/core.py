@@ -1023,7 +1023,7 @@ class EngineCore:
             reset_running_requests=reset_running_requests,
             reset_connector=reset_connector,
         ):
-            raise RuntimeError("Failed to reset the KV connector cache.")
+            raise RuntimeError("Failed to reset the KV prefix or connector cache.")
         if reset_mm_cache:
             self.reset_mm_cache()
         self.reset_encoder_cache()
