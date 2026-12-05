@@ -174,7 +174,7 @@ def engine_config(row: dict, args: argparse.Namespace) -> dict:
         "distributed_executor_backend": "mp",
         "enforce_eager": args.enforce_eager
         or str(row["enforce_eager"]).lower() == "true",
-        "async_scheduling": False,
+        "async_scheduling": args.async_scheduling,
         "enable_prefix_caching": False,
         "enable_chunked_prefill": True,
         "seed": args.seed,
@@ -731,6 +731,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--pp", type=int)
     parser.add_argument("--ep", action="store_true")
     parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument(
+        "--async-scheduling",
+        action="store_true",
+        help="Enable async scheduling for every baseline and layered case",
+    )
     parser.add_argument("--dataset", choices=["arxiv", "sharegpt"], nargs="+")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warmup-seconds", type=int)
