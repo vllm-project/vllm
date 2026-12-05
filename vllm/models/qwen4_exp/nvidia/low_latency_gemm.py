@@ -7,6 +7,8 @@ Plans contain measured CUDA graph capture sizes; other token counts use the
 standard linear implementation.
 """
 
+import functools
+
 import torch
 from torch import nn
 
@@ -609,13 +611,9 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
     pass
 
 
-def _sm120_lm_head_pad_m(m: int) -> int:
-    """Return padded M for SM120 BF16 lm_head (248320, 2048) cuBLAS cliffs, or 0."""
-    if 17 <= m < 32:
-        return 32
-    if 64 <= m < 128:
-        return 128
-    return 0
+@functools.cache
+def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return torch.zeros(n, dtype=dtype, device=device)
 
 
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -630,24 +628,22 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
         and shape_dynamic_skinny_gemm.is_available()
     ):
         return shape_dynamic_skinny_gemm(x, weight, config)
-    # SM120 cuBLAS heuristic cliff for BF16 lm_head (248320, 2048):
-    # M=24 takes ~2,091 us vs ~645 us at M=32; M=64..96 take ~913-955 us
-    # vs ~671 us at M=128. Padding M up to the fast tile recovers those steps.
+    # SM120 BF16 TP1 lm_head: at M=17..31 cuBLAS picks an nvjet kernel that takes
+    # ~2 ms vs ~0.7 ms (still in cuBLAS 13.10). A 1-D bias routes F.linear through
+    # cuBLASLt, which is faster up to M=127 and 3-7% slower from M=128 (cuBLAS 13.4).
     if (
         not envs.VLLM_BATCH_INVARIANT
         and current_platform.get_device_capability() == (12, 0)
         and x.dim() == 2
+        and 17 <= x.shape[0] < 128
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
         and x.is_cuda
         and weight.is_cuda
         and weight.shape == (248320, 2048)
     ):
-        m = x.shape[0]
-        pad_to = _sm120_lm_head_pad_m(m)
-        if pad_to:
-            x_pad = torch.nn.functional.pad(x, (0, 0, 0, pad_to - m))
-            return torch.nn.functional.linear(x_pad, weight)[:m]
+        bias = _zero_bias(weight.shape[0], weight.dtype, weight.device)
+        return torch.nn.functional.linear(x, weight, bias)
     return torch.nn.functional.linear(x, weight)
 
 
