@@ -194,7 +194,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         thread_kvp.key = 0;
-        thread_kvp.value = -1.f; // This is OK because inputs are probabilities
+        // A correction bias can push scores below -1, so start below any score.
+        thread_kvp.value = -FLT_MAX;
 
         cub_kvp inp_kvp;
         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
