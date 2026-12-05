@@ -660,6 +660,42 @@ def test_routed_experts_static_consumer_is_exact(batch, monkeypatch):
         assert torch.equal(outs[0].view(torch.int16), out.view(torch.int16))
 
 
+@pytest.mark.parametrize("batch", [10, 15, 20, 25, 30, 35, 40, 45])
+def test_routed_experts_claimed_work_list_is_exact(batch):
+    """TP8 verify batches of two to nine requests at k = 4 on the claimed work list
+    (`claimed`: FC2 tile pairs per claim, the VLLM_KIMI_K3_LOW_LATENCY_DECODE
+    table) give the static engine's rows bit for bit, on random weights and
+    activations, over several calls of one prepared engine."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import (
+        experts_runtime as er,
+    )
+
+    claims = er.tables("1", er.CLAIMED)[8] | er.tables("1", er.CLAIMED_WIDE)[8]
+    weights = random_experts(batch)
+    dev = torch.device("cuda", torch.accelerator.current_device_index())
+    outs = []
+    for claimed in (0, claims[batch]):
+        experts = er.PersistentExperts(*weights)
+        assert experts.tp == 8
+        out = torch.empty(batch * TOPK, HIDDEN, dtype=torch.bfloat16, device=dev)
+        experts.prepare(batch, er.scratch(8, dev), out, claimed=claimed)
+        gen = torch.Generator(device="cuda").manual_seed(900 + batch)
+        rows = []
+        for _ in range(3):
+            x = torch.randn(batch, HIDDEN, generator=gen, device="cuda").bfloat16()
+            ids = torch.stack(
+                [
+                    torch.randperm(EXPERTS, generator=gen, device="cuda")[:TOPK]
+                    for _ in range(batch)
+                ]
+            ).int()
+            experts.run(x, ids)
+            rows.append(out.clone())
+        outs.append(torch.stack(rows))
+    assert outs[0].isfinite().all() and outs[0].abs().amax() > 0
+    assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
+
+
 def binade_values(low, high):
     """Every BF16 value with magnitude in [2^low, 2^high), both signs."""
     values = bf16_patterns()

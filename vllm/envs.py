@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
+    VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -1800,10 +1801,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
     # decode, the DCP8 value spread, top-k digits and local split, the scorer
     # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
-    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
-    # reduction order. Validated on GB300 only.
+    # options, the TP8 x DCP8 target-logits HeadGather, and the TP8 MoE experts
+    # and tail options. Some change the reduction order. Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
+    # Kimi K3 specialized decode: verify rows per request when DSpark proposes other
+    # than 4 tokens (e.g. 6 for k = 5): the per-batch policy tables give such rows
+    # the entry of the nearest multiple of 5. 0: off.
+    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0") or 0
     ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
