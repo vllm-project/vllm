@@ -138,6 +138,7 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+from .sequence_parallel import ResidualSPModelMixin
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
@@ -424,7 +425,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         positions: torch.Tensor,
         **kwargs: object,
     ):
-        if self.use_attn_reduce_scatter_for_moe:
+        residual_sp_active = kwargs.pop("residual_sp_active", False) is True
+        # SP linears already reduce-scatter, so use local norms and the
+        # GDN forward adapter that gathers its shared input.
+        if residual_sp_active or self.use_attn_reduce_scatter_for_moe:
             return super().forward(hidden_states, residual, positions, **kwargs)
 
         # Each norm absorbs the preceding row-parallel linear's deferred
@@ -485,7 +489,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         return hidden_states, residual
 
 
-class Qwen3_5Model(nn.Module, EagleModelMixin):
+class Qwen3_5Model(nn.Module, EagleModelMixin, ResidualSPModelMixin):
     # Qwen3.5 ships the GDN in_proj checkpoints separately (qwen3-next
     # pre-fuses them); fuse them on top of the qwen3-next QKV/gate_up mapping.
     hf_to_vllm_mapper = Qwen3NextModel.hf_to_vllm_mapper | WeightsMapper(
@@ -535,6 +539,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        self._init_residual_sp(vllm_config)
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
         # partial, so the final norm and eagle aux captures must all-reduce.
@@ -557,7 +562,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
     @property
     def use_sequence_parallel(self) -> bool:
-        return self.layers[self.start_layer].use_attn_reduce_scatter_for_moe
+        return (
+            self.layers[self.start_layer].use_attn_reduce_scatter_for_moe
+            or self.residual_sp_num_tokens is not None
+        )
 
     def _maybe_add_hidden_state(
         self,
@@ -574,6 +582,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if (
             residual is not None
             and self.mlp_output_is_partial
+            and self.residual_sp_num_tokens is None
             and layer_idx in self.aux_hidden_state_layers
         ):
             # hidden_states is an un-reduced TP partial; the aux capture needs
@@ -602,6 +611,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
+        self._update_residual_sp(full_num_tokens)
+        residual_sp_active = self.residual_sp_num_tokens is not None
         if self.use_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
             if residual is not None:
@@ -616,6 +627,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 positions=positions,
                 hidden_states=hidden_states,
                 residual=residual,
+                residual_sp_active=residual_sp_active,
             )
             self._maybe_add_hidden_state(
                 aux_hidden_states, layer_idx + 1, hidden_states, residual
@@ -630,7 +642,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
-        if self.mlp_output_is_partial:
+        if self.mlp_output_is_partial and not residual_sp_active:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
