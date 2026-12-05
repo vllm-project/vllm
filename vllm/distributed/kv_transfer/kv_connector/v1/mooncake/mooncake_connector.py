@@ -1599,9 +1599,10 @@ class MooncakeConnectorWorker:
         # from now (as NixlConnector does). Unset keeps the fixed
         # VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT.
         self._kv_lease_duration = _get_kv_lease_duration(kv_transfer_config)
-        # Expired transfers in expiry order, so a late pull fails at once
-        # instead of waiting for a prefill that already happened.
-        self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
+        # Transfers whose KV P freed (lease expired or request aborted), in the
+        # order freed, so a late pull fails at once instead of waiting for a
+        # prefill that already happened or never will.
+        self._freed_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
 
         # For kv_both, we will act both prefiller and decoder.
         if not self.is_kv_consumer:
@@ -1969,11 +1970,16 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
-        expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        freed_reqs: list[ReqId] = []
+        for d_req_id, (transfer_id, block_ids) in meta.req_blocks.items():
             if transfer_id not in self.reqs_need_send:
-                if transfer_id in self._expired_transfer_ids:
-                    expired_reqs.append(d_req_id)
+                if transfer_id in self._freed_transfer_ids:
+                    freed_reqs.append(d_req_id)
+                    continue
+                if not any(block_ids):
+                    # D dropped the request and only asks P to free its blocks.
+                    self._mark_transfer_freed(transfer_id)
+                    freed_reqs.append(d_req_id)
                     continue
                 # This req is not enqueued in P side yet, create it here.
                 self.reqs_need_send[transfer_id] = SendBlockMeta(
@@ -1985,17 +1991,16 @@ class MooncakeConnectorWorker:
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
 
-        if expired_reqs:
+        if freed_reqs:
             logger.warning(
-                "Requests %s were pulled after their KV expired on P side.",
-                expired_reqs,
+                "Requests %s were pulled after P freed their KV.", freed_reqs
             )
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.CONTINUE
                 if pending_reqs
                 else MooncakeXferResponseStatus.FINISH,
-                err_reqs=expired_reqs,
-                err_msg="KV expired on P side before the pull.",
+                err_reqs=freed_reqs,
+                err_msg="KV was freed on P side before the pull.",
                 layout_id=meta.layout_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
@@ -2837,14 +2842,23 @@ class MooncakeConnectorWorker:
 
         for transfer_id in expired_transfer_id:
             del self.reqs_need_send[transfer_id]
-            self._expired_transfer_ids[transfer_id] = now
+            self._mark_transfer_freed(transfer_id, now)
         # A pull later than this falls back to the ready-wait timeout.
         horizon = now - envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
-        while self._expired_transfer_ids:
-            transfer_id, expired_at = next(iter(self._expired_transfer_ids.items()))
-            if expired_at >= horizon:
+        while self._freed_transfer_ids:
+            transfer_id, freed_at = next(iter(self._freed_transfer_ids.items()))
+            if freed_at >= horizon:
                 break
-            del self._expired_transfer_ids[transfer_id]
+            del self._freed_transfer_ids[transfer_id]
+
+    def _mark_transfer_freed(
+        self, transfer_id: TransferId, now: float | None = None
+    ) -> None:
+        """Answer later pulls for this transfer at once. Runs on sender_loop."""
+        self._freed_transfer_ids[transfer_id] = (
+            time.perf_counter() if now is None else now
+        )
+        self._freed_transfer_ids.move_to_end(transfer_id)
 
     def get_finished(self) -> tuple[set[str] | None, set[str] | None]:
         """Get requests that are done sending or recving on this specific worker.
@@ -3016,9 +3030,6 @@ class MooncakeConnectorWorker:
                 self._complete_pull_task(pull_meta)
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
-
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
                 # A pull with no local blocks only asks P to release its blocks
@@ -3029,6 +3040,8 @@ class MooncakeConnectorWorker:
                 # the scheduler's `assert req_id in self.requests`.
                 self._complete_pull_task(pull_meta)
                 continue
+            failed.append(req_id)
+            self.xfer_stats.record_failed_recv()
             if self._is_hma_required:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
@@ -3268,7 +3281,13 @@ class MooncakeConnectorWorker:
 
     async def record_send_reqs(self, metadata: MooncakeConnectorMetadata):
         for p_req_id, (transfer_id, block_ids) in metadata.reqs_to_send.items():
-            if block_ids:
+            if block_ids and transfer_id in self._freed_transfer_ids:
+                # D gave up on this transfer, so free the blocks now.
+                send_meta = self.reqs_need_send.pop(transfer_id, None)
+                if send_meta is not None:
+                    send_meta.ready.set()
+                self.finished_sending_reqs.add(p_req_id)
+            elif block_ids:
                 # Already gone through request_finished()
                 send_meta = self.reqs_need_send[transfer_id]
                 send_meta.p_req_id = p_req_id
@@ -3293,6 +3312,7 @@ class MooncakeConnectorWorker:
             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
             if aborted_meta is not None:
                 assert not aborted_meta.ready.is_set()
+            self._mark_transfer_freed(transfer_id)
 
     async def _send_lease_heartbeats(
         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]

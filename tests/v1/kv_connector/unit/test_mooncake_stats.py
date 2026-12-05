@@ -225,7 +225,7 @@ def _bare_worker() -> MooncakeConnectorWorker:
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
     worker._kv_lease_duration = None
-    worker._expired_transfer_ids = OrderedDict()
+    worker._freed_transfer_ids = OrderedDict()
     return worker
 
 
