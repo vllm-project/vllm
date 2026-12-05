@@ -67,7 +67,7 @@ pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_text::TextLlm;
 
-use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
+use crate::listener::{BoundSocket, Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
@@ -329,6 +329,7 @@ pub struct Server {
     llm: LlmSource,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    http_socket: Option<BoundSocket>,
 }
 
 impl Server {
@@ -339,7 +340,18 @@ impl Server {
             llm,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
+            http_socket: None,
         }
+    }
+
+    /// Reserve HTTP before starting an engine, listening only after startup.
+    pub async fn bind_http_socket(mut self) -> Result<Self> {
+        self.http_socket = Some(
+            BoundSocket::bind(&self.config.listener_mode)
+                .await
+                .context("failed to bind listener for OpenAI server")?,
+        );
+        Ok(self)
     }
 
     /// Add an opt-in router extension.
@@ -371,6 +383,7 @@ impl Server {
             self.config,
             self.llm,
             self.mm_processor_cache,
+            self.http_socket,
             shutdown,
             self.extend_router,
         )
@@ -382,6 +395,7 @@ async fn serve(
     config: ServerConfig,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    http_socket: Option<BoundSocket>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
@@ -415,9 +429,14 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = match http_socket {
+        Some(socket) => socket
+            .into_listener()
+            .context("failed to listen on bound socket for OpenAI server")?,
+        None => Listener::bind(&config.listener_mode)
+            .await
+            .context("failed to bind listener for OpenAI server")?,
+    };
     let bind_address = listener.local_addr_display()?;
 
     // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
