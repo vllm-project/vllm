@@ -27,6 +27,7 @@ from torch import nn
 
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -150,7 +151,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         if self._join_staged_lookback() is not input_batch:
             super()._fill_lookback(input_batch, req_states)
 
-    def _build_attn_metadata(
+    def _prepare_attn_backends(
         self,
         input_batch: InputBatch,
         cudagraph_mode: CUDAGraphMode,
@@ -161,8 +162,8 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        build = super()._build_attn_metadata
+    ) -> dict[str, AttentionBackend]:
+        build = super()._prepare_attn_backends
         if self._recording is not None:
             return self.graphs.capture(
                 self._recording,
@@ -183,9 +184,9 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
             if key is not None:
                 assert ubatch_idx == 0
                 self._stage_lookback(input_batch)
-                attn_metadata = self.graphs.replay(key)
-                if attn_metadata is not None:
-                    return attn_metadata
+                attn_backends = self.graphs.replay(key)
+                if attn_backends is not None:
+                    return attn_backends
         return build(
             input_batch,
             cudagraph_mode,

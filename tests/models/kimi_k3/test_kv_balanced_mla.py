@@ -28,7 +28,6 @@ def test_kv_balanced_backend_is_registered_and_opt_in():
     from vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend import (
         KimiK3KvBalancedMLABackend,
         KimiK3KvBalancedMLAImpl,
-        KimiK3KvBalancedMLAMetadataBuilder,
     )
     from vllm.platforms.cuda import _get_backend_priorities
     from vllm.platforms.interface import DeviceCapability
@@ -37,10 +36,6 @@ def test_kv_balanced_backend_is_registered_and_opt_in():
     assert backend.get_class() is KimiK3KvBalancedMLABackend
     assert KimiK3KvBalancedMLABackend.get_name() == backend.name
     assert KimiK3KvBalancedMLABackend.get_impl_cls() is KimiK3KvBalancedMLAImpl
-    assert (
-        KimiK3KvBalancedMLABackend.get_builder_cls()
-        is KimiK3KvBalancedMLAMetadataBuilder
-    )
     assert not KimiK3KvBalancedMLAImpl.lse_base_on_e
     for major in (9, 10, 12):
         assert backend not in _get_backend_priorities(
@@ -86,12 +81,14 @@ def test_kv_balanced_backend_rejects_unsupported(monkeypatch):
     assert any("MLA dimensions" in reason for reason in reasons())
 
 
-def test_kv_balanced_impl_runs_the_kernel():
-    """forward_mqa is the KV-balanced decode."""
+def test_kv_balanced_backend_runs_the_kernel():
+    """forward_mqa is the layer's KV-balanced decode on this step's state."""
     from vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend import (
+        KimiK3KvBalancedMLABackend,
         KimiK3KvBalancedMLAImpl,
     )
 
+    backend = object.__new__(KimiK3KvBalancedMLABackend)
     impl = object.__new__(KimiK3KvBalancedMLAImpl)
     calls = []
 
@@ -100,8 +97,8 @@ def test_kv_balanced_impl_runs_the_kernel():
         return "kv_balanced", None
 
     impl.kv_balanced = kv_balanced
-    assert impl.forward_mqa("q", "cache", "metadata", "layer") == ("kv_balanced", None)
-    assert calls == [(impl, "q", "cache", "metadata", "layer")]
+    assert backend.forward_mqa("layer", impl, "q", "cache") == ("kv_balanced", None)
+    assert calls == [(impl, "q", "cache", backend, "layer")]
 
 
 def _paged(rows_per_request, device):

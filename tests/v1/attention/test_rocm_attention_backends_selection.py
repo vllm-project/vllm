@@ -88,23 +88,6 @@ def test_deepseek_v41_rocm_accepts_legacy_backend_alias(backend_name, expect_war
     )
 
 
-def test_aiter_unified_attention_uses_dedicated_metadata_builder():
-    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
-        RocmAiterUnifiedAttentionBackend,
-        RocmAiterUnifiedAttentionMetadataBuilder,
-    )
-    from vllm.v1.attention.backends.rocm_attn import (
-        RocmAttentionBackend,
-        RocmAttentionMetadataBuilder,
-    )
-
-    assert RocmAttentionBackend.get_builder_cls() is RocmAttentionMetadataBuilder
-    assert (
-        RocmAiterUnifiedAttentionBackend.get_builder_cls()
-        is RocmAiterUnifiedAttentionMetadataBuilder
-    )
-
-
 def test_rocm_backends_do_not_support_mm_prefix():
     """Regression test: ROCm backends must not claim mm_prefix support.
 
@@ -134,13 +117,8 @@ def test_segmented_attention_uses_dedicated_backend_components():
     from vllm.v1.attention.backends.rocm_segmented_attn import (
         RocmSegmentedAttentionBackend,
         RocmSegmentedAttentionImpl,
-        RocmSegmentedAttentionMetadataBuilder,
     )
 
-    assert (
-        RocmSegmentedAttentionBackend.get_builder_cls()
-        is RocmSegmentedAttentionMetadataBuilder
-    )
     assert RocmSegmentedAttentionBackend.get_impl_cls() is RocmSegmentedAttentionImpl
     assert RocmSegmentedAttentionBackend.get_name() == "ROCM_SEGMENTED_ATTN"
     assert RocmSegmentedAttentionBackend.supports_non_causal()
@@ -339,6 +317,7 @@ def test_segmented_attention_forward_uses_dedicated_dispatch(monkeypatch):
     from vllm.config import KernelConfig
     from vllm.platforms import rocm
     from vllm.v1.attention.backends.rocm_segmented_attn import (
+        RocmSegmentedAttentionBackend,
         RocmSegmentedAttentionImpl,
     )
 
@@ -353,52 +332,45 @@ def test_segmented_attention_forward_uses_dedicated_dispatch(monkeypatch):
     key = torch.empty(3, 2, 128, dtype=torch.bfloat16)
     value = torch.empty_like(key)
     output = torch.empty_like(query)
-    kv_cache = torch.empty(2, 2, 16, 256, dtype=torch.bfloat16)
-    metadata = SimpleNamespace(
-        num_actual_tokens=3,
-        block_table=torch.zeros(1, 1, dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
-        seq_lens=torch.tensor([3], dtype=torch.int32),
-        max_seq_len=3,
-        max_query_len=3,
-        causal=True,
+    backend = RocmSegmentedAttentionBackend.__new__(RocmSegmentedAttentionBackend)
+    backend.num_actual_tokens = 3
+    backend.block_table = torch.zeros(1, 1, dtype=torch.int32)
+    backend.query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+    backend.seq_lens = torch.tensor([3], dtype=torch.int32)
+    backend.max_seq_len = 3
+    backend.max_query_len = 3
+    backend.causal = True
+    layer = SimpleNamespace(
+        _k_scale=torch.ones(()),
+        _v_scale=torch.ones(()),
+        kv_cache=torch.empty(2, 2, 16, 256, dtype=torch.bfloat16),
     )
-    layer = SimpleNamespace(_k_scale=torch.ones(()), _v_scale=torch.ones(()))
 
     with patch(
         "vllm.v1.attention.backends.rocm_segmented_attn.segmented_attention"
     ) as dispatch:
-        result = impl.forward(layer, query, key, value, kv_cache, metadata, output)
+        backend.forward(layer, impl, query, key, value, output)
 
-    assert result is output
     dispatch.assert_called_once()
     assert dispatch.call_args.kwargs["key_cache"].shape == (2, 16, 2, 128)
 
 
-def test_aiter_unified_attention_capture_preserves_query_start_locations(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_aiter_unified_attention_capture_preserves_query_start_locations():
     from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
-        RocmAiterUnifiedAttentionMetadataBuilder,
+        RocmAiterUnifiedAttentionBackend,
     )
 
-    builder = object.__new__(RocmAiterUnifiedAttentionMetadataBuilder)
-    metadata = MagicMock()
-    metadata.seq_lens = torch.tensor([1048576, 524288], dtype=torch.int32)
-    build = MagicMock(return_value=metadata)
-    monkeypatch.setattr(builder, "build", build)
+    backend = RocmAiterUnifiedAttentionBackend.__new__(RocmAiterUnifiedAttentionBackend)
     common = MagicMock()
     expected_query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
     common.query_start_loc = expected_query_start_loc.clone()
-    metadata.query_start_loc = common.query_start_loc
+    common.seq_lens = torch.tensor([1048576, 524288], dtype=torch.int32)
 
-    actual = builder.build_for_cudagraph_capture(common)
+    backend.prepare(common, for_cudagraph_capture=True)
 
-    build.assert_called_once_with(0, common)
-    assert actual is metadata
-    assert torch.equal(actual.seq_lens, torch.ones_like(actual.seq_lens))
-    assert actual.query_start_loc is common.query_start_loc
-    assert torch.equal(actual.query_start_loc, expected_query_start_loc)
+    assert torch.equal(backend.seq_lens, torch.ones_like(backend.seq_lens))
+    assert backend.query_start_loc is common.query_start_loc
+    assert torch.equal(backend.query_start_loc, expected_query_start_loc)
 
 
 @pytest.mark.parametrize("use_dcp", [False, True])

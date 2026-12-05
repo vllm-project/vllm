@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, Final, cast
 
 import torch
 from torch import nn
@@ -25,7 +24,6 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -107,9 +105,6 @@ def _get_c128_boundary(metadata: CommonAttentionMetadata) -> bool | None:
 
 
 class CompressorBackend(AttentionBackend):
-    def __init__(self):
-        super().__init__()
-
     @staticmethod
     def get_name() -> str:
         return "CompressorBackend"
@@ -122,65 +117,52 @@ class CompressorBackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [512, 1024]
 
-    @staticmethod
-    def get_builder_cls() -> type["CompressorMetadataBuilder"]:
-        return CompressorMetadataBuilder
-
-
-@dataclass
-class CompressorMetadata:
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    block_size: int
-
-    token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
-    num_decode_tokens: int | None = None
-    c128_boundary: bool | None = None
-
-
-class CompressorMetadataBuilder(AttentionMetadataBuilder):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        assert isinstance(self.kv_cache_spec, MLAAttentionSpec)
-        self.block_size = self.kv_cache_spec.block_size
-
-        self.token_to_req_indices = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
-
-    def build(
+    def __init__(
         self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> CompressorMetadata:
-        token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
+        kv_cache_spec: MLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, MLAAttentionSpec)
+        self.block_size: Final = kv_cache_spec.block_size
+        self._token_to_req_indices_buf: Final = torch.zeros(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            dtype=torch.int32,
+            device=device,
         )
-        num_decode_tokens = None
-        if _prefer_two_stage_compressor():
-            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
-                common_attn_metadata, decode_threshold=1
-            )
         async_spec_decode = (
-            self.vllm_config.scheduler_config.async_scheduling
-            and self.vllm_config.speculative_config is not None
+            vllm_config.scheduler_config.async_scheduling
+            and vllm_config.speculative_config is not None
         )
-        return CompressorMetadata(
-            block_table=common_attn_metadata.block_table_tensor.clamp_(min=0),
-            slot_mapping=common_attn_metadata.slot_mapping,
-            block_size=self.block_size,
-            token_to_req_indices=token_to_req_indices,
-            num_decode_tokens=num_decode_tokens,
-            c128_boundary=(
-                _get_c128_boundary(common_attn_metadata)
-                if self.block_size == 8 and not async_spec_decode
-                else None
-            ),
+        self._tracks_c128_boundary: Final = (
+            self.block_size == 8 and not async_spec_decode
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        self.token_to_req_indices = cm.token_to_req_indices(
+            self._token_to_req_indices_buf
+        )
+        self.num_decode_tokens: int | None = (
+            split_decodes_and_prefills(cm, decode_threshold=1)[2]
+            if _prefer_two_stage_compressor()
+            else None
+        )
+        self.block_table = cm.block_table_tensor.clamp_(min=0)
+        self.slot_mapping = cm.slot_mapping
+        self.c128_boundary = (
+            _get_c128_boundary(cm) if self._tracks_c128_boundary else None
         )
 
 
@@ -434,17 +416,15 @@ class DeepseekCompressor(nn.Module):
             [self.coff * self.head_dim, self.coff * self.head_dim], dim=-1
         )
 
-        # Get the metadata and handle dummy profiling run.
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        if not isinstance(attn_metadata, dict):
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
+            # Profile run.
             return
 
-        state_metadata = cast(
-            CompressorMetadata, attn_metadata[self.state_cache.prefix]
-        )
-        slot_mapping = state_metadata.slot_mapping
-        block_size = state_metadata.block_size
+        assert isinstance(attn_backends, dict)
+        state_backend = cast(CompressorBackend, attn_backends[self.state_cache.prefix])
+        slot_mapping = state_backend.slot_mapping
+        block_size = state_backend.block_size
 
         # [num_blocks, block_size, kv_dim+score_dim], where kv_dim == score_dim
         state_cache = self.state_cache.kv_cache
@@ -481,37 +461,37 @@ class DeepseekCompressor(nn.Module):
             and self.head_dim == 512
             and self.compress_ratio == 128
             and not torch.cuda.is_current_stream_capturing()
-            and state_metadata.c128_boundary is False
+            and state_backend.c128_boundary is False
         ):
             return
 
         self._compress_norm_rope_store(
-            state_metadata,
+            state_backend,
             state_cache,
             state_width,
             positions,
             rotary_emb,
-            attn_metadata,
+            attn_backends,
             pdl_kwargs,
         )
 
     def _compress_norm_rope_store(
         self,
-        state_metadata: CompressorMetadata,
+        state_backend: CompressorBackend,
         state_cache: torch.Tensor,
         state_width: int,
         positions: torch.Tensor,
         rotary_emb,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         pdl_kwargs: dict,
     ) -> None:
         """Compress the saved states and write K to the cache; a platform
         subclass overrides it to write its own cache layout."""
-        token_to_req_indices = state_metadata.token_to_req_indices
-        slot_mapping = state_metadata.slot_mapping
+        token_to_req_indices = state_backend.token_to_req_indices
+        slot_mapping = state_backend.slot_mapping
         num_actual = slot_mapping.shape[0]
-        block_table = state_metadata.block_table
-        block_size = state_metadata.block_size
+        block_table = state_backend.block_table
+        block_size = state_backend.block_size
 
         # Fused: compress → RMSNorm → RoPE → FP8 quant → KV cache write.
         # RoPE requirements (kernel applies forward GPT-J style rotation):
@@ -521,7 +501,7 @@ class DeepseekCompressor(nn.Module):
         # - applied to LAST rope_head_dim elements of head_dim
         # - position used: (positions // compress_ratio) * compress_ratio
         cos_sin_cache = rotary_emb.cos_sin_cache
-        k_cache_metadata = cast(Any, attn_metadata[self.k_cache_prefix])
+        k_cache_backend = attn_backends[self.k_cache_prefix]
         k_cache_layer = self._static_forward_context[self.k_cache_prefix]
         kv_cache = k_cache_layer.kv_cache
 
@@ -555,10 +535,10 @@ class DeepseekCompressor(nn.Module):
         elif self._use_two_stage_fused_compressor:
             # head=512 cr>=128 (no overlap): two-pass split compressor on the
             # prefill suffix, single-pass on the decode prefix.
-            assert state_metadata.num_decode_tokens is not None
+            assert state_backend.num_decode_tokens is not None
             compress_norm_rope_store_fn = compress_norm_rope_store_two_stage_triton
             extra_kwargs = {
-                "num_decode_tokens": state_metadata.num_decode_tokens,
+                "num_decode_tokens": state_backend.num_decode_tokens,
                 "compress_scratch": self._compress_scratch,
                 "fp8_scale": fp8_scale,
             }
@@ -578,7 +558,7 @@ class DeepseekCompressor(nn.Module):
             state_width=state_width,
             cos_sin_cache=cos_sin_cache,
             kv_cache=kv_cache,
-            k_cache_metadata=k_cache_metadata,
+            k_cache_metadata=k_cache_backend,
             pdl_kwargs=pdl_kwargs,
             head_dim=self.head_dim,
             rope_head_dim=self.rope_head_dim,

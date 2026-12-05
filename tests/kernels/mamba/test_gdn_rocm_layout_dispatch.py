@@ -22,12 +22,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.v1.attention.test_gdn_metadata_builder import make_gdn_step_state
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -40,7 +40,7 @@ K = 8  # head_k_dim
 V = 8  # head_v_dim
 
 
-def _make_metadata(
+def _make_gdn_backend(
     *,
     num_prefills: int = 0,
     num_decodes: int = 2,
@@ -48,7 +48,7 @@ def _make_metadata(
     **fields,
 ):
     """Only the fields the dispatch condition reads carry meaningful values."""
-    return GDNAttentionMetadata(
+    return make_gdn_step_state(
         num_prefills=num_prefills,
         num_prefill_tokens=num_prefills,
         num_decodes=num_decodes,
@@ -85,9 +85,9 @@ def _make_layer(gqa_interleaved_layout: bool):
     return layer
 
 
-def _run(layer, meta) -> str:
-    num_tokens = max(meta.num_actual_tokens, 1)
-    ctx = types.SimpleNamespace(attn_metadata={PREFIX: meta})
+def _run(layer, gdn_backend) -> str:
+    num_tokens = max(gdn_backend.num_actual_tokens, 1)
+    ctx = types.SimpleNamespace(attn_backends={PREFIX: gdn_backend})
     with patch.object(qwen_gdn_linear_attn, "get_forward_context", return_value=ctx):
         layer._forward_core_rocm(
             qkvz=torch.zeros(num_tokens, 2 * H * K + 2 * HV * V),
@@ -103,7 +103,7 @@ def _run(layer, meta) -> str:
 def test_pure_decode_takes_the_fast_path(gqa_interleaved_layout: bool) -> None:
     """Both packings reach the fast path; flat used to be guarded out."""
     layer = _make_layer(gqa_interleaved_layout)
-    assert _run(layer, _make_metadata()) == "aiter"
+    assert _run(layer, _make_gdn_backend()) == "aiter"
 
 
 @pytest.mark.parametrize("gqa_interleaved_layout", [True, False])
@@ -111,7 +111,7 @@ def test_replayssm_decode_skips_the_fast_path(gqa_interleaved_layout: bool) -> N
     """ReplaySSM decodes through its ring kernel in `_forward_core`."""
     layer = _make_layer(gqa_interleaved_layout)
     layer.use_replayssm = True
-    assert _run(layer, _make_metadata()) == "generic"
+    assert _run(layer, _make_gdn_backend()) == "generic"
 
 
 @pytest.mark.parametrize("gqa_interleaved_layout", [True, False])
@@ -136,7 +136,7 @@ def test_non_pure_decode_batches_use_the_generic_path(
     gqa_interleaved_layout: bool, meta_kwargs: dict
 ) -> None:
     layer = _make_layer(gqa_interleaved_layout)
-    assert _run(layer, _make_metadata(**meta_kwargs)) == "generic"
+    assert _run(layer, _make_gdn_backend(**meta_kwargs)) == "generic"
 
 
 @pytest.mark.parametrize("gqa_interleaved_layout", [True, False])
@@ -145,7 +145,7 @@ def test_ds_conv_state_uses_the_generic_path(gqa_interleaved_layout: bool) -> No
     with patch.object(
         qwen_gdn_linear_attn, "is_conv_state_dim_first", return_value=True
     ):
-        assert _run(layer, _make_metadata()) == "generic"
+        assert _run(layer, _make_gdn_backend()) == "generic"
 
 
 def _prefill_reference(q, k, v, g, beta, initial_state, lengths):
@@ -426,7 +426,7 @@ def test_fused_decode_matches_unfused(
     ):
         method = getattr(QwenGatedDeltaNetAttention, name)
         setattr(layer, name, types.MethodType(method, layer))
-    meta = _make_metadata(
+    gdn_backend = _make_gdn_backend(
         num_decodes=decodes,
         non_spec_query_start_loc=torch.arange(
             decodes + 1, device="cuda", dtype=torch.int32
@@ -436,7 +436,7 @@ def test_fused_decode_matches_unfused(
         ].int()
         + 1,
     )
-    ctx = types.SimpleNamespace(attn_metadata={PREFIX: meta})
+    ctx = types.SimpleNamespace(attn_backends={PREFIX: gdn_backend})
 
     results = []
     for fused in (True, False):

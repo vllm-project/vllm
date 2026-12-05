@@ -41,10 +41,9 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
 
         layer_name = _resolve_layer_name(args[layer_name_index])
 
-        # Extract attention context (metadata, layer, kv_cache, layer_slot_mapping)
-        attn_metadata, _, kv_cache, _ = get_attention_context(layer_name)
+        backend, _, kv_cache, _ = get_attention_context(layer_name)
         connector = get_kv_transfer_group()
-        if attn_metadata is None or not connector.has_connector_metadata():
+        if backend is None or not connector.has_connector_metadata():
             return func(*args, **kwargs)
 
         # Wait for KV layer on entry
@@ -54,7 +53,7 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
         result = func(*args, **kwargs)
 
         # Save KV cache layer on exit
-        connector.save_kv_layer(layer_name, kv_cache, attn_metadata)
+        connector.save_kv_layer(layer_name, kv_cache, backend.forward_context_entry)
 
         return result
 

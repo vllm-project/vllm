@@ -59,6 +59,7 @@ from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatche
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
@@ -67,7 +68,7 @@ logger = init_logger(__name__)
 
 
 class AttentionState(NamedTuple):
-    attn_metadata: dict[str, Any] | None
+    attn_backends: dict[str, "AttentionBackend"] | None
     slot_mappings: dict[str, torch.Tensor]
 
 
@@ -818,7 +819,7 @@ class ModelCudaGraphManager(CudaGraphManager):
 
                 return ubatch_forward_fn
 
-            attn_metadata, slot_mappings = prepare_inputs_to_capture(
+            attn_backends, slot_mappings = prepare_inputs_to_capture(
                 num_reqs,
                 num_tokens,
                 model_state,
@@ -845,7 +846,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                         num_active_loras=desc.num_active_loras,
                     )
                 with set_forward_context(
-                    attn_metadata,
+                    attn_backends,
                     self.vllm_config,
                     num_tokens=num_tokens,
                     cudagraph_runtime_mode=cg_mode,
@@ -991,7 +992,7 @@ def prepare_inputs_to_capture(
     # In summary: We always generate attention metadata for both FULL and PIECEWISE
     # CUDA graphs, setting for_capture=True for FULL graphs, and for_capture=False
     # for PIECEWISE graphs, to ensure correct execution and capture.
-    attn_metadata = model_state.prepare_attn(
+    attn_backends = model_state.prepare_attn(
         input_batch,
         CUDAGraphMode.NONE,
         input_block_tables,
@@ -1000,7 +1001,7 @@ def prepare_inputs_to_capture(
         kv_cache_config,
         for_capture=full_cudagraph,
     )
-    return AttentionState(attn_metadata, slot_mappings_by_layer)
+    return AttentionState(attn_backends, slot_mappings_by_layer)
 
 
 # ---------------------------------------------------------------------------

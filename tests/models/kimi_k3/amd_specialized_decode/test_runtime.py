@@ -690,7 +690,7 @@ def _decode(monkeypatch, mode=CUDAGraphMode.FULL, md=None, q=4, mla_prefix=""):
     monkeypatch.setattr(SpecializedDecode, "_kv_key", lambda self: (1, 2))
     context = SimpleNamespace(
         cudagraph_runtime_mode=mode,
-        attn_metadata=_kda_metadata() if md is None else md,
+        attn_backends=_kda_metadata() if md is None else md,
     )
     monkeypatch.setattr(decode_mod, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(decode_mod, "get_forward_context", lambda: context)
@@ -819,14 +819,15 @@ def test_attend_hands_m1a_padded_query_to_forward_mqa():
     padded = pad(96, q, target_heads=128)  # what M1a writes
     seen = {}
 
-    def forward_mqa(q, kv, md, attn):
+    def forward_mqa(attn, impl, q, kv):
         assert q.shape[1] == 96
         seen["q"] = pad(96, q, target_heads=128)
         return None, None
 
-    impl = SimpleNamespace(_decode_num_heads=96, forward_mqa=forward_mqa)
+    impl = SimpleNamespace(_decode_num_heads=96)
     wrapper = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl))
-    mla.attend(wrapper, padded, torch.zeros(4, dtype=torch.uint8), None)
+    md = SimpleNamespace(forward_mqa=forward_mqa)
+    mla.attend(wrapper, padded, torch.zeros(4, dtype=torch.uint8), md)
     got = seen["q"]
     assert got.data_ptr() == padded.data_ptr()  # no copy
     assert got.shape == padded.shape and got.stride() == padded.stride()

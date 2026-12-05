@@ -16,8 +16,7 @@ is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, Final
 
 import torch
 from torch import nn
@@ -28,8 +27,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -39,66 +36,6 @@ from .ops.sconv import sconv_seq_metadata
 
 # Stream order within the per-head packed D (== contiguous sub-ranges).
 _K, _V, _ATTN, _MLP = 0, 1, 2, 3
-
-
-@dataclass
-class InklingSconvMetadata(AttentionMetadata):
-    block_table: torch.Tensor  # [num_reqs, max_blocks] physical blocks per req
-    slot_mapping: torch.Tensor  # [T] int64 flat slot of each token (-1 => skip)
-    seq_idx: torch.Tensor  # [T] int32 token -> batch request
-    query_start: torch.Tensor  # [T] int32 first x-row of each token's request
-
-
-class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        assert isinstance(kv_cache_spec, AttentionSpec)
-        # Persistent per-token buffers for CUDA graph capture.
-        max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.seq_idx_buffer = torch.empty(
-            max_num_tokens, dtype=torch.int32, device=device
-        )
-        self.query_start_buffer = torch.empty(
-            max_num_tokens, dtype=torch.int32, device=device
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> InklingSconvMetadata:
-        num_reqs = common_attn_metadata.num_reqs
-        num_actual_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
-        num_padded_tokens = common_attn_metadata.slot_mapping.shape[0]
-        assert num_padded_tokens >= num_actual_tokens
-
-        # Per-token seq_idx (owning request) and query_start (first x-row of
-        # that request; the fused kernel uses it to tell same-forward taps,
-        # read from x, from pre-forward taps, read from cache) in one launch.
-        sconv_seq_metadata(
-            common_attn_metadata.query_start_loc,
-            num_reqs,
-            num_actual_tokens,
-            self.seq_idx_buffer,
-            self.query_start_buffer,
-            num_padded_tokens,
-        )
-
-        return InklingSconvMetadata(
-            block_table=common_attn_metadata.block_table_tensor,
-            slot_mapping=common_attn_metadata.slot_mapping[:num_padded_tokens],
-            seq_idx=self.seq_idx_buffer[:num_padded_tokens],
-            query_start=self.query_start_buffer[:num_padded_tokens],
-        )
 
 
 class InklingSconvBackend(AttentionBackend):
@@ -114,9 +51,55 @@ class InklingSconvBackend(AttentionBackend):
             "InklingSconvBackend has no attention impl; the conv runs out-of-band."
         )
 
-    @staticmethod
-    def get_builder_cls() -> type[InklingSconvMetadataBuilder]:
-        return InklingSconvMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, AttentionSpec)
+        # Persistent per-token buffers for CUDA graph capture.
+        max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        self._seq_idx_buf: Final = torch.empty(
+            max_num_tokens, dtype=torch.int32, device=device
+        )
+        self._query_start_buf: Final = torch.empty(
+            max_num_tokens, dtype=torch.int32, device=device
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        num_actual_tokens = int(cm.query_start_loc_cpu[-1])
+        num_padded_tokens = cm.slot_mapping.shape[0]
+        assert num_padded_tokens >= num_actual_tokens
+
+        # Per-token seq_idx (owning request) and query_start (first x-row of
+        # that request; the fused kernel uses it to tell same-forward taps,
+        # read from x, from pre-forward taps, read from cache) in one launch.
+        sconv_seq_metadata(
+            cm.query_start_loc,
+            cm.num_reqs,
+            num_actual_tokens,
+            self._seq_idx_buf,
+            self._query_start_buf,
+            num_padded_tokens,
+        )
+
+        self.block_table = cm.block_table_tensor
+        self.slot_mapping = cm.slot_mapping[:num_padded_tokens]
+        self.seq_idx = self._seq_idx_buf[:num_padded_tokens]
+        self.query_start = self._query_start_buf[:num_padded_tokens]
 
 
 class InklingConvState(nn.Module, AttentionLayerBase):

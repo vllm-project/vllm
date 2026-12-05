@@ -1327,7 +1327,7 @@ def test_hpc_rope_norm_kernel_sees_refit_norm_weights(monkeypatch, hpc_rope_norm
         attn_layer = types.SimpleNamespace(
             _k_scale=torch.ones(1), _v_scale=torch.ones(1)
         )
-        attn_metadata = types.SimpleNamespace(
+        backend = types.SimpleNamespace(
             num_actual_tokens=1,
             num_decodes=1,
             num_decode_tokens=1,
@@ -1343,7 +1343,7 @@ def test_hpc_rope_norm_kernel_sees_refit_norm_weights(monkeypatch, hpc_rope_norm
             hpc_kv_written=False,
         )
         output = torch.zeros(1, q_size, dtype=torch.bfloat16)
-        rnorm._forward_impl(qkv, kv_cache, attn_metadata, attn_layer, output)
+        rnorm._forward_impl(qkv, kv_cache, backend, attn_layer, output)
         return calls[-1]["q_norm_weight"], calls[-1]["k_norm_weight"]
 
     def loaded(value):

@@ -1689,8 +1689,8 @@ def test_flashinfer_kernels_share_precision(
         assert max(pts["lse"][0], trt["lse"][0]) <= 1e-2, stats
 
 
-# A K3.1 DSA layer at TP8's local sizes (12 heads) on the model config the metadata
-# builders read (DeepSeek-V2-Lite's MLA sizes: kv_lora 512, rope 64).
+# A K3.1 DSA layer at TP8's local sizes (12 heads) on the model config the backends
+# read (DeepSeek-V2-Lite's MLA sizes: kv_lora 512, rope 64).
 LAYER_MODEL = "deepseek-ai/DeepSeek-V2-Lite-Chat"
 LAYER_HIDDEN, LAYER_LEN = 1536, 8192  # 128-wide (rope-checked) heads
 # (cache dtype, backend, FlashInfer sparse MLA kernel); "fi-auto": the kernel per
@@ -1953,7 +1953,7 @@ def run_layer_step(
         pack_dsa_projection,
     )
     from vllm.v1.attention.backends.mla.indexer import (
-        DeepseekV32IndexerMetadataBuilder,
+        DeepseekV32IndexerBackend,
     )
     from vllm.v1.kv_cache_interface import get_block_table_width
 
@@ -1970,12 +1970,10 @@ def run_layer_step(
         layer, indexer = attn.mla_attn.mla_attn, attn.dsa_indexer
         packed = pack_dsa_projection(attn)
         spec = layer.get_kv_cache_config(config).spec
-        builder = layer.attn_backend.get_builder_cls()(
-            spec, [layer.layer_name], config, dev
-        )
+        backend = layer.attn_backend(spec, [layer.layer_name], config, dev)
         index_config = indexer.k_cache.get_kv_cache_config(config)
         index_spec = index_config.spec
-        index_builder = DeepseekV32IndexerMetadataBuilder(
+        index_backend = DeepseekV32IndexerBackend(
             index_spec,
             [indexer.k_cache.prefix],
             config,
@@ -2033,8 +2031,10 @@ def run_layer_step(
             index_common = common_metadata(
                 contexts, q, index_table, new_index, world, rank
             )
-            md = builder.build(0, mla_common)
-            index_md = index_builder.build(0, index_common)
+            backend.prepare(mla_common)
+            md = backend
+            index_backend.prepare(index_common)
+            index_md = index_backend
             context = create_forward_context(
                 dict(zip(names, (md, index_md))),
                 config,

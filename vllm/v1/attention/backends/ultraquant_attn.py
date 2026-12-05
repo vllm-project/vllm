@@ -35,7 +35,7 @@ from vllm.v1.attention.backends.turboquant_attn import (
     _HAS_FLASH_ATTN,
     TurboQuantAttentionBackend,
     TurboQuantAttentionImpl,
-    TurboQuantMetadata,
+    TurboQuantBatch,
     _build_hadamard,
 )
 from vllm.v1.attention.ops.flydsl_ultraquant_decode import (
@@ -63,7 +63,7 @@ _CK_MAX_HEAD_DIM = 256
 class UltraQuantAttentionBackend(TurboQuantAttentionBackend):
     """Standalone backend for the `ultraquant_4bit` KV-cache dtype.
 
-    Subclasses `TurboQuantAttentionBackend` for the shared metadata and
+    Subclasses `TurboQuantAttentionBackend` for the shared step state, forward and
     cache-layout plumbing, and overrides identity, spec, impl, block size, and
     capabilities so no UltraQuant knowledge lives in the TurboQuant backend.
     """
@@ -111,8 +111,8 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
     """UltraQuant 4-bit KV-cache attention (FP4 E2M1 + UE8M0, rotated K).
 
     Overrides the init, on-device setup, store, decode, and prefill/continuation
-    seams of `TurboQuantAttentionImpl`; the shared `forward` /
-    `do_kv_cache_update` orchestration and metadata handling are inherited.
+    seams of `TurboQuantAttentionImpl`; `do_kv_cache_update` is inherited, and
+    the inherited `TurboQuantAttentionBackend.forward` drives the seams.
     """
 
     # FlyDSL D=256 decode loads query as bf16; fp16 is not supported.
@@ -207,7 +207,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             layer._tq_PiT = H
             layer._tq_Pi = H
             layer._tq_Pi_half = H.to(torch.float16)
-            # Inherited TurboQuantAttentionImpl.forward reads _tq_centroids
+            # TurboQuantAttentionBackend.forward reads _tq_centroids
             # unconditionally; UltraQuant has no centroid table, so an empty
             # tensor satisfies the read.
             layer._tq_centroids = torch.empty(0, device=device, dtype=torch.float32)
@@ -236,7 +236,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         self,
         query: torch.Tensor,  # (B, Hq, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -261,11 +261,11 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
             return flydsl_ultraquant_decode_attention(
                 query=query,
                 kv_cache=kv_cache,
-                block_table=attn_metadata.block_table,
-                seq_lens=attn_metadata.seq_lens,
+                block_table=batch.block_table,
+                seq_lens=batch.seq_lens,
                 scale=self.scale,
                 PiT=PiT,
-                max_seq_len=attn_metadata.max_seq_len,
+                max_seq_len=batch.max_seq_len,
                 output_buf=output_buf,
                 buf_holder=layer,
                 max_num_kv_splits=self.max_num_kv_splits,
@@ -283,14 +283,14 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         return ultraquant_unified_attention(
             query=query,
             kv_cache=kv_cache,
-            block_table=attn_metadata.block_table,
-            seq_lens=attn_metadata.seq_lens,
-            query_start_loc=attn_metadata.query_start_loc,
+            block_table=batch.block_table,
+            seq_lens=batch.seq_lens,
+            query_start_loc=batch.query_start_loc,
             scale=self.scale,
             PiT=PiT,
             output=output_buf,
             max_query_len=1,
-            max_seq_len=attn_metadata.max_seq_len,
+            max_seq_len=batch.max_seq_len,
             sinks=self.sinks,
             sliding_window=self.sliding_window,
         )
@@ -301,7 +301,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         key: torch.Tensor,  # (N, Hk, D)
         value: torch.Tensor,  # (N, Hk, D)
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
-        attn_metadata: TurboQuantMetadata,
+        batch: TurboQuantBatch,
         Pi: torch.Tensor,
         centroids: torch.Tensor,
         PiT: torch.Tensor | None = None,
@@ -314,43 +314,43 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
         # per-request unified-attention path below.
         if (
             _HAS_FLASH_ATTN
-            and attn_metadata.max_query_len == attn_metadata.max_seq_len
+            and batch.max_query_len == batch.max_seq_len
             and D <= _CK_MAX_HEAD_DIM
         ):
             return self._flash_attn_varlen(
                 q=query,
                 k=key,
                 v=value,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                cu_seqlens_k=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                max_seqlen_k=attn_metadata.max_query_len,
+                cu_seqlens_q=batch.query_start_loc,
+                cu_seqlens_k=batch.query_start_loc,
+                max_seqlen_q=batch.max_query_len,
+                max_seqlen_k=batch.max_query_len,
             )
 
         # Continuation or no flash_attn: per-request attention.
         Hk = key.shape[1]
         use_gqa = Hk < Hq
-        query_start_loc = attn_metadata.query_start_loc
+        query_start_loc = batch.query_start_loc
         num_reqs = query_start_loc.shape[0] - 1
 
         output = torch.zeros(N, Hq, D, device=query.device, dtype=query.dtype)
 
-        if attn_metadata.query_start_loc_cpu is not None:
-            qsl = attn_metadata.query_start_loc_cpu.tolist()
+        if batch.query_start_loc_cpu is not None:
+            qsl = batch.query_start_loc_cpu.tolist()
         else:
             qsl = query_start_loc.tolist()
-        if attn_metadata.seq_lens_cpu is not None:
-            seq_lens_list = attn_metadata.seq_lens_cpu.tolist()
+        if batch.seq_lens_cpu is not None:
+            seq_lens_list = batch.seq_lens_cpu.tolist()
         else:
-            seq_lens_list = attn_metadata.seq_lens.tolist()
+            seq_lens_list = batch.seq_lens.tolist()
 
         if not hasattr(self, "_cu_2"):
             self._cu_2 = torch.zeros(2, device=query.device, dtype=torch.int32)
-        _max_seq = attn_metadata.max_seq_len
+        _max_seq = batch.max_seq_len
         _ac: torch.Tensor | None = getattr(self, "_arange_cache", None)
         if _ac is None or _ac.shape[0] <= _max_seq:
             _ac = torch.arange(
-                0, _max_seq + 1, device=query.device, dtype=attn_metadata.seq_lens.dtype
+                0, _max_seq + 1, device=query.device, dtype=batch.seq_lens.dtype
             )
             self._arange_cache = _ac
         _arange_cache: torch.Tensor = _ac
@@ -438,7 +438,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                 cached_len = seq_len - q_len
                 if q_len <= _CONTINUATION_DECODE_THRESHOLD:
                     synth_seq_lens = _arange_cache[cached_len + 1 : seq_len + 1]
-                    synth_bt = attn_metadata.block_table[i : i + 1].expand(q_len, -1)
+                    synth_bt = batch.block_table[i : i + 1].expand(q_len, -1)
                     out = ultraquant_unified_attention(
                         query=q_seq,
                         kv_cache=kv_cache,
@@ -459,7 +459,7 @@ class UltraQuantAttentionImpl(TurboQuantAttentionImpl):
                         key_chunk=k_seq,
                         val_chunk=v_seq,
                         kv_cache=kv_cache,
-                        block_table=attn_metadata.block_table[i : i + 1],
+                        block_table=batch.block_table[i : i + 1],
                         cached_len=cached_len,
                         seq_len=seq_len,
                         PiT=PiT,

@@ -1,18 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Indexer metadata for the ROCm paged MXFP4 path.
+"""Indexer backends for the ROCm paged MXFP4 path.
 
-Extends the dense indexer metadata with what aiter's paged MXFP4 MQA-logits
+Extend the dense indexer state with what aiter's paged MXFP4 MQA-logits
 kernel needs to read the cache in place: each prefill chunk as its requests,
 packed through query_start_loc into one launch, and the decode rows as
-next_n-row sequences on uniform steps. `RocmMxfp4IndexerMetadataBuilder` plans
-this for any model's indexer, and a two-level indexer's candidate blocks once
-a subclass sets their size. DeepSeek-V4.1's builder does, and with
+next_n-row sequences on uniform steps. `RocmMxfp4IndexerBackend` plans this
+for any model's indexer, and a two-level indexer's candidate blocks once a
+subclass sets their size. DeepSeek-V4.1's backend does, and with
 `AttentionConfig.indexer_sparse_logits` adds the per-step state the
 candidate consumers share.
 """
 
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 import torch
 
@@ -29,8 +30,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerBackend,
     DeepseekV32IndexerPrefillChunkMetadata,
     DeepseekV41IndexerBackend,
 )
@@ -182,32 +182,6 @@ def step_has_prefill(cm: CommonAttentionMetadata, decode_threshold: int) -> bool
     )
 
 
-@dataclass
-class RocmMxfp4IndexerMetadata(DeepseekV32IndexerMetadata):
-    prefill_plans: list[RocmMxfp4PrefillPlan] = field(default_factory=list)
-    """Parallel to `prefill.chunks`."""
-    decode_row_lens: torch.Tensor | None = None
-    """[rows] int32 compressed context of each decode query row."""
-    decode_step_row_lens: torch.Tensor | None = None
-    """`decode_row_lens` for every decode row of the step, before
-    `decode_shard` narrows it to a TP rank's rows."""
-    decode_block_ends: torch.Tensor | None = None
-    """[rows] int32 candidate blocks each decode row sees, for the source's
-    pool."""
-    decode_native: RocmMxfp4NativeDecode | None = None
-    """The same rows as next_n-row sequences, for the dense launches."""
-    decode_schedule: torch.Tensor | None = None
-    """The dense decode launches' work schedule, built once for the step."""
-    decode_shard: DecodeRowShard | None = None
-    decode_use_gather: bool = False
-    """Whether the candidate consumers gather for the decode rows."""
-    decode_gather: tuple[dict, torch.Tensor] | None = None
-    """The pool the first consumer resolved for the decode rows."""
-    gather_launches: list[RocmMxfp4GatherLaunch] = field(default_factory=list)
-    """The prefill rows of the chunks that gather, as the consumers launch
-    them."""
-
-
 def plan_prefill_chunks(
     chunks: list[DeepseekV32IndexerPrefillChunkMetadata],
     query_start_loc: list[int],
@@ -339,52 +313,11 @@ def plan_gather_launches(
     return launches
 
 
-class DeepseekV41RocmMxfp4IndexerBackend(DeepseekV41IndexerBackend):
-    @staticmethod
-    def get_name() -> str:
-        return "DEEPSEEK_V41_ROCM_MXFP4_INDEXER"
-
-    @staticmethod
-    def get_supported_kernel_block_sizes(
-        kv_cache_spec: KVCacheSpec | None = None,
-    ) -> list[int | MultipleOf]:
-        # --block-size 128 preferred.
-        return [64, 128]
-
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV41RocmMxfp4IndexerMetadataBuilder"]:
-        return DeepseekV41RocmMxfp4IndexerMetadataBuilder
-
-
-class DeepseekV4RocmMxfp4IndexerBackend(DeepseekV4IndexerBackend):
-    """DeepSeek-V4's single-level indexer: the dense path only. Its 256-token
-    blocks give 64-entry pages at compress ratio 4, aiter's preferred size."""
-
-    @staticmethod
-    def get_name() -> str:
-        return "DEEPSEEK_V4_ROCM_MXFP4_INDEXER"
-
-    @staticmethod
-    def get_builder_cls() -> type["RocmMxfp4IndexerMetadataBuilder"]:
-        return RocmMxfp4IndexerMetadataBuilder
-
-
-class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
-    """Dense indexer metadata plus the in-place paged launches' layout.
+class RocmMxfp4IndexerBackend(DeepseekV32IndexerBackend):
+    """Dense indexer state plus the in-place paged launches' layout.
 
     Requirements are checked here, at engine start.
     """
-
-    @classmethod
-    def get_cudagraph_support(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> AttentionCGSupport:
-        # Decode rows are flattened into persistent buffers, and whether a
-        # step launches them as next_n-row sequences depends on its shape
-        # alone (see native_decode).
-        return AttentionCGSupport.ALWAYS
 
     def __init__(
         self,
@@ -392,9 +325,11 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        **kwargs,
+        block_table_width: int | None = None,
     ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
         name = "the ROCm MXFP4 indexer"
         if self.dcp_world_size > 1 or self.use_pcp:
             raise NotImplementedError(
@@ -402,37 +337,40 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             )
         hf_config = vllm_config.model_config.hf_text_config
         num_heads, head_dim = hf_config.index_n_heads, hf_config.index_head_dim
-        self.num_heads, self.head_dim = num_heads, head_dim
-        self.page_entries = kv_cache_spec.block_size // self.compress_ratio
-        self.cache_layout = rocm_paged_mxfp4_cache_layout(
+        self.num_heads: Final = num_heads
+        self.head_dim: Final = head_dim
+        self.page_entries: Final = kv_cache_spec.block_size // self.compress_ratio
+        self.cache_layout: Final = rocm_paged_mxfp4_cache_layout(
             num_heads, head_dim, self.page_entries
         )
-        # Ragged steps take a row per query token, as do the candidate
-        # consumers' gathers. Uniform steps also launch the dense layers on
-        # next_n-row sequences, see native_decode.
-        self.use_flattening = True
-        # A two-level (candidate block) indexer's builder sets these.
-        self.candidate_block_size = 0
-        self.min_gather_width: float | None = None
-        self.decode_shard_world, self.decode_shard_rank = 1, 0
+        self.candidate_block_size: Final = self._candidate_block_size()
+        decode_shard_world, decode_shard_rank = self._decode_shard_group()
+        self.decode_shard_world: Final = decode_shard_world
+        self.decode_shard_rank: Final = decode_shard_rank
+        self.num_candidate_cols: Final = self._num_candidate_cols()
+        self.min_gather_width: Final = (
+            self.num_candidate_cols * _GATHER_MIN_CUT_PREFILL
+            if self.num_candidate_cols
+            else None
+        )
 
-        self.decode_block_ends_buffer = torch.zeros(
+        self.decode_block_ends_buffer: Final = torch.zeros(
             self.arange_buffer.shape[0], dtype=torch.int32, device=device
         )
-        self.context_lens_buffer = torch.zeros(
+        self.context_lens_buffer: Final = torch.zeros(
             self.arange_buffer.shape[0], dtype=torch.int32, device=device
         )
         spec_config = vllm_config.speculative_config
         # Adaptive verification replays a FULL graph on drafts reallocated
         # across requests, so a step's shape does not fix its query lengths.
         adaptive = spec_config is not None and spec_config.enable_adaptive_verification
-        self.native_next_n = 1 if adaptive else self.num_speculative_tokens + 1
+        self.native_next_n: Final = 1 if adaptive else self.num_speculative_tokens + 1
         # The indexer's logits width, which the decode schedule sizes slices by.
         max_model_len = vllm_config.model_config.max_model_len
-        self.logits_width = max_model_len // self.compress_ratio
+        self.logits_width: Final = max_model_len // self.compress_ratio
         # Every dense layer of this group reads the same rows through the same
         # page geometry, so the step builds their schedule once, not per layer.
-        self.decode_schedule_buffer = torch.empty(
+        self.decode_schedule_buffer: Final = torch.empty(
             rocm_mxfp4_decode_schedule_words(
                 num_heads, head_dim, self.page_entries, self.native_next_n
             ),
@@ -445,14 +383,37 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 block_cols=self.expanded_block_table_buffer.shape[1],
             )
 
-    def _split_indexer_prefill_chunks(  # type: ignore[override]
+    def _uses_flattening(self) -> bool:
+        # Ragged steps take a row per query token, as do the candidate
+        # consumers' gathers. Uniform steps also launch the dense layers on
+        # next_n-row sequences, see native_decode.
+        return True
+
+    def _candidate_block_size(self) -> int:
+        """The size of a two-level indexer's candidate blocks, or 0."""
+        return 0
+
+    def _decode_shard_group(self) -> tuple[int, int]:
+        """The (world size, rank) a decode-only step's rows split over."""
+        return 1, 0
+
+    def _num_candidate_cols(self) -> int:
+        """The candidate positions the candidate consumers gather from the
+        pool, or 0 when they do not gather."""
+        return 0
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # Decode rows are flattened into persistent buffers, and whether a
+        # step launches them as next_n-row sequences depends on its shape
+        # alone (see native_decode).
+        return AttentionCGSupport.ALWAYS
+
+    def _split_prefill_chunks(
         self,
         compressed_seq_lens_cpu: torch.Tensor,
         prefill_query_lens_cpu: torch.Tensor,
-        workspace_size: int,
         max_logits_bytes: int,
         request_offset: int = 0,
-        fused_mqa_topk_eligible: bool = False,
     ) -> list[tuple[slice, slice]]:
         return split_prefill_chunks(
             compressed_seq_lens_cpu,
@@ -499,30 +460,51 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             self.decode_lens_buffer[:num_decode_tokens],
         )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> RocmMxfp4IndexerMetadata:
-        base = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        metadata = RocmMxfp4IndexerMetadata(
-            **{f.name: getattr(base, f.name) for f in fields(base)}
-        )
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        # Parallel to `prefill.chunks`.
+        self.prefill_plans: list[RocmMxfp4PrefillPlan] = []
+        # [rows] int32 compressed context of each decode query row.
+        self.decode_row_lens: torch.Tensor | None = None
+        # `decode_row_lens` for every decode row of the step, before
+        # `decode_shard` narrows it to a TP rank's rows.
+        self.decode_step_row_lens: torch.Tensor | None = None
+        # [rows] int32 candidate blocks each decode row sees, for the source's
+        # pool.
+        self.decode_block_ends: torch.Tensor | None = None
+        # The same rows as next_n-row sequences, for the dense launches.
+        self.decode_native: RocmMxfp4NativeDecode | None = None
+        # The dense decode launches' work schedule, built once for the step.
+        self.decode_schedule: torch.Tensor | None = None
+        self.decode_shard: DecodeRowShard | None = None
+        # Whether the candidate consumers gather for the decode rows.
+        self.decode_use_gather = False
+        # The pool the first consumer resolved for the decode rows.
+        self.decode_gather: tuple[dict, torch.Tensor] | None = None
+        # The prefill rows of the chunks that gather, as the consumers launch
+        # them.
+        self.gather_launches: list[RocmMxfp4GatherLaunch] = []
+
         cm = common_attn_metadata
-        fused = base.decode is not None and self.should_build_custom_decode_rows(cm)
+        decode = self.decode
+        fused = decode is not None and self.should_build_custom_decode_rows(cm)
         context_lens = self.context_lens_buffer[: cm.num_reqs]
         if not fused:
             torch.floor_divide(
                 cm.seq_lens[: cm.num_reqs], self.compress_ratio, out=context_lens
             )
-        if base.decode is not None:
-            lengths = base.decode.seq_lens.view(-1)
-            metadata.decode_step_row_lens = lengths
-            query_start_loc = cm.query_start_loc_cpu[: base.num_decodes + 1]
+        if decode is not None:
+            lengths = decode.seq_lens.view(-1)
+            self.decode_step_row_lens = lengths
+            query_start_loc = cm.query_start_loc_cpu[: self.num_decodes + 1]
             native = native_decode(
                 lengths,
-                base.decode.block_table,
+                decode.block_table,
                 torch.diff(query_start_loc).tolist(),
                 self.native_next_n,
                 context_lens,
@@ -538,14 +520,14 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 )
             if decode_shard is not None:
                 lengths, block_table, native = decode_shard.narrow(
-                    lengths, base.decode.block_table, native
+                    lengths, decode.block_table, native
                 )
-                metadata.decode = replace(
-                    base.decode, block_table=block_table, seq_lens=lengths[:, None]
+                self.decode = replace(
+                    decode, block_table=block_table, seq_lens=lengths[:, None]
                 )
-                metadata.decode_shard = decode_shard
-            metadata.decode_row_lens = lengths
-            metadata.decode_native = native
+                self.decode_shard = decode_shard
+            self.decode_row_lens = lengths
+            self.decode_native = native
             block = self.candidate_block_size
             if block:
                 lo = 0 if decode_shard is None else decode_shard.start
@@ -553,24 +535,24 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 if not fused:
                     torch.add(lengths, block - 1, out=ends)
                     ends.floor_divide_(block)
-                metadata.decode_block_ends = ends
-            metadata.decode_schedule = build_rocm_mxfp4_decode_schedule(
+                self.decode_block_ends = ends
+            self.decode_schedule = build_rocm_mxfp4_decode_schedule(
                 lengths,
                 self.num_heads,
                 self.head_dim,
                 self.page_entries,
                 self.decode_schedule_buffer,
                 self.logits_width,
-                metadata.decode_native,
+                native,
             )
-        if base.prefill is not None:
+        if (prefill := self.prefill) is not None:
             assert cm.seq_lens_cpu_upper_bound is not None
             qsl, qsl_cpu = cm.query_start_loc, cm.query_start_loc_cpu
-            if (shardq_qsl := base.prefill.shardq_query_start_loc_cpu) is not None:
+            if (shardq_qsl := prefill.shardq_query_start_loc_cpu) is not None:
                 # The chunks are over the ShardQ-gathered tokens.
                 qsl, qsl_cpu = async_tensor_h2d(shardq_qsl, self.device), shardq_qsl
-            metadata.prefill_plans = plan_prefill_chunks(
-                base.prefill.chunks,
+            self.prefill_plans = plan_prefill_chunks(
+                prefill.chunks,
                 qsl_cpu.tolist(),
                 cm.seq_lens_cpu_upper_bound,
                 context_lens,
@@ -579,13 +561,36 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 self.min_gather_width,
                 qsl,
             )
-        return metadata
 
 
-class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder):
+class DeepseekV4RocmMxfp4IndexerBackend(
+    RocmMxfp4IndexerBackend, DeepseekV4IndexerBackend
+):
+    """DeepSeek-V4's single-level indexer: the dense path only. Its 256-token
+    blocks give 64-entry pages at compress ratio 4, aiter's preferred size."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "DEEPSEEK_V4_ROCM_MXFP4_INDEXER"
+
+
+class DeepseekV41RocmMxfp4IndexerBackend(
+    RocmMxfp4IndexerBackend, DeepseekV41IndexerBackend
+):
     """DeepSeek-V4.1's two-level indexer: sets the candidate block size the
     base plans with and, with `indexer_sparse_logits`, adds the consumers'
     gathers."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "DEEPSEEK_V41_ROCM_MXFP4_INDEXER"
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec: KVCacheSpec | None = None,
+    ) -> list[int | MultipleOf]:
+        # --block-size 128 preferred.
+        return [64, 128]
 
     def __init__(
         self,
@@ -593,40 +598,17 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-        **kwargs,
+        block_table_width: int | None = None,
     ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
-        hf_config = vllm_config.model_config.hf_text_config
-        self.candidate_block_size = getattr(hf_config, "candidate_block_size", 0)
-        tp = vllm_config.parallel_config.tensor_parallel_size
-        if tp > 1 and not envs.VLLM_BATCH_INVARIANT:
-            self.decode_shard_world = tp
-            self.decode_shard_rank = get_tensor_model_parallel_rank()
-        self.num_candidate_cols = 0
-        if vllm_config.attention_config.indexer_sparse_logits:
-            prefix = "attention_config.indexer_sparse_logits"
-            block = self.candidate_block_size
-            topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
-            layout = self.cache_layout
-            if block <= 0 or topk_blocks <= 0:
-                raise ValueError(
-                    f"{prefix} requires a two-level (candidate block) indexer "
-                    "model such as DeepSeek-V4.1."
-                )
-            if topk_blocks & (topk_blocks - 1):
-                raise ValueError(
-                    f"{prefix} on ROCm resolves the candidate pool with a sort "
-                    f"that needs a power-of-two block count, not {topk_blocks}."
-                )
-            if self.page_entries % block or block > layout.n_per_tile:
-                raise ValueError(
-                    f"{prefix} on ROCm needs {block}-entry candidate blocks to "
-                    f"tile a {self.page_entries}-entry indexer page and fit in "
-                    f"one {layout.n_per_tile}-entry shuffle group."
-                )
-            self.num_candidate_cols = topk_blocks * block
-            self.min_gather_width = self.num_candidate_cols * _GATHER_MIN_CUT_PREFILL
-            self.gather_rows = rocm_mxfp4_consumer_rows(self.num_candidate_cols)
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        self.gather_rows: Final = (
+            rocm_mxfp4_consumer_rows(self.num_candidate_cols)
+            if self.num_candidate_cols
+            else 0
+        )
+        if self.num_candidate_cols:
             logger.info_once(
                 "DeepSeek V4.1 indexer: candidate consumers score the %d "
                 "candidate positions with aiter's paged MXFP4 gather once the "
@@ -636,22 +618,57 @@ class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder
                 _GATHER_MIN_CUT_PREFILL,
             )
 
+    def _candidate_block_size(self) -> int:
+        hf_config = self.vllm_config.model_config.hf_text_config
+        return getattr(hf_config, "candidate_block_size", 0)
+
+    def _decode_shard_group(self) -> tuple[int, int]:
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        if tp > 1 and not envs.VLLM_BATCH_INVARIANT:
+            return tp, get_tensor_model_parallel_rank()
+        return 1, 0
+
+    def _num_candidate_cols(self) -> int:
+        if not self.vllm_config.attention_config.indexer_sparse_logits:
+            return 0
+        prefix = "attention_config.indexer_sparse_logits"
+        hf_config = self.vllm_config.model_config.hf_text_config
+        block = self.candidate_block_size
+        topk_blocks = getattr(hf_config, "candidate_topk_blocks", 0)
+        layout = self.cache_layout
+        if block <= 0 or topk_blocks <= 0:
+            raise ValueError(
+                f"{prefix} requires a two-level (candidate block) indexer "
+                "model such as DeepSeek-V4.1."
+            )
+        if topk_blocks & (topk_blocks - 1):
+            raise ValueError(
+                f"{prefix} on ROCm resolves the candidate pool with a sort "
+                f"that needs a power-of-two block count, not {topk_blocks}."
+            )
+        if self.page_entries % block or block > layout.n_per_tile:
+            raise ValueError(
+                f"{prefix} on ROCm needs {block}-entry candidate blocks to "
+                f"tile a {self.page_entries}-entry indexer page and fit in "
+                f"one {layout.n_per_tile}-entry shuffle group."
+            )
+        return topk_blocks * block
+
     def _gather_pays(self, context: int, cut: float) -> bool:
         return self.num_candidate_cols > 0 and context >= cut * self.num_candidate_cols
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> RocmMxfp4IndexerMetadata:
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        if metadata.decode is not None:
-            metadata.decode_use_gather = self._gather_pays(
-                metadata.max_seq_len // self.compress_ratio, _GATHER_MIN_CUT_DECODE
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        if self.decode is not None:
+            self.decode_use_gather = self._gather_pays(
+                self.max_seq_len // self.compress_ratio, _GATHER_MIN_CUT_DECODE
             )
-        if metadata.prefill is not None and self.num_candidate_cols:
-            metadata.gather_launches = plan_gather_launches(
-                metadata.prefill.chunks, metadata.prefill_plans, self.gather_rows
+        if self.prefill is not None and self.num_candidate_cols:
+            self.gather_launches = plan_gather_launches(
+                self.prefill.chunks, self.prefill_plans, self.gather_rows
             )
-        return metadata

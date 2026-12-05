@@ -246,7 +246,7 @@ def indexer_norm_rope(
             decode_slots,
             decode_cache.mean if decode_cache is not None else None,
             decode_ring.rows if decode_ring is not None else None,
-            decode_ring.metadata().base if decode_ring is not None else None,
+            decode_ring.backend().base if decode_ring is not None else None,
             decode_cache is not None,
             decode_slots.numel() if decode_slots is not None else 0,
             decode_z.stride(0) if decode_z is not None else 0,

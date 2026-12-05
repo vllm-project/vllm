@@ -11,7 +11,6 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
-    AttentionMetadataBuilder,
     CommonAttentionMetadata,
     subclass_attention_backend,
 )
@@ -23,7 +22,6 @@ from vllm.v1.core.single_type_kv_cache_manager import ChunkedLocalAttentionManag
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
-    KVCacheSpec,
     get_kv_quant_mode,
 )
 
@@ -33,50 +31,25 @@ def create_chunked_local_attention_backend(
     underlying_attn_backend: type[AttentionBackend],
     attention_chunk_size: int,
 ) -> type[AttentionBackend]:
-    prefix = f"ChunkedLocalAttention_{attention_chunk_size}_"
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.NEVER
 
-    underlying_builder = underlying_attn_backend.get_builder_cls()
-    assert issubclass(underlying_builder, AttentionMetadataBuilder)
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        cm = make_local_attention_virtual_batches(
+            attention_chunk_size, common_attn_metadata, self.kv_cache_spec.block_size
+        )
+        underlying_attn_backend.prepare(self, cm, for_cudagraph_capture, **kwargs)
 
-    class ChunkedLocalAttentionBuilder(underlying_builder):  # type: ignore
-        @classmethod
-        def get_cudagraph_support(
-            cls: type["AttentionMetadataBuilder"],
-            vllm_config: VllmConfig,
-            kv_cache_spec: KVCacheSpec,
-        ) -> AttentionCGSupport:
-            # Explicit override in case the underlying builder specialized this getter.
-            # @override omitted only because of mypy limitation due to type variable.
-            return AttentionCGSupport.NEVER
-
-        def build(
-            self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ):
-            cm, make_virtual_batches_block_table = make_local_attention_virtual_batches(
-                attention_chunk_size,
-                common_attn_metadata,
-                self.kv_cache_spec.block_size,
-            )
-            metadata = super().build(common_prefix_len, cm, fast_build)
-            metadata.make_virtual_batches_block_table = make_virtual_batches_block_table
-            return metadata
-
-        def update_block_table(
-            self, metadata, blk_table: torch.Tensor, slot_mapping: torch.Tensor
-        ):
-            blk_table = metadata.make_virtual_batches_block_table(blk_table)
-            return super().update_block_table(metadata, blk_table, slot_mapping)
-
-    attn_backend = subclass_attention_backend(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        builder_cls=ChunkedLocalAttentionBuilder,
+    return subclass_attention_backend(
+        f"ChunkedLocalAttention_{attention_chunk_size}_",
+        underlying_attn_backend,
+        {"get_cudagraph_support": get_cudagraph_support, "prepare": prepare},
     )
-
-    return attn_backend
 
 
 class ChunkedLocalAttention(Attention):

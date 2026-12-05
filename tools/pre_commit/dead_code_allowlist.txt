@@ -381,7 +381,6 @@ vllm/model_executor/models/unlimited_ocr.py:unused-attribute:UnlimitedOCRForCaus
 vllm/model_executor/models/vision.py:unused-attribute:InterpolatedPosEmbedCache._max_bytes
 vllm/model_executor/models/voxtral.py:unused-attribute:VoxtralForConditionalGeneration.skip_warmup_audio_preprocessing
 vllm/model_executor/models/voxtral_realtime.py:unused-attribute:VoxtralRealtimeGeneration.skip_warmup_audio_preprocessing
-vllm/model_executor/models/whisper_causal.py:unused-attribute:WhisperCausalAttentionWithBlockPoolingBuilder._cudagraph_support
 vllm/model_executor/offloader/prefetch.py:unused-attribute:_ModuleOffloader._buffer_slot_idx
 vllm/models/deepseek_v32/amd/model.py:unused-attribute:DeepseekV32Model.is_v32
 vllm/models/deepseek_v32/nvidia/model.py:unused-attribute:DeepseekV32Model.is_v32
@@ -396,7 +395,6 @@ vllm/models/deepseek_v41/attention.py:unused-attribute:DeepseekV4Attention.candi
 vllm/models/deepseek_v41/compressor.py:unused-attribute:DeepseekCompressor.rotate
 vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py:unused-attribute:AllReduceMHC._owner_capacity
 vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py:unused-attribute:AllReduceMHC.residual_only
-vllm/models/dots3_note/nvidia/attention.py:unused-method:Dots3NoteMLAMetadataBuilder._reserve_attn_logits_workspace
 vllm/models/dots3_note/nvidia/audio.py:unused-attribute:Dots3NoteAudioConfig.audio_comp_end
 vllm/models/dots3_note/nvidia/audio.py:unused-attribute:Dots3NoteAudioConfig.audio_comp_span
 vllm/models/dots3_note/nvidia/audio.py:unused-attribute:Dots3NoteAudioConfig.audio_comp_start
@@ -450,7 +448,6 @@ vllm/models/kimi_k3/amd/kda.py:unused-attribute:KimiK3DeltaAttention.use_full_ra
 vllm/models/kimi_k3/amd/model.py:unused-attribute:KimiK3ForConditionalGeneration.media_placeholder
 vllm/models/kimi_k3/amd/model.py:unused-method:KimiK3ForConditionalGeneration.copy_inputs_before_cuda_graphs
 vllm/models/kimi_k3/amd/model.py:unused-method:KimiK3ForConditionalGeneration.get_seqlen_agnostic_capture_inputs
-vllm/models/kimi_k3/common/dsa_cache.py:unused-attribute:KimiK3IndexerMetadataBuilder._rowshard_dcp_prefill
 vllm/models/kimi_k3/nvidia/kv_balanced_mla/helpers.py:unused-attribute:MLAStaticTileScheduler.ip
 vllm/models/kimi_k3/nvidia/kv_balanced_mla/helpers.py:unused-attribute:MLAStaticTileSchedulerParams.ip
 vllm/models/kimi_k3/nvidia/kv_balanced_mla/helpers.py:unused-function:get_mla_decode_fold_sq_factor
@@ -603,14 +600,8 @@ vllm/v1/attention/backends/flex_attention.py:unused-attribute:FlexAttentionImpl.
 vllm/v1/attention/backends/hpc_attn.py:unused-attribute:HpcAttentionBackend.accept_output_buffer
 vllm/v1/attention/backends/hpc_attn.py:unused-attribute:HpcAttentionImpl.num_queries_per_kv
 vllm/v1/attention/backends/hpc_attn.py:unused-variable:FP8_DTYPE
-vllm/v1/attention/backends/linear_attn.py:unused-attribute:BailingLinearAttentionMetadataBuilder.supports_spec_decode_metadata
 vllm/v1/attention/backends/mla/cpu_mla.py:unused-attribute:CPUMLAImpl._pad_v
-vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-attribute:ROCMAiterMLASparseMetadataBuilder.max_model_len_tensor
 vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-function:reference_mla_sparse_prefill
-vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py:unused-method:ROCMAiterMLASparseBackend.get_metadata_cls
-vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-attribute:XPUMLASparseMetadataBuilder.max_model_len_tensor
-vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-attribute:XPUMLASparseMetadataBuilder.topk_tokens_tensor
-vllm/v1/attention/backends/mla/xpu_mla_sparse.py:unused-method:XPUMLASparseBackend.get_metadata_cls
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-attribute:AiterFlashAttentionImpl.num_queries_per_kv
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-function:block_size
 vllm/v1/attention/backends/rocm_aiter_fa.py:unused-function:num_programs

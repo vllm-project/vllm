@@ -482,14 +482,14 @@ def _index_keys(ratio: int, generator):
 
 
 def _decode_step(requests, padding, ratio, keys, generator):
-    """The indexer metadata and queries of a pure-decode step of `NEXT_N`
+    """The indexer backend and queries of a pure-decode step of `NEXT_N`
     rows per request; padding requests have rows of length 0."""
     from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
     from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
     from vllm.utils.platform_utils import num_compute_units
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepSeekV32IndexerDecodeMetadata,
-        DeepseekV32IndexerMetadata,
     )
 
     rows = requests * NEXT_N
@@ -522,7 +522,8 @@ def _decode_step(requests, padding, ratio, keys, generator):
         ),
         indices=indices,
     )
-    metadata = DeepseekV32IndexerMetadata(
+    backend = object.__new__(DeepseekV32IndexerBackend)
+    vars(backend).update(
         seq_lens=torch.zeros(requests, dtype=torch.int32, device="cuda"),
         max_seq_len=max(CONTEXTS),
         slot_mapping=torch.zeros(rows, dtype=torch.int64, device="cuda"),
@@ -531,6 +532,8 @@ def _decode_step(requests, padding, ratio, keys, generator):
         num_prefills=0,
         num_prefill_tokens=0,
         decode=decode,
+        prefill=None,
+        block_table=None,
     )
     angles = torch.linspace(0, 6.3, ROPE_POSITIONS * 32, device="cuda").view(-1, 32)
     (q, q_scale), weights = fused_indexer_q_rope_quant(
@@ -543,9 +546,7 @@ def _decode_step(requests, padding, ratio, keys, generator):
         use_fp4=True,
         weights_out_dtype=torch.float32,
     )
-    return SimpleNamespace(
-        metadata=metadata, rows=rows, q=(q, q_scale), weights=weights
-    )
+    return SimpleNamespace(backend=backend, rows=rows, q=(q, q_scale), weights=weights)
 
 
 def _indexer(keys, ratio, candidates):
@@ -587,7 +588,7 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
     )
 
     hidden = torch.empty(step.rows, 1, device="cuda")
-    with override_forward_context(ForwardContext({}, {"indexer": step.metadata}, {})):
+    with override_forward_context(ForwardContext({}, {"indexer": step.backend}, {})):
         if stock:
             indexer.forward_cuda(hidden, step.q, None, step.weights)
         else:
@@ -608,7 +609,7 @@ def _index_scores(indexer, step):
     )
     from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, mqa_logits_mx_inputs
 
-    decode = step.metadata.decode
+    decode = step.backend.decode
     q, q_scale = step.q
     q = q.unsqueeze(1).view(torch.int8)
     q_scale, weights = mqa_logits_mx_inputs(
@@ -674,7 +675,7 @@ def _check_row_sharded_indexer(rank, all_gather):
             _late(rank, requests)
             got = _run_indexer(indexer, step, all_gather=all_gather)
             logits, blocks = _index_scores(indexer, step)
-            ends = step.metadata.decode.seq_lens.view(-1)
+            ends = step.backend.decode.seq_lens.view(-1)
             _assert_same_sets(got[0], want[0], logits, ends, INDEX_TOPK, what)
             if candidates:
                 block_ends = (ends + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
@@ -739,7 +740,7 @@ def _check_replays(arm, publisher, keys, rank, replays, all_gather):
     first = [t.clone() for t in collectives]
     first_topk = topk.clone()
     logits, _ = _index_scores(indexer, step)
-    ends = step.metadata.decode.seq_lens.view(-1)
+    ends = step.backend.decode.seq_lens.view(-1)
     for i in range(replays):
         graph.replay()
         if i % 50 == 49 or i == replays - 1:

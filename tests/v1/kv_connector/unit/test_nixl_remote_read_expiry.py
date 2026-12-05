@@ -123,7 +123,7 @@ def _hb_meta(*req_ids: str, leases=None, engine_id: str = _REMOTE):
 
 def _load(connector, meta):
     connector.bind_connector_metadata(meta)
-    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    ctx = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     connector.start_load_kv(ctx)
     return connector.connector_worker.get_transfer_results()
 
@@ -407,7 +407,7 @@ def test_replicated_pcp_rank_keeps_a_lease_model(dist_init, monkeypatch):
     now = {"t": 0.0}
     monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
     leases = {_REMOTE_REQ: (30.0, 20)}
-    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    ctx = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     for t in (0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0):
         now["t"] = t
         connector.bind_connector_metadata(_hb_meta(_REMOTE_REQ, leases=leases))

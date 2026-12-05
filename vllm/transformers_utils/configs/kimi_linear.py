@@ -176,7 +176,7 @@ class KimiLinearConfig(PreTrainedConfig):
             )
         else:
             self.dsa_config = dsa_config
-        # SparseMLACommonMetadataBuilder reads top-level hf_config.index_topk
+        # SparseMLACommonBackend reads top-level hf_config.index_topk
         # like upstream DeepSeek; expose it at the config level instead of
         # injecting it implicitly at model construction time.
         if self.dsa_config is not None:

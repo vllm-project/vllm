@@ -10,10 +10,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.attn_utils import prepare_attn_backends
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.rope import get_rope_state
@@ -233,7 +234,7 @@ class DefaultModelState(ModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
             num_reqs = input_batch.num_reqs_after_padding
@@ -266,7 +267,7 @@ class DefaultModelState(ModelState):
             dcp_local_seq_lens_cpu_upper_bound = (
                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
             )
-        attn_metadata = build_attn_metadata(
+        attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_tokens=num_tokens,
@@ -291,4 +292,4 @@ class DefaultModelState(ModelState):
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        return attn_metadata
+        return attn_backends

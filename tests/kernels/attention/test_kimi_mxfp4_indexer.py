@@ -61,8 +61,8 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
     from vllm.models.kimi_k3.amd.ops.fp4_indexer import store_keys
     from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import prepare_prefill_metadata
     from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerBackend,
         DeepSeekV32IndexerDecodeMetadata,
-        DeepseekV32IndexerMetadata,
         DeepseekV32IndexerPrefillChunkMetadata,
         DeepseekV32IndexerPrefillMetadata,
     )
@@ -123,7 +123,8 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
             prefill = prepare_prefill_metadata(
                 DeepseekV32IndexerPrefillMetadata([chunk]), 1, 0, 1
             )
-        return DeepseekV32IndexerMetadata(
+        state = object.__new__(DeepseekV32IndexerBackend)
+        vars(state).update(
             seq_lens=torch.tensor([length], device="cuda", dtype=torch.int32),
             max_seq_len=length,
             slot_mapping=torch.arange(
@@ -137,6 +138,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
             prefill=prefill,
             block_table=table,
         )
+        return state
 
     batches = [
         metadata(*shape)

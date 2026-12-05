@@ -40,8 +40,9 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
+    AttentionImpl,
     AttentionType,
+    LayerConfig,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
@@ -356,7 +357,6 @@ class Attention(nn.Module, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             kv_cache_dtype, vllm_config.model_config
         )
-        self.kv_cache_dtype = kv_cache_dtype
         if num_kv_heads is None:
             num_kv_heads = num_heads
         assert num_heads % num_kv_heads == 0, (
@@ -365,11 +365,6 @@ class Attention(nn.Module, AttentionLayerBase):
         self.quant_config = quant_config
         self.layer_name = prefix
 
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.head_size_v = self.head_size if head_size_v is None else head_size_v
-        self.num_kv_heads = num_kv_heads
-        self.sliding_window = sliding_window
         self.has_sink = extra_impl_args.get("sinks") is not None
 
         # NOTE: model_config may be None during certain tests
@@ -459,20 +454,21 @@ class Attention(nn.Module, AttentionLayerBase):
             if block_n is not None:
                 extra_impl_args.setdefault("block_n", block_n)
 
-        impl_cls = self.attn_backend.get_impl_cls()
-        self.impl = impl_cls(  # type: ignore[assignment]  # impl_cls always returns an AttentionImpl subclass
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            **extra_impl_args,
+        self.layer_config = LayerConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            head_size_v=head_size if head_size_v is None else head_size_v,
+            scale=scale,
+            attn_type=attn_type,
+            kv_cache_dtype=kv_cache_dtype,
+            sliding_window=sliding_window,
+            logits_soft_cap=logits_soft_cap,
+            alibi_slopes=None if alibi_slopes is None else tuple(alibi_slopes),
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
+        impl_cls = cast(type[AttentionImpl], self.attn_backend.get_impl_cls())
+        self.impl = impl_cls.from_layer_config(self.layer_config, **extra_impl_args)
         self.backend = AttentionBackendEnum[self.attn_backend.get_name()]
         self.dtype = dtype
 
@@ -486,7 +482,6 @@ class Attention(nn.Module, AttentionLayerBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-        self.attn_type = attn_type
 
         if kv_sharing_target_layer_name is not None:
             validate_kv_sharing_target(
@@ -494,7 +489,6 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_sharing_target_layer_name,
                 compilation_config.static_forward_context,
             )
-        self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         # Set by models that write KV before calling attention with key=None.
         self.kv_cache_update_bypass = False
         # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
@@ -534,6 +528,38 @@ class Attention(nn.Module, AttentionLayerBase):
                 else GroupShape.PER_TENSOR,
             )
 
+    @property
+    def num_heads(self) -> int:
+        return self.layer_config.num_heads
+
+    @property
+    def num_kv_heads(self) -> int:
+        return self.layer_config.num_kv_heads
+
+    @property
+    def head_size(self) -> int:
+        return self.layer_config.head_size
+
+    @property
+    def head_size_v(self) -> int:
+        return self.layer_config.head_size_v
+
+    @property
+    def attn_type(self) -> str:
+        return self.layer_config.attn_type
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return self.layer_config.kv_cache_dtype
+
+    @property
+    def sliding_window(self) -> int | None:
+        return self.layer_config.sliding_window
+
+    @property
+    def kv_sharing_target_layer_name(self) -> str | None:
+        return self.layer_config.kv_sharing_target_layer_name
+
     def forward(
         self,
         query: torch.Tensor,
@@ -548,10 +574,9 @@ class Attention(nn.Module, AttentionLayerBase):
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
 
-        Attention metadata (`attn_metadata`) is set using a context manager in
-        the model runner's `execute_model` method. It is accessed via forward
-        context using
-        `vllm.forward_context.get_forward_context().attn_metadata`.
+        The attention backend instances are set using a context manager in
+        the model runner's `execute_model` method. They are accessed via
+        `vllm.forward_context.get_forward_context().attn_backends`.
         """
         if output_dtype is None:
             output_dtype = query.dtype
@@ -760,46 +785,22 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, torch.Tensor]:
-    """Extract attention context for a given layer.
-
-    This helper function extracts the attention metadata, attention layer
-    instance, KV cache tensor, and slot mapping for a specific layer.
-
-    Args:
-        layer_name: The name/identifier of the attention layer.
-
-    Returns:
-        A tuple containing:
-        - attn_metadata: Attention metadata for this specific layer, or None if
-            no metadata available
-        - attn_layer: The attention layer instance (Attention or MLAAttention)
-        - kv_cache: The KV cache tensor for current forward pass
-        - slot_mapping: The slot mapping for this specific layer
-
-        Note: attn_metadata may be None, but attn_layer and kv_cache are always
-        extracted from the forward context.
-
-    """
+) -> tuple["AttentionBackend | None", "Attention | MLAAttention", torch.Tensor, Any]:
+    """The attention layer's backend instance for the current forward (None when
+    the forward has no attention state), the layer, its KV cache and its slot
+    mapping."""
     forward_context: ForwardContext = get_forward_context()
-    attn_metadata_raw = forward_context.attn_metadata
-    attn_metadata: AttentionMetadata
-    if isinstance(attn_metadata_raw, dict):
-        attn_metadata = attn_metadata_raw[layer_name]
-    elif isinstance(attn_metadata_raw, list):
-        # list[dict[str, AttentionMetadata]]: used in speculative decoding
-        # where [0] is the base-model (non-speculative) metadata dict.
-        attn_metadata = attn_metadata_raw[0][layer_name]
-    else:
-        attn_metadata = attn_metadata_raw
+    attn_backends = forward_context.attn_backends
+    if isinstance(attn_backends, list):
+        # Speculative decoding: [0] holds the base model's backends.
+        attn_backends = attn_backends[0]
+    backend = None if attn_backends is None else attn_backends[layer_name]
     attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
-    kv_cache = attn_layer.kv_cache
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (
         f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
     )
-    layer_slot_mapping = slot_mapping.get(layer_name)
-    return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
+    return backend, attn_layer, attn_layer.kv_cache, slot_mapping.get(layer_name)
 
 
 def unified_kv_cache_update(
@@ -860,19 +861,27 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
-
-    self.impl.forward(
-        self,
-        query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
-    )
+    backend, self, kv_cache, _ = get_attention_context(layer_name)
+    if backend is not None and backend.get_builder_cls() is None:
+        backend.forward(
+            self, self.impl, query, key, value, output, output_scale, output_block_scale
+        )
+    elif backend is None and self.attn_backend.get_builder_cls() is None:
+        # Profile run.
+        self.impl.reserve_workspace()
+        output.fill_(0)
+    else:
+        self.impl.forward(
+            self,
+            query,
+            key,
+            value,
+            kv_cache,
+            None if backend is None else backend.attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        )
 
 
 direct_register_custom_op(

@@ -46,7 +46,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -119,8 +119,7 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
 
         self.block_size = 16
 
-        # Initialize MLA MetadataBuilder
-        self.builder = self.mla_attn.attn_backend.get_builder_cls()(
+        self.backend = self.mla_attn.attn_backend(
             kv_cache_spec=MLAAttentionSpec(
                 block_size=self.block_size,
                 num_kv_heads=1,
@@ -132,8 +131,8 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
             device=self.device,
         )
 
-    def build_attn_metadata(self, batch_size: int) -> AttentionMetadata:
-        """Initialize MLA attention metadata.
+    def prepare_attn_backends(self, batch_size: int) -> dict[str, AttentionBackend]:
+        """Prepare the MLA backend for a decode batch.
 
         NOTE: Uses decode-only batch (query_len=1 per request). The prefill
         (forward_mha) path is not separately tested here because it requires
@@ -159,11 +158,8 @@ class MLAAttentionQuantPatternModel(torch.nn.Module):
 
         self.mla_attn.bind_kv_cache(kv_cache)
 
-        self.attn_metadata = self.builder.build(
-            common_prefix_len=0, common_attn_metadata=common_attn_metadata
-        )
-
-        return self.attn_metadata
+        self.backend.prepare(common_attn_metadata)
+        return {self.mla_attn.layer_name: self.backend}
 
 
 class TestMLAAttentionFp8StaticQuantPatternModel(MLAAttentionQuantPatternModel):
@@ -482,7 +478,7 @@ def test_mla_attention_quant_pattern(
     vllm_config_unfused = copy.deepcopy(vllm_config)
     with (
         set_current_vllm_config(vllm_config_unfused),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config_unfused),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config_unfused),
     ):
         model_unfused = model_class(
             num_heads=num_heads,
@@ -505,7 +501,7 @@ def test_mla_attention_quant_pattern(
         result_unfused_0 = model_unfused(q, kv_c_normed, k_pe)  # noqa: F841
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_unfused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = model_unfused.prepare_attn_backends(batch_size)
 
         compiled_unfused = torch.compile(model_unfused, fullgraph=True)
         result_unfused = compiled_unfused(q, kv_c_normed, k_pe)
@@ -516,7 +512,7 @@ def test_mla_attention_quant_pattern(
     )
     with (
         set_current_vllm_config(vllm_config),
-        set_forward_context(attn_metadata=None, vllm_config=vllm_config),
+        set_forward_context(attn_backends=None, vllm_config=vllm_config),
     ):
         model_fused = model_class(
             num_heads=num_heads,
@@ -533,7 +529,7 @@ def test_mla_attention_quant_pattern(
         model_fused = model_fused.to(device)
 
         forward_ctx = get_forward_context()
-        forward_ctx.attn_metadata = model_fused.build_attn_metadata(batch_size)
+        forward_ctx.attn_backends = model_fused.prepare_attn_backends(batch_size)
 
         # Create test backend with fusion passes
         noop_pass = NoOpEliminationPass(vllm_config)

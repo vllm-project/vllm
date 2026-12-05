@@ -118,9 +118,9 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
     connector, backend, forward_context = _make_connector(monkeypatch, events)
     scheduler_output = _scheduler_output(sync_load)
     input_batch = _input_batch()
-    attn_metadata = {"layer": object()}
+    attn_backends = {"layer": object()}
 
-    connector.pre_forward(scheduler_output, input_batch, attn_metadata)
+    connector.pre_forward(scheduler_output, input_batch, attn_backends)
     connector.finish_forward()
     output = connector.post_forward({"finished"})
 
@@ -141,7 +141,7 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
         "request_state_indices": input_batch.idx_mapping,
         "request_ids": input_batch.req_ids,
         "num_tokens": 5,
-        "attn_metadata": attn_metadata,
+        "attn_backends": attn_backends,
     }
     assert output is not None
     assert output.finished_sending == {"sent"}

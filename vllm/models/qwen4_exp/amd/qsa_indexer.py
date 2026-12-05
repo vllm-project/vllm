@@ -20,7 +20,7 @@ from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
-    QSAIndexerMetadata,
+    QSAIndexerBackend,
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
@@ -213,17 +213,17 @@ class QSAIndexer(nn.Module):
             positions = first_rope_positions[:, 0]
         return apply_qsa_rope(self.rotary_emb, positions, keys)
 
-    def _metadata(
+    def _backends(
         self,
-    ) -> tuple[QSAIndexerMetadata, QSAIndexerMetadata] | None:
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+    ) -> tuple[QSAIndexerBackend, QSAIndexerBackend] | None:
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             return None
-        raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
+        raw = cast(QSAIndexerBackend, attn_backends[self.raw_key_cache.prefix])
         compressed = cast(
-            QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
+            QSAIndexerBackend, attn_backends[self.compressed_key_cache.prefix]
         )
         return raw, compressed
 
@@ -231,16 +231,16 @@ class QSAIndexer(nn.Module):
         self,
         token_k: torch.Tensor,
         positions: torch.Tensor,
-        raw_metadata: QSAIndexerMetadata,
-        compressed_metadata: QSAIndexerMetadata,
+        raw_backend: QSAIndexerBackend,
+        compressed_backend: QSAIndexerBackend,
     ) -> None:
-        num_tokens = raw_metadata.num_actual_tokens
+        num_tokens = raw_backend.num_actual_tokens
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
         from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
 
         if rope_position_cache is None:
-            position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(
+            position_rows = raw_backend.logical_positions.view(-1, 1, 1).expand(
                 -1, 1, 3
             )
         else:
@@ -251,29 +251,29 @@ class QSAIndexer(nn.Module):
             token_k[:num_tokens],
             position_rows,
             raw_key_cache,
-            raw_metadata.block_table,
-            raw_metadata.token_to_req,
-            raw_metadata.query_start_loc,
-            raw_metadata.logical_positions,
-            compressed_metadata.slot_mapping,
+            raw_backend.block_table,
+            raw_backend.token_to_req,
+            raw_backend.query_start_loc,
+            raw_backend.logical_positions,
+            compressed_backend.slot_mapping,
             self.compress_ratio,
             rope_position_cache,
         )
         normalized = self.normalize_compressed_keys(pooled, first_positions)
         qsa_store_cache_rows(
             self.compressed_key_cache.kv_cache,
-            compressed_metadata.slot_mapping,
+            compressed_backend.slot_mapping,
             normalized,
         )
         qsa_store_cache_rows(
             raw_key_cache,
-            raw_metadata.slot_mapping,
+            raw_backend.slot_mapping,
             token_k[:num_tokens],
         )
         if rope_position_cache is not None:
             qsa_store_cache_rows(
                 rope_position_cache,
-                raw_metadata.slot_mapping,
+                raw_backend.slot_mapping,
                 position_rows,
             )
 
@@ -282,8 +282,8 @@ class QSAIndexer(nn.Module):
         projected_q: torch.Tensor,
         raw_keys: torch.Tensor,
         positions: torch.Tensor,
-        raw_metadata: QSAIndexerMetadata,
-        compressed_metadata: QSAIndexerMetadata,
+        raw_backend: QSAIndexerBackend,
+        compressed_backend: QSAIndexerBackend,
         attn: Qwen4ExpQSAAttention,
         qkv: torch.Tensor,
         slot_mapping: torch.Tensor,
@@ -298,7 +298,7 @@ class QSAIndexer(nn.Module):
         replacing `_project_qkv_gate` and `do_kv_cache_update`. Both halves
         must stay numerically interchangeable with what they replace.
         """
-        num_tokens = raw_metadata.num_actual_tokens
+        num_tokens = raw_backend.num_actual_tokens
         raw_key_cache = self.raw_key_cache
         q = projected_q.new_empty(
             num_tokens,
@@ -323,13 +323,13 @@ class QSAIndexer(nn.Module):
             self.q_layernorm.variance_epsilon,
             q,
             raw_key_cache.kv_cache,
-            raw_metadata.slot_mapping,
-            raw_metadata.block_table,
-            raw_metadata.query_start_loc,
-            raw_metadata.logical_positions,
+            raw_backend.slot_mapping,
+            raw_backend.block_table,
+            raw_backend.query_start_loc,
+            raw_backend.logical_positions,
             self.compressed_key_cache.kv_cache,
-            compressed_metadata.slot_mapping,
-            compressed_metadata.k_work_metadata,
+            compressed_backend.slot_mapping,
+            compressed_backend.k_work_metadata,
             compress_ratio=self.compress_ratio,
             mrope_section=getattr(self.rotary_emb, "mrope_section", None),
             rope_pos_offset=(
@@ -352,7 +352,7 @@ class QSAIndexer(nn.Module):
     def _select(
         self,
         q: torch.Tensor,
-        metadata: QSAIndexerMetadata,
+        backend: QSAIndexerBackend,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         from .ops.qsa import qsa_select_paged_tokens
@@ -360,18 +360,18 @@ class QSAIndexer(nn.Module):
         return qsa_select_paged_tokens(
             q,
             self.compressed_key_cache.kv_cache,
-            metadata.block_table,
-            metadata.token_to_req,
-            metadata.logical_positions,
-            metadata.seq_lens,
+            backend.block_table,
+            backend.token_to_req,
+            backend.logical_positions,
+            backend.seq_lens,
             self.token_topk,
             self.compress_ratio,
             out,
             single_row_decode=(
-                metadata.num_prefills == 0 and metadata.decode_query_len == 1
+                backend.num_prefills == 0 and backend.decode_query_len == 1
             ),
-            max_seq_len=metadata.max_seq_len,
-            has_prefill=metadata.num_prefills > 0,
+            max_seq_len=backend.max_seq_len,
+            has_prefill=backend.num_prefills > 0,
         )
 
     def forward(
@@ -393,8 +393,8 @@ class QSAIndexer(nn.Module):
         otherwise). The gate is written into `gate_out` when given. `qkv`,
         `slot_mapping` and `gate_out` are only read in that mode.
         """
-        metadata = self._metadata()
-        if metadata is None:
+        backends = self._backends()
+        if backends is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
                 return out, None
@@ -408,8 +408,8 @@ class QSAIndexer(nn.Module):
                 out.copy_(result)
                 return out, None
             return result, None
-        raw_metadata, compressed_metadata = metadata
-        num_tokens = raw_metadata.num_actual_tokens
+        raw_backend, compressed_backend = backends
+        num_tokens = raw_backend.num_actual_tokens
         hidden_states = hidden_states[:num_tokens]
         positions = positions[..., :num_tokens]
         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -421,8 +421,8 @@ class QSAIndexer(nn.Module):
                 projected_q,
                 raw_keys,
                 positions,
-                raw_metadata,
-                compressed_metadata,
+                raw_backend,
+                compressed_backend,
                 attn,
                 qkv,
                 slot_mapping,
@@ -433,14 +433,14 @@ class QSAIndexer(nn.Module):
             self._update_and_compress(
                 token_k,
                 positions,
-                raw_metadata,
-                compressed_metadata,
+                raw_backend,
+                compressed_backend,
             )
         if self.skip_topk:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
-        return self._select(q, compressed_metadata, out), main_outputs
+        return self._select(q, compressed_backend, out), main_outputs
 
 
 __all__ = ["QSAIndexer", "apply_qsa_rope"]

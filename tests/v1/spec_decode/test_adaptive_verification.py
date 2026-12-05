@@ -11,9 +11,14 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.v1.attention.utils import backend_instance
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
-from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionMetadataBuilder,
+)
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -216,16 +221,21 @@ def test_manager_checks_target_varlen_cudagraph_bound(
 
         backend = type(
             backend_name,
-            (),
-            {"supports_device_cpu_query_lens_mismatch": staticmethod(lambda: mismatch)},
+            (AttentionBackend,),
+            {
+                "supports_device_cpu_query_lens_mismatch": staticmethod(
+                    lambda: mismatch
+                ),
+                "get_name": staticmethod(lambda: backend_name),
+                "get_impl_cls": staticmethod(lambda: None),
+                "get_builder_cls": staticmethod(lambda: Builder),
+            },
         )
-        builder = Builder()
         return SimpleNamespace(
             layer_names=[layer_name],
             backend=backend,
             kv_cache_spec=None,
-            metadata_builders=[builder],
-            get_metadata_builder=lambda _index: builder,
+            instances=[backend_instance(backend, Builder())],
         )
 
     groups = [

@@ -16,14 +16,14 @@ import functools
 import os
 import weakref
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.attention import MiniMaxM3MSADecodeBackend
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.common.ops.sparse_attn import (
     SPARSE_BLOCK_SIZE,
@@ -33,8 +33,6 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseDecodeMetadata,
     MiniMaxM3SparseImpl,
-    MiniMaxM3SparseMetadata,
-    MiniMaxM3SparseMetadataBuilder,
     MiniMaxM3SparsePrefillMetadata,
 )
 from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
@@ -96,11 +94,80 @@ def _dequantize_query(
 
 
 class MiniMaxM3SparseMSABackend(MiniMaxM3SparseBackend):
-    """MiniMax M3 backend with NVIDIA MSA-specific decode metadata."""
+    """MiniMax M3 backend with NVIDIA MSA-specific decode state: CUTLASS plans
+    only for decode shapes supported by `fmha_sm100`."""
 
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3SparseMSAMetadataBuilder"]:
-        return MiniMaxM3SparseMSAMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        config = vllm_config.model_config.hf_text_config
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self.num_q_heads: Final = config.num_attention_heads // tp_size
+        self.num_kv_heads: Final = kv_cache_spec.num_kv_heads
+        self.topk_blocks: Final = config.index_topk_blocks
+        # AttentionSpec stores every FP8 mode as uint8, so retain the configured
+        # format to distinguish E4M3 (supported) from E5M2 before planning.
+        self.kv_cache_dtype: Final = vllm_config.cache_config.cache_dtype
+        self.decode_backend: Final = (
+            vllm_config.attention_config.minimax_m3_msa_decode_backend
+        )
+        self.q8kv4_decode: Final = uses_q8kv4_decode(
+            kv_cache_dtype=self.kv_cache_dtype,
+            num_q_heads=self.num_q_heads,
+            num_kv_heads=self.num_kv_heads,
+        )
+        self.msa_cutlass_plan_cache: Final = MSACutlassDecodePlanCache()
+        self.msa_cutlass_min_batch_size: Final = _get_msa_cutlass_min_batch_size()
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().prepare(common_attn_metadata, for_cudagraph_capture)
+        decode = self.decode
+        if decode is None:
+            return
+
+        msa_cutlass = None
+        if should_prepare_decode_metadata(
+            self.num_decodes,
+            decode.decode_query_len,
+            decode_backend=self.decode_backend,
+            num_q_heads=self.num_q_heads,
+            num_kv_heads=self.num_kv_heads,
+            kv_cache_dtype=self.kv_cache_dtype,
+            page_size=SPARSE_BLOCK_SIZE,
+            topk_blocks=self.topk_blocks,
+            min_batch_size=self.msa_cutlass_min_batch_size,
+        ):
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None
+            msa_cutlass = prepare_decode_metadata(
+                decode.block_table,
+                decode.seq_lens,
+                seq_lens_cpu[: self.num_decodes],
+                decode.decode_query_len,
+                num_q_heads=self.num_q_heads,
+                num_kv_heads=self.num_kv_heads,
+                page_size=SPARSE_BLOCK_SIZE,
+                topk_blocks=self.topk_blocks,
+                q8kv4=self.q8kv4_decode,
+                plan_cache=self.msa_cutlass_plan_cache,
+            )
+        self.decode = MiniMaxM3SparseMSADecodeMetadata(
+            seq_lens=decode.seq_lens,
+            block_table=decode.block_table,
+            decode_query_len=decode.decode_query_len,
+            msa_cutlass=msa_cutlass,
+        )
 
 
 class MiniMaxM3SparseMSANvfp4Backend(MiniMaxM3SparseMSABackend):
@@ -175,84 +242,6 @@ def _shared_prefill_workspace(
     return workspace
 
 
-class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
-    """Prepare MSA plans only for decode shapes supported by `fmha_sm100`."""
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        config = vllm_config.model_config.hf_text_config
-        tp_size = vllm_config.parallel_config.tensor_parallel_size
-        self.num_q_heads = config.num_attention_heads // tp_size
-        self.num_kv_heads = kv_cache_spec.num_kv_heads
-        self.topk_blocks = config.index_topk_blocks
-        # AttentionSpec stores every FP8 mode as uint8, so retain the configured
-        # format to distinguish E4M3 (supported) from E5M2 before planning.
-        self.kv_cache_dtype = vllm_config.cache_config.cache_dtype
-        self.decode_backend = vllm_config.attention_config.minimax_m3_msa_decode_backend
-        self.q8kv4_decode = uses_q8kv4_decode(
-            kv_cache_dtype=self.kv_cache_dtype,
-            num_q_heads=self.num_q_heads,
-            num_kv_heads=self.num_kv_heads,
-        )
-        self.msa_cutlass_plan_cache = MSACutlassDecodePlanCache()
-        self.msa_cutlass_min_batch_size = _get_msa_cutlass_min_batch_size()
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3SparseMetadata:
-        metadata = super().build(
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-        )
-        decode = metadata.decode
-        if decode is None:
-            return metadata
-
-        msa_cutlass = None
-        if should_prepare_decode_metadata(
-            metadata.num_decodes,
-            decode.decode_query_len,
-            decode_backend=self.decode_backend,
-            num_q_heads=self.num_q_heads,
-            num_kv_heads=self.num_kv_heads,
-            kv_cache_dtype=self.kv_cache_dtype,
-            page_size=SPARSE_BLOCK_SIZE,
-            topk_blocks=self.topk_blocks,
-            min_batch_size=self.msa_cutlass_min_batch_size,
-        ):
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            msa_cutlass = prepare_decode_metadata(
-                decode.block_table,
-                decode.seq_lens,
-                seq_lens_cpu[: metadata.num_decodes],
-                decode.decode_query_len,
-                num_q_heads=self.num_q_heads,
-                num_kv_heads=self.num_kv_heads,
-                page_size=SPARSE_BLOCK_SIZE,
-                topk_blocks=self.topk_blocks,
-                q8kv4=self.q8kv4_decode,
-                plan_cache=self.msa_cutlass_plan_cache,
-            )
-        metadata.decode = MiniMaxM3SparseMSADecodeMetadata(
-            seq_lens=decode.seq_lens,
-            block_table=decode.block_table,
-            decode_query_len=decode.decode_query_len,
-            msa_cutlass=msa_cutlass,
-        )
-        return metadata
-
-
 class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
     """What the MSA impls share: CUTLASS decode plans and the prefill CSR."""
 
@@ -263,13 +252,12 @@ class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
     def should_use_msa_decode(self, layer_name: str) -> bool:
         if not self.use_cutlass_decode:
             return False
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer_name)
+        if backend is None:
             return False
-        main_md = attn_metadata[layer_name]
-        if not isinstance(main_md, MiniMaxM3SparseMetadata):
+        if not isinstance(backend, MiniMaxM3SparseBackend):
             return False
-        decode = main_md.decode
+        decode = backend.decode
         return (
             isinstance(decode, MiniMaxM3SparseMSADecodeMetadata)
             and decode.msa_cutlass is not None
@@ -355,14 +343,13 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
         kv_cache: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         # Indexer top-k from the shared token-major buffer [total_q, H, MK]; the
         # kernels want [H, tokens, MK], so slice tokens on dim 0 then transpose.
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
@@ -377,8 +364,8 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
         v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
 
         # Decode [:nd]: CUTLASS for planned shapes, otherwise Triton.
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert isinstance(d, MiniMaxM3SparseMSADecodeMetadata)
             msa_metadata = d.msa_cutlass
             if self.use_cutlass_decode and msa_metadata is not None:
@@ -409,10 +396,10 @@ class MiniMaxM3SparseMSAImpl(MiniMaxM3SparseMSABaseImpl):
                 )
 
         # Prefill [nd:]: MSA sparse FMHA over the selected blocks.
-        if main_md.num_prefills > 0:
+        if backend.num_prefills > 0:
             from vllm.third_party.fmha_sm100.sparse import sparse_atten_func
 
-            p = main_md.prefill
+            p = backend.prefill
             assert p is not None
             k2q_row_ptr, k2q_q_indices, schedule = self._build_prefill_csr(
                 topk, nd, num_tokens, p
@@ -522,14 +509,13 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
         output: torch.Tensor,
     ) -> torch.Tensor:
         assert query.dtype == torch.float8_e4m3fn
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        backend = get_attention_backend(layer.layer_name)  # type: ignore[attr-defined]
+        if backend is None:
             return output  # profiling run; caches unbound
-        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
-        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+        assert isinstance(backend, MiniMaxM3SparseBackend)
 
-        nd = main_md.num_decode_tokens
-        num_tokens = main_md.num_actual_tokens
+        nd = backend.num_decode_tokens
+        num_tokens = backend.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
         hd = self.head_size
@@ -549,14 +535,14 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 )
             self._check_global_scales = False
 
-        if main_md.num_decodes > 0:
-            d = main_md.decode
+        if backend.num_decodes > 0:
+            d = backend.decode
             assert isinstance(d, MiniMaxM3SparseMSADecodeMetadata)
             msa_metadata = d.msa_cutlass
             if msa_metadata is None:
                 raise RuntimeError(
                     "MiniMax M3 NVFP4 KV cache has no Triton decode fallback; "
-                    f"CUTLASS decode was not planned for {main_md.num_decodes} "
+                    f"CUTLASS decode was not planned for {backend.num_decodes} "
                     f"requests with query length {d.decode_query_len}"
                 )
             msa_cutlass_sparse_decode(
@@ -573,10 +559,10 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 v_scale=v_scale,
             )
 
-        if main_md.num_prefills > 0:
+        if backend.num_prefills > 0:
             from vllm.third_party.fmha_sm100.prefill_q8kv4 import run_prefill
 
-            p = main_md.prefill
+            p = backend.prefill
             assert p is not None
             k2q_row_ptr, _, schedule = self._build_prefill_csr(topk, nd, num_tokens, p)
             k_data, k_sf, v_data, v_sf = nvfp4_kv_cache_views(kv_cache)

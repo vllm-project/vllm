@@ -12,7 +12,7 @@ context-parallel (`ops/index_cp`).
 import torch
 
 from vllm.config import get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_msa import (
     MSA_INDEX_HEAD_DIM,
@@ -20,7 +20,6 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MSA_SPARSE_BLOCK_SIZE,
     MSA_TOPK_BLOCKS,
     MiniMaxM3IndexerMSABackend,
-    MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
 from vllm.models.minimax_m3.common.indexer import (
@@ -115,7 +114,7 @@ def init_rocm_nvfp4_indexer_decode_cp(max_model_len: int) -> bool:
 class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
     """FlyDSL NVFP4 index scores + top-k block ids for prefill and decode."""
 
-    # Its builder materializes the prefill rows' block counts.
+    # Its backend materializes the prefill rows' block counts.
     indexer_backend_cls = MiniMaxM3IndexerMSABackend
 
     def __init__(self, **kwargs) -> None:
@@ -177,13 +176,12 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
             minimax_m3_nvfp4_index_score_prefill,
         )
 
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
+        assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         iq = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -198,10 +196,10 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
-        if md.num_decodes > 0:
-            d = md.decode
+        if indexer_backend.num_decodes > 0:
+            d = indexer_backend.decode
             assert d is not None
-            cp = self._decode_cp(md.num_decodes, d.decode_query_len)
+            cp = self._decode_cp(indexer_backend.num_decodes, d.decode_query_len)
             if cp is not None:
                 # A view of the receive buffer, valid until the next call. An
                 # 8-row (DSpark 7) request scores both 4-row groups per page.
@@ -237,9 +235,9 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 query_len=d.decode_query_len,
             )
 
-        if md.num_prefills > 0:
-            p = md.prefill
-            assert p is not None and md.prefill_num_valid_pages is not None
+        if indexer_backend.num_prefills > 0:
+            p = indexer_backend.prefill
+            assert p is not None and indexer_backend.prefill_num_valid_pages is not None
             score = self._new_score(num_tokens - nd, p.max_seq_len)
             minimax_m3_nvfp4_index_score_prefill(
                 iq[nd:],
@@ -258,6 +256,6 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 score,
                 prefill_topk,
                 max_seq_len=p.max_seq_len,
-                num_valid_pages=md.prefill_num_valid_pages,
+                num_valid_pages=indexer_backend.prefill_num_valid_pages,
             )
         return decode_topk, prefill_topk

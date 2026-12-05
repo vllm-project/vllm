@@ -14,7 +14,7 @@ logical block ids:
   8-query tile) and writes their top-k straight into the shared buffer.
   Uniform decode batches are captured in full CUDA graphs, so each padded
   batch size and query length gets its own CUDA-graph wrapper whose buffers
-  never move; the builder re-plans it outside capture every step.
+  never move; the backend re-plans it outside capture every step.
 * Prefill has no NVFP4 kernel. Each layer dequantizes the history pages of the
   prefill requests into compact FP8 workspace pages (what the decode kernel
   scores) and runs the Q8KV8 prefill indexer on them, in request chunks whose
@@ -26,18 +26,16 @@ are rebuilt every step and only run eagerly (mixed batches are never captured
 whole).
 """
 
-from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from dataclasses import dataclass
+from typing import Any, ClassVar, Final
 
 import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerImpl,
-    MiniMaxM3IndexerMetadata,
-    MiniMaxM3IndexerMetadataBuilder,
 )
 from vllm.models.minimax_m3.nvidia.indexer_nvfp4_decode_cp import (
     Nvfp4DecodeCPLayer,
@@ -90,14 +88,6 @@ def max_gather_pages(vllm_config: VllmConfig) -> int:
     return cdiv(tokens, PAGE_SIZE)
 
 
-class MiniMaxM3IndexerNvfp4Backend(MiniMaxM3IndexerBackend):
-    """Indexer side-cache backend selecting the NVFP4 builder."""
-
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3IndexerNvfp4MetadataBuilder"]:
-        return MiniMaxM3IndexerNvfp4MetadataBuilder
-
-
 @dataclass(slots=True)
 class MiniMaxM3IndexerNvfp4DecodeMetadata:
     wrapper: Any  # planned CUDA-graph wrapper, None when decode CP is on
@@ -120,18 +110,17 @@ class MiniMaxM3IndexerNvfp4PrefillChunk:
     max_pages: int
 
 
-@dataclass
-class MiniMaxM3IndexerNvfp4Metadata(MiniMaxM3IndexerMetadata):
-    """The base `prefill`/`decode` fields are unused on this path."""
+class MiniMaxM3IndexerNvfp4Backend(MiniMaxM3IndexerBackend):
+    """Indexer side-cache backend that plans the MSA decode and prefill
+    indexers once per step. The inherited `prefill`/`decode` records are unused
+    on this path."""
 
-    decode_q8kv4: MiniMaxM3IndexerNvfp4DecodeMetadata | None = None
-    prefill_chunks: list[MiniMaxM3IndexerNvfp4PrefillChunk] = field(
-        default_factory=list
-    )
+    decode_q8kv4: MiniMaxM3IndexerNvfp4DecodeMetadata | None
+    prefill_chunks: list[MiniMaxM3IndexerNvfp4PrefillChunk]
 
-
-class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
-    """Plans the MSA decode and prefill indexers once per step."""
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -139,13 +128,14 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if self.max_decode_query_len > DECODE_QUERY_LEN:
+        if self.decode_threshold > DECODE_QUERY_LEN:
             raise NotImplementedError(
                 "The MiniMax M3 NVFP4 indexer scores at most "
                 f"{DECODE_QUERY_LEN} decode queries per request, got "
-                f"{self.max_decode_query_len} (use num_speculative_tokens <= "
+                f"{self.decode_threshold} (use num_speculative_tokens <= "
                 f"{DECODE_QUERY_LEN - 1})."
             )
         if self.num_index_heads not in DECODE_NUM_HEADS:
@@ -154,31 +144,29 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 f"{DECODE_NUM_HEADS} index heads per rank, got "
                 f"{self.num_index_heads}."
             )
-        self.max_gather_pages = max_gather_pages(vllm_config)
+        self.max_gather_pages: Final = max_gather_pages(vllm_config)
         # Decode wrapper per padded decode batch size and query length.
-        self.decode_wrappers: dict[tuple[int, int], Any] = {}
+        self.decode_wrappers: Final[dict[tuple[int, int], Any]] = {}
         # Decode CP (opt-in); static, so all ranks and graphs agree.
-        self.decode_cp = get_nvfp4_indexer_decode_cp(
+        self.decode_cp: Final = get_nvfp4_indexer_decode_cp(
             num_index_heads=self.num_index_heads,
-            max_decode_query_len=self.max_decode_query_len,
+            max_decode_query_len=self.decode_threshold,
         )
         # Pages a request can span; decode scores at most this many.
-        self.max_decode_pages = min(
+        self.max_decode_pages: Final = min(
             cdiv(vllm_config.model_config.max_model_len, PAGE_SIZE), MAX_PAGES
         )
         # One page-score scratch for every decode wrapper: they never run at
         # once, and a buffer per batch size would hold 256 KiB per request at a
         # 1M context for every batch size the engine sees. Decode batches,
         # padded to a CUDA graph size, never exceed max_decode_reqs.
-        self.decode_score_buffer: torch.Tensor | None = None
-        if self.decode_cp is None:
-            max_decode_reqs = max(
-                vllm_config.scheduler_config.max_num_seqs,
-                vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-            )
-            decode_wrapper_cls, _ = _msa_indexers()
-            self.decode_score_buffer = torch.empty(
-                decode_wrapper_cls.score_buffer_size(
+        max_decode_reqs = max(
+            vllm_config.scheduler_config.max_num_seqs,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        self.decode_score_buffer: Final = (
+            torch.empty(
+                _msa_indexers()[0].score_buffer_size(
                     max_decode_reqs,
                     self.max_decode_pages,
                     num_heads=self.num_index_heads,
@@ -186,6 +174,9 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 dtype=torch.float32,
                 device=device,
             )
+            if self.decode_cp is None
+            else None
+        )
 
     def _decode_wrapper(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, query_len: int
@@ -210,12 +201,12 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             )
         return wrapper
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3IndexerNvfp4Metadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         seq_lens = common_attn_metadata.seq_lens
@@ -225,7 +216,7 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
+                decode_threshold=self.decode_threshold,
                 require_uniform=True,
             )
         )
@@ -269,18 +260,17 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 common_attn_metadata, num_decodes
             )
 
-        return MiniMaxM3IndexerNvfp4Metadata(
-            seq_lens=seq_lens,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            decode_q8kv4=decode,
-            prefill_chunks=prefill_chunks,
+        self._prepare_common(
+            common_attn_metadata,
+            num_decodes,
+            num_decode_tokens,
+            num_prefills,
+            num_prefill_tokens,
         )
+        self.prefill = None
+        self.decode = None
+        self.decode_q8kv4 = decode
+        self.prefill_chunks = prefill_chunks
 
     def _build_prefill_chunks(
         self, common_attn_metadata: CommonAttentionMetadata, num_decodes: int
@@ -419,13 +409,12 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
         self,
         index_query: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerNvfp4Metadata)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerNvfp4Backend)
 
-        nd = md.num_decode_tokens
+        nd = indexer_backend.num_decode_tokens
         # Not sliced to the actual tokens: a padded full-CUDA-graph decode
         # batch also scores its padding rows, and every captured tensor must
         # keep its address and shape.
@@ -436,8 +425,8 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
         buf = self.topk_indices_buffer
         assert buf is not None
 
-        if md.decode_q8kv4 is not None:
-            d = md.decode_q8kv4
+        if indexer_backend.decode_q8kv4 is not None:
+            d = indexer_backend.decode_q8kv4
             rows = d.num_reqs * d.query_len
             if d.cp_plan is not None:
                 assert self.decode_cp is not None and self.decode_cp_layer is not None
@@ -451,7 +440,7 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
                 )
             else:
                 d.wrapper.run(index_q[:rows], kv, out=buf[:rows])
-        for chunk in md.prefill_chunks:
+        for chunk in indexer_backend.prefill_chunks:
             self._prefill(
                 index_q[nd + chunk.token_start : nd + chunk.token_end],
                 kv,

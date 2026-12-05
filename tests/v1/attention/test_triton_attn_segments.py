@@ -9,16 +9,14 @@ import torch
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import CUDAGraphMode
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
-from vllm.v1.attention.backends.triton_attn_diffkv import (
-    TritonAttentionDiffKVMetadataBuilder,
-)
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.attention.backends.triton_attn_diffkv import TritonAttentionDiffKVBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 
 def _build(
     monkeypatch,
-    builder_cls,
+    backend_cls,
     capability,
     num_kv_heads,
     query_lens,
@@ -61,28 +59,31 @@ def _build(
         dtype=torch.bfloat16,
         kv_quant_mode=kv_quant_mode,
     )
-    builder = builder_cls(spec, ["layer.0"], config, "cpu")
+    backend = backend_cls(spec, ["layer.0"], config, "cpu")
     batch = BatchSpec(seq_lens=[128] * len(query_lens), query_lens=query_lens)
-    metadata = builder.build(0, create_common_attn_metadata(batch, 16, "cpu"))
-    assert metadata.softmax_segm_output.shape[2] == metadata.num_par_softmax_segments
-    assert metadata.softmax_segm_max.shape[0] >= sum(query_lens)
-    # DiffKV re-allocates the output; it must stay sized like the base buffers.
-    assert builder.softmax_segm_output.shape[0] == builder.softmax_segm_max.shape[0]
+    backend.prepare(create_common_attn_metadata(batch, 16, "cpu"))
+    assert backend.softmax_segm_output.shape[2] == backend.num_par_softmax_segments
+    assert backend.softmax_segm_max.shape[0] >= sum(query_lens)
+    # DiffKV's V-shaped output must stay sized like the base buffers.
     assert (
-        metadata.softmax_segm_output.data_ptr()
-        == builder.softmax_segm_output.data_ptr()
+        backend._softmax_segm_output_buf.shape[0]
+        == backend._softmax_segm_max_buf.shape[0]
     )
-    return builder, metadata
+    assert (
+        backend.softmax_segm_output.data_ptr()
+        == backend._softmax_segm_output_buf.data_ptr()
+    )
+    return backend
 
 
-BUILDERS = [TritonAttentionMetadataBuilder, TritonAttentionDiffKVMetadataBuilder]
+BACKENDS = [TritonAttentionBackend, TritonAttentionDiffKVBackend]
 
 
 # Verify batches: the 64-segment scratch holds min(11, max_num_seqs) * (1 + K)
 # rows, and its 16-segment view covers every 3D-eligible sequence. 64 segments
 # follow the request count, not Q blocks: on SM12.0 they stay faster for verify
 # batches up to 11 requests (22 Q blocks at K=3).
-@pytest.mark.parametrize("builder_cls", BUILDERS)
+@pytest.mark.parametrize("backend_cls", BACKENDS)
 @pytest.mark.parametrize(
     "max_num_seqs,num_speculative_tokens,num_seqs,rows,segments",
     [
@@ -95,24 +96,24 @@ BUILDERS = [TritonAttentionMetadataBuilder, TritonAttentionDiffKVMetadataBuilder
 )
 def test_split_k_segment_rows_cover_verify_queries(
     monkeypatch,
-    builder_cls,
+    backend_cls,
     max_num_seqs,
     num_speculative_tokens,
     num_seqs,
     rows,
     segments,
 ):
-    builder, metadata = _build(
+    backend = _build(
         monkeypatch,
-        builder_cls,
+        backend_cls,
         (12, 0),
         1,
         [1 + num_speculative_tokens] * num_seqs,
         max_num_seqs,
         num_speculative_tokens,
     )
-    assert builder.softmax_segm_max.shape[:2] == (rows, 8)
-    assert metadata.num_par_softmax_segments == segments
+    assert backend._softmax_segm_max_buf.shape[:2] == (rows, 8)
+    assert backend.num_par_softmax_segments == segments
 
 
 # Without SM12.0 64-segment reuse, the scratch holds exactly
@@ -143,9 +144,9 @@ def test_split_k_scratch_rows_follow_speculative_config(
     # The INT4 launcher never runs multi-query split-K.
     if kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
         rows = max_num_seqs
-    builder, _ = _build(
+    backend = _build(
         monkeypatch,
-        TritonAttentionMetadataBuilder,
+        TritonAttentionBackend,
         (9, 0),
         1,
         [1],
@@ -154,6 +155,6 @@ def test_split_k_scratch_rows_follow_speculative_config(
         parallel_drafting,
         kv_quant_mode,
     )
-    assert builder.softmax_segm_output.shape == (rows, 8, 16, 128)
-    assert builder.softmax_segm_max.shape == (rows, 8, 16)
-    assert builder.softmax_segm_expsum.shape == (rows, 8, 16)
+    assert backend._softmax_segm_output_buf.shape == (rows, 8, 16, 128)
+    assert backend._softmax_segm_max_buf.shape == (rows, 8, 16)
+    assert backend._softmax_segm_expsum_buf.shape == (rows, 8, 16)

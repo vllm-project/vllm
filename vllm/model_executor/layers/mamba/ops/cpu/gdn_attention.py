@@ -23,7 +23,7 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 
 logger = init_logger(__name__)
 
@@ -147,16 +147,16 @@ def cpu_gdn_attention_core(
     forward_context: ForwardContext = get_forward_context()
     layer = forward_context.no_compile_layers[layer_name]
 
-    attn_metadata = forward_context.attn_metadata
+    attn_backends = forward_context.attn_backends
 
-    if attn_metadata is None:
+    if attn_backends is None:
         return
 
-    assert isinstance(attn_metadata, dict)
-    attn_metadata_i = attn_metadata[layer.prefix]
-    assert isinstance(attn_metadata_i, GDNAttentionMetadata)
+    assert isinstance(attn_backends, dict)
+    backend = attn_backends[layer.prefix]
+    assert isinstance(backend, GDNAttentionBackend)
 
-    if attn_metadata_i.num_actual_tokens == 0:
+    if backend.num_actual_tokens == 0:
         return
 
     # The C++ GDN kernels are BF16-only. fp16 uses the Triton/FLA path in
@@ -193,14 +193,12 @@ def cpu_gdn_attention_core(
         # ===== Fast path: speculative decoding NOT configured =====
         # conv-state is exactly (..., dim, width-1); use the original AMX /
         # torch implementation unchanged.
-        _cpu_gdn_attention_nonspec(
-            layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out
-        )
+        _cpu_gdn_attention_nonspec(layer, backend, mixed_qkv, b, a, core_attn_out)
         return
 
     # ===== Speculative-decoding-aware path (wide rolling conv buffer) =====
     _cpu_gdn_attention_spec_aware(
-        layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out, width, state_len
+        layer, backend, mixed_qkv, b, a, core_attn_out, width, state_len
     )
 
 
@@ -209,19 +207,18 @@ def cpu_gdn_attention_core(
 # ---------------------------------------------------------------------------
 def _cpu_gdn_attention_nonspec(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    backend: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
     core_attn_out: torch.Tensor,
 ) -> None:
     assert (
-        attn_metadata_i.spec_sequence_masks is None
-        and attn_metadata_i.num_accepted_tokens is None
+        backend.spec_sequence_masks is None and backend.num_accepted_tokens is None
     ), "speculative decode not supported without a wide conv-state cache."
 
-    state_indices_tensor = attn_metadata_i.non_spec_state_indices_tensor
-    query_start_loc = attn_metadata_i.non_spec_query_start_loc
+    state_indices_tensor = backend.non_spec_state_indices_tensor
+    query_start_loc = backend.non_spec_query_start_loc
     assert state_indices_tensor is not None
     assert query_start_loc is not None
 
@@ -250,10 +247,10 @@ def _cpu_gdn_attention_nonspec(
     num_allocated_slots, head_num, v_dim, k_dim = ssm_state.size()
     ssm_state = ssm_state.view(num_allocated_slots, head_num, k_dim, v_dim)
 
-    num_decodes = attn_metadata_i.num_decodes
-    num_decode_tokens = attn_metadata_i.num_decode_tokens
-    num_prefills = attn_metadata_i.num_prefills
-    num_prefill_tokens = attn_metadata_i.num_prefill_tokens
+    num_decodes = backend.num_decodes
+    num_decode_tokens = backend.num_decode_tokens
+    num_prefills = backend.num_prefills
+    num_prefill_tokens = backend.num_prefill_tokens
 
     # all decode requests (batched)
     if num_decodes > 0:
@@ -300,7 +297,7 @@ def _cpu_gdn_attention_nonspec(
 
     # all prefill requests: (varlen) currently naively loops over sequences
     if num_prefills > 0:
-        has_initial_state = attn_metadata_i.has_initial_state
+        has_initial_state = backend.has_initial_state
         assert has_initial_state is not None
 
         prefill_token_start = num_decode_tokens
@@ -412,7 +409,7 @@ def _unpacked_conv_weight(layer) -> torch.Tensor:
 
 def _cpu_gdn_attention_spec_aware(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    backend: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -420,7 +417,7 @@ def _cpu_gdn_attention_spec_aware(
     width: int,
     state_len: int,
 ) -> None:
-    spec_sequence_masks = attn_metadata_i.spec_sequence_masks
+    spec_sequence_masks = backend.spec_sequence_masks
     conv_buf = _conv_buffer_view(layer)  # (num_slots, dim, state_len)
     ssm_state = _ssm_state_view(layer)
 
@@ -431,7 +428,7 @@ def _cpu_gdn_attention_spec_aware(
         # the wide buffer, leaving the rolling history untouched.
         _spec_aware_nonspec(
             layer,
-            attn_metadata_i,
+            backend,
             mixed_qkv.contiguous(),
             b.contiguous(),
             a.contiguous(),
@@ -443,10 +440,10 @@ def _cpu_gdn_attention_spec_aware(
         return
 
     # Split spec vs non-spec tokens.
-    spec_token_indx = attn_metadata_i.spec_token_indx
-    non_spec_token_indx = attn_metadata_i.non_spec_token_indx
-    num_prefills = attn_metadata_i.num_prefills
-    num_decodes = attn_metadata_i.num_decodes
+    spec_token_indx = backend.spec_token_indx
+    non_spec_token_indx = backend.non_spec_token_indx
+    num_prefills = backend.num_prefills
+    num_decodes = backend.num_decodes
 
     if num_prefills == 0 and num_decodes == 0:
         mixed_qkv_spec = mixed_qkv.contiguous()
@@ -462,7 +459,7 @@ def _cpu_gdn_attention_spec_aware(
 
     spec_out = _spec_forward(
         layer,
-        attn_metadata_i,
+        backend,
         mixed_qkv_spec,
         b_spec,
         a_spec,
@@ -479,7 +476,7 @@ def _cpu_gdn_attention_spec_aware(
         b_ns = b.index_select(0, non_spec_token_indx)
         a_ns = a.index_select(0, non_spec_token_indx)
         nonspec_out = _spec_aware_nonspec_subset(
-            layer, attn_metadata_i, mixed_qkv_ns, b_ns, a_ns, conv_buf, ssm_state, width
+            layer, backend, mixed_qkv_ns, b_ns, a_ns, conv_buf, ssm_state, width
         )
 
     # Scatter outputs back to their token positions.
@@ -493,7 +490,7 @@ def _cpu_gdn_attention_spec_aware(
 
 def _spec_forward(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    backend: GDNAttentionBackend,
     mixed_qkv_spec: torch.Tensor,
     b_spec: torch.Tensor,
     a_spec: torch.Tensor,
@@ -507,10 +504,10 @@ def _spec_forward(
     Returns the core attention output for the spec tokens, in the same token
     order as `mixed_qkv_spec` (i.e. ordered by `spec_query_start_loc`).
     """
-    num_spec_decodes = attn_metadata_i.num_spec_decodes
-    spec_state_indices = attn_metadata_i.spec_state_indices_tensor
-    spec_qsl = attn_metadata_i.spec_query_start_loc
-    num_accepted = attn_metadata_i.num_accepted_tokens
+    num_spec_decodes = backend.num_spec_decodes
+    spec_state_indices = backend.spec_state_indices_tensor
+    spec_qsl = backend.spec_query_start_loc
+    num_accepted = backend.num_accepted_tokens
     assert spec_state_indices is not None
     assert spec_qsl is not None
     assert num_accepted is not None
@@ -603,7 +600,7 @@ def _spec_forward(
 
 def _spec_aware_nonspec(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    backend: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -613,8 +610,8 @@ def _spec_aware_nonspec(
     width: int,
 ) -> None:
     """Non-spec prefill/decode with a wide conv buffer."""
-    state_indices_tensor = attn_metadata_i.non_spec_state_indices_tensor
-    query_start_loc = attn_metadata_i.non_spec_query_start_loc
+    state_indices_tensor = backend.non_spec_state_indices_tensor
+    query_start_loc = backend.non_spec_query_start_loc
     assert state_indices_tensor is not None
     assert query_start_loc is not None
     state_indices_tensor = state_indices_tensor.contiguous()
@@ -624,10 +621,10 @@ def _spec_aware_nonspec(
     if not can_use_native_conv:
         conv_weights = _unpacked_conv_weight(layer)
 
-    num_decodes = attn_metadata_i.num_decodes
-    num_decode_tokens = attn_metadata_i.num_decode_tokens
-    num_prefills = attn_metadata_i.num_prefills
-    num_prefill_tokens = attn_metadata_i.num_prefill_tokens
+    num_decodes = backend.num_decodes
+    num_decode_tokens = backend.num_decode_tokens
+    num_prefills = backend.num_prefills
+    num_prefill_tokens = backend.num_prefill_tokens
 
     if num_decodes > 0:
         decode_mixed_qkv = mixed_qkv[:num_decode_tokens]
@@ -674,7 +671,7 @@ def _spec_aware_nonspec(
         core_attn_out[:num_decode_tokens] = attn_out.squeeze(1)
 
     if num_prefills > 0:
-        has_initial_state = attn_metadata_i.has_initial_state
+        has_initial_state = backend.has_initial_state
         assert has_initial_state is not None
         prefill_token_start = num_decode_tokens
         prefill_token_end = prefill_token_start + num_prefill_tokens
@@ -744,7 +741,7 @@ def _spec_aware_nonspec(
 
 def _spec_aware_nonspec_subset(
     layer,
-    attn_metadata_i: GDNAttentionMetadata,
+    backend: GDNAttentionBackend,
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
@@ -756,9 +753,9 @@ def _spec_aware_nonspec_subset(
 
     Returns outputs ordered like `non_spec_token_indx`.
     """
-    has_initial_state = attn_metadata_i.has_initial_state
-    prefill_state_indices = attn_metadata_i.prefill_state_indices
-    prefill_qsl = attn_metadata_i.prefill_query_start_loc
+    has_initial_state = backend.has_initial_state
+    prefill_state_indices = backend.prefill_state_indices
+    prefill_qsl = backend.prefill_query_start_loc
     assert prefill_state_indices is not None and prefill_qsl is not None
     assert has_initial_state is not None
     prefill_state_indices = prefill_state_indices.contiguous()

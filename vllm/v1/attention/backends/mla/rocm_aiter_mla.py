@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 import torch
 
@@ -18,11 +18,11 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLAAttention,
     MLACommonBackend,
+    MLACommonBaseImpl,
     MLACommonDecodeMetadata,
     MLACommonImpl,
-    MLACommonMetadata,
-    MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
     QueryLenSupport,
     accumulate_mla_context_chunk,
@@ -31,7 +31,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.math_utils import cdiv, largest_power_of_2_divisor
+from vllm.utils.math_utils import cdiv, largest_power_of_2_divisor, next_power_of_2
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionLayer,
@@ -63,7 +63,6 @@ from vllm.v1.attention.ops.triton_decode_attention import (
 from vllm.v1.kv_cache_interface import (
     DS_MLA_STATE_CONTENT_BYTES,
     AttentionSpec,
-    KVCacheSpec,
     is_quantized_kv_cache,
 )
 from vllm.v1.worker.workspace import (
@@ -736,6 +735,143 @@ def _adaptive_varlen_verify_enabled(vllm_config: VllmConfig) -> bool:
     )
 
 
+@dataclass(slots=True)
+class AiterMLADCPVerifyMetadata:
+    """One paged-KV row per verify token for causal DCP verification.
+
+    Segmented MLA and the gfx942 Triton path both consume this view. Which
+    kernel runs is `AiterMLADecodeMetadata.dcp_route`.
+    """
+
+    # Local KV length of each verify row, already causally bounded.
+    row_lens: torch.Tensor
+    # Subpage IDs each row reads, shape [num_rows, max_local_pages].
+    block_table: torch.Tensor
+    # One query per row, so this is an arange.
+    qo_indptr: torch.Tensor
+    # Subpage size the block table is expressed in, and the segmented kernel's
+    # TILE_SIZE. Carried so the impl reinterprets the cache exactly the way the
+    # block table was built, instead of re-deriving it from the cache shape.
+    page_size: int
+    # Kernel-visible KV bound. Whenever full graphs are enabled this is the
+    # configuration's maximum for every batch, not just during capture, so the
+    # page table keeps one shape across replays.
+    max_kv_seq_len: int
+
+
+@dataclass
+class AiterMLADecodeMetadata(MLACommonDecodeMetadata):
+    # The indptr of the paged kv cache, shape: [batch_size + 1]
+    paged_kv_indptr: torch.Tensor | None = None
+    # The page indices of the paged kv cache
+    paged_kv_indices: torch.Tensor | None = None
+    # The number of entries in the last page of each request in
+    # the paged kv cache, shape: [batch_size]
+    paged_kv_last_page_len: torch.Tensor | None = None
+    # The query indptr, shape : [num_decode + 1]
+    qo_indptr: torch.Tensor | None = None
+    # The dtype of MLA out tensor
+    attn_out_dtype: torch.dtype = torch.bfloat16
+    # The max query output length: int
+    max_qo_len: int | None = None
+    # Minimum KV length used by Gluon to choose a safe split count.
+    min_kv_seq_len: int = 1
+    # Exactly one DCP decode route is selected by the metadata builder.
+    dcp_route: _DCPDecodeRoute = _DCPDecodeRoute.PLAIN
+    # Set when this batch takes a per-row DCP verify kernel (segmented MLA or
+    # gfx942 Triton). ``dcp_route`` selects which kernel.
+    dcp_verify: AiterMLADCPVerifyMetadata | None = None
+    # cprr only: global per-request page indptr and this rank's position.
+    g_kv_indptr: torch.Tensor | None = None
+    cp_world_size: int = 1
+    cp_rank: int = 0
+    # Padded head count cprr runs at; 0 when this batch is not on cprr.
+    asm_decode_num_heads: int = 0
+    padded_num_heads: int = 0
+    # Must equal the split cap the reduce scratch was sized with, or the kernel
+    # writes past it and faults.
+    mla_num_kv_splits: int = 0
+    # Small-head decode uses Gluon (avoids padding to 16).
+    use_gluon_decode: bool = False
+    # Small-head non-DCP multi-token verify uses Gluon's native MTP entry.
+    use_gluon_verify: bool = False
+    # Nonzero when this batch takes the Triton verify kernel: its KV split cap.
+    triton_verify_num_kv_splits: int = 0
+    # Real KV lengths for varlen verify (``seq_lens`` holds padded ones).
+    triton_verify_real_seq_lens: torch.Tensor | None = None
+    # Every verify length the Triton kernel can see; warmed up on first use.
+    triton_verify_qlens: tuple[int, ...] = ()
+    # The FP8 asm kernel for this batch leaves V unscaled; scale by k_scale.
+    fp8_v_scale_fix: bool = False
+    # Whether persistent MLA metadata was computed
+    has_persistent_metadata: bool = False
+    varlen_q_rows: torch.Tensor | None = None
+    varlen_o_rows: torch.Tensor | None = None
+
+
+@dataclass(slots=True)
+class _VarlenVerifyRows:
+    """Persistent row maps between packed varlen verify tokens and the
+    fixed-width rows the decode kernels see."""
+
+    row_req: torch.Tensor
+    row_pos: torch.Tensor
+    row_ids: torch.Tensor
+    q_rows: torch.Tensor
+    o_rows: torch.Tensor
+
+
+@dataclass(slots=True)
+class AiterMLAFP8PrefillMetadata:
+    """FP8 ASM prefill persistent-scheduling (PS) plan of one step."""
+
+    qo_indptr: torch.Tensor
+    kv_indptr: torch.Tensor
+    kv_indices: torch.Tensor
+    work_indptr: torch.Tensor
+    work_info_set: torch.Tensor
+    reduce_indptr: torch.Tensor
+    reduce_final_map: torch.Tensor
+    reduce_partial_map: torch.Tensor
+    max_q_len: int
+    num_partial_tiles: int
+
+
+@dataclass(slots=True)
+class _FP8PrefillPSBuffers:
+    work_metadata: torch.Tensor
+    work_indptr: torch.Tensor
+    work_info: torch.Tensor
+    reduce_indptr: torch.Tensor
+    reduce_final_map: torch.Tensor
+    reduce_partial_map: torch.Tensor
+    # get_ps_metadata_v1 builds the plan on the host and writes its outputs with
+    # blocking hipMemcpy that is not ordered on the current stream. Writing the
+    # device buffers directly lets step N+1's build (async scheduling) overwrite a
+    # plan that step N's prefill kernels are still reading. Build into pinned host
+    # staging instead and copy on the current stream. Two staging slots, each
+    # reused only after its previous H2D copy has completed.
+    staging: list[tuple[torch.Tensor, ...]]
+    # One event per slot, recorded after that slot's H2D copy. synchronize()
+    # on an event that has not been recorded yet returns immediately.
+    staging_free: list[torch.cuda.Event]
+    slot: int = 0
+
+    @property
+    def device_outputs(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.work_indptr,
+            self.work_info,
+            self.reduce_indptr,
+            self.reduce_final_map,
+            self.reduce_partial_map,
+        )
+
+
+# Tile size used by the mla_prefill_ps_asm_fwd assembly kernel.
+_FP8_PREFILL_TILE_Q = 256
+
+
 class AiterMLABackend(MLACommonBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -746,6 +882,15 @@ class AiterMLABackend(MLACommonBackend):
         "fp8_e4m3",
         "fp8_e5m2",
     ]
+    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
+    # Served by passing the mask to the kernel; _build_decode turns away the
+    # shapes AITER has no non-causal kernel for.
+    supports_non_causal_multi_token_decode: ClassVar[bool] = True
+    # A non-causal draft needs no cross-shard causal window: the ordinary
+    # mask0 decode returns per-row LSE for the DCP merge.
+    supports_non_causal_multi_token_dcp: ClassVar[bool] = True
+
+    decode: AiterMLADecodeMetadata | None
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
@@ -849,132 +994,16 @@ class AiterMLABackend(MLACommonBackend):
     def get_impl_cls() -> type["AiterMLAImpl"]:
         return AiterMLAImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["AiterMLAMetadataBuilder"]:
-        return AiterMLAMetadataBuilder
+    def _query_len_support(self) -> QueryLenSupport:
+        return QueryLenSupport.VARLEN if self._varlen_verify else self.query_len_support
 
+    def _supports_dcp_with_varlen(self) -> bool:
+        return self._dcp_verify_configured
 
-@dataclass(slots=True)
-class AiterMLADCPVerifyMetadata:
-    """One paged-KV row per verify token for causal DCP verification.
-
-    Segmented MLA and the gfx942 Triton path both consume this view. Which
-    kernel runs is `AiterMLADecodeMetadata.dcp_route`.
-    """
-
-    # Local KV length of each verify row, already causally bounded.
-    row_lens: torch.Tensor
-    # Subpage IDs each row reads, shape [num_rows, max_local_pages].
-    block_table: torch.Tensor
-    # One query per row, so this is an arange.
-    qo_indptr: torch.Tensor
-    # Subpage size the block table is expressed in, and the segmented kernel's
-    # TILE_SIZE. Carried so the impl reinterprets the cache exactly the way the
-    # block table was built, instead of re-deriving it from the cache shape.
-    page_size: int
-    # Kernel-visible KV bound. Whenever full graphs are enabled this is the
-    # configuration's maximum for every batch, not just during capture, so the
-    # page table keeps one shape across replays.
-    max_kv_seq_len: int
-
-
-@dataclass
-class AiterMLADecodeMetadata(MLACommonDecodeMetadata):
-    # The indptr of the paged kv cache, shape: [batch_size + 1]
-    paged_kv_indptr: torch.Tensor | None = None
-    # The page indices of the paged kv cache
-    paged_kv_indices: torch.Tensor | None = None
-    # The number of entries in the last page of each request in
-    # the paged kv cache, shape: [batch_size]
-    paged_kv_last_page_len: torch.Tensor | None = None
-    # The query indptr, shape : [num_decode + 1]
-    qo_indptr: torch.Tensor | None = None
-    # The dtype of MLA out tensor
-    attn_out_dtype: torch.dtype = torch.bfloat16
-    # The max query output length: int
-    max_qo_len: int | None = None
-    # Minimum KV length used by Gluon to choose a safe split count.
-    min_kv_seq_len: int = 1
-    # Exactly one DCP decode route is selected by the metadata builder.
-    dcp_route: _DCPDecodeRoute = _DCPDecodeRoute.PLAIN
-    # Set when this batch takes a per-row DCP verify kernel (segmented MLA or
-    # gfx942 Triton). ``dcp_route`` selects which kernel.
-    dcp_verify: AiterMLADCPVerifyMetadata | None = None
-    # cprr only: global per-request page indptr and this rank's position.
-    g_kv_indptr: torch.Tensor | None = None
-    cp_world_size: int = 1
-    cp_rank: int = 0
-    # Padded head count cprr runs at; 0 when this batch is not on cprr.
-    asm_decode_num_heads: int = 0
-    padded_num_heads: int = 0
-    # Must equal the split cap the reduce scratch was sized with, or the kernel
-    # writes past it and faults.
-    mla_num_kv_splits: int = 0
-    # Small-head decode uses Gluon (avoids padding to 16).
-    use_gluon_decode: bool = False
-    # Small-head non-DCP multi-token verify uses Gluon's native MTP entry.
-    use_gluon_verify: bool = False
-    # Nonzero when this batch takes the Triton verify kernel: its KV split cap.
-    triton_verify_num_kv_splits: int = 0
-    # Real KV lengths for varlen verify (``seq_lens`` holds padded ones).
-    triton_verify_real_seq_lens: torch.Tensor | None = None
-    # Every verify length the Triton kernel can see; warmed up on first use.
-    triton_verify_qlens: tuple[int, ...] = ()
-    # The FP8 asm kernel for this batch leaves V unscaled; scale by k_scale.
-    fp8_v_scale_fix: bool = False
-    # Whether persistent MLA metadata was computed
-    has_persistent_metadata: bool = False
-    varlen_q_rows: torch.Tensor | None = None
-    varlen_o_rows: torch.Tensor | None = None
-
-
-@dataclass
-class AiterMLAMetadata(MLACommonMetadata[AiterMLADecodeMetadata]):
-    dcp_context_row_indices: list[torch.Tensor] | None = None
-    work_meta_data: torch.Tensor | None = None
-    work_indptr: torch.Tensor | None = None
-    work_info_set: torch.Tensor | None = None
-    reduce_indptr: torch.Tensor | None = None
-    reduce_final_map: torch.Tensor | None = None
-    reduce_partial_map: torch.Tensor | None = None
-
-    # FP8 ASM prefill persistent-scheduling (PS) metadata.  Populated by
-    # AiterMLAMetadataBuilder._build_fp8_prefill_ps_metadata when prefill
-    # tokens are present and FP8 MLA prefill is supported on the device.
-    # Left as None on hosts/configs that fall back to flash_attn_varlen_func.
-    fp8_prefill_qo_indptr: torch.Tensor | None = None
-    fp8_prefill_kv_indptr: torch.Tensor | None = None
-    fp8_prefill_kv_indices: torch.Tensor | None = None
-    fp8_prefill_work_indptr: torch.Tensor | None = None
-    fp8_prefill_work_info_set: torch.Tensor | None = None
-    fp8_prefill_reduce_indptr: torch.Tensor | None = None
-    fp8_prefill_reduce_final_map: torch.Tensor | None = None
-    fp8_prefill_reduce_partial_map: torch.Tensor | None = None
-    fp8_prefill_max_q_len: int | None = None
-    fp8_prefill_num_partial_tiles: int | None = None
-
-    # Per-token flat KV indices for each chunked-context chunk
-    context_chunk_kv_indices: list[torch.Tensor] | None = None
-
-
-# Tile size used by the mla_prefill_ps_asm_fwd assembly kernel.
-_FP8_PREFILL_TILE_Q = 256
-
-
-class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
-    # TODO(luka, lucas): audit this as part of:
-    #  https://github.com/vllm-project/vllm/issues/22945
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
-    # Served by passing the mask to the kernel; _build_decode turns away the
-    # shapes AITER has no non-causal kernel for.
-    supports_non_causal_multi_token_decode: ClassVar[bool] = True
-    # Set from the common metadata every build; a batch is causal unless the
-    # drafter says otherwise.
-    _decode_causal: bool = True
-    # A non-causal draft needs no cross-shard causal window: the ordinary
-    # mask0 decode returns per-row LSE for the DCP merge.
-    supports_non_causal_multi_token_dcp: ClassVar[bool] = True
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # TODO(luka, lucas): audit this as part of:
+        #  https://github.com/vllm-project/vllm/issues/22945
+        return AttentionCGSupport.UNIFORM_BATCH
 
     @staticmethod
     def _uniform_padded_mtp_qo_len(
@@ -1033,20 +1062,8 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
     def _varlen_right_align(self) -> bool:
         return self.dcp_world_size > 1
 
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls: type["AiterMLAMetadataBuilder"],
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> int | None:
-        if not _adaptive_varlen_verify_enabled(vllm_config):
-            return None
-        if (
-            cls.get_cudagraph_support(vllm_config, kv_cache_spec)
-            != AttentionCGSupport.UNIFORM_BATCH
-        ):
-            return None
-        return max_decode_query_len(vllm_config)
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        return max_decode_query_len(self.vllm_config) if self._varlen_verify else None
 
     def __init__(
         self,
@@ -1054,7 +1071,8 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
-    ):
+        block_table_width: int | None = None,
+    ) -> None:
         parallel_config = vllm_config.parallel_config
         supports_segmented_dcp_verify = _segmented_dcp_verify_supported(
             parallel_config.decode_context_parallel_size,
@@ -1069,43 +1087,43 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             parallel_config.cp_kv_cache_interleave_size,
             multi_token_decode=vllm_config.speculative_config is not None,
         )
-        super().__init__(
-            kv_cache_spec,
-            layer_names,
-            vllm_config,
-            device,
-            AiterMLAMetadata,
-            supports_dcp_with_varlen=(
-                supports_segmented_dcp_verify
-                or asm_dcp_verify_config
-                or supports_triton_dcp_verify
-            ),
+        # Read by the common __init__ through _query_len_support and
+        # _supports_dcp_with_varlen.
+        self._varlen_verify: Final = _adaptive_varlen_verify_enabled(vllm_config)
+        self._dcp_verify_configured: Final = (
+            supports_segmented_dcp_verify
+            or asm_dcp_verify_config
+            or supports_triton_dcp_verify
         )
-        self._asm_dcp_verify = False
-        self._asm_dcp_verify_heads = 0
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # The head-count half of the route decision needs self.num_heads, so only
         # the config half is known before super().__init__().
-        if asm_dcp_verify_config:
-            self._asm_dcp_verify_heads = _asm_dcp_verify_heads(
-                self.num_heads * self.dcp_world_size
+        asm_dcp_verify_heads = (
+            _asm_dcp_verify_heads(self.num_heads * self.dcp_world_size)
+            if asm_dcp_verify_config
+            else 0
+        )
+        if (
+            asm_dcp_verify_config
+            and not asm_dcp_verify_heads
+            and not supports_segmented_dcp_verify
+        ):
+            raise ValueError(
+                "ROCM_AITER_MLA DCP multi-token verify has no kernel for "
+                f"{self.num_heads * self.dcp_world_size} DCP-gathered heads: "
+                "the round-robin asm decode only has native counts "
+                f"{_NATIVE_CPRR_HEADS}, and this AITER build lacks segmented "
+                "MLA decode."
             )
-            if self._asm_dcp_verify_heads:
-                self._asm_dcp_verify = True
-            elif not supports_segmented_dcp_verify:
-                raise ValueError(
-                    "ROCM_AITER_MLA DCP multi-token verify has no kernel for "
-                    f"{self.num_heads * self.dcp_world_size} DCP-gathered heads: "
-                    "the round-robin asm decode only has native counts "
-                    f"{_NATIVE_CPRR_HEADS}, and this AITER build lacks segmented "
-                    "MLA decode."
-                )
+        self._asm_dcp_verify_heads: Final = asm_dcp_verify_heads
+        self._asm_dcp_verify: Final = asm_dcp_verify_heads > 0
         # The group's cache dtype can differ from cache_config.cache_dtype
         # (a speculative kv_cache_dtype override, kv_cache_dtype_skip_layers).
         # Use the group's original format: decode normalizes E5M2 to "fp8".
         kv_cache_dtype = getattr(kv_cache_spec, "cache_dtype_str", None)
         if kv_cache_dtype is None:
             kv_cache_dtype = vllm_config.cache_config.cache_dtype
-        self._supports_segmented_dcp_verify = (
+        self._supports_segmented_dcp_verify: Final = (
             supports_segmented_dcp_verify
             and _segmented_mla_fits_lds(
                 self.num_heads * self.dcp_world_size,
@@ -1113,18 +1131,18 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                 is_quantized_kv_cache(kv_cache_dtype),
             )
         )
-        self._use_triton_dcp_verify = (
+        self._use_triton_dcp_verify: Final = (
             supports_triton_dcp_verify and not self._supports_segmented_dcp_verify
         )
-        self._mla_max_split_per_batch = 0
-        if self._asm_dcp_verify:
-            # Cap on KV splits per batch; at low batch the KV axis is the only
-            # parallelism. Buffer sizing and every runtime call must see this value.
-            self._mla_max_split_per_batch = torch.cuda.get_device_properties(
-                device
-            ).multi_processor_count
+        # Cap on KV splits per batch; at low batch the KV axis is the only
+        # parallelism. Buffer sizing and every runtime call must see this value.
+        self._mla_max_split_per_batch: Final = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if self._asm_dcp_verify
+            else 0
+        )
 
-        self._supports_fused_dcp_prefill = _supports_fused_dcp_prefill_config(
+        self._supports_fused_dcp_prefill: Final = _supports_fused_dcp_prefill_config(
             kv_cache_dtype,
             self.q_data_type,
             self.mla_dims.kv_lora_rank,
@@ -1133,48 +1151,51 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             self.mla_dims.v_head_dim,
         )
 
-        self.compilation_config = vllm_config.compilation_config
-        self.decode_attn_out_dtype = vllm_config.model_config.dtype
+        self.compilation_config: Final = vllm_config.compilation_config
+        self.decode_attn_out_dtype: Final = vllm_config.model_config.dtype
+        full_cudagraphs = self.compilation_config.cudagraph_mode.has_full_cudagraphs()
 
         # Needed to place a verify row's causal window on this rank's KV shard.
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.dcp_rank: Final = (
+            get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        )
 
-        # reorder_batch_threshold is the largest query length decode can be
-        # handed, and already accounts for the drafting scheme. A method-name
+        # decode_threshold is the largest query length decode can be handed,
+        # and already accounts for the drafting scheme. A method-name
         # whitelist sizes unlisted drafters for qlen=1, which closes the
         # persistent gate below and makes aiter raise a KeyError mid-run.
-        self._mtp_decode_qlen = self.reorder_batch_threshold or 1
+        self._mtp_decode_qlen: Final = self.decode_threshold or 1
 
-        self._varlen_decode_qlen = 0
-        if _adaptive_varlen_verify_enabled(vllm_config):
+        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        if self._varlen_verify:
             assert self._mtp_decode_qlen == max_decode_query_len(vllm_config), (
                 self._mtp_decode_qlen,
                 max_decode_query_len(vllm_config),
             )
-            self._varlen_decode_qlen = self._mtp_decode_qlen
-            self.query_len_support = QueryLenSupport.VARLEN  # type: ignore[misc]
-            max_rows = vllm_config.scheduler_config.max_num_seqs * (
-                self._varlen_decode_qlen
+        self._varlen_decode_qlen: Final = (
+            self._mtp_decode_qlen if self._varlen_verify else 0
+        )
+        self._varlen_rows: Final = (
+            self._alloc_varlen_rows(
+                max_num_reqs * self._varlen_decode_qlen,
+                self._varlen_decode_qlen,
+                device,
             )
-            row_ids = torch.arange(max_rows, dtype=torch.int64, device=device)
-            self._varlen_row_req = row_ids // self._varlen_decode_qlen
-            self._varlen_row_pos = row_ids % self._varlen_decode_qlen
-            self._varlen_row_ids = row_ids
-            self._varlen_q_rows = torch.zeros_like(row_ids)
-            self._varlen_o_rows = torch.zeros(
-                max_rows + 1, dtype=torch.int64, device=device
-            )
+            if self._varlen_verify
+            else None
+        )
 
         # Store the kernel block size from the spec. When kernel_block_size=1
         # (no spec-dec), behavior is identical to the original. When > 1
         # (e.g. 16 with Eagle3), we expand block-level indices into per-token
         # flat indices since the aiter kernel always uses page_size=1 internally.
-        self.kernel_block_size = kv_cache_spec.block_size
-        self._flat_index_layer = layer_names[0]
+        self.kernel_block_size: Final = kv_cache_spec.block_size
+        self._flat_index_layer: Final = layer_names[0]
+        # Cached on first use: the KV cache is bound after construction.
         self._flat_index_steps: tuple[int, int] | None = None
         # Generic Triton indexes physical KV blocks; segmented MLA indexes
         # TILE subpages of them.
-        self._dcp_verify_page_size = (
+        self._dcp_verify_page_size: Final = (
             kv_cache_spec.block_size
             if self._use_triton_dcp_verify
             else _segmented_mla_page_size(kv_cache_spec.block_size)
@@ -1192,12 +1213,9 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # so max_num_pages_per_req = max_model_len regardless of
         # kernel_block_size.
         max_num_pages_per_req = vllm_config.model_config.max_model_len
-        max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         max_num_pages = max_num_reqs * max_num_pages_per_req
         speculative_config = vllm_config.speculative_config
-        if _adaptive_varlen_verify_enabled(vllm_config) and not (
-            self._varlen_right_align
-        ):
+        if self._varlen_verify and not self._varlen_right_align:
             assert speculative_config is not None
             max_num_pages += max_num_reqs * (
                 speculative_config.num_speculative_tokens or 0
@@ -1211,31 +1229,31 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # paged_kv_last_page_len is always 1s (the aiter kernel always sees
         # page_size=1 after .view(-1,1,1,H) flattening), so we create it
         # once and reuse slices in both eager and cudagraph modes.
-        self.paged_kv_last_page_len = torch.ones(
+        self.paged_kv_last_page_len: Final = torch.ones(
             max_num_reqs, dtype=torch.int32, device=device
         )
 
         # Persistent buffer for paged_kv_indices to avoid blocking boolean mask
         # indexing (block_table_tensor[mask]) which has data-dependent output size.
-        self.paged_kv_indices = torch.zeros(
+        self.paged_kv_indices: Final = torch.zeros(
             max_num_pages, dtype=torch.int32, device=device
         )
 
         from aiter import dtypes, get_mla_metadata_info_v1
 
         # Decode kernels consume the DCP-gathered query heads.
-        self._decode_num_heads = self.num_heads * self.dcp_world_size
+        self._decode_num_heads: Final = self.num_heads * self.dcp_world_size
         # Keep metadata sizing consistent with the padded tensor shape passed
         # to mla_decode_fwd, including native 24-head AITER builds.
-        self._num_attention_heads = AiterMLAHelper.get_actual_mla_num_heads(
-            self._decode_num_heads
-        )
         # the cprr kernel exists only at the native head
         # counts, so run (and size the persistent schedule) at the padded count.
         # 96 is 16-aligned, so get_actual_mla_num_heads leaves it alone and the
         # pad has to be applied here explicitly.
-        if self._asm_dcp_verify:
-            self._num_attention_heads = self._asm_dcp_verify_heads
+        self._num_attention_heads: Final = (
+            self._asm_dcp_verify_heads
+            if self._asm_dcp_verify
+            else AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads)
+        )
         kv_cache_dtype_str = kv_cache_dtype
         if kv_cache_dtype_str in DS_MLA_STATE_CONTENT_BYTES:
             # A dense MLA draft of a DSA target keeps its own fp8 cache.
@@ -1251,17 +1269,17 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             }[kv_cache_spec.dtype]
         # _build_decode needs the cache dtype to pick the decode kernel; keep
         # the normalized string instead of dropping it at the end of __init__.
-        self._kv_cache_dtype_str = kv_cache_dtype_str
+        self._kv_cache_dtype_str: Final = kv_cache_dtype_str
         # Sized per layer, matching the flat KV tensor the kernel is handed.
         num_gpu_blocks = vllm_config.cache_config.num_gpu_blocks
-        self._kv_cache_bytes = (
+        self._kv_cache_bytes: Final = (
             None
             if num_gpu_blocks is None
             else num_gpu_blocks * kv_cache_spec.page_size_bytes
         )
         from vllm.platforms.rocm import on_gfx950
 
-        self._supports_fused_gather = (
+        self._supports_fused_gather: Final = (
             self._kv_cache_dtype_str != "fp8_ds_mla" and on_gfx950()
         )
         # MLAAttention quantizes decode Q to FP8 before calling this backend
@@ -1271,16 +1289,18 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         )
         # Persist for get_mla_metadata_v1 (decode build): omitting these causes
         # wrong split/reduce metadata for the gfx950 fp8 nhead=32 fold path.
-        self._mla_q_dtype = q_dtype
-        self._mla_kv_dtype = kv_dtype
-        self._padded_decode_num_heads = AiterMLAHelper.resolve_padded_mla_num_heads(
-            self._decode_num_heads,
-            self._mtp_decode_qlen,
-            dcp=self.dcp_world_size > 1,
-            non_causal=self.non_causal_multi_token_decode,
-            q_dtype=cast(torch.dtype, q_dtype),
-            kv_dtype=kv_dtype,
-            v_head_dim=self.mla_dims.kv_lora_rank,
+        self._mla_q_dtype: Final = q_dtype
+        self._mla_kv_dtype: Final = kv_dtype
+        self._padded_decode_num_heads: Final = (
+            AiterMLAHelper.resolve_padded_mla_num_heads(
+                self._decode_num_heads,
+                self._mtp_decode_qlen,
+                dcp=self.dcp_world_size > 1,
+                non_causal=self.non_causal_multi_token_decode,
+                q_dtype=cast(torch.dtype, q_dtype),
+                kv_dtype=kv_dtype,
+                v_head_dim=self.mla_dims.kv_lora_rank,
+            )
         )
         metadata_num_heads = {self._num_attention_heads, self._padded_decode_num_heads}
         # The metadata is built for every qlen up to _mtp_decode_qlen, and
@@ -1313,22 +1333,22 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             for num_heads in sorted(metadata_num_heads)
             for qlen in range(1, self._mtp_decode_qlen + 1)
         )
-        self._mla_work_meta_data = torch.empty(
+        self._mla_work_meta_data: Final = torch.empty(
             work_meta_data_size, dtype=work_meta_data_type, device=device
         )
-        self._mla_work_indptr = torch.empty(
+        self._mla_work_indptr: Final = torch.empty(
             work_indptr_size, dtype=work_indptr_type, device=device
         )
-        self._mla_work_info_set = torch.empty(
+        self._mla_work_info_set: Final = torch.empty(
             work_info_set_size, dtype=work_info_set_type, device=device
         )
-        self._mla_reduce_indptr = torch.empty(
+        self._mla_reduce_indptr: Final = torch.empty(
             reduce_indptr_size, dtype=reduce_indptr_type, device=device
         )
-        self._mla_reduce_final_map = torch.empty(
+        self._mla_reduce_final_map: Final = torch.empty(
             reduce_final_map_size, dtype=reduce_final_map_type, device=device
         )
-        self._mla_reduce_partial_map = torch.empty(
+        self._mla_reduce_partial_map: Final = torch.empty(
             reduce_partial_map_size,
             dtype=reduce_partial_map_type,
             device=device,
@@ -1340,77 +1360,82 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # are replicate-padded up to one in _mla_fp8_prefill_attn.
         # A FlyDSL FP8 prefill backend supersedes the assembly kernel, so the
         # PS workspace buffers below are not allocated either.
-        self._fp8_prefill_enabled = _fp8_mla_prefill_supported() and (
+        fp8_prefill_enabled = _fp8_mla_prefill_supported() and (
             kv_cache_dtype_str == "fp8"
             and vllm_config.model_config.dtype == torch.bfloat16
             and AiterMLAHelper.is_valid_fp8_prefill_num_heads(self.num_heads)
             and not _asm_fp8_prefill_superseded(self._prefill_backend)
         )
-        if self._fp8_prefill_enabled:
-            max_prefill_qlen = min(
-                vllm_config.model_config.max_model_len,
-                vllm_config.scheduler_config.max_num_batched_tokens,
-            )
+        self._fp8_ps_buffers: Final = (
             self._init_fp8_prefill_ps_buffers(
                 max_num_reqs,
-                max_prefill_qlen,
+                min(
+                    vllm_config.model_config.max_model_len,
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                ),
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 vllm_config.model_config.dtype,
                 device,
             )
+            if fp8_prefill_enabled
+            else None
+        )
 
         # Full cudagraphs need a stable address for the cprr global page indptr.
         # Zero-initialized; element 0 is the indptr base and is never rewritten.
-        self._g_kv_indptr_buf: torch.Tensor | None = None
-        if self._asm_dcp_verify:
-            self._g_kv_indptr_buf = torch.zeros(
-                max_num_reqs + 1, dtype=torch.int32, device=device
-            )
+        self._g_kv_indptr_buf: Final = (
+            torch.zeros(max_num_reqs + 1, dtype=torch.int32, device=device)
+            if self._asm_dcp_verify
+            else None
+        )
+
+        # Full graphs read the kernel lengths and both indptrs from persistent
+        # buffers, which require a stable address after uniform-MTP padding.
+        self.paged_kv_indptr: Final = (
+            torch.zeros(max_num_reqs + 1, dtype=torch.int32, device=device)
+            if full_cudagraphs
+            else None
+        )
+        self.qo_indptr: Final = (
+            torch.zeros(max_num_reqs + 1, dtype=torch.int32, device=device)
+            if full_cudagraphs
+            else None
+        )
+        self._graph_seq_lens: Final = (
+            torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+            if full_cudagraphs
+            else None
+        )
+        self._decode_indptr_block: Final = next_power_of_2(max_num_reqs + 1)
 
         # Persistent buffers for segmented DCP verification. Captured graphs
         # require stable addresses while row lengths vary between replays.
-        self._dcp_verify_buffers: AiterMLADCPVerifyMetadata | None = None
-        self._graph_seq_lens: torch.Tensor | None = None
-        if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
-            self.paged_kv_indptr = torch.zeros(
-                max_num_reqs + 1, dtype=torch.int32, device=device
-            )
-
-            self.qo_indptr = torch.zeros(
-                max_num_reqs + 1, dtype=torch.int32, device=device
-            )
-
-            # Full graphs require a stable address after uniform-MTP padding.
-            self._graph_seq_lens = torch.zeros(
-                max_num_reqs, dtype=torch.int32, device=device
-            )
-            self._decode_indptr_block = triton.next_power_of_2(max_num_reqs + 1)
-
-            if (
-                self._supports_segmented_dcp_verify or self._use_triton_dcp_verify
-            ) and self._mtp_decode_qlen > 1:
-                # Allocate even when CPRR is the preferred route: a later
-                # replay can fall below _MIN_CPRR_QLEN and needs these
-                # addresses. Full graphs need the row bound to be constant.
-                max_verify_rows = max_num_reqs * self._mtp_decode_qlen
-                max_local_pages = cdiv(
-                    dcp_local_max_seq_len, self._dcp_verify_page_size
-                )
-                self._dcp_verify_buffers = AiterMLADCPVerifyMetadata(
-                    row_lens=torch.zeros(
-                        max_verify_rows, dtype=torch.int32, device=device
+        # Allocate even when CPRR is the preferred route: a later replay can
+        # fall below _MIN_CPRR_QLEN and needs these addresses. Full graphs need
+        # the row bound to be constant.
+        max_verify_rows = max_num_reqs * self._mtp_decode_qlen
+        self._dcp_verify_buffers: Final = (
+            AiterMLADCPVerifyMetadata(
+                row_lens=torch.zeros(max_verify_rows, dtype=torch.int32, device=device),
+                block_table=torch.zeros(
+                    (
+                        max_verify_rows,
+                        cdiv(dcp_local_max_seq_len, self._dcp_verify_page_size),
                     ),
-                    block_table=torch.zeros(
-                        (max_verify_rows, max_local_pages),
-                        dtype=torch.int32,
-                        device=device,
-                    ),
-                    qo_indptr=torch.arange(
-                        max_verify_rows + 1, dtype=torch.int32, device=device
-                    ),
-                    page_size=self._dcp_verify_page_size,
-                    max_kv_seq_len=dcp_local_max_seq_len,
-                )
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                qo_indptr=torch.arange(
+                    max_verify_rows + 1, dtype=torch.int32, device=device
+                ),
+                page_size=self._dcp_verify_page_size,
+                max_kv_seq_len=dcp_local_max_seq_len,
+            )
+            if full_cudagraphs
+            and (self._supports_segmented_dcp_verify or self._use_triton_dcp_verify)
+            and self._mtp_decode_qlen > 1
+            else None
+        )
         # gfx942 DCP verify launches the generic split-KV kernel, which draws
         # its partials from the shared workspace. Reserve it before warmup
         # locks the pool.
@@ -1424,14 +1449,8 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             )
 
         # FP8 verify lengths whose asm kernel leaves V unscaled.
-        self._fp8_v_scale_fix_qlens: frozenset[int] = frozenset()
-        if (
-            is_quantized_kv_cache(self._kv_cache_dtype_str)
-            and self.dcp_world_size == 1
-            and self._mtp_decode_qlen > 1
-        ):
-            heads = AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads)
-            self._fp8_v_scale_fix_qlens = frozenset(
+        self._fp8_v_scale_fix_qlens: Final[frozenset[int]] = (
+            frozenset(
                 qlen
                 for qlen in range(
                     2,
@@ -1439,28 +1458,40 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                     + 1,
                 )
                 if _aiter_fp8_mla_decode_drops_v_scale(
-                    heads, qlen, self._kv_cache_dtype_str == "fp8"
+                    AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads),
+                    qlen,
+                    self._kv_cache_dtype_str == "fp8",
                 )
             )
+            if (
+                is_quantized_kv_cache(self._kv_cache_dtype_str)
+                and self.dcp_world_size == 1
+                and self._mtp_decode_qlen > 1
+            )
+            else frozenset()
+        )
 
         # Verify past qlen 4 with no correct asm kernel takes the Triton one.
-        self._use_triton_verify = _asm_causal_verify_unsupported(
+        self._use_triton_verify: Final = _asm_causal_verify_unsupported(
             self._decode_num_heads,
             self._mtp_decode_qlen,
             self._kv_cache_dtype_str,
             self.dcp_world_size,
         )
         # Split cap bound; must be static for full CUDA graphs.
-        self._triton_verify_max_seq_len = vllm_config.model_config.max_model_len
-        self._sm_count = current_platform.num_compute_units()
-        self._triton_verify_qlens: tuple[int, ...] = ()
-        if self._use_triton_verify:
-            self._triton_verify_qlens = tuple(
+        self._triton_verify_max_seq_len: Final = vllm_config.model_config.max_model_len
+        self._sm_count: Final = current_platform.num_compute_units()
+        self._triton_verify_qlens: Final[tuple[int, ...]] = (
+            tuple(
                 range(
                     AiterMLAHelper._ASM_PADDED_MAX_PS_QLEN + 1,
                     self._mtp_decode_qlen + 1,
                 )
             )
+            if self._use_triton_verify
+            else ()
+        )
+        if self._use_triton_verify:
             logger.info_once(
                 "ROCM_AITER_MLA: causal verify past %d tokens uses the Triton "
                 "verify kernel; the AITER asm decode has no correct kernel "
@@ -1476,6 +1507,19 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                 self._sm_count,
             )
 
+    @staticmethod
+    def _alloc_varlen_rows(
+        max_rows: int, width: int, device: torch.device
+    ) -> _VarlenVerifyRows:
+        row_ids = torch.arange(max_rows, dtype=torch.int64, device=device)
+        return _VarlenVerifyRows(
+            row_req=row_ids // width,
+            row_pos=row_ids % width,
+            row_ids=row_ids,
+            q_rows=torch.zeros_like(row_ids),
+            o_rows=torch.zeros(max_rows + 1, dtype=torch.int64, device=device),
+        )
+
     def _init_fp8_prefill_ps_buffers(
         self,
         max_num_reqs: int,
@@ -1483,12 +1527,12 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         max_num_batched_tokens: int,
         attn_out_dtype: torch.dtype,
         device: torch.device,
-    ) -> None:
+    ) -> _FP8PrefillPSBuffers:
         """Pre-allocate persistent buffers for FP8 MLA prefill PS metadata.
 
         Uses `get_ps_metadata_info_v1` with max values so the buffers are
         large enough for any batch.  `get_ps_metadata_v1` fills them
-        per-batch in `build()`.  The FP8 prefill forward path also uses the
+        per-batch in `prepare()`.  The FP8 prefill forward path also uses the
         global workspace manager for per-call scratch, so reserve its maximum
         shape here before the workspace manager is locked after warmup.
 
@@ -1548,51 +1592,32 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             qlen_granularity=qlen_granularity,
         )
 
-        self.fp8_ps_work_metadata = torch.empty(
+        work_metadata = torch.empty(
             work_metadata_size, dtype=work_metadata_dtype, device=device
         )
-        self.fp8_ps_work_indptr = torch.empty(
-            work_indptr_size, dtype=work_indptr_dtype, device=device
+        work_outputs = (
+            torch.empty(work_indptr_size, dtype=work_indptr_dtype, device=device),
+            torch.empty(*work_info_size, dtype=work_info_dtype, device=device),
+            torch.empty(reduce_indptr_size, dtype=reduce_indptr_dtype, device=device),
+            torch.empty(
+                *reduce_final_map_size, dtype=reduce_final_map_dtype, device=device
+            ),
+            torch.empty(
+                reduce_partial_map_size, dtype=reduce_partial_map_dtype, device=device
+            ),
         )
-        self.fp8_ps_work_info = torch.empty(
-            *work_info_size, dtype=work_info_dtype, device=device
+        buffers = _FP8PrefillPSBuffers(
+            work_metadata,
+            *work_outputs,
+            staging=[
+                tuple(
+                    torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+                    for t in work_outputs
+                )
+                for _ in range(2)
+            ],
+            staging_free=[torch.cuda.Event(), torch.cuda.Event()],
         )
-        self.fp8_ps_reduce_indptr = torch.empty(
-            reduce_indptr_size, dtype=reduce_indptr_dtype, device=device
-        )
-        self.fp8_ps_reduce_final_map = torch.empty(
-            *reduce_final_map_size, dtype=reduce_final_map_dtype, device=device
-        )
-        self.fp8_ps_reduce_partial_map = torch.empty(
-            reduce_partial_map_size,
-            dtype=reduce_partial_map_dtype,
-            device=device,
-        )
-
-        # get_ps_metadata_v1 builds the plan on the host and writes its outputs with
-        # blocking hipMemcpy that is not ordered on the current stream. Writing the
-        # device buffers directly lets step N+1's build (async scheduling) overwrite a
-        # plan that step N's prefill kernels are still reading. Build into pinned host
-        # staging instead and copy on the current stream. Two staging slots, each
-        # reused only after its previous H2D copy has completed.
-        self._fp8_ps_device_outputs = (
-            self.fp8_ps_work_indptr,
-            self.fp8_ps_work_info,
-            self.fp8_ps_reduce_indptr,
-            self.fp8_ps_reduce_final_map,
-            self.fp8_ps_reduce_partial_map,
-        )
-        self._fp8_ps_staging = [
-            tuple(
-                torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
-                for t in self._fp8_ps_device_outputs
-            )
-            for _ in range(2)
-        ]
-        # One event per slot, recorded after that slot's H2D copy. synchronize()
-        # on an event that has not been recorded yet returns immediately.
-        self._fp8_ps_staging_free = [torch.cuda.Event(), torch.cuda.Event()]
-        self._fp8_ps_slot = 0
 
         from vllm.platforms import current_platform
         from vllm.v1.worker.workspace import current_workspace_manager
@@ -1633,32 +1658,31 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             max_prefill_qlen,
             num_head_k,
         )
+        return buffers
 
     def _build_fp8_prefill_ps_metadata(
         self,
-        metadata: AiterMLAMetadata,
+        prefill: MLACommonPrefillMetadata,
         common_attn_metadata: CommonAttentionMetadata,
-    ) -> None:
-        """Build per-batch FP8 MLA prefill PS metadata and attach to *metadata*.
+    ) -> AiterMLAFP8PrefillMetadata:
+        """Build this step's FP8 MLA prefill PS plan.
 
-        Called from `build()` when prefill tokens are present and
+        Called from `prepare()` when prefill tokens are present and
         FP8 MLA prefill is enabled (auto-detected via
         `_fp8_mla_prefill_supported()`).
         """
         from aiter import get_ps_metadata_v1
 
-        prefill = metadata.prefill
-        # Caller (build()) only invokes this when prefill tokens exist, so
-        # metadata.prefill is guaranteed non-None.  Assert to narrow for mypy.
-        assert prefill is not None
+        buffers = self._fp8_ps_buffers
+        assert buffers is not None
         qo_indptr = prefill.query_start_loc
         kv_indptr = qo_indptr  # new tokens: KV length == Q length
 
         # Reuse the existing CPU view of query_start_loc instead of forcing a
         # device->host copy.  Prefill batches sit at the tail of the request
         # list, so we slice from num_decodes onwards and rebase to zero, the
-        # same transform the parent build applies on device tensors.
-        num_decodes = metadata.num_decodes
+        # same transform the parent prepare applies on device tensors.
+        num_decodes = self.num_decodes
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
         qo_indptr_cpu = (qsl_cpu[num_decodes:] - qsl_cpu[num_decodes]).to(torch.int32)
         kv_indptr_cpu = qo_indptr_cpu.clone()
@@ -1689,9 +1713,9 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         kvlen_granularity = 128
         block_size = 1  # non-paged: each "page" is one token
 
-        slot = self._fp8_ps_slot
-        self._fp8_ps_slot ^= 1
-        staging_free = self._fp8_ps_staging_free[slot]
+        slot = buffers.slot
+        buffers.slot ^= 1
+        staging_free = buffers.staging_free[slot]
         with gpu_sync_allowed():
             staging_free.synchronize()
         (
@@ -1700,7 +1724,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             reduce_indptr_host,
             reduce_final_map_host,
             reduce_partial_map_host,
-        ) = self._fp8_ps_staging[slot]
+        ) = buffers.staging[slot]
 
         # work_metadata is not written by the host planner; it stays on device.
         get_ps_metadata_v1(
@@ -1709,7 +1733,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             seq_lens_cpu,
             gqa_ratio,
             num_head_k,
-            self.fp8_ps_work_metadata,
+            buffers.work_metadata,
             work_indptr_host,
             work_info_host,
             reduce_indptr_host,
@@ -1721,7 +1745,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             block_size=block_size,
             is_causal=True,
         )
-        for dst, src in zip(self._fp8_ps_device_outputs, self._fp8_ps_staging[slot]):
+        for dst, src in zip(buffers.device_outputs, buffers.staging[slot]):
             dst.copy_(src, non_blocking=True)
         staging_free.record()
 
@@ -1734,17 +1758,18 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # final value of reduce_indptr, read from the host plan (no GPU sync).
         num_partial_tiles = int(reduce_indptr_host[-1])
 
-        # Attach PS metadata to the metadata object so forward_mha can read it.
-        metadata.fp8_prefill_qo_indptr = qo_indptr
-        metadata.fp8_prefill_kv_indptr = kv_indptr
-        metadata.fp8_prefill_kv_indices = kv_indices
-        metadata.fp8_prefill_work_indptr = self.fp8_ps_work_indptr
-        metadata.fp8_prefill_work_info_set = self.fp8_ps_work_info
-        metadata.fp8_prefill_reduce_indptr = self.fp8_ps_reduce_indptr
-        metadata.fp8_prefill_reduce_final_map = self.fp8_ps_reduce_final_map
-        metadata.fp8_prefill_reduce_partial_map = self.fp8_ps_reduce_partial_map
-        metadata.fp8_prefill_max_q_len = prefill.max_query_len
-        metadata.fp8_prefill_num_partial_tiles = num_partial_tiles
+        return AiterMLAFP8PrefillMetadata(
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            work_indptr=buffers.work_indptr,
+            work_info_set=buffers.work_info,
+            reduce_indptr=buffers.reduce_indptr,
+            reduce_final_map=buffers.reduce_final_map,
+            reduce_partial_map=buffers.reduce_partial_map,
+            max_q_len=prefill.max_query_len,
+            num_partial_tiles=num_partial_tiles,
+        )
 
     def _build_dcp_verify_row_view(
         self,
@@ -1923,14 +1948,15 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         )
         if fused_indptr:
             assert self._graph_seq_lens is not None
+            assert self.paged_kv_indptr is not None and self.qo_indptr is not None
             assert num_kernel_reqs <= self._graph_seq_lens.shape[0], (
                 f"{num_kernel_reqs} decode requests exceed the "
                 f"{self._graph_seq_lens.shape[0]}-request graph buffers"
             )
             # Unused (never dereferenced) unless VARLEN.
             varlen_rows = (
-                (self._varlen_q_rows, self._varlen_o_rows)
-                if varlen_decode
+                (self._varlen_rows.q_rows, self._varlen_rows.o_rows)
+                if self._varlen_rows is not None and varlen_decode
                 else (self.qo_indptr, self.qo_indptr)
             )
             _build_decode_indptr_kernel[(1,)](
@@ -1978,9 +2004,11 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         if varlen_decode and fused_indptr:
             # The fused build only runs without DCP, whose varlen rows are
             # always left-aligned.
-            assert varlen_left_align
-            varlen_q_rows = self._varlen_q_rows[: num_reqs * self._varlen_decode_qlen]
-            varlen_o_rows = self._varlen_o_rows
+            assert varlen_left_align and self._varlen_rows is not None
+            varlen_q_rows = self._varlen_rows.q_rows[
+                : num_reqs * self._varlen_decode_qlen
+            ]
+            varlen_o_rows = self._varlen_rows.o_rows
         elif varlen_decode:
             if varlen_left_align:
                 seq_lens_for_kernel = seq_lens_device + (max_qo_len - qo_lens_device)
@@ -2098,8 +2126,10 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             paged_kv_indices = self.paged_kv_indices
 
         if fused_indptr:
+            assert self.qo_indptr is not None
             qo_indptr = self.qo_indptr[: 1 + num_kernel_reqs]
         elif self.compilation_config.cudagraph_mode.has_full_cudagraphs():
+            assert self.paged_kv_indptr is not None and self.qo_indptr is not None
             self.paged_kv_indptr[: 1 + num_kernel_reqs].copy_(
                 paged_kv_indptr, non_blocking=True
             )
@@ -2352,79 +2382,600 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         qo_lens_device: torch.Tensor,
         num_reqs: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = self._varlen_rows
+        assert rows is not None
         width = self._varlen_decode_qlen
         num_rows = num_reqs * width
-        row_req = self._varlen_row_req[:num_rows]
-        row_pos = self._varlen_row_pos[:num_rows]
+        row_req = rows.row_req[:num_rows]
+        row_pos = rows.row_pos[:num_rows]
         row_qlen = qo_lens_device.to(torch.int64).index_select(0, row_req)
         row_start = query_start_loc_device.to(torch.int64).index_select(0, row_req)
         if self._varlen_right_align:
             row_pos = row_pos - (width - row_qlen)
         is_real = (row_pos >= 0) & (row_pos < row_qlen)
         packed_row = row_start + row_pos
-        q_rows = self._varlen_q_rows[:num_rows]
+        q_rows = rows.q_rows[:num_rows]
         q_rows.copy_(torch.where(is_real, packed_row, 0))
-        o_rows = self._varlen_o_rows
+        o_rows = rows.o_rows
         o_rows.zero_()
         dump_slot = o_rows.size(0) - 1
         o_rows.scatter_(
             0,
             torch.where(is_real, packed_row, dump_slot),
-            self._varlen_row_ids[:num_rows],
+            rows.row_ids[:num_rows],
         )
         return q_rows, o_rows
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> AiterMLAMetadata:
-        # The common MLA builder owns the causal flag but its _build_decode
-        # contract is shared with CUDA backends. Keep this ROCm-specific state
-        # on the per-ubatch Aiter builder instead of changing that shared API;
-        # super().build invokes _build_decode synchronously.
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        # Read by _build_decode, which the common prepare invokes.
         self._decode_causal = common_attn_metadata.causal
-        attn_metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build
-        )
-        prefill = attn_metadata.prefill
-        if (
-            prefill is not None
-            and prefill.chunked_context is not None
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        prefill = self.prefill
+        chunked = None if prefill is None else prefill.chunked_context
+        self.context_chunk_kv_indices = (
+            self._build_context_chunk_kv_indices(prefill)
+            if chunked is not None
             and self.dcp_world_size == 1
             and self._supports_fused_gather
-        ):
-            attn_metadata.context_chunk_kv_indices = (
-                self._build_context_chunk_kv_indices(prefill)
-            )
-        if (
-            prefill is not None
-            and prefill.chunked_context is not None
+            else None
+        )
+        self.dcp_context_row_indices = (
+            [
+                context_row_indices(chunk, prefill.block_table.device)
+                for chunk in chunked.chunks
+            ]
+            if prefill is not None
+            and chunked is not None
             and self.dcp_world_size > 1
             and self._supports_fused_dcp_prefill
+            else None
+        )
+        self.fp8_prefill = (
+            self._build_fp8_prefill_ps_metadata(prefill, common_attn_metadata)
+            if self._fp8_ps_buffers is not None
+            and prefill is not None
+            and chunked is None
+            else None
+        )
+
+    def _compute_prefill_context(
+        self,
+        impl: "MLACommonBaseImpl",
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+    ):
+        """Attend the cached prefix, gathering and expanding it in one kernel"""
+        assert isinstance(impl, AiterMLAImpl)
+        assert self.prefill is not None
+        prefill_metadata = self.prefill
+        kv_indices = self.context_chunk_kv_indices
+        if kv_indices is None or not impl._can_fuse_context_gather(
+            q, prefill_metadata, kv_c_and_k_pe_cache
         ):
-            attn_metadata.dcp_context_row_indices = [
-                context_row_indices(chunk, prefill.block_table.device)
-                for chunk in prefill.chunked_context.chunks
-            ]
+            return super()._compute_prefill_context(
+                impl, q, kv_c_and_k_pe_cache, k_scale
+            )
+
+        assert prefill_metadata.prefill_backend is not None
+        chunked_context = prefill_metadata.chunked_context
+        assert chunked_context is not None
+
+        output = None
+        output_lse = None
+        for chunk in chunked_context.chunks:
+            k, v = impl._gather_context_chunk(
+                chunk,
+                kv_c_and_k_pe_cache,
+                kv_indices[chunk.index],
+                k_scale,
+                q.dtype,
+            )
+
+            attn_output, attn_softmax_lse = (
+                prefill_metadata.prefill_backend.run_prefill_context_chunk(
+                    chunk=chunk,
+                    q=q[chunk.token_slice],
+                    k=k,
+                    v=v,
+                )
+            )
+
+            if output is None:
+                if (
+                    len(chunked_context.chunks) == 1
+                    and not chunked_context.empty_token_slices
+                ):
+                    return attn_output, attn_softmax_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked_context,
+                    attn_output,
+                    attn_softmax_lse,
+                    num_tokens=q.shape[0],
+                )
+            accumulate_mla_context_chunk(
+                chunk, attn_output, attn_softmax_lse, output, output_lse
+            )
+        return output, output_lse
+
+    def _context_parallel_compute_prefill_context(
+        self,
+        impl: "MLACommonBaseImpl",
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        dcp_world_size: int,
+        fused_mla_kv_concat_fn: Callable[
+            [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
+        ]
+        | None = None,
+    ):
+        assert self.prefill is not None
+        prefill = self.prefill
+        weight = getattr(impl.kv_b_proj, "weight", None)
+        eligible = (
+            _supports_fused_dcp_prefill_config(
+                impl.kv_cache_dtype,
+                prefill.q_data_type,
+                impl.kv_lora_rank,
+                impl.qk_nope_head_dim,
+                impl.qk_rope_head_dim,
+                impl.v_head_dim,
+            )
+            and q.dtype == torch.bfloat16
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (impl.num_heads * 256, 512)
+            and weight.is_contiguous()
+            and getattr(impl.kv_b_proj, "bias", None) is None
+            and getattr(impl.kv_b_proj, "weight_scale", None) is None
+            and kv_c_and_k_pe_cache.is_contiguous()
+            and self.dcp_context_row_indices is not None
+        )
+        if not eligible:
+            return super()._context_parallel_compute_prefill_context(
+                impl,
+                q,
+                kv_c_and_k_pe_cache,
+                k_scale,
+                dcp_world_size,
+                fused_mla_kv_concat_fn,
+            )
+        from vllm.platforms import current_platform
+
+        assert weight is not None
+        assert self.dcp_context_row_indices is not None
+        chunked = prefill.chunked_context
+        assert chunked is not None and chunked.dcp_manager is not None
+        assert prefill.prefill_backend is not None
+        assert len(chunked.chunks) == len(self.dcp_context_row_indices)
+        output = output_lse = None
+        for chunk, row_indices in zip(chunked.chunks, self.dcp_context_row_indices):
+            gathered = gather_compressed_context(
+                kv_c_and_k_pe_cache,
+                chunked.workspace,
+                prefill.block_table[chunk.request_slice],
+                chunk,
+                chunked.dcp_manager.kv_gather,
+                current_platform.fp8_dtype(),
+            )
+            k, v = expand_context(
+                gathered,
+                k_scale,
+                row_indices,
+                chunk.cu_seq_lens,
+                weight,
+                impl.num_heads,
+                impl.qk_nope_head_dim,
+                impl.qk_rope_head_dim,
+                impl.v_head_dim,
+            )
+            attn_output, attn_lse = prefill.prefill_backend.run_prefill_context_chunk(
+                chunk=chunk,
+                q=q[chunk.token_slice],
+                k=k,
+                v=v,
+            )
+            if output is None:
+                if len(chunked.chunks) == 1 and not chunked.empty_token_slices:
+                    return attn_output, attn_lse
+                output, output_lse = init_mla_context_partial(
+                    chunked,
+                    attn_output,
+                    attn_lse,
+                    num_tokens=q.shape[0],
+                )
+            accumulate_mla_context_chunk(
+                chunk, attn_output, attn_lse, output, output_lse
+            )
+        return output, output_lse
+
+    def forward_mha(
+        self,
+        layer: MLAAttention,
+        impl: "AiterMLAImpl",
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Dispatch prefill to the FP8 ASM kernel when available.
+
+        Falls back to the common dense prefill when FP8 MLA prefill is
+        disabled, the selected prefill backend supersedes it, the PS plan is
+        missing, or chunked context requires two-pass merge.
+        """
+        prefill_metadata = self.prefill
         if (
-            attn_metadata.decode is not None
-            and attn_metadata.decode.has_persistent_metadata
+            not impl._fp8_prefill_enabled
+            or prefill_metadata is None
+            or _asm_fp8_prefill_superseded(prefill_metadata.prefill_backend)
+            or self.fp8_prefill is None
+            or prefill_metadata.chunked_context is not None
         ):
-            attn_metadata.work_meta_data = self._mla_work_meta_data
-            attn_metadata.work_indptr = self._mla_work_indptr
-            attn_metadata.work_info_set = self._mla_work_info_set
-            attn_metadata.reduce_indptr = self._mla_reduce_indptr
-            attn_metadata.reduce_final_map = self._mla_reduce_final_map
-            attn_metadata.reduce_partial_map = self._mla_reduce_partial_map
-        if (
-            self._fp8_prefill_enabled
-            and attn_metadata.prefill is not None
-            and attn_metadata.prefill.chunked_context is None
-        ):
-            self._build_fp8_prefill_ps_metadata(attn_metadata, common_attn_metadata)
-        return attn_metadata
+            return super().forward_mha(
+                layer,
+                impl,
+                q,
+                kv_c_normed,
+                k_pe,
+                kv_c_and_k_pe_cache,
+                k_scale,
+                output,
+                output_scale,
+            )
+
+        assert output_scale is None, (
+            "fused FP8 output not supported by the AITER FP8 MLA prefill path"
+        )
+
+        kv_nope = impl.kv_b_proj(kv_c_normed)[0].view(
+            -1, impl.num_heads, impl.qk_nope_head_dim + impl.v_head_dim
+        )
+        k_nope, v = kv_nope.split([impl.qk_nope_head_dim, impl.v_head_dim], dim=-1)
+        if impl._fused_prefill_qkv:
+            from aiter.ops.triton.fusions.fused_mla_prefill_qkv_fp8 import (
+                fused_mla_prefill_qkv_fp8,
+            )
+
+            from vllm.platforms import current_platform
+
+            # The k_pe concat, the head padding and the FP8 cast in one launch.
+            q, k, v = fused_mla_prefill_qkv_fp8(
+                q,
+                k_nope,
+                v,
+                k_pe,
+                AiterMLAHelper.get_fp8_prefill_num_heads(impl.num_heads),
+                current_platform.fp8_dtype(),
+            )
+        else:
+            k = impl._concat_k_nope_k_pe(k_nope, k_pe)
+
+        impl._mla_fp8_prefill_attn(q, k, v, self.fp8_prefill, output)
+
+    def forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "AiterMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        decode = self.decode
+        if decode is None or decode.varlen_q_rows is None:
+            return self._forward_mqa(layer, impl, q, kv_c_and_k_pe_cache)
+        assert decode.varlen_o_rows is not None
+        q_rows = decode.varlen_q_rows
+        if isinstance(q, tuple):
+            num_tokens = q[0].shape[0]
+            q = (q[0].index_select(0, q_rows), q[1].index_select(0, q_rows))
+        else:
+            num_tokens = q.shape[0]
+            q = q.index_select(0, q_rows)
+        o, lse = self._forward_mqa(layer, impl, q, kv_c_and_k_pe_cache)
+        o_rows = decode.varlen_o_rows[:num_tokens]
+        assert lse is None or impl.dcp_world_size > 1
+        if lse is not None:
+            lse = lse.index_select(0, o_rows)
+        return o.index_select(0, o_rows), lse
+
+    def _forward_mqa(
+        self,
+        layer: MLAAttention,
+        impl: "AiterMLAImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert kv_c_and_k_pe_cache.numel() > 0
+        assert self.decode is not None
+
+        decode = self.decode
+        assert decode.max_qo_len is not None
+        if decode.use_gluon_decode:
+            assert decode.paged_kv_indptr is not None
+            assert decode.paged_kv_indices is not None
+            if type(q) is tuple:
+                q_nope, q_pe = q
+            else:
+                q_nope, q_pe = torch.split(
+                    q, [impl.kv_lora_rank, impl.qk_rope_head_dim], dim=-1
+                )
+            B, num_q_heads, _ = q_nope.shape
+            o = torch.empty(
+                B,
+                num_q_heads,
+                impl.kv_lora_rank,
+                dtype=decode.attn_out_dtype,
+                device=q_nope.device,
+            )
+            kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache)
+            mla_gluon = _get_mla_gluon()
+            mla_gluon(
+                q_nope=q_nope,
+                q_pe=q_pe,
+                kv_c=kv_buffer,
+                o=o,
+                page_table=decode.paged_kv_indices,
+                seq_info=decode.paged_kv_indptr,
+                sm_scale=impl.scale,
+                k_pe=None,
+                kv_pe_offset=impl.kv_lora_rank,
+                use_2d_view=False,
+                kv_scale=1.0,
+                min_kv_seq_len=decode.min_kv_seq_len,
+            )
+            return o, None
+
+        # 12-head (<16) multi-token verify (DSpark): the asm path has no
+        # gqa<16, qseqlen>1 kernel, so the block goes to the gluon kernel's 4-D
+        # MTP entry, which serves a whole (1 + num_spec) block in one launch.
+        # The block is causal -- the target is checking draft tokens, so
+        # position t must not see t+1 -- and the kernel bounds each query
+        # position's scores itself.
+        # Arch, mode and dtype gating all live in use_gluon_verify, which the
+        # builder evaluates and records on the metadata, so this branch acts on
+        # the same answer the builder used to decide whether the asm decode
+        # would run. DCP verify is routed to the segmented path below instead.
+        if decode.use_gluon_verify:
+            if type(q) is tuple:
+                q_nope, q_pe = q
+            else:
+                q_nope, q_pe = torch.split(
+                    q, [impl.kv_lora_rank, impl.qk_rope_head_dim], dim=-1
+                )
+            B, num_q_heads, _ = q_nope.shape
+            o = torch.empty(
+                B,
+                num_q_heads,
+                impl.kv_lora_rank,
+                dtype=decode.attn_out_dtype,
+                device=q_nope.device,
+            )
+            kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache)
+            assert self.causal, "AITER MLA small-head verify MTP is causal-only"
+            # Hand mla_gluon its 4-D MTP entry instead of an expanded
+            # per-verify-token paged-KV view. The flat query layout is already
+            # row-major (r * qlen + t), so unflatten is a free view. mla_gluon
+            # applies the per-position causal bound
+            # score_end = min(split_kv_end, seq_len - qlen + q_pos + 1)
+            # in-kernel, and seq_lens already spans the verify block, so that
+            # bound is context_r + q_pos + 1 -- the same window the expanded
+            # view supplied by truncating each row's page list.
+            qlen = int(decode.max_qo_len)
+            num_reqs = B // qlen
+            if num_reqs * qlen != B:
+                raise ValueError(
+                    f"verify block {B} rows is not a multiple of qlen {qlen}"
+                )
+            assert decode.paged_kv_indptr is not None
+            assert decode.paged_kv_indices is not None
+            mla_gluon = _get_mla_gluon()
+            mla_gluon(
+                q_nope=q_nope.unflatten(0, (num_reqs, qlen)),
+                q_pe=q_pe.unflatten(0, (num_reqs, qlen)),
+                kv_c=kv_buffer,
+                o=o.unflatten(0, (num_reqs, qlen)),
+                page_table=decode.paged_kv_indices,
+                seq_info=decode.paged_kv_indptr,
+                sm_scale=impl.scale,
+                k_pe=None,
+                kv_pe_offset=impl.kv_lora_rank,
+                use_2d_view=False,
+                kv_scale=1.0,
+                min_kv_seq_len=decode.min_kv_seq_len,
+            )
+            return o, None
+
+        if decode.triton_verify_num_kv_splits:
+            q_mla = torch.cat(q, dim=-1) if isinstance(q, tuple) else q
+            if (
+                is_quantized_kv_cache(impl.kv_cache_dtype)
+                and q_mla.dtype != torch.bfloat16
+            ):
+                q_mla = q_mla.to(torch.bfloat16) * layer._q_scale
+            return (
+                impl._forward_triton_verify(q_mla, decode, kv_c_and_k_pe_cache, layer),
+                None,
+            )
+
+        dcp_route = decode.dcp_route
+        if dcp_route is _DCPDecodeRoute.TRITON:
+            verify = decode.dcp_verify
+            assert verify is not None
+            q_mla = torch.cat(q, dim=-1) if isinstance(q, tuple) else q
+            if (
+                is_quantized_kv_cache(impl.kv_cache_dtype)
+                and q_mla.dtype != torch.bfloat16
+            ):
+                q_mla = q_mla.to(torch.bfloat16) * layer._q_scale
+            return impl._forward_triton_dcp_verify(
+                q_mla,
+                verify,
+                kv_c_and_k_pe_cache,
+                layer,
+                decode.attn_out_dtype,
+            )
+
+        if dcp_route is _DCPDecodeRoute.SEGMENTED:
+            verify = decode.dcp_verify
+            assert verify is not None
+            if type(q) is tuple:
+                q_nope, q_pe = q
+            else:
+                q_nope, q_pe = torch.split(
+                    q, [impl.kv_lora_rank, impl.qk_rope_head_dim], dim=-1
+                )
+            if (
+                is_quantized_kv_cache(impl.kv_cache_dtype)
+                and q_nope.dtype != torch.bfloat16
+            ):
+                q_nope = q_nope.to(torch.bfloat16) * layer._q_scale
+                q_pe = q_pe.to(torch.bfloat16) * layer._q_scale
+            return impl._forward_segmented_dcp_verify(
+                q_nope,
+                q_pe,
+                verify,
+                kv_c_and_k_pe_cache,
+                layer,
+                decode.attn_out_dtype,
+            )
+
+        if type(q) is tuple:
+            q = torch.cat(q, dim=-1)
+
+        assert isinstance(q, torch.Tensor)
+        assert decode.paged_kv_indptr is not None
+        assert decode.paged_kv_indices is not None
+        B = q.shape[0]
+
+        assert q.shape[1] in (
+            impl._decode_num_heads,
+            impl.decode_query_padded_num_heads(self),
+        ), (
+            "ROCM_AITER_MLA decode expected the DCP-gathered query head count "
+            f"{impl._decode_num_heads} or its padded count, got {q.shape[1]}"
+        )
+        # cprr has kernels only at native head counts, so pad q up (e.g. 96 ->
+        # 128). Heads are independent in MLA; the extras are sliced off below.
+        asm_dcp_heads = decode.asm_decode_num_heads
+        if asm_dcp_heads > impl._decode_num_heads:
+            mla_num_heads = asm_dcp_heads
+            mla_padded_q = AiterMLAHelper.get_mla_padded_q(
+                impl._decode_num_heads, q, target_heads=mla_num_heads
+            )
+        else:
+            mla_num_heads = (
+                decode.padded_num_heads
+                or AiterMLAHelper.get_actual_mla_num_heads(impl._decode_num_heads)
+            )
+            mla_padded_q = AiterMLAHelper.get_mla_padded_q(
+                impl._decode_num_heads, q, target_heads=mla_num_heads
+            )
+        o = torch.empty(
+            B,
+            mla_num_heads,
+            impl.kv_lora_rank,
+            dtype=self.decode.attn_out_dtype,
+            device=q.device,
+        )
+        if decode.max_qo_len > 1 and not decode.has_persistent_metadata:
+            # MTP verification can call the AITER MLA decode kernel with
+            # qlen > 1. If that path is running without persistent metadata,
+            # zero-fill so unwritten lanes cannot leak into logits.
+            o.zero_()
+
+        kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache).view(
+            -1, 1, 1, kv_c_and_k_pe_cache.shape[-1]
+        )
+
+        # Build kwargs for mla_decode_fwd. Pass persistent metadata only
+        # when it was successfully computed.
+        mla_kwargs = dict(
+            q_scale=layer._q_scale,
+            kv_scale=layer._k_scale,
+        )
+        if decode.has_persistent_metadata:
+            mla_kwargs.update(
+                work_meta_data=self._mla_work_meta_data,
+                work_indptr=self._mla_work_indptr,
+                work_info_set=self._mla_work_info_set,
+                reduce_indptr=self._mla_reduce_indptr,
+                reduce_final_map=self._mla_reduce_final_map,
+                reduce_partial_map=self._mla_reduce_partial_map,
+            )
+
+        lse = None
+        if impl.dcp_world_size > 1:
+            if dcp_route is _DCPDecodeRoute.CPRR:
+                # cprr only: global positions for the in-kernel causal window.
+                assert decode.g_kv_indptr is not None
+                mla_kwargs["g_kv_indptr"] = decode.g_kv_indptr
+                mla_kwargs["cp_world_size"] = decode.cp_world_size
+                mla_kwargs["cp_rank"] = decode.cp_rank
+                # Must match the schedule get_mla_metadata_v1 was built with.
+                assert decode.mla_num_kv_splits > 0
+                mla_kwargs["num_kv_splits"] = decode.mla_num_kv_splits
+                mla_kwargs["intra_batch_mode"] = False
+            # The vLLM custom-op wrapper exposes only the in-place output and
+            # drops aiter's final LSE, which the cross-shard merge needs, so go
+            # through aiter's native entry point on the DCP path.
+            _, lse = _get_aiter_mla_decode()(
+                mla_padded_q,
+                kv_buffer.view(-1, 1, 1, mla_padded_q.shape[-1]),
+                o,
+                decode.qo_indptr,
+                decode.paged_kv_indptr,
+                decode.paged_kv_indices,
+                decode.paged_kv_last_page_len,
+                decode.max_qo_len,
+                sm_scale=impl.scale,
+                return_lse=True,
+                causal=self.causal,
+                **mla_kwargs,
+            )
+            assert lse is not None, (
+                "aiter mla_decode_fwd(return_lse=True) returned no LSE; upgrade "
+                "aiter to a build with decode LSE support."
+            )
+        else:
+            rocm_aiter_ops.mla_decode_fwd(
+                mla_padded_q,
+                kv_buffer,
+                o,
+                impl.scale,
+                decode.qo_indptr,
+                decode.max_qo_len,
+                decode.paged_kv_indptr,
+                decode.paged_kv_indices,
+                decode.paged_kv_last_page_len,
+                causal=self.causal,
+                **mla_kwargs,
+            )
+            if decode.fp8_v_scale_fix:
+                o.mul_(layer._k_scale)
+
+        if asm_dcp_heads > impl._decode_num_heads:
+            # Keep a view: a post-kernel copy races the symm-mem a2a combine.
+            output = o[:, : impl._decode_num_heads]
+            if lse is not None:
+                lse = lse[:, : impl._decode_num_heads, ...]
+        else:
+            output = AiterMLAHelper.get_mla_unpadded_o(
+                impl._decode_num_heads, o, mla_num_heads
+            )
+            if lse is not None:
+                lse = AiterMLAHelper.get_mla_unpadded_lse(
+                    impl._decode_num_heads, lse, mla_num_heads
+                )
+        return output, lse
 
 
 @triton.jit
@@ -2920,7 +3471,7 @@ class AiterMLAHelper:
         ).flatten()
 
 
-class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
+class AiterMLAImpl(MLACommonImpl):
     # DCP decode paths return natural-log softmax LSE for the cross-rank merge.
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
@@ -3008,13 +3559,11 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             and self.qk_rope_head_dim == 64
         )
 
-    def decode_query_padded_num_heads(
-        self, attn_metadata: AiterMLAMetadata
-    ) -> int | None:
+    def decode_query_padded_num_heads(self, backend: AiterMLABackend) -> int | None:
         """The asm decode's head count when this step pads the query with
         get_mla_padded_q's head repeat. Gluon decode/verify and the DCP routes
         read the unpadded query; non-divisor counts are tiled, not repeated."""
-        decode = attn_metadata.decode
+        decode = backend.decode
         if (
             decode is None
             or decode.use_gluon_decode
@@ -3108,164 +3657,6 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         )
         return k, v
 
-    def _compute_prefill_context(
-        self,
-        q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-    ):
-        """Attend the cached prefix, gathering and expanding it in one kernel"""
-        assert isinstance(attn_metadata, AiterMLAMetadata)
-        assert attn_metadata.prefill is not None
-        prefill_metadata = attn_metadata.prefill
-
-        if not self._can_fuse_context_gather(q, prefill_metadata, kv_c_and_k_pe_cache):
-            return super()._compute_prefill_context(
-                q, kv_c_and_k_pe_cache, attn_metadata, k_scale
-            )
-        kv_indices = attn_metadata.context_chunk_kv_indices
-        if kv_indices is None:
-            return super()._compute_prefill_context(
-                q, kv_c_and_k_pe_cache, attn_metadata, k_scale
-            )
-
-        assert prefill_metadata.prefill_backend is not None
-        chunked_context = prefill_metadata.chunked_context
-        assert chunked_context is not None
-
-        output = None
-        output_lse = None
-        for chunk in chunked_context.chunks:
-            k, v = self._gather_context_chunk(
-                chunk,
-                kv_c_and_k_pe_cache,
-                kv_indices[chunk.index],
-                k_scale,
-                q.dtype,
-            )
-
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
-            )
-
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-        return output, output_lse
-
-    def _context_parallel_compute_prefill_context(
-        self,
-        q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        dcp_world_size: int,
-        fused_mla_kv_concat_fn: Callable[
-            [torch.Tensor, torch.Tensor, bool], tuple[torch.Tensor, torch.Tensor]
-        ]
-        | None = None,
-    ):
-        attn_metadata = cast(AiterMLAMetadata, attn_metadata)
-        assert attn_metadata.prefill is not None
-        prefill = attn_metadata.prefill
-        weight = getattr(self.kv_b_proj, "weight", None)
-        eligible = (
-            _supports_fused_dcp_prefill_config(
-                self.kv_cache_dtype,
-                prefill.q_data_type,
-                self.kv_lora_rank,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
-                self.v_head_dim,
-            )
-            and q.dtype == torch.bfloat16
-            and weight is not None
-            and weight.dtype == torch.bfloat16
-            and weight.shape == (self.num_heads * 256, 512)
-            and weight.is_contiguous()
-            and getattr(self.kv_b_proj, "bias", None) is None
-            and getattr(self.kv_b_proj, "weight_scale", None) is None
-            and kv_c_and_k_pe_cache.is_contiguous()
-            and attn_metadata.dcp_context_row_indices is not None
-        )
-        if not eligible:
-            return super()._context_parallel_compute_prefill_context(
-                q,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-                k_scale,
-                dcp_world_size,
-                fused_mla_kv_concat_fn,
-            )
-        from vllm.platforms import current_platform
-
-        assert weight is not None
-        assert attn_metadata.dcp_context_row_indices is not None
-        chunked = prefill.chunked_context
-        assert chunked is not None and chunked.dcp_manager is not None
-        assert prefill.prefill_backend is not None
-        assert len(chunked.chunks) == len(attn_metadata.dcp_context_row_indices)
-        output = output_lse = None
-        for chunk, row_indices in zip(
-            chunked.chunks, attn_metadata.dcp_context_row_indices
-        ):
-            gathered = gather_compressed_context(
-                kv_c_and_k_pe_cache,
-                chunked.workspace,
-                prefill.block_table[chunk.request_slice],
-                chunk,
-                chunked.dcp_manager.kv_gather,
-                current_platform.fp8_dtype(),
-            )
-            k, v = expand_context(
-                gathered,
-                k_scale,
-                row_indices,
-                chunk.cu_seq_lens,
-                weight,
-                self.num_heads,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
-                self.v_head_dim,
-            )
-            attn_output, attn_lse = prefill.prefill_backend.run_prefill_context_chunk(
-                chunk=chunk,
-                q=q[chunk.token_slice],
-                k=k,
-                v=v,
-            )
-            if output is None:
-                if len(chunked.chunks) == 1 and not chunked.empty_token_slices:
-                    return attn_output, attn_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked,
-                    attn_output,
-                    attn_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_lse, output, output_lse
-            )
-        return output, output_lse
-
     def _flash_attn_varlen_diff_headdims(
         self, q, k, v, return_softmax_lse=False, softmax_scale=None, **kwargs
     ):
@@ -3285,7 +3676,7 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        attn_metadata: AiterMLAMetadata,
+        fp8_prefill: AiterMLAFP8PrefillMetadata,
         out: torch.Tensor,
     ) -> None:
         """Run FP8 MLA prefill via mla_prefill_ps_asm_fwd + mla_reduce_v1.
@@ -3352,13 +3743,9 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             )
         one_scale = self._fp8_prefill_one_scale
 
-        # num_partial_tiles is resolved during metadata build to avoid an
-        # in-forward .item() sync that would prevent CUDA Graph capture.
-        # forward_mha gates the FP8 path on fp8_prefill_qo_indptr being set,
-        # and the builder always sets every fp8_prefill_* field together, so
-        # num_partial_tiles is non-None here.
-        num_partial_tiles = attn_metadata.fp8_prefill_num_partial_tiles
-        assert num_partial_tiles is not None
+        # num_partial_tiles is resolved during prepare to avoid an in-forward
+        # .item() sync that would prevent CUDA Graph capture.
+        num_partial_tiles = fp8_prefill.num_partial_tiles
 
         # Per-call scratch is served from the workspace manager so allocator
         # churn in the prefill hot path is bounded after warmup, matching the
@@ -3385,12 +3772,12 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             q,
             k,
             v,
-            attn_metadata.fp8_prefill_qo_indptr,
-            attn_metadata.fp8_prefill_kv_indptr,
-            attn_metadata.fp8_prefill_kv_indices,
-            attn_metadata.fp8_prefill_work_indptr,
-            attn_metadata.fp8_prefill_work_info_set,
-            attn_metadata.fp8_prefill_max_q_len,
+            fp8_prefill.qo_indptr,
+            fp8_prefill.kv_indptr,
+            fp8_prefill.kv_indices,
+            fp8_prefill.work_indptr,
+            fp8_prefill.work_info_set,
+            fp8_prefill.max_q_len,
             self.scale,
             True,  # is_causal
             logits,
@@ -3405,9 +3792,9 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
         self._mla_reduce_v1(
             logits,
             attn_lse,
-            attn_metadata.fp8_prefill_reduce_indptr,
-            attn_metadata.fp8_prefill_reduce_final_map,
-            attn_metadata.fp8_prefill_reduce_partial_map,
+            fp8_prefill.reduce_indptr,
+            fp8_prefill.reduce_final_map,
+            fp8_prefill.reduce_partial_map,
             tile_q,
             # num_kv_splits added by ROCm/aiter#3391; 0 selects the kernel
             # default max(cu_num, 0) == cu_num, matching pre-#3391 behavior.
@@ -3423,91 +3810,6 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
                 else out_3d[:, :_real_nhead, :]
             )
             out.view(total_q, _real_nhead, v_head_dim).copy_(real_out)
-
-    def forward_mha(
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: MLACommonMetadata,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        """Dispatch prefill to the FP8 ASM kernel when available.
-
-        Falls back to the parent (`flash_attn_varlen_func`) when FP8
-        MLA prefill is disabled, the selected prefill backend supersedes
-        it, PS metadata is missing, or chunked context requires two-pass
-        merge.
-
-        The annotation uses the base `MLACommonMetadata` to honour LSP
-        with `MLACommonImpl.forward_mha`; the AITER builder always
-        produces `AiterMLAMetadata` instances at runtime, so we narrow
-        with `isinstance` before reading the AITER-specific FP8 fields.
-        """
-        prefill_metadata = attn_metadata.prefill
-        if (
-            not self._fp8_prefill_enabled
-            or not isinstance(attn_metadata, AiterMLAMetadata)
-            or prefill_metadata is None
-            or _asm_fp8_prefill_superseded(prefill_metadata.prefill_backend)
-            or attn_metadata.fp8_prefill_qo_indptr is None
-        ):
-            return super().forward_mha(
-                q,
-                kv_c_normed,
-                k_pe,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-                k_scale,
-                output,
-                output_scale,
-            )
-
-        has_context = prefill_metadata.chunked_context is not None
-
-        if has_context:
-            return super().forward_mha(
-                q,
-                kv_c_normed,
-                k_pe,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-                k_scale,
-                output,
-                output_scale,
-            )
-
-        assert output_scale is None, (
-            "fused FP8 output not supported by the AITER FP8 MLA prefill path"
-        )
-
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
-        k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        if self._fused_prefill_qkv:
-            from aiter.ops.triton.fusions.fused_mla_prefill_qkv_fp8 import (
-                fused_mla_prefill_qkv_fp8,
-            )
-
-            from vllm.platforms import current_platform
-
-            # The k_pe concat, the head padding and the FP8 cast in one launch.
-            q, k, v = fused_mla_prefill_qkv_fp8(
-                q,
-                k_nope,
-                v,
-                k_pe,
-                AiterMLAHelper.get_fp8_prefill_num_heads(self.num_heads),
-                current_platform.fp8_dtype(),
-            )
-        else:
-            k = self._concat_k_nope_k_pe(k_nope, k_pe)
-
-        self._mla_fp8_prefill_attn(q, k, v, attn_metadata, output)
 
     def _forward_segmented_dcp_verify(
         self,
@@ -3693,320 +3995,3 @@ class AiterMLAImpl(MLACommonImpl[AiterMLAMetadata]):
             k_scale=layer._k_scale,
         )
         return output
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: AiterMLAMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        decode = attn_metadata.decode
-        if decode is None or decode.varlen_q_rows is None:
-            return self._forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
-        assert decode.varlen_o_rows is not None
-        q_rows = decode.varlen_q_rows
-        if isinstance(q, tuple):
-            num_tokens = q[0].shape[0]
-            q = (q[0].index_select(0, q_rows), q[1].index_select(0, q_rows))
-        else:
-            num_tokens = q.shape[0]
-            q = q.index_select(0, q_rows)
-        o, lse = self._forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
-        o_rows = decode.varlen_o_rows[:num_tokens]
-        assert lse is None or self.dcp_world_size > 1
-        if lse is not None:
-            lse = lse.index_select(0, o_rows)
-        return o.index_select(0, o_rows), lse
-
-    def _forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: AiterMLAMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert kv_c_and_k_pe_cache.numel() > 0
-        assert attn_metadata.decode is not None
-
-        decode = attn_metadata.decode
-        assert decode.max_qo_len is not None
-        if decode.use_gluon_decode:
-            assert decode.paged_kv_indptr is not None
-            assert decode.paged_kv_indices is not None
-            if type(q) is tuple:
-                q_nope, q_pe = q
-            else:
-                q_nope, q_pe = torch.split(
-                    q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-                )
-            B, num_q_heads, _ = q_nope.shape
-            o = torch.empty(
-                B,
-                num_q_heads,
-                self.kv_lora_rank,
-                dtype=decode.attn_out_dtype,
-                device=q_nope.device,
-            )
-            kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache)
-            mla_gluon = _get_mla_gluon()
-            mla_gluon(
-                q_nope=q_nope,
-                q_pe=q_pe,
-                kv_c=kv_buffer,
-                o=o,
-                page_table=decode.paged_kv_indices,
-                seq_info=decode.paged_kv_indptr,
-                sm_scale=self.scale,
-                k_pe=None,
-                kv_pe_offset=self.kv_lora_rank,
-                use_2d_view=False,
-                kv_scale=1.0,
-                min_kv_seq_len=decode.min_kv_seq_len,
-            )
-            return o, None
-
-        # 12-head (<16) multi-token verify (DSpark): the asm path has no
-        # gqa<16, qseqlen>1 kernel, so the block goes to the gluon kernel's 4-D
-        # MTP entry, which serves a whole (1 + num_spec) block in one launch.
-        # The block is causal -- the target is checking draft tokens, so
-        # position t must not see t+1 -- and the kernel bounds each query
-        # position's scores itself.
-        # Arch, mode and dtype gating all live in use_gluon_verify, which the
-        # builder evaluates and records on the metadata, so this branch acts on
-        # the same answer the builder used to decide whether the asm decode
-        # would run. DCP verify is routed to the segmented path below instead.
-        if decode.use_gluon_verify:
-            if type(q) is tuple:
-                q_nope, q_pe = q
-            else:
-                q_nope, q_pe = torch.split(
-                    q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-                )
-            B, num_q_heads, _ = q_nope.shape
-            o = torch.empty(
-                B,
-                num_q_heads,
-                self.kv_lora_rank,
-                dtype=decode.attn_out_dtype,
-                device=q_nope.device,
-            )
-            kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache)
-            assert attn_metadata.causal, (
-                "AITER MLA small-head verify MTP is causal-only"
-            )
-            # Hand mla_gluon its 4-D MTP entry instead of an expanded
-            # per-verify-token paged-KV view. The flat query layout is already
-            # row-major (r * qlen + t), so unflatten is a free view. mla_gluon
-            # applies the per-position causal bound
-            # score_end = min(split_kv_end, seq_len - qlen + q_pos + 1)
-            # in-kernel, and seq_lens already spans the verify block, so that
-            # bound is context_r + q_pos + 1 -- the same window the expanded
-            # view supplied by truncating each row's page list.
-            qlen = int(decode.max_qo_len)
-            num_reqs = B // qlen
-            if num_reqs * qlen != B:
-                raise ValueError(
-                    f"verify block {B} rows is not a multiple of qlen {qlen}"
-                )
-            assert decode.paged_kv_indptr is not None
-            assert decode.paged_kv_indices is not None
-            mla_gluon = _get_mla_gluon()
-            mla_gluon(
-                q_nope=q_nope.unflatten(0, (num_reqs, qlen)),
-                q_pe=q_pe.unflatten(0, (num_reqs, qlen)),
-                kv_c=kv_buffer,
-                o=o.unflatten(0, (num_reqs, qlen)),
-                page_table=decode.paged_kv_indices,
-                seq_info=decode.paged_kv_indptr,
-                sm_scale=self.scale,
-                k_pe=None,
-                kv_pe_offset=self.kv_lora_rank,
-                use_2d_view=False,
-                kv_scale=1.0,
-                min_kv_seq_len=decode.min_kv_seq_len,
-            )
-            return o, None
-
-        if decode.triton_verify_num_kv_splits:
-            q_mla = torch.cat(q, dim=-1) if isinstance(q, tuple) else q
-            if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and q_mla.dtype != torch.bfloat16
-            ):
-                q_mla = q_mla.to(torch.bfloat16) * layer._q_scale
-            return (
-                self._forward_triton_verify(q_mla, decode, kv_c_and_k_pe_cache, layer),
-                None,
-            )
-
-        dcp_route = decode.dcp_route
-        if dcp_route is _DCPDecodeRoute.TRITON:
-            verify = decode.dcp_verify
-            assert verify is not None
-            q_mla = torch.cat(q, dim=-1) if isinstance(q, tuple) else q
-            if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and q_mla.dtype != torch.bfloat16
-            ):
-                q_mla = q_mla.to(torch.bfloat16) * layer._q_scale
-            return self._forward_triton_dcp_verify(
-                q_mla,
-                verify,
-                kv_c_and_k_pe_cache,
-                layer,
-                decode.attn_out_dtype,
-            )
-
-        if dcp_route is _DCPDecodeRoute.SEGMENTED:
-            verify = decode.dcp_verify
-            assert verify is not None
-            if type(q) is tuple:
-                q_nope, q_pe = q
-            else:
-                q_nope, q_pe = torch.split(
-                    q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-                )
-            if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and q_nope.dtype != torch.bfloat16
-            ):
-                q_nope = q_nope.to(torch.bfloat16) * layer._q_scale
-                q_pe = q_pe.to(torch.bfloat16) * layer._q_scale
-            return self._forward_segmented_dcp_verify(
-                q_nope,
-                q_pe,
-                verify,
-                kv_c_and_k_pe_cache,
-                layer,
-                decode.attn_out_dtype,
-            )
-
-        if type(q) is tuple:
-            q = torch.cat(q, dim=-1)
-
-        assert isinstance(q, torch.Tensor)
-        assert decode.paged_kv_indptr is not None
-        assert decode.paged_kv_indices is not None
-        B = q.shape[0]
-
-        assert q.shape[1] in (
-            self._decode_num_heads,
-            self.decode_query_padded_num_heads(attn_metadata),
-        ), (
-            "ROCM_AITER_MLA decode expected the DCP-gathered query head count "
-            f"{self._decode_num_heads} or its padded count, got {q.shape[1]}"
-        )
-        # cprr has kernels only at native head counts, so pad q up (e.g. 96 ->
-        # 128). Heads are independent in MLA; the extras are sliced off below.
-        asm_dcp_heads = decode.asm_decode_num_heads
-        if asm_dcp_heads > self._decode_num_heads:
-            mla_num_heads = asm_dcp_heads
-            mla_padded_q = AiterMLAHelper.get_mla_padded_q(
-                self._decode_num_heads, q, target_heads=mla_num_heads
-            )
-        else:
-            mla_num_heads = (
-                decode.padded_num_heads
-                or AiterMLAHelper.get_actual_mla_num_heads(self._decode_num_heads)
-            )
-            mla_padded_q = AiterMLAHelper.get_mla_padded_q(
-                self._decode_num_heads, q, target_heads=mla_num_heads
-            )
-        o = torch.empty(
-            B,
-            mla_num_heads,
-            self.kv_lora_rank,
-            dtype=attn_metadata.decode.attn_out_dtype,
-            device=q.device,
-        )
-        if decode.max_qo_len > 1 and not decode.has_persistent_metadata:
-            # MTP verification can call the AITER MLA decode kernel with
-            # qlen > 1. If that path is running without persistent metadata,
-            # zero-fill so unwritten lanes cannot leak into logits.
-            o.zero_()
-
-        kv_buffer = _flat_mla_kv_view(kv_c_and_k_pe_cache).view(
-            -1, 1, 1, kv_c_and_k_pe_cache.shape[-1]
-        )
-
-        # Build kwargs for mla_decode_fwd. Pass persistent metadata only
-        # when it was successfully computed.
-        mla_kwargs = dict(
-            q_scale=layer._q_scale,
-            kv_scale=layer._k_scale,
-        )
-        if attn_metadata.work_meta_data is not None:
-            mla_kwargs.update(
-                work_meta_data=attn_metadata.work_meta_data,
-                work_indptr=attn_metadata.work_indptr,
-                work_info_set=attn_metadata.work_info_set,
-                reduce_indptr=attn_metadata.reduce_indptr,
-                reduce_final_map=attn_metadata.reduce_final_map,
-                reduce_partial_map=attn_metadata.reduce_partial_map,
-            )
-
-        lse = None
-        if self.dcp_world_size > 1:
-            if dcp_route is _DCPDecodeRoute.CPRR:
-                # cprr only: global positions for the in-kernel causal window.
-                assert decode.g_kv_indptr is not None
-                mla_kwargs["g_kv_indptr"] = decode.g_kv_indptr
-                mla_kwargs["cp_world_size"] = decode.cp_world_size
-                mla_kwargs["cp_rank"] = decode.cp_rank
-                # Must match the schedule get_mla_metadata_v1 was built with.
-                assert decode.mla_num_kv_splits > 0
-                mla_kwargs["num_kv_splits"] = decode.mla_num_kv_splits
-                mla_kwargs["intra_batch_mode"] = False
-            # The vLLM custom-op wrapper exposes only the in-place output and
-            # drops aiter's final LSE, which the cross-shard merge needs, so go
-            # through aiter's native entry point on the DCP path.
-            _, lse = _get_aiter_mla_decode()(
-                mla_padded_q,
-                kv_buffer.view(-1, 1, 1, mla_padded_q.shape[-1]),
-                o,
-                decode.qo_indptr,
-                decode.paged_kv_indptr,
-                decode.paged_kv_indices,
-                decode.paged_kv_last_page_len,
-                decode.max_qo_len,
-                sm_scale=self.scale,
-                return_lse=True,
-                causal=attn_metadata.causal,
-                **mla_kwargs,
-            )
-            assert lse is not None, (
-                "aiter mla_decode_fwd(return_lse=True) returned no LSE; upgrade "
-                "aiter to a build with decode LSE support."
-            )
-        else:
-            rocm_aiter_ops.mla_decode_fwd(
-                mla_padded_q,
-                kv_buffer,
-                o,
-                self.scale,
-                decode.qo_indptr,
-                decode.max_qo_len,
-                decode.paged_kv_indptr,
-                decode.paged_kv_indices,
-                decode.paged_kv_last_page_len,
-                causal=attn_metadata.causal,
-                **mla_kwargs,
-            )
-            if decode.fp8_v_scale_fix:
-                o.mul_(layer._k_scale)
-
-        if asm_dcp_heads > self._decode_num_heads:
-            # Keep a view: a post-kernel copy races the symm-mem a2a combine.
-            output = o[:, : self._decode_num_heads]
-            if lse is not None:
-                lse = lse[:, : self._decode_num_heads, ...]
-        else:
-            output = AiterMLAHelper.get_mla_unpadded_o(
-                self._decode_num_heads, o, mla_num_heads
-            )
-            if lse is not None:
-                lse = AiterMLAHelper.get_mla_unpadded_lse(
-                    self._decode_num_heads, lse, mla_num_heads
-                )
-        return output, lse

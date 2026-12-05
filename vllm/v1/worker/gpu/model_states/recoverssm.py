@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
-
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.recoverssm_metadata import RecoverSSMMetadata
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup, groups_with_instances
 
 
 class RecoverSSMState:
@@ -18,7 +17,7 @@ class RecoverSSMState:
 
     def record_step(
         self,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         attn_groups: list[list[AttentionGroup]],
         *,
         for_capture: bool,
@@ -29,10 +28,10 @@ class RecoverSSMState:
 
         step: list[RecoverSSMMetadata] = []
         for group_list in attn_groups:
-            for group in groups_with_metadata_builders(group_list):
-                metadata = attn_metadata[group.layer_names[0]]
-                if isinstance(metadata, RecoverSSMMetadata):
-                    step.append(metadata)
+            for group in groups_with_instances(group_list):
+                backend = attn_backends[group.layer_names[0]]
+                if isinstance(backend, RecoverSSMMetadata):
+                    step.append(backend)
         self._step = tuple(step)
 
     def commit_step(

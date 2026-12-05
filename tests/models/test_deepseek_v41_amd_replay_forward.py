@@ -266,7 +266,7 @@ def _forward(model, insert: _RocmKvInsert):
     rows = torch.tensor(ROWS, device=DEVICE)
     model.decoder_replay_layers.replay_batch = ReplayBatch(
         rows,
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}),
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={}),
     )
     positions = torch.arange(FULL, device=DEVICE)
     with override_forward_context(insert.context):

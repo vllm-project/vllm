@@ -75,7 +75,7 @@ def _swa_case(g, max_rows, max_reqs=5):
 
 
 def _swa_buffers(width, noncausal):
-    """Buffers of the size that the metadata builder allocates."""
+    """Buffers of the size that the SWA backend allocates."""
     return dict(
         noncausal=noncausal,
         width=width,

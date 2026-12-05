@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -12,9 +11,8 @@ from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -32,7 +30,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
@@ -188,7 +186,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def _prepare_graph_forward(
-        self, num_reqs: int, attn_metadata: dict[str, Any] | None
+        self, num_reqs: int, attn_backends: dict[str, AttentionBackend] | None
     ) -> None:
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
@@ -202,8 +200,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
         self._precompute_context_kv(0, num_context)
         # Recorded in the FULL graph so replays skip the eager metadata build.
-        if attn_metadata is not None and self.supports_decode_metadata_update:
-            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+        if attn_backends is not None and self.supports_decode_metadata_update:
+            self._update_draft_decode(num_reqs)
 
     def _prepare_graph_replay(
         self,
@@ -304,20 +302,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             kernel_block_sizes,
         )
 
-        # FlashAttention's AOT split schedule is wrong for a windowed drafter,
-        # and `_get_sliding_window_configs` leaves it on or off depending on
-        # whether the target also runs FlashAttention. Decide it here instead.
-        for groups in self.attn_groups:
-            for group in groups_with_metadata_builders(groups):
-                builder = group.get_metadata_builder()
-                kv_group = kv_cache_config.kv_cache_groups[group.kv_cache_group_id]
-                if getattr(builder, "aot_schedule", False) and issubclass(
-                    kv_group.manager_cls, SlidingWindowManager
-                ):
-                    # `aot_schedule` belongs to FlashAttention's builder, not
-                    # to the base class this loop is typed against.
-                    builder.aot_schedule = False  # type: ignore[attr-defined]
-
         self.draft_kv_cache_group_ids = [
             gid for gid, g in enumerate(self.attn_groups) if g
         ]
@@ -358,14 +342,14 @@ class DFlashSpeculator(DraftModelSpeculator):
     def _run_model(
         self,
         num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> torch.Tensor:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             self.vllm_config,
             num_tokens=num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -385,14 +369,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         self,
         num_reqs: int,
         num_tokens_padded: int,
-        attn_metadata: dict[str, Any] | None,
+        attn_backends: dict[str, AttentionBackend] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         last_hidden_states = self._run_model(
             num_tokens_padded,
-            attn_metadata,
+            attn_backends,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
@@ -482,7 +466,7 @@ class DFlashSpeculator(DraftModelSpeculator):
     def propose(
         self,
         input_batch: InputBatch,
-        attn_metadata: dict[str, Any],
+        attn_backends: dict[str, AttentionBackend],
         slot_mappings: dict[str, torch.Tensor],
         # [num_tokens, hidden_size]
         last_hidden_states: torch.Tensor,
@@ -545,7 +529,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._generate_draft(
                 num_reqs,
                 num_query_tokens,
-                attn_metadata=None,
+                attn_backends=None,
                 slot_mappings=None,
                 num_tokens_across_dp=None,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
@@ -659,7 +643,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         # the metadata update is captured in the graph, and we can skip the full
         # build below.
         if not (is_full_cudagraph and self.supports_decode_metadata_update):
-            draft_attn_metadata = self._build_uniform_attn_metadata(
+            draft_attn_backends = self._prepare_uniform_attn_backends(
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 num_query_per_req=self.num_query_per_req,
@@ -685,7 +669,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._generate_draft(
                 num_reqs,
                 num_tokens_padded,
-                draft_attn_metadata,
+                draft_attn_backends,
                 draft_slot_mappings_by_layer,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,

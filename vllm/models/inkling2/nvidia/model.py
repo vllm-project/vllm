@@ -74,7 +74,7 @@ from .ops.attn_res import attn_res
 from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 from .ops.norm import rms_norm
 from .ops.seq_parallel import SeqParallel
-from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, conv_metadata
+from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, get_conv_backend
 from .vision import Inkling2VisionEncoder, VisionMetadata
 
 
@@ -329,7 +329,7 @@ class Inkling2Model(nn.Module):
         # conv-state cache) for their memory use.
         workspace = self.allreduce_workspace
         plan = [(False, False)] * 2
-        has_cache = conv_metadata(self.layers[0].conv_state) is not None
+        has_cache = get_conv_backend(self.layers[0].conv_state) is not None
         sp = self.seq_parallel
         if sp is not None and num_tokens < sp.min_tokens:
             sp = None

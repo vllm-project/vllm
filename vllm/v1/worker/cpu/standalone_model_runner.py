@@ -1078,14 +1078,14 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras = len(lora_inputs[2])
                 self._set_active_loras(*lora_inputs)
 
-        attn_metadata = None
+        attn_backends = None
         slot_mappings_by_layer = None
         if not (dummy_run and skip_attn_for_dummy_run):
             assert block_tables is not None and slot_mappings is not None
             slot_mappings_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
             )
-            attn_metadata = self.model_state.prepare_attn(
+            attn_backends = self.model_state.prepare_attn(
                 input_batch,
                 block_tables,
                 slot_mappings,
@@ -1144,7 +1144,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
         )
         with set_forward_context(
-            attn_metadata,
+            attn_backends,
             self.vllm_config,
             num_tokens=input_batch.num_tokens_after_padding,
             num_tokens_across_dp=num_tokens_across_dp,

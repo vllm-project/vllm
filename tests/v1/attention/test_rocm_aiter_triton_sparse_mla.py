@@ -13,6 +13,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _swa_state(swa_cls, spec, vllm_config, device, common):
+    """A `swa_cls` instance holding the SWA state of `common`, twice (the
+    callers unpack a (builder, metadata) pair)."""
+    instance = swa_cls(spec, ["swa"], vllm_config, device)
+    instance.prepare(common)
+    return instance, instance
+
+
 def _rows_from_ragged(indices: torch.Tensor, indptr: torch.Tensor) -> list[list[int]]:
     ends = indptr.tolist()
     return [indices[s:e].tolist() for s, e in zip(ends, ends[1:])]
@@ -63,6 +71,7 @@ def test_forward_mqa_prepares_triton_sparse_mla_inputs(
     top-k rows, q quantized with the layer's scale, and the cache as stored."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
         ROCMAiterMLASparseImpl,
     )
 
@@ -103,7 +112,8 @@ def test_forward_mqa_prepares_triton_sparse_mla_inputs(
         _q_scale=torch.tensor([0.02], device=device),
         _k_scale=torch.tensor([0.01], device=device),
     )
-    metadata = SimpleNamespace(
+    metadata = ROCMAiterMLASparseBackend.__new__(ROCMAiterMLASparseBackend)
+    metadata.__dict__.update(
         num_actual_tokens=num_tokens,
         topk_tokens=topk,
         topk_start=0,
@@ -125,7 +135,7 @@ def test_forward_mqa_prepares_triton_sparse_mla_inputs(
         rocm_aiter_ops, "triton_sparse_mla_fwd", lambda *a, **k: calls.append((a, k))
     )
 
-    out, lse = impl.forward_mqa(q, kv_cache, metadata, layer)
+    out, lse = metadata.forward_mqa(layer, impl, q, kv_cache)
 
     assert len(calls) == 1
     (q_in, kv_in, o, sm_scale, kv_indptr, kv_indices), kwargs = calls[0]
@@ -173,9 +183,9 @@ def test_paged_prefill_indices_match_gathered_prefill(
 
     rocm = importlib.import_module(f"vllm.models.{model}.amd.rocm")
     builder_cls = (
-        rocm.DeepseekV41ROCMAiterSparseSWAMetadataBuilder
+        rocm.DeepseekV41ROCMAiterSparseSWABackend
         if model == "deepseek_v41"
-        else rocm.DeepseekV4ROCMAiterSparseSWAMetadataBuilder
+        else rocm.DeepseekV4ROCMAiterSparseSWABackend
     )
     device = torch.device("cuda")
     gen = torch.Generator().manual_seed(compress_ratio)
@@ -238,7 +248,7 @@ def test_paged_prefill_indices_match_gathered_prefill(
         monkeypatch.setattr(
             rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: enabled
         )
-        return builder_cls(swa_spec, ["swa"], vllm_config, device).build(0, common)
+        return _swa_state(builder_cls, swa_spec, vllm_config, device, common)[1]
 
     assert build(enabled=False).prefill_swa_ragged_indices is None
     md = build(enabled=True)
@@ -415,12 +425,13 @@ def _swa_forward_mqa_case(
         causal=True,
     )
     monkeypatch.setattr(rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: True)
-    swa_builder = builder_cls(swa_spec, ["swa"], vllm_config, device)
-    swa_metadata = swa_builder.build(0, common)
+    swa_builder, swa_backend = _swa_state(
+        builder_cls, swa_spec, vllm_config, device, common
+    )
     monkeypatch.setattr(
         rocm,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"swa": swa_metadata}),
+        lambda: SimpleNamespace(attn_backends={"swa": swa_backend}),
     )
 
     inv_freq = 1.0 / 10000 ** (
@@ -518,7 +529,7 @@ def test_deepseek_v4_forward_mqa_matches_reference(
     attn, swa_builder, q, positions, expected = _swa_forward_mqa_case(
         monkeypatch,
         rocm,
-        rocm.DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
+        rocm.DeepseekV4ROCMAiterSparseSWABackend,
         rocm.DeepseekV4ROCMAiterMLAAttention,
         num_heads,
         compress_ratio=1,
@@ -554,7 +565,7 @@ def test_deepseek_v41_forward_mqa_mxfp8_matches_reference(
     attn, swa_builder, q, positions, expected = _swa_forward_mqa_case(
         monkeypatch,
         rocm,
-        rocm.DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+        rocm.DeepseekV41ROCMAiterSparseSWABackend,
         rocm.DeepseekV41ROCMAiterMLAAttention,
         num_heads=64,
         compress_ratio=0,

@@ -65,7 +65,6 @@ from vllm.models.kimi_k3.amd.ops.third_party.kda import (
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 logger = init_logger(__name__)
 
@@ -390,17 +389,17 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
     ) -> None:
         forward_context = get_forward_context()
-        attn_metadata_raw = forward_context.attn_metadata
+        attn_backends = forward_context.attn_backends
 
-        if attn_metadata_raw is None:
+        if attn_backends is None:
             return
 
-        assert isinstance(attn_metadata_raw, dict)
-        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
-        if attn_metadata_narrowed is None:
+        assert isinstance(attn_backends, dict)
+        backend = attn_backends.get(self.prefix)
+        if backend is None:
             return
-        assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
-        m = attn_metadata_narrowed
+        assert isinstance(backend, KimiK3ROCmKDABackend)
+        m = backend
         has_initial_state = m.has_initial_state
         non_spec_query_start_loc = m.non_spec_query_start_loc
         non_spec_state_indices_tensor = m.non_spec_state_indices_tensor

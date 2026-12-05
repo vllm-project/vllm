@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.v1.attention.utils import make_mamba_step_state
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -23,7 +24,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -750,7 +751,9 @@ def test_replayssm_mixer_selects_mtp_layout(
 
     num_decode_tokens = query_start_loc[-1]
     query_start_loc_d = torch.tensor(query_start_loc, dtype=torch.int32)
-    metadata = Mamba2AttentionMetadata(
+    mamba_backend = make_mamba_step_state(
+        Mamba2AttentionBackend,
+        chunk_size=256,
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=2,
@@ -780,7 +783,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     monkeypatch.setattr(
         mod,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={mixer.prefix: metadata}),
+        lambda: SimpleNamespace(attn_backends={mixer.prefix: mamba_backend}),
     )
     monkeypatch.setattr(
         mod, "causal_conv1d_update", lambda values, *args, **kwargs: values

@@ -17,7 +17,6 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
     AttentionType,
     CommonAttentionMetadata,
     subclass_attention_backend,
@@ -39,74 +38,57 @@ def create_static_sink_attention_backend(
     underlying_attn_backend: type[AttentionBackend],
     sink_len: int = 0,
 ) -> type[AttentionBackend]:
-    prefix = "StaticSink_"
-    underlying_builder = underlying_attn_backend.get_builder_cls()
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        underlying_attn_backend.__init__(
+            self, kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        block_size = vllm_config.cache_config.block_size
+        num_sink_blocks = sink_len // block_size
+        max_num_blocks = cdiv(vllm_config.model_config.max_model_len, block_size)
+        self._block_table_with_sink = torch.zeros(
+            (
+                vllm_config.scheduler_config.max_num_seqs,
+                max_num_blocks + num_sink_blocks,
+            ),
+            device=device,
+            dtype=torch.int32,
+        )
+        self._block_table_with_sink[:, :num_sink_blocks] = torch.arange(
+            1, num_sink_blocks + 1, device=device, dtype=torch.int32
+        )
 
-    class StaticSinkAttentionBuilder(underlying_builder):  # type: ignore
-        def __init__(
-            self,
-            kv_cache_spec: AttentionSpec,
-            layer_names: list[str],
-            vllm_config: VllmConfig,
-            device: torch.device,
-        ):
-            super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-            model_config = vllm_config.model_config
-            scheduler_config = vllm_config.scheduler_config
-            self.sink_len = sink_len
-            self.block_size = vllm_config.cache_config.block_size
-            self.num_sink_blocks = self.sink_len // vllm_config.cache_config.block_size
-            self.max_num_blocks = cdiv(
-                model_config.max_model_len, vllm_config.cache_config.block_size
-            )
-            self.block_table_with_sink = torch.zeros(
-                (
-                    scheduler_config.max_num_seqs,
-                    self.max_num_blocks + self.num_sink_blocks,
-                ),
-                device=device,
-                dtype=torch.int32,
-            )
-            self.block_table_with_sink[:, : self.num_sink_blocks] = torch.arange(
-                1,
-                self.num_sink_blocks + 1,
-                device=device,
-                dtype=torch.int32,
-            )
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs,
+    ) -> None:
+        cm = common_attn_metadata
+        cm.seq_lens[:] = cm.seq_lens + sink_len
+        cm.seq_lens[cm.seq_lens == sink_len] = 0
+        cm.max_seq_len = cm.max_seq_len + sink_len
+        block_size = self.vllm_config.cache_config.block_size
+        num_sink_blocks = sink_len // block_size
+        max_num_blocks = cdiv(cm.max_seq_len, block_size)
+        num_reqs = cm.num_reqs
+        self._block_table_with_sink[
+            :num_reqs, num_sink_blocks : num_sink_blocks + max_num_blocks
+        ] = cm.block_table_tensor[:, :max_num_blocks]
+        cm.block_table_tensor = self._block_table_with_sink[:num_reqs]
+        underlying_attn_backend.prepare(self, cm, for_cudagraph_capture, **kwargs)
 
-        def build(
-            self,
-            common_prefix_len: int,
-            common_attn_metadata: CommonAttentionMetadata,
-            fast_build: bool = False,
-        ) -> AttentionMetadata:
-            common_attn_metadata.seq_lens[:] = (
-                common_attn_metadata.seq_lens + self.sink_len
-            )
-            common_attn_metadata.seq_lens[
-                common_attn_metadata.seq_lens == self.sink_len
-            ] = 0
-            common_attn_metadata.max_seq_len = (
-                common_attn_metadata.max_seq_len + self.sink_len
-            )
-            max_num_blocks = cdiv(common_attn_metadata.max_seq_len, self.block_size)
-            num_reqs = common_attn_metadata.num_reqs
-            self.block_table_with_sink[
-                :num_reqs, self.num_sink_blocks : self.num_sink_blocks + max_num_blocks
-            ] = common_attn_metadata.block_table_tensor[:, :max_num_blocks]
-            common_attn_metadata.block_table_tensor = self.block_table_with_sink[
-                :num_reqs
-            ]
-
-            return super().build(common_prefix_len, common_attn_metadata, fast_build)
-
-    attn_backend = subclass_attention_backend(
-        name_prefix=prefix,
-        attention_backend_cls=underlying_attn_backend,
-        builder_cls=StaticSinkAttentionBuilder,
+    return subclass_attention_backend(
+        "StaticSink_",
+        underlying_attn_backend,
+        {"__init__": __init__, "prepare": prepare},
     )
-
-    return attn_backend
 
 
 @CustomOp.register("static_sink_attention")

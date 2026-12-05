@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Decode build of the DeepSeek V4.1 SWA metadata on ROCm in one or two launches.
+"""Decode prepare of the DeepSeek V4.1 SWA state on ROCm in one or two launches.
 
-DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build runs once per SWA KV cache
+DeepseekV41ROCMAiterSparseSWABackend.prepare runs once per SWA KV cache
 group: 8 times a step for DeepSeek-V4.1-Flash at TP 4, plus 3 for the DSpark
 draft's non-causal block after every target step. For a decode batch that
-this file does not take, each build launches 8 small kernels: torch.ge for
+this file does not take, each prepare launches 8 small kernels: torch.ge for
 is_valid_token, the zero fill of the unused decode_swa_lens,
 _compute_swa_indices_and_lens_kernel (ComputeDSparkNoncausalSWAIndicesKernel
 for the draft block), the ragged row count, torch.cumsum, the ragged
@@ -23,14 +23,12 @@ the attention kernels read only up to indptr.
 On gfx950, decode batches, causal or the draft block, use it; on gfx942 with
 --monokernel (`ops.monokernel_cdna3_or_4()`), those of up to GFX942_MAX_ROWS
 rows, in one program. Other batches take the rest of
-DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build.
+DeepseekV41ROCMAiterSparseSWABackend.prepare.
 tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the
 vLLM ops that it replaces.
 """
 
 import sys
-
-import torch
 
 from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
 from vllm.platforms.rocm import _ON_GFX950
@@ -145,7 +143,7 @@ def _decode_swa_meta_kernel(
         tl.store(counts_ptr + rows, counts, mask=in_batch)
 
     # Set the lengths of all rows after the batch to 0, as
-    # DeepseekSparseSWAMetadataBuilder.build does.
+    # DeepseekSparseSWABackend.prepare does.
     for i in range(num_tokens + pid * TAIL, lens_size, tl.num_programs(0) * TAIL):
         offs = i + tl.arange(0, TAIL)
         tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
@@ -269,21 +267,20 @@ def launch(
     )
 
 
-def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cls):
-    """Return the ROCm SWA metadata of a decode batch, causal or the DSpark
-    draft block, built by launch, or None when the batch needs the rest of
-    DeepseekV41ROCMAiterSparseSWAMetadataBuilder.build."""
+def prepare(backend, cam, replay_start) -> bool:
+    """Prepare the ROCm SWA state of a decode batch, causal or the DSpark
+    draft block, by launch; False when the batch needs the rest of
+    DeepseekV41ROCMAiterSparseSWABackend.prepare."""
     max_rows = _max_rows()
     if max_rows == 0:
-        return None
-    from vllm.v1.attention.backends.mla import sparse_swa
+        return False
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 
     noncausal = not cam.causal
-    if noncausal and not builder.is_dspark:
-        return None
+    if noncausal and not backend.is_dspark:
+        return False
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-        split_decodes_and_prefills(cam, decode_threshold=builder.decode_threshold)
+        split_decodes_and_prefills(cam, decode_threshold=backend.decode_threshold)
     )
     slot_mapping = cam.slot_mapping
     if (
@@ -291,142 +288,111 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
         or not 0 < num_decode_tokens <= max_rows
         or slot_mapping.shape[0] != num_decode_tokens
     ):
-        return None
+        return False
     if noncausal:
-        # The DSpark draft block's rows have their own wider buffer, which
-        # DeepseekSparseSWAMetadataBuilder.build creates the same way on its
-        # first non-causal batch.
-        width = builder.noncausal_index_width
-        if builder.decode_swa_indices_noncausal is None:
-            builder.decode_swa_indices_noncausal = torch.zeros(
-                builder._max_tokens,
-                1,
-                width,
-                dtype=torch.int32,
-                device=builder.device,
-            )
-        indices = builder.decode_swa_indices_noncausal
+        # The DSpark draft block's rows have their own wider buffer.
+        width = backend.noncausal_index_width
+        indices = backend._decode_swa_indices_noncausal_buf
     else:
-        width = builder.window_size
-        indices = builder.decode_swa_indices
+        width = backend.window_size
+        indices = backend._decode_swa_indices_buf
     if indices.shape[-1] != width:
-        return None
+        return False
 
-    token_to_req = cam.token_to_req_indices(builder.token_to_req_indices)
-    is_valid_token = builder.is_valid_token[:num_decode_tokens]
+    token_to_req = cam.token_to_req_indices(backend._token_to_req_indices_buf)
+    is_valid_token = backend._is_valid_token_buf[:num_decode_tokens]
     if replay_start is None:
-        replay_start = builder.no_replay_start
+        replay_start = backend.no_replay_start
     launch(
         slot_mapping,
         is_valid_token,
         indices,
-        builder.decode_swa_lens,
-        builder.decode_swa_ragged_indices_buffer,
-        builder.decode_swa_ragged_indptr_buffer,
-        builder.decode_swa_ragged_counts_buffer,
+        backend._decode_swa_lens_buf,
+        backend.decode_swa_ragged_indices_buffer,
+        backend.decode_swa_ragged_indptr_buffer,
+        backend.decode_swa_ragged_counts_buffer,
         cam.query_start_loc,
         cam.seq_lens,
         token_to_req,
         cam.block_table_tensor,
         replay_start,
         num_decode_tokens,
-        builder.window_size,
-        builder.block_size,
+        backend.window_size,
+        backend.block_size,
         noncausal=noncausal,
     )
 
-    # These are the fields DeepseekSparseSWAMetadataBuilder.build returns for
-    # a batch without prefill tokens, and the ragged views
-    # _copy_ragged_to_graph_buffers returns.
-    tile_sched = builder.build_tile_scheduler(num_decode_tokens)
-    base = sparse_swa.DeepseekSparseSWAMetadata(
-        seq_lens=cam.seq_lens,
-        query_start_loc=cam.query_start_loc,
-        query_start_loc_cpu=cam.query_start_loc_cpu,
-        block_table=cam.block_table_tensor,
-        slot_mapping=slot_mapping,
-        is_valid_token=is_valid_token,
-        token_to_req_indices=token_to_req,
-        decode_swa_indices=indices[:num_decode_tokens],
-        decode_swa_lens=builder.decode_swa_lens[:num_decode_tokens],
-        decode_swa_width=width,
-        prefill_swa_indices=None,
-        prefill_swa_lens=None,
-        prefill_left_visible=None,
-        prefill_right_visible=None,
-        replay_start=replay_start,
-        block_size=builder.block_size,
-        num_decodes=num_decodes,
-        num_prefills=num_prefills,
-        num_decode_tokens=num_decode_tokens,
-        num_prefill_tokens=num_prefill_tokens,
-        max_decode_query_len=min(cam.max_query_len, builder.decode_threshold),
-        tile_sched_swaonly=tile_sched[sparse_swa._LAYER_TYPE_SWAONLY],
-        tile_sched_c4a=tile_sched[sparse_swa._LAYER_TYPE_C4A],
-        tile_sched_c128a=tile_sched[sparse_swa._LAYER_TYPE_C128A],
-        tile_sched_c1a=tile_sched[sparse_swa._LAYER_TYPE_C1A],
-        tile_sched_c2a=tile_sched[sparse_swa._LAYER_TYPE_C2A],
-        **builder._build_deepseek_v4_metadata(
-            num_decodes,
-            num_prefills,
-            cam.seq_lens,
-            cam.seq_lens_cpu_upper_bound,
-            cam.query_start_loc,
-            cam.query_start_loc_cpu,
-            replay_start,
-        ),
-    )
-    out = metadata_cls(
-        **vars(base),
-        decode_swa_ragged_indices=builder.decode_swa_ragged_indices_buffer[
-            : max(num_decode_tokens * width, 1)
-        ],
-        decode_swa_ragged_indptr=builder.decode_swa_ragged_indptr_buffer[
-            : num_decode_tokens + 1
-        ],
-        prefill_swa_ragged_indices=None,
-        prefill_swa_ragged_indptr=None,
-    )
-    return out
+    # The state DeepseekSparseSWABackend.prepare sets for a batch without
+    # prefill tokens, and the ragged views _copy_ragged_to_graph_buffers
+    # returns.
+    backend.seq_lens = cam.seq_lens
+    backend.query_start_loc = cam.query_start_loc
+    backend.query_start_loc_cpu = cam.query_start_loc_cpu
+    backend.block_table = cam.block_table_tensor
+    backend.slot_mapping = slot_mapping
+    backend.cache_slot_mapping = None
+    backend.cache_positions = None
+    backend.is_valid_token = is_valid_token
+    backend.token_to_req_indices = token_to_req
+    backend.decode_swa_indices = indices[:num_decode_tokens]
+    backend.decode_swa_lens = backend._decode_swa_lens_buf[:num_decode_tokens]
+    backend.decode_swa_width = width
+    backend.prefill_swa_indices = None
+    backend.prefill_swa_lens = None
+    backend.prefill_left_visible = None
+    backend.prefill_right_visible = None
+    backend.replay_start = replay_start
+    backend.num_decodes = num_decodes
+    backend.num_prefills = num_prefills
+    backend.num_decode_tokens = num_decode_tokens
+    backend.num_prefill_tokens = num_prefill_tokens
+    backend.max_decode_query_len = min(cam.max_query_len, backend.decode_threshold)
+    backend.flashinfer_decode_topk_lens = None
+    backend.flashinfer_decode_seq_lens = None
+    backend.flashinfer_sparse_index_cache = {}
+    backend._prepare_prefill(cam, num_decodes, num_prefills, replay_start)
+    backend._set_tile_schedulers(num_decode_tokens)
+    backend.decode_swa_ragged_indices = backend.decode_swa_ragged_indices_buffer[
+        : max(num_decode_tokens * width, 1)
+    ]
+    backend.decode_swa_ragged_indptr = backend.decode_swa_ragged_indptr_buffer[
+        : num_decode_tokens + 1
+    ]
+    backend.prefill_swa_ragged_indices = None
+    backend.prefill_swa_ragged_indptr = None
+    return True
 
 
-def update(builder, metadata) -> None:
-    """Refresh in place, on gfx950, the decode metadata that build made, as
-    DeepseekSparseSWAMetadataBuilder.update_draft_decode_metadata does, and
-    its ragged form."""
-    num_tokens = metadata.num_decode_tokens
+def update(backend) -> None:
+    """Refresh in place, on gfx950, the decode state that prepare made, as
+    DeepseekSparseSWABackend.update_draft_decode does, and its ragged form."""
+    num_tokens = backend.num_decode_tokens
     if num_tokens == 0:
         return
-    from vllm.v1.attention.backends.mla import sparse_swa
     from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 
-    noncausal = builder.decode_swa_indices_noncausal
+    noncausal = backend._decode_swa_indices_noncausal_buf
     compute_token_to_req_indices(
-        metadata.query_start_loc, metadata.token_to_req_indices, num_tokens, num_tokens
+        backend.query_start_loc, backend.token_to_req_indices, num_tokens, num_tokens
     )
     launch(
-        metadata.slot_mapping,
-        metadata.is_valid_token,
-        metadata.decode_swa_indices,
-        builder.decode_swa_lens,
-        builder.decode_swa_ragged_indices_buffer,
-        builder.decode_swa_ragged_indptr_buffer,
-        builder.decode_swa_ragged_counts_buffer,
-        metadata.query_start_loc,
-        metadata.seq_lens,
-        metadata.token_to_req_indices,
-        metadata.block_table,
-        metadata.replay_start,
+        backend.slot_mapping,
+        backend.is_valid_token,
+        backend.decode_swa_indices,
+        backend._decode_swa_lens_buf,
+        backend.decode_swa_ragged_indices_buffer,
+        backend.decode_swa_ragged_indptr_buffer,
+        backend.decode_swa_ragged_counts_buffer,
+        backend.query_start_loc,
+        backend.seq_lens,
+        backend.token_to_req_indices,
+        backend.block_table,
+        backend.replay_start,
         num_tokens,
-        builder.window_size,
-        builder.block_size,
+        backend.window_size,
+        backend.block_size,
         noncausal=noncausal is not None
-        and metadata.decode_swa_indices.data_ptr() == noncausal.data_ptr(),
+        and backend.decode_swa_indices.data_ptr() == noncausal.data_ptr(),
     )
-    tile_sched = builder.build_tile_scheduler(num_tokens)
-    metadata.tile_sched_swaonly = tile_sched[sparse_swa._LAYER_TYPE_SWAONLY]
-    metadata.tile_sched_c4a = tile_sched[sparse_swa._LAYER_TYPE_C4A]
-    metadata.tile_sched_c128a = tile_sched[sparse_swa._LAYER_TYPE_C128A]
-    metadata.tile_sched_c1a = tile_sched[sparse_swa._LAYER_TYPE_C1A]
-    metadata.tile_sched_c2a = tile_sched[sparse_swa._LAYER_TYPE_C2A]
-    metadata.flashinfer_sparse_index_cache.clear()
+    backend._set_tile_schedulers(num_tokens)
+    backend.flashinfer_sparse_index_cache.clear()

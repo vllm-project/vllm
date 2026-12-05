@@ -3,8 +3,7 @@
 
 import copy
 import functools
-from dataclasses import dataclass
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 
 import torch
 
@@ -43,10 +42,8 @@ from vllm.models.deepseek_v41.common.ops import (
     dequantize_and_gather_k_cache,
 )
 from vllm.models.deepseek_v41.sparse_mla import (
-    DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
-    DeepseekV4SparseMLAMetadataBuilder,
-    DeepseekV41SparseSWAMetadataBuilder,
+    DeepseekV41SparseSWABackend,
 )
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
@@ -58,11 +55,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
-    RocmMxfp4IndexerMetadata,
-)
-from vllm.v1.attention.backends.mla.sparse_swa import (
-    DeepseekSparseSWABackend,
-    DeepseekSparseSWAMetadata,
+    RocmMxfp4IndexerBackend,
 )
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_prefill_topk_ragged_indices,
@@ -78,7 +71,7 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_k_store,
     rocm_mxfp4_indexer_q_quant,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -329,12 +322,12 @@ def _pack_topk_ragged_from_lens(
 
 
 def _mxfp4_decode_row_lens(
-    attn_metadata: Any, indexer_prefix: str | None
+    attn_backends: Any, indexer_prefix: str | None
 ) -> torch.Tensor | None:
-    metadata = attn_metadata.get(indexer_prefix)
-    if not isinstance(metadata, RocmMxfp4IndexerMetadata):
+    indexer_backend = attn_backends.get(indexer_prefix)
+    if not isinstance(indexer_backend, RocmMxfp4IndexerBackend):
         return None
-    return metadata.decode_step_row_lens
+    return indexer_backend.decode_step_row_lens
 
 
 def compute_global_topk_ragged_indices_and_indptr(
@@ -455,155 +448,6 @@ def _copy_ragged_to_graph_buffers(
 _TopkRagged = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
-@dataclass
-class DeepseekV41ROCMAiterSparseSWAMetadata(DeepseekSparseSWAMetadata):
-    decode_swa_ragged_indices: torch.Tensor | None = None
-    decode_swa_ragged_indptr: torch.Tensor | None = None
-    # Built only for the aiter prefill, which reads the SWA cache in place.
-    prefill_swa_ragged_indices: torch.Tensor | None = None
-    prefill_swa_ragged_indptr: torch.Tensor | None = None
-
-
-class DeepseekV41ROCMAiterMLASparseMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
-    @classmethod
-    def get_cudagraph_support(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> AttentionCGSupport:
-        spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.enable_adaptive_verification:
-            # Per-token request ownership and compressed slot mappings are built
-            # from device query boundaries into persistent buffers.
-            return AttentionCGSupport.ALWAYS
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-
-class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataBuilder):
-    @classmethod
-    def get_cudagraph_support(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> AttentionCGSupport:
-        spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.enable_adaptive_verification:
-            # SWA indices, lengths, and request ownership are built from device
-            # query boundaries and copied into persistent ragged buffers.
-            return AttentionCGSupport.ALWAYS
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
-
-    # swa_decode_meta.update refreshes the ragged SWA indices and indptrs too
-    # (gfx950 only).
-    supports_draft_decode_metadata_update = _ON_GFX950
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        # The non-causal (DSpark draft) path widens each token's SWA index list
-        # to ``noncausal_index_width`` (>= window_size), so size the persistent
-        # ragged buffer to the wider bound to cover both causal and non-causal.
-        swa_index_width = max(self.window_size, self.noncausal_index_width)
-        self.decode_swa_ragged_indices_buffer = torch.empty(
-            max_tokens * swa_index_width,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        self.decode_swa_ragged_indptr_buffer = torch.empty(
-            max_tokens + 1,
-            dtype=torch.int32,
-            device=self.device,
-        )
-        # Each row's ragged entry count, between swa_decode_meta's launches.
-        self.decode_swa_ragged_counts_buffer = torch.empty(
-            max_tokens, dtype=torch.int32, device=self.device
-        )
-        self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
-            kv_connector_may_load_foreign_kv(self.vllm_config)
-        )
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-        replay_start: torch.Tensor | None = None,
-    ) -> DeepseekV41ROCMAiterSparseSWAMetadata:
-        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
-        # metadata from one or two launches instead of 8 per SWA group
-        # (swa_decode_meta.py). Other batches return None there and take the
-        # build below.
-        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
-
-        fused = swa_decode_meta.build(
-            self,
-            common_prefix_len,
-            common_attn_metadata,
-            fast_build,
-            replay_start,
-            DeepseekV41ROCMAiterSparseSWAMetadata,
-        )
-        if fused is not None:
-            return fused
-        base = super().build(
-            common_prefix_len=common_prefix_len,
-            common_attn_metadata=common_attn_metadata,
-            fast_build=fast_build,
-            replay_start=replay_start,
-        )
-
-        prefill_ragged_indices = None
-        prefill_ragged_indptr = None
-        if (
-            self._use_aiter_sparse_mla
-            and base.num_prefill_tokens > 0
-            and base.prefill_swa_indices is not None
-            and base.prefill_swa_lens is not None
-        ):
-            # Paged-coordinate rows, so every layer's prefill shares one build.
-            prefill_ragged_indices, prefill_ragged_indptr = (
-                build_ragged_indices_from_dense(
-                    base.prefill_swa_indices.reshape(base.num_prefill_tokens, -1),
-                    base.prefill_swa_lens,
-                )
-            )
-
-        ragged_indices = None
-        ragged_indptr = None
-        if (
-            base.num_decode_tokens > 0
-            and base.decode_swa_indices is not None
-            and base.decode_swa_lens is not None
-        ):
-            ragged_indices, ragged_indptr = build_ragged_indices_from_dense(
-                base.decode_swa_indices.reshape(
-                    base.num_decode_tokens, base.decode_swa_width
-                ),
-                base.decode_swa_lens,
-            )
-            ragged_indices, ragged_indptr = _copy_ragged_to_graph_buffers(
-                ragged_indices,
-                ragged_indptr,
-                self.decode_swa_ragged_indices_buffer,
-                self.decode_swa_ragged_indptr_buffer,
-                base.num_decode_tokens,
-                base.decode_swa_width,
-            )
-
-        return DeepseekV41ROCMAiterSparseSWAMetadata(
-            **vars(base),
-            decode_swa_ragged_indices=ragged_indices,
-            decode_swa_ragged_indptr=ragged_indptr,
-            prefill_swa_ragged_indices=prefill_ragged_indices,
-            prefill_swa_ragged_indptr=prefill_ragged_indptr,
-        )
-
-    def update_draft_decode_metadata(self, metadata: DeepseekSparseSWAMetadata) -> None:
-        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
-
-        swa_decode_meta.update(self, metadata)
-
-
 class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
     """The indexer on aiter's paged MXFP4 cache: its K store and Q quant write
     in the order aiter's MQA-logits kernel reads, and its layers score with it.
@@ -619,11 +463,12 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
         positions: torch.Tensor,
         rotary_emb: torch.nn.Module,
     ) -> None:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or latent is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None or latent is None:
             return
+        assert isinstance(attn_backends, dict)
         assert self.owns_k
-        indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+        indexer_backend = cast(Any, attn_backends[self.k_cache.prefix])
         k_pre, _ = self.wk(latent)
         rocm_mxfp4_indexer_k_store(
             k_pre,
@@ -632,7 +477,7 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
             self.k_norm.weight,
             self.k_norm.variance_epsilon,
             self.k_cache.kv_cache,
-            indexer_metadata.slot_mapping,
+            indexer_backend.slot_mapping,
             self.compress_ratio,
             self.use_fp4_kv,
             num_heads=self.n_head,
@@ -697,19 +542,127 @@ class DeepseekV41ROCMAiterMLASparseBackend(DeepseekV4SparseMLABackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [64, 128]
 
-    @staticmethod
-    def get_builder_cls() -> type[DeepseekV41ROCMAiterMLASparseMetadataBuilder]:
-        return DeepseekV41ROCMAiterMLASparseMetadataBuilder
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        spec_config = self.vllm_config.speculative_config
+        if spec_config is not None and spec_config.enable_adaptive_verification:
+            # Per-token request ownership and compressed slot mappings are built
+            # from device query boundaries into persistent buffers.
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support()
 
 
-class DeepseekV41ROCMAiterSparseSWABackend(DeepseekSparseSWABackend):
+class DeepseekV41ROCMAiterSparseSWABackend(DeepseekV41SparseSWABackend):
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
 
-    @staticmethod
-    def get_builder_cls() -> type["DeepseekV41ROCMAiterSparseSWAMetadataBuilder"]:
-        return DeepseekV41ROCMAiterSparseSWAMetadataBuilder
+    def __init__(
+        self,
+        kv_cache_spec: MLAAttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, block_table_width
+        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # The non-causal (DSpark draft) path widens each token's SWA index list
+        # to ``noncausal_index_width`` (>= window_size), so size the persistent
+        # ragged buffer to the wider bound to cover both causal and non-causal.
+        swa_index_width = max(self.window_size, self.noncausal_index_width)
+        self.decode_swa_ragged_indices_buffer: Final = torch.empty(
+            max_tokens * swa_index_width, dtype=torch.int32, device=device
+        )
+        self.decode_swa_ragged_indptr_buffer: Final = torch.empty(
+            max_tokens + 1, dtype=torch.int32, device=device
+        )
+        # Each row's ragged entry count, between swa_decode_meta's launches.
+        self.decode_swa_ragged_counts_buffer: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
+        self._use_aiter_sparse_mla: Final = _aiter_sparse_mla_enabled(
+            kv_connector_may_load_foreign_kv(vllm_config)
+        )
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        spec_config = self.vllm_config.speculative_config
+        if spec_config is not None and spec_config.enable_adaptive_verification:
+            # SWA indices, lengths, and request ownership are built from device
+            # query boundaries and copied into persistent ragged buffers.
+            return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support()
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        # swa_decode_meta.update refreshes the ragged SWA indices and indptrs
+        # too (gfx950 only).
+        return _ON_GFX950
+
+    def update_draft_decode(self) -> None:
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        swa_decode_meta.update(self)
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        replay_start: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> None:
+        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
+        # state from one or two launches instead of 8 per SWA group
+        # (swa_decode_meta.py). Other batches return False there and take the
+        # path below.
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        if swa_decode_meta.prepare(self, common_attn_metadata, replay_start):
+            return
+        super().prepare(
+            common_attn_metadata, for_cudagraph_capture, replay_start, **kwargs
+        )
+
+        # Built only for the aiter prefill, which reads the SWA cache in place.
+        prefill_ragged_indices = None
+        prefill_ragged_indptr = None
+        if (
+            self._use_aiter_sparse_mla
+            and self.num_prefill_tokens > 0
+            and self.prefill_swa_indices is not None
+            and self.prefill_swa_lens is not None
+        ):
+            # Paged-coordinate rows, so every layer's prefill shares one build.
+            prefill_ragged_indices, prefill_ragged_indptr = (
+                build_ragged_indices_from_dense(
+                    self.prefill_swa_indices.reshape(self.num_prefill_tokens, -1),
+                    self.prefill_swa_lens,
+                )
+            )
+
+        ragged_indices = None
+        ragged_indptr = None
+        if self.num_decode_tokens > 0:
+            ragged_indices, ragged_indptr = build_ragged_indices_from_dense(
+                self.decode_swa_indices.reshape(
+                    self.num_decode_tokens, self.decode_swa_width
+                ),
+                self.decode_swa_lens,
+            )
+            ragged_indices, ragged_indptr = _copy_ragged_to_graph_buffers(
+                ragged_indices,
+                ragged_indptr,
+                self.decode_swa_ragged_indices_buffer,
+                self.decode_swa_ragged_indptr_buffer,
+                self.num_decode_tokens,
+                self.decode_swa_width,
+            )
+
+        self.decode_swa_ragged_indices: torch.Tensor | None = ragged_indices
+        self.decode_swa_ragged_indptr: torch.Tensor | None = ragged_indptr
+        self.prefill_swa_ragged_indices: torch.Tensor | None = prefill_ragged_indices
+        self.prefill_swa_ragged_indptr: torch.Tensor | None = prefill_ragged_indptr
 
 
 class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
@@ -906,7 +859,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             self.use_pcp
             or self.indexer is None
             or not current_platform.enable_multi_stream_overlap(
-                self.aux_stream_list, get_forward_context().attn_metadata
+                self.aux_stream_list, get_forward_context().attn_backends
             )
         ):
             # Sequential fallback: no forks outside the capture region, where
@@ -957,7 +910,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         `wk` consumes the aux-0 latent and the q-side's wq_b consumes the
         default-stream qr.
         """
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         compressor = self.compressor
         indexer = self.indexer
         assert compressor is not None and indexer is not None
@@ -971,7 +924,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 -1, self.n_local_heads, self.head_dim
             )
             return (
-                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata),
+                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_backends),
                 qr,
                 qr_scale,
                 kv,
@@ -1022,7 +975,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         """
         indexer = self.indexer
         assert indexer is not None
-        attn_metadata = get_forward_context().attn_metadata
+        attn_backends = get_forward_context().attn_backends
         # Serial on these layers via the _run_parallel_input_projections
         # override: qr must sit on the default stream before the fork.
         qr_kv, _, indexer_weights = self._run_parallel_input_projections(hidden_states)
@@ -1033,7 +986,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_backends)
 
         def indexer_q_chain():
             return indexer.forward_q(
@@ -1196,10 +1149,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 f"for q dtype {q.dtype}"
             )
 
-        forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-
-        if attn_metadata is None:
+        attn_backends = get_forward_context().attn_backends
+        if attn_backends is None:
             # Warmup dummy run: no real metadata. Reserve the workspace
             # _forward_prefill would; the dequantize / topk / sparse_fwd kernels
             # are skipped this step. The aiter prefill reads the caches in place
@@ -1218,29 +1169,27 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 )
                 current_workspace_manager().get_simultaneous(*shapes)
             if mxfp8_out is None:
+                assert isinstance(output, torch.Tensor)
                 output.zero_()
             else:
                 mxfp8_out.data.zero_()
                 mxfp8_out.scale.zero_()
             return
 
-        assert isinstance(attn_metadata, dict)
-        rocm_metadata = cast(
-            DeepseekV4FlashMLAMetadata | None,
-            attn_metadata.get(self.compressed_cache_prefix)
+        assert isinstance(attn_backends, dict)
+        mla_backend = cast(
+            DeepseekV4SparseMLABackend | None,
+            attn_backends.get(self.compressed_cache_prefix)
             if self.compressed_cache_prefix is not None
             else None,
         )
-        swa_metadata = cast(
-            DeepseekV41ROCMAiterSparseSWAMetadata | None,
-            attn_metadata.get(self.swa_cache_layer.prefix),
+        swa_backend = cast(
+            DeepseekV41ROCMAiterSparseSWABackend,
+            attn_backends[self.swa_cache_layer.prefix],
         )
-        assert swa_metadata is not None
 
         if self.use_pcp:
-            num_tokens = (
-                swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
-            )
+            num_tokens = swa_backend.num_decode_tokens + swa_backend.num_prefill_tokens
             if isinstance(output, QuantizedActivation):
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
@@ -1253,9 +1202,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self_kv_cache = None if swa_only else self._compressed_kv_cache()
         swa_kv_cache = self.swa_cache_layer.kv_cache
 
-        num_decodes = swa_metadata.num_decodes
-        num_prefills = swa_metadata.num_prefills
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decodes = swa_backend.num_decodes
+        num_prefills = swa_backend.num_prefills
+        num_decode_tokens = swa_backend.num_decode_tokens
 
         if num_prefills > 0:
             self._forward_prefill(
@@ -1268,8 +1217,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     if isinstance(output, torch.Tensor)
                     else None
                 ),
-                attn_metadata=rocm_metadata,
-                swa_metadata=swa_metadata,
+                mla_backend=mla_backend,
+                swa_backend=swa_backend,
                 mxfp8_out=(
                     None
                     if mxfp8_out is None
@@ -1287,8 +1236,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     q=q[:num_decode_tokens],
                     positions=positions[:num_decode_tokens],
                     kv_cache=self_kv_cache,
-                    swa_metadata=swa_metadata,
-                    attn_metadata=rocm_metadata,
+                    swa_backend=swa_backend,
+                    mla_backend=mla_backend,
                     swa_only=swa_only,
                     output=None,
                     output_mxfp8=(
@@ -1304,8 +1253,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 q=q[:num_decode_tokens],
                 positions=positions[:num_decode_tokens],
                 kv_cache=self_kv_cache,
-                swa_metadata=swa_metadata,
-                attn_metadata=rocm_metadata,
+                swa_backend=swa_backend,
+                mla_backend=mla_backend,
                 swa_only=swa_only,
                 output=output[:num_decode_tokens],
             )
@@ -1340,8 +1289,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _decode_topk_ragged(
         self,
-        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_backend: DeepseekV41ROCMAiterSparseSWABackend,
+        mla_backend: DeepseekV4SparseMLABackend | None,
         num_decodes: int,
         num_decode_tokens: int,
     ) -> _TopkRagged:
@@ -1351,8 +1300,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         per-step metadata, apart from the layer's own compress ratio, so the
         source memoizes one result per ratio for all the layers below it.
         """
-        assert attn_metadata is not None
-        assert swa_metadata.is_valid_token is not None
+        assert mla_backend is not None
+        assert swa_backend.is_valid_token is not None
         assert self.topk_indices_buffer is not None
         assert self._index_source_prefix is not None
 
@@ -1366,12 +1315,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         built = compute_global_topk_ragged_indices_and_indptr(
             self.topk_indices_buffer[:num_decode_tokens],
-            swa_metadata.token_to_req_indices,
-            attn_metadata.block_table[:num_decodes],
-            attn_metadata.block_size // self.compress_ratio,
-            swa_metadata.is_valid_token[:num_decode_tokens],
+            swa_backend.token_to_req_indices,
+            mla_backend.block_table[:num_decodes],
+            mla_backend.block_size // self.compress_ratio,
+            swa_backend.is_valid_token[:num_decode_tokens],
             row_lens=_mxfp4_decode_row_lens(
-                get_forward_context().attn_metadata, self._index_k_cache_prefix
+                get_forward_context().attn_backends, self._index_k_cache_prefix
             ),
         )
         source._topk_ragged_cache[self.compress_ratio] = built
@@ -1382,15 +1331,15 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         q: torch.Tensor,
         positions: torch.Tensor,
         kv_cache: torch.Tensor | None,
-        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_backend: DeepseekV41ROCMAiterSparseSWABackend,
+        mla_backend: DeepseekV4SparseMLABackend | None,
         swa_only: bool,
         output: torch.Tensor | None,
         output_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> int:
         """Returns how many leading rows the decode epilogue inverse-RoPE'd."""
-        num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_decodes = swa_backend.num_decodes
+        num_decode_tokens = swa_backend.num_decode_tokens
 
         topk_lens = None
         topk_ragged_indices = None
@@ -1401,22 +1350,22 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 topk_ragged_indptr,
                 topk_lens,
             ) = self._decode_topk_ragged(
-                swa_metadata=swa_metadata,
-                attn_metadata=attn_metadata,
+                swa_backend=swa_backend,
+                mla_backend=mla_backend,
                 num_decodes=num_decodes,
                 num_decode_tokens=num_decode_tokens,
             )
 
         if self._use_aiter_sparse_mla:
-            assert swa_metadata.decode_swa_ragged_indices is not None
-            assert swa_metadata.decode_swa_ragged_indptr is not None
+            assert swa_backend.decode_swa_ragged_indices is not None
+            assert swa_backend.decode_swa_ragged_indptr is not None
             # The kernel's store rotates (and for MXFP8, quantizes) every row.
             self._aiter_sparse_mla(
                 q,
                 output,
                 self.swa_cache_layer.kv_cache,
-                swa_metadata.decode_swa_ragged_indices,
-                swa_metadata.decode_swa_ragged_indptr,
+                swa_backend.decode_swa_ragged_indices,
+                swa_backend.decode_swa_ragged_indptr,
                 kv_cache,
                 topk_ragged_indices,
                 topk_ragged_indptr,
@@ -1437,10 +1386,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             swa_only=swa_only,
             topk_indices=None,
             topk_lens=topk_lens,
-            swa_indices=swa_metadata.decode_swa_indices,
-            swa_lens=swa_metadata.decode_swa_lens,
-            swa_ragged_indices=swa_metadata.decode_swa_ragged_indices,
-            swa_ragged_indptr=swa_metadata.decode_swa_ragged_indptr,
+            swa_indices=swa_backend.decode_swa_indices,
+            swa_lens=swa_backend.decode_swa_lens,
+            swa_ragged_indices=swa_backend.decode_swa_ragged_indices,
+            swa_ragged_indptr=swa_backend.decode_swa_ragged_indptr,
             topk_ragged_indices=topk_ragged_indices,
             topk_ragged_indptr=topk_ragged_indptr,
             attn_sink=self.attn_sink,
@@ -1468,8 +1417,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor | None,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
+        mla_backend: DeepseekV4SparseMLABackend | None,
+        swa_backend: DeepseekV41ROCMAiterSparseSWABackend,
         mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Sparse prefill into bf16 `output`, or into `mxfp8_out`.
@@ -1484,28 +1433,28 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 compressed_k_cache=compressed_k_cache,
                 swa_k_cache=swa_k_cache,
                 output=output,
-                attn_metadata=attn_metadata,
-                swa_metadata=swa_metadata,
+                mla_backend=mla_backend,
+                swa_backend=swa_backend,
                 mxfp8_out=mxfp8_out,
             )
             return
 
-        swa_only = attn_metadata is None
+        swa_only = mla_backend is None
 
-        num_prefill_tokens = swa_metadata.num_prefill_tokens
-        num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
+        num_prefill_tokens = swa_backend.num_prefill_tokens
+        num_decodes = swa_backend.num_decodes
+        num_decode_tokens = swa_backend.num_decode_tokens
 
-        seq_lens = swa_metadata.prefill_seq_lens
-        gather_lens = swa_metadata.prefill_gather_lens
+        seq_lens = swa_backend.prefill_seq_lens
+        gather_lens = swa_backend.prefill_gather_lens
         assert seq_lens is not None
         assert gather_lens is not None
         # CPU copy, so sizing the gather grid from it does not sync.
-        seq_lens_cpu = swa_metadata.prefill_seq_lens_cpu
+        seq_lens_cpu = swa_backend.prefill_seq_lens_cpu
         assert seq_lens_cpu is not None
 
-        query_start_loc_cpu = swa_metadata.query_start_loc_cpu
-        query_start_loc = swa_metadata.query_start_loc
+        query_start_loc_cpu = swa_backend.query_start_loc_cpu
+        query_start_loc = swa_backend.query_start_loc
         assert query_start_loc_cpu is not None
         assert query_start_loc is not None
         prefill_token_base = query_start_loc_cpu[num_decodes]
@@ -1523,7 +1472,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             N = 0
 
         M = N + self.window_size + self.max_num_batched_tokens
-        chunk_plan = swa_metadata.get_prefill_chunk_plan(
+        chunk_plan = swa_backend.get_prefill_chunk_plan(
             compress_ratio=self.compress_ratio,
             prefill_chunk_size=self.PREFILL_CHUNK_SIZE,
             has_compressed=not swa_only,
@@ -1541,9 +1490,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             chunk_size = chunk_end - chunk_start
             kv = kv_rows[: chunk_size * chunk_M].view(chunk_size, chunk_M, -1)
             if not swa_only:
-                assert attn_metadata is not None
+                assert mla_backend is not None
                 assert compressed_k_cache is not None
-                block_table = attn_metadata.block_table[num_decodes:]
+                block_table = mla_backend.block_table[num_decodes:]
                 # compressed_k_cache is OCP on every platform (Triton encoder).
                 dequantize_and_gather_k_cache(
                     kv[:chunk_size],
@@ -1551,21 +1500,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
                     gather_lens=None,
                     block_table=block_table[chunk_start:chunk_end],
-                    block_size=attn_metadata.block_size // self.compress_ratio,
+                    block_size=mla_backend.block_size // self.compress_ratio,
                     offset=0,
                     use_fnuz=False,
                     max_gather_len=int(seq_lens_cpu[chunk_start:chunk_end].max())
                     // self.compress_ratio,
                 )
 
-            swa_block_table = swa_metadata.block_table[num_decodes:]
+            swa_block_table = swa_backend.block_table[num_decodes:]
             dequantize_and_gather_k_cache(
                 kv[:chunk_size],
                 swa_k_cache,
                 seq_lens=seq_lens[chunk_start:chunk_end],
                 gather_lens=gather_lens[chunk_start:chunk_end],
                 block_table=swa_block_table[chunk_start:chunk_end],
-                block_size=swa_metadata.block_size,
+                block_size=swa_backend.block_size,
                 offset=chunk_N,
                 use_fnuz=current_platform.is_fp8_fnuz(),
             )
@@ -1633,16 +1582,16 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     def _prefill_topk_ragged(
         self,
-        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
-        attn_metadata: DeepseekV4FlashMLAMetadata,
+        swa_backend: DeepseekV41ROCMAiterSparseSWABackend,
+        mla_backend: DeepseekV4SparseMLABackend,
         compressed_k_cache: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prefill counterpart of `_decode_topk_ragged`: layers that share an
         index source and a compressed cache reuse one build per step."""
-        assert swa_metadata.token_to_req_indices is not None
-        assert swa_metadata.query_start_loc is not None
-        assert swa_metadata.seq_lens is not None
-        assert swa_metadata.is_valid_token is not None
+        assert swa_backend.token_to_req_indices is not None
+        assert swa_backend.query_start_loc is not None
+        assert swa_backend.seq_lens is not None
+        assert swa_backend.is_valid_token is not None
         assert self.topk_indices_buffer is not None
         assert self._index_source_prefix is not None
         assert self.compressed_cache_prefix is not None
@@ -1654,18 +1603,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if cached is not None:
             return cached
 
-        num_decode_tokens = swa_metadata.num_decode_tokens
-        num_prefill_tokens = swa_metadata.num_prefill_tokens
+        num_decode_tokens = swa_backend.num_decode_tokens
+        num_prefill_tokens = swa_backend.num_prefill_tokens
         built = build_prefill_topk_ragged_indices(
             self.topk_indices_buffer[
                 num_decode_tokens : num_decode_tokens + num_prefill_tokens
             ],
-            swa_metadata.token_to_req_indices,
-            swa_metadata.query_start_loc,
-            swa_metadata.seq_lens,
-            swa_metadata.is_valid_token,
-            attn_metadata.block_table,
-            block_size=attn_metadata.block_size // self.compress_ratio,
+            swa_backend.token_to_req_indices,
+            swa_backend.query_start_loc,
+            swa_backend.seq_lens,
+            swa_backend.is_valid_token,
+            mla_backend.block_table,
+            block_size=mla_backend.block_size // self.compress_ratio,
             compress_ratio=self.compress_ratio,
             num_compressed=(self.max_model_len + self.compress_ratio - 1)
             // self.compress_ratio,
@@ -1682,34 +1631,34 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor | None,
-        attn_metadata: DeepseekV4FlashMLAMetadata | None,
-        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
+        mla_backend: DeepseekV4SparseMLABackend | None,
+        swa_backend: DeepseekV41ROCMAiterSparseSWABackend,
         mxfp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Prefill straight off the paged caches, with no bf16 gather.
 
         The store applies the inverse RoPE, and quantizes into `mxfp8_out`.
         """
-        num_prefill_tokens = swa_metadata.num_prefill_tokens
-        assert swa_metadata.prefill_swa_ragged_indices is not None
-        assert swa_metadata.prefill_swa_ragged_indptr is not None
+        num_prefill_tokens = swa_backend.num_prefill_tokens
+        assert swa_backend.prefill_swa_ragged_indices is not None
+        assert swa_backend.prefill_swa_ragged_indptr is not None
 
         topk_indices = None
         topk_indptr = None
-        if attn_metadata is None:
+        if mla_backend is None:
             compressed_k_cache = None
         else:
             assert compressed_k_cache is not None
             topk_indices, topk_indptr = self._prefill_topk_ragged(
-                swa_metadata, attn_metadata, compressed_k_cache
+                swa_backend, mla_backend, compressed_k_cache
             )
 
         self._aiter_sparse_mla(
             q[:num_prefill_tokens],
             None if output is None else output[:num_prefill_tokens],
             swa_k_cache,
-            swa_metadata.prefill_swa_ragged_indices,
-            swa_metadata.prefill_swa_ragged_indptr,
+            swa_backend.prefill_swa_ragged_indices,
+            swa_backend.prefill_swa_ragged_indptr,
             compressed_k_cache,
             topk_indices,
             topk_indptr,

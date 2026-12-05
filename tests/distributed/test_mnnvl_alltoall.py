@@ -340,19 +340,12 @@ def _make_forward_context(
 
     Returns a context manager suitable for `with` statements.
     The real DPMetadata (with sp_local_sizes etc.) is created internally
-    by set_forward_context from num_tokens_across_dp; the attn_metadata
-    placeholder just satisfies the "attn_metadata is not None" guard.
+    by set_forward_context from num_tokens_across_dp; the empty attn_backends
+    map just satisfies the "attn_backends is not None" guard.
     """
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.parallel import ParallelConfig
     from vllm.forward_context import set_forward_context
-
-    class _AttnMeta:
-        """Minimal placeholder so set_forward_context's
-        `attn_metadata is not None` guard (forward_context.py:334)
-        is satisfied. The real DPMetadata is built from num_tokens_across_dp."""
-
-        dp_metadata = None
 
     vllm_config = VllmConfig()
     vllm_config.parallel_config = ParallelConfig(
@@ -365,7 +358,7 @@ def _make_forward_context(
     with (
         set_current_vllm_config(vllm_config),
         set_forward_context(
-            _AttnMeta(),
+            {},
             vllm_config,
             num_tokens=num_tokens_per_rank,
             num_tokens_across_dp=torch.tensor(num_tokens_across_dp, dtype=torch.int),

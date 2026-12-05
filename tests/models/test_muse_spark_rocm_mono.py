@@ -596,12 +596,12 @@ class StockLaunches:
         if not fused:
             return _device_view(attn_o, (rows, d.q_rows), torch.bfloat16)
         words = _device_view(attn_o, (_DESC_WORDS,), torch.int64).tolist()
-        md, _, kv_cache, _ = _attention_context(layer)
+        backend, _, kv_cache, _ = _attention_context(layer)
         assert words[1:5] == [
             kv_cache.data_ptr(),
             kv_cache.stride(0),
-            md.block_table.data_ptr(),
-            md.seq_lens.data_ptr(),
+            backend.block_table.data_ptr(),
+            backend.seq_lens.data_ptr(),
         ]
         assert words[8] == nreq
         q = _device_view(words[0], (rows, d.q_rows), torch.bfloat16)
@@ -728,7 +728,7 @@ def _attention_context(layer):
 
 
 class Step:
-    """One verify step's real attention metadata and KV caches."""
+    """One verify step's real attention backends and KV caches."""
 
     def __init__(self, tiny: TinyModel, query_lens: list[int], seed: int) -> None:
         from tests.v1.attention.utils import (
@@ -751,9 +751,8 @@ class Step:
             arange_block_indices=True,
         )
         num_blocks = int(self.common.block_table_tensor.max()) + 1
-        builder_cls = AiterFlashAttentionBackend.get_builder_cls()
         self.names = [layer.self_attn.attn.layer_name for layer in tiny.layers]
-        self.metadata: dict[str, Any] = {}
+        self.attn_backends: dict[str, Any] = {}
         self.kv_caches: dict[str, torch.Tensor] = {}
         for kind, spec in tiny.kv_specs.items():
             names = [
@@ -762,8 +761,8 @@ class Step:
                 if (layer.self_attn.attn.impl.sliding_window == (2047, 0))
                 == (kind == "swa")
             ]
-            builder = builder_cls(spec, names, tiny.vllm_config, device)
-            metadata = builder.build(0, self.common)
+            backend = AiterFlashAttentionBackend(spec, names, tiny.vllm_config, device)
+            backend.prepare(self.common)
             for name in names:
                 raw = torch.zeros(
                     num_blocks * spec.page_size_bytes, dtype=torch.int8, device=device
@@ -771,7 +770,7 @@ class Step:
                 (view,) = dense_kv_cache_views(
                     raw, spec, num_blocks, 1, KVCacheLayout.LBHNC
                 )
-                self.metadata[name] = metadata
+                self.attn_backends[name] = backend
                 self.kv_caches[name] = view
         self.tokens = sum(query_lens)
         self.input_ids = torch.randint(
@@ -795,7 +794,7 @@ class Step:
         with (
             set_current_vllm_config(tiny.vllm_config),
             set_forward_context(
-                self.metadata,
+                self.attn_backends,
                 tiny.vllm_config,
                 num_tokens=self.tokens,
                 cudagraph_runtime_mode=mode,

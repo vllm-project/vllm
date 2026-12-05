@@ -9,17 +9,16 @@ from __future__ import annotations
 
 import importlib.util
 from enum import IntEnum
-from typing import Any
 
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.hpc.hpc_module import HpcModule
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.hpc_attn import HpcAttnMetadata
+from vllm.v1.attention.backends.hpc_attn import HpcAttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -52,16 +51,13 @@ def hpc_rope_norm_forward(
 
     Fully opaque to torch.compile (dynamo).
     """
-    forward_context: ForwardContext = get_forward_context()
-    attn_metadata: Any = forward_context.attn_metadata
-    if isinstance(attn_metadata, dict):
-        attn_metadata = attn_metadata[layer_name]
-
-    if attn_metadata is None:
+    backend = get_attention_backend(layer_name)
+    if backend is None:
         output.zero_()
         return
+    assert isinstance(backend, HpcAttentionBackend)
 
-    attn_layer = forward_context.no_compile_layers[layer_name]
+    attn_layer = get_forward_context().no_compile_layers[layer_name]
     # bind_kv_cache stores the per-layer KV cache as a single tensor
     # (num_blocks, num_kv_heads, block_size, 2 * head_size), so use it directly.
     kv_cache = attn_layer.kv_cache
@@ -75,7 +71,7 @@ def hpc_rope_norm_forward(
     )
 
     rope_norm = _hpc_rope_norm_instances[layer_name]
-    rope_norm._forward_impl(qkv, kv_cache, attn_metadata, attn_layer, output)
+    rope_norm._forward_impl(qkv, kv_cache, backend, attn_layer, output)
 
 
 direct_register_custom_op(
@@ -349,7 +345,7 @@ class HpcRopeNorm(CustomOp, HpcModule):
         self,
         qkv: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: HpcAttnMetadata,
+        backend: HpcAttentionBackend,
         attn_layer: torch.nn.Module,
         output: torch.Tensor,
     ) -> None:
@@ -384,12 +380,12 @@ class HpcRopeNorm(CustomOp, HpcModule):
                 "written by a separate scatter. Update hpc-ops to a build with "
                 "strided KV cache support to re-enable the fully fused write."
             )
-            slot_mapping = attn_metadata.slot_mapping
+            slot_mapping = backend.slot_mapping
 
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        num_prefill_reqs = attn_metadata.num_prefills
-        num_decode_reqs = attn_metadata.num_decodes
-        num_decode_tokens = attn_metadata.num_decode_tokens
+        num_actual_tokens = backend.num_actual_tokens
+        num_prefill_reqs = backend.num_prefills
+        num_decode_reqs = backend.num_decodes
+        num_decode_tokens = backend.num_decode_tokens
 
         qkv = qkv[:num_actual_tokens]
 
@@ -410,10 +406,10 @@ class HpcRopeNorm(CustomOp, HpcModule):
 
         # --- Prefill ---
         if num_prefill_reqs > 0:
-            seq_lens_prefill = attn_metadata.seq_lens[num_decode_reqs:]
-            cu_seqlens_prefill = attn_metadata.qo_indptr
-            max_seqlens = attn_metadata.max_query_len
-            block_table_prefill = attn_metadata.block_table_tensor[num_decode_reqs:]
+            seq_lens_prefill = backend.seq_lens[num_decode_reqs:]
+            cu_seqlens_prefill = backend.qo_indptr
+            max_seqlens = backend.max_query_len
+            block_table_prefill = backend.block_table_tensor[num_decode_reqs:]
             qkv_prefill = qkv[num_decode_tokens:]
             out_q_prefill = output[
                 num_decode_tokens : num_decode_tokens + num_prefill_tokens
@@ -460,7 +456,7 @@ class HpcRopeNorm(CustomOp, HpcModule):
                     out_k=out_k,
                     out_v=out_v,
                 )
-                attn_metadata.hpc_prefill_q_scale = q_scale
+                backend.hpc_prefill_q_scale = q_scale
             else:
                 hpc.rope_norm_store_kv(
                     kcache_arg,
@@ -489,12 +485,12 @@ class HpcRopeNorm(CustomOp, HpcModule):
 
         # --- Decode ---
         if num_decode_reqs > 0:
-            num_seq_kvcache = attn_metadata.seq_lens[:num_decode_reqs]
-            block_table_decode = attn_metadata.block_table_tensor[:num_decode_reqs]
+            num_seq_kvcache = backend.seq_lens[:num_decode_reqs]
+            block_table_decode = backend.block_table_tensor[:num_decode_reqs]
             qkv_decode = qkv[:num_decode_tokens]
             # Single-token decode: q_index is the per-request prefix sum
             # [0, 1, ..., num_decode_reqs].
-            decode_query_len = attn_metadata.decode_query_len
+            decode_query_len = backend.decode_query_len
             out_q_decode = output[:num_decode_tokens]
 
             if fused_kv_write:
@@ -521,7 +517,7 @@ class HpcRopeNorm(CustomOp, HpcModule):
                     qkv=qkv_decode,
                     cos_sin=self.cos_sin_cache,
                     num_seqlen_per_req=num_seq_kvcache,
-                    q_index=attn_metadata.qo_indptr_decode,
+                    q_index=backend.qo_indptr_decode,
                     kvcache_indices=kv_indices_arg,
                     is_prefill=False,
                     k_scale=k_scale,
@@ -535,9 +531,9 @@ class HpcRopeNorm(CustomOp, HpcModule):
                     out_k=out_k,
                     out_v=out_v,
                 )
-                attn_metadata.hpc_decode_q_scale = q_scale
+                backend.hpc_decode_q_scale = q_scale
                 if split_k_flag is not None:
-                    attn_metadata.hpc_split_k_flag = split_k_flag
+                    backend.hpc_split_k_flag = split_k_flag
             else:
                 hpc.rope_norm_store_kv(
                     kcache_arg,
@@ -545,7 +541,7 @@ class HpcRopeNorm(CustomOp, HpcModule):
                     qkv_decode,
                     self.cos_sin_cache,
                     num_seq_kvcache,
-                    attn_metadata.qo_indptr_decode,
+                    backend.qo_indptr_decode,
                     kv_indices_arg,
                     False,  # is_prefill
                     q_norm_weight=q_norm_weight,
@@ -564,10 +560,10 @@ class HpcRopeNorm(CustomOp, HpcModule):
                 self._scatter_kv_cache(key_cache, out_k, decode_slots)
                 self._scatter_kv_cache(value_cache, out_v, decode_slots)
 
-        # Signal HpcAttentionImpl that KV cache has already been written by
+        # Signal HpcAttentionBackend that KV cache has already been written by
         # rope_norm_store_kv[_fp8] above, so it should skip its own
         # reshape_and_cache_flash. Set after the fused kernels ran (either
         # prefill or decode branch); otherwise the standard KV-write path in
-        # the attention impl would kick in (which is what non-HpcRopeNorm
+        # the attention backend would kick in (which is what non-HpcRopeNorm
         # models rely on).
-        attn_metadata.hpc_kv_written = True
+        backend.hpc_kv_written = True

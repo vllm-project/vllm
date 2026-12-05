@@ -24,7 +24,7 @@ from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend, get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
@@ -39,7 +39,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -77,8 +77,8 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         DirectDCPTopKWorkspace,
     )
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 
@@ -584,29 +585,31 @@ def dcp_shardq_context(
     mla_layer_name = getattr(k_cache, "shardq_layer_name", "")
     if not mla_layer_name:
         return None
-    mla_metadata = forward_context.attn_metadata[mla_layer_name]
-    assert isinstance(mla_metadata, MLACommonMetadata)
-    gathered_context = mla_metadata.dcp_gathered_context
+    attn_backends = forward_context.attn_backends
+    assert isinstance(attn_backends, dict)
+    mla_backend = attn_backends[mla_layer_name]
+    assert isinstance(mla_backend, MLACommonBackend)
+    gathered_context = mla_backend.dcp_gathered_context
     if gathered_context is None:
         return None
     return mla_layer_name, gathered_context
 
 
 def should_skip_indexer_scoring(
-    mla_metadata: object, cudagraph_runtime_mode: CUDAGraphMode
+    mla_backend: object, cudagraph_runtime_mode: CUDAGraphMode
 ) -> bool:
     """Whether the indexer can skip scoring because the main MLA runs a pure
     prefill on dense MHA, which does not read the top-k indices.
 
     The indexer and main MLA may classify the same short extend differently
     because they use independent decode thresholds, so this takes the main MLA
-    metadata. The indexer K cache must still be written.
+    backend. The indexer K cache must still be written.
     """
-    prefill = getattr(mla_metadata, "prefill", None)
+    prefill = getattr(mla_backend, "prefill", None)
     return (
         cudagraph_runtime_mode != CUDAGraphMode.FULL
         and getattr(prefill, "route", None) is SparseMLAPrefillRoute.DENSE_MHA
-        and getattr(mla_metadata, "num_decode_tokens", -1) == 0
+        and getattr(mla_backend, "num_decode_tokens", -1) == 0
         and not torch.cuda.is_current_stream_capturing()
     )
 
@@ -643,9 +646,75 @@ def sparse_attn_indexer(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
 ) -> torch.Tensor:
-    # careful! this will be None in dummy run
+    return sparse_attn_indexer_with_backend(
+        get_attention_backend(_resolve_layer_name(k_cache_prefix)),
+        hidden_states,
+        k_cache_prefix,
+        kv_cache,
+        q_quant,
+        q_scale,
+        k,
+        weights,
+        quant_block_size,
+        scale_fmt,
+        topk_tokens,
+        head_dim,
+        max_model_len,
+        total_seq_lens,
+        topk_indices_buffer,
+        skip_k_cache_insert,
+        use_pcp,
+        pcp_shard_decode_requests,
+        dense_mha_metadata_layer_name,
+        use_fp4_cache,
+        dcp_rank,
+        dcp_world_size,
+        cp_kv_cache_interleave_size,
+        skip_topk_buffer_clear,
+        candidate_blocks,
+        candidate_block_size,
+        candidate_write,
+        topk_backend,
+        logits_dtype,
+        dcp_direct_topk_max_rows,
+    )
+
+
+def sparse_attn_indexer_with_backend(
+    indexer_backend: "AttentionBackend | None",
+    hidden_states: torch.Tensor,
+    k_cache_prefix: LayerNameType,
+    kv_cache: torch.Tensor,
+    q_quant: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k: torch.Tensor | None,
+    weights: torch.Tensor,
+    quant_block_size: int,
+    scale_fmt: str | None,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    total_seq_lens: int,
+    topk_indices_buffer: torch.Tensor,
+    skip_k_cache_insert: bool,
+    use_pcp: bool,
+    pcp_shard_decode_requests: bool,
+    dense_mha_metadata_layer_name: LayerNameType,
+    use_fp4_cache: bool = False,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
+    skip_topk_buffer_clear: bool = False,
+    candidate_blocks: torch.Tensor | None = None,
+    candidate_block_size: int = 0,
+    candidate_write: bool = False,
+    topk_backend: str = "auto",
+    logits_dtype: torch.dtype = torch.float32,
+    dcp_direct_topk_max_rows: int = 0,
+) -> torch.Tensor:
+    """`sparse_attn_indexer` on `indexer_backend`'s state (None in profile and
+    dummy runs)."""
     forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
@@ -679,8 +748,7 @@ def sparse_attn_indexer(
         and topk_tokens in (512, 1024, 2048)
     )
 
-    # assert isinstance(attn_metadata, dict)
-    if not isinstance(attn_metadata, dict):
+    if indexer_backend is None:
         # Reserve workspace for indexer during profiling run
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
@@ -776,17 +844,18 @@ def sparse_attn_indexer(
             candidate_block_size=candidate_block_size,
             candidate_write=candidate_write,
         )
-    attn_metadata_narrowed = attn_metadata[k_cache_prefix]
-    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
-    slot_mapping = attn_metadata_narrowed.slot_mapping
-    has_decode = attn_metadata_narrowed.num_decodes > 0
-    prefill_metadata = attn_metadata_narrowed.prefill
+    assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
+    attn_backends = forward_context.attn_backends
+    assert isinstance(attn_backends, dict)
+    slot_mapping = indexer_backend.slot_mapping
+    has_decode = indexer_backend.num_decodes > 0
+    prefill_metadata = indexer_backend.prefill
     # If all prefills are shorter than the compression ratio, chunks are empty:
     # there are no compressed KV entries to score or select with top-k.
     # Skip prefill workspace setup, which calls max() on the chunks and would
     # raise ValueError for an empty list.
     has_prefill = prefill_metadata is not None and bool(prefill_metadata.chunks)
-    num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    num_decode_tokens = indexer_backend.num_decode_tokens
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -827,7 +896,7 @@ def sparse_attn_indexer(
         )
     dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
     if dense_mha_layer and should_skip_indexer_scoring(
-        attn_metadata.get(dense_mha_layer), forward_context.cudagraph_runtime_mode
+        attn_backends.get(dense_mha_layer), forward_context.cudagraph_runtime_mode
     ):
         # Deliberately leave the buffer untouched; clearing it would be
         # unnecessary work.
@@ -841,7 +910,7 @@ def sparse_attn_indexer(
     if not skip_topk_buffer_clear:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
-        prefill_metadata = attn_metadata_narrowed.prefill
+        prefill_metadata = indexer_backend.prefill
         assert prefill_metadata is not None
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
@@ -857,9 +926,9 @@ def sparse_attn_indexer(
             assert num_decode_tokens == gathered_context.num_decode_tokens
             prefill_kv_cache = gathered_context.gather(
                 forward_context.no_compile_layers[mla_layer_name].kv_cache,
-                attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
+                attn_backends[mla_layer_name].block_table,  # type: ignore[attr-defined]
                 kv_cache,
-                attn_metadata_narrowed.block_table,
+                indexer_backend.block_table,
             )
             prefill_chunks = gathered_context.indexer_chunks
             prefill_dcp_world_size = 1
@@ -1099,7 +1168,7 @@ def sparse_attn_indexer(
             del logits
 
     if has_decode:
-        decode_metadata = attn_metadata_narrowed.decode
+        decode_metadata = indexer_backend.decode
         assert decode_metadata is not None
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
         decode_lens = decode_metadata.decode_lens
@@ -1193,7 +1262,7 @@ def sparse_attn_indexer(
                         kv_cache,
                         decode_metadata,
                         max_model_len,
-                        attn_metadata_narrowed.max_seq_len,
+                        indexer_backend.max_seq_len,
                         topk_backend,
                         topk_tokens,
                         topk_indices_buffer,
@@ -1295,7 +1364,7 @@ def sparse_attn_indexer(
             next_n,
             topk_indices,
             topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
+            indexer_backend.max_seq_len,
         )
 
         if decode_metadata.global_seq_lens is not None:
@@ -1631,7 +1700,7 @@ class SparseAttnIndexer(CustomOp):
         eager gather step, no per-request Python loop.
 
         `prefill_metadata.chunks` always has exactly one entry here:
-        `DeepseekV4CPUIndexerMetadataBuilder` overrides the base chunk
+        `DeepseekV4CPUIndexerBackend` overrides the base chunk
         split to always return the whole step's prefill batch as one
         chunk, since the base chunking only bounds CUDA/XPU's dense M*N
         logits tensor and flat K-gather workspace, neither of which this
@@ -1648,23 +1717,21 @@ class SparseAttnIndexer(CustomOp):
         )
 
         forward_context = get_forward_context()
-        attn_metadata = forward_context.attn_metadata
-        attn_metadata_narrowed: DeepseekV32IndexerMetadata | None = None
-        if isinstance(attn_metadata, dict):
-            metadata = attn_metadata[self.k_cache.prefix]
-            assert isinstance(metadata, DeepseekV32IndexerMetadata)
-            attn_metadata_narrowed = metadata
-        if attn_metadata_narrowed is None:
-            # Profiling/dummy run: no real metadata to act on.
+        attn_backends = forward_context.attn_backends
+        if attn_backends is None:
+            # Profiling/dummy run: no real state to act on.
             return self.topk_indices_buffer
+        assert isinstance(attn_backends, dict)
+        indexer_backend = attn_backends[self.k_cache.prefix]
+        assert isinstance(indexer_backend, DeepseekV32IndexerBackend)
 
         kv_cache = self.k_cache.kv_cache
         topk_tokens = self.topk_tokens
         topk_indices_buffer = self.topk_indices_buffer
-        slot_mapping = attn_metadata_narrowed.slot_mapping
-        has_decode = attn_metadata_narrowed.num_decodes > 0
-        has_prefill = attn_metadata_narrowed.num_prefills > 0
-        num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+        slot_mapping = indexer_backend.slot_mapping
+        has_decode = indexer_backend.num_decodes > 0
+        has_prefill = indexer_backend.num_prefills > 0
+        num_decode_tokens = indexer_backend.num_decode_tokens
 
         num_tokens = slot_mapping.shape[0]
         if k is not None:
@@ -1686,12 +1753,12 @@ class SparseAttnIndexer(CustomOp):
             assert topk_tokens == 512, (
                 "topk_transform_512_cpu only supports index_topk == 512."
             )
-            prefill_metadata = attn_metadata_narrowed.prefill
+            prefill_metadata = indexer_backend.prefill
             assert prefill_metadata is not None
             assert len(prefill_metadata.chunks) == 1, (
-                "forward_cpu expects the prefill metadata builder to always "
+                "forward_cpu expects the indexer backend to always "
                 "produce a single chunk -- see "
-                "DeepseekV4CPUIndexerMetadataBuilder._split_indexer_prefill_chunks."
+                "DeepseekV4CPUIndexerBackend._split_prefill_chunks."
             )
             chunk = prefill_metadata.chunks[0]
             # kv_cache is a per-layer view into vLLM's shared multi-layer
@@ -1751,7 +1818,7 @@ class SparseAttnIndexer(CustomOp):
                 )
 
         if has_decode:
-            decode_metadata = attn_metadata_narrowed.decode
+            decode_metadata = indexer_backend.decode
             assert decode_metadata is not None
             assert not decode_metadata.requires_padding, (
                 "CPU sparse indexer decode path does not support speculative "
@@ -1785,7 +1852,7 @@ class SparseAttnIndexer(CustomOp):
                     seq_lens,
                     block_table,
                     block_size,
-                    attn_metadata_narrowed.max_seq_len,
+                    indexer_backend.max_seq_len,
                 )
 
                 # out_page_indices is a required kernel output but unused:

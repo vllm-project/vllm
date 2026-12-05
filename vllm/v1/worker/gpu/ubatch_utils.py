@@ -41,6 +41,7 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
 
@@ -402,7 +403,7 @@ class UBatchRunner:
             input_batch, self.num_ubatches, uniform_token_count
         )
 
-        attn_metadata = []
+        attn_backends = []
         slot_mappings_by_layer = []
         is_padding = []
         for i, ubatch_slice in enumerate(ubatch_slices):
@@ -420,7 +421,7 @@ class UBatchRunner:
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
             )
-            attn_metadata.append(
+            attn_backends.append(
                 self.model_state.prepare_attn(
                     ubatch,
                     cg_mode,
@@ -440,14 +441,14 @@ class UBatchRunner:
         return UBatchState(
             slices=ubatch_slices,
             forward_contexts=self._make_forward_contexts(
-                ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
+                ubatch_slices, attn_backends, slot_mappings_by_layer, is_padding
             ),
         )
 
     def _make_forward_contexts(
         self,
         ubatch_slices: UBatchSlices,
-        attn_metadata: list[dict[str, Any]],
+        attn_backends: list[dict[str, "AttentionBackend"]],
         slot_mappings_by_layer: list[dict[str, torch.Tensor]],
         is_padding: list[torch.Tensor | None],
     ) -> list[ForwardContext]:
@@ -466,7 +467,7 @@ class UBatchRunner:
             )
             forward_contexts.append(
                 create_forward_context(
-                    attn_metadata[i],
+                    attn_backends[i],
                     self.vllm_config,
                     dp_metadata=DPMetadata.make(
                         self.parallel_config, num_tokens, num_tokens_across_dp

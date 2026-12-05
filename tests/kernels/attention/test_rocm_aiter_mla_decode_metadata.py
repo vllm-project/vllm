@@ -57,7 +57,7 @@ _CONTENT_METADATA_FIELDS = (
 )
 
 # The builder's get_mla_metadata_v1 call passes 6 input args then 6 output
-# buffers (see AiterMLAMetadataBuilder._build_decode). Output order -> field.
+# buffers (see AiterMLABackend._build_decode). Output order -> field.
 _NUM_INPUT_ARGS = 6
 _OUTPUT_ARG_FIELDS = (
     "work_meta_data",
@@ -109,7 +109,7 @@ def _build_decode_metadata():
         cache_dtype_str="fp8",
     )
 
-    builder_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class().get_builder_cls()
+    backend_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class()
 
     # The builder reads prefill_backend and the MLA latent dims off the layer,
     # so the stub carries both; the dims come from the model config to stay in
@@ -137,7 +137,7 @@ def _build_decode_metadata():
     captured: dict = {}
 
     with set_current_vllm_config(vllm_config):
-        builder = builder_cls(spec, [layer_name], vllm_config, device)
+        backend = backend_cls(spec, [layer_name], vllm_config, device)
         common_attn_metadata = create_common_attn_metadata(
             batch_spec, PAGE_SIZE, device, arange_block_indices=True
         )
@@ -152,12 +152,9 @@ def _build_decode_metadata():
             return real_get_mla_metadata_v1(*args, **kwargs)
 
         with patch("aiter.get_mla_metadata_v1", spy):
-            metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_attn_metadata,
-            )
+            backend.prepare(common_attn_metadata)
 
-    return metadata, captured
+    return backend, captured
 
 
 def _compute_golden_metadata(captured: dict) -> dict[str, torch.Tensor]:
@@ -196,15 +193,14 @@ def test_persistent_decode_metadata_matches_fp8_golden():
     # qlen=1 must take the persistent-metadata path for this to be meaningful.
     assert metadata.decode is not None
     assert metadata.decode.has_persistent_metadata
-    assert metadata.work_meta_data is not None
 
     golden = _compute_golden_metadata(captured)
 
     mismatched = [
         name
         for name in _CONTENT_METADATA_FIELDS
-        if getattr(metadata, name).shape != golden[name].shape
-        or not torch.equal(getattr(metadata, name), golden[name])
+        if getattr(metadata, f"_mla_{name}").shape != golden[name].shape
+        or not torch.equal(getattr(metadata, f"_mla_{name}"), golden[name])
     ]
     assert not mismatched, (
         "AITER MLA persistent decode metadata does not match the fp8/bf16 "

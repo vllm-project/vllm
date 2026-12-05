@@ -84,8 +84,8 @@ def test_load_start_phase(
     input_batch = SimpleNamespace(
         idx_mapping=request_indices, req_ids=request_ids, num_tokens=5
     )
-    attn_metadata = {"layer": object()}
-    connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
+    attn_backends = {"layer": object()}
+    connector.pre_forward(output, input_batch, attn_backends=attn_backends)
     assert events == (
         ["handle", "bind", "start"] if has_sync_kv_loads else ["handle", "bind"]
     )
@@ -100,7 +100,7 @@ def test_load_start_phase(
     assert kwargs["request_ids"] is request_ids
     assert kwargs["num_tokens"] == 5
     assert kwargs["scheduler_output"] is output
-    assert kwargs["attn_metadata"] is attn_metadata
+    assert kwargs["attn_backends"] is attn_backends
 
     # A subsequent step without a forward must not reuse the prior batch.
     connector.no_forward(_scheduler_output(False))

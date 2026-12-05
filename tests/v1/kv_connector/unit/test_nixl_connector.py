@@ -851,7 +851,7 @@ class TestNixlHandshake:
             # Mimic the model runner collecting the KV connector output.
             dummy_ctx = ForwardContext(
                 no_compile_layers={},
-                attn_metadata={},
+                attn_backends={},
                 slot_mapping={},
             )
             _before_load = time.perf_counter()
@@ -925,7 +925,7 @@ class TestNixlHandshake:
         while time.perf_counter() - start < timeout:
             dummy_ctx = ForwardContext(
                 no_compile_layers={},
-                attn_metadata={},
+                attn_backends={},
                 slot_mapping={},
             )
             _before_load = time.perf_counter()
@@ -1175,7 +1175,7 @@ class TestNixlHandshake:
         while time.perf_counter() - start < timeout:
             dummy_ctx = ForwardContext(
                 no_compile_layers={},
-                attn_metadata={},
+                attn_backends={},
                 slot_mapping={},
             )
             _before_load = time.perf_counter()
@@ -1993,7 +1993,7 @@ def test_kv_connector_stats(default_vllm_config, dist_init):
     # Start the transfer
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)
@@ -2066,7 +2066,7 @@ def test_reqs_to_send_deadline_rebased_to_worker_clock(default_vllm_config, dist
     connector.bind_connector_metadata(metadata)
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)
@@ -4176,7 +4176,7 @@ def test_aborted_request_removed_from_worker_in_batch(default_vllm_config, dist_
 
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)
@@ -4318,7 +4318,7 @@ def test_empty_recv_is_reported_only_when_awaited(
         awaiting_kvs=awaiting_kvs,
     )
     connector.bind_connector_metadata(metadata)
-    dummy_ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    dummy_ctx = ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={})
     connector.start_load_kv(dummy_ctx)
     connector.bind_connector_metadata(NixlConnectorMetadata())
     time.sleep(0.1)
@@ -4463,7 +4463,7 @@ def test_transfer_failure_logging(
 
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
 
@@ -4573,7 +4573,7 @@ def test_handshake_failure_returns_finished(default_vllm_config, dist_init):
 
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)
@@ -4650,7 +4650,7 @@ def test_transfer_setup_failure_returns_finished(
 
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)
@@ -4852,7 +4852,7 @@ def test_failed_request_skips_kv_postprocessing(
 
     dummy_ctx = ForwardContext(
         no_compile_layers={},
-        attn_metadata={},
+        attn_backends={},
         slot_mapping={},
     )
     connector.start_load_kv(dummy_ctx)

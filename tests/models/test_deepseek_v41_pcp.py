@@ -146,7 +146,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     )
     context = ForwardContext(
         no_compile_layers={},
-        attn_metadata={"swa": metadata},  # type: ignore[dict-item]
+        attn_backends={"swa": metadata},  # type: ignore[dict-item]
         slot_mapping={},
     )
     with override_forward_context(context):
@@ -248,7 +248,7 @@ def test_pcp_replay_pads_inputs_and_scatters_only_real_rows(rows):
     layers = DecoderReplayLayers(2, run_layers, lambda *args: None, set(), "swa")
     layers.replay_batch = ReplayBatch(
         torch.tensor(rows, dtype=torch.int64),
-        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}),
+        ForwardContext(no_compile_layers={}, attn_backends={}, slot_mapping={}),
         num_padded=4,
     )
     (output,) = layers(hidden)
@@ -349,7 +349,7 @@ def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     )
     hidden_states = torch.ones(2, 4)
     with override_forward_context(
-        ForwardContext(no_compile_layers={}, attn_metadata=None, slot_mapping={})
+        ForwardContext(no_compile_layers={}, attn_backends=None, slot_mapping={})
     ):
         assert attention(torch.arange(2), hidden_states) is hidden_states
     base_forward.assert_called_once()

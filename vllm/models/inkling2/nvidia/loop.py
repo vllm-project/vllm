@@ -32,7 +32,7 @@ from .ops.attn_res import attn_res
 from .ops.linear import linear_k_groups
 from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 from .ops.loop import blend_rms_norm, pair_rms_norm
-from .sconv import conv_metadata
+from .sconv import get_conv_backend
 
 logger = init_logger(__name__)
 
@@ -347,7 +347,7 @@ class Inkling2LoopModel(Inkling2Model):
         plan = [(False, False)] * 2
         if (
             workspace is not None
-            and conv_metadata(self.layers[0].conv_state) is not None
+            and get_conv_backend(self.layers[0].conv_state) is not None
         ):
             plan = workspace.plan(num_tokens)
         # (layer, pass) visits; the prelude and coda run as pass 0.

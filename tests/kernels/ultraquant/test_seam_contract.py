@@ -13,7 +13,10 @@ import inspect
 import textwrap
 
 from vllm.v1.attention.backends import ultraquant_attn
-from vllm.v1.attention.backends.turboquant_attn import TurboQuantAttentionImpl
+from vllm.v1.attention.backends.turboquant_attn import (
+    TurboQuantAttentionBackend,
+    TurboQuantAttentionImpl,
+)
 from vllm.v1.attention.backends.ultraquant_attn import UltraQuantAttentionImpl
 
 _SEAMS = ("_ensure_on_device", "_store_kv", "_decode_attention", "_prefill_attention")
@@ -95,9 +98,9 @@ def test_ultraquant_matches_turboquant_seam_contract():
                 f"TurboQuantAttentionImpl.{fn.attr} accepts {list(params)}"
             )
 
-    # 3. Every layer._tq_* attribute the inherited forward reads is set by
-    #    UltraQuant's _ensure_on_device.
-    required = _tq_attrs_read(TurboQuantAttentionImpl, "forward")
+    # 3. Every layer._tq_* attribute the inherited backend forward reads is set
+    #    by UltraQuant's _ensure_on_device.
+    required = _tq_attrs_read(TurboQuantAttentionBackend, "forward")
     provided = _tq_attrs_written(UltraQuantAttentionImpl, "_ensure_on_device")
     assert required, "expected inherited forward to read layer._tq_* attributes"
     assert required <= provided, (

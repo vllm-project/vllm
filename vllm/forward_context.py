@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
 
@@ -13,9 +13,15 @@ import vllm.envs as envs
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backend import AttentionBackend
+
+    AttnBackends: TypeAlias = (
+        dict[str, AttentionBackend] | list[dict[str, AttentionBackend]]
+    )
 
 logger = init_logger(__name__)
 
@@ -137,15 +143,12 @@ class DPMetadata:
 class ForwardContext:
     # copy from vllm_config.compilation_config.static_forward_context
     no_compile_layers: dict[str, Any]
-    attn_metadata: dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]]
+    attn_backends: "AttnBackends | None"
+    """Map from each attention layer's name to the backend instance holding its
+    group's state for this forward; a list of two such maps under DBO, one for
+    each microbatch. None when the forward has no attention state (profile and
+    dummy runs)."""
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]]
-    """
-    Type Dict[str, AttentionMetadata] for v1, map from layer_name of each
-    attention layer to its attention metadata
-    Type List[Dict[str, AttentionMetadata]] for DBO. List of size two, one
-    for each microbatch.
-    Set dynamically for each forward pass
-    """
     # set dynamically for each forward pass
     dp_metadata: DPMetadata | None = None
     # determine the cudagraph style at runtime to be FULL, PIECEWISE, or NONE.
@@ -197,6 +200,25 @@ class ForwardContext:
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
         )
 
+    @property
+    def attn_metadata(self) -> dict[str, Any] | list[dict[str, Any]] | None:
+        """Deprecated: each layer's `AttentionBackend.forward_context_entry`.
+        Use `attn_backends` or `get_attention_backend(layer_name)`."""
+        logger.warning_once(
+            "ForwardContext.attn_metadata is deprecated and will be removed in a "
+            "future release. Use ForwardContext.attn_backends or "
+            "vllm.forward_context.get_attention_backend(layer_name)."
+        )
+        if self.attn_backends is None:
+            return None
+        if isinstance(self.attn_backends, list):
+            return [_forward_context_entries(view) for view in self.attn_backends]
+        return _forward_context_entries(self.attn_backends)
+
+
+def _forward_context_entries(view: "dict[str, AttentionBackend]") -> dict[str, Any]:
+    return {name: backend.forward_context_entry for name, backend in view.items()}
+
 
 _forward_context: ForwardContext | None = None
 
@@ -214,6 +236,14 @@ def is_forward_context_available() -> bool:
     return _forward_context is not None
 
 
+def get_attention_backend(layer_name: str) -> "AttentionBackend | None":
+    """The backend instance holding the attention layer's state for the current
+    forward, or None when the forward has no attention state for the layer."""
+    attn_backends = get_forward_context().attn_backends
+    assert not isinstance(attn_backends, list)
+    return None if attn_backends is None else attn_backends.get(layer_name)
+
+
 def in_piecewise_cudagraph() -> bool:
     """Whether the current forward runs in piecewise cudagraph mode (graph
     segments separated by eager breaks), at capture or replay time."""
@@ -224,7 +254,7 @@ def in_piecewise_cudagraph() -> bool:
 
 
 def create_forward_context(
-    attn_metadata: Any,
+    attn_backends: "AttnBackends | None",
     vllm_config: VllmConfig,
     dp_metadata: DPMetadata | None = None,
     cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
@@ -243,7 +273,7 @@ def create_forward_context(
     return ForwardContext(
         no_compile_layers=vllm_config.compilation_config.static_forward_context,
         all_moe_layers=all_moe_layers,
-        attn_metadata=attn_metadata,
+        attn_backends=attn_backends,
         slot_mapping=slot_mapping or {},
         dp_metadata=dp_metadata,
         cudagraph_runtime_mode=cudagraph_runtime_mode,
@@ -272,7 +302,7 @@ def override_forward_context(forward_context: ForwardContext | None):
 
 @contextmanager
 def set_forward_context(
-    attn_metadata: Any,
+    attn_backends: "AttnBackends | None",
     vllm_config: VllmConfig,
     num_tokens: int | None = None,
     num_tokens_across_dp: torch.Tensor | None = None,
@@ -283,12 +313,12 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
 ):
-    """A context manager that stores the current forward context,
-    can be attention metadata, etc.
+    """A context manager that stores the current forward context: the attention
+    backend instances of the forward, etc.
     Here we can inject common logic for every model forward pass.
     """
     global forward_start_time
-    need_to_track_batchsize = track_batchsize and attn_metadata is not None
+    need_to_track_batchsize = track_batchsize and attn_backends is not None
     if need_to_track_batchsize:
         forward_start_time = time.perf_counter()
 
@@ -299,7 +329,7 @@ def set_forward_context(
             or vllm_config.parallel_config.use_sequence_parallel_moe
         )
         and vllm_config.parallel_config.is_moe_model is not False
-        and (attn_metadata is not None or num_tokens is not None)
+        and (attn_backends is not None or num_tokens is not None)
     ):
         # If num_tokens_across_dp hasn't already been initialized, then
         # initialize it here. Both DP padding and Microbatching will be
@@ -328,7 +358,7 @@ def set_forward_context(
         batch_descriptor = batch_descriptor or BatchDescriptor(num_tokens=num_tokens)
 
     additional_kwargs = current_platform.set_additional_forward_context(
-        attn_metadata=attn_metadata,
+        attn_backends=attn_backends,
         vllm_config=vllm_config,
         dp_metadata=dp_metadata,
         num_tokens=num_tokens,
@@ -339,7 +369,7 @@ def set_forward_context(
     )
 
     forward_context = create_forward_context(
-        attn_metadata,
+        attn_backends,
         vllm_config,
         dp_metadata,
         cudagraph_runtime_mode,

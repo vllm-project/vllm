@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -10,7 +11,7 @@ from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
-    SparseMLACommonMetadataBuilder,
+    SparseMLACommonBackend,
 )
 from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 from vllm.models.deepseek_v41.sparse_mla import (
@@ -27,9 +28,8 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     BuildPrefillChunkMetadataKernel,
     DeepseekV4IndexerBackend,
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
     get_max_prefill_buffer_size,
 )
@@ -76,7 +76,7 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, 1024)
     block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
-    builder = DeepseekV32IndexerMetadataBuilder(
+    builder = DeepseekV32IndexerBackend(
         kv_cache_spec=kv_cache_spec,
         layer_names=["dummy"],
         vllm_config=vllm_config,
@@ -108,7 +108,8 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
         causal=True,
     )
 
-    metadata = builder.build(0, common)
+    builder.prepare(common)
+    metadata = builder
 
     assert metadata.decode is not None
     assert metadata.decode.write_max_decode_len == configured_max_decode_len
@@ -201,13 +202,14 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
         indices=indices,
     ).clone()
 
-    builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+    builder: Any = object.__new__(DeepseekV32IndexerBackend)
     builder.dcp_world_size = 1
     builder.compress_ratio = 16
     builder.num_sms = num_sms
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = builder
+    vars(metadata).update(
         seq_lens=seq_lens,
         max_seq_len=128,
         slot_mapping=torch.zeros(num_reqs, dtype=torch.int64, device=device),
@@ -226,10 +228,10 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
         block_table=block_table,
     )
 
-    builder.update_draft_decode_metadata(metadata)
+    metadata.update_draft_decode()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        builder.update_draft_decode_metadata(metadata)
+        metadata.update_draft_decode()
 
     seq_lens.copy_(torch.tensor([32, 48, 80], dtype=torch.int32, device=device))
     graph.replay()
@@ -254,12 +256,12 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
 @requires_accelerator
 @pytest.mark.parametrize("compress_ratio", [1, 4])
 def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ratio):
-    """Without a prior build(), the refresh must not keep the last batch's state."""
+    """Without a prior prepare(), the refresh must not keep the last batch's state."""
     monkeypatch.setattr(indexer_module, "has_deep_gemm", lambda: False)
     device = torch.device(DEVICE_TYPE)
     num_reqs, width = 3, 8
 
-    builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+    builder: Any = object.__new__(DeepseekV32IndexerBackend)
     builder.dcp_world_size = 1
     builder.compress_ratio = compress_ratio
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
@@ -281,7 +283,8 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
         0, 1000, (num_reqs, width), dtype=torch.int32, device=device
     )
     seq_lens = torch.tensor([17, 33, 65], dtype=torch.int32, device=device)
-    metadata = DeepseekV32IndexerMetadata(
+    metadata = builder
+    vars(metadata).update(
         seq_lens=seq_lens,
         max_seq_len=128,
         slot_mapping=torch.zeros(num_reqs, dtype=torch.int64, device=device),
@@ -293,7 +296,7 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
         block_table=request_block_table,
     )
 
-    builder.update_draft_decode_metadata(metadata)
+    metadata.update_draft_decode()
 
     torch.testing.assert_close(decode.block_table, request_block_table)
     torch.testing.assert_close(decode.indices, builder.arange_buffer[:num_reqs])
@@ -333,9 +336,7 @@ def test_device_token_request_mapping(query_lens, use_sparse_mla_builder):
     def build_mapping():
         if use_sparse_mla_builder:
             builder = SimpleNamespace(req_id_per_token_buffer=output)
-            return SparseMLACommonMetadataBuilder._build_req_id_per_token(
-                builder, common
-            )
+            return SparseMLACommonBackend._build_req_id_per_token(builder, common)
         return common.token_to_req_indices(output)
 
     result = build_mapping()
@@ -554,7 +555,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
 
 
 def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypatch):
-    builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
+    builder: Any = object.__new__(DeepseekV32IndexerBackend)
     builder.compress_ratio = 4
     builder.use_pcp = True
     builder.pcp_world_size = 4
@@ -619,7 +620,8 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
         causal=True,
     )
 
-    metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    builder.prepare(common)
+    metadata = builder
 
     assert fake_pcp_group.calls == 1
     assert metadata.num_decodes == 0
@@ -648,7 +650,7 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, 1024)
     block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
-    builder = DeepseekV32IndexerMetadataBuilder(
+    builder = DeepseekV32IndexerBackend(
         kv_cache_spec=kv_cache_spec,
         layer_names=["dummy"],
         vllm_config=vllm_config,
@@ -684,7 +686,8 @@ def test_indexer_builder_deepseek_v4_compressed_slot_mapping_uses_num_states():
         causal=True,
     )
 
-    md = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    builder.prepare(common)
+    md = builder
 
     # The compressed slot_mapping retains the original uncompressed size (40).
     # Only every compress_ratio-th position gets a valid slot; the rest are -1.
@@ -744,7 +747,7 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, max_model_len)
     block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
-    builder = DeepseekV32IndexerMetadataBuilder(
+    builder = DeepseekV32IndexerBackend(
         kv_cache_spec=kv_cache_spec,
         layer_names=["dummy"],
         vllm_config=vllm_config,
@@ -759,11 +762,8 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
     num_reqs = 3 * (workspace_rows // (max_model_len // compress_ratio)) + 1
     compressed_seq_lens = torch.full((num_reqs,), max_model_len // compress_ratio)
     query_lens = torch.ones(num_reqs, dtype=torch.int64)
-    chunks = builder._split_indexer_prefill_chunks(
-        compressed_seq_lens,
-        query_lens,
-        builder.max_prefill_buffer_size,
-        max_logits_bytes=10**15,
+    chunks = builder._split_prefill_chunks(
+        compressed_seq_lens, query_lens, max_logits_bytes=10**15
     )
     assert len(chunks) > 1
     for req_slice, _ in chunks:
@@ -807,7 +807,7 @@ def test_indexer_expanded_block_table_sized_by_decode_tokens():
     group = new_kv_cache_group(["layer"], kv_cache_spec)
     max_num_blocks = group.max_num_blocks_per_req(vllm_config, 1024)
     block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
-    builder = DeepseekV32IndexerMetadataBuilder(
+    builder = DeepseekV32IndexerBackend(
         kv_cache_spec=kv_cache_spec,
         layer_names=["dummy"],
         vllm_config=vllm_config,

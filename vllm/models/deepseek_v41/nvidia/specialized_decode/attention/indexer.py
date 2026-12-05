@@ -69,11 +69,11 @@ from vllm.utils.deep_gemm import (
     mqa_logits_use_mx_scales,
 )
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
     DeepSeekV32IndexerDecodeMetadata,
-    DeepseekV32IndexerMetadata,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
-    DeepseekV41SparseIndexerMetadata,
+    DeepseekV41SparseIndexerBackend,
     SparseMQARowsMetadata,
 )
 
@@ -210,25 +210,25 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
     """The first part of `decode_rows` for a step of `num_tokens` tokens:
     reset the top-k rows and build the slice's schedule. None when the stock
     indexer runs instead (and nothing was issued)."""
-    attn_metadata = get_forward_context().attn_metadata
-    metadata = (
-        attn_metadata.get(op.k_cache.prefix)
-        if isinstance(attn_metadata, dict)
+    attn_backends = get_forward_context().attn_backends
+    indexer_backend = (
+        attn_backends.get(op.k_cache.prefix)
+        if isinstance(attn_backends, dict)
         else None
     )
     if (
-        not isinstance(metadata, DeepseekV32IndexerMetadata)
-        or metadata.num_prefills > 0
-        or metadata.decode is None
+        not isinstance(indexer_backend, DeepseekV32IndexerBackend)
+        or indexer_backend.num_prefills > 0
+        or indexer_backend.decode is None
         # Varlen paged MQA logits without DCP.
-        or metadata.decode.indices is None
-        or metadata.decode.global_seq_lens is not None
+        or indexer_backend.decode.indices is None
+        or indexer_backend.decode.global_seq_lens is not None
         or not op.skip_k_cache_insert
     ):
         return None
-    num_rows = metadata.num_decode_tokens
+    num_rows = indexer_backend.num_decode_tokens
     tp_group = get_tp_group()
-    shard = row_shard_rows(num_rows, metadata.num_decodes, tp_group.world_size)
+    shard = row_shard_rows(num_rows, indexer_backend.num_decodes, tp_group.world_size)
     if shard is not None and any(
         buffer is not None and buffer.shape[0] < tp_group.world_size * shard
         for buffer in (op.topk_indices_buffer, op.candidate_blocks)
@@ -239,7 +239,10 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
         None
         if shard is None
         else row_shard_bounds(
-            num_rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
+            num_rows,
+            indexer_backend.num_decodes,
+            tp_group.world_size,
+            tp_group.rank_in_group,
         )
     )
     start, end = bounds or (0, num_rows)
@@ -255,7 +258,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
     if bounds is None and not fast_candidates:
         return None
 
-    decode = metadata.decode
+    decode = indexer_backend.decode
     assert decode.indices is not None
     op.topk_indices_buffer[:num_tokens] = -1
     schedule = decode.schedule_metadata
@@ -272,7 +275,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
         )
     return DecodeRowsPlan(
         decode,
-        metadata.max_seq_len,
+        indexer_backend.max_seq_len,
         num_rows,
         shard,
         start,
@@ -472,18 +475,18 @@ class CandidateOverlap:
         self._forked = False
 
     def _decode_rows(self) -> tuple[SparseMQARowsMetadata, int] | None:
-        attn_metadata = get_forward_context().attn_metadata
-        metadata = (
-            attn_metadata.get(self.consumer.k_cache.prefix)
-            if isinstance(attn_metadata, dict)
+        attn_backends = get_forward_context().attn_backends
+        indexer_backend = (
+            attn_backends.get(self.consumer.k_cache.prefix)
+            if isinstance(attn_backends, dict)
             else None
         )
-        if not isinstance(metadata, DeepseekV41SparseIndexerMetadata):
+        if not isinstance(indexer_backend, DeepseekV41SparseIndexerBackend):
             return None
-        rows = metadata.sparse_decode
+        rows = indexer_backend.sparse_decode
         if rows is None or not rows.row_ke.numel():
             return None
-        return rows, metadata.sparse_block_kv
+        return rows, indexer_backend.sparse_block_kv
 
     def warm(self) -> None:
         """Create the side stream's schedule workspace from an eager step."""

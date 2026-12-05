@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnectorMetadata,
     )
+    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
@@ -475,13 +476,15 @@ class HiSparseConnectorWorker:
             handle.num_decode_tokens = 0
             handle.req_id_per_token = None
 
-    def prepare_forward(self, attn_metadata: Mapping[str, Any] | None) -> None:
-        if attn_metadata is None:
+    def prepare_forward(
+        self, attn_backends: Mapping[str, AttentionBackend] | None
+    ) -> None:
+        if attn_backends is None:
             return
         for layer_name, handle in self._group_leaders:
-            metadata = attn_metadata.get(layer_name)
-            if metadata is not None:
-                handle.prepare_group_for_batch(metadata)
+            backend = attn_backends.get(layer_name)
+            if backend is not None:
+                handle.prepare_group_for_batch(backend)
 
     def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
         """Snapshot the rows this forward will write, off the compute stream.

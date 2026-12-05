@@ -36,7 +36,7 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig, VllmConfig
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
-        SparseMLACommonMetadata,
+        SparseMLACommonBackend,
     )
     from vllm.v1.attention.backend import CommonAttentionMetadata
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 class ShardQMetadata:
     """This step's ShardQ: which TP rank attends which of the tokens after
     `num_decode_tokens` head-sharded decode tokens (ids relative to the first
-    of them), and the forward_mqa metadata of this rank's tokens.
+    of them), and the step state forward_mqa runs this rank's tokens on.
     """
 
     num_decode_tokens: int
@@ -57,8 +57,9 @@ class ShardQMetadata:
     # CPU view for backends that plan using host sequence-length bounds.
     local_token_ids_cpu: np.ndarray | None = None
     sequence_parallel: bool = False
-    # forward_mqa metadata of this rank's tokens, which run with all heads.
-    attn_metadata: "SparseMLACommonMetadata" = field(init=False)
+    # The backend holding the step state of this rank's tokens, which run
+    # with all heads.
+    backend: "SparseMLACommonBackend" = field(init=False)
     # Under DCP, the gathered context this rank's tokens attend instead of the
     # DCP-local caches (vllm.v1.attention.ops.dcp_shardq).
     gathered_context: "DcpShardQContext | None" = None

@@ -29,10 +29,6 @@ class _MultipleOf16(AttentionBackend):
         raise NotImplementedError
 
     @staticmethod
-    def get_builder_cls():
-        raise NotImplementedError
-
-    @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None):
         return [MultipleOf(16)]
 

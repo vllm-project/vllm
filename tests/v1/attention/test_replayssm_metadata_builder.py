@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ReplaySSM metadata from BaseMambaAttentionMetadataBuilder.
+"""ReplaySSM state from MambaCommonBackend.
 
 Triton ReplaySSM plans write_pos/is_flush on the GPU (see
-tests/kernels/mamba/test_replayssm_plan.py); the builder only supplies the
+tests/kernels/mamba/test_replayssm_plan.py); the backend only supplies the
 persistent buffers that planning fills, plus align-mode sequence lengths.
 """
 
@@ -14,7 +14,7 @@ import torch
 
 from tests.v1.attention.utils import (
     BatchSpec,
-    MockMambaBuilder,
+    MockMambaBackend,
     create_common_attn_metadata,
     create_vllm_config,
 )
@@ -55,13 +55,13 @@ def _make_mamba_spec(
     )
 
 
-def _create_replayssm_builder(
+def _create_replayssm_backend(
     buffer_len: int,
     enable_prefix_caching: bool = False,
     *,
     mamba_backend: MambaBackendEnum = MambaBackendEnum.TRITON,
     num_speculative_tokens: int = 0,
-) -> MockMambaBuilder:
+) -> MockMambaBackend:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=BLOCK_SIZE
     )
@@ -77,7 +77,7 @@ def _create_replayssm_builder(
             method="ngram",
             num_speculative_tokens=num_speculative_tokens,
         )
-    return MockMambaBuilder(
+    return MockMambaBackend(
         _make_mamba_spec(buffer_len, mamba_backend, num_speculative_tokens),
         ["layer0"],
         vllm_config,
@@ -85,55 +85,55 @@ def _create_replayssm_builder(
     )
 
 
-def _build(
-    builder: MockMambaBuilder,
+def _prepare(
+    backend: MockMambaBackend,
     case: ReplaySSMBuildCase,
     num_accepted_tokens: torch.Tensor | None = None,
-):
+) -> MockMambaBackend:
     batch = BatchSpec(seq_lens=case.seq_lens, query_lens=case.query_lens)
     common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
         is_prefilling=torch.tensor(case.is_prefilling, dtype=torch.bool),
     )
-    return builder.build(0, common, num_accepted_tokens=num_accepted_tokens)
+    backend.prepare(common, num_accepted_tokens=num_accepted_tokens)
+    return backend
 
 
 @pytest.mark.parametrize(
     "enable_prefix_caching", [False, True], ids=["no_prefix_caching", "prefix_caching"]
 )
 def test_triton_replayssm_planning_buffers(enable_prefix_caching):
-    builder = _create_replayssm_builder(16, enable_prefix_caching)
+    backend = _create_replayssm_backend(16, enable_prefix_caching)
     case = ReplaySSMBuildCase(
         seq_lens=[106, 113, 140],
         query_lens=[1, 1, 34],
         is_prefilling=[False, False, True],
     )
-    first = _build(builder, case)
-    second = _build(builder, case)
-
-    assert first.num_decodes == 2
-    for meta in (first, second):
+    pointers = []
+    for _ in range(2):
+        meta = _prepare(backend, case)
+        assert meta.num_decodes == 2
         assert meta.write_pos_d is not None and meta.is_flush_d is not None
         assert meta.write_pos_d.shape == (2,) and meta.is_flush_d.shape == (2,)
         assert meta.bc_pre_scratch is not None
+        pointers.append((meta.write_pos_d.data_ptr(), meta.is_flush_d.data_ptr()))
     # Persistent buffers: the planning kernel writes them in place.
-    assert second.write_pos_d.data_ptr() == first.write_pos_d.data_ptr()
-    assert second.is_flush_d.data_ptr() == first.is_flush_d.data_ptr()
+    assert pointers[0] == pointers[1]
 
     if enable_prefix_caching:
-        assert first.replayssm_align_block_size == BLOCK_SIZE
-        assert first.replayssm_seq_lens_d is not None
-        assert first.replayssm_seq_lens_d.tolist() == case.seq_lens
+        assert meta.replayssm_align_block_size == BLOCK_SIZE
+        assert meta.replayssm_seq_lens_d is not None
+        assert meta.replayssm_seq_lens_d.tolist() == case.seq_lens
     else:
-        assert first.replayssm_align_block_size == 0
-        assert first.replayssm_seq_lens_d is None
+        assert meta.replayssm_align_block_size == 0
+        assert meta.replayssm_seq_lens_d is None
 
 
 def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
-    builder = _create_replayssm_builder(16, num_speculative_tokens=3)
+    backend = _create_replayssm_backend(16, num_speculative_tokens=3)
     # Single-token prefill chunk with prior state, run as a decode row.
     case = ReplaySSMBuildCase(seq_lens=[100], query_lens=[1], is_prefilling=[True])
 
-    meta = _build(builder, case)
+    meta = _prepare(backend, case)
 
     assert meta.query_start_loc_d is not None
     assert meta.query_start_loc_d.tolist() == [0, 1]
@@ -152,15 +152,15 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
         if not hasattr(checkpointing_ssu, "allocate_checkpointing_ssu_scratch"):
             pytest.skip("requires FlashInfer ReplaySSM autotuning support")
 
-    builder = _create_replayssm_builder(
+    backend = _create_replayssm_backend(
         16,
         mamba_backend=mamba_backend,
         num_speculative_tokens=3,
     )
-    builder.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    backend.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
-    first = _build(
-        builder,
+    first = _prepare(
+        backend,
         ReplaySSMBuildCase(
             seq_lens=[106, 106],
             query_lens=[1, 1],
@@ -172,8 +172,8 @@ def test_replayssm_tracker_state_indices_are_stable_for_full_cudagraph(
     assert first_indices.is_contiguous()
     first_ptr = first_indices.data_ptr()
 
-    second = _build(
-        builder,
+    second = _prepare(
+        backend,
         ReplaySSMBuildCase(
             seq_lens=[122, 122],
             query_lens=[1, 1],

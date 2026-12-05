@@ -11,8 +11,7 @@ merges them, over those same kernels at `world` > 1.
 """
 
 import math
-from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar, Final
 
 import torch
 from torch import nn
@@ -23,7 +22,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_attention_backend
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_cp import IndexerCpPeers, get_indexer_cp_peers
 from vllm.models.minimax_m3.amd.ops.sparse_pa import ASM_PAGE_SIZE
@@ -32,8 +31,6 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerCache,
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
-    MiniMaxM3IndexerMetadata,
-    MiniMaxM3IndexerMetadataBuilder,
     MiniMaxM3IndexerPrefillMetadata,
 )
 
@@ -122,16 +119,8 @@ def _cp_score_buffer(
 
 
 class MiniMaxM3IndexerMSABackend(MiniMaxM3IndexerBackend):
-    """Indexer side-cache backend selecting the MSA builder."""
-
-    @staticmethod
-    def get_builder_cls() -> type["MiniMaxM3IndexerMSAMetadataBuilder"]:
-        return MiniMaxM3IndexerMSAMetadataBuilder
-
-
-@dataclass
-class MiniMaxM3IndexerMSAMetadata(MiniMaxM3IndexerMetadata):
-    """Adds the per-row shape the ragged top-k needs.
+    """The Triton indexer's step state plus the per-row shape the ragged
+    top-k needs.
 
     The uniform decode rows are recovered inside the kernel from `seq_lens` and
     the shared query length, which also clamps cudagraph padding rows to nothing.
@@ -142,15 +131,15 @@ class MiniMaxM3IndexerMSAMetadata(MiniMaxM3IndexerMetadata):
     """
 
     # [num_prefill_tokens] int32, causal block count per row.
-    prefill_num_valid_pages: torch.Tensor | None = None
+    prefill_num_valid_pages: torch.Tensor | None
     # [num_prefill_tokens] int32, the request each prefill row belongs to.
-    prefill_row_req_id: torch.Tensor | None = None
+    prefill_row_req_id: torch.Tensor | None
     # [num_prefill_tokens] int32, causal token count (position + 1) per row.
-    prefill_kv_lens: torch.Tensor | None = None
+    prefill_kv_lens: torch.Tensor | None
 
-
-class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
-    """The Triton indexer's metadata plus the prefill rows' causal shape."""
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -158,25 +147,28 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         hf_config = vllm_config.model_config.hf_config
         text_config = getattr(hf_config, "text_config", hf_config)
-        self.sparse_block_size = int(text_config.index_block_size)
+        self.sparse_block_size: Final = int(text_config.index_block_size)
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         # Companions to the base's num_valid_pages_buffer, for the two vectors
         # only the emitted table needs.
-        self.row_req_id_buffer = torch.empty(
+        self.row_req_id_buffer: Final = torch.empty(
             max_tokens, dtype=torch.int32, device=device
         )
-        self.kv_lens_buffer = torch.empty(max_tokens, dtype=torch.int32, device=device)
+        self.kv_lens_buffer: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
 
-    def build(
+    def prepare(
         self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> MiniMaxM3IndexerMSAMetadata:
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         num_reqs = common_attn_metadata.num_reqs
         num_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc = common_attn_metadata.query_start_loc
@@ -186,7 +178,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
+                decode_threshold=self.decode_threshold,
                 require_uniform=True,
             )
         )
@@ -259,24 +251,21 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 block_table=block_table[:num_decodes],
                 max_seq_len=common_attn_metadata.max_seq_len,
                 decode_query_len=decode_query_len,
-                max_decode_query_len=self.max_decode_query_len,
+                max_decode_query_len=self.decode_threshold,
             )
 
-        return MiniMaxM3IndexerMSAMetadata(
-            seq_lens=seq_lens,
-            max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            num_actual_tokens=num_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            prefill=prefill_metadata,
-            decode=decode_metadata,
-            prefill_num_valid_pages=prefill_num_valid_pages,
-            prefill_row_req_id=prefill_row_req_id,
-            prefill_kv_lens=prefill_kv_lens,
+        self._prepare_common(
+            common_attn_metadata,
+            num_decodes,
+            num_decode_tokens,
+            num_prefills,
+            num_prefill_tokens,
         )
+        self.prefill = prefill_metadata
+        self.decode = decode_metadata
+        self.prefill_num_valid_pages = prefill_num_valid_pages
+        self.prefill_row_req_id = prefill_row_req_id
+        self.prefill_kv_lens = prefill_kv_lens
 
 
 class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
@@ -607,20 +596,19 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         decode_page16_block_table: torch.Tensor | None = None,
         prefill_page16_block_table: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
+        indexer_backend = get_attention_backend(self.index_cache.prefix)
+        if indexer_backend is None:
             return None, None  # profiling run; caches unbound
-        md = attn_metadata[self.index_cache.prefix]
-        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        assert isinstance(indexer_backend, MiniMaxM3IndexerMSABackend)
         # The emitted page table addresses the main cache, whose blocks are a
         # different group's than the index cache's, so the top-k resolves the
         # selection through the attend's block table -- only the score pass reads
         # the index cache and takes the indexer's. It has to be the page-16
-        # rebase of that table, which the attend's own metadata builder does
-        # once per step; the indexer's metadata cannot reach another group's
-        # blocks, so the layer reads it off the attend and hands it in.
-        num_tokens = md.num_actual_tokens
-        nd = md.num_decode_tokens
+        # rebase of that table, which the attend's own backend does once per
+        # step; the indexer's state cannot reach another group's blocks, so the
+        # layer reads it off the attend and hands it in.
+        num_tokens = indexer_backend.num_actual_tokens
+        nd = indexer_backend.num_decode_tokens
         iq = index_query[:num_tokens].view(
             -1, self.num_index_heads, self.index_head_dim
         )
@@ -640,8 +628,8 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
 
-        if md.num_decodes > 0:
-            d = md.decode
+        if indexer_backend.num_decodes > 0:
+            d = indexer_backend.decode
             assert d is not None
             assert decode_page16_block_table is not None, (
                 "the MSA indexer's top-k emits the attend's page table and "
@@ -662,16 +650,16 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 sparse_ctx,
             )
 
-        if md.num_prefills > 0:
-            p = md.prefill
+        if indexer_backend.num_prefills > 0:
+            p = indexer_backend.prefill
             assert p is not None
             assert prefill_page16_block_table is not None, (
                 "the MSA indexer's top-k emits the attend's page table and "
                 "needs the page-16 rebase of the attend's prefill block table"
             )
-            assert md.prefill_num_valid_pages is not None
-            assert md.prefill_row_req_id is not None
-            assert md.prefill_kv_lens is not None
+            assert indexer_backend.prefill_num_valid_pages is not None
+            assert indexer_backend.prefill_row_req_id is not None
+            assert indexer_backend.prefill_kv_lens is not None
             prefill_topk = buf[:, nd:num_tokens, :]
             sparse_bt, sparse_ctx = self._table_rows(nd, num_tokens)
             self._prefill(
@@ -682,9 +670,9 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 prefill_page16_block_table,
                 sparse_bt,
                 sparse_ctx,
-                md.prefill_num_valid_pages,
-                md.prefill_row_req_id,
-                md.prefill_kv_lens,
+                indexer_backend.prefill_num_valid_pages,
+                indexer_backend.prefill_row_req_id,
+                indexer_backend.prefill_kv_lens,
             )
 
         return decode_topk, prefill_topk

@@ -20,7 +20,8 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -153,15 +154,15 @@ def _gather_replay_batch_kernel(
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
-    """Hands the batch's replay starts to the sliding-window builders."""
+    """Hands the batch's replay starts to the sliding-window backends."""
 
     def __init__(self, replay_start: torch.Tensor) -> None:
         self.replay_start = replay_start
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
-        if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
+        if isinstance(attn_backend, DeepseekSparseSWABackend):
             return {"replay_start": self.replay_start[:num_reqs]}
         return {}
 
@@ -223,7 +224,7 @@ class DeepseekV41ModelState(DefaultModelState):
     position from which it holds window KV (`NewRequestData.replay_start`).
     `prepare_attn` gathers those per batch, pads the replayed tokens' slots
     in the prefix-cacheable groups so the cached KV stays as is, and hands the
-    starts to the sliding-window metadata builders, whose kernels read no
+    starts to the sliding-window backends, whose kernels read no
     window KV below them. With the decoder side on
     (`model.decoder_replay_layers`) it also prepares the replay layers'
     batch in eager steps: each prefill's last `window` rows (one row for a
@@ -385,7 +386,7 @@ class DeepseekV41ModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, AttentionBackend]:
         if self._replay is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay = (
@@ -446,8 +447,10 @@ class DeepseekV41ModelState(DefaultModelState):
                     local_slot_mappings[cacheable_groups], dim=1
                 )
             assert model_specific_attn_metadata is None
-            model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
-        attn_metadata = self._build_attn_metadata(
+            if not for_capture:
+                # Captured graphs keep the backend's own replay-start buffer.
+                model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        attn_backends = self._prepare_attn_backends(
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -469,7 +472,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 kv_cache_config,
                 replay_start,
             )
-        return attn_metadata
+        return attn_backends
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         """Copy the batch's replay starts to their device buffer."""
@@ -477,8 +480,11 @@ class DeepseekV41ModelState(DefaultModelState):
             values, out=self._replay_start[:num_reqs]
         )
 
-    def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
+    def _prepare_attn_backends(
+        self, *args: Any, **kwargs: Any
+    ) -> dict[str, AttentionBackend]:
+        """The step's attention-backend preparation
+        (`DefaultModelState.prepare_attn`)."""
         return super().prepare_attn(*args, **kwargs)
 
     def _warm_up_replay_kernels(
@@ -644,7 +650,7 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
-        attn_metadata = super().prepare_attn(
+        attn_backends = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -658,7 +664,7 @@ class DeepseekV41ModelState(DefaultModelState):
         # The first replay layer wrote every row's window KV: its window starts
         # are the batch's.
         first_swa = layers.first_swa_prefix
-        attn_metadata[first_swa] = super().prepare_attn(
+        attn_backends[first_swa] = super().prepare_attn(
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -679,7 +685,7 @@ class DeepseekV41ModelState(DefaultModelState):
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
             create_forward_context(
-                attn_metadata,
+                attn_backends,
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,
@@ -834,16 +840,16 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         prefixes: set[str],
     ) -> list[list[AttentionGroup]]:
-        """Copies of the groups holding any of `prefixes`, with builders of their
-        own like a microbatch's: a builder keeps the metadata it built."""
+        """Copies of the groups holding any of `prefixes`, with instances of their
+        own like a microbatch's: an instance keeps the state it prepared."""
         own_groups = []
         for groups, kv_cache_group in zip(attn_groups, kv_cache_config.kv_cache_groups):
             copies = []
             for group in groups:
                 if prefixes.isdisjoint(group.layer_names):
                     continue
-                copy = replace(group, metadata_builders=[])
-                copy.create_metadata_builders(
+                copy = replace(group, instances=[])
+                copy.create_instances(
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,

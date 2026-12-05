@@ -317,6 +317,21 @@ def _impl():
     return Impl.__new__(Impl)
 
 
+def _state(starts, seq_lens, decodes=0, decode_tokens=0):
+    """The backend's per-step state the kernels' host plan reads."""
+    from vllm.v1.attention.backends.rocm_rdna_attn import RocmRdnaAttentionBackend
+
+    state = RocmRdnaAttentionBackend.__new__(RocmRdnaAttentionBackend)
+    state.query_start_loc_cpu = starts
+    state.seq_lens_cpu = seq_lens
+    state.query_start_loc = starts
+    state.max_seq_len = int(seq_lens.max())
+    state.num_decodes = decodes
+    state.num_decode_tokens = decode_tokens
+    state.plans = {}
+    return state
+
+
 def test_unsupported_head_size_falls_back_to_triton():
     """An unbuilt head size falls back to Triton."""
     from vllm.v1.kv_cache_interface import KVQuantMode
@@ -776,9 +791,7 @@ def _serve_batch(
 ):  # fmt: skip
     """The backend's prefill of a batch; leading decodes of decode_m tokens on
     the decode kernel. mm_ranges: each sequence's multimodal ranges;
-    mm_ranges_decode: the builder's rows of them for the decode kernel."""
-    import types
-
+    mm_ranges_decode: the backend's rows of them for the decode kernel."""
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     impl = _impl()
@@ -786,15 +799,8 @@ def _serve_batch(
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     impl._variant, impl._built, impl._cap, impl._max_seqs = None, None, 0, 64
-    md = types.SimpleNamespace(
-        query_start_loc_cpu=starts,
-        seq_lens_cpu=seq_lens,
-        query_start_loc=starts.to(q.device),
-        max_seq_len=int(seq_lens.max()),
-        num_decodes=decodes,
-        num_decode_tokens=decodes * decode_m,
-        plans={},
-    )
+    md = _state(starts, seq_lens, decodes, decodes * decode_m)
+    md.query_start_loc = starts.to(q.device)
     width = 1 + max(map(len, mm_ranges or [[]]))
     serve = impl._serve_mixed if decodes else impl._serve_prefill
     served = serve(
@@ -926,12 +932,12 @@ def test_mixed_batch_matches_reference(unit):
 @requires_gfx1151
 def test_mixed_batch_mm_prefix_matches_reference():
     """Decodes with their own images on the decode kernel, reading rows
-    0..nd-1 of the builder's buffer, beside a prefill chunk with more images
+    0..nd-1 of the backend's buffer, beside a prefill chunk with more images
     than a row holds, which leaves the decodes on the decode kernel."""
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadataBuilder,
+        RocmRdnaAttentionBackend,
     )
 
     v = hip.prefill_variants(32, 8, 128, 16, 0, torch.float16)[0]
@@ -948,7 +954,7 @@ def test_mixed_batch_mm_prefix_matches_reference():
         seq_lens_cpu_upper_bound=seq_lens,
         query_start_loc_cpu=starts,
     )
-    buf = RocmRdnaMetadataBuilder._mm_ranges_decode(
+    buf = RocmRdnaAttentionBackend._mm_ranges_decode(
         types.SimpleNamespace(device=q.device, _mm_rows=4), md
     )
     assert buf is not None and buf[2, 0] == 0
@@ -1024,8 +1030,6 @@ def test_prefill_batch_features():
 @requires_gfx1151
 def test_prefill_batch_needs_this_steps_host_copy():
     """A batch without this step's host query starts goes to Triton."""
-    import types
-
     from vllm.v1.kv_cache_interface import KVQuantMode
 
     v = hip.prefill_variants(32, 8, 128, 16, 0, torch.float16)[0]
@@ -1034,8 +1038,9 @@ def test_prefill_batch_needs_this_steps_host_copy():
     impl.num_heads, impl.num_kv_heads = v.num_q_heads, v.num_kv_heads
     impl.head_size = v.head_size
     kv = torch.empty(4, v.num_kv_heads, 16, 2 * v.head_size, dtype=v.dtype)
-    for starts in (None, torch.tensor([0, 5, 9], dtype=torch.int32)):
-        md = types.SimpleNamespace(query_start_loc_cpu=starts)
+    # A host copy of another batch: other sequences, or other query counts.
+    for starts in ([0, 12], [0, 5, 9]):
+        md = _state(torch.tensor(starts, dtype=torch.int32), torch.tensor([20]))
         served = impl._serve_prefill(
             kv,
             md,
@@ -1265,7 +1270,7 @@ def test_decode_mm_ranges_stop_at_count_and_capacity(case):
 
 @requires_gfx1151
 def test_graph_replay_follows_mm_ranges():
-    """A captured graph reads the ranges the builder rewrites in place each
+    """A captured graph reads the ranges the backend rewrites in place each
     step, and none are left over when they go back to empty."""
     v, module = _built(
         window=lambda x: not x,
@@ -1290,7 +1295,7 @@ def test_graph_replay_follows_mm_ranges():
         launch()
     m = v.max_query_len
     for ranges in ([], [(seq_len - m - 40, seq_len - 1)], []):
-        # As the builder: a smaller count leaves earlier ranges past it.
+        # As the backend: a smaller count leaves earlier ranges past it.
         flat = _decode_mm_buf(ranges, q.device)[: 1 + 2 * len(ranges)]
         buf[: flat.numel()].copy_(flat)
         out.zero_()
@@ -1312,7 +1317,7 @@ def test_batched_decode_follows_mm_ranges_per_sequence():
     scratch = hip.make_scratch(v, q.device, max_seqs=len(full))
     seq_lens = torch.tensor(full, device=q.device, dtype=torch.int32)
     out = torch.empty_like(q)
-    # A spare row, as the builder's buffer has one per max_num_seqs.
+    # A spare row, as the backend's buffer has one per max_num_seqs.
     buf = torch.zeros(len(full) + 1, 9, dtype=torch.int32, device=q.device)
 
     def launch():
@@ -1450,7 +1455,7 @@ def test_mm_ranges_decode_buffer(ranges, seq_len, query_len, expected):
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadataBuilder,
+        RocmRdnaAttentionBackend,
         mm_ranges_buffer,
     )
 
@@ -1462,7 +1467,7 @@ def test_mm_ranges_decode_buffer(ranges, seq_len, query_len, expected):
         seq_lens_cpu_upper_bound=None if seq_len is None else torch.tensor([seq_len]),
         query_start_loc_cpu=torch.tensor([0, query_len]),
     )
-    out = RocmRdnaMetadataBuilder._mm_ranges_decode(
+    out = RocmRdnaAttentionBackend._mm_ranges_decode(
         types.SimpleNamespace(device=device, _mm_rows=1), md
     )
     if expected is None:
@@ -1482,7 +1487,7 @@ def test_mm_ranges_decode_buffer_rows():
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadataBuilder,
+        RocmRdnaAttentionBackend,
         mm_ranges_buffer,
     )
 
@@ -1496,7 +1501,7 @@ def test_mm_ranges_decode_buffer_rows():
         seq_lens_cpu_upper_bound=torch.tensor([205, 300, 400, 900]),
         query_start_loc_cpu=torch.tensor([0, 3, 6, 9, 509]),
     )
-    out = RocmRdnaMetadataBuilder._mm_ranges_decode(
+    out = RocmRdnaAttentionBackend._mm_ranges_decode(
         types.SimpleNamespace(device=device, _mm_rows=4), md
     )
     assert buf[0, :3].tolist() == [1, 200, 209]
@@ -1507,13 +1512,13 @@ def test_mm_ranges_decode_buffer_rows():
 @requires_gfx1151
 @pytest.mark.parametrize("overshoot", [False, True], ids=["exact", "async_spec"])
 def test_mm_ranges_decode_builder_feeds_kernel(overshoot):
-    """The builder's buffer gives the kernel the mask of all the request's
+    """The backend's buffer gives the kernel the mask of all the request's
     ranges, also when seq_lens_cpu_upper_bound overshoots by M - 1 rejected
     drafts: the image then ends before the estimated query tokens."""
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadataBuilder,
+        RocmRdnaAttentionBackend,
     )
 
     v, module = _built(
@@ -1532,7 +1537,7 @@ def test_mm_ranges_decode_builder_feeds_kernel(overshoot):
         seq_lens_cpu_upper_bound=torch.tensor([seq_len + overshoot * (m - 1)]),
         query_start_loc_cpu=torch.tensor([0, m]),
     )
-    buf = RocmRdnaMetadataBuilder._mm_ranges_decode(
+    buf = RocmRdnaAttentionBackend._mm_ranges_decode(
         types.SimpleNamespace(device=q.device, _mm_rows=1), md
     )
     assert buf is not None
@@ -1546,12 +1551,12 @@ def test_mm_ranges_decode_builder_feeds_kernel(overshoot):
 @requires_gfx1151
 @pytest.mark.parametrize("overshoot", [False, True], ids=["exact", "async_spec"])
 def test_mm_ranges_decode_builder_feeds_batched_kernel(overshoot):
-    """The builder's rows give a batched build each sequence's mask, also when
+    """The backend's rows give a batched build each sequence's mask, also when
     seq_lens_cpu_upper_bound overshoots by M - 1 rejected drafts."""
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadataBuilder,
+        RocmRdnaAttentionBackend,
     )
 
     v, module = _built(batch=1, max_query_len=lambda m: m >= 4)
@@ -1570,7 +1575,7 @@ def test_mm_ranges_decode_builder_feeds_batched_kernel(overshoot):
         seq_lens_cpu_upper_bound=torch.tensor(lens) + overshoot * (m - 1),
         query_start_loc_cpu=torch.arange(len(lens) + 1) * m,
     )
-    buf = RocmRdnaMetadataBuilder._mm_ranges_decode(
+    buf = RocmRdnaAttentionBackend._mm_ranges_decode(
         types.SimpleNamespace(device=q.device, _mm_rows=4), md
     )
     assert buf is not None
@@ -1594,12 +1599,12 @@ def test_mm_ranges_decode_builder_feeds_batched_kernel(overshoot):
 
 @pytest.mark.parametrize("nseq", [1, 2], ids=["one_sequence", "batch"])
 def test_forward_passes_mm_ranges_to_the_decode_kernel(nseq):
-    """Forward hands the builder's buffer to the decode kernel, batched or
+    """Forward hands the backend's buffer to the decode kernel, batched or
     not."""
     import types
 
     from vllm.v1.attention.backends.rocm_rdna_attn import (
-        RocmRdnaMetadata,
+        RocmRdnaAttentionBackend,
     )
 
     impl = _impl()
@@ -1612,7 +1617,7 @@ def test_forward_passes_mm_ranges_to_the_decode_kernel(nseq):
     )
     impl._prepare = lambda kv_cache, **kwargs: (module, (None,) * 4)
     buf = torch.zeros(4, 3, dtype=torch.int32)
-    md = RocmRdnaMetadata.__new__(RocmRdnaMetadata)
+    md = RocmRdnaAttentionBackend.__new__(RocmRdnaAttentionBackend)
     for name, value in {
         "num_actual_tokens": 2 * nseq,
         "seq_lens": torch.tensor([100] * nseq),
@@ -1627,7 +1632,7 @@ def test_forward_passes_mm_ranges_to_the_decode_kernel(nseq):
     }.items():
         setattr(md, name, value)
     q = torch.zeros(2 * nseq, HQ, HEAD_DIM, dtype=torch.float16)
-    impl.forward(types.SimpleNamespace(), q, q, q, torch.empty(0), md, q.clone())
+    md.forward(types.SimpleNamespace(kv_cache=torch.empty(0)), impl, q, q, q, q.clone())
     assert len(passed) == 1 and passed[0] is buf
 
 

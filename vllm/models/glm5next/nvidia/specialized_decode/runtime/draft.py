@@ -149,14 +149,14 @@ class SpecializedDraft(LayerStages):
         context = get_forward_context()
         if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return None
-        by_layer = context.attn_metadata
-        if not isinstance(by_layer, dict) or not by_layer:
+        attn_backends = context.attn_backends
+        if not isinstance(attn_backends, dict) or not attn_backends:
             return None
-        rows = list(by_layer.values())
+        rows = list(attn_backends.values())
         for q in dict.fromkeys((self.q, 1)):
-            if b % q == 0 and all(is_decode(md, q, b) for md in rows):
+            if b % q == 0 and all(is_decode(backend, q, b) for backend in rows):
                 logger.info_once("Specialized draft captures %d-token steps", b)
-                return Step(q, positions, by_layer)
+                return Step(q, positions, attn_backends)
         logger.info_once("Specialized draft skips a %d-token capture", b)
         return None
 

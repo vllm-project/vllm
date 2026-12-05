@@ -18,7 +18,7 @@ from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
-    QSAIndexerMetadata,
+    QSAIndexerBackend,
     QSARawKeyCache,
     canonical_qsa_rope_positions,
 )
@@ -212,17 +212,17 @@ class QSAIndexer(nn.Module):
         """Expanded token-selection columns per row (used by HiSparse)."""
         return self.token_topk + self.compress_ratio - 1
 
-    def _metadata(
+    def _backends(
         self,
-    ) -> tuple[QSAIndexerMetadata, QSAIndexerMetadata] | None:
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
-        if not isinstance(metadata, dict):
+    ) -> tuple[QSAIndexerBackend, QSAIndexerBackend] | None:
+        attn_backends = get_forward_context().attn_backends
+        if isinstance(attn_backends, list):
+            attn_backends = attn_backends[0]
+        if attn_backends is None:
             return None
-        raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
+        raw = cast(QSAIndexerBackend, attn_backends[self.raw_key_cache.prefix])
         compressed = cast(
-            QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
+            QSAIndexerBackend, attn_backends[self.compressed_key_cache.prefix]
         )
         return raw, compressed
 
@@ -250,8 +250,8 @@ class QSAIndexer(nn.Module):
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
         read in that mode.
         """
-        metadata = self._metadata()
-        if metadata is None:
+        backends = self._backends()
+        if backends is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
                 return out, None
@@ -272,8 +272,8 @@ class QSAIndexer(nn.Module):
             qsa_select_paged_prefill,
         )
 
-        raw_metadata, compressed_metadata = metadata
-        num_tokens = raw_metadata.num_actual_tokens
+        raw_backend, compressed_backend = backends
+        num_tokens = raw_backend.num_actual_tokens
         projected_qk = projected_qk[:num_tokens]
         positions = positions[..., :num_tokens]
 
@@ -312,13 +312,13 @@ class QSAIndexer(nn.Module):
                 self.q_layernorm.variance_epsilon,
                 q,
                 raw_key_state_cache.kv_cache,
-                raw_metadata.slot_mapping,
-                raw_metadata.block_table,
-                raw_metadata.query_start_loc,
-                raw_metadata.logical_positions,
+                raw_backend.slot_mapping,
+                raw_backend.block_table,
+                raw_backend.query_start_loc,
+                raw_backend.logical_positions,
                 compressed_key_cache,
-                compressed_metadata.slot_mapping,
-                compressed_metadata.k_work_metadata,
+                compressed_backend.slot_mapping,
+                compressed_backend.k_work_metadata,
                 compress_ratio=self.compress_ratio,
                 mrope_section=getattr(self.rotary_emb, "mrope_section", None),
                 rope_pos_offset=(
@@ -346,7 +346,7 @@ class QSAIndexer(nn.Module):
             raw_key_cache = raw_key_state_cache.key_cache
             rope_position_cache = raw_key_state_cache.rope_position_cache
             if rope_position_cache is None:
-                position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(
+                position_rows = raw_backend.logical_positions.view(-1, 1, 1).expand(
                     -1, 1, 3
                 )
             else:
@@ -357,11 +357,11 @@ class QSAIndexer(nn.Module):
                 raw_keys.reshape(-1, 1, self.index_head_dim),
                 position_rows,
                 raw_key_cache,
-                raw_metadata.block_table,
-                raw_metadata.token_to_req,
-                raw_metadata.query_start_loc,
-                raw_metadata.logical_positions,
-                compressed_metadata.slot_mapping,
+                raw_backend.block_table,
+                raw_backend.token_to_req,
+                raw_backend.query_start_loc,
+                raw_backend.logical_positions,
+                compressed_backend.slot_mapping,
                 self.compress_ratio,
                 rope_position_cache,
             )
@@ -379,18 +379,18 @@ class QSAIndexer(nn.Module):
             )
             qsa_store_cache_rows(
                 compressed_key_cache,
-                compressed_metadata.slot_mapping,
+                compressed_backend.slot_mapping,
                 compressed_keys,
             )
             qsa_store_cache_rows(
                 raw_key_cache,
-                raw_metadata.slot_mapping,
+                raw_backend.slot_mapping,
                 raw_keys,
             )
             if rope_position_cache is not None:
                 qsa_store_cache_rows(
                     rope_position_cache,
-                    raw_metadata.slot_mapping,
+                    raw_backend.slot_mapping,
                     position_rows,
                 )
 
@@ -406,20 +406,20 @@ class QSAIndexer(nn.Module):
         elif out.shape != (num_tokens, self.block_topk):
             raise ValueError("QSA selection output has an invalid shape")
 
-        num_decode_tokens = compressed_metadata.num_decode_tokens
-        decode_query_len = compressed_metadata.decode_query_len
-        visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
+        num_decode_tokens = compressed_backend.num_decode_tokens
+        decode_query_len = compressed_backend.decode_query_len
+        visible_blocks = compressed_backend.visible_blocks[:num_tokens]
         block_indices = out
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
-            num_decodes = compressed_metadata.num_decodes
+            num_decodes = compressed_backend.num_decodes
             if num_decodes * decode_query_len != num_decode_tokens:
                 raise ValueError("QSA decode rows must form a uniform request batch")
             decode_slice = slice(0, num_decode_tokens)
             qsa_select_paged_decode(
                 q[decode_slice],
                 compressed_key_cache,
-                compressed_metadata.block_table[:num_decodes],
+                compressed_backend.block_table[:num_decodes],
                 visible_blocks[decode_slice],
                 self.token_topk,
                 self.compress_ratio,
@@ -430,19 +430,19 @@ class QSAIndexer(nn.Module):
 
         # Prefill requests follow the leading decode rows in the reordered batch.
         if num_decode_tokens < num_tokens:
-            num_decodes = compressed_metadata.num_decodes
+            num_decodes = compressed_backend.num_decodes
             prefill_slice = slice(num_decode_tokens, num_tokens)
             qsa_select_paged_prefill(
                 q[prefill_slice],
                 compressed_key_cache,
-                compressed_metadata.block_table[num_decodes:],
-                compressed_metadata.query_start_loc[num_decodes:],
+                compressed_backend.block_table[num_decodes:],
+                compressed_backend.query_start_loc[num_decodes:],
                 visible_blocks[prefill_slice],
                 self.token_topk,
                 self.compress_ratio,
-                compressed_metadata.max_query_len,
+                compressed_backend.max_query_len,
                 block_indices[prefill_slice],
-                compressed_metadata.max_seq_len,
+                compressed_backend.max_seq_len,
                 self.topk_backend,
             )
         return out, main_outputs

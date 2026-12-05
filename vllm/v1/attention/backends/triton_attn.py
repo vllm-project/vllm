@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """High-Performance Triton-only Attention layer."""
 
-from dataclasses import dataclass, replace
-from typing import ClassVar
+from dataclasses import replace
+from typing import Any, ClassVar, Final
 
 import torch
 
@@ -25,7 +25,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
@@ -59,257 +58,25 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
-@dataclass
-class TritonAttentionMetadata:
-    # NOTE(sang): Definition of context_len, query_len, and seq_len.
-    # |---------- N-1 iteration --------|
-    # |---------------- N iteration ---------------------|
-    # |- tokenA -|......................|-- newTokens ---|
-    # |---------- context_len ----------|
-    # |-------------------- seq_len ---------------------|
-    #                                   |-- query_len ---|
+def _max_seqs_64_segments(num_heads_kv: int) -> int:
+    """Largest batch whose decode uses 64 softmax segments instead of 16."""
+    # On SM120, batches whose 16-segment decode grid under-fills the SMs use
+    # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
+    # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
+    # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
+    if current_platform.is_cuda() and current_platform.is_device_capability((12, 0)):
+        programs = current_platform.num_compute_units()
+    elif current_platform.is_rocm():
+        from vllm.platforms.rocm import get_cdna_version
 
-    num_actual_tokens: int  # Number of tokens excluding padding.
-    max_query_len: int
-    query_start_loc: torch.Tensor
-    max_seq_len: int
-    seq_lens: torch.Tensor
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-
-    seq_threshold_3D: int
-    num_par_softmax_segments: int
-    softmax_segm_output: torch.Tensor
-    softmax_segm_max: torch.Tensor
-    softmax_segm_expsum: torch.Tensor
-
-    causal: bool | torch.Tensor
-
-    # Optional aot scheduling
-    scheduler_metadata: torch.Tensor | None = None
-    mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
-    mm_prefix_range_tensor: torch.Tensor | None = None
-    rswa_prefix_lens: torch.Tensor | None = None
-    rswa_window: int | None = None
-
-
-class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
-    # Step-dependent fields reference persistent input buffers directly.
-    supports_draft_decode_metadata_update = True
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-        self.block_size = kv_cache_spec.block_size
-
-        model_config = vllm_config.model_config
-        # Compatible with models with non-uniform per-layer head counts.
-        self.num_heads_q = get_num_attention_heads_from_layers(
-            vllm_config, layer_names
-        ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
-        self.num_heads_kv = kv_cache_spec.num_kv_heads
-        self.headdim = kv_cache_spec.head_size
-
-        # Check if CUDA Graphs are enabled for decode
-        self.decode_cudagraph_enabled = (
-            self.vllm_config.compilation_config.cudagraph_mode
-            in (
-                CUDAGraphMode.FULL_AND_PIECEWISE,
-                CUDAGraphMode.FULL_DECODE_ONLY,
-                CUDAGraphMode.FULL,
-            )
-        )
-
-        # The launch grid for the 2D kernel is defined as (num_q_blocks, num_heads_kv).
-        # A lower bound for num_q_blocks is the number of sequences.
-        # To ensure the minimum launch grid size is achieved, the number of sequences
-        # must be at least equal to the threshold below.
-        # If this threshold is not reached (i.e., the batch size is not large enough),
-        # the 3D kernel will be selected instead.
-        self.seq_threshold_3D = MIN_LAUNCH_GRID_SIZE_2D // self.num_heads_kv
-
-        # Modify the threshold if needed.
-        if self.decode_cudagraph_enabled:
-            capture_sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
-            assert capture_sizes, "CUDA Graphs enabled but no capture sizes specified."
-
-            # Select the CUDA Graph capture size closest to self.seq_threshold_3D
-            # as threshold. This ensures that each captured graph covers the
-            # correct execution path.
-            self.seq_threshold_3D = min(
-                capture_sizes,
-                key=lambda x: abs(x - self.seq_threshold_3D),
-            )
-
-        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
-        # On SM120, batches whose 16-segment decode grid under-fills the SMs use
-        # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
-        # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
-        # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
-        self.max_seqs_64_segments = 0
-        if current_platform.is_cuda() and current_platform.is_device_capability(
-            (12, 0)
-        ):
-            self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
-                NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
-            )
-        elif current_platform.is_rocm():
-            from vllm.platforms.rocm import get_cdna_version
-
-            # 64 segments stay faster until the 16-segment grid has about two
-            # programs per CU (measured on MI325X, 304 CUs).
-            if get_cdna_version() == 3:
-                self.max_seqs_64_segments = (
-                    2 * current_platform.num_compute_units() - 1
-                ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
-        headdim_padded = next_power_of_2(self.headdim)
-        max_query_len_3d = 1
-        speculative_config = vllm_config.speculative_config
-        # The INT4 launcher runs multi-query batches in 2D only.
-        if (
-            speculative_config is not None
-            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
-        ):
-            num_speculative_tokens = speculative_config.num_speculative_tokens or 0
-            query_len = 1 + num_speculative_tokens * (
-                2 if speculative_config.speculator_config.parallel_drafting else 1
-            )
-            max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
-        # Scratch is indexed by query token, including verification tokens.
-        max_num_seqs_3d = min(
-            self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
-        )
-        max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
-        if self.max_seqs_64_segments > 0:
-            self.num_par_softmax_segments = 64
-            # build() reuses this scratch at 16 segments with proportionally more rows.
-            max_num_tokens_3d = max(
-                min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
-                cdiv(
-                    max_num_tokens_3d,
-                    self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
-                ),
-            )
-        self.softmax_segm_output = torch.empty(
-            (
-                max_num_tokens_3d,
-                self.num_heads_q,
-                self.num_par_softmax_segments,
-                headdim_padded,
-            ),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.softmax_segm_max = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.softmax_segm_expsum = torch.empty(
-            (max_num_tokens_3d, self.num_heads_q, self.num_par_softmax_segments),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.rswa_window = model_config.rswa_window
-        # R-SWA restages prefix lengths in build(), which the no-op
-        # update_draft_decode_metadata() does not refresh.
-        self.supports_draft_decode_metadata_update = self.rswa_window is None
-        self.persistent_rswa_prefix_lens: torch.Tensor | None = None
-        if self.rswa_window is not None:
-            self.persistent_rswa_prefix_lens = torch.empty(
-                vllm_config.scheduler_config.max_num_seqs,
-                dtype=torch.int32,
-                device=device,
-            )
-
-    def build_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata
-    ) -> TritonAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
-        # When doing full graph capture, setting seq_lens to
-        # max_model_len will cause graph capture to be extremely
-        # slow, so here we set it to 1.
-        attn_metadata.seq_lens.fill_(1)
-        return attn_metadata
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> TritonAttentionMetadata:
-        num_reqs = common_attn_metadata.num_reqs
-        num_actual_tokens = common_attn_metadata.num_actual_tokens
-        max_query_len = common_attn_metadata.max_query_len
-
-        max_seq_len = common_attn_metadata.max_seq_len
-        query_start_loc = common_attn_metadata.query_start_loc
-        seq_lens = common_attn_metadata.seq_lens
-        block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
-
-        attn_metadata = TritonAttentionMetadata(
-            num_actual_tokens=num_actual_tokens,
-            max_query_len=max_query_len,
-            query_start_loc=query_start_loc,
-            max_seq_len=max_seq_len,
-            seq_lens=seq_lens,
-            block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
-            causal=common_attn_metadata.causal,
-            seq_threshold_3D=self.seq_threshold_3D,
-            num_par_softmax_segments=self.num_par_softmax_segments,
-            softmax_segm_output=self.softmax_segm_output,
-            softmax_segm_max=self.softmax_segm_max,
-            softmax_segm_expsum=self.softmax_segm_expsum,
-        )
-        if self.max_seqs_64_segments > 0 and (
-            self.max_seqs_64_segments < seq_lens.shape[0]
-            or self.softmax_segm_max.shape[0] < num_actual_tokens
-        ):
-            # The 16-segment grid fills the SMs, or the 64-segment rows cannot
-            # hold every query token: same scratch, 16-segment layout.
-            segments = NUM_PAR_SOFTMAX_SEGMENTS
-            attn_metadata.num_par_softmax_segments = segments
-            attn_metadata.softmax_segm_output = self.softmax_segm_output.view(
-                -1, self.num_heads_q, segments, self.softmax_segm_output.shape[-1]
-            )
-            attn_metadata.softmax_segm_max = self.softmax_segm_max.view(
-                -1, self.num_heads_q, segments
-            )
-            attn_metadata.softmax_segm_expsum = self.softmax_segm_expsum.view(
-                -1, self.num_heads_q, segments
-            )
-
-        mm_ranges = common_attn_metadata.mm_req_doc_ranges
-        if mm_ranges is not None:
-            attn_metadata.mm_prefix_range = mm_ranges
-            attn_metadata.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
-                mm_ranges, num_reqs, seq_lens.device
-            )
-
-        rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
-        if self.rswa_window is not None and rswa_prefix_lens is not None:
-            assert self.persistent_rswa_prefix_lens is not None
-            rswa_prefix_lens = rswa_prefix_lens.to(
-                device=self.device, dtype=torch.int32, non_blocking=True
-            )
-            persistent_prefix_lens = self.persistent_rswa_prefix_lens[:num_reqs]
-            persistent_prefix_lens.copy_(rswa_prefix_lens[:num_reqs])
-            attn_metadata.rswa_prefix_lens = persistent_prefix_lens
-            attn_metadata.rswa_window = self.rswa_window
-
-        return attn_metadata
-
-    def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
-        pass
+        # 64 segments stay faster until the 16-segment grid has about two
+        # programs per CU (measured on MI325X, 304 CUs).
+        if get_cdna_version() != 3:
+            return 0
+        programs = 2 * current_platform.num_compute_units()
+    else:
+        return 0
+    return (programs - 1) // (NUM_PAR_SOFTMAX_SEGMENTS * num_heads_kv)
 
 
 class TritonAttentionBackend(AttentionBackend):
@@ -380,10 +147,6 @@ class TritonAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["TritonAttentionImpl"]:
         return TritonAttentionImpl
 
-    @staticmethod
-    def get_builder_cls() -> type["TritonAttentionMetadataBuilder"]:
-        return TritonAttentionMetadataBuilder
-
     @classmethod
     def supports_head_size(cls, head_size: int) -> bool:
         return head_size >= 32
@@ -413,6 +176,296 @@ class TritonAttentionBackend(AttentionBackend):
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return True
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        model_config = vllm_config.model_config
+        compilation_config = vllm_config.compilation_config
+        num_heads_kv = kv_cache_spec.num_kv_heads
+        # Compatible with models with non-uniform per-layer head counts.
+        self.num_heads_q: Final = get_num_attention_heads_from_layers(
+            vllm_config, layer_names
+        ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
+
+        # The 2D kernel's launch grid is (num_q_blocks, num_heads_kv), and
+        # num_q_blocks is at least the number of sequences. Smaller batches than
+        # this threshold cannot reach the minimum grid size and use the 3D
+        # kernel instead.
+        seq_threshold_3D = MIN_LAUNCH_GRID_SIZE_2D // num_heads_kv
+        if compilation_config.cudagraph_mode in (
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            CUDAGraphMode.FULL,
+        ):
+            capture_sizes = compilation_config.cudagraph_capture_sizes
+            assert capture_sizes, "CUDA Graphs enabled but no capture sizes specified."
+            # Snap to the closest capture size so that each captured graph
+            # covers the correct execution path.
+            seq_threshold_3D = min(
+                capture_sizes, key=lambda x: abs(x - seq_threshold_3D)
+            )
+        self.seq_threshold_3D: Final = seq_threshold_3D
+
+        self.max_seqs_64_segments: Final = _max_seqs_64_segments(num_heads_kv)
+        max_query_len_3d = 1
+        speculative_config = vllm_config.speculative_config
+        # The INT4 launcher runs multi-query batches in 2D only.
+        if (
+            speculative_config is not None
+            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
+        ):
+            num_speculative_tokens = speculative_config.num_speculative_tokens or 0
+            query_len = 1 + num_speculative_tokens * (
+                2 if speculative_config.speculator_config.parallel_drafting else 1
+            )
+            max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
+        # Scratch is indexed by query token, including verification tokens.
+        max_num_seqs_3d = min(
+            self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
+        )
+        max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        num_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        if self.max_seqs_64_segments > 0:
+            num_segments = 64
+            # prepare() reuses this scratch at 16 segments with proportionally
+            # more rows.
+            max_num_tokens_3d = max(
+                min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
+                cdiv(max_num_tokens_3d, num_segments // NUM_PAR_SOFTMAX_SEGMENTS),
+            )
+        scratch_shape = (max_num_tokens_3d, self.num_heads_q, num_segments)
+        self._softmax_segm_output_buf: Final = torch.empty(
+            (*scratch_shape, next_power_of_2(self._softmax_segm_head_size())),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._softmax_segm_max_buf: Final = torch.empty(
+            scratch_shape, dtype=torch.float32, device=device
+        )
+        self._softmax_segm_expsum_buf: Final = torch.empty(
+            scratch_shape, dtype=torch.float32, device=device
+        )
+
+        self.rswa_window: Final = model_config.rswa_window
+        self._rswa_prefix_lens_buf: Final = (
+            torch.empty(
+                vllm_config.scheduler_config.max_num_seqs,
+                dtype=torch.int32,
+                device=device,
+            )
+            if self.rswa_window is not None
+            else None
+        )
+
+    def _softmax_segm_head_size(self) -> int:
+        """The head size of the split-K partial outputs."""
+        spec = self.kv_cache_spec
+        assert isinstance(spec, AttentionSpec)
+        return spec.head_size
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        return AttentionCGSupport.ALWAYS
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        # The update is a no-op: the step state references the persistent input
+        # buffers directly, except R-SWA's prefix lengths, restaged by prepare().
+        return self.rswa_window is None
+
+    def update_draft_decode(self) -> None:
+        pass
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        cm = common_attn_metadata
+        num_reqs = cm.num_reqs
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.max_query_len = cm.max_query_len
+        self.query_start_loc = cm.query_start_loc
+        self.max_seq_len = cm.max_seq_len
+        self.seq_lens = cm.seq_lens
+        self.block_table = cm.block_table_tensor
+        self.slot_mapping = cm.slot_mapping
+        self.causal = cm.causal
+
+        output = self._softmax_segm_output_buf
+        segm_max = self._softmax_segm_max_buf
+        expsum = self._softmax_segm_expsum_buf
+        if self.max_seqs_64_segments > 0 and (
+            self.max_seqs_64_segments < cm.seq_lens.shape[0]
+            or segm_max.shape[0] < self.num_actual_tokens
+        ):
+            # The 16-segment grid fills the SMs, or the 64-segment rows cannot
+            # hold every query token: same scratch, 16-segment layout.
+            segments = NUM_PAR_SOFTMAX_SEGMENTS
+            output = output.view(-1, self.num_heads_q, segments, output.shape[-1])
+            segm_max = segm_max.view(-1, self.num_heads_q, segments)
+            expsum = expsum.view(-1, self.num_heads_q, segments)
+        self.num_par_softmax_segments = segm_max.shape[2]
+        self.softmax_segm_output = output
+        self.softmax_segm_max = segm_max
+        self.softmax_segm_expsum = expsum
+
+        self.mm_prefix_range = cm.mm_req_doc_ranges
+        self.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
+            cm.mm_req_doc_ranges, num_reqs, cm.seq_lens.device
+        )
+
+        self.rswa_prefix_lens = None
+        if self._rswa_prefix_lens_buf is not None and cm.rswa_prefix_lens is not None:
+            prefix_lens = cm.rswa_prefix_lens.to(
+                device=self.device, dtype=torch.int32, non_blocking=True
+            )
+            self.rswa_prefix_lens = self._rswa_prefix_lens_buf[:num_reqs]
+            self.rswa_prefix_lens.copy_(prefix_lens[:num_reqs])
+
+        if for_cudagraph_capture:
+            # Capturing with seq_lens at max_model_len is extremely slow.
+            self.seq_lens.fill_(1)
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "TritonAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        # NOTE(woosuk): With piecewise CUDA graphs this runs in eager mode, where
+        # even views and slices cost measurable CPU time. Keep the op count low
+        # and benchmark any change.
+        if output_block_scale is not None:
+            raise NotImplementedError(
+                "fused block_scale output quantization is not yet supported"
+                " for TritonAttentionImpl"
+            )
+        num_actual_tokens = self.num_actual_tokens
+        if impl.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
+            self._forward_encoder(
+                impl,
+                query[:num_actual_tokens],
+                key[:num_actual_tokens],
+                value[:num_actual_tokens],
+                output[:num_actual_tokens],
+            )
+            return
+
+        # The KV cache arrives in logical (B, H, N, 2*hs) order. Per-token-head
+        # quantized caches are dequantized inline by the unified kernel.
+        kv_cache = layer.kv_cache
+        if impl._is_per_token_head_quant:
+            key_cache, value_cache = impl._pth_key_value_caches(kv_cache)
+            k_scale_cache = impl._k_scale_cache
+            v_scale_cache = impl._v_scale_cache
+            q_descale = k_descale = v_descale = None
+        else:
+            kv_cache = kv_cache.transpose(1, 2)
+            key_cache, value_cache = kv_cache.split(impl.head_size, dim=-1)
+            if (
+                is_quantized_kv_cache(impl.kv_cache_dtype)
+                and key_cache.dtype != impl.fp8_dtype
+            ):
+                key_cache = key_cache.view(impl.fp8_dtype)
+                value_cache = value_cache.view(impl.fp8_dtype)
+            if impl._set_kv_ptr_range:
+                set_triton_ptr_range(kv_cache, key_cache, value_cache)
+            descale_shape = (self.query_start_loc.shape[0] - 1, key_cache.shape[2])
+            q_descale = (
+                layer._q_scale
+                if (
+                    impl._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    and query.dtype == impl.fp8_dtype
+                )
+                else None
+            )
+            k_descale = layer._k_scale.expand(descale_shape)
+            v_descale = layer._v_scale.expand(descale_shape)
+            k_scale_cache = None
+            v_scale_cache = None
+
+        unified_attention(
+            q=query[:num_actual_tokens],
+            k=key_cache,
+            v=value_cache,
+            out=output[:num_actual_tokens],
+            cu_seqlens_q=self.query_start_loc,
+            max_seqlen_q=self.max_query_len,
+            seqused_k=self.seq_lens,
+            max_seqlen_k=self.max_seq_len,
+            softmax_scale=impl.scale,
+            causal=self.causal,
+            alibi_slopes=impl.alibi_slopes,
+            use_alibi_sqrt=impl.use_alibi_sqrt,
+            window_size=impl.sliding_window,
+            block_table=self.block_table,
+            softcap=impl.logits_soft_cap,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            seq_threshold_3D=self.seq_threshold_3D,
+            num_par_softmax_segments=self.num_par_softmax_segments,
+            softmax_segm_output=self.softmax_segm_output,
+            softmax_segm_max=self.softmax_segm_max,
+            softmax_segm_expsum=self.softmax_segm_expsum,
+            sinks=impl.sinks,
+            output_scale=output_scale,
+            mm_prefix_range=self.mm_prefix_range_tensor,
+            rswa_prefix_lens=self.rswa_prefix_lens,
+            rswa_window=self.rswa_window if self.rswa_prefix_lens is not None else None,
+            kv_quant_mode=impl._kv_quant_mode,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            chunk_lookback=impl.chunk_lookback,
+            use_td=impl.use_td,
+            mm_prefix_clamp_sliding_window=getattr(
+                layer, "mm_prefix_clamp_sliding_window", False
+            ),
+        )
+
+    def _forward_encoder(
+        self,
+        impl: "TritonAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Bidirectional attention over the step's Q, K and V, without a KV
+        cache."""
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            raise NotImplementedError(
+                "quantized KV cache is not supported for encoder attention"
+            )
+        query_start_loc = self.query_start_loc
+        context_attention_fwd(
+            q=query,
+            k=key,
+            v=value,
+            o=output,
+            b_start_loc=query_start_loc,
+            # No KV cache: K/V length is the query length, not seq_lens.
+            b_seq_len=query_start_loc[1:] - query_start_loc[:-1],
+            max_input_len=self.max_query_len,
+            is_causal=False,
+            softmax_scale=impl.scale,
+            sliding_window_q=impl.sliding_window[0],
+            sliding_window_k=impl.sliding_window[1],
+            sinks=impl.sinks,
+        )
 
 
 class TritonAttentionImpl(AttentionImpl):
@@ -602,165 +655,6 @@ class TritonAttentionImpl(AttentionImpl):
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
 
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: TritonAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Forward pass with Paged Attention impl. in Triton.
-
-        Args:
-            layer: The attention layer, providing the q/k/v quantization scales.
-            query: shape = [num_tokens, num_heads, head_size]
-            key: shape = [num_tokens, num_kv_heads, head_size]
-            value: shape = [num_tokens, num_kv_heads, head_size]
-            kv_cache: shape =
-                [num_blocks, num_kv_heads, block_size, 2 * head_size]
-            attn_metadata: Metadata for attention.
-            output: Tensor that the attention result is written into.
-            output_scale: Scale for fused output quantization.
-            output_block_scale: Block scale for fused output quantization;
-                not supported by this backend.
-
-        Returns:
-            shape = [num_tokens, num_heads * head_size]
-
-        """
-        if output_block_scale is not None:
-            raise NotImplementedError(
-                "fused block_scale output quantization is not yet supported"
-                " for TritonAttentionImpl"
-            )
-
-        if attn_metadata is None:
-            # Profiling run.
-            return output.fill_(0)
-
-        # IMPORTANT!
-        # NOTE(woosuk): With piece-wise CUDA graphs, this method is executed in
-        # eager-mode PyTorch. Thus, we need to be careful about any CPU overhead
-        # in this method. For example, `view` and `slice` (or `[:n]`) operations
-        # are surprisingly slow even in the case they do not invoke any GPU ops.
-        # Minimize the PyTorch ops in this method as much as possible.
-        # Whenever making a change in this method, please benchmark the
-        # performance to make sure it does not introduce any overhead.
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        # Handle encoder attention differently - no KV cache needed
-        if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
-            # For encoder attention,
-            # we use direct Q, K, V tensors without caching
-            return self._forward_encoder_attention(
-                query[:num_actual_tokens],
-                key[:num_actual_tokens],
-                value[:num_actual_tokens],
-                output[:num_actual_tokens],
-                attn_metadata,
-                layer,
-            )
-
-        # KV cache arrives in logical (B, H, N, 2*hs) order.
-        # Per-token-head quantized KV cache: handled by the core unified
-        # kernel, which dequantizes per-(token, head) inline via constexpr
-        # branches (INT8 / FP8) and dispatches to the packed INT4 kernel.
-        if self._is_per_token_head_quant:
-            key_cache, value_cache = self._pth_key_value_caches(kv_cache)
-            k_scale_cache = self._k_scale_cache
-            v_scale_cache = self._v_scale_cache
-            q_descale = k_descale = v_descale = None
-        # FP8 per-tensor / auto path (original flow).
-        else:
-            kv_cache = kv_cache.transpose(1, 2)
-            hs = self.head_size
-            key_cache, value_cache = kv_cache.split(hs, dim=-1)
-            if (
-                is_quantized_kv_cache(self.kv_cache_dtype)
-                and key_cache.dtype != self.fp8_dtype
-            ):
-                key_cache = key_cache.view(self.fp8_dtype)
-                value_cache = value_cache.view(self.fp8_dtype)
-            if self._set_kv_ptr_range:
-                set_triton_ptr_range(kv_cache, key_cache, value_cache)
-            descale_shape = (
-                attn_metadata.query_start_loc.shape[0] - 1,
-                key_cache.shape[2],
-            )
-            q_descale = (
-                layer._q_scale
-                if (
-                    self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
-                    and query.dtype == self.fp8_dtype
-                )
-                else None
-            )
-            k_descale = layer._k_scale.expand(descale_shape)
-            v_descale = layer._v_scale.expand(descale_shape)
-            k_scale_cache = None
-            v_scale_cache = None
-
-        cu_seqlens_q = attn_metadata.query_start_loc
-        seqused_k = attn_metadata.seq_lens
-        max_seqlen_q = attn_metadata.max_query_len
-        max_seqlen_k = attn_metadata.max_seq_len
-        block_table = attn_metadata.block_table
-
-        seq_threshold_3D = attn_metadata.seq_threshold_3D
-        num_par_softmax_segments = attn_metadata.num_par_softmax_segments
-        softmax_segm_output = attn_metadata.softmax_segm_output
-        softmax_segm_max = attn_metadata.softmax_segm_max
-        softmax_segm_expsum = attn_metadata.softmax_segm_expsum
-
-        mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
-
-        unified_attention(
-            q=query[:num_actual_tokens],
-            k=key_cache,
-            v=value_cache,
-            out=output[:num_actual_tokens],
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_q=max_seqlen_q,
-            seqused_k=seqused_k,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=self.scale,
-            causal=attn_metadata.causal,
-            alibi_slopes=self.alibi_slopes,
-            use_alibi_sqrt=self.use_alibi_sqrt,
-            window_size=self.sliding_window,
-            block_table=block_table,
-            softcap=self.logits_soft_cap,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
-            seq_threshold_3D=seq_threshold_3D,
-            num_par_softmax_segments=num_par_softmax_segments,
-            softmax_segm_output=softmax_segm_output,
-            softmax_segm_max=softmax_segm_max,
-            softmax_segm_expsum=softmax_segm_expsum,
-            sinks=self.sinks,
-            output_scale=output_scale,
-            mm_prefix_range=mm_prefix_range_tensor,
-            rswa_prefix_lens=attn_metadata.rswa_prefix_lens,
-            rswa_window=attn_metadata.rswa_window,
-            kv_quant_mode=self._kv_quant_mode,
-            k_scale_cache=k_scale_cache,
-            v_scale_cache=v_scale_cache,
-            chunk_lookback=self.chunk_lookback,
-            use_td=self.use_td,
-            mm_prefix_clamp_sliding_window=getattr(
-                layer, "mm_prefix_clamp_sliding_window", False
-            ),
-        )
-
-        return output
-
     def _pth_key_value_caches(
         self, kv_cache: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -774,55 +668,6 @@ class TritonAttentionImpl(AttentionImpl):
         if self._set_kv_ptr_range:
             set_triton_ptr_range(kv_cache, key_cache, value_cache)
         return key_cache, value_cache
-
-    def _forward_encoder_attention(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        output: torch.Tensor,
-        attn_metadata: TritonAttentionMetadata,
-        layer: torch.nn.Module,
-    ) -> torch.Tensor:
-        """Forward pass for encoder attention without KV cache.
-
-        Args:
-            query: shape = [num_encoder_tokens, num_heads, head_size]
-            key: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            value: shape = [num_encoder_tokens, num_kv_heads, head_size]
-            output: shape = [num_encoder_tokens, num_heads, head_size]
-            attn_metadata: Encoder attention metadata
-            layer: The attention layer
-
-        """
-        # Quantized KV cache is not supported for encoder attention.
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            raise NotImplementedError(
-                "quantized KV cache is not supported for encoder attention"
-            )
-
-        # Use encoder-specific metadata for sequence information
-        query_start_loc = attn_metadata.query_start_loc
-        # No KV cache: K/V length is the query length, not seq_lens.
-        seq_lens = query_start_loc[1:] - query_start_loc[:-1]
-        max_query_len = attn_metadata.max_query_len
-
-        # Call flash attention directly on Q, K, V tensors
-        context_attention_fwd(
-            q=query,
-            k=key,
-            v=value,
-            o=output,
-            b_start_loc=query_start_loc,
-            b_seq_len=seq_lens,
-            max_input_len=max_query_len,
-            is_causal=False,  # Encoder attention is bidirectional
-            softmax_scale=self.scale,
-            sliding_window_q=self.sliding_window[0],
-            sliding_window_k=self.sliding_window[1],
-            sinks=self.sinks,
-        )
-        return output
 
     def do_kv_cache_update(
         self,

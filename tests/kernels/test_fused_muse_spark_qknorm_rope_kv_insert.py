@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -448,22 +449,14 @@ def test_query_fusion_respects_attention_metadata(
     decode_dtype,
     expected_fp8,
 ):
-    from vllm.v1.attention.backends.flashinfer import FlashInferMetadata
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
-    metadata = FlashInferMetadata(
-        kv_cache_layout=None,
-        num_actual_tokens=2,
-        slot_mapping=None,
-        q_data_type_prefill=prefill_dtype,
-        q_data_type_decode=decode_dtype,
-        num_decodes=decode_tokens,
-        num_decode_tokens=decode_tokens,
-        num_prefills=int(prefill_tokens > 0),
-        num_prefill_tokens=prefill_tokens,
-        causal=True,
-        prefill=None,
-        decode=None,
-    )
+    metadata: Any = object.__new__(FlashInferBackend)
+    metadata.num_actual_tokens = 2
+    metadata.q_data_type_prefill = prefill_dtype
+    metadata.q_data_type_decode = decode_dtype
+    metadata.num_decode_tokens = decode_tokens
+    metadata.num_prefill_tokens = prefill_tokens
     layer = SimpleNamespace(
         attn_backend=SimpleNamespace(get_name=lambda: "FLASHINFER"),
         kv_cache_dtype="fp8",
@@ -501,17 +494,23 @@ def test_query_fusion_respects_attention_metadata(
 def test_attention_accepts_fused_fp8_query_without_requantizing(monkeypatch):
     """The model's FP8 Q must reach attention unchanged with BF16 output."""
     from vllm.model_executor.layers.attention import attention as attention_module
+    from vllm.v1.attention.backend import AttentionType, LayerConfig
 
     layer = attention_module.Attention.__new__(attention_module.Attention)
     torch.nn.Module.__init__(layer)
-    layer.kv_cache_dtype = "fp8"
+    layer.layer_config = LayerConfig(
+        num_heads=16,
+        num_kv_heads=16,
+        head_size=HEAD_DIM,
+        head_size_v=HEAD_DIM,
+        scale=1.0,
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="fp8",
+    )
     layer.impl = SimpleNamespace(supports_quant_query_input=True)
-    layer.num_heads = 16
-    layer.head_size = layer.head_size_v = HEAD_DIM
     layer.layer_name = "layer"
     layer.use_direct_call = True
     layer.attn_backend = SimpleNamespace(forward_includes_kv_cache_update=False)
-    layer.kv_sharing_target_layer_name = None
 
     def unexpected_quant(*args):
         pytest.fail("an already quantized query must not be quantized again")

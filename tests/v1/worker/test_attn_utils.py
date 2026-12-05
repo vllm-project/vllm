@@ -259,15 +259,15 @@ def test_get_kv_cache_layer_configs_tags_draft_layers(monkeypatch):
     assert layer_configs["draft"].is_draft and not layer_configs["target"].is_draft
 
 
-class _FakeMetadataBuilder:
+class _FakeInstance:
     def __init__(self, support: AttentionCGSupport, varlen_bound: int | None = None):
         self.support = support
         self.varlen_bound = varlen_bound
 
-    def get_cudagraph_support(self, *_args):
+    def get_cudagraph_support(self):
         return self.support
 
-    def get_varlen_cudagraph_max_query_len(self, *_args):
+    def get_varlen_cudagraph_max_query_len(self):
         return self.varlen_bound
 
 
@@ -296,8 +296,8 @@ def test_attention_checks_preserve_global_and_target_scoped_support():
         spec,
         0,
     )
-    target_group.metadata_builders = [
-        _FakeMetadataBuilder(AttentionCGSupport.ALWAYS)  # type: ignore[list-item]
+    target_group.instances = [
+        _FakeInstance(AttentionCGSupport.ALWAYS)  # type: ignore[list-item]
     ]
     draft_group = AttentionGroup(
         _DraftBackend,
@@ -305,8 +305,8 @@ def test_attention_checks_preserve_global_and_target_scoped_support():
         spec,
         0,
     )
-    draft_group.metadata_builders = [
-        _FakeMetadataBuilder(AttentionCGSupport.UNIFORM_BATCH)  # type: ignore[list-item]
+    draft_group.instances = [
+        _FakeInstance(AttentionCGSupport.UNIFORM_BATCH)  # type: ignore[list-item]
     ]
     groups = [[target_group, draft_group]]
 
@@ -374,12 +374,21 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
                     workspaces.append(name)
                     return torch.empty(0)
 
-        return SimpleNamespace(
-            __name__=name,
-            full_cls_name=lambda: name,
-            get_supported_kernel_block_sizes=lambda _spec=None: kernel_block_sizes,
-            get_supported_kernel_block_sizes_for_layers=lambda *_: kernel_block_sizes,
-            get_builder_cls=lambda: Builder,
+        return type(
+            name,
+            (AttentionBackend,),
+            dict(
+                full_cls_name=staticmethod(lambda: name),
+                get_supported_kernel_block_sizes=staticmethod(
+                    lambda _spec=None: kernel_block_sizes
+                ),
+                get_supported_kernel_block_sizes_for_layers=staticmethod(
+                    lambda *_: kernel_block_sizes
+                ),
+                get_builder_cls=staticmethod(lambda: Builder),
+                get_name=staticmethod(lambda: name),
+                get_impl_cls=staticmethod(lambda: None),
+            ),
         )
 
     target = backend("Target", [MultipleOf(16)], AttentionCGSupport.ALWAYS, False)
@@ -434,10 +443,10 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     assert kernel_block_sizes == [64]
     draft_group = attn_groups[0][1]
     assert draft_group.kernel_block_size == 64
-    assert not draft_group.metadata_builders
+    assert not draft_group.instances
 
     query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
-    attn_metadata = attn_utils.build_attn_metadata(
+    attn_backends = attn_utils.prepare_attn_backends(
         attn_groups,
         num_reqs=1,
         num_tokens=4,
@@ -450,7 +459,8 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         slot_mappings=torch.zeros(1, 4, dtype=torch.int64),
         kv_cache_config=kv_cache_config,
     )
-    assert attn_metadata == {"target": "Target"}
+    assert attn_backends.keys() == {"target"}
+    assert attn_backends["target"].forward_context_entry == "Target"
 
 
 def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
@@ -470,9 +480,9 @@ def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
         support: AttentionCGSupport,
         bound: int | None = None,
     ):
-        builder: Any = _FakeMetadataBuilder(support, bound)
+        instance: Any = _FakeInstance(support, bound)
         attn_group = AttentionGroup(backend, [layer_name], spec, 0)
-        attn_group.metadata_builders = [builder]
+        attn_group.instances = [instance]
         return attn_group
 
     target = group(_TargetBackend, "target", AttentionCGSupport.ALWAYS)
@@ -517,7 +527,9 @@ def test_flashinfer_sparse_full_graphs_exclude_prefill_keep_varlen_decode(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    group.metadata_builders = [object.__new__(backend.get_builder_cls())]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
     support = get_attn_cg_support(groups, config)
     compilation = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
@@ -558,12 +570,12 @@ def test_flashinfer_sparse_full_graphs_exclude_prefill_keep_varlen_decode(
     ids=["flashmla", "flashinfer_mla", "swa_flashinfer", "swa_flashmla", "compressor"],
 )
 @pytest.mark.parametrize("num_speculative_tokens", [0, 7])
-def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
+def test_dsv41_sparse_backends_keep_varlen_decode_graphs_only(
     module_name, backend_name, num_speculative_tokens
 ):
-    """DSV4.1 sparse builders graph varlen decode but not prefill (#59970).
+    """DSV4.1 sparse backends graph varlen decode but not prefill (#59970).
 
-    Prefill metadata is not graph-safe, so FULL capture must degrade to uniform
+    Prefill state is not graph-safe, so FULL capture must degrade to uniform
     decode batches sized by the speculation width instead of every batch.
     """
     backend = getattr(importlib.import_module(module_name), backend_name)
@@ -577,7 +589,9 @@ def test_dsv41_sparse_builders_keep_varlen_decode_graphs_only(
         block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
     )
     group = AttentionGroup(backend, ["target"], spec, 0)
-    group.metadata_builders = [object.__new__(backend.get_builder_cls())]
+    instance: Any = object.__new__(backend)
+    instance.vllm_config = config
+    group.instances = [instance]
     groups = [[group]]
 
     support = get_attn_cg_support(groups, config)
@@ -1290,12 +1304,21 @@ def _packed_group(
         state_content_bytes=row_bytes,
         tokens_per_state=tokens_per_state,
     )
-    backend = SimpleNamespace(
-        get_builder_cls=lambda: _TableBuilder,
-        get_supported_kernel_block_sizes=lambda _=None: supported_sizes,
-        get_supported_kernel_block_sizes_for_layers=lambda *_: supported_sizes,
-        get_name=lambda: "FAKE",
-        customize_spec=lambda spec: spec,
+    backend = type(
+        "_PackedBackend",
+        (AttentionBackend,),
+        dict(
+            get_builder_cls=staticmethod(lambda: _TableBuilder),
+            get_supported_kernel_block_sizes=staticmethod(
+                lambda _=None: supported_sizes
+            ),
+            get_supported_kernel_block_sizes_for_layers=staticmethod(
+                lambda *_: supported_sizes
+            ),
+            get_name=staticmethod(lambda: "FAKE"),
+            get_impl_cls=staticmethod(lambda: None),
+            customize_spec=staticmethod(lambda spec: spec),
+        ),
     )
     return AttentionGroup(backend, ["layer.0"], spec, 0)
 
@@ -1309,20 +1332,20 @@ def test_packed_compressed_group_gets_kernel_block_table():
     a bound view in kernel blocks that address the same packed-block rows."""
     row, stride_rows = 132, 5 * 64
     group = _packed_group(4, row, [128, 256])
-    group.create_metadata_builders(
+    group.create_instances(
         _VLLM_CONFIG,
         "cpu",
         kernel_block_size=1024,
         kv_cache_group=_kv_cache_group(group),
     )
-    assert group.get_metadata_builder().kv_cache_spec.block_size == 256
+    assert group.instances[0].kv_cache_spec.block_size == 256
 
     backing = torch.arange(3 * stride_rows).repeat_interleave(row)
     manager = backing.view(3, 1, stride_rows, row)[:, :, :256]
     pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.build_metadata(metadata)
+    table = group.prepare(metadata).forward_context_entry
     assert table.tolist() == [[0, 1, 2, 3, 10, 11, 12, 13]]
     assert torch.equal(pages[table[0, 4:], 0].flatten(0, 1), manager[2, 0])
 
@@ -1331,7 +1354,7 @@ def test_split_group_maps_manager_block_table():
     """Groups split in a dense layout keep manager block tables; builders get
     b * blocks_per_kv_block + j against the view allocated in kernel blocks."""
     group = _packed_group(4, 132, [128, 256])
-    group.create_metadata_builders(
+    group.create_instances(
         _VLLM_CONFIG,
         "cpu",
         kernel_block_size=256,
@@ -1343,11 +1366,11 @@ def test_split_group_maps_manager_block_table():
 
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.build_metadata(metadata)
+    table = group.prepare(metadata).forward_context_entry
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
 
 
-class _DraftAwareBackend:
+class _DraftAwareBackend(AttentionBackend):
     """Takes 512-token kernel pages, except on the draft layer."""
 
     @staticmethod
@@ -1356,6 +1379,7 @@ class _DraftAwareBackend:
 
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
+    get_impl_cls = staticmethod(lambda: None)
 
 
 def test_kernel_block_sizes_follow_each_groups_layers():
@@ -1379,7 +1403,7 @@ def test_kernel_block_sizes_follow_each_groups_layers():
     assert prepare_kernel_block_sizes(kv_cache_config, [[target]]) == [512]
     assert prepare_kernel_block_sizes(kv_cache_config, [[target, draft]]) == [64]
 
-    draft.create_metadata_builders(
+    draft.create_instances(
         _VLLM_CONFIG,
         "cpu",
         kernel_block_size=512,
@@ -1405,7 +1429,7 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     one: its kernel blocks address the manager blocks' rows."""
     row, stride_rows = 132, 20 * 64
     group = _packed_group(1, row, [64], spec_cls=SelfAddressedMLASpec)
-    group.create_metadata_builders(
+    group.create_instances(
         _VLLM_CONFIG,
         "cpu",
         kernel_block_size=1024,
@@ -1418,16 +1442,16 @@ def test_packed_token_cache_without_slot_mapping_is_split():
     metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
 
-    table = group.build_metadata(metadata)
+    table = group.prepare(metadata).forward_context_entry
 
-    assert group.get_metadata_builder().kv_cache_spec.block_size == 64
+    assert group.instances[0].kv_cache_spec.block_size == 64
     second_block = pages[table[0, 16:], 0].flatten(0, 1)
     assert torch.equal(second_block, manager[2, 0])
 
 
 def test_packed_token_cache_cannot_be_split():
     group = _packed_group(1, 1152, [64])
-    group.create_metadata_builders(
+    group.create_instances(
         _VLLM_CONFIG,
         "cpu",
         kernel_block_size=1024,
@@ -1519,7 +1543,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
     built: dict[str, int | None] = {}
     monkeypatch.setattr(
         AttentionGroup,
-        "create_metadata_builders",
+        "create_instances",
         lambda self, kernel_block_size=None, **_: built.update(
             dict.fromkeys(self.layer_names, kernel_block_size)
         ),
