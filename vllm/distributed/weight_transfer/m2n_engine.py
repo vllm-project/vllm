@@ -114,6 +114,8 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
     """SHA-256 of the ordered, versioned source parameter plan."""
     params: list[dict[str, Any]]
     """Ordered per-parameter source metadata and layouts."""
+    worker_rank_offset: int | None = None
+    """First global rank of this deployment within the common worker mesh."""
     nccl_unique_ids_b64: list[str] | None = field(default=None, repr=False)
     """Optional pre-shared NCCL UIDs, one per transfer route."""
     max_cta: int | None = None
@@ -139,6 +141,12 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
                 f"`rank_offset` ({self.rank_offset}) must leave at least one "
                 f"trainer rank and one worker in world_size {self.world_size}"
             )
+        if self.worker_rank_offset is not None and (
+            not isinstance(self.worker_rank_offset, int)
+            or isinstance(self.worker_rank_offset, bool)
+            or not self.rank_offset <= self.worker_rank_offset < self.world_size
+        ):
+            raise ValueError("`worker_rank_offset` must lie inside the worker mesh")
         dst = tuple(self.dst_mesh_dims)
         try:
             dst_mesh = M2NMesh(cast(tuple[int, int], dst), self.rank_offset)
@@ -260,7 +268,7 @@ class M2NWeightTransferEngine(
         rendezvous_info = NCCLWeightTransferInitInfo(
             master_address=init_info.master_address,
             master_port=init_info.master_port,
-            rank_offset=init_info.rank_offset,
+            rank_offset=init_info.worker_rank_offset or init_info.rank_offset,
             world_size=init_info.world_size,
         )
         metadata_group = worker_init_metadata_group(

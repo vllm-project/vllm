@@ -16,6 +16,7 @@ in every caller.
 import socket
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import torch
@@ -387,7 +388,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         try:
             init_future.result()
         except BaseException as exc:
-            self._publish_outcome(exc, requires_reinit=True)
+            self._publish_outcome(exc)
             raise
         self._publish_outcome(None)
 
@@ -455,10 +456,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         """Run one complete update attempt; return whether to replay it."""
         if not self.is_sender:
             return self._follow_weight_round()
-        peers = range(1, self._num_trainer_ranks)
         dispatched = transferred = False
-        reported: set[int] = set()
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="m2n-sync")
+        reported_failure = False
+        executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="m2n-sync")
         try:
             self.client.start_weight_update()
             update = executor.submit(
@@ -469,34 +469,34 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 update.result()
             dispatched = True
             self._publish(None)
-            self._send()
-            # Learn about other trainers' failures before waiting on workers,
-            # which a failed route can block.
-            for rank in peers:
-                error = self._recv(rank)
-                reported.add(rank)
-                if error is not None:
-                    raise RuntimeError(f"trainer rank {rank} failed to send: {error}")
-            update.result()
+            sent: Future[None] = Future()
+            transfer = executor.submit(self._wait_for_transfer, update, sent)
+            try:
+                self._send()
+            except BaseException as exc:
+                sent.set_exception(exc)
+            else:
+                sent.set_result(None)
+            failure = transfer.result()
+            if failure is not None:
+                reported_failure = True
+                raise failure
             transferred = True
             self.client.finish_weight_update()
         except BaseException as exc:
             requires_reinit = dispatched and not transferred
             retry = transferred and retry_finish
-            if requires_reinit:
-                self._abort_data_plane()
             try:
                 if not dispatched:
                     self._publish(exc)
-                else:
-                    # Consume pending send results so the next round stays aligned.
-                    for rank in set(peers) - reported:
-                        self._recv(rank)
-                self._publish_outcome(exc, requires_reinit, retry)
+                if not reported_failure:
+                    self._publish_outcome(exc, requires_reinit, retry)
             except BaseException:
-                self._abort_data_plane()
+                requires_reinit = True
                 retry = False
                 logger.exception("failed to publish nccl_m2n round failure")
+            if requires_reinit:
+                self._abort_data_plane()
             if retry:
                 return True
             raise
@@ -505,6 +505,53 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             return False
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+
+    def _wait_for_transfer(
+        self, update: Future[None], sent: Future[None]
+    ) -> BaseException | None:
+        """Watch the store while caller-thread sends and worker receives run."""
+        group = self._metadata_group
+        assert group is not None
+        pending = set(range(1, self._num_trainer_ranks))
+        deadline = None
+        try:
+            while True:
+                if update.done():
+                    update.result()
+                caller_done = sent.done()
+                if caller_done:
+                    sent.result()
+                for rank in tuple(pending):
+                    if group.has_pending_obj(rank):
+                        pending.remove(rank)
+                        error = self._recv(rank)
+                        if error is not None:
+                            raise RuntimeError(
+                                f"trainer rank {rank} failed to send: {error}"
+                            )
+                if caller_done:
+                    if not pending:
+                        break
+                    if deadline is None:
+                        deadline = monotonic() + group.store.timeout.total_seconds()
+                    elif monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"trainers did not report: {sorted(pending)}"
+                        )
+                sleep(0.001)
+            update.result()
+        except BaseException as exc:
+            if update.done() and not update.cancelled() and update.exception() is None:
+                try:
+                    self.client.finish_weight_update()
+                except BaseException:
+                    logger.exception("failed to finish nccl_m2n after trainer error")
+            try:
+                self._publish_outcome(exc, requires_reinit=True)
+            except BaseException:
+                logger.exception("failed to publish nccl_m2n transfer failure")
+            return exc
+        return None
 
     def _follow_weight_round(self) -> bool:
         """Non-sender side of `_send_weight_round`."""
@@ -547,20 +594,22 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         requires_reinit: bool = False,
         retry: bool = False,
     ) -> None:
-        """Publish a round or init outcome and wait until every trainer read it,
-        which keeps rank zero's TCPStore alive."""
+        """Publish the outcome, retaining the store for peers on reusable rounds."""
         if self._num_trainer_ranks <= 1:
             return
         error = None if failure is None else f"{type(failure).__name__}: {failure}"
         self._publish((error, requires_reinit, retry))
+        if requires_reinit:
+            return
         for rank in range(1, self._num_trainer_ranks):
             if self._recv(rank) != "outcome_ack":
                 raise RuntimeError(f"trainer rank {rank} sent an invalid outcome ack")
 
     def _receive_outcome(self) -> tuple[str | None, bool, bool]:
-        """Receive and acknowledge rank zero's `(error, requires_reinit, retry)`."""
+        """Acknowledge outcomes when the round can finish on all trainers."""
         outcome = self._recv(0)
-        self._send_obj("outcome_ack")
+        if not outcome[1]:
+            self._send_obj("outcome_ack")
         return outcome
 
     def _send_obj(self, message: Any) -> None:
@@ -602,61 +651,57 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             return
         route = self._routes[route_index]
         m2n = self._m2n
-        try:
-            communicator = self._route_communicators[route_index]
-            stream = self._route_streams[route_index]
-            # Optimizer work may have used another stream.
-            torch.accelerator.synchronize(torch.accelerator.current_device_index())
-            with torch.cuda.stream(stream):
-                iterator = iter(self.source.iter_local())
-                for index in route.param_indices:
-                    meta = self._metas[index]
-                    try:
-                        name, shard = next(iterator)
-                    except StopIteration as exc:
-                        raise RuntimeError(
-                            "weight source yielded too few parameters: "
-                            f"parameter {meta.name!r} is missing"
-                        ) from exc
-                    if name != meta.name:
-                        raise RuntimeError(
-                            f"weight source yielded {name!r}, expected {meta.name!r}"
-                        )
-                    local_shape = expected_local_shape(meta)
-                    if shard.dtype != meta.dtype or tuple(shard.shape) != local_shape:
-                        raise ValueError(
-                            f"parameter {name!r} source returned {shard.dtype} "
-                            f"{tuple(shard.shape)}, expected "
-                            f"{meta.dtype} {local_shape}"
-                        )
-                    src_mesh, src_placements = resolve_layout(
-                        meta.source_layout.mesh, meta.source_layout.placements
-                    )
-                    dst_mesh, dst_placements = resolve_layout(
-                        route.dst_mesh, self._dst_placements[index]
-                    )
-                    m2n.reshard(
-                        shard,
-                        None,
-                        communicator,
-                        stream,
-                        src_mesh=to_mesh(m2n, src_mesh),
-                        src_placements=to_placements(m2n, src_placements),
-                        dst_mesh=to_mesh(m2n, dst_mesh),
-                        dst_placements=to_placements(m2n, dst_placements),
-                        handle=self._handle,
-                    )
-                    shard.record_stream(stream)
+        communicator = self._route_communicators[route_index]
+        stream = self._route_streams[route_index]
+        # Optimizer work may have used another stream.
+        torch.accelerator.synchronize(torch.accelerator.current_device_index())
+        with torch.cuda.stream(stream):
+            iterator = iter(self.source.iter_local())
+            for index in route.param_indices:
+                meta = self._metas[index]
                 try:
-                    name, _ = next(iterator)
-                except StopIteration:
-                    pass
-                else:
-                    raise RuntimeError(f"source yielded more parameters: {name!r}")
-            stream.synchronize()
-        except BaseException:
-            self._abort_data_plane()
-            raise
+                    name, shard = next(iterator)
+                except StopIteration as exc:
+                    raise RuntimeError(
+                        "weight source yielded too few parameters: "
+                        f"parameter {meta.name!r} is missing"
+                    ) from exc
+                if name != meta.name:
+                    raise RuntimeError(
+                        f"weight source yielded {name!r}, expected {meta.name!r}"
+                    )
+                local_shape = expected_local_shape(meta)
+                if shard.dtype != meta.dtype or tuple(shard.shape) != local_shape:
+                    raise ValueError(
+                        f"parameter {name!r} source returned {shard.dtype} "
+                        f"{tuple(shard.shape)}, expected "
+                        f"{meta.dtype} {local_shape}"
+                    )
+                src_mesh, src_placements = resolve_layout(
+                    meta.source_layout.mesh, meta.source_layout.placements
+                )
+                dst_mesh, dst_placements = resolve_layout(
+                    route.dst_mesh, self._dst_placements[index]
+                )
+                m2n.reshard(
+                    shard,
+                    None,
+                    communicator,
+                    stream,
+                    src_mesh=to_mesh(m2n, src_mesh),
+                    src_placements=to_placements(m2n, src_placements),
+                    dst_mesh=to_mesh(m2n, dst_mesh),
+                    dst_placements=to_placements(m2n, dst_placements),
+                    handle=self._handle,
+                )
+                shard.record_stream(stream)
+            try:
+                name, _ = next(iterator)
+            except StopIteration:
+                pass
+            else:
+                raise RuntimeError(f"source yielded more parameters: {name!r}")
+        stream.synchronize()
 
     def _abort_data_plane(self) -> None:
         """Abort every local communicator without waiting on CUDA streams."""

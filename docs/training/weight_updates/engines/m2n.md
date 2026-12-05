@@ -108,6 +108,9 @@ For pipeline-parallel trainers, every trainer supplies the same global metadata,
 - `owners=None` retains the single group containing every trainer rank. All trainer ranks, including idle ranks, call `trainer_init()` and `send_weights()` together.
 - The default bootstrap generates one NCCL unique ID per route. For pre-shared IDs, pass `nccl_unique_ids_b64` with one ID per route, in first-occurrence source-group order.
 
+!!! note "M2N v4 migration"
+    Replace `nccl_unique_id_b64=uid` with `nccl_unique_ids_b64=[uid]` when supplying a pre-shared UID for a single route. Custom clients sending worker init JSON must make the same field change.
+
 See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runnable FSDP → TP example.
 
 ## Limitations

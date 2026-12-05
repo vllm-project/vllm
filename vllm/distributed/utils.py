@@ -331,13 +331,16 @@ class StatelessProcessGroup:
             else:
                 break
 
+    def _recv_obj_key(self, src: int) -> str:
+        return f"send_to/{self.rank}/from/{src}/{self.recv_src_counter[src]}"
+
+    def has_pending_obj(self, src: int) -> bool:
+        """Check whether the next object from this rank is ready to receive."""
+        return self.store.check([self._recv_obj_key(src)])
+
     def recv_obj(self, src: int) -> Any:
         """Receive an object from a source rank."""
-        obj = pickle.loads(
-            self.store.get(
-                f"send_to/{self.rank}/from/{src}/{self.recv_src_counter[src]}"
-            )
-        )
+        obj = pickle.loads(self.store.get(self._recv_obj_key(src)))
         self.recv_src_counter[src] += 1
         return obj
 

@@ -417,6 +417,10 @@ def m2n_param_meta(meta: ParamMeta, num_trainer_ranks: int) -> M2NParamMeta:
     two axes) are left for `validate_transfer_plan` to reject.
     """
     owners = meta.owners or range(num_trainer_ranks)
+    if any(rank >= num_trainer_ranks for rank in owners):
+        raise ValueError(
+            f"parameter {meta.name!r} has owners outside the trainer ranks"
+        )
     mesh_shape = meta.mesh_shape or (len(owners),)
     if len(mesh_shape) > MESH_NDIMS:
         raise ValueError(
@@ -450,7 +454,17 @@ class M2NWireParam:
 
     def __post_init__(self) -> None:
         if self.owners is not None:
-            object.__setattr__(self, "owners", tuple(self.owners))
+            owners = tuple(self.owners)
+            if (
+                not owners
+                or any(
+                    not isinstance(rank, int) or isinstance(rank, bool) or rank < 0
+                    for rank in owners
+                )
+                or len(set(owners)) != len(owners)
+            ):
+                raise ValueError("source owners must be distinct non-negative ranks")
+            object.__setattr__(self, "owners", owners)
         shape = tuple(self.shape)
         dims = tuple(self.src_mesh_dims)
         placements = None if self.src_placements is None else tuple(self.src_placements)

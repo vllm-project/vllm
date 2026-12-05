@@ -279,6 +279,8 @@ class TestSourceLayout:
         assert m2n_param_meta(meta, 2).source_layout == M2NLayout(
             M2NMesh((1, 1), 0), REPLICATED
         )
+        with pytest.raises(ValueError, match="outside the trainer ranks"):
+            m2n_param_meta(meta, 1)
 
     def test_trainer_boundary_rejects_duplicate_names(self):
         meta = ParamMeta("w", torch.float32, (4,))
@@ -376,6 +378,13 @@ class TestSourceRoutes:
                 world_size=6,
                 dst_mesh_dims=(1, 2),
             )
+
+    @pytest.mark.parametrize("owners", [[], [0, 0], [-1], [True]])
+    def test_malformed_wire_owners_are_rejected(self, owners):
+        record = self._params()[0].to_dict()
+        record["owners"] = owners
+        with pytest.raises(ValueError, match="source owners"):
+            M2NWireParam.from_dict(record)
 
     def test_issue_order_holds_one_ordered_parameter_per_route(self):
         # Stage 0 = 0..3 with a late fallback 3; stage 1 = 4..7 with 4 and 6.
@@ -686,10 +695,12 @@ class TestWireTypes:
         monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
         engine.shutdown()
 
-        engine.init_transfer_engine(self._init_info())
+        engine.init_transfer_engine(self._init_info(worker_rank_offset=2))
 
         assert engine._handle is worker_init_env.handle
         assert engine._model_update_groups == {0: worker_init_env.communicator}
+        assert worker_init_env.init_metadata.call_args.args[0].rank_offset == 2
+        assert engine._dst_mesh.start_rank == 1
 
     def test_partial_worker_initialization_releases_transport_resources(
         self, worker_init_env
@@ -1050,9 +1061,19 @@ class TestTrainerSourceContract:
         elif failure == "transfer":
             sender._send.side_effect = RuntimeError("transfer failed")
         elif failure == "peer":
-            engines[1]._send.side_effect = RuntimeError("peer failed after sending")
-            # Workers stay blocked on the failed route.
             released = threading.Event()
+            stalled = threading.Event()
+
+            def stall():
+                stalled.set()
+                assert released.wait(20)
+
+            def fail():
+                assert stalled.wait(10)
+                raise RuntimeError("peer failed before sending")
+
+            engines[1]._send.side_effect = stall
+            engines[2]._send.side_effect = fail
             sender.client.update_weights.side_effect = lambda _: released.wait(20)
         else:
             sender.client.finish_weight_update.side_effect = (
@@ -1071,14 +1092,23 @@ class TestTrainerSourceContract:
                 else executor.submit(engine.send_weights)
                 for engine in engines
             ]
-            for future in futures:
-                if failure == "finish_once":
-                    assert future.result(timeout=10) is None
-                else:
-                    with pytest.raises(RuntimeError, match=f"{failure} failed"):
-                        future.result(timeout=10)
-        if failure == "peer":
-            released.set()
+            if failure == "peer":
+                try:
+                    for rank in (0, 2):
+                        with pytest.raises(RuntimeError, match="peer failed"):
+                            futures[rank].result(timeout=2)
+                    assert not futures[1].done()
+                finally:
+                    released.set()
+                with pytest.raises(RuntimeError, match="peer failed"):
+                    futures[1].result(timeout=10)
+            else:
+                for future in futures:
+                    if failure == "finish_once":
+                        assert future.result(timeout=10) is None
+                    else:
+                        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+                            future.result(timeout=10)
         assert all(
             bool(engine._routes) == (failure not in ("peer", "transfer"))
             for engine in engines
@@ -1089,6 +1119,24 @@ class TestTrainerSourceContract:
             2 if failure.startswith("finish") else int(failure not in ("init", "start"))
         )
         assert all(engine._send.call_count == expected_sends for engine in engines)
+
+    def test_peer_send_error_after_receive_closes_reload(self):
+        sender = self._engine(_StaticSource([self._meta()], []), trainers=2)
+        store = torch.distributed.HashStore()
+        sender._metadata_group = StatelessProcessGroup(0, 2, store)
+        sender._num_trainer_ranks = 2
+        peer = StatelessProcessGroup(1, 2, store)
+        update: Future[None] = Future()
+        update.set_result(None)
+        sent: Future[None] = Future()
+        sent.set_result(None)
+        peer.send_obj("unexpected extra weight", 0)
+
+        error = sender._wait_for_transfer(update, sent)
+
+        assert isinstance(error, RuntimeError)
+        assert peer.recv_obj(0) == (f"RuntimeError: {error}", True, False)
+        sender.client.finish_weight_update.assert_called_once_with()
 
     @pytest.mark.parametrize(
         ("case", "match"),
