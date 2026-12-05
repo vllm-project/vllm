@@ -215,6 +215,15 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
   vide avec `reasoning_tokens = completion_tokens` et `finish_reason=length`
   reste un signal à interpréter, pas une panne — et il redeviendra courant dès
   qu'un appelant active le thinking.
+  **Limite mesurée le 05/12 : elle vaut pour le MOTEUR, pas pour sk-agent.** Un
+  appel direct `:5003` rend `reasoning` non nul **et**
+  `usage.completion_tokens_details.reasoning_tokens` (48 pour 52 jetons mesurés) ;
+  le même appel via `call_agent` ne rend **ni l'un ni l'autre** — `sk_agent.py`
+  ne lit pas le champ (0 occurrence). ⇒ **l'absence de `reasoning` dans une
+  réponse sk-agent ne prouve pas que le thinking est OFF** ; se mesurer par
+  `completion_tokens` nettement au-dessus de la sortie visible, plus une sonde
+  directe sur le moteur. Pass-through demandé à roo-extensions (propriétaire du
+  sous-module).
 
 ## Non-négociables
 
