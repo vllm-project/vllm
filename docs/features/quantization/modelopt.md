@@ -43,6 +43,39 @@ For Qwen3-based DFlash and DSpark drafts, `quantized_layers` and exclusion lists
 use the exported checkpoint's module names. vLLM maps these names to the draft's
 module prefix and decoder layer indices before constructing quantized layers.
 
+### Fused layers
+
+vLLM runs some projections that checkpoints store separately as one GEMM, for
+example `q_proj`, `k_proj` and `v_proj` as `qkv_proj`, or `gate_proj` and
+`up_proj` as `gate_up_proj`. The shards of a fused layer must share a format.
+Exact names in `exclude_modules` that cover only some shards are rejected;
+wildcards that cover every shard (for example `*.self_attn.[qkv]_proj`)
+exclude the fused layer, and wildcards that cover only some leave it
+quantized. An NVFP4 fused GEMM applies one global weight scale, the max of the
+shards' `weight_scale_2`, so exporters must share the amax across the shards of
+a fused layer. vLLM logs a warning when they differ (the layer names at debug
+level).
+
+### Mamba2 `in_proj` slices
+
+Nemotron-H checkpoints may store the Mamba2 `in_proj` fused, or as one
+tensor per output slice: `mixer.z_proj`, `mixer.x_proj`, `mixer.B_proj`,
+`mixer.C_proj` and `mixer.dt_proj`, whose rows stacked in this order form
+`in_proj`. `out_proj` is unchanged. Each slice may have its own
+`quantized_layers` entry or be excluded. vLLM groups slices with the same format
+and runs each group as one GEMM: NVFP4 `z_proj` and `x_proj` with BF16 `B_proj`,
+`C_proj` and `dt_proj` run as `z_x_proj` and `B_C_dt_proj`. The NVFP4 slices of a
+group must share `weight_scale_2` (one amax across them); vLLM rejects
+checkpoints where they differ. Per-slice checkpoints need a tensor parallel size
+that divides `n_groups`.
+
+A slice can also be low rank, set by the config's `mamba_<slice>_rank` (for
+example `mamba_x_rank`, or `mamba_out_rank` for `out_proj`). It is stored as two
+factors, `mixer.<slice>_a_proj` (the projection's input size to rank) and
+`mixer.<slice>_b_proj` (rank to its output size), for example `mixer.x_a_proj` and `mixer.x_b_proj`,
+or `mixer.out_a_proj` and `mixer.out_b_proj`. Each factor takes its own
+`quantized_layers` entry, and a low-rank slice runs as its own group.
+
 !!! note
     For NVFP4 checkpoints, vLLM selects a GEMM kernel automatically at load
     time from the backends available on the current platform (CUTLASS,
