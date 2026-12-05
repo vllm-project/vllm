@@ -133,6 +133,13 @@ class GatedResidual(nn.Module):
                 and current_platform.is_device_capability_family(80)
                 and weight.shape[1] % 1024 == 0  # split-K 16 x BLOCK_K 64
             )
+            # Tuned on SM86. On SM80 (CMP 170HX) cuBLAS wins from 48 tokens at
+            # K = 10240 (hidden 2560); K = 8192 still wins at 64.
+            self._hc_down_triton_max_m = (
+                32
+                if weight.shape[1] > 8192 and current_platform.is_device_capability(80)
+                else HC_DOWN_TRITON_MAX_M
+            )
         else:
             self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
@@ -208,7 +215,10 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 self.hc_count,
             )
-        if self._use_hc_down_silu_triton and 1 <= num_tokens <= HC_DOWN_TRITON_MAX_M:
+        if (
+            self._use_hc_down_silu_triton
+            and 1 <= num_tokens <= self._hc_down_triton_max_m
+        ):
             return hc_down_silu_triton(
                 xn,
                 self.input_mix_weight_down_block_inject.weight,
