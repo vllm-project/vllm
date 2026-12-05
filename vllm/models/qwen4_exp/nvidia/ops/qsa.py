@@ -130,7 +130,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     launch_pdl: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     if launch_pdl:
@@ -294,7 +294,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
             -float("inf"),
         )
-        partial_row = (split_id * num_rows + row).to(tl.int64)
+        partial_row = split_id.to(tl.int64) * num_rows + row
         tl.store(
             partial_output_ptr
             + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
@@ -329,7 +329,7 @@ def _qsa_merge_splitk_kernel(
     BLOCK_SPLITS: tl.constexpr,
     launch_pdl: tl.constexpr = False,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -390,9 +390,9 @@ def _store_qsa_rows_kernel(
     WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
-    slot = tl.load(slots_ptr + row)
+    slot = tl.load(slots_ptr + row).to(tl.int64)
     valid = (row < num_rows) & (slot >= 0) & (slot < num_blocks * PAGE_SIZE)
     block = tl.maximum(slot, 0) // PAGE_SIZE
     token = tl.maximum(slot, 0) % PAGE_SIZE
@@ -448,7 +448,7 @@ def _compress_qsa_groups_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_ROPE_POSITIONS: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     end_position = tl.load(logical_positions_ptr + row)

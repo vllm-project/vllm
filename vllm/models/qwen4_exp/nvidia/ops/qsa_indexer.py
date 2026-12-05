@@ -47,7 +47,7 @@ def _qsa_mqa_paged_uniform_kernel(
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
     # tl.dot requires a reduction dimension of at least 16.
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
-    request = tl.program_id(0)
+    request = tl.program_id(0).to(tl.int64)
     tile_start = tl.program_id(1) * TILES_PER_PROG
     query_offsets = tl.arange(0, DECODE_QUERY_LEN_PADDED)
     valid_query_offsets = query_offsets < DECODE_QUERY_LEN
@@ -150,7 +150,7 @@ def _qsa_mqa_paged_prefill_kernel(
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
     # tl.dot requires a reduction dimension of at least 16.
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
-    request = tl.program_id(0)
+    request = tl.program_id(0).to(tl.int64)
     query_base = tl.load(query_start_loc_ptr)
     query_end = query_offset + num_rows
     request_start = tl.maximum(
@@ -165,7 +165,7 @@ def _qsa_mqa_paged_prefill_kernel(
 
     lanes = tl.arange(0, TILE_R)
     absolute_rows = absolute_row_start + lanes
-    rows = absolute_rows - query_offset
+    rows = (absolute_rows - query_offset).to(tl.int64)
     valid_rows = absolute_rows < request_end
     visible = tl.load(
         visible_blocks_ptr + absolute_rows,
@@ -182,7 +182,7 @@ def _qsa_mqa_paged_prefill_kernel(
     dims = tl.arange(0, BLOCK_D)
     m = tl.arange(0, TILE_R * NUM_HEADS_PADDED)
     q_row_offsets = m // NUM_HEADS_PADDED
-    q_rows = absolute_row_start + q_row_offsets
+    q_rows = (absolute_row_start + q_row_offsets).to(tl.int64)
     heads = m % NUM_HEADS_PADDED
     query = tl.load(
         q_ptr

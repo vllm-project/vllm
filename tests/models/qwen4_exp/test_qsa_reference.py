@@ -3022,3 +3022,271 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@requires_qsa_kernels
+def test_qsa_triton_kernels_int64_row_offsets() -> None:
+    """Verify QSA Triton kernels do not overflow int32 when row or block offsets
+    exceed 2**31 - 1 elements."""
+    free_bytes, _ = torch.accelerator.get_memory_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Need >= 10 GiB free VRAM for >2**31-element strided views")
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+
+    def _strided(
+        shape: tuple[int, ...], dtype: torch.dtype, row_stride: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tail = math.prod(shape[1:])
+        buf = torch.zeros(
+            (shape[0] - 1) * row_stride + tail + 256, dtype=dtype, device=device
+        )
+        inner: list[int] = []
+        s = 1
+        for d in reversed(shape[1:]):
+            inner.append(s)
+            s *= d
+        strides = (row_stride, *reversed(inner))
+        return buf, buf.as_strided(shape, strides)
+
+    # 1. qsa_compress_groups_with_ratio & qsa_store_cache_rows with row 4 > 2**31
+    head_dim = 128
+    num_rows = 5
+    row_stride = (1 << 29) + 1024
+    raw_contig = torch.randn(
+        (num_rows, 1, head_dim), dtype=torch.bfloat16, device=device
+    )
+    buf, raw_strided = _strided((num_rows, 1, head_dim), torch.bfloat16, row_stride)
+    raw_strided.copy_(raw_contig)
+    raw_positions = torch.arange(num_rows * 3, dtype=torch.int64, device=device).view(
+        num_rows, 1, 3
+    )
+    state_cache = torch.randn((2, 4, 1, head_dim), dtype=torch.bfloat16, device=device)
+    rope_cache = torch.zeros((2, 4, 1, 3), dtype=torch.int64, device=device)
+    state_bt = torch.tensor([[1]], dtype=torch.int32, device=device)
+    token_to_req = torch.zeros((num_rows,), dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, num_rows], dtype=torch.int32, device=device)
+    logical_pos = torch.arange(3, 3 + num_rows, dtype=torch.int64, device=device)
+    comp_slots = torch.tensor([0, -1, -1, -1, 1], dtype=torch.int64, device=device)
+
+    p_ref, fp_ref = qsa_ops.qsa_compress_groups_with_ratio(
+        raw_contig,
+        raw_positions,
+        state_cache,
+        state_bt,
+        token_to_req,
+        qsl,
+        logical_pos,
+        comp_slots,
+        4,
+        rope_cache,
+    )
+    p_got, fp_got = qsa_ops.qsa_compress_groups_with_ratio(
+        raw_strided,
+        raw_positions,
+        state_cache,
+        state_bt,
+        token_to_req,
+        qsl,
+        logical_pos,
+        comp_slots,
+        4,
+        rope_cache,
+    )
+    torch.testing.assert_close(p_got, p_ref, atol=0, rtol=0)
+    torch.testing.assert_close(fp_got, fp_ref, atol=0, rtol=0)
+
+    c_ref = torch.zeros((2, 8, 1, head_dim), dtype=torch.bfloat16, device=device)
+    c_got = torch.zeros((2, 8, 1, head_dim), dtype=torch.bfloat16, device=device)
+    slots = torch.arange(num_rows, dtype=torch.int64, device=device)
+    qsa_ops.qsa_store_cache_rows(c_ref, slots, raw_contig)
+    qsa_ops.qsa_store_cache_rows(c_got, slots, raw_strided)
+    torch.testing.assert_close(c_got, c_ref, atol=0, rtol=0)
+    del buf, raw_strided
+
+    # 2. qsa_store_cache_rows with int32 slots and block * stride_cache_block > 2**31
+    block_stride = (1 << 30) + 4096
+    buf, cache_strided = _strided((3, 16, 1, head_dim), torch.bfloat16, block_stride)
+    rows_2 = torch.randn((2, 1, head_dim), dtype=torch.bfloat16, device=device)
+    slots_i32 = torch.tensor([5, 2 * 16 + 7], dtype=torch.int32, device=device)
+    qsa_ops.qsa_store_cache_rows(cache_strided, slots_i32, rows_2)
+    torch.testing.assert_close(cache_strided[0, 5, 0], rows_2[0, 0], atol=0, rtol=0)
+    torch.testing.assert_close(cache_strided[2, 7, 0], rows_2[1, 0], atol=0, rtol=0)
+    del buf, cache_strided
+
+    # 3. qsa_sparse_paged_attention (both NUM_SPLITS=1 and split-K merge)
+    num_q_heads, num_kv_heads, attn_dim, page_size = 16, 2, 256, 64
+    q_contig = torch.randn(
+        (3, num_q_heads, attn_dim), dtype=torch.bfloat16, device=device
+    )
+    buf_q, q_strided = _strided(
+        (3, num_q_heads, attn_dim), torch.bfloat16, block_stride
+    )
+    q_strided.copy_(q_contig)
+    k_cache = torch.randn(
+        (4, page_size, num_kv_heads, attn_dim), dtype=torch.bfloat16, device=device
+    )
+    v_cache = torch.randn(
+        (4, page_size, num_kv_heads, attn_dim), dtype=torch.bfloat16, device=device
+    )
+    block_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    t2r = torch.zeros((3,), dtype=torch.int32, device=device)
+    gate = torch.randn((3, num_q_heads, attn_dim), dtype=torch.bfloat16, device=device)
+    for block_topk, pos_val in ((64, 255), (4, 15)):
+        indices = (
+            torch.arange(block_topk, dtype=torch.int32, device=device)
+            .unsqueeze(0)
+            .expand(3, -1)
+            .contiguous()
+        )
+        positions = torch.full((3,), pos_val, dtype=torch.int64, device=device)
+        out_ref = torch.empty_like(q_contig)
+        buf_o, out_strided = _strided(
+            (3, num_q_heads, attn_dim), torch.bfloat16, block_stride
+        )
+        qsa_ops.qsa_sparse_paged_attention(
+            q_contig,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            t2r,
+            False,
+            out=out_ref,
+            output_gate=gate,
+            positions=positions,
+            compress_ratio=4,
+        )
+        qsa_ops.qsa_sparse_paged_attention(
+            q_strided,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            t2r,
+            False,
+            out=out_strided,
+            output_gate=gate,
+            positions=positions,
+            compress_ratio=4,
+        )
+        torch.testing.assert_close(out_strided, out_ref, atol=0, rtol=0)
+        del buf_o, out_strided
+    del buf_q, q_strided
+
+    # 4. Blackwell SM100 FP8 QSA decode (fused slots + separate slot pass)
+    if qsa_fp8_ops.use_fp8_decode_kernel(1, torch.float8_e4m3fn):
+        k_fp8 = k_cache.to(torch.float8_e4m3fn)
+        v_fp8 = v_cache.to(torch.float8_e4m3fn)
+        for n_rows, out_stride in ((3, block_stride), (10, (1 << 28) + 4096)):
+            qf_contig = torch.randn(
+                (n_rows, num_q_heads, attn_dim), dtype=torch.bfloat16, device=device
+            ).to(torch.float8_e4m3fn)
+            buf_qf, qf_u8 = _strided(
+                (n_rows, num_q_heads, attn_dim), torch.uint8, out_stride * 2
+            )
+            qf_strided = qf_u8.view(torch.float8_e4m3fn)
+            qf_strided.copy_(qf_contig)
+            block_ids = (
+                torch.arange(64, dtype=torch.int32, device=device)
+                .unsqueeze(0)
+                .expand(n_rows, -1)
+                .contiguous()
+            )
+            pos = torch.full((n_rows,), 255, dtype=torch.int64, device=device)
+            t2r_f = torch.zeros((n_rows,), dtype=torch.int32, device=device)
+            gate_f = torch.randn(
+                (n_rows, num_q_heads, attn_dim), dtype=torch.bfloat16, device=device
+            )
+            out_ref = torch.empty(
+                (n_rows, num_q_heads, attn_dim), dtype=torch.bfloat16, device=device
+            )
+            buf_of, out_strided = _strided(
+                (n_rows, num_q_heads, attn_dim), torch.bfloat16, out_stride
+            )
+            qsa_fp8_ops.qsa_sparse_paged_decode(
+                qf_contig,
+                k_fp8,
+                v_fp8,
+                block_ids,
+                pos,
+                block_table,
+                t2r_f,
+                out_ref,
+                gate_f,
+                attn_dim**-0.5,
+                1.0,
+                4,
+            )
+            qsa_fp8_ops.qsa_sparse_paged_decode(
+                qf_strided,
+                k_fp8,
+                v_fp8,
+                block_ids,
+                pos,
+                block_table,
+                t2r_f,
+                out_strided,
+                gate_f,
+                attn_dim**-0.5,
+                1.0,
+                4,
+            )
+            torch.testing.assert_close(out_strided, out_ref, atol=0, rtol=0)
+            del buf_qf, qf_u8, qf_strided, buf_of, out_strided
+
+    # 5. expand_qsa_block_indices with row 2 > 2**31
+    block_ids = (
+        torch.arange(16, dtype=torch.int32, device=device)
+        .unsqueeze(0)
+        .expand(3, -1)
+        .contiguous()
+    )
+    pos = torch.full((3,), 65, dtype=torch.int64, device=device)
+    out_ref = torch.empty((3, 67), dtype=torch.int32, device=device)
+    buf_e, out_strided = _strided((3, 67), torch.int32, block_stride)
+    qsa_hisparse.expand_qsa_block_indices(block_ids, pos, 4, out_ref)
+    qsa_hisparse.expand_qsa_block_indices(block_ids, pos, 4, out_strided)
+    torch.testing.assert_close(out_strided, out_ref, atol=0, rtol=0)
+    del buf_e, out_strided
+
+    # 6. _qsa_mqa_paged_uniform_kernel with contiguous logits exceeding 2**31 elems
+    # (mirrors 1M context with compress_ratio=4 -> 262,144 columns, 8196 decode rows)
+    num_reqs, dql = 2049, 4
+    n_dec = num_reqs * dql
+    idx_page_size, idx_pt_width = 64, 4096
+    cols = idx_page_size * idx_pt_width
+    q_idx = torch.randn((n_dec, 4, 128), dtype=torch.bfloat16, device=device)
+    k_idx = torch.randn((2, idx_page_size, 1, 128), dtype=torch.bfloat16, device=device)
+    pt_idx = torch.zeros((num_reqs, idx_pt_width), dtype=torch.int32, device=device)
+    vis_idx = torch.full((n_dec,), 64, dtype=torch.int32, device=device)
+    logits = torch.zeros((n_dec, cols), dtype=torch.float32, device=device)
+    tpp = qsa_indexer_ops._decode_tiles_per_program(num_reqs, cols)
+    grid = (num_reqs, cdiv(cols, qsa_indexer_ops._DECODE_BLOCK_N * tpp))
+    qsa_indexer_ops._qsa_mqa_paged_uniform_kernel[grid](
+        q_idx,
+        k_idx,
+        pt_idx,
+        vis_idx,
+        logits,
+        *q_idx.stride()[:-1],
+        *k_idx.stride()[:2],
+        *pt_idx.stride()[:-1],
+        *logits.stride()[:-1],
+        PAGE_SIZE=idx_page_size,
+        PAGE_TABLE_WIDTH=idx_pt_width,
+        NUM_HEADS=4,
+        HEAD_DIM=128,
+        DECODE_QUERY_LEN=dql,
+        BLOCK_N=qsa_indexer_ops._DECODE_BLOCK_N,
+        TILES_PER_PROG=tpp,
+        STAGES=2,
+        launch_pdl=False,
+        num_warps=2,
+    )
+    k0 = k_idx[0, :64, 0].float()
+    ref_tail = torch.relu(
+        torch.einsum("rhd,kd->rhk", q_idx[8192:8196].float(), k0)
+    ).sum(dim=1)
+    torch.testing.assert_close(logits[8192:8196, :64], ref_tail, atol=1e-2, rtol=1e-2)
