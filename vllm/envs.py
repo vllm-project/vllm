@@ -30,6 +30,11 @@ if TYPE_CHECKING:
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
+    AZURE_STORAGE_CONNECTION_STRING: str | None = None
+    AZURE_STORAGE_ACCOUNT_NAME: str | None = None
+    AZURE_STORAGE_ENDPOINT_SUFFIX: str = "blob.core.windows.net"
+    AZURE_STORAGE_SAS_TOKEN: str | None = None
+    AZURE_STORAGE_ACCOUNT_KEY: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
@@ -853,6 +858,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "S3_ACCESS_KEY_ID": lambda: os.environ.get("S3_ACCESS_KEY_ID", None),
     "S3_SECRET_ACCESS_KEY": lambda: os.environ.get("S3_SECRET_ACCESS_KEY", None),
     "S3_ENDPOINT_URL": lambda: os.environ.get("S3_ENDPOINT_URL", None),
+    # Azure Blob connection string. Takes precedence over account-based settings.
+    "AZURE_STORAGE_CONNECTION_STRING": lambda: os.getenv(
+        "AZURE_STORAGE_CONNECTION_STRING"
+    ),
+    # Azure Blob storage account name, used when there is no connection string.
+    "AZURE_STORAGE_ACCOUNT_NAME": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_NAME"),
+    # Azure Blob endpoint suffix for the storage account.
+    "AZURE_STORAGE_ENDPOINT_SUFFIX": lambda: os.getenv(
+        "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
+    ),
+    # Azure Blob SAS token, preferred over the account key when set.
+    "AZURE_STORAGE_SAS_TOKEN": lambda: os.getenv("AZURE_STORAGE_SAS_TOKEN"),
+    # Azure Blob account key. Falls back to DefaultAzureCredential when unset
+    # and no SAS token is provided.
+    "AZURE_STORAGE_ACCOUNT_KEY": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_KEY"),
     # Usage stats collection
     "VLLM_USAGE_STATS_SERVER": lambda: os.environ.get(
         "VLLM_USAGE_STATS_SERVER", "https://stats.vllm.ai"
@@ -2584,6 +2604,12 @@ def compile_factors() -> dict[str, object]:
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
         "S3_ENDPOINT_URL",
+        # Azure Blob connection settings and credentials are frontend-only.
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_ENDPOINT_SUFFIX",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
         # Credential; never affects compiled artifacts and must not be
         # persisted in cache_key_factors.json.
         "VLLM_API_KEY",
