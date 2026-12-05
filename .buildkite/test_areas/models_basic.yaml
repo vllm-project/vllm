@@ -778,6 +778,7 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - tests/distributed/test_custom_all_reduce.py
   - tests/kernels/test_engram.py
+  - tests/kernels/core/test_fused_q_kv_rmsnorm.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -794,6 +795,7 @@ steps:
   - pytest -v -s tests/models/deepseek_v41/nvidia/specialized_decode/test_all_gather.py
   - pytest -v -s tests/distributed/test_custom_all_reduce.py -k all_reduce_mhc
   - pytest -v -s tests/kernels/test_engram.py
+  - pytest -v -s tests/kernels/core/test_fused_q_kv_rmsnorm.py
 
 - label: ":nvidia: (4xH100) GLM-5.3-Flash Specialized Decode"
   key: glm5next-mhc-boundary-4xh100
