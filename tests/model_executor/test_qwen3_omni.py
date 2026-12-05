@@ -14,7 +14,7 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
 )
 
-from vllm.config import ParallelConfig, SpeculativeConfig
+from vllm.config import ParallelConfig, SpeculativeConfig, VllmConfig
 from vllm.multimodal.processing import InputProcessingContext
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -385,7 +385,13 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         attention_config=SimpleNamespace(backend=None),
         cache_config=SimpleNamespace(),
         load_config=SimpleNamespace(load_format="auto"),
-        model_config=SimpleNamespace(get_vocab_size=Mock(return_value=100)),
+        quant_config=None,
+        model_config=SimpleNamespace(
+            get_vocab_size=Mock(return_value=100), quantization_config=None
+        ),
+    )
+    vllm_config.verify_draft_lm_head_config = partial(
+        VllmConfig.verify_draft_lm_head_config, vllm_config
     )
 
     def fake_replace(config, **changes):

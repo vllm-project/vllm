@@ -29,6 +29,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config_or_none
+from vllm.config.speculative import may_share_verifier_lm_head
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.utils import (
@@ -88,6 +89,15 @@ def direct_reload_refusal(config: VllmConfig) -> str | None:
         # after `begin` the draft's quantized lm_head is a view of the target
         # lm_head's storage: post-load processing would write it there
         return "draft_lm_head_quantization"
+    from vllm.config.quantization import QuantizationConfigArgs
+
+    args = getattr(model_config, "quantization_config", None)
+    if isinstance(args, QuantizationConfigArgs):
+        if (request := args.draft_lm_head_recipe()) is not None:
+            return request[0]
+        if args.lm_head is not None and may_share_verifier_lm_head(spec):
+            # the drafter needs the verifier head's unquantized checkpoint weight
+            return "separate verifier and draft lm_heads"
     return None
 
 

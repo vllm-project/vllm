@@ -1336,6 +1336,36 @@ class VllmConfig:
                 "does not gather PCP-sharded token rows."
             )
 
+    def verify_draft_lm_head_config(self) -> None:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        args = self.model_config.quantization_config if self.model_config else None
+        if not isinstance(args, QuantizationConfigArgs):
+            return
+        request = args.draft_lm_head_recipe()
+        if request is not None:
+            source = request[0]
+        elif "draft_lm_head" in args.fields_set:
+            source = "quantization_config.draft_lm_head"
+        else:
+            return
+        spec = self.speculative_config
+        if spec is not None and spec.draft_lm_head_quantization is not None:
+            raise ValueError(
+                f"draft_lm_head_quantization and {source} are mutually exclusive."
+            )
+        if request is None:
+            return
+        if spec is None:
+            raise ValueError(
+                "Draft lm_head quantization requires speculative decoding."
+            )
+        if "draft_lm_head_quantization" not in spec.speculator_config.supported_options:
+            raise ValueError(
+                f"Draft lm_head quantization is not supported with speculative "
+                f"method {spec.custom_method or spec.method!r}."
+            )
+
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
         transfer = self.weight_transfer_config
@@ -1790,6 +1820,7 @@ class VllmConfig:
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
+        self.verify_draft_lm_head_config()
         self._verify_direct_reload_compat()
 
         # "dummy" reads no weights at all, and the sharded formats read a vLLM

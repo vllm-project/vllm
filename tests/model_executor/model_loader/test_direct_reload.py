@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -789,6 +790,43 @@ def test_direct_reload_enabled(monkeypatch, overrides, expected):
     config = _config(**overrides)
     monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
     assert direct_reload_enabled() is expected
+
+
+_FP8 = "fp8_per_channel"
+_SPLIT_HEADS = "separate verifier and draft lm_heads"
+
+
+@pytest.mark.parametrize(
+    "recipe,method,refusal",
+    [
+        ({"draft_lm_head": _FP8}, None, "quantization_config.draft_lm_head"),
+        ({"targets": {DRAFT_LM_HEAD_PREFIX: _FP8}}, None, DRAFT_LM_HEAD_PREFIX),
+        ({"lm_head": _FP8}, "eagle", _SPLIT_HEADS),
+        ({"lm_head": _FP8}, "dflash", _SPLIT_HEADS),
+        ({"lm_head": _FP8}, None, None),
+    ],
+    ids=["draft-role", "draft-target", "eagle", "dflash", "no-drafter"],
+)
+def test_lm_head_direct_reload(monkeypatch, recipe, method, refusal):
+    config = _config(weight_transfer_config=_IPC)
+    config.model_config.quantization = "online"
+    config.model_config.quantization_config = QuantizationConfigArgs(**recipe)
+    if method is not None:
+        options = {"draft_lm_head_quantization"} if method == "eagle" else set()
+        config.speculative_config = SimpleNamespace(
+            method=method,
+            draft_lm_head_quantization=None,
+            speculator_config=SimpleNamespace(supported_options=options),
+        )
+    monkeypatch.setattr(direct, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    if refusal is None:
+        VllmConfig._verify_direct_reload_compat(config)
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            VllmConfig._verify_direct_reload_compat(config)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    assert direct_reload_enabled() is (refusal is None)
 
 
 def test_auto_refused_model_reloads_layerwise(monkeypatch):

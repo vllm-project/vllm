@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING, Any
 
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import (
     _MINIMAX_M3_MODEL_TYPES,
     _QWEN3_OMNI_DSPARK_ARCHITECTURE,
@@ -175,21 +176,29 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "use 'fp8_per_channel'"
                 )
 
-        if spec.draft_lm_head_quantization is not None:
+        assert spec.target_model_config is not None
+        args = getattr(spec.target_model_config, "quantization_config", None)
+        request = (
+            args.draft_lm_head_recipe()
+            if isinstance(args, QuantizationConfigArgs)
+            else None
+        )
+        alias = spec.draft_lm_head_quantization
+        if alias is not None or request is not None:
             # Other drafters may read lm_head.weight directly. The ROCm Muse
             # Spark drafter builds its own vocabulary heads quantized instead.
             supported = {"DSparkDraftModel", "DSparkV41DraftModel"}
-            if current_platform.is_rocm() and spec.draft_lm_head_quantization == "fp8":
+            if request is None and current_platform.is_rocm() and alias == "fp8":
                 supported.add("MuseSparkDSparkModel")
-            if not supported & set(draft.architectures):
+            if not supported.intersection(draft.architectures):
+                source = request[0] if request else "draft_lm_head_quantization"
                 raise ValueError(
-                    "draft_lm_head_quantization is only supported by the "
-                    "DeepSeek-V4/V4.1 DSpark drafters, and as 'fp8' by the Muse "
-                    "Spark DSpark drafter on ROCm"
+                    f"{source} is only supported by the DeepSeek-V4/V4.1 DSpark "
+                    "drafters. The Muse Spark DSpark drafter on ROCm only "
+                    "supports draft_lm_head_quantization='fp8'."
                 )
             check_draft_lm_head_quantization(spec)
 
-        assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
         )

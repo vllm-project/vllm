@@ -725,6 +725,7 @@ def owned_head_model(monkeypatch):
             attention_config=SimpleNamespace(),
             cache_config=SimpleNamespace(),
             load_config=LoadConfig(),
+            quant_config=None,
         )
         with set_current_vllm_config(
             VllmConfig(
@@ -762,6 +763,7 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
         VocabParallelEmbedding,
     )
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     model, config = owned_head_model(owned)
     own_head = model.lm_head
@@ -782,11 +784,13 @@ def test_selected_lm_head_survives_dflash_and_lilicorr_sharing(
     )
     monkeypatch.setattr(dflash_utils, "get_model", lambda **kw: model)
     if owned:
+        should_share = eagle_utils._should_share
 
-        def no_weight_comparison(*args):
-            raise AssertionError("Explicit ownership must bypass raw-weight comparison")
+        def no_head_comparison(model, flag, draft, target):
+            assert flag != "has_own_lm_head", "Explicitly owned heads must not compare"
+            return should_share(model, flag, draft, target)
 
-        monkeypatch.setattr(dflash_utils, "_should_share", no_weight_comparison)
+        monkeypatch.setattr(eagle_utils, "_should_share", no_head_comparison)
     spec = LiLiCorrSpeculator.__new__(LiLiCorrSpeculator)
     spec.vllm_config = config
     assert spec.load_draft_model(target, set()) is model

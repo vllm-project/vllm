@@ -11,6 +11,7 @@ from vllm.config.quantization import (
     QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
+    merge_quantization_config,
     resolve_quantization_config,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -208,6 +209,24 @@ def test_resolve_preserves_explicit_null_activation():
         activation=None,
     )
     assert args.linear.fields_set == frozenset({"weight", "activation"})
+
+
+def test_merge_quantization_config_preserves_explicit_null_role():
+    merged_shorthand = resolve_quantization_config(
+        "fp8_per_tensor",
+        {"linear": None},
+    )
+    assert merged_shorthand is not None
+    assert merged_shorthand.linear is None
+    assert "linear" in merged_shorthand.fields_set
+    assert merged_shorthand.moe == QuantSpec(weight=kFp8StaticTensorSym)
+
+    merged_roles = merge_quantization_config(
+        QuantizationConfigArgs(draft_lm_head="nvfp4_weight_only"),
+        QuantizationConfigArgs(draft_lm_head=None),
+    )
+    assert merged_roles.draft_lm_head is None
+    assert "draft_lm_head" in merged_roles.fields_set
 
 
 def test_resolve_quantization_config_with_checkpoint_quantization():

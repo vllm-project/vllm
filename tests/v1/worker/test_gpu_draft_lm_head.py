@@ -7,8 +7,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config.quantization import QuantSpec, quant_key_name
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.online.base import _ONLINE_LINEAR_METHODS
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    _recipe_copy_spec,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -45,6 +48,43 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
     gen = torch.Generator().manual_seed(seed)
     head.weight.data.copy_(torch.randn(head.weight.shape, generator=gen) * 0.02)
     return head.to("cuda", torch.bfloat16)
+
+
+# Every recipe that can quantize a private draft head copy.
+_COPY_RECIPES = [
+    pytest.param(key, id=str(quant_key_name(key)))
+    for key, method_cls in _ONLINE_LINEAR_METHODS.items()
+    if getattr(method_cls, "supports_lm_head_copy", False)
+]
+
+
+@requires_cuda
+@pytest.mark.parametrize("weight_key", _COPY_RECIPES)
+def test_every_copy_recipe_leaves_the_source_head_unchanged(
+    default_vllm_config, dist_init, monkeypatch, weight_key
+):
+    head = _target_head(monkeypatch)
+    source = head.weight.detach().clone()
+    source_ptr = head.weight.data_ptr()
+    spec = _recipe_copy_spec(QuantSpec(weight=weight_key), "draft_lm_head")
+    try:
+        copy = quantized_lm_head_copy(head, spec)
+    except (ValueError, NotImplementedError, RuntimeError) as e:
+        if "kernel" not in str(e).lower():
+            raise
+        pytest.skip(f"no kernel for this recipe on this platform: {e}")
+
+    assert head.weight.data_ptr() == source_ptr
+    assert head.weight.dtype == torch.bfloat16
+    assert torch.equal(head.weight, source)
+    assert copy.weight.data_ptr() != source_ptr
+    # Packed weights keep the layout attributes kernels permute them with.
+    assert getattr(copy.weight, "input_dim", None) == 1
+    assert getattr(copy.weight, "output_dim", None) == 0
+    hidden = torch.randn(8, HIDDEN, device=head.weight.device, dtype=torch.bfloat16)
+    logits = LogitsProcessor(VOCAB)(copy, hidden)
+    assert logits.shape == (8, VOCAB)
+    assert torch.isfinite(logits).all()
 
 
 def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -128,14 +168,15 @@ def _draft_update_worker(vllm_config, drafter: torch.nn.Module, **engine) -> Wor
 
 
 @requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8", NVFP4])
 def test_draft_weight_update_refreshes_copy(
-    default_vllm_config, dist_init, monkeypatch
+    default_vllm_config, dist_init, monkeypatch, quantization
 ):
     """A draft weight update can write a target weight the drafter shares, such
     as an embedding tied to the lm_head; the copy must follow it."""
     head = _target_head(monkeypatch)
     drafter = torch.nn.Module()
-    drafter.lm_head = quantized_lm_head_copy(head, "fp8")
+    drafter.lm_head = quantized_lm_head_copy(head, quantization)
     worker = _draft_update_worker(
         default_vllm_config,
         drafter,
@@ -147,7 +188,7 @@ def test_draft_weight_update_refreshes_copy(
     head.weight.data.copy_(_target_head(monkeypatch, seed=1).weight)
     worker.finish_weight_update()
 
-    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+    expected = _tensors(quantized_lm_head_copy(head, quantization))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert torch.equal(tensor, expected[name]), name
 

@@ -134,6 +134,13 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     uses_meta_device: bool = True
     activation_quant_key: QuantKey | None
+    # Whether the method may quantize a target lm_head, or a draft lm_head copy
+    # (packing a borrowed weight without modifying it).
+    supports_lm_head: bool = False
+    supports_lm_head_copy: bool = False
+    # Save the target lm_head's original weight for a drafter sharing it, see
+    # `lm_head.save_draft_source`. Set on the instance quantizing the head.
+    keep_lm_head_source: bool = False
 
     def __init__(self):
         super().__init__()
@@ -148,6 +155,13 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
         if self.requantization_source is None:
+            if self.keep_lm_head_source:
+                # Local import: `lm_head` imports this module.
+                from vllm.model_executor.layers.quantization.online.lm_head import (
+                    save_draft_source,
+                )
+
+                save_draft_source(layer, layer.weight)
             return layer.weight
         weight = self.requantization_source.dequantize_weight(layer)
         if not isinstance(weight, torch.Tensor):
@@ -434,6 +448,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
     activation_quant_key: QuantKey | None = kFp8DynamicTokenSym
     accepts_activation_override = True
     supports_lm_head = True
+    supports_lm_head_copy = True
 
     def __init__(self, activation_quant_key: QuantKey | None = kFp8DynamicTokenSym):
         super().__init__()

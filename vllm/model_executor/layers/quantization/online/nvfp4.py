@@ -102,6 +102,7 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
     """
 
     activation_quant_key: QuantKey | None = None
+    supports_lm_head_copy = True
 
     def create_weights(
         self,

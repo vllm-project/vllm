@@ -74,6 +74,7 @@ from vllm.distributed.weight_transfer import (
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    check_lm_head_weight_reload,
     restore_quantized_lm_heads,
     share_source_lm_heads,
 )
@@ -1832,6 +1833,7 @@ class Worker(WorkerBase):
             )
 
         draft_model = self.get_draft_model() if is_draft else None
+        check_lm_head_weight_reload(draft_model or self.model_runner.get_model())
         try:
             if is_draft:
                 self._set_draft_weight_update_target()

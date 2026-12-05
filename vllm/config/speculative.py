@@ -437,6 +437,14 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 )
 
 
+def may_share_verifier_lm_head(spec: "SpeculativeConfig | None") -> bool:
+    """Whether the speculator may use the verifier's original LM head."""
+    return spec is not None and (
+        spec.method == "dflash"
+        or "draft_lm_head_quantization" in spec.speculator_config.supported_options
+    )
+
+
 @config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""

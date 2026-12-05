@@ -9,6 +9,9 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    check_lm_head_weight_reload,
+)
 from vllm.model_executor.model_loader import get_model_loader, get_model_loader_cls
 from vllm.model_executor.model_loader.base_loader import (
     BaseModelLoader,
@@ -76,6 +79,7 @@ def reload_weights(
         )
         return
 
+    check_lm_head_weight_reload(model)
     if not is_checkpoint_format:
         logger.warning(
             "Reloading from disk means that weights will be in checkpoint format. "
@@ -119,6 +123,7 @@ def reload_weights_from_iterator(
     is_checkpoint_format: bool,
 ) -> None:
     """Reload a model's weights in place from `(name, tensor)` pairs."""
+    check_lm_head_weight_reload(model)
     model_config = vllm_config.model_config
     load_config = vllm_config.load_config
     weights_to_load = {

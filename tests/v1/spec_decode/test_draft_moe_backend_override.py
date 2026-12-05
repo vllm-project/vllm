@@ -47,6 +47,7 @@ class _VllmConfig:
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    quant_config: None = None
 
 
 def _config(target_moe: str, draft_moe: str | None) -> _VllmConfig:
