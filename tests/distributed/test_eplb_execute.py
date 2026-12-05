@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ from vllm.distributed.eplb.rebalance_execute import (
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_pp_group,
     get_tp_group,
 )
 from vllm.model_executor.models.interfaces import MixtureOfExperts
@@ -1025,6 +1027,60 @@ def test_rearrange_expert_weights_profile_mode(world_size):
         _test_rearrange_expert_weights_profile_mode,
         world_size,
     )
+
+
+def _test_profile_rearrange_uneven_models_per_pp_stage(env, world_size) -> None:
+    # A short timeout turns a cross-stage hang into a watchdog failure.
+    set_env_vars_and_device(env, timeout=timedelta(seconds=60))
+    config = VllmConfig()
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = world_size // 2
+
+    with set_current_vllm_config(config):
+        ensure_model_parallel_initialized(
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=world_size // 2,
+        )
+        ep_group = get_tp_group()
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        num_layers, num_local_experts = 2, 2
+        num_physical = 2 * num_local_experts
+        indices = create_expert_indices_with_redundancy(
+            num_layers,
+            num_physical // 2,
+            num_physical,
+            create_redundancy_config(num_physical // 2, num_physical),
+        )
+        weights = create_expert_weights(
+            num_layers, num_local_experts, [32], ep_group.rank_in_group, device, indices
+        )
+        buffer = [torch.empty_like(w) for w in weights[0]]
+        communicator = create_eplb_communicator_or_raise(
+            group_coordinator=ep_group,
+            backend="torch_nccl",
+            expert_weights=weights,
+            expert_buffer=buffer,
+        )
+        # The last PP stage also holds an EPLB-managed MTP drafter.
+        pp_group = get_pp_group()
+        for _ in range(2 if pp_group.is_last_rank else 1):
+            rearrange_expert_weights_inplace(
+                indices,
+                indices,
+                weights,
+                buffer,
+                ep_group.device_group,
+                communicator,
+                is_profile=True,
+            )
+        torch.accelerator.synchronize()
+
+
+def test_profile_rearrange_uneven_models_per_pp_stage():
+    """PP stages with different EPLB model counts finish profiling (#71119)."""
+    if torch.accelerator.device_count() < 4:
+        pytest.skip("Need at least 4 GPUs to run the test")
+    distributed_run(_test_profile_rearrange_uneven_models_per_pp_stage, 4)
 
 
 def _test_eplb_communicator_pipeline_parallel(env, world_size, backend):
