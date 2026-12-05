@@ -137,12 +137,18 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
 
 
 def decode_backend(vllm_config: VllmConfig) -> str:
-    """`additional_config["decode_backend"]`: `auto` (the default, the stock
-    decode) or `latency_specialized`."""
+    """Select native decode, native decode with Joint experts, or the TP executor."""
     extra = vllm_config.additional_config
     backend = extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
-    if backend not in ("auto", "latency_specialized"):
-        raise ValueError("Supported decode_backend values are auto/latency_specialized")
+    if backend not in ("auto", "joint", "latency_specialized"):
+        raise ValueError(
+            "Supported decode_backend values are auto/joint/latency_specialized"
+        )
+    if (
+        backend == "joint"
+        and vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe"
+    ):
+        raise ValueError("decode_backend=joint requires moe_backend=deep_gemm_mega_moe")
     return backend
 
 
@@ -152,7 +158,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     Collective over the TP group when requested: every rank raises if any rank
     cannot run the specialized decode.
     """
-    if decode_backend(vllm_config) == "auto":
+    if decode_backend(vllm_config) != "latency_specialized":
         return None
     missing = unsupported(vllm_config)
     supported = torch.tensor([0 if missing else 1], dtype=torch.int32)

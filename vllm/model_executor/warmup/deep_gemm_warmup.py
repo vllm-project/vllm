@@ -179,7 +179,9 @@ def _mega_moe_may_use_deep_gemm(
     module: torch.nn.Module,
 ) -> "TypeGuard[MegaMoEModule]":
     if _mega_moe_uses_mega_gate(module):
-        return module.use_native_mega_moe
+        return module.use_native_mega_moe and getattr(
+            module.experts, "supports_deep_gemm_warmup", True
+        )
     qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.mega_moe")
     if qwen4_exp is not None and isinstance(module, qwen4_exp.Qwen4ExpMegaMoeBlock):
         return True

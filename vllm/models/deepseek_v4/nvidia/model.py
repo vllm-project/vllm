@@ -346,6 +346,11 @@ class DeepseekV4MoE(nn.Module):
         else:
             self._init_fused_moe_experts(vllm_config, config, quant_config, prefix)
 
+    def _mega_moe_experts_class(
+        self, vllm_config: VllmConfig, prefix: str
+    ) -> type[DeepGemmMegaMoEExperts]:
+        return DeepGemmMegaMoEExperts
+
     def _init_mega_moe_experts(
         self,
         vllm_config: VllmConfig,
@@ -385,7 +390,8 @@ class DeepseekV4MoE(nn.Module):
             and (self.use_sequence_parallel or self.tp_size == 1)
         )
 
-        self.experts = DeepGemmMegaMoEExperts(
+        experts_cls = self._mega_moe_experts_class(vllm_config, prefix)
+        self.experts = experts_cls(
             vllm_config,
             num_experts=self.n_physical_experts,
             num_local_experts=self.n_local_physical_experts,
