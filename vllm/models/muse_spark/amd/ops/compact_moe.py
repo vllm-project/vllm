@@ -338,8 +338,7 @@ def _max_field(lo, hi, P: tl.constexpr):
 
 @triton.jit
 def _replica_assignment(
-    gid,
-    valid,
+    cnt,
     tab_ptr,
     E: tl.constexpr,
     NEP: tl.constexpr,
@@ -349,9 +348,9 @@ def _replica_assignment(
     EXTRA: tl.constexpr,
     ROUNDS: tl.constexpr,
 ):
-    """The step's per-expert route counts and each replica entry's placement
-    (1: its copy computes the expert's routes), identical in every program of
-    every rank.
+    """Each replica entry's placement (1: its copy computes the expert's
+    routes) from the step's per-expert route counts `cnt`, identical in every
+    program of every rank.
 
     Cost of an expert on a rank: `UNIT` for its first block of routes plus
     `EXTRA` per further block (its weights are read once per block).
@@ -362,8 +361,6 @@ def _replica_assignment(
     mean. Then `ROUNDS` single moves: the first entry on the busiest rank whose
     move to its other holder lowers that pair's larger cost."""
     TWO: tl.constexpr = P > 4
-    h2 = tl.reshape(tl.histogram(tl.where(valid & (gid >= 0), gid, E), 2 * E), [2, E])
-    cnt = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, h2, 0), axis=0)
     e = tl.arange(0, E)
     owner = tl.load(tab_ptr + e)
     w = tl.where(cnt > 0, UNIT + EXTRA * ((cnt + BM - 1) // BM - 1), 0)
@@ -403,7 +400,7 @@ def _replica_assignment(
         if TWO:
             Lhi = Lhi + _pack(wp, op, 1) - _pack(wp, cp, 1)
         on_copy = tl.where(found & (k == kp), 1 - on_copy, on_copy)
-    return cnt, on_copy
+    return on_copy
 
 
 @triton.jit(do_not_specialize=["M", "NB"])
@@ -450,25 +447,21 @@ def _route_quant_replica_kernel(
         s = tl.arange(0, S)
         valid = s < M * TOPK
         gid = tl.load(ids_ptr + s, mask=valid, other=-1)
-        counted = valid
+        key = gid
         if HAS_PAD:
-            pad = tl.load(pad_ptr + s // TOPK, mask=valid, other=1)
-            counted = valid & (pad == 0)
-        cnt, on_copy = _replica_assignment(
-            gid, counted, tab_ptr, E, NEP, P, BM, UNIT, EXTRA, ROUNDS
-        )
+            pad = tl.load(pad_ptr + s // TOPK, mask=valid, other=0)
+            key = gid + E * pad.to(tl.int32)
+        # Bins [0, E): the routes that count toward the assignment; [E, 2 E):
+        # padding rows' routes, and the lanes without a route in the last bin
+        # (a masked tl.histogram miscounts on ROCm Triton).
+        h2 = tl.reshape(tl.histogram(tl.where(gid >= 0, key, 2 * E - 1), 2 * E), [2, E])
+        cnt = tl.sum(tl.where(tl.arange(0, 2)[:, None] == 0, h2, 0), axis=0)
+        on_copy = _replica_assignment(cnt, tab_ptr, E, NEP, P, BM, UNIT, EXTRA, ROUNDS)
         if HAS_PAD:
-            # The slots' route counts for the block layout include padding rows.
-            cnt = tl.sum(
-                tl.where(
-                    tl.arange(0, 2)[:, None] == 0,
-                    tl.reshape(
-                        tl.histogram(tl.where(valid & (gid >= 0), gid, E), 2 * E),
-                        [2, E],
-                    ),
-                    0,
-                ),
-                axis=0,
+            # The slots' route counts for the block layout include padding rows,
+            # not the lanes without a route.
+            cnt = tl.sum(h2, axis=0) - tl.where(
+                tl.arange(0, E) == E - 1, tl.sum((gid < 0).to(tl.int32), axis=0), 0
             )
         sl = tl.arange(0, NSP)
         sbase = tab_ptr + 2 * E + 4 * NEP
