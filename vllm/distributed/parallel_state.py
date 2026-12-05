@@ -2091,7 +2091,7 @@ def init_distributed_environment(
             _INNER_DP_WORLD = _WORLD
 
 
-def _elastic_join_warmup_ctx() -> AbstractContextManager[Any]:
+def _elastic_join_warmup_ctx(scale_up: bool) -> AbstractContextManager[Any]:
     """Defer communicator warm-up when joining a live elastic-EP cluster on ROCm.
 
     The existing ranks defer their matching warm-up in create_standby_groups(),
@@ -2100,7 +2100,7 @@ def _elastic_join_warmup_ctx() -> AbstractContextManager[Any]:
     """
     from vllm.distributed.device_communicators.pynccl import defer_comm_warmup_on_rocm
 
-    if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+    if scale_up:
         return defer_comm_warmup_on_rocm()
     return nullcontext()
 
@@ -2385,7 +2385,7 @@ def initialize_model_parallel(
     group_ranks = all_ranks.transpose(1, 4).reshape(-1, data_parallel_size).unbind(0)
     group_ranks = [x.tolist() for x in group_ranks]
     if enable_elastic_ep:
-        with _elastic_join_warmup_ctx():
+        with _elastic_join_warmup_ctx(parallel_config.is_elastic_ep_scale_up_launch):
             _DP = _init_stateless_group(
                 group_ranks,
                 "dp",
@@ -2418,7 +2418,9 @@ def initialize_model_parallel(
         group_ranks = [x.tolist() for x in group_ranks]
         use_all2all = parallel_config.use_all2all
         if enable_elastic_ep:
-            with _elastic_join_warmup_ctx():
+            with _elastic_join_warmup_ctx(
+                parallel_config.is_elastic_ep_scale_up_launch
+            ):
                 _EP = _init_stateless_group(
                     group_ranks,
                     "ep",
@@ -2444,7 +2446,9 @@ def initialize_model_parallel(
         assert _EPLB is None, "EPLB group is already initialized"
         if config.parallel_config.enable_eplb:
             if enable_elastic_ep:
-                with _elastic_join_warmup_ctx():
+                with _elastic_join_warmup_ctx(
+                    parallel_config.is_elastic_ep_scale_up_launch
+                ):
                     _EPLB = _init_stateless_group(
                         group_ranks,
                         "eplb",
