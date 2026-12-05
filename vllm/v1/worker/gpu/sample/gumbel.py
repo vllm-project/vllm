@@ -292,6 +292,10 @@ def _gumbel_sample_kernel(
     local_argmax_stride,
     local_max_ptr,
     local_max_stride,
+    local_logit_max_ptr,
+    local_logit_max_stride,
+    local_logit_sumexp_ptr,
+    local_logit_sumexp_stride,
     # [max_num_reqs, num_cols, vocab_size]
     logits_cache_ptr,
     logits_cache_stride_0,
@@ -316,6 +320,7 @@ def _gumbel_sample_kernel(
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    CACHE_LSE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -331,6 +336,27 @@ def _gumbel_sample_kernel(
         bias = tl.load(bias_ptr + token_idx * bias_stride + block, mask=mask, other=0.0)
         logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     logits = logits.to(tl.float32)
+
+    if CACHE_LSE:
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        is_valid_req = req_state_idx >= 0
+        temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
+            tl.float32
+        )
+        if temp != 0.0 and APPLY_TEMPERATURE:
+            scaled = tl.where(mask, logits / temp, float("-inf"))
+        else:
+            scaled = tl.where(mask, logits, float("-inf"))
+        b_max = tl.max(scaled, axis=0)
+        b_sumexp = tl.where(b_max > float("-inf"), tl.sum(tl.exp(scaled - b_max)), 0.0)
+        tl.store(
+            local_logit_max_ptr + token_idx * local_logit_max_stride + block_idx,
+            b_max,
+        )
+        tl.store(
+            local_logit_sumexp_ptr + token_idx * local_logit_sumexp_stride + block_idx,
+            b_sumexp,
+        )
 
     value, idx = gumbel_block_argmax(
         logits,
@@ -365,9 +391,20 @@ def _gumbel_combine_kernel(
     local_argmax_stride,
     local_max_ptr,
     local_max_stride,
+    local_logit_max_ptr,
+    local_logit_max_stride,
+    local_logit_sumexp_ptr,
+    local_logit_sumexp_stride,
+    logits_cache_lse_ptr,
+    logits_cache_lse_stride,
+    logits_cache_col_ptr,
+    logits_cache_row_mapping_ptr,
+    expanded_idx_mapping_ptr,
     sampled_ptr,
     num_blocks,
     PADDED_NUM_BLOCKS: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
+    CACHE_LSE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block = tl.arange(0, PADDED_NUM_BLOCKS)
@@ -389,6 +426,35 @@ def _gumbel_combine_kernel(
     sampled = tl.load(local_argmax_ptr + row * local_argmax_stride + winner)
     tl.store(sampled_ptr + row, sampled)
 
+    if CACHE_LSE:
+        b_maxes = tl.load(
+            local_logit_max_ptr + row * local_logit_max_stride + block,
+            mask=mask,
+            other=float("-inf"),
+        )
+        b_sumexps = tl.load(
+            local_logit_sumexp_ptr + row * local_logit_sumexp_stride + block,
+            mask=mask,
+            other=0.0,
+        )
+        g_max = tl.max(b_maxes, axis=0)
+        g_lse = tl.where(
+            g_max > float("-inf"),
+            g_max + tl.log(tl.sum(b_sumexps * tl.exp(b_maxes - g_max))),
+            float("-inf"),
+        )
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
+        cache_row = draft_logits_row(req_state_idx, logits_cache_row_mapping_ptr)
+        if PER_TOKEN_COL:
+            col = tl.load(logits_cache_col_ptr + row)
+        else:
+            col = tl.load(logits_cache_col_ptr)
+        if cache_row >= 0:
+            tl.store(
+                logits_cache_lse_ptr + cache_row * logits_cache_lse_stride + col,
+                g_lse,
+            )
+
 
 def gumbel_sample(
     logits: torch.Tensor,  # [num_tokens, vocab_size]
@@ -404,6 +470,7 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    logits_cache_lse: torch.Tensor | None = None,  # [max_num_reqs, num_cols]
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -443,6 +510,19 @@ def gumbel_sample(
     local_argmax = logits.new_empty(num_tokens, num_blocks, dtype=torch.int64)
     local_max_dtype = torch.float64 if use_fp64 else torch.float32
     local_max = logits.new_empty(num_tokens, num_blocks, dtype=local_max_dtype)
+    cache_lse = (
+        logits_cache is not None
+        and logits_cache_lse is not None
+        and logits_cache_source is None
+    )
+    if cache_lse:
+        local_logit_max = logits.new_empty(num_tokens, num_blocks, dtype=torch.float32)
+        local_logit_sumexp = logits.new_empty(
+            num_tokens, num_blocks, dtype=torch.float32
+        )
+    else:
+        local_logit_max = None
+        local_logit_sumexp = None
     per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
     if bias is not None:
         # The sum is rounded to the logits dtype: same dtype only.
@@ -453,6 +533,10 @@ def gumbel_sample(
         local_argmax.stride(0),
         local_max,
         local_max.stride(0),
+        local_logit_max,
+        local_logit_max.stride(0) if local_logit_max is not None else 0,
+        local_logit_sumexp,
+        local_logit_sumexp.stride(0) if local_logit_sumexp is not None else 0,
         logits_cache,
         logits_cache.stride(0) if logits_cache is not None else 0,
         logits_cache.stride(1) if logits_cache is not None else 0,
@@ -475,6 +559,7 @@ def gumbel_sample(
         USE_FP64=use_fp64,
         PER_TOKEN_COL=per_token_col,
         HAS_BIAS=bias is not None,
+        CACHE_LSE=cache_lse,
     )
     sampled = logits.new_empty(num_tokens, dtype=torch.int64)
     _gumbel_combine_kernel[(num_tokens,)](
@@ -482,8 +567,19 @@ def gumbel_sample(
         local_argmax.stride(0),
         local_max,
         local_max.stride(0),
+        local_logit_max,
+        local_logit_max.stride(0) if local_logit_max is not None else 0,
+        local_logit_sumexp,
+        local_logit_sumexp.stride(0) if local_logit_sumexp is not None else 0,
+        logits_cache_lse,
+        logits_cache_lse.stride(0) if logits_cache_lse is not None else 0,
+        logits_cache_col,
+        logits_cache_row_mapping,
+        expanded_idx_mapping,
         sampled,
         num_blocks,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        PER_TOKEN_COL=per_token_col,
+        CACHE_LSE=cache_lse,
     )
     return sampled

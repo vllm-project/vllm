@@ -868,6 +868,19 @@ class Gemma4Attention(nn.Module):
             q, _ = self.rotary_emb(positions, q, None)
             attn_output = self.attn(q, None, None)
         else:
+            # Pre-allocate the 3D attention output before the fused QKV
+            # splitting op so no non-splitting nodes sit between
+            # gemma4_qkv_norm_rope_kv_scatter and unified_attention_with_output
+            # in piecewise-compiled FX graphs.
+            pre_attn_out = (
+                self.attn.alloc_output(
+                    hidden_states.shape[0],
+                    hidden_states.dtype,
+                    hidden_states.device,
+                )
+                if self._use_fused_qkv and hidden_states.dtype == torch.bfloat16
+                else None
+            )
             q, k, v, kv_dep = self._project_qkv(positions, hidden_states)
             if kv_dep is not None:
                 attn_output = self.attn(
@@ -876,6 +889,7 @@ class Gemma4Attention(nn.Module):
                     None,
                     output_dtype=hidden_states.dtype,
                     kv_cache_dummy_dep=kv_dep,
+                    output=pre_attn_out,
                 )
             else:
                 attn_output = self.attn(q, k, v)

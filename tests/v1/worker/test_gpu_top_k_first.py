@@ -350,17 +350,17 @@ def test_top_k_first_soft_cap_gate():
 
 
 class _FakeOutput:
-    def __init__(self, path, logits):
-        self.path, self.logits = path, logits
+    def __init__(self, path, logits, draft_logits=None):
+        self.path, self.logits, self.draft_logits = path, logits, draft_logits
         self.num_sampled = self.num_rejected = None
 
 
 class _FakeRejectionSampler(RejectionSampler):
     def __call__(self, logits, input_batch, draft_logits=None):
-        return _FakeOutput("rejection", logits)
+        return _FakeOutput("rejection", logits, draft_logits)
 
-    def verify_top_k_first(self, logits, input_batch):
-        return _FakeOutput("top_k_first", logits)
+    def verify_top_k_first(self, logits, input_batch, draft_logits=None):
+        return _FakeOutput("top_k_first", logits, draft_logits)
 
 
 @needs_source
@@ -431,6 +431,18 @@ def test_sample_routes_top_k_first_batches():
     assert run() == ("rejection", False)
     rejection_sampler.top_k_first_enabled = True
     assert run() == ("top_k_first", True)
+
+    sentinel_draft_logits = object()
+    runner.speculator.draft_logits = sentinel_draft_logits
+    batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_draft_tokens=3,
+        logits_indices=torch.arange(4),
+        idx_mapping_np=np.arange(num_reqs),
+    )
+    output, _, _ = sample(runner, hidden, batch, None)
+    assert output.path == "top_k_first"
+    assert output.draft_logits is sentinel_draft_logits
 
 
 @needs_source

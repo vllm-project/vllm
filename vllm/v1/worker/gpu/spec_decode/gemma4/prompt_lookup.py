@@ -277,11 +277,9 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
         self.num_speculative_steps = MTP_DRAFT_STEPS
         self.lookup_min = PROMPT_LOOKUP_MIN
         self.lookup_max = PROMPT_LOOKUP_MAX
-        if self.speculative_config.draft_sample_method != "greedy":
-            raise ValueError(
-                "prompt lookup proposes one-hot drafts; it needs "
-                "draft_sample_method='greedy'"
-            )
+        # Slots 0..num_speculative_steps-1 use MTP's draft_sample_method
+        # (greedy or probabilistic); slots num_speculative_steps..num_slots-1
+        # are one-hot prompt-lookup extensions verified with q = 1.
         self.lookup_drafts = torch.zeros_like(self.draft_tokens)
         self.lookup_extended = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device

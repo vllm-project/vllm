@@ -334,6 +334,11 @@ class DraftModelSpeculator(BaseSpeculator):
         DraftLogitsCache.row_mapping."""
         return False
 
+    def supports_draft_logits_lse(self) -> bool:
+        """Whether every draft logits write on this speculator's path updates
+        DraftLogitsCache.logsumexp alongside DraftLogitsCache.values."""
+        return False
+
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
 
@@ -622,6 +627,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
                 logits_cache_row_mapping=draft_logits.row_mapping,
+                logits_cache_lse=draft_logits.logsumexp,
             )
         else:
             sampled = greedy_argmax(logits)

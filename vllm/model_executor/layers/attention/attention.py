@@ -522,6 +522,26 @@ class Attention(nn.Module, AttentionLayerBase):
                 else GroupShape.PER_TENSOR,
             )
 
+    def alloc_output(
+        self,
+        num_tokens: int,
+        output_dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Allocate the 3D `[num_tokens, num_heads, head_size_v]` attention output.
+
+        Callers that emit a splitting custom op immediately before attention
+        (e.g. fused QKV-norm + RoPE + KV-scatter) can allocate the output
+        buffer ahead of that op so no non-splitting nodes sit between the two
+        splitting ops in piecewise-compiled FX graphs.
+        """
+        attn_output_dtype = self.impl.native_output_dtype or output_dtype
+        return torch.empty(
+            (num_tokens, self.num_heads, self.head_size_v),
+            dtype=attn_output_dtype,
+            device=device,
+        )
+
     def forward(
         self,
         query: torch.Tensor,
@@ -533,6 +553,7 @@ class Attention(nn.Module, AttentionLayerBase):
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
         kv_cache_dummy_dep: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
@@ -561,19 +582,36 @@ class Attention(nn.Module, AttentionLayerBase):
             ):
                 query, _ = self.query_quant(query, self._q_scale)
 
-        if output_shape is None:
-            # Handle both 2D [num_tokens, hidden] and
-            # 3D [num_tokens, heads, head_dim] query
-            num_tokens = query.shape[0]
-            output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
         attn_output_dtype = self.impl.native_output_dtype or output_dtype
-        output = torch.empty(output_shape, dtype=attn_output_dtype, device=query.device)
-        hidden_size = output_shape[-1]
+        if output is None:
+            if output_shape is None:
+                # Handle both 2D [num_tokens, hidden] and
+                # 3D [num_tokens, heads, head_dim] query
+                num_tokens = query.shape[0]
+                output_shape = torch.Size(
+                    (num_tokens, self.num_heads * self.head_size_v)
+                )
+            output = torch.empty(
+                output_shape, dtype=attn_output_dtype, device=query.device
+            )
+            hidden_size = output_shape[-1]
+        else:
+            assert output.dtype == attn_output_dtype, (
+                f"Pre-allocated attention output has dtype {output.dtype}, "
+                f"expected {attn_output_dtype}."
+            )
+            hidden_size = (
+                output_shape[-1]
+                if output_shape is not None
+                else self.num_heads * self.head_size_v
+            )
         # Reshape the query, key, and value tensors.
         # NOTE(woosuk): We do this outside the custom op to minimize the
         # CPU overheads from the non-CUDA-graph regions.
-        query = query.view(-1, self.num_heads, self.head_size)
-        output = output.view(-1, self.num_heads, self.head_size_v)
+        if query.ndim != 3 or query.shape[1:] != (self.num_heads, self.head_size):
+            query = query.view(-1, self.num_heads, self.head_size)
+        if output.ndim != 3 or output.shape[1:] != (self.num_heads, self.head_size_v):
+            output = output.view(-1, self.num_heads, self.head_size_v)
         if key is not None:
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:

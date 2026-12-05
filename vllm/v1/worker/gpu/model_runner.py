@@ -563,6 +563,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
             elif self.speculative_config is not None:
+                supports_top_k_draft_logits = draft_logits is None or (
+                    isinstance(self.speculator, DraftModelSpeculator)
+                    and self.speculator.supports_draft_logits_lse()
+                    and draft_logits.row_mapping is None
+                )
                 self.rejection_sampler = RejectionSampler(
                     self.sampler,
                     self.speculative_config,
@@ -571,7 +576,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vllm_config.watermark_config
                     ),
                     soft_cap=self.top_k_first_soft_cap
-                    if draft_logits is None
+                    if supports_top_k_draft_logits
                     else None,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
@@ -1972,9 +1977,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif verify_top_k_first:
             assert self.rejection_sampler is not None
+            assert self.speculator is not None
             self.sample_path = "top_k_first"
             sampler_output = self.rejection_sampler.verify_top_k_first(
-                logits, input_batch
+                logits,
+                input_batch,
+                self.speculator.draft_logits,
             )
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None

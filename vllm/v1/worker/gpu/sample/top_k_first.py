@@ -21,9 +21,13 @@ import math
 import torch
 
 from vllm.model_executor.layers.logits_processor import _topk, apply_soft_cap
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_block_argmax, tl_rand32
+from vllm.v1.worker.gpu.spec_decode.draft_logits import (
+    DraftLogitsCache,
+    draft_logits_row,
+)
 
 # Columns per row: the largest top-k this path verifies.
 MAX_TOP_K = 64
@@ -293,6 +297,16 @@ def _verify_kernel(
     ids_ptr,
     # [num_logits]
     draft_sampled_ptr,
+    # [max_num_reqs, num_draft_logit_steps, V]
+    draft_logits_ptr,
+    draft_logits_stride_0,
+    draft_logits_stride_1,
+    draft_logits_row_mapping_ptr,
+    # [max_num_reqs, num_draft_logit_steps]
+    draft_lse_ptr,
+    draft_lse_stride_0,
+    num_draft_logit_steps,
+    draft_vocab_size,
     pos_ptr,
     expanded_idx_mapping_ptr,
     # [num_reqs + 1]
@@ -304,15 +318,24 @@ def _verify_kernel(
     seed_ptr,
     MAX_K: tl.constexpr,
     USE_FP64: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
     seed = tl.load(seed_ptr + req_state_idx)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     cols = tl.arange(0, MAX_K)
+    if HAS_DRAFT_LOGITS:
+        draft_row = tl.maximum(
+            draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+        )
+    else:
+        draft_row = tl.zeros((), tl.int64)
 
-    # As _rejection_kernel for one-hot drafts: accept while p(draft) > u.
+    # Accept while p(draft) / q(draft) > u. Slots >= num_draft_logit_steps
+    # (e.g. prompt lookup extensions) are one-hot drafts with q(draft) = 1.
     accepted = tl.zeros((), tl.int64)
     verifying = True
     for i in range(end_idx - start_idx - 1):
@@ -327,21 +350,78 @@ def _verify_kernel(
                 max_logit > float("-inf"), tl.sum(tl.exp(logits - max_logit)), 0.0
             )
             lse = max_logit + tl.log(sumexp)
-            draft_logit = tl.max(tl.where(ids == draft, logits, float("-inf")), axis=0)
+            target_logit = tl.max(tl.where(ids == draft, logits, float("-inf")), axis=0)
+            target_log_prob = target_logit - lse
+            draft_log_prob = 0.0
+            if HAS_DRAFT_LOGITS:  # noqa: SIM102
+                if i < num_draft_logit_steps:
+                    draft_in_vocab = (draft >= 0) & (draft < draft_vocab_size)
+                    d_raw = tl.load(
+                        draft_logits_ptr
+                        + draft_row * draft_logits_stride_0
+                        + i * draft_logits_stride_1
+                        + draft,
+                        mask=draft_in_vocab,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    d_lse = tl.load(
+                        draft_lse_ptr + draft_row * draft_lse_stride_0 + i
+                    ).to(tl.float32)
+                    draft_log_prob = d_raw / temp - d_lse
             pos = tl.load(pos_ptr + logit_idx)
             u = tl_rand32(seed, pos, includes_zero=False)
-            verifying = draft_logit - lse > tl.log(u)
+            verifying = target_log_prob > tl.log(u) + draft_log_prob
             accepted += verifying
             tl.store(sampled_ptr + req_idx * sampled_stride + i, draft)
 
     # As _resample_kernel: the bonus token, or the residual of a rejected
-    # draft, with the Gumbel noise of each token id.
+    # draft, with the Gumbel noise of each token id. Outside the target's top-k,
+    # p(x) = 0 so max(p(x) - q(x), 0) = 0 and only these MAX_K tokens can win.
     logit_idx = start_idx + accepted
     is_bonus = logit_idx == end_idx - 1
     rejected = tl.load(draft_sampled_ptr + logit_idx + 1, mask=not is_bonus, other=-1)
     logits = tl.load(logits_ptr + logit_idx * MAX_K + cols)
     ids = tl.load(ids_ptr + logit_idx * MAX_K + cols)
-    logits = tl.where((rejected >= 0) & (ids == rejected), float("-inf"), logits)
+    if (not is_bonus) and (rejected >= 0):
+        if HAS_DRAFT_LOGITS:
+            if accepted < num_draft_logit_steps:
+                t_max = tl.max(logits, axis=0)
+                t_sumexp = tl.where(
+                    t_max > float("-inf"), tl.sum(tl.exp(logits - t_max)), 0.0
+                )
+                t_lse = t_max + tl.log(t_sumexp)
+                t_log_probs = logits - t_lse
+                valid_col = (
+                    (logits > float("-inf")) & (ids >= 0) & (ids < draft_vocab_size)
+                )
+                d_raw = tl.load(
+                    draft_logits_ptr
+                    + draft_row * draft_logits_stride_0
+                    + accepted * draft_logits_stride_1
+                    + ids,
+                    mask=valid_col,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                d_lse = tl.load(
+                    draft_lse_ptr + draft_row * draft_lse_stride_0 + accepted
+                ).to(tl.float32)
+                d_log_probs = d_raw / temp - d_lse
+                ratio = tl.exp(d_log_probs - t_log_probs)
+                residual = tl.where(
+                    (logits > float("-inf")) & (ratio < 1.0),
+                    t_log_probs + tldevice.log1p(-ratio),
+                    float("-inf"),
+                ).to(tl.float32)
+                has_any = tl.max(residual, axis=0) > float("-inf")
+                logits = tl.where(
+                    has_any,
+                    residual,
+                    tl.where(ids == rejected, float("-inf"), logits),
+                )
+            else:
+                logits = tl.where(ids == rejected, float("-inf"), logits)
+        else:
+            logits = tl.where(ids == rejected, float("-inf"), logits)
     _, idx = gumbel_block_argmax(
         logits,
         ids,
@@ -380,9 +460,10 @@ def verify_top_k(
     seed: torch.Tensor,
     num_speculative_steps: int,
     use_fp64: bool = False,
+    draft_logits_cache: DraftLogitsCache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """rejection_sample for one-hot drafts and non-greedy requests, on the
-    columns select_top_k_soft_capped returns.
+    """rejection_sample for one-hot or hybrid probabilistic drafts and
+    non-greedy requests, on the columns select_top_k_soft_capped returns.
 
     Returns:
         ([num_reqs, num_speculative_steps + 1] token ids, [num_reqs] number of
@@ -394,6 +475,23 @@ def verify_top_k(
         num_reqs, num_speculative_steps + 1, dtype=torch.int64
     )
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    draft_logits = None
+    draft_logits_row_mapping = None
+    draft_lse = None
+    draft_logits_stride_0 = 0
+    draft_logits_stride_1 = 0
+    draft_lse_stride_0 = 0
+    num_draft_logit_steps = 0
+    draft_vocab_size = 0
+    if draft_logits_cache is not None:
+        draft_logits = draft_logits_cache.values
+        draft_logits_row_mapping = draft_logits_cache.row_mapping
+        draft_lse = draft_logits_cache.logsumexp
+        draft_logits_stride_0 = draft_logits.stride(0)
+        draft_logits_stride_1 = draft_logits.stride(1)
+        draft_lse_stride_0 = draft_lse.stride(0)
+        num_draft_logit_steps = draft_logits.shape[1]
+        draft_vocab_size = draft_logits.shape[2]
     _verify_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -401,6 +499,14 @@ def verify_top_k(
         logits,
         token_ids,
         draft_sampled,
+        draft_logits,
+        draft_logits_stride_0,
+        draft_logits_stride_1,
+        draft_logits_row_mapping,
+        draft_lse,
+        draft_lse_stride_0,
+        num_draft_logit_steps,
+        draft_vocab_size,
         pos,
         expanded_idx_mapping,
         cu_num_logits,
@@ -409,6 +515,7 @@ def verify_top_k(
         seed,
         MAX_K=MAX_TOP_K,
         USE_FP64=use_fp64,
+        HAS_DRAFT_LOGITS=draft_logits is not None,
         num_warps=1,
     )
     return sampled, num_sampled

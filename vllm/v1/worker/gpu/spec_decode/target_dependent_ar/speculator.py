@@ -139,6 +139,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # Every draft logits write goes through sample_draft.
         return True
 
+    def supports_draft_logits_lse(self) -> bool:
+        # Every draft logits write goes through sample_draft, which populates
+        # logsumexp unless watermarking overrides the sampling path.
+        return self.draft_watermarker is None
+
     @torch.inference_mode()
     def propose(
         self,

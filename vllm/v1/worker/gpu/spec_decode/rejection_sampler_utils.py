@@ -67,20 +67,29 @@ def _compute_global_residual_mass(
     target_local_sumexp_stride,
     draft_token,
     logit_idx,
+    draft_step,
+    num_draft_logit_steps,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
 ):
+    use_draft_logits = False
     if HAS_DRAFT_LOGITS:
-        blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
-        mask = blocks < vocab_num_blocks
-        partials = tl.load(
-            local_residual_mass_ptr + logit_idx * local_residual_mass_stride + blocks,
-            mask=mask,
-            other=0.0,
-        )
-        return tl.sum(partials, axis=0)
-    else:
+        use_draft_logits = draft_step < num_draft_logit_steps
+    result = tl.zeros((), tl.float32)
+    if HAS_DRAFT_LOGITS:  # noqa: SIM102
+        if use_draft_logits:
+            blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
+            mask = blocks < vocab_num_blocks
+            partials = tl.load(
+                local_residual_mass_ptr
+                + logit_idx * local_residual_mass_stride
+                + blocks,
+                mask=mask,
+                other=0.0,
+            )
+            result = tl.sum(partials, axis=0)
+    if not use_draft_logits:
         # One-hot draft. M_s is a point mass at this draft token
         # so the residual mass reduces to the closed form:
         #   p * (1 - M_b(draft_token)).
@@ -97,7 +106,8 @@ def _compute_global_residual_mass(
             target_logits_ptr + logit_idx * target_logits_stride + draft_token,
         ).to(tl.float32)
         m_b = tl.exp(target_logit - target_lse)
-        return prefix_joint_ratio * (1.0 - m_b)
+        result = prefix_joint_ratio * (1.0 - m_b)
+    return result
 
 
 @triton.jit
@@ -151,6 +161,7 @@ def _compute_global_logprobs_and_logsumexp(
     draft_local_max_stride,
     draft_local_sumexp_ptr,
     draft_local_sumexp_stride,
+    num_draft_logit_steps,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -170,36 +181,37 @@ def _compute_global_logprobs_and_logsumexp(
         PADDED_VOCAB_NUM_BLOCKS,
     )
     target_log_prob = target_logit - target_lse
-    if HAS_DRAFT_LOGITS:
-        # draft_logits is stored pre-temperature, so apply scale first.
-        draft_logit = (
-            tl.load(
-                draft_logits_ptr
-                + tl.maximum(
-                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                )
-                * draft_logits_stride_0
-                + draft_step * draft_logits_stride_1
-                + token,
-                mask=mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            / temp
-        )
-        draft_lse = _compute_global_logsumexp(
-            draft_local_max_ptr,
-            draft_local_max_stride,
-            draft_local_sumexp_ptr,
-            draft_local_sumexp_stride,
-            logit_idx,
-            vocab_num_blocks,
-            PADDED_VOCAB_NUM_BLOCKS,
-        )
-        draft_log_prob = draft_logit - draft_lse
-    else:
-        # One-hot draft: q(token) = 1, log_q = 0.
-        draft_log_prob = 0.0
-        draft_lse = 0.0
+    # One-hot draft default: q(token) = 1, log_q = 0. Match target_log_prob's
+    # shape so both scalar and block-vector callers typecheck in Triton.
+    draft_log_prob = tl.zeros_like(target_log_prob)
+    draft_lse = 0.0
+    if HAS_DRAFT_LOGITS:  # noqa: SIM102
+        if draft_step < num_draft_logit_steps:
+            # draft_logits is stored pre-temperature, so apply scale first.
+            draft_logit = (
+                tl.load(
+                    draft_logits_ptr
+                    + tl.maximum(
+                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                    )
+                    * draft_logits_stride_0
+                    + draft_step * draft_logits_stride_1
+                    + token,
+                    mask=mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                / temp
+            )
+            draft_lse = _compute_global_logsumexp(
+                draft_local_max_ptr,
+                draft_local_max_stride,
+                draft_local_sumexp_ptr,
+                draft_local_sumexp_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            draft_log_prob = draft_logit - draft_lse
     return target_log_prob, draft_log_prob, target_lse, draft_lse
 
 
@@ -245,6 +257,7 @@ def _compute_local_logits_stats_kernel(
     expanded_local_pos_ptr,
     # [max_num_reqs]
     temp_ptr,
+    num_draft_logit_steps,
     vocab_size,
     num_logits,
     BLOCK_SIZE: tl.constexpr,
@@ -301,34 +314,40 @@ def _compute_local_logits_stats_kernel(
             + block_idx,
             target_sumexp,
         )
-        if HAS_DRAFT_LOGITS:
-            # Get local draft max and summed exponentials. draft_logits is
-            # stored pre-temperature, so apply scale first.
-            draft_logits = (
-                tl.load(
-                    draft_logits_ptr
-                    + tl.maximum(
-                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                    )
-                    * draft_logits_stride_0
-                    + draft_step_idx * draft_logits_stride_1
-                    + block_offsets,
-                    mask=mask,
-                    other=float("-inf"),
-                ).to(tl.float32)
-                / temp
-            )
-            draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
-            tl.store(
-                draft_local_max_ptr + logit_idx * draft_local_max_stride + block_idx,
-                draft_max,
-            )
-            tl.store(
-                draft_local_sumexp_ptr
-                + logit_idx * draft_local_sumexp_stride
-                + block_idx,
-                draft_sumexp,
-            )
+        if HAS_DRAFT_LOGITS:  # noqa: SIM102
+            if draft_step_idx < num_draft_logit_steps:
+                # Get local draft max and summed exponentials. draft_logits is
+                # stored pre-temperature, so apply scale first.
+                draft_logits = (
+                    tl.load(
+                        draft_logits_ptr
+                        + tl.maximum(
+                            draft_logits_row(
+                                req_state_idx, draft_logits_row_mapping_ptr
+                            ),
+                            0,
+                        )
+                        * draft_logits_stride_0
+                        + draft_step_idx * draft_logits_stride_1
+                        + block_offsets,
+                        mask=mask,
+                        other=float("-inf"),
+                    ).to(tl.float32)
+                    / temp
+                )
+                draft_max, draft_sumexp = _compute_max_and_sumexp(draft_logits)
+                tl.store(
+                    draft_local_max_ptr
+                    + logit_idx * draft_local_max_stride
+                    + block_idx,
+                    draft_max,
+                )
+                tl.store(
+                    draft_local_sumexp_ptr
+                    + logit_idx * draft_local_sumexp_stride
+                    + block_idx,
+                    draft_sumexp,
+                )
 
 
 @triton.jit
@@ -363,6 +382,7 @@ def _compute_cumulative_log_p_kernel(
     idx_mapping_ptr,
     # [max_num_reqs]
     temp_ptr,
+    num_draft_logit_steps,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -405,6 +425,7 @@ def _compute_cumulative_log_p_kernel(
                     draft_local_max_stride,
                     draft_local_sumexp_ptr,
                     draft_local_sumexp_stride,
+                    num_draft_logit_steps,
                     vocab_num_blocks,
                     PADDED_VOCAB_NUM_BLOCKS,
                     HAS_DRAFT_LOGITS,
@@ -449,6 +470,7 @@ def _compute_local_residual_mass_kernel(
     expanded_local_pos_ptr,
     # [max_num_reqs]
     temp_ptr,
+    num_draft_logit_steps,
     vocab_size,
     num_logits,
     vocab_num_blocks,
@@ -458,8 +480,10 @@ def _compute_local_residual_mass_kernel(
     logit_idx = tl.program_id(0).to(tl.int64)
     # Adaptive verification can end before num_speculative_steps.
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
-    if draft_step_idx == 0 or _is_bonus_logit(
-        expanded_local_pos_ptr, logit_idx, num_logits
+    if (
+        draft_step_idx == 0
+        or draft_step_idx >= num_draft_logit_steps
+        or _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
     ):
         # The acceptance threshold, h, looks one position ahead and sums
         # over: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0). Tokens at the
@@ -500,6 +524,7 @@ def _compute_local_residual_mass_kernel(
         draft_local_max_stride,
         draft_local_sumexp_ptr,
         draft_local_sumexp_stride,
+        num_draft_logit_steps,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS,
         True,  # HAS_DRAFT_LOGITS
@@ -572,6 +597,7 @@ def _rejection_kernel(
     # [num_logits]
     fly_entropy_ptr,
     fly_entropy_threshold,
+    num_draft_logit_steps,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -665,6 +691,8 @@ def _rejection_kernel(
                         target_local_sumexp_stride,
                         next_draft_token,
                         logit_idx + 1,
+                        i + 1,
+                        num_draft_logit_steps,
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
@@ -699,6 +727,7 @@ def _rejection_kernel(
                         draft_local_max_stride,
                         draft_local_sumexp_ptr,
                         draft_local_sumexp_stride,
+                        num_draft_logit_steps,
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
@@ -770,16 +799,17 @@ def _rejection_kernel(
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS,
         )
-        if HAS_DRAFT_LOGITS:
-            draft_lse = _compute_global_logsumexp(
-                draft_local_max_ptr,
-                draft_local_max_stride,
-                draft_local_sumexp_ptr,
-                draft_local_sumexp_stride,
-                rejected_idx,
-                vocab_num_blocks,
-                PADDED_VOCAB_NUM_BLOCKS,
-            )
+        if HAS_DRAFT_LOGITS:  # noqa: SIM102
+            if accepted_length < num_draft_logit_steps:
+                draft_lse = _compute_global_logsumexp(
+                    draft_local_max_ptr,
+                    draft_local_max_stride,
+                    draft_local_sumexp_ptr,
+                    draft_local_sumexp_stride,
+                    rejected_idx,
+                    vocab_num_blocks,
+                    PADDED_VOCAB_NUM_BLOCKS,
+                )
     tl.store(target_rejected_logsumexp_ptr + req_idx, target_lse)
     tl.store(draft_rejected_logsumexp_ptr + req_idx, draft_lse)
 
@@ -864,6 +894,7 @@ def _resample_kernel(
     watermarking_skip_mask_ptr,
     watermark_key_0,
     watermark_key_1,
+    num_draft_logit_steps,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -944,48 +975,56 @@ def _resample_kernel(
         # directly use the target logits.
         residual_logits = target_logits
     elif HAS_DRAFT_LOGITS:
-        # draft_logits is stored pre-temperature, so apply scale first.
-        draft_logits = (
-            tl.load(
-                draft_logits_ptr
-                + tl.maximum(
-                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
-                )
-                * draft_logits_stride_0
-                + resample_idx * draft_logits_stride_1
-                + block,
-                mask=mask,
-                other=float("-inf"),
+        if resample_idx < num_draft_logit_steps:
+            # draft_logits is stored pre-temperature, so apply scale first.
+            draft_logits = (
+                tl.load(
+                    draft_logits_ptr
+                    + tl.maximum(
+                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                    )
+                    * draft_logits_stride_0
+                    + resample_idx * draft_logits_stride_1
+                    + block,
+                    mask=mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                / temp
+            )
+            target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
+            draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
+            target_log_probs = target_logits - target_lse
+            if USE_BLOCK_VERIFICATION:
+                # Block residual is:
+                #   max(p_tau * M_b(x) - M_s(x), 0) / Z.
+                # Scale the target logprobs by log(p_tau). p_0 = 1, so skip
+                # shifting when nothing was accepted (tau == 0).
+                log_p_tau = 0.0
+                if resample_idx > 0:
+                    log_p_tau = tl.load(
+                        cumulative_log_p_ptr + resample_token_idx - 1
+                    ).to(tl.float32)
+                target_log_probs += log_p_tau
+            draft_log_probs = draft_logits - draft_lse
+            # Compute the residual:
+            #   r(x) = max(p(x) - q(x), 0)
+            # Gumbel sampling needs logits, so we compute it in log space:
+            #   log(r(x)) = log(max(exp(log_p(x)) - exp(log_q(x)), 0))
+            # The more numerically stable form is:
+            #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
+            ratio = tl.exp(draft_log_probs - target_log_probs)
+            residual_logits = tl.where(
+                ratio < 1.0,
+                target_log_probs + tldevice.log1p(-ratio),
+                float("-inf"),
             ).to(tl.float32)
-            / temp
-        )
-        target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
-        draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
-        target_log_probs = target_logits - target_lse
-        if USE_BLOCK_VERIFICATION:
-            # Block residual is:
-            #   max(p_tau * M_b(x) - M_s(x), 0) / Z.
-            # Scale the target logprobs by log(p_tau). p_0 = 1, so skip
-            # shifting when nothing was accepted (tau == 0).
-            log_p_tau = 0.0
-            if resample_idx > 0:
-                log_p_tau = tl.load(cumulative_log_p_ptr + resample_token_idx - 1).to(
-                    tl.float32
-                )
-            target_log_probs += log_p_tau
-        draft_log_probs = draft_logits - draft_lse
-        # Compute the residual:
-        #   r(x) = max(p(x) - q(x), 0)
-        # Gumbel sampling needs logits, so we compute it in log space:
-        #   log(r(x)) = log(max(exp(log_p(x)) - exp(log_q(x)), 0))
-        # The more numerically stable form is:
-        #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
-        ratio = tl.exp(draft_log_probs - target_log_probs)
-        residual_logits = tl.where(
-            ratio < 1.0,
-            target_log_probs + tldevice.log1p(-ratio),
-            float("-inf"),
-        ).to(tl.float32)
+        else:
+            # One-hot lookup extension slot: zero out only the rejected token.
+            residual_logits = tl.where(
+                block != rejected_draft_token,
+                target_logits,
+                float("-inf"),
+            ).to(tl.float32)
     else:
         # One-hot draft. The residual is just the target distribution with
         # the rejected draft token probability zeroed out.
@@ -1203,9 +1242,11 @@ def rejection_sample(
         watermark_key_1 = watermark_key >> 32
     draft_logits_stride_0 = 0
     draft_logits_stride_1 = 0
+    num_draft_logit_steps = 0
     if has_draft_logits := draft_logits is not None:
         draft_logits_stride_0 = draft_logits.stride(0)
         draft_logits_stride_1 = draft_logits.stride(1)
+        num_draft_logit_steps = draft_logits.shape[1]
         # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
         # vocab size is larger than the draft's due to padding.
         vocab_size = min(vocab_size, draft_logits.size(-1))
@@ -1258,6 +1299,7 @@ def rejection_sample(
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
+        num_draft_logit_steps,
         vocab_size,
         num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
@@ -1295,6 +1337,7 @@ def rejection_sample(
             cu_num_logits,
             idx_mapping,
             temperature,
+            num_draft_logit_steps,
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
             HAS_DRAFT_LOGITS=has_draft_logits,
@@ -1331,6 +1374,7 @@ def rejection_sample(
                 expanded_idx_mapping,
                 expanded_local_pos,
                 temperature,
+                num_draft_logit_steps,
                 vocab_size,
                 num_logits,
                 vocab_num_blocks,
@@ -1385,6 +1429,7 @@ def rejection_sample(
         local_residual_mass.stride(0) if local_residual_mass is not None else 0,
         fly_entropy,
         fly_entropy_threshold,
+        num_draft_logit_steps,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
@@ -1433,6 +1478,7 @@ def rejection_sample(
         watermarking_skip_mask_bytes,
         watermark_key_0,
         watermark_key_1,
+        num_draft_logit_steps,
         vocab_size,
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,

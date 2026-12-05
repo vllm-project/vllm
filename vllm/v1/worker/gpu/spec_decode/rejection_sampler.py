@@ -458,7 +458,10 @@ class RejectionSampler:
         )
 
     def verify_top_k_first(
-        self, logits: torch.Tensor, input_batch: InputBatch
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None = None,
     ) -> SamplerOutput:
         """__call__ for raw logits, the soft-cap not yet applied.
 
@@ -497,6 +500,7 @@ class RejectionSampler:
             states.seeds.gpu,
             self.num_speculative_steps,
             use_fp64=self.sampler.use_fp64_gumbel,
+            draft_logits_cache=draft_logits,
         )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,

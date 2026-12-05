@@ -135,6 +135,10 @@ class DraftLogitsCache:
         self.values = torch.full(
             (num_rows, num_steps, vocab_size), fill, dtype=dtype, device=device
         )
+        # [num_rows, num_steps] Global logsumexp(logits / temp) per cached draft step.
+        self.logsumexp = torch.zeros(
+            (num_rows, num_steps), dtype=torch.float32, device=device
+        )
 
     def assign(self, idx_mapping: torch.Tensor, idx_mapping_np: np.ndarray) -> None:
         """Give a sharded cache's rows out by batch position. Call after
