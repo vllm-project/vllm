@@ -140,7 +140,14 @@ class NameSeededWeightLoader(DummyModelLoader):
 
     @torch.no_grad()
     def load_weights(self, model, model_config) -> None:
+        from vllm.config import get_current_vllm_config
+        from vllm.distributed import get_pcp_group
+
         super().load_weights(model, model_config)
+        pcp = get_pcp_group()
+        expert_parallel = (
+            get_current_vllm_config().parallel_config.enable_expert_parallel
+        )
         perturbed = False
         # Tied weights appear once, under the same name on every stage.
         for name, param in model.named_parameters():
@@ -161,7 +168,19 @@ class NameSeededWeightLoader(DummyModelLoader):
                 seed ^= 0x5BD1E995
                 perturbed = True
             generator = torch.Generator(param.device).manual_seed(seed)
-            values = torch.randn(param.shape, generator=generator, device=param.device)
+            shape = list(param.shape)
+            shard_experts = (
+                pcp.world_size > 1
+                and not expert_parallel
+                and param.dim() == 3
+                and name.endswith((".w13_weight", ".w2_weight"))
+            )
+            shard_dim = 1 if name.endswith(".w13_weight") else 2
+            if shard_experts:
+                # PCP also partitions the experts' intermediate dimension.
+                # Draw the same full tensor as PCP1 before selecting this rank.
+                shape[shard_dim] *= pcp.world_size
+            values = torch.randn(shape, generator=generator, device=param.device)
             if name.endswith(".A"):
                 # Mamba layers hold A = -exp(A_log), which must be negative.
                 values = -torch.exp(0.5 * values)
@@ -170,9 +189,20 @@ class NameSeededWeightLoader(DummyModelLoader):
                 # GPUs without native FP4, produces NaN with signed draws.
                 values = 1.0 + 0.1 * values
             elif param.dim() >= 2:
-                values /= math.sqrt(param.shape[-1])
+                values /= math.sqrt(shape[-1])
             else:
                 values = 1.0 + 0.1 * values if "norm" in name else 0.02 * values
+            if shard_experts:
+                if shard_dim == 1:
+                    values = torch.cat(
+                        [
+                            part.chunk(pcp.world_size, dim=1)[pcp.rank_in_group]
+                            for part in values.chunk(2, dim=1)
+                        ],
+                        dim=1,
+                    )
+                else:
+                    values = values.chunk(pcp.world_size, dim=2)[pcp.rank_in_group]
             param.copy_(values)
 
 

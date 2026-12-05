@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -13,11 +13,15 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+from vllm.v1.attention.ops.pcp import PCPTokenMapping
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
 )
+from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -105,7 +109,24 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
+        self._cache_write_buffers: InputBuffers | None = None
+        self._cache_write_mapping: PCPTokenMapping | None = None
+        self._cache_write_batch: InputBatch | None = None
         self.set_block_tables(block_tables)
+
+    def init_cache_write(self, attn_groups: list[list[AttentionGroup]]) -> None:
+        """Reserve global write buffers only for backends with a companion group."""
+        if not any(g.pcp_write_group for groups in attn_groups for g in groups):
+            return
+        assert self._max_num_local_reqs is not None
+        assert self._max_num_tokens is not None
+        self._cache_write_buffers = InputBuffers(
+            self._max_num_local_reqs // 2, self._max_num_tokens, self.device
+        )
+        self._cache_write_mapping = PCPTokenMapping(
+            torch.zeros(self._max_num_tokens, dtype=torch.long, device=self.device),
+            torch.zeros(self._max_num_tokens, dtype=torch.bool, device=self.device),
+        )
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         """Attach the KV block tables, which only exist after KV cache init."""
@@ -173,10 +194,12 @@ class PCPManager:
             )
         if supports_mm_inputs and not (
             current_platform.is_cuda()
-            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and model_config.architecture
+            in ("DeepseekV41ForCausalLM", "HYV4FlashVLForConditionalGeneration")
         ):
             raise NotImplementedError(
-                "MRV2 PCP supports MM inputs only for DeepSeek-V4.1 on CUDA."
+                "MRV2 PCP supports MM inputs only for DeepSeek-V4.1 and HY4 Flash "
+                "on CUDA."
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -198,11 +221,11 @@ class PCPManager:
             and parallel_config.decode_context_parallel_size == 1
             and cudagraph_mode != CUDAGraphMode.NONE
             and getattr(model_config.hf_text_config, "model_type", None)
-            not in ("deepseek_v32", "glm_moe_dsa")
+            not in ("deepseek_v32", "glm_moe_dsa", "hy_v4_flash")
         ):
             raise NotImplementedError(
-                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
-                "and GLM-5.2/5.3. Set -cc.cudagraph_mode=NONE."
+                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2, "
+                "GLM-5.2/5.3, and HY4 Flash. Set -cc.cudagraph_mode=NONE."
             )
         if (
             cudagraph_mode.has_full_cudagraphs()
@@ -417,21 +440,23 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
-    def get_num_tokens_for_dispatch(
+    def get_batch_shape_for_dispatch(
         self,
         num_scheduled_tokens: np.ndarray,
         is_prefilling: np.ndarray,
-    ) -> int:
-        """Return the largest real rank-local batch before graph padding."""
-        return max(
-            sum(
-                chunk_len
-                for _, _, chunk_len in self._iter_rank_chunks(
+    ) -> tuple[int, int]:
+        """Return the maximum local request and token counts before graph padding."""
+        max_reqs = max_tokens = 0
+        for rank in range(self.pcp_world_size):
+            lengths = [
+                length
+                for _, _, length in self._iter_rank_chunks(
                     rank, num_scheduled_tokens, is_prefilling
                 )
-            )
-            for rank in range(self.pcp_world_size)
-        )
+            ]
+            max_reqs = max(max_reqs, len(lengths))
+            max_tokens = max(max_tokens, sum(lengths))
+        return max_reqs, max_tokens
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
@@ -715,6 +740,11 @@ class PCPManager:
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
+            max_query_len=(
+                batch_desc.max_query_len or batch_desc.uniform_token_count
+                if batch_desc.cg_mode == CUDAGraphMode.FULL
+                else input_batch.max_query_len
+            ),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
@@ -724,7 +754,69 @@ class PCPManager:
             cu_num_logits_np=cu_num_logits_np,
             prompt_lens=None,
         )
+        self._prepare_cache_write_batch(self._local_batch, global_batch)
         return self._local_batch
+
+    def _cache_write_padded_shape(self, local_batch: InputBatch) -> tuple[int, int]:
+        buffers = self._cache_write_buffers
+        assert buffers is not None
+        tokens = min(
+            local_batch.num_tokens_after_padding * self.pcp_world_size,
+            buffers.max_num_tokens,
+        )
+        reqs = min(
+            local_batch.num_reqs_after_padding * self.pcp_world_size,
+            buffers.max_num_reqs,
+            tokens,
+        )
+        if local_batch.max_query_len is not None:
+            reqs = min(reqs, max(1, tokens // local_batch.max_query_len))
+            tokens = min(tokens, reqs * local_batch.max_query_len)
+        return reqs, tokens
+
+    def _prepare_cache_write_batch(
+        self, local_batch: InputBatch, global_batch: InputBatch, *, dummy: bool = False
+    ) -> None:
+        buffers = self._cache_write_buffers
+        if buffers is None:
+            return
+        assert self._cache_write_mapping is not None
+        bucket_reqs, bucket_tokens = self._cache_write_padded_shape(local_batch)
+        num_reqs, num_tokens = global_batch.num_reqs, global_batch.num_tokens
+        padded_reqs = max(num_reqs, bucket_reqs)
+        padded_tokens = max(num_tokens, bucket_tokens)
+        starts = buffers.query_start_loc[: padded_reqs + 1]
+        starts[: num_reqs + 1].copy_(global_batch.query_start_loc[: num_reqs + 1])
+        starts[num_reqs + 1 :].copy_(global_batch.query_start_loc[num_reqs])
+        starts_np = np.full(padded_reqs + 1, num_tokens, dtype=np.int32)
+        starts_np[: num_reqs + 1] = global_batch.query_start_loc_np[: num_reqs + 1]
+        lengths = buffers.seq_lens[:padded_reqs]
+        lengths[:num_reqs].copy_(global_batch.seq_lens[:num_reqs])
+        lengths[num_reqs:].zero_()
+        lengths_cpu = torch.zeros(padded_reqs, dtype=torch.int32)
+        lengths_cpu[:num_reqs].copy_(global_batch.seq_lens_cpu_upper_bound[:num_reqs])
+        positions = buffers.positions[:padded_tokens]
+        positions[:num_tokens].copy_(global_batch.positions[:num_tokens])
+        positions[num_tokens:].zero_()
+        mapping = self._cache_write_mapping
+        indices = mapping.restore_indices[:padded_tokens].zero_()
+        mapping.restore_mask[:padded_tokens].zero_()
+        mapping.restore_mask[:num_tokens].fill_(True)
+        if dummy:
+            indices[:num_tokens].copy_(torch.arange(num_tokens, device=self.device))
+        else:
+            assert self._hidden_restore_idx is not None
+            indices[:num_tokens].copy_(self._hidden_restore_idx)
+        self._cache_write_batch = replace(
+            global_batch,
+            num_reqs_after_padding=padded_reqs,
+            num_tokens_after_padding=padded_tokens,
+            query_start_loc=starts,
+            query_start_loc_np=starts_np,
+            seq_lens=lengths,
+            seq_lens_cpu_upper_bound=lengths_cpu,
+            positions=positions,
+        )
 
     def prepare_inputs_for_capture_or_profile(
         self, input_batch: InputBatch
@@ -745,6 +837,15 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
+        if self._cache_write_buffers is not None:
+            global_reqs, global_tokens = self._cache_write_padded_shape(input_batch)
+            dummy_global = InputBatch.make_dummy(
+                global_reqs,
+                global_tokens,
+                self._cache_write_buffers,
+                max_query_len=input_batch.max_query_len,
+            )
+            self._prepare_cache_write_batch(input_batch, dummy_global, dummy=True)
         return input_batch
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
@@ -758,6 +859,11 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
+        if self._cache_write_batch is not None:
+            assert self._block_tables is not None
+            self._block_tables.get_dummy_block_tables(
+                self._cache_write_batch.num_reqs_after_padding
+            )
         return tuple(
             block_table[:num_reqs].zero_() for block_table in self._local_block_tables
         )
@@ -775,7 +881,74 @@ class PCPManager:
             out_ptrs=self._local_block_table_ptrs,
         )
         slot_mappings = self.prepare_slot_mappings()
+        if self._cache_write_batch is not None:
+            self._block_tables.gather_block_tables(
+                self._cache_write_batch.idx_mapping,
+                self._cache_write_batch.num_reqs_after_padding,
+            )
         return block_tables, slot_mappings
+
+    def build_attn_metadata(
+        self,
+        model_state: ModelState,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+    ) -> dict[str, Any]:
+        from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+
+        metadata = model_state.prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+        )
+        batch = self._cache_write_batch
+        if batch is None:
+            return metadata
+        assert self._block_tables is not None
+        assert self._global_batch_slot_mappings is not None
+        assert self._cache_write_mapping is not None
+        full = cudagraph_mode == CUDAGraphMode.FULL
+        num_reqs = batch.num_reqs_after_padding if full else batch.num_reqs
+        num_tokens = batch.num_tokens_after_padding if full else batch.num_tokens
+        write_groups = [
+            [g.pcp_write_group for g in groups if g.pcp_write_group is not None]
+            for groups in attn_groups
+        ]
+        writes = build_attn_metadata(
+            attn_groups=write_groups,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=batch.query_start_loc[: num_reqs + 1],
+            query_start_loc_cpu=torch.from_numpy(
+                batch.query_start_loc_np[: num_reqs + 1]
+            ),
+            max_query_len=batch.max_query_len or int(batch.num_scheduled_tokens.max()),
+            seq_lens=batch.seq_lens,
+            max_seq_len=int(batch.seq_lens_cpu_upper_bound.max()),
+            block_tables=self._block_tables.input_block_tables,
+            slot_mappings=self._global_batch_slot_mappings[:, :num_tokens],
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=batch.seq_lens_cpu_upper_bound,
+            positions=batch.positions,
+            for_cudagraph_capture=for_capture,
+        )
+        mapping = PCPTokenMapping(
+            self._cache_write_mapping.restore_indices[: batch.num_tokens_after_padding],
+            self._cache_write_mapping.restore_mask[: batch.num_tokens_after_padding],
+        )
+        for name, write_metadata in writes.items():
+            metadata[name].write_metadata = write_metadata
+            metadata[name].pcp = mapping
+        return metadata
 
     def prepare_slot_mappings(self) -> torch.Tensor:
         assert self._block_tables is not None
@@ -789,10 +962,15 @@ class PCPManager:
             global_batch.num_tokens,
             out=self._global_batch_slot_mappings,
         )
+        self._global_batch_slot_mappings[:, global_batch.num_tokens :].fill_(
+            PAD_SLOT_ID
+        )
         return self._convert_to_gathered_slot_mappings(global_batch_slot_mappings)
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
+        if self._global_batch_slot_mappings is not None:
+            self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)
         return self._gathered_kv_slot_mappings[:, : num_tokens * self.pcp_world_size]
 
