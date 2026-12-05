@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.qsa import packed_qsa_block_size
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -1025,6 +1026,27 @@ class Qwen4ExpForCausalLM(
             ),
         )
 
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        gdn_state_bytes = MambaSpec(
+            shapes=cls.get_gdn_mamba_state_shape_from_config(vllm_config),
+            dtypes=cls.get_gdn_mamba_state_dtype_from_config(vllm_config),
+            block_size=-1,
+        ).page_size_bytes
+        return packed_qsa_block_size(
+            vllm_config,
+            attn_page_size_1_token,
+            mamba_page_size,
+            alignment,
+            gdn_state_bytes=gdn_state_bytes,
+        )
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -1289,6 +1311,18 @@ class Qwen4ExpForConditionalGeneration(
         cls, vllm_config: VllmConfig
     ) -> tuple[MambaSpec, ...]:
         return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        return Qwen4ExpForCausalLM.get_packed_hybrid_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
 
 __all__ = [
