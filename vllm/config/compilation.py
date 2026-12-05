@@ -281,6 +281,14 @@ class PassConfig:
     """Enable fused Q/K RMSNorm + RoPE pass."""
     fuse_rope_kvcache_cat_mla: bool = None  # type: ignore[assignment]
     """Enable fused MLA KV cache update with RoPE."""
+    fuse_gemm_swiglu_quack: bool = False
+    """Fuse an unquantized gate_up GEMM with SiLU-and-mul into QuACK's gated
+    GEMM (SM90/SM100/SM103, quack-kernels installed). Off by default."""
+    quack_swiglu_min_tokens: int | None = None
+    """Smallest token count for which `fuse_gemm_swiglu_quack` applies. The
+    batch dimension is split into separate compile ranges at this value, so
+    smaller batches compile exactly as without the fusion. Defaults to 16 on
+    SM100/SM103; on SM90, 128 without tensor parallelism and 512 with it."""
 
     # ROCm/AITER specific fusions
     fuse_act_padding: bool = None  # type: ignore[assignment]
