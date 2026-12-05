@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 from itertools import product
 
@@ -245,3 +246,64 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+@pytest.mark.parametrize("scale_to_max_model_len", [False, True])
+@pytest.mark.parametrize("max_model_len", [4096, 16384, 131072])
+def test_longrope_scale_to_max_model_len(
+    tmp_path, max_model_len, scale_to_max_model_len
+):
+    """LongRoPE long factors become 1 + a * (long - 1), with
+    a = (max_model_len / orig - 1) / (max_position / orig - 1), only when
+    longrope_scale_to_max_model_len is set; otherwise the full set is used."""
+    from transformers import Phi3Config
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+
+    orig, max_position, head_size = 4096, 131072, 16
+    short_factor = [1.0] * (head_size // 2)
+    long_factor = [1.0 + 3.0 * i for i in range(head_size // 2)]
+    rope_scaling = {
+        "type": "longrope",
+        "short_factor": short_factor,
+        "long_factor": long_factor,
+        "longrope_scale_to_max_model_len": scale_to_max_model_len,
+    }
+    Phi3Config(
+        hidden_size=2 * head_size,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=128,
+        max_position_embeddings=max_position,
+        original_max_position_embeddings=orig,
+        rope_scaling=rope_scaling,
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        str(tmp_path), max_model_len=max_model_len, skip_tokenizer_init=True
+    )
+    with set_current_vllm_config(VllmConfig(model_config=model_config)):
+        rope = get_rope(
+            head_size,
+            max_position,
+            rope_parameters=model_config.hf_text_config.rope_parameters,
+            dtype=torch.float32,
+        )
+    if max_model_len <= orig:
+        expected = short_factor
+    elif scale_to_max_model_len:
+        a = (max_model_len / orig - 1) / (max_position / orig - 1)
+        expected = [1.0 + a * (f - 1.0) for f in long_factor]
+    else:
+        expected = long_factor
+    pos = torch.tensor([0, 1, 100, max_model_len - 1])
+    inv_freq = 1.0 / (
+        torch.tensor(expected)
+        * 10000 ** (torch.arange(0, head_size, 2, dtype=torch.float) / head_size)
+    )
+    mscale = math.sqrt(1 + math.log(max_position / orig) / math.log(orig))
+    ref_cos = (pos[:, None].float() * inv_freq).cos() * mscale
+    offset = orig if max_model_len > orig else 0
+    got_cos = rope.long_short_cos_sin_cache[pos + offset][:, : head_size // 2]
+    torch.testing.assert_close(got_cos, ref_cos)

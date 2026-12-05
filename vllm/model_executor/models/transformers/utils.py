@@ -426,6 +426,32 @@ def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDim
     return dims
 
 
+def _scale_longrope_to_max_model_len(
+    long_inv_freq: torch.Tensor,
+    rope_parameters: dict,
+    max_model_len: int,
+    max_position: int,
+) -> torch.Tensor:
+    """Blend LongRoPE long factors toward 1: f = 1 + a * (long_factor - 1).
+
+    `a = (max_model_len / original - 1) / (max_position / original - 1)` is
+    LongRoPE's dynamic rescaling, fixed once from `max_model_len`.
+    """
+    original = rope_parameters["original_max_position_embeddings"]
+    a = min(1.0, (max_model_len / original - 1.0) / (max_position / original - 1.0))
+    long_factor = torch.tensor(rope_parameters["long_factor"], dtype=torch.float32)
+    blended = 1.0 + a * (long_factor - 1.0)
+    logger.info_once(
+        "LongRoPE long factors scaled to max_model_len %d (blend %.4f).",
+        max_model_len,
+        a,
+    )
+    # inv_freq = 1 / (factor * base^(2i/d)); swap the long factor for the blend.
+    return (long_inv_freq * long_factor.to(long_inv_freq.device)) / blended.to(
+        long_inv_freq.device
+    )
+
+
 def maybe_disable_dynamic_rope_update(
     model: nn.Module, vllm_config: "VllmConfig"
 ) -> None:
@@ -462,6 +488,13 @@ def maybe_disable_dynamic_rope_update(
                     inv_freq, _ = ROPE_INIT_FUNCTIONS["longrope"](
                         module.config, None, seq_len=original + 1, layer_type=layer_type
                     )
+                    if rope_parameters.get("longrope_scale_to_max_model_len"):
+                        inv_freq = _scale_longrope_to_max_model_len(
+                            inv_freq,
+                            rope_parameters,
+                            max_model_len,
+                            module.config.max_position_embeddings,
+                        )
                     prefix = f"{layer_type}_" if per_layer else ""
                     getattr(module, f"{prefix}inv_freq").copy_(inv_freq)
                 rope_types[layer_type] = "default"

@@ -6,6 +6,8 @@ from typing import Any
 
 import torch
 
+from vllm.config import get_current_vllm_config
+
 from .bailing_mrope import BailingMRotaryEmbedding
 from .base import RotaryEmbedding
 from .deepseek_scaling_rope import (
@@ -67,6 +69,9 @@ def get_rope(
         dtype,
         mrope_positions_factor,
     )
+    if scaling_type == "longrope":
+        # LongRoPE selects its factor set from max_model_len.
+        key += (get_current_vllm_config().model_config.max_model_len,)
     if key in _ROPE_DICT:
         return _ROPE_DICT[key]
 
@@ -310,6 +315,9 @@ def get_rope(
             dtype,
             short_factor,
             long_factor,
+            scale_to_max_model_len=bool(
+                rope_parameters.get("longrope_scale_to_max_model_len", False)
+            ),
             **extra_kwargs,
         )
     else:
