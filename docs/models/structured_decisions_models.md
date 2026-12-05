@@ -8,13 +8,14 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy        | Task             | Head              | Example HF Models                            |
-|---------------------------|---------------------|------------------|-------------------|----------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy` | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                      |
-| `Gemma4ForCausalLM`       | `NextTokenStrategy` | `generate`       | N/A               | `google/gemma-4-E2B-it`                      |
-| `Gemma4ForSlotDecision`   | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1`   |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy` | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                      |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`    | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                         |
+| Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
+|---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
+| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
+| `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
+| `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
+| `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
+| `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                    |
+| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                       |
 
 ### Multimodal Models
 
@@ -200,6 +201,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `chat_template_kwargs` | passed to the chat template, for example `{"enable_thinking": false}` |
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
+| `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
 | `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
@@ -462,3 +464,107 @@ vllm serve baselabs/bison-1 --tensor-parallel-size 2
   Gemma also requires the hybrid KV cache manager.
 - The `choice`, `instructions` and `chat_template_kwargs` limits are those of
   Mammoth-1.
+
+### NemotronForDecision
+
+`NemotronForDecision` runs the checkpoint's bidirectional Ministral 3
+backbone using vLLM's Mistral attention. It reads each question's full prompt
+in one forward pass and scores the option tokens at the final mask. A request
+can ask for a [packed read](#attention-layout) instead, which reads its
+questions in one forward pass. Serving such a checkpoint requires Transformers
+5.23.0 or newer and works without `--trust-remote-code`. `<model>` is the
+checkpoint's local directory or Hugging Face repository, and `<tokens>` the
+longest prompt to serve:
+
+```bash
+vllm serve <model> --max-num-batched-tokens <tokens>
+```
+
+- The checkpoint owns the prompt: `decision_template.jinja` wraps a JSON object
+  with the state, the question and its options, and `decision.json` names the
+  option codes. Options stay in the request's order. `instructions` and
+  `chat_template_kwargs` return 400.
+- On `/v1/systemone` a JSON state, JSON instructions and JSON option meanings
+  reach the prompt as JSON.
+- A prompt cannot be split over steps, so `--max-num-batched-tokens`, or
+  `--max-num-scheduled-tokens` when that is smaller, is the longest prompt a
+  question can have, up to the checkpoint's `max_input_tokens`. A longer
+  question returns 400.
+- A request has up to the checkpoint's `max_questions` questions and a
+  question up to 256 options, the number of token logprobs a read returns.
+  More of either returns 400.
+  `/v1/decisions` keeps its own limits: a request has up to 200 questions, a
+  choice up to 255 options and a score up to 10 levels.
+- The option codes are a question's whole answer space, so `label_mass` is 1,
+  `argmax_is_label` is true and `confidence` is the chosen option's
+  probability among the question's options.
+- `/v1/decisions` gives the model the prompt `/v1/systemone` gives it for the
+  same question: its text input is the state, a `predicate` is a `noul`
+  question with the default meanings, a choice without a description has a
+  null meaning, and a score level is read as `label: description`. A state
+  that is not text has to be sent as text and is read as a JSON string.
+- For raw text generation requests, supply the complete prompt and set
+  `max_tokens=1`: only the first token reads the prompt. The decision
+  endpoints build the prompt and set this limit automatically. A raw prompt
+  has to fit a scheduler step, as a question's prompt does.
+
+#### Attention layout
+
+A request to `/v1/systemone` or `/v1/decisions` names how the state attends in
+`read_kwargs`:
+
+```json
+{"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}}
+```
+
+| `decision_attention_layout` | Read |
+| --- | --- |
+| `state_sees_own_question` | One read per question: a forward pass over the question's own prompt, in which the state and the question attend to each other. |
+| `state_sees_no_questions` | A packed read: the questions of a request share one forward pass. The tokens through the state-end token attend to each other, and each question to them and to itself. |
+
+The two layouts give different answers, because in a packed read the state
+does not attend to the question. A request without the key is read with the
+layout the checkpoint's `config.json` names under the same key, and with
+`state_sees_own_question` when it names none.
+`--hf-overrides.decision_attention_layout` sets that layout for a server.
+Another key or value in `read_kwargs` returns 400, as does
+`state_sees_all_questions`, which the checkpoint format names and the server
+does not read.
+
+A server runs packed reads when the checkpoint's `config.json` has
+`state_end_token_id`, the id of the token the prompt writes right after the
+state value, and the model's FlashAttention backend can run: FlashAttention is
+available in a version the platform runs, `--dtype` is float16 or bfloat16,
+and the attention backend of the encoder-only layers is not set to another
+one. Any other server reads one question at a time:
+its startup log says why, a request for a packed read returns 400, and it
+does not start when `state_sees_no_questions` is the layout of a request that
+names none.
+
+- A packed read shares the template header and the tokens through the
+  state-end token. A request with one question has the same layout, so an
+  answer does not depend on how many questions a request asks.
+- A read fits a scheduler step and gathers at most 1,048,576 key rows: the
+  shared tokens for themselves and once more for every question, and each
+  question's own. A larger request is split into several reads. Only the last
+  question of a read can have more options than `--max-logprobs`.
+- `usage` counts each packed read once: `input_tokens` its prompt, the shared
+  tokens included, and `output_tokens` one token.
+- A server that runs packed reads keeps steps with prompts out of full CUDA
+  graphs.
+- A raw generation request is read packed when its `vllm_xargs` have
+  `segment_lengths`: the number of shared tokens, then of each question's
+  tokens. Lengths that are not two or more positive integers, or that do not
+  sum to the prompt length, return 400, as does any `segment_lengths` on a
+  server that does not run packed reads.
+
+#### The state-end token
+
+- With a state-end token, a control token in the request's text is read as
+  text: the first character of each is written as a JSON `\uXXXX` escape,
+  which leaves the JSON value as it is. Without one, the tokenizer's
+  sanitizing reads such a token as text.
+- The token has to be an added token of the tokenizer other than the mask
+  token, and `decision_template.jinja` must not write it. Otherwise the
+  server starts with `/v1/systemone` and `/v1/decisions` off, and its log
+  says why.
