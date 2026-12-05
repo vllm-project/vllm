@@ -90,6 +90,7 @@ def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     sampler.add_request(3, SamplingParams())
 
     assert not sampler.needs_logits_processing[3]
+    assert not sampler.runs_logits_processors[3]
 
 
 class _GateProcessor(LogitsProcessor):
@@ -113,6 +114,7 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
+    assert sampler.runs_logits_processors[3] == admitted
 
 
 def test_logits_processing_cache_only_checks_active_requests():
@@ -125,3 +127,66 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("with_logit_bias", [False, True])
+def test_sampler_fused_triton_matches_unfused(with_logit_bias: bool):
+    """Sampler.sample matches unfused apply_sampling_params + apply_top_k_top_p
+    + gumbel_sample on both processor-free (BF16 zero-copy) and biased (FP32)
+    batches without mutating input logits."""
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    sampler = _make_sampler()
+    sampler.use_flashinfer = False
+    params = [
+        SamplingParams(temperature=0.7, top_p=0.95, top_k=30, seed=11),
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=1.0, top_p=0.9, seed=22),
+        SamplingParams(temperature=1.3, top_k=10, seed=33),
+    ]
+    if with_logit_bias:
+        params[3] = SamplingParams(
+            temperature=1.3, top_k=10, seed=33, logit_bias={7: 2.5}
+        )
+    for i, p in enumerate(params):
+        sampler.add_request(i, p)
+    sampler.apply_staged_writes()
+    idx_mapping_np = np.arange(len(params), dtype=np.int32)
+    idx_mapping = torch.arange(len(params), dtype=torch.int64, device=DEVICE)
+    pos = torch.arange(len(params), dtype=torch.int64, device=DEVICE)
+    ids = torch.zeros(len(params), dtype=torch.int32, device=DEVICE)
+    lpos = torch.zeros(len(params), dtype=torch.int32, device=DEVICE)
+    ub = np.ones(len(params), dtype=np.int32)
+    logits = torch.randn(len(params), VOCAB_SIZE, device=DEVICE).to(torch.bfloat16)
+    orig = logits.clone()
+
+    sampled, _ = sampler.sample(
+        logits, idx_mapping, idx_mapping, idx_mapping_np, pos, ids, lpos, ub
+    )
+    assert torch.equal(logits, orig)
+
+    ref_logits = sampler.apply_sampling_params(
+        logits,
+        idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        pos,
+        ids,
+        lpos,
+        ub,
+        skip_top_k_top_p=True,
+    )
+    top_k, top_p = sampler.sampling_states.get_top_k_top_p(idx_mapping, idx_mapping_np)
+    ref_logits = apply_top_k_top_p(ref_logits, top_k, top_p)
+    ref_sampled = gumbel_sample(
+        ref_logits,
+        idx_mapping,
+        sampler.sampling_states.temperature.gpu,
+        sampler.sampling_states.seeds.gpu,
+        pos,
+        apply_temperature=False,
+        is_drafting=False,
+        use_fp64=sampler.use_fp64_gumbel,
+    )
+    assert torch.equal(sampled, ref_sampled)

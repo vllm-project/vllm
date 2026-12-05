@@ -14,6 +14,8 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
     flashinfer_sampler_supported,
+    sample_top_k_top_p_triton,
+    triton_fused_sampler_supported,
     xpu_sample,
     xpu_sampler_supported,
 )
@@ -86,6 +88,9 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Whether a logits processor or thinking-budget forcing modifies a
+        # request's logits before temperature is applied.
+        self.runs_logits_processors = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -98,12 +103,15 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        runs_processors = self.thinking_budget_state.add_request(
+            req_idx, sampling_params
+        )
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            runs_processors |= processor.add_request(req_idx, sampling_params)
+        may_mask = self.sampling_states.masks_logits(req_idx) or runs_processors
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
+        self.runs_logits_processors[req_idx] = runs_processors
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -284,6 +292,53 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
+        )
+        needs_processed_logits = self.return_sampling_mask or (
+            return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+        )
+        # Don't use a fused sampler if no requests use top_k/top_p, if there are
+        # any greedy requests or per-request seeds, or if post-processed
+        # logprobs need to be returned for any requests.
+        fused_sampler_eligible = not (
+            (top_k is None and top_p is None)
+            or needs_processed_logits
+            or self.sampling_states.any_greedy(idx_mapping_np)
+            or self.sampling_states.any_explicit_seed(idx_mapping_np)
+        )
+        use_fused_sampler = (
+            self.use_flashinfer or self.use_xpu_sampler
+        ) and fused_sampler_eligible
+
+        can_fuse_triton = (
+            not use_fused_sampler
+            and not needs_processed_logits
+            and (top_k is not None or top_p is not None)
+            and np.any(self.needs_logits_processing[idx_mapping_np])
+            and type(self)._sample_random is Sampler._sample_random
+            and triton_fused_sampler_supported(logits)
+        )
+        if (
+            can_fuse_triton
+            and not np.any(self.runs_logits_processors[idx_mapping_np])
+            and np.all(self.sampling_states.min_p.np[idx_mapping_np] == 0.0)
+        ):
+            # Fuse temperature + top-k/top-p + Gumbel directly on model-dtype
+            # logits, avoiding the FP32 logits buffer and intermediate passes.
+            sampled = sample_top_k_top_p_triton(
+                logits,
+                top_k,
+                top_p,
+                expanded_idx_mapping,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.seeds.gpu,
+                pos,
+                apply_temperature=True,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            return sampled, logits
+
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -295,21 +350,19 @@ class Sampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np
-        )
-        # Don't use a fused sampler if no requests use top_k/top_p, if there are
-        # any greedy requests or per-request seeds, or if post-processed
-        # logprobs need to be returned for any requests.
-        fused_sampler_eligible = not (
-            (top_k is None and top_p is None)
-            or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
-            or self.sampling_states.any_greedy(idx_mapping_np)
-            or self.sampling_states.any_explicit_seed(idx_mapping_np)
-        )
-        use_fused_sampler = (
-            self.use_flashinfer or self.use_xpu_sampler
-        ) and fused_sampler_eligible
+        if can_fuse_triton and triton_fused_sampler_supported(processed_logits):
+            sampled = sample_top_k_top_p_triton(
+                processed_logits,
+                top_k,
+                top_p,
+                expanded_idx_mapping,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.seeds.gpu,
+                pos,
+                apply_temperature=False,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            return sampled, processed_logits
 
         return self._sample_random(
             processed_logits,
