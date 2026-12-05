@@ -71,6 +71,10 @@ from vllm.models.deepseek_v4.amd.model import (
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
+from vllm.models.deepseek_v41.amd.engram_ahead import (
+    EngramAhead,
+    maybe_create_engram_ahead,
+)
 from vllm.models.deepseek_v41.amd.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     MHC_SEAM_MIN_TOKENS,
@@ -787,6 +791,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 config.sliding_window,
             )
 
+        self.engram_ahead: EngramAhead | None = None
+        for idx in range(self.start_layer, self.end_layer):
+            layer_engram = typing.cast(DeepseekV4DecoderLayer, self.layers[idx]).engram
+            if not isinstance(layer_engram, RocmEngram):
+                continue
+            self.engram_ahead = maybe_create_engram_ahead(
+                vllm_config, layer_engram, idx, self.decoder_replay_start
+            )
+            if self.engram_ahead is not None:
+                break
+
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
         # (chunked prefill / decode lookback); key it off the first local
         # layer's sliding-window KV cache. Only PP ranks owning an engram
@@ -933,6 +948,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         engram.prepare_embeddings(
                             gathered_hashes[:, engram.layer_hash_index]
                         )
+                if self.engram_ahead is not None:
+                    self.engram_ahead.start(engram_hashes.shape[0])
 
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel:
@@ -1060,6 +1077,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ran_layers = False
         for idx in layer_ids:
             ran_layers = True
+            if self.engram_ahead is not None:
+                self.engram_ahead.before_layer(idx)
             hidden_states, residual, post_mix, res_mix, pre_mix = self.layers[idx](
                 hidden_states,
                 positions,

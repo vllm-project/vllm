@@ -255,9 +255,11 @@ def _checkpoint_tensor(param: torch.Tensor) -> torch.Tensor:
 )
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
+@pytest.mark.parametrize("ahead", [False, True])
+def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, ahead, monkeypatch):
     """The model's `wkv`, loaded from one fused checkpoint weight on each rank,
-    lays out the columns the gate kernels read and matches TP1."""
+    lays out the columns the gate kernels read and matches TP1, also when
+    each rank's `wkv` output was computed ahead (`EngramAhead`)."""
     num_tokens, hc_mult, dim = 6, 4, 256
     config = SimpleNamespace(hidden_size=dim, hc_mult=hc_mult, rms_norm_eps=1e-6)
     layout = SimpleNamespace(max_ngram_size=3, n_heads=2, head_dim=64)
@@ -338,13 +340,218 @@ def test_sharded_engram_loads_and_matches_tp1(tp_size, quantized, monkeypatch):
     def exchange(x, dim):
         return torch.cat(sent)
 
+    def no_embed(self, hash_ids):
+        raise AssertionError("a precomputed wkv output skips the head gather")
+
+    if ahead:
+        monkeypatch.setattr(RocmEngram, "embed", no_embed)
     for gather in (record, exchange):
         monkeypatch.setattr(rocm_engram_ops, "tensor_model_parallel_all_gather", gather)
         for rank, engram in enumerate(ranks):
             set_rank(tp_size, rank)
+            if ahead:
+                engram._ahead_kv = engram.wkv(rows.flatten(-2))
             actual = engram(hidden_states, hash_ids, token_mask)
+            assert engram._ahead_kv is None
             if gather is exchange:
                 torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+@pytest.mark.parametrize("num_rows,num_cols", [(1, 1536), (37, 6400), (300, 100)])
+@pytest.mark.parametrize("num_peers", [2, 4])
+def test_engram_ahead_push_rows(num_rows, num_cols, num_peers):
+    """Each rank stores its rows into every peer's buffer as a column slice of
+    the token-major rows."""
+    from vllm.models.deepseek_v41.amd.engram_ahead import _push_rows_kernel
+    from vllm.triton_utils import triton
+
+    torch.manual_seed(0)
+    device = "cuda"
+    rank, max_rows, base = num_peers - 1, num_rows + 3, 8
+    src = torch.randn(num_rows, 2 * num_cols, dtype=torch.bfloat16, device=device)
+    src = src[:, :num_cols]
+    numel = num_peers * max_rows * num_cols
+    bufs = [
+        torch.zeros(base + numel, dtype=torch.bfloat16, device=device)
+        for _ in range(num_peers)
+    ]
+    addresses = torch.tensor(
+        [buf.data_ptr() for buf in bufs], dtype=torch.int64, device=device
+    )
+    _push_rows_kernel[(min(num_rows, 7), triton.cdiv(num_cols, 1024))](
+        src,
+        src.stride(0),
+        num_rows,
+        addresses,
+        base + rank * num_cols,
+        num_peers * num_cols,
+        NUM_COLS=num_cols,
+        NUM_PEERS=num_peers,
+        BLOCK=1024,
+    )
+
+    for buf in bufs:
+        expected = torch.zeros(numel, dtype=torch.bfloat16, device=device)
+        expected.view(max_rows, num_peers, num_cols)[:num_rows, rank] = src
+        assert torch.equal(buf[:base], torch.zeros_like(buf[:base]))
+        assert torch.equal(buf[base:], expected)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+def test_engram_ahead_push_compiles_once():
+    """Warmup's push serves every later token count without a recompile."""
+    from vllm.models.deepseek_v41.amd.engram_ahead import _push_rows_kernel
+
+    num_cols, num_peers = 1536, 4
+    src = torch.randn(300, num_cols, dtype=torch.bfloat16, device="cuda")
+    buf = torch.zeros(300 * num_peers * num_cols, dtype=torch.bfloat16, device="cuda")
+    addresses = torch.tensor([buf.data_ptr()] * num_peers, device="cuda")
+    kernel_cache = _push_rows_kernel.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    for num_rows in (256, 1, 17, 300):
+        _push_rows_kernel[(7, 2)](
+            src,
+            src.stride(0),
+            num_rows,
+            addresses,
+            num_cols,
+            num_peers * num_cols,
+            NUM_COLS=num_cols,
+            NUM_PEERS=num_peers,
+            BLOCK=1024,
+        )
+        assert len(kernel_cache) == 1
+
+
+def _engram_aheads(tp_size, max_tokens, min_tokens, part_heads, n_hash_cols, layer_idx):
+    """`EngramAhead`s of `tp_size` ranks in one process, the peer buffers
+    plain device tensors. Their `wkv` is slow, so a missing stream wait reads
+    unfinished output."""
+    from vllm.models.deepseek_v41.amd.engram_ahead import EngramAhead
+
+    torch.manual_seed(0)
+    device = "cuda"
+    head_dim, out_cols = 64, 96
+    rows = [
+        torch.randn(
+            max_tokens, part_heads, head_dim, dtype=torch.bfloat16, device=device
+        )
+        for _ in range(tp_size)
+    ]
+    weights = [
+        torch.randn(
+            out_cols, n_hash_cols * head_dim, dtype=torch.bfloat16, device=device
+        )
+        for _ in range(tp_size)
+    ]
+    bufs = [
+        torch.zeros(
+            max_tokens * tp_size * part_heads * head_dim,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        for _ in range(tp_size)
+    ]
+    addresses = torch.tensor(
+        [buf.data_ptr() for buf in bufs], dtype=torch.int64, device=device
+    )
+    table = SimpleNamespace(
+        part_n_hash_cols=part_heads, dim=head_dim, n_hash_cols=n_hash_cols
+    )
+
+    def slow_wkv(x, weight):
+        # Still running when the main stream reaches the Engram layer.
+        torch.cuda._sleep(100_000_000)
+        return x @ weight.T
+
+    aheads = []
+    for rank in range(tp_size):
+        engram = SimpleNamespace(
+            embed_tokens=table,
+            staged_rows=rows[rank],
+            _prefetch_done=None,
+            _ahead_kv=None,
+            wkv=lambda x, w=weights[rank]: slow_wkv(x, w),
+        )
+        peer = SimpleNamespace(bytes=bufs[rank].view(torch.uint8), addresses=addresses)
+        aheads.append(
+            # One stream per rank, as each rank's process has its own.
+            EngramAhead(
+                engram,
+                layer_idx,
+                max_tokens,
+                min_tokens,
+                rank,
+                tp_size,
+                peer,
+                torch.cuda.Stream(),
+            )
+        )
+    return aheads, rows, weights
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+@pytest.mark.parametrize(
+    "tp_size,num_tokens,part_heads,n_hash_cols",
+    [(2, 37, 3, 5), (4, 600, 3, 12), (4, 513, 3, 11)],
+)
+def test_engram_ahead_matches_inline(tp_size, num_tokens, part_heads, n_hash_cols):
+    """Each rank's `wkv` output from the pushed heads equals the one from the
+    inline head all-gather, and reaches the Engram layer only."""
+    from vllm.models.deepseek_v41.amd.engram_ahead import HEADS_BARRIER_LAYER
+
+    layer_idx = HEADS_BARRIER_LAYER + 4
+    aheads, rows, weights = _engram_aheads(
+        tp_size, num_tokens + 5, 1, part_heads, n_hash_cols, layer_idx
+    )
+    # The last rank pushes after the others' GEMMs would start without the
+    # barrier wait.
+    with torch.cuda.stream(aheads[-1].stream):
+        torch.cuda._sleep(300_000_000)
+    for ahead in aheads:
+        ahead.start(num_tokens)
+    for idx in range(layer_idx):
+        for ahead in aheads:
+            ahead.before_layer(idx)
+            assert ahead.engram._ahead_kv is None
+
+    heads = torch.cat([r[:num_tokens] for r in rows], dim=1)[:, :n_hash_cols]
+    for rank, ahead in enumerate(aheads):
+        ahead.before_layer(layer_idx)
+        assert torch.equal(ahead.engram._ahead_kv, heads.flatten(1) @ weights[rank].T)
+        # The next step without `start` (e.g. a graphed one) leaves it inline.
+        ahead.engram._ahead_kv = None
+        for idx in range(layer_idx + 1):
+            ahead.before_layer(idx)
+        assert ahead.engram._ahead_kv is None
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+@pytest.mark.parametrize("num_tokens", [15, 16, 32, 33])
+def test_engram_ahead_token_bounds(num_tokens):
+    """Only steps of `min_tokens` to `max_tokens` tokens run ahead; any other
+    step drops an unconsumed output and runs inline."""
+    from vllm.models.deepseek_v41.amd.engram_ahead import HEADS_BARRIER_LAYER
+
+    layer_idx = HEADS_BARRIER_LAYER + 2
+    aheads, _, _ = _engram_aheads(2, 32, 16, 3, 5, layer_idx)
+    stale = torch.empty(0)
+    for ahead in aheads:
+        ahead.engram._ahead_kv = stale
+        ahead.start(num_tokens)
+        assert ahead.engram._ahead_kv is None
+    for idx in range(layer_idx + 1):
+        for ahead in aheads:
+            ahead.before_layer(idx)
+    for ahead in aheads:
+        kv = ahead.engram._ahead_kv
+        if 16 <= num_tokens <= 32:
+            assert kv is not None and kv.shape[0] == num_tokens
+        else:
+            assert kv is None
 
 
 def _hash_state() -> NgramHashState:
