@@ -73,3 +73,30 @@ Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
 | ----------------------- | ------------------------------ | --------------- |
 | Qwen/Qwen3-Embedding-8B | Qwen3ForTextEmbedding          | BF16/Online FP8 |
 | Qwen/Qwen3-Reranker-8B  | Qwen3ForSequenceClassification | BF16/Online FP8 |
+
+## Experimental Models
+
+### Reflection Beam 1.0
+
+`BeamForCausalLM` runs on XPU with the official checkpoints
+`reflection/Beam-1.0-501B-A23B` (BF16), `reflection/Beam-1.0-501B-A23B-FP8`
+(compressed-tensors FP8) and `reflection/Beam-1.0-501B-A23B-NVFP4` (ModelOpt
+NVFP4 routed experts), and with the DFlash2 drafter
+`reflection/Beam-1.0-501B-A23B-DFlash2`. The `modelopt_fp4` quantization that
+the generated quantization tables list for XPU covers Beam's routed experts
+only: other ModelOpt NVFP4 MoE layers raise unless `--moe-backend` names a
+backend, and ModelOpt NVFP4 linear layers raise.
+
+```bash
+vllm serve reflection/Beam-1.0-501B-A23B-FP8 \
+    --tensor-parallel-size 8 \
+    --speculative-config '{"method": "dflash", "model": "reflection/Beam-1.0-501B-A23B-DFlash2", "num_speculative_tokens": 7}'
+```
+
+- None of the checkpoints fits in the memory of an 8-card Intel® Arc™ Pro
+  B-Series system yet, so no full model has run on XPU.
+- The NVFP4 experts run a W4A16 Triton kernel: the activations stay BF16 instead
+  of the checkpoint's NVFP4. This is an activation quantization fallback, which
+  `VLLM_STRICT_QUANT_SCHEME=1` forbids. LoRA is not supported with NVFP4.
+- The full-model accuracy and the DFlash2 acceptance rate on XPU are not
+  validated yet.
