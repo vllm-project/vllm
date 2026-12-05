@@ -7,8 +7,10 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NoReturn
 from unittest.mock import MagicMock, Mock, patch
@@ -1605,6 +1607,221 @@ def test_modelopt_nvfp4_moe_dispatches_to_marlin_when_w4a16(
         assert kwargs["activation_key"] is None
     else:
         assert kwargs["activation_key"] is kNvfp4Dynamic
+
+
+_NVFP4_EXPERTS = "model.layers.0.mlp.experts"
+# Calibration routed no tokens to expert 2, and to expert 5 only through its
+# gate projection: ModelOpt leaves out the input_scale it did not calibrate.
+_NVFP4_UNCALIBRATED = (
+    f"{_NVFP4_EXPERTS}.2.gate_proj",
+    f"{_NVFP4_EXPERTS}.2.up_proj",
+    f"{_NVFP4_EXPERTS}.2.down_proj",
+    f"{_NVFP4_EXPERTS}.5.up_proj",
+)
+
+
+def _nvfp4_moe_checkpoint(
+    path: Path, edit: Callable[[dict[str, torch.Tensor]], None] | None = None
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    """Write a tiny ModelOpt NVFP4 Qwen3-MoE checkpoint to `path`.
+
+    The experts have random NVFP4 weights and a different input scale each;
+    `edit(weights)` changes the checkpoint before it is saved. Returns the
+    config and the saved weights.
+    """
+    from safetensors.torch import save_file
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        config, weights = _tiny_checkpoint(moe=True)
+        for name in [name for name in weights if ".experts." in name]:
+            out_features, in_features = weights[name].shape
+            prefix = name.removesuffix(".weight")
+            weights[name] = torch.randint(
+                256, (out_features, in_features // 2), dtype=torch.uint8
+            )
+            weights[f"{prefix}.weight_scale"] = torch.ones(
+                out_features, in_features // 16
+            ).to(torch.float8_e4m3fn)
+            weights[f"{prefix}.weight_scale_2"] = torch.tensor(1e-2)
+            weights[f"{prefix}.input_scale"] = torch.rand(()) + 0.5
+    if edit is not None:
+        edit(weights)
+    config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+        "kv_cache_quant_algo": None,
+        "exclude_modules": ["lm_head", "*.mlp.gate", "*self_attn*"],
+    }
+    config.save_pretrained(path)
+    save_file(weights, path / "model.safetensors", {"format": "pt"})
+    return config, weights
+
+
+def _drop_uncalibrated_input_scales(weights: dict[str, torch.Tensor]) -> None:
+    for prefix in _NVFP4_UNCALIBRATED:
+        del weights[f"{prefix}.input_scale"]
+
+
+def _load_nvfp4_moe_experts(path: Path, moe_backend: str) -> RoutedExperts:
+    from vllm.config import KernelConfig
+
+    model, _ = load_model_without_vllm_runner(
+        str(path),
+        vllm_config_kwargs={"kernel_config": KernelConfig(moe_backend=moe_backend)},
+    )
+    return model.model.layers[0].mlp.experts.routed_experts
+
+
+def _skip_unless_nvfp4_moe_backend(moe_backend: str) -> None:
+    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+        cutlass_fp4_supported,
+    )
+
+    if moe_backend == "cutlass" and not cutlass_fp4_supported():
+        pytest.skip("CUTLASS NVFP4 needs SM100 or SM120")
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
+@pytest.mark.parametrize("moe_backend", ["emulation", "cutlass"])
+def test_modelopt_nvfp4_moe_fills_missing_input_scales(
+    tmp_path, dist_init, workspace_init, caplog_vllm, moe_backend
+):
+    """An expert without an input_scale takes the largest calibrated one of the
+    tensor, and expert 5's up projection its own gate scale; the per-expert
+    CUTLASS kernels read these values, the emulation backend their maximum."""
+    _skip_unless_nvfp4_moe_backend(moe_backend)
+    _, weights = _nvfp4_moe_checkpoint(tmp_path, _drop_uncalibrated_input_scales)
+
+    def input_scale(expert: int, proj: str) -> torch.Tensor | None:
+        return weights.get(f"{_NVFP4_EXPERTS}.{expert}.{proj}.input_scale")
+
+    w13_max = max(
+        v for k, v in weights.items() if k.endswith("input_scale") and "down" not in k
+    )
+    w2_max = max(v for k, v in weights.items() if k.endswith("down_proj.input_scale"))
+    expected_a13 = [
+        w13_max
+        if e == 2
+        else max(
+            s
+            for s in (input_scale(e, "gate_proj"), input_scale(e, "up_proj"))
+            if s is not None
+        )
+        for e in range(8)
+    ]
+    expected_a2 = [w2_max if e == 2 else input_scale(e, "down_proj") for e in range(8)]
+
+    experts = _load_nvfp4_moe_experts(tmp_path, moe_backend)
+
+    quant_config = experts.quant_method.moe_quant_config
+    a13, a2 = torch.stack(expected_a13), torch.stack(expected_a2)
+    if moe_backend == "emulation":  # one activation scale per layer
+        a13, a2 = a13.max(), a2.max()
+    assert quant_config is not None
+    assert quant_config.a1_gscale is not None and quant_config.a2_gscale is not None
+    torch.testing.assert_close(1 / quant_config.a1_gscale.cpu(), a13)
+    torch.testing.assert_close(1 / quant_config.a2_gscale.cpu(), a2)
+    [warning] = [
+        r.getMessage() for r in caplog_vllm.records if "uncalibrated" in r.getMessage()
+    ]
+    assert f"'{_NVFP4_EXPERTS}'" in warning
+    assert "w13 up shard of expert ids [5]" in warning
+    assert "w13 of expert ids [2]" in warning and "w2 of expert ids [2]" in warning
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
+@pytest.mark.parametrize("moe_backend", ["emulation", "cutlass"])
+def test_modelopt_nvfp4_moe_missing_input_scales_generate(
+    tmp_path, vllm_runner, moe_backend
+):
+    """Through LLM, the checkpoint without the uncalibrated input_scales gives
+    finite logprobs equal to those of the checkpoint that stores the filled
+    values."""
+    _skip_unless_nvfp4_moe_backend(moe_backend)
+    from vllm import SamplingParams
+
+    def store_fill(weights: dict[str, torch.Tensor]) -> None:
+        def scale(expert: int, proj: str) -> torch.Tensor:
+            return weights[f"{_NVFP4_EXPERTS}.{expert}.{proj}.input_scale"]
+
+        calibrated = {
+            k: v
+            for k, v in weights.items()
+            if k.endswith(".input_scale")
+            and k.removesuffix(".input_scale") not in _NVFP4_UNCALIBRATED
+        }
+        w13_max = max(v for k, v in calibrated.items() if "down_proj" not in k)
+        w2_max = max(v for k, v in calibrated.items() if "down_proj" in k)
+        weights[f"{_NVFP4_EXPERTS}.2.gate_proj.input_scale"] = w13_max.clone()
+        weights[f"{_NVFP4_EXPERTS}.2.up_proj.input_scale"] = w13_max.clone()
+        weights[f"{_NVFP4_EXPERTS}.2.down_proj.input_scale"] = w2_max.clone()
+        weights[f"{_NVFP4_EXPERTS}.5.up_proj.input_scale"] = scale(
+            5, "gate_proj"
+        ).clone()
+
+    config, _ = _nvfp4_moe_checkpoint(
+        tmp_path / "missing", _drop_uncalibrated_input_scales
+    )
+    _nvfp4_moe_checkpoint(tmp_path / "filled", store_fill)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1)
+        prompt = torch.randint(config.vocab_size, (48,)).tolist()
+
+    params = SamplingParams(max_tokens=1, prompt_logprobs=0)
+    logprobs = []
+    for name in ("missing", "filled"):
+        with vllm_runner(
+            str(tmp_path / name),
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            enable_flashinfer_autotune=False,
+            max_model_len=64,
+            max_num_seqs=1,
+            kv_cache_memory_bytes=16 << 20,
+            moe_backend=moe_backend,
+        ) as llm:
+            output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
+        assert output.prompt_logprobs is not None
+        logprobs.append(
+            torch.tensor(
+                [
+                    position[token].logprob
+                    for position, token in zip(output.prompt_logprobs[1:], prompt[1:])
+                ]
+            )
+        )
+    assert bool(logprobs[0].isfinite().all())
+    torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVFP4 MoE needs CUDA")
+@pytest.mark.parametrize(
+    "key,error",
+    [
+        # A weight scale cannot be inferred from the other experts.
+        ("3.gate_proj.weight_scale_2", "no 'w13_weight_scale_2'.*expert ids \\[3\\]"),
+        ("6.down_proj.weight_scale_2", "no 'w2_weight_scale_2'.*expert ids \\[6\\]"),
+        # No expert has a calibrated down_proj scale to fill from.
+        ("down_proj.input_scale", "no calibrated w2 activation scale"),
+    ],
+    ids=["w13_weight_scale_2", "w2_weight_scale_2", "all_w2_input_scales"],
+)
+def test_modelopt_nvfp4_moe_rejects_missing_scales(
+    tmp_path, dist_init, workspace_init, key, error
+):
+    """Deletes the checkpoint keys ending in `key`; loading fails and names
+    the layer and the experts."""
+
+    def drop(weights: dict[str, torch.Tensor]) -> None:
+        for name in [name for name in weights if name.endswith(key)]:
+            del weights[name]
+
+    _nvfp4_moe_checkpoint(tmp_path, drop)
+    with pytest.raises(ValueError, match=error) as excinfo:
+        _load_nvfp4_moe_experts(tmp_path, "emulation")
+    assert f"'{_NVFP4_EXPERTS}'" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt_mixed"])

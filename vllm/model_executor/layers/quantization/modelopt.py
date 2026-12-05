@@ -60,6 +60,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     convert_to_nvfp4_moe_kernel_format,
+    describe_expert_ids,
     is_global_sf_supported_for_nvfp4_backend,
     make_nvfp4_moe_kernel,
     make_nvfp4_moe_quant_config,
@@ -1071,14 +1072,19 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value}
         )
 
+        # NaN marks a scale the checkpoint does not provide: a missing
+        # weight_scale_2 is refused, a missing input_scale is filled by
+        # convert_to_nvfp4_moe_kernel_format.
         w13_weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(num_experts, w13_num_shards, dtype=torch.float32),
+            data=torch.full(
+                (num_experts, w13_num_shards), float("nan"), dtype=torch.float32
+            ),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w13_weight_scale_2", w13_weight_scale_2)
 
         w2_weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(num_experts, dtype=torch.float32),
+            data=torch.full((num_experts,), float("nan"), dtype=torch.float32),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w2_weight_scale_2", w2_weight_scale_2)
@@ -1091,9 +1097,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             global_num_experts if self.use_global_sf else num_experts
         )
         w13_input_scale = PerTensorScaleParameter(
-            data=torch.empty(
-                global_sf_num_experts,
-                w13_num_shards,
+            data=torch.full(
+                (global_sf_num_experts, w13_num_shards),
+                float("nan"),
                 dtype=torch.float32,
             ),
             weight_loader=weight_loader,
@@ -1101,7 +1107,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         layer.register_parameter("w13_input_scale", w13_input_scale)
 
         w2_input_scale = PerTensorScaleParameter(
-            data=torch.empty(global_sf_num_experts, dtype=torch.float32),
+            data=torch.full(
+                (global_sf_num_experts,), float("nan"), dtype=torch.float32
+            ),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w2_input_scale", w2_input_scale)
@@ -1116,6 +1124,18 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             (w2_input_scale, 1e-2),
         ):
             set_weight_attrs(param, {"dummy_weight_value": value})
+
+    def _reject_missing_weight_scales(self, layer: RoutedExperts) -> None:
+        """Refuse a `weight_scale_2` the checkpoint does not provide (still NaN)."""
+        for name in ("w13_weight_scale_2", "w2_weight_scale_2"):
+            scale = getattr(layer, name).data
+            missing = scale.isnan().reshape(scale.shape[0], -1).any(dim=-1)
+            if bool(missing.any()):
+                raise ValueError(
+                    f"ModelOpt NVFP4 MoE checkpoint has no '{name}' in layer "
+                    f"'{layer.layer_name}' for expert ids "
+                    f"{describe_expert_ids(layer, missing)}."
+                )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """Convert NVFP4 MoE weights into kernel format and setup the kernel."""
@@ -1135,6 +1155,8 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         if self.per_token_activation:
             layer.w13_input_scale.data.fill_(1.0)
             layer.w2_input_scale.data.fill_(1.0)
+
+        self._reject_missing_weight_scales(layer)
 
         # Use a single gscale for w13.
         if self.moe.is_act_and_mul and not torch.allclose(
