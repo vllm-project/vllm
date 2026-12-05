@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +23,8 @@ from transformers import (
 from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
 from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
@@ -30,6 +33,7 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -63,6 +67,7 @@ from vllm.renderers.chat_utils.item_tracker import (
 from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
+from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -122,6 +127,43 @@ def llm_reranker_processor(tmp_path, scoring_tokenizer):
         yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
     finally:
         renderer.shutdown()
+
+
+def test_rerank_keeps_first_document_tied_at_cutoff(llm_reranker_processor):
+    documents = ["first tie", "best", "later tie"]
+    outputs = [
+        PoolingRequestOutput(
+            request_id=str(i),
+            outputs=PoolingOutput(data=torch.tensor(score)),
+            prompt_token_ids=[1],
+            num_cached_tokens=0,
+            finished=True,
+        )
+        for i, score in enumerate([0.5, 1.0, 0.5])
+    ]
+    processor = llm_reranker_processor
+    engine = Mock(
+        spec=EngineClient,
+        model_config=processor.model_config,
+        vllm_config=processor.vllm_config,
+        renderer=processor.renderer,
+        input_processor=InputProcessor(processor.vllm_config, processor.renderer),
+    )
+    serving = ServingScores(
+        engine,
+        OpenAIServingModels(engine, []),
+        supported_tasks=("classify",),
+        request_logger=None,
+        chat_template_config=ChatTemplateConfig(),
+    )
+    response = serving._request_output_to_rerank_response(
+        outputs, "req", "model", documents, 2, 3, return_documents=True
+    )
+    results = json.loads(response.body)["results"]
+    assert [(r["index"], r["document"]["text"]) for r in results] == [
+        (1, "best"),
+        (0, "first tie"),
+    ]
 
 
 @pytest.mark.asyncio

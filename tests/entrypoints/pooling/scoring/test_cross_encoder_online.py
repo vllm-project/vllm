@@ -298,21 +298,6 @@ async def test_rerank_api_top_n(server: RemoteOpenAIServer):
 
 
 @pytest.mark.asyncio
-async def test_rerank_top_one_keeps_first_tied_document(server: RemoteOpenAIServer):
-    response = requests.post(
-        server.url_for("rerank"),
-        json={
-            "model": MODEL_NAME,
-            "query": "What is the capital of France?",
-            "documents": ["Paris is the capital of France."] * 2,
-            "top_n": 1,
-        },
-    )
-    response.raise_for_status()
-    assert [result["index"] for result in response.json()["results"]] == [0]
-
-
-@pytest.mark.asyncio
 async def test_rerank_api_max_model_len(server: RemoteOpenAIServer):
     query = "What is the capital of France?" * 100
     documents = [
