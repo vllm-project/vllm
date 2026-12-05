@@ -24,12 +24,15 @@ from vllm.v1.metrics.perf import (
     _QUANT_WEIGHT_BYTE_SIZE,
     AttentionMetrics,
     BaseConfigParser,
+    DebugPerfStats,
     ExecutionContext,
     FfnMetrics,
     InvalidComponent,
     MLAAttentionMetrics,
     ModelMetrics,
     ParsedArgs,
+    PerfMetricsLogging,
+    PerfStats,
     SlidingWindowAttentionParser,
     UnembedMetrics,
 )
@@ -1748,3 +1751,71 @@ def test_attention_metrics_per_gpu_layers_sum_to_whole_model():
 
     for key, value in whole.items():
         assert per_gpu[key] * pp_size == pytest.approx(value, rel=1e-9)
+
+
+def test_ffn_shared_expert_read_bytes_scales_with_num_shared_experts():
+    """Shared expert down-proj input reads must match silu output across S experts."""
+    hf_config = DeepseekV3Config(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        n_shared_experts=2,
+        first_k_dense_replace=0,
+        moe_layer_freq=1,
+    )
+    vllm_config = create_mock_vllm_config(hf_config)
+    metrics = FfnMetrics.from_vllm_config(vllm_config)
+    ctx = ExecutionContext.from_single_request(
+        num_tokens=4, context_len=8, is_prefill=True
+    )
+
+    read_bytes = metrics.get_read_bytes_breakdown(ctx, per_gpu=False)
+    write_bytes = metrics.get_write_bytes_breakdown(ctx, per_gpu=False)
+
+    assert read_bytes["shared_down_input"] == write_bytes["shared_silu_output"]
+    assert read_bytes["shared_down_input"] == 4 * 16 * 2 * metrics.activation_byte_size
+
+
+@pytest.mark.parametrize("now_ts", [100.0, 99.0])
+def test_perf_metrics_logging_debug_handles_non_positive_delta_time(
+    monkeypatch, caplog, now_ts
+):
+    """Debug logging must not raise ZeroDivisionError when delta_time <= 0."""
+    import vllm.v1.metrics.perf as perf_mod
+
+    timestamps = iter([100.0, now_ts, now_ts])
+    monkeypatch.setattr(perf_mod.envs, "VLLM_DEBUG_MFU_METRICS", True)
+    monkeypatch.setattr(perf_mod.time, "monotonic", lambda: next(timestamps))
+
+    hf_config = Qwen3Config(
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_hidden_layers=4,
+        vocab_size=32000,
+        intermediate_size=8192,
+    )
+    perf_logging = PerfMetricsLogging(create_mock_vllm_config(hf_config))
+    perf_logging.observe(
+        PerfStats(
+            num_flops_per_gpu=1000,
+            num_read_bytes_per_gpu=200,
+            num_write_bytes_per_gpu=100,
+            debug_stats=DebugPerfStats(
+                calc_duration=0.01,
+                num_prefill_requests=1,
+                num_decode_requests=0,
+                context_breakdown={"prefill": 1},
+                num_flops_per_gpu_breakdown={},
+                num_read_bytes_per_gpu_breakdown={},
+                num_write_bytes_per_gpu_breakdown={},
+            ),
+        )
+    )
+
+    with caplog.at_level("DEBUG", logger=perf_mod.logger.name):
+        perf_logging.log(log_fn=lambda *args: None)
+
+    assert '"mfu_calc_overhead": "0.0%"' in caplog.text
