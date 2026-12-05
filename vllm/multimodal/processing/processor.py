@@ -1044,6 +1044,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     per_video_kwargs: ClassVar[Mapping[str, VideoKwargScope]] = {}
     """Fields whose list values are indexed by video position."""
 
+    # Processor outputs to leave out of the model-dtype cast (e.g. raw waveforms).
+    keep_dtype_keys: ClassVar[frozenset[str]] = frozenset()
+
     def __init__(
         self,
         info: _I,
@@ -1366,6 +1369,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             self.info.get_hf_processor(**hf_kwargs),
             hf_data,
             hf_kwargs,
+            keep_dtype_keys=self.keep_dtype_keys,
         )
 
     def _finalize_hf_mm_data(
