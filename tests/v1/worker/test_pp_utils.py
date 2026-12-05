@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
+from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -185,6 +186,7 @@ def _handler(posted, pp_size=2):
     handler = Mock(
         is_last_rank=False,
         _broadcast_ready=True,
+        broadcasts={"sampled": Mock(spec=NcclBroadcast)},
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
     )
@@ -226,6 +228,18 @@ def test_first_receive_initializes_broadcast_immediately():
     _step(handler, _decode_batch(4))
     assert posted == [3]
     assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+
+
+def test_copy_engine_receive_is_posted_immediately():
+    """A copy-engine receive is not deferred: the last rank's next send waits
+    until the receiver has read the previous step."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    handler.broadcasts = {"sampled": Mock(spec=PPBroadcast)}
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
 
 
 def test_receive_is_posted_when_consumed():

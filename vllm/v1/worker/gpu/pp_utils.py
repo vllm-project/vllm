@@ -80,14 +80,17 @@ class PPHandler:
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
 
-    Non-last ranks post step T's receive only when step T+pp_size consumes it,
-    after the main stream's queued work. Posted right after step T's forward,
-    the receive kernel would occupy a CU until the last rank has sampled step
-    T, i.e. through the whole forward of the next step, and GEMMs sized to fill
-    the GPU would lose a wave to it. The last rank does not wait for the late
-    receive: a small broadcast completes at the root ahead of the receiver, and
-    at most pp_size steps of broadcasts are outstanding. Every recorded receive
-    is posted, in step order, so the collectives keep matching the last rank's.
+    With NCCL broadcasts, non-last ranks post step T's receive only when step
+    T+pp_size consumes it, after the main stream's queued work. Posted right
+    after step T's forward, the receive kernel would occupy a CU until the last
+    rank has sampled step T, i.e. through the whole forward of the next step,
+    and GEMMs sized to fill the GPU would lose a wave to it. The last rank does
+    not wait for the late receive: a small broadcast completes at the root
+    ahead of the receiver, and at most pp_size steps of broadcasts are
+    outstanding. Every recorded receive is posted, in step order, so the
+    collectives keep matching the last rank's. Copy-engine receives are posted
+    at once: their wait holds no SMs, and the last rank's next send waits for
+    them, so deferring them deadlocks a device sync on the last rank.
     """
 
     def __init__(
@@ -413,7 +416,9 @@ class PPHandler:
             need_sampled_mask,
             gen_at_receive_np,
         )
-        if not self._broadcast_ready:
+        if not self._broadcast_ready or not isinstance(
+            self.broadcasts["sampled"], NcclBroadcast
+        ):
             # Initialize pp_broadcast now; a deferred first receive can block
             # an activation send behind a peer that has not joined it.
             self._broadcast_ready = True
