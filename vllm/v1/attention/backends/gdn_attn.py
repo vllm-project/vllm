@@ -208,6 +208,7 @@ class GDNAttentionMetadata:
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    supports_spec_decode_metadata = True
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(

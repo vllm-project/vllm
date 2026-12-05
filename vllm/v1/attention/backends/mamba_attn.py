@@ -96,6 +96,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
     metadata_cls: type[M]
     reorder_batch_threshold: int = 1
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_spec_decode_metadata: ClassVar[bool] = True
 
     # Will be disabled if speculative decoding is used
     supports_update_block_table: bool = True

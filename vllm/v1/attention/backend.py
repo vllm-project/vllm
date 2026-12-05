@@ -634,6 +634,8 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # eager build() is needed between steps or between the batches that replay
     # it, whether the graph holds one draft forward or a multi-step loop.
     supports_draft_decode_metadata_update: bool = False
+    # Whether build() takes num_accepted_tokens and num_decode_draft_tokens_cpu.
+    supports_spec_decode_metadata: ClassVar[bool] = False
 
     @abstractmethod
     def __init__(
