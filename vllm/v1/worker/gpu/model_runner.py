@@ -2438,6 +2438,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
+        prompt_embeds_overlay = None
+        if self.speculator is not None and self.speculator.supports_prompt_embeds:
+            prompt_embeds_overlay = self.model_state.prepare_draft_prompt_embeds(
+                input_batch
+            )
+
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,
         # ensuring that `copy_event` is recorded before calling postprocess.
@@ -2476,6 +2482,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
+                    prompt_embeds_overlay=prompt_embeds_overlay,
                 )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(

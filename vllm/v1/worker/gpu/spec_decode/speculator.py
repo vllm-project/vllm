@@ -37,7 +37,7 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelState, PromptEmbedsOverlay
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -84,6 +84,7 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    supports_prompt_embeds: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -124,6 +125,7 @@ class BaseSpeculator(ABC):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         pass
 
@@ -199,6 +201,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # the draft model's hidden size can be different from the target model's
         # hidden size (e.g., Llama 3.3 70B).
         self.hidden_size = self.draft_model_config.get_hidden_size()
+        self.inputs_embeds_size = self.draft_model_config.get_inputs_embeds_size()
         # Widen for HC-multiplexed residuals: a target that implements
         # get_mtp_target_hidden_states() (e.g. DeepSeek V4) hands the drafter
         # its pre-hc_head (T, hc_mult * hidden_size) residual in place of the
@@ -321,6 +324,17 @@ class DraftModelSpeculator(BaseSpeculator):
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
         self.supports_mm_inputs = target_supports_mm and draft_supports_mm
+        # Some original EAGLE models reject external embeddings in forward().
+        self.supports_prompt_embeds = (
+            self.vllm_config.model_config.enable_prompt_embeds
+            and self.inputs_embeds_size
+            == self.vllm_config.model_config.get_inputs_embeds_size()
+            and (
+                self.method in ("mtp", "eagle3")
+                or (self.method == "eagle" and draft_supports_mm)
+            )
+            and hasattr(self.model, "embed_input_ids")
+        )
         if target_supports_mm and not draft_supports_mm:
             logger.warning_once(
                 "Draft model %s does not support external multimodal embeddings. "
@@ -342,6 +356,18 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.num_speculative_steps,
                 self.device,
             )
+
+    def _embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        if self.supports_mm_inputs:
+            mm_embeds, is_mm_embed = mm_inputs or (None, None)
+            return self.model.embed_input_ids(
+                input_ids, multimodal_embeddings=mm_embeds, is_multimodal=is_mm_embed
+            )
+        return self.model.embed_input_ids(input_ids)
 
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """Free the draft weights this instance never reads. The model runner
