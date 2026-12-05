@@ -161,6 +161,35 @@ def _attn_res_kernel(
 
 
 @triton.jit
+def _row_logits(qa, qb, xa, xb, rstd, logits, n_idx, n):
+    dot = tl.sum(qa * xa) + tl.sum(qb * xb)
+    return tl.where(n_idx == n, dot * rstd, logits)
+
+
+@triton.jit
+def _row_probs(logits, inv_rms, NORMALIZE: tl.constexpr):
+    probs = tldevice.exp(logits - tl.max(logits))
+    inv_sum = tl.div_rn(1.0, tl.sum(probs))
+    if NORMALIZE:
+        probs = probs * inv_rms
+    return probs, inv_sum
+
+
+@triton.jit
+def _row_store(acc_a, acc_b, inv_sum, NormW, Out, q, T, row_off, da, db, mask_a, mask_b,
+               norm_eps, D: tl.constexpr):  # fmt: skip
+    acc_a = acc_a * inv_sum
+    acc_b = acc_b * inv_sum
+    sum_sq = tl.sum(acc_a * acc_a) + tl.sum(acc_b * acc_b)
+    out_rstd = tl.rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+    out = Out + q.to(tl.int64) * T * D + row_off
+    wa = tl.load(NormW + q * D + da, mask_a, other=0).to(tl.float32)
+    wb = tl.load(NormW + q * D + db, mask_b, other=0).to(tl.float32)
+    tl.store(out + da, (acc_a * out_rstd * wa).to(Out.dtype.element_ty), mask_a)
+    tl.store(out + db, (acc_b * out_rstd * wb).to(Out.dtype.element_ty), mask_b)
+
+
+@triton.jit
 def _attn_res_row_kernel(
     Stack,
     Last,
@@ -179,54 +208,80 @@ def _attn_res_row_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_A: tl.constexpr,
     BLOCK_B: tl.constexpr,
+    NUM_Q: tl.constexpr = 1,
 ):
-    # Small batches: one program per (token, query) holds the row in registers
-    # as a power-of-2 head [0, BLOCK_A) and a masked tail [BLOCK_A, D), so the
-    # sources are read twice instead of three times.
+    # One program per (token, NUM_Q queries from program_id(0) * NUM_Q) holds
+    # the row in registers as a power-of-2 head [0, BLOCK_A) and a masked tail
+    # [BLOCK_A, D), so the sources are read twice instead of three times, and
+    # once for all of the program's queries. Each query runs the same
+    # arithmetic as with NUM_Q = 1 (up to 3 queries).
+    tl.static_assert(NUM_Q <= 3)
     t = tl.program_id(1).to(tl.int64)
-    q_off = tl.program_id(0) * D
+    q0 = tl.program_id(0) * NUM_Q
     row_off = t * D
     da = tl.arange(0, BLOCK_A)
     db = BLOCK_A + tl.arange(0, BLOCK_B)
     mask_a = da < D
     mask_b = db < D
     n_idx = tl.arange(0, BLOCK_N)
-    qa = tl.load(Queries + q_off + da, mask_a, other=0)
-    qb = tl.load(Queries + q_off + db, mask_b, other=0)
     src = (Stack, stride_s, Last, Addend, row_off)
+    q0a = tl.load(Queries + q0 * D + da, mask_a, other=0)
+    q0b = tl.load(Queries + q0 * D + db, mask_b, other=0)
+    q1a, q1b, q2a, q2b = q0a, q0b, q0a, q0b
+    if NUM_Q > 1:
+        q1a = tl.load(Queries + (q0 + 1) * D + da, mask_a, other=0)
+        q1b = tl.load(Queries + (q0 + 1) * D + db, mask_b, other=0)
+    if NUM_Q > 2:
+        q2a = tl.load(Queries + (q0 + 2) * D + da, mask_a, other=0)
+        q2b = tl.load(Queries + (q0 + 2) * D + db, mask_b, other=0)
 
-    logits = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    logits0 = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    logits1 = logits0
+    logits2 = logits0
     inv_rms = tl.zeros((BLOCK_N,), tl.float32)
     for n in tl.static_range(N_STACK + 1):
         xa = _load_source(*src, da, mask_a, n, N_STACK, HAS_ADDEND)
         xb = _load_source(*src, db, mask_b, n, N_STACK, HAS_ADDEND)
         rstd = tl.rsqrt(tl.fma(tl.sum(xa * xa) + tl.sum(xb * xb), 1.0 / D, eps))
         inv_rms = tl.where(n_idx == n, rstd, inv_rms)
-        dot = tl.sum(qa * xa) + tl.sum(qb * xb)
-        logits = tl.where(n_idx == n, dot * rstd, logits)
+        logits0 = _row_logits(q0a, q0b, xa, xb, rstd, logits0, n_idx, n)
+        if NUM_Q > 1:
+            logits1 = _row_logits(q1a, q1b, xa, xb, rstd, logits1, n_idx, n)
+        if NUM_Q > 2:
+            logits2 = _row_logits(q2a, q2b, xa, xb, rstd, logits2, n_idx, n)
 
-    probs = tldevice.exp(logits - tl.max(logits))
-    inv_sum = tl.div_rn(1.0, tl.sum(probs))
-    if NORMALIZE:
-        probs = probs * inv_rms
+    probs0, inv_sum0 = _row_probs(logits0, inv_rms, NORMALIZE)
+    probs1, inv_sum1 = probs0, inv_sum0
+    probs2, inv_sum2 = probs0, inv_sum0
+    if NUM_Q > 1:
+        probs1, inv_sum1 = _row_probs(logits1, inv_rms, NORMALIZE)
+    if NUM_Q > 2:
+        probs2, inv_sum2 = _row_probs(logits2, inv_rms, NORMALIZE)
 
-    acc_a = tl.zeros((BLOCK_A,), tl.float32)
-    acc_b = tl.zeros((BLOCK_B,), tl.float32)
+    acc0a = tl.zeros((BLOCK_A,), tl.float32)
+    acc0b = tl.zeros((BLOCK_B,), tl.float32)
+    acc1a, acc1b, acc2a, acc2b = acc0a, acc0b, acc0a, acc0b
     for n in tl.static_range(N_STACK + 1):
-        p = tl.sum(tl.where(n_idx == n, probs, 0.0))
         xa = _load_source(*src, da, mask_a, n, N_STACK, HAS_ADDEND)
         xb = _load_source(*src, db, mask_b, n, N_STACK, HAS_ADDEND)
-        acc_a = tl.fma(p, xa, acc_a)
-        acc_b = tl.fma(p, xb, acc_b)
-    acc_a = acc_a * inv_sum
-    acc_b = acc_b * inv_sum
-    sum_sq = tl.sum(acc_a * acc_a) + tl.sum(acc_b * acc_b)
-    out_rstd = tl.rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
-    out = Out + tl.program_id(0).to(tl.int64) * T * D + row_off
-    wa = tl.load(NormW + q_off + da, mask_a, other=0).to(tl.float32)
-    wb = tl.load(NormW + q_off + db, mask_b, other=0).to(tl.float32)
-    tl.store(out + da, (acc_a * out_rstd * wa).to(Out.dtype.element_ty), mask_a)
-    tl.store(out + db, (acc_b * out_rstd * wb).to(Out.dtype.element_ty), mask_b)
+        p = tl.sum(tl.where(n_idx == n, probs0, 0.0))
+        acc0a = tl.fma(p, xa, acc0a)
+        acc0b = tl.fma(p, xb, acc0b)
+        if NUM_Q > 1:
+            p = tl.sum(tl.where(n_idx == n, probs1, 0.0))
+            acc1a = tl.fma(p, xa, acc1a)
+            acc1b = tl.fma(p, xb, acc1b)
+        if NUM_Q > 2:
+            p = tl.sum(tl.where(n_idx == n, probs2, 0.0))
+            acc2a = tl.fma(p, xa, acc2a)
+            acc2b = tl.fma(p, xb, acc2b)
+    store = (NormW, Out)
+    rest = (T, row_off, da, db, mask_a, mask_b, norm_eps)
+    _row_store(acc0a, acc0b, inv_sum0, *store, q0, *rest, D=D)
+    if NUM_Q > 1:
+        _row_store(acc1a, acc1b, inv_sum1, *store, q0 + 1, *rest, D=D)
+    if NUM_Q > 2:
+        _row_store(acc2a, acc2b, inv_sum2, *store, q0 + 2, *rest, D=D)
 
 
 def attn_res(
@@ -277,11 +332,21 @@ def attn_res(
     )
     # The queries of a token run back to back and share its sources in L2.
     grid = (num_q, num_tokens)
-    if num_tokens * num_q <= 256:
+    small = num_tokens * num_q <= 256
+    if small or num_q <= 3:
         block_a = triton.next_power_of_2(d + 1) // 2
         block_b = max(triton.next_power_of_2(d - block_a), 16)
-        _attn_res_row_kernel[grid](
-            *args, **meta, BLOCK_A=block_a, BLOCK_B=block_b, num_warps=8
+        # Above 256 rows with up to 3 queries: one program per token for all
+        # its queries, with four warps (more programs per CU; 0.55-0.9x the
+        # time of eight). Larger query counts run the three-pass tiled kernel.
+        nq = 1 if small else num_q
+        _attn_res_row_kernel[(num_q // nq, num_tokens)](
+            *args,
+            **meta,
+            BLOCK_A=block_a,
+            BLOCK_B=block_b,
+            NUM_Q=nq,
+            num_warps=8 if small else 4,
         )
     else:
         _attn_res_kernel[grid](*args, **meta, BLOCK_D=1024, num_warps=4)
