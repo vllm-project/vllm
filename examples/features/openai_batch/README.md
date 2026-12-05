@@ -284,3 +284,69 @@ cat results.jsonl
 {"id":"vllm-f87c5c4539184f618e555744a2965987","custom_id":"request-1","response":{"status_code":200,"request_id":"vllm-batch-806ab64512e44071b37d3f7ccd291413","body":{"id":"score-4ee45236897b4d29907d49b01298cdb1","object":"list","created":1737847944,"model":"BAAI/bge-reranker-v2-m3","data":[{"index":0,"object":"score","score":0.0010900497436523438},{"index":1,"object":"score","score":1.0}],"usage":{"prompt_tokens":37,"total_tokens":37,"completion_tokens":0,"prompt_tokens_details":null}}},"error":null}
 {"id":"vllm-41990c51a26d4fac8419077f12871099","custom_id":"request-2","response":{"status_code":200,"request_id":"vllm-batch-73ce66379026482699f81974e14e1e99","body":{"id":"score-13f2ffe6ba40460fbf9f7f00ad667d75","object":"list","created":1737847944,"model":"BAAI/bge-reranker-v2-m3","data":[{"index":0,"object":"score","score":0.001094818115234375},{"index":1,"object":"score","score":1.0}],"usage":{"prompt_tokens":37,"total_tokens":37,"completion_tokens":0,"prompt_tokens_details":null}}},"error":null}
 ```
+
+## Example 6: Integrating with Azure Blob Storage
+
+To integrate with Azure Blob Storage, use Shared Access Signature (SAS) URLs. When `-o` points to an Azure Blob Storage URL, `vllm run-batch` automatically sends the required `x-ms-blob-type: BlockBlob` header on the HTTP `PUT` upload.
+
+### Additional prerequisites
+
+* An Azure Storage account and blob container (with the `Storage Blob Data Contributor` role for Microsoft Entra ID user delegation SAS).
+* The Azure CLI (`az login`) and Python SDK packages: `pip install azure-storage-blob azure-identity`.
+
+### Step 1: Upload your input file
+
+```bash
+az storage blob upload \
+    --auth-mode login \
+    --account-name MY_ACCOUNT \
+    --container-name MY_CONTAINER \
+    --name MY_INPUT_FILE.jsonl \
+    --file examples/features/openai_batch/openai_example_batch.jsonl \
+    --overwrite
+```
+
+### Step 2: Generate SAS URLs
+
+```python
+import datetime
+from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_blob_sas
+
+account, container = "MY_ACCOUNT", "MY_CONTAINER"
+account_url = f"https://{account}.blob.core.windows.net"
+client = BlobServiceClient(account_url=account_url, credential=DefaultAzureCredential())
+now = datetime.datetime.now(datetime.timezone.utc)
+expiry = now + datetime.timedelta(hours=1)
+udk = client.get_user_delegation_key(now - datetime.timedelta(minutes=5), expiry)
+
+for var, blob, perm in [
+    ("input_url", "MY_INPUT_FILE.jsonl", BlobSasPermissions(read=True)),
+    ("output_url", "MY_OUTPUT_FILE.jsonl", BlobSasPermissions(create=True, write=True)),
+]:
+    sas = generate_blob_sas(account, container, blob, user_delegation_key=udk, permission=perm, expiry=expiry)
+    print(f"export {var}='{account_url}/{container}/{blob}?{sas}'")
+```
+
+### Step 3: Run the batch runner using your SAS URLs
+
+Copy the two `export` lines printed in Step 2 into your shell so `input_url` and `output_url` are set, then run:
+
+```bash
+vllm run-batch \
+    -i "$input_url" \
+    -o "$output_url" \
+    --model meta-llama/Meta-Llama-3-8B-Instruct
+```
+
+### Step 4: View your results
+
+```bash
+az storage blob download \
+    --auth-mode login \
+    --account-name MY_ACCOUNT \
+    --container-name MY_CONTAINER \
+    --name MY_OUTPUT_FILE.jsonl \
+    --file results.jsonl
+cat results.jsonl
+```
