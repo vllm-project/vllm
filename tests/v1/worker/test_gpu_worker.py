@@ -15,7 +15,7 @@ from vllm import LLM
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
-from vllm.v1.worker import gpu_worker, startup_plan
+from vllm.v1.worker import extensible_kv_cache, gpu_worker, startup_plan
 from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -699,6 +699,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
         _maybe_activate_jit_monitor=lambda: None,
+        _maybe_cap_torch_memory=lambda: None,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)
@@ -968,6 +969,39 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
 
 
 GiB = GiB_bytes
+
+
+def test_fixed_kv_cache_caps_torch_memory(monkeypatch: pytest.MonkeyPatch):
+    """Without the extensible KV cache, warmup caps torch's caching allocator at
+    what it holds plus the free memory, less the multimodal IPC reservation and
+    the reserve kept for allocations outside torch."""
+    fractions: list[float] = []
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda *args: 6 * GiB,
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda *args: 2 * GiB)
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda *args: (0, 100 * GiB)
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device: fractions.append(fraction),
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.device = torch.device("cpu")
+    worker.model_config = SimpleNamespace(enable_sleep_mode=False)
+    worker._mm_ipc_reserved_bytes = GiB
+
+    worker._maybe_cap_torch_memory()
+
+    # 2 GiB held, plus 6 GiB free less 1 GiB for multimodal IPC and the reserve.
+    expected = 7 * GiB - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    assert worker._torch_memory_limit == expected
+    assert fractions == [expected / (100 * GiB)]
 
 
 def _weight_update_worker(
