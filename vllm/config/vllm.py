@@ -885,8 +885,11 @@ class VllmConfig:
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
-        Breakable graphs look up tuned bf16, unquantized qkv/o/gate_up/down tiles
-        at capture; lm_head runs outside compiled forward and does not benefit.
+
+        Breakable graphs look up bf16, unquantized qkv/o/gate_up/down tiles by
+        runtime M at capture: tuned tiles on every family, and on Hopper also the
+        generic fallback, so every eligible Hopper model can use it. lm_head runs
+        outside compiled forward and does not benefit.
         gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
         bf16. Plain "mxfp4" is excluded: as an online shorthand it also
         quantizes Linear layers. An online quantization_config that quantizes
@@ -917,6 +920,8 @@ class VllmConfig:
         if family is None or family not in bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS:
             return False
         table = bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS[family]
+        if family == "hopper":
+            return True
         parallel = self.parallel_config
         tp = parallel.tensor_parallel_size
         hidden = model.get_hidden_size()
