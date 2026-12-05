@@ -224,6 +224,7 @@ steps:
   - vllm/v1/worker/
   - tests/distributed/
   - tests/v1/shutdown
+  - vllm/v1/utils.py
   - tests/v1/worker/test_worker_memory_snapshot.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
@@ -251,6 +252,7 @@ steps:
       - vllm/v1/worker/
       - tests/distributed/
       - tests/v1/shutdown
+      - vllm/v1/utils.py
       - tests/v1/worker/test_worker_memory_snapshot.py
       - vllm/platforms/rocm.py
       commands:
