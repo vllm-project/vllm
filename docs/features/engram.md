@@ -156,7 +156,7 @@ copy per replica.
 
 With `embedding_across_dp: true`, the hash heads are sharded across all
 TP × DP ranks into a single table copy. Each step gathers the hash ids of
-every co-located DP replica, each rank looks up the heads it owns, and the
+every DP replica, each rank looks up the heads it owns, and the
 rows are exchanged back. This trades per-step DP collectives for a much
 smaller table footprint:
 
@@ -165,6 +165,14 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --tensor-parallel-size 2 --data-parallel-size 4 \
   --engram-config '{"embedding_across_dp": true}'
 ```
+
+For DP replicas on different nodes with CPU-offloaded tables, also set
+`dp_shared_memory: false`, which defaults to on and keeps one table copy per
+node instead. Each rank then holds its share of every table's heads, and the
+hash ids and rows cross nodes every step. Every rank needs at least one head:
+DeepSeek-V4.1-Flash's 24 heads split over 8, 12 or 24 ranks, for example, but
+over 16 or 32 ranks vLLM warns and splits the tables only among the replicas
+of a node.
 
 `embedding_across_dp` is not supported with elastic expert parallelism yet.
 Qwen4Exp PLE tables use ETP sharding by default. On NVIDIA they can also use
