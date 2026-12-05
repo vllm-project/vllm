@@ -22,6 +22,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -1069,3 +1070,55 @@ def test_fp8_weights_without_prepare_hook_are_unchanged():
         TritonExperts, torch.nn.Module(), *weights, None, None
     )
     assert all(a is b for a, b in zip(converted, weights, strict=True))
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
+    ),
+    reason="FlashInfer TRTLLM MoE is the default on SM100 only.",
+)
+@pytest.mark.parametrize(
+    ("weight_key", "activation_key", "is_lora_enabled"),
+    [
+        pytest.param(None, None, False, id="unquantized"),
+        pytest.param(None, None, True, id="unquantized-lora"),
+        pytest.param(kFp8Static128BlockSym, kFp8Dynamic128Sym, False, id="fp8-block"),
+        pytest.param(kNvfp4Static, kNvfp4Dynamic, False, id="nvfp4"),
+    ],
+)
+def test_float16_does_not_select_bf16_only_experts(
+    weight_key, activation_key, is_lora_enabled, default_vllm_config
+):
+    """FlashInfer TRTLLM and DeepGEMM MoE kernels write BF16 only, and the
+    FlashInfer CuteDSL NVFP4 kernel does not compile for float16. A float16
+    model must get another kernel instead of failing at weight conversion or at
+    its first forward."""
+    selected: dict[torch.dtype, str] = {}
+    for dtype in (torch.bfloat16, torch.float16):
+        moe_config = make_dummy_moe_config(
+            num_experts=128,
+            experts_per_token=8,
+            hidden_dim=2048,
+            intermediate_size=768,
+            in_dtype=dtype,
+        )
+        moe_config.routing_method = RoutingMethodType.Renormalize
+        moe_config.is_lora_enabled = is_lora_enabled
+        if weight_key is None:
+            _, experts_cls = select_unquantized_moe_backend(moe_config)
+        elif weight_key == kNvfp4Static:
+            _, experts_cls = select_nvfp4_moe_backend(
+                moe_config, weight_key, activation_key
+            )
+        else:
+            _, experts_cls = select_fp8_moe_backend(
+                moe_config, weight_key, activation_key
+            )
+        assert experts_cls is not None
+        selected[dtype] = experts_cls.__name__
+
+    assert "TrtLlm" in selected[torch.bfloat16]
+    assert "TrtLlm" not in selected[torch.float16]
+    assert "DeepGemm" not in selected[torch.float16]
+    assert "CuteDSL" not in selected[torch.float16]

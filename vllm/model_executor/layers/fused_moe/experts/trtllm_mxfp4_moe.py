@@ -120,6 +120,11 @@ class TrtLlmMxfp4ExpertsBase:
             self.gemm1_clamp_limit = None
 
     @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """FlashInfer's TRTLLM MoE kernels take and write BF16 only."""
+        return dtype == torch.bfloat16
+
+    @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
         return p.is_cuda() and p.is_device_capability_family(100) and has_flashinfer()

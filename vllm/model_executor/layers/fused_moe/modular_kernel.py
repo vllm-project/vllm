@@ -693,6 +693,8 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("no act_and_mul MLP layer")
         elif not cls._supports_activation(moe_config.activation):
             return False, _make_reason(f"{moe_config.activation} activation")
+        elif not cls._supports_activation_dtype(moe_config.in_dtype):
+            return False, _make_reason(f"{moe_config.in_dtype} activations")
         elif not cls._supports_quant_scheme(weight_key, executed_key):
             return False, _make_reason(
                 f"quantization scheme {weight_key}x{executed_key}"
@@ -808,6 +810,12 @@ class FusedMoEExperts(ABC):
         in `apply()` for layers with a hash-routing table.
         """
         return False
+
+    @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """Whether the kernel takes activations (and writes outputs) of `dtype`,
+        the model's unquantized activation dtype."""
+        return True
 
     @staticmethod
     def _supports_router_logits_dtype(
