@@ -618,8 +618,12 @@ class AiterFlashAttentionMetadataBuilder(
         self.num_heads_q = self.model_config.get_num_attention_heads(
             self.parallel_config
         )
-        self.num_heads_kv = self.model_config.get_num_kv_heads(self.parallel_config)
-        self.headdim = self.model_config.get_head_size()
+        # Size the extend and sliding-window workspaces from this KV-cache
+        # group's spec, not the model's: a model with per-layer head sizes
+        # (Gemma 4: 256 on sliding, 512 on full attention layers) gets one
+        # builder per group, and the model-level values are another group's.
+        self.num_heads_kv = kv_cache_spec.num_kv_heads
+        self.headdim = kv_cache_spec.head_size
         self.block_size = kv_cache_spec.block_size
         # Sliding window size to be used with the AOT scheduler will be
         # populated on first build() call.
