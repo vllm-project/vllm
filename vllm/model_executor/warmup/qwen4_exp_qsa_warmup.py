@@ -30,7 +30,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         elif (
             owner is None
             and isinstance(layer, attn_module.Qwen4ExpQSAAttention)
-            and not layer.impl.is_nvfp4
+            and (not layer.impl.is_nvfp4 or layer.impl.triton_nvfp4)
         ):
             owner = layer
     if indexer is None:
@@ -102,6 +102,20 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
 
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
+    if owner.impl.triton_nvfp4:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
+            warmup_qsa_nvfp4_triton_attention,
+        )
+
+        nvfp4_profiles = warmup_qsa_nvfp4_triton_attention(
+            kv_cache,
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+        )
+        logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
+        return
     attention_profiles = warmup_qsa_sparse_paged_attention(
         kv_cache,
         block_table_for(owner.layer_name),
