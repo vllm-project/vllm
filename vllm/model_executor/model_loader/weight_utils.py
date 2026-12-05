@@ -1317,7 +1317,7 @@ def _fastsafetensors_memory_budget(
         budget, reason = 0, "residency not modellable"
     else:
         try:
-            free, _ = current_platform.mem_get_info()
+            free, _ = torch.accelerator.get_memory_info()
             # Headroom for allocator rounding, fixed pools, and the small
             # allocations some load_weights implementations make while
             # iterating (a vocab index tensor, a classifier bias, a transient
