@@ -290,6 +290,7 @@ def build_offloading_config(
             name=vllm_config.model_config.model,
             dtype=str(cache_dtype).removeprefix("torch."),
             max_model_len=vllm_config.model_config.max_model_len,
+            kv_identity=vllm_config.cache_config.kv_identity,
         ),
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
