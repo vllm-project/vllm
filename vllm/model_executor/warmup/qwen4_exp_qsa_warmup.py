@@ -27,9 +27,13 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
-        elif owner is None and isinstance(layer, attn_module.Qwen4ExpQSAAttention):
+        elif (
+            owner is None
+            and isinstance(layer, attn_module.Qwen4ExpQSAAttention)
+            and not layer.impl.is_nvfp4
+        ):
             owner = layer
-    if indexer is None or owner is None:
+    if indexer is None:
         return
 
     runner = worker.model_runner
@@ -43,6 +47,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         return runner.block_tables.input_block_tables[group_id]
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+        qsa_prefill_logits_width,
+        use_gvr2_topk,
+        warmup_gvr2_topk,
         warmup_qsa_mqa_paged_decode,
     )
 
@@ -59,6 +66,36 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     )
     logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
 
+    # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
+    block_topk = indexer.block_topk
+    decode_width = (
+        block_table_for(indexer.compressed_key_cache.prefix).shape[1] * k_cache.shape[1]
+    )
+    prefill_width = qsa_prefill_logits_width(
+        worker.vllm_config.model_config.max_model_len,
+        indexer.compress_ratio,
+        decode_width,
+    )
+    # prefill_width is float4-aligned, so this only checks platform and k.
+    if use_gvr2_topk(indexer.topk_backend, block_topk, prefill_width):
+        warmup_gvr2_topk(
+            indexer.topk_backend,
+            block_topk,
+            decode_width=decode_width,
+            max_decode_rows=runner.max_num_reqs * runner.decode_query_len,
+            prefill_width=prefill_width,
+        )
+        logger.info(
+            "Warmed up Qwen4Exp QSA gvr_2 top-k (k=%d, decode width %d, "
+            "prefill width %d).",
+            block_topk,
+            decode_width,
+            prefill_width,
+        )
+
+    if owner is None:
+        return
+
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         warmup_qsa_sparse_paged_attention,
     )
@@ -69,9 +106,20 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         kv_cache,
         block_table_for(owner.layer_name),
         num_query_heads=owner.num_heads,
-        selection_width=indexer.output_width,
+        block_topk=indexer.block_topk,
+        compress_ratio=indexer.compress_ratio,
     )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
     )
+    if owner.index_group is not None:
+        hot_profiles = warmup_qsa_sparse_paged_attention(
+            owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+            physical_indices=True,
+        )
+        logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)

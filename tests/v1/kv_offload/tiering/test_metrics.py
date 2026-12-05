@@ -54,6 +54,32 @@ def test_tiering_metrics_tracker_records_lookup_metrics():
     assert ("1:fs",) not in values[TieringOffloadingMetrics.CHUNK_HITS]
 
 
+def test_tiering_metrics_tracker_records_lookup_sync_time():
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    tracker.on_new_request(_CTX)
+    label = tracker.tier_label(0)
+    key1, key2 = to_keys([1, 2])
+    tracker.on_lookup(_CTX, key1, label, LookupResult.MISS, 0.25)
+    tracker.on_lookup(_CTX, key2, label, LookupResult.RETRY, 0.125)
+    tracker.on_lookup(_CTX, key2, label, LookupResult.MISS, 0.5)
+    # A repeat lookup of an already resolved key.
+    tracker.on_lookup(_CTX, key1, label, LookupResult.MISS, 0.125)
+
+    stats = tracker.take_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    # Every call counts, whatever its result.
+    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 1.0
+    assert values[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED][label] == 4
+    assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 2
+    # The deprecated histogram keeps one sample per chunk.
+    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY][label] == [0.25, 0.5]
+
+
 def test_tiering_metrics_tracker_stops_lookup_metrics_after_allocation():
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
@@ -168,6 +194,7 @@ def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
             success=False,
             successful_keys=(keys[0], keys[2]),
             transfer_time=0.5,
+            transfer_bytes=48,
         ),
     )
 
@@ -178,6 +205,31 @@ def test_tiering_metrics_tracker_records_partial_promotion_success_bytes():
     assert values[TieringOffloadingMetrics.READ_BYTES][label] == 32
     assert values[TieringOffloadingMetrics.READ_TIME][label] == 0.5
     assert values[TieringOffloadingMetrics.PROMOTION_JOB_FAILURES][label] == 1
+    tracker.assert_idle()
+
+
+@pytest.mark.parametrize("transfer_bytes", [None, 0, 16, 32])
+@pytest.mark.parametrize("is_promotion", [False, True])
+def test_tiering_metrics_tracker_respects_transfer_bytes(transfer_bytes, is_promotion):
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"], num_primary_chunks=5, primary_chunk_size=16
+    )
+    job = JobMetadata(
+        TransferJob(0, to_keys(range(2)), np.array([0, 1]), is_promotion, _CTX), 0
+    )
+    tracker.on_job_registered(job)
+    tracker.on_job_finished(
+        job, JobResult(job_id=0, success=True, transfer_bytes=transfer_bytes)
+    )
+    stats = tracker.take_stats()
+    assert stats is not None
+    expected = 32 if transfer_bytes is None else transfer_bytes
+    metric = (
+        TieringOffloadingMetrics.READ_BYTES
+        if is_promotion
+        else TieringOffloadingMetrics.WRITE_BYTES
+    )
+    assert stats.data["data"][metric][("1:fs",)] == expected
     tracker.assert_idle()
 
 

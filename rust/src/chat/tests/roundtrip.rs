@@ -563,11 +563,12 @@ impl RoundtripCase {
         }
     }
 
-    /// GPT-OSS Harmony token-id renderer and native Harmony output processor.
+    /// GPT-OSS Harmony token-id renderer and Harmony unified parser.
     fn gpt_oss() -> Self {
         Self {
             model_id: "openai/gpt-oss-20b",
-            assistant_stop_suffix: "",
+            // Every fixture this case runs ends with a tool call.
+            assistant_stop_suffix: "<|call|>",
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
@@ -588,6 +589,42 @@ impl RoundtripCase {
             json_style: JsonStyle::Compact,
             sort_json_keys: true,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Ergo control-token turns (native token-id renderer + unified parser).
+    fn ergo() -> Self {
+        Self {
+            model_id: "Amazon-FMR/Ergo",
+            assistant_stop_suffix: "<ctrl100>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Compact,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
+    /// Mistral v11+ `[TOOL_CALLS]name[ARGS]{...}` tool calls with
+    /// `[THINK]`/`[/THINK]` reasoning (tekken v15).
+    fn mistral_large4() -> Self {
+        Self {
+            model_id: "mistralai/Mistral-Large-4-1T-A52B",
+            assistant_stop_suffix: "</s>",
+            tool_call_parser: ParserSelection::Explicit("mistral".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("mistral".to_owned()),
+            // `reasoning_effort` only takes low/medium/high; the model always
+            // thinks.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            // The v11+ Mistral tool parser builds no tool grammar, so the
+            // schema excludes the calls.
+            with_schema: &[
+                ToolCallMixVariant::NoneSchema,
+                ToolCallMixVariant::AutoSchemaContent,
+            ],
         }
     }
 }
@@ -640,6 +677,8 @@ roundtrip_tests! {
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
     inkling => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, tool_call_mix],
+    mistral_large4 => [reasoning_and_content, tool_call_mix],
 }
 
 /// Run the fixed reasoning+content fixture for one model/parser case.
@@ -864,6 +903,11 @@ async fn load_roundtrip_backends(case: &RoundtripCase) -> Result<vllm_chat::Load
         case.model_id,
         LoadModelBackendsOptions {
             renderer: RendererSelection::Auto,
+            tool_call_parser: case.tool_call_parser.clone(),
+            reasoning_parser: case.reasoning_parser.clone(),
+            // Roundtrips render and parse text only; some cases are multimodal
+            // checkpoints the Rust frontend serves only as text.
+            language_model_only: true,
             ..Default::default()
         },
     )
@@ -1041,8 +1085,6 @@ async fn parse_completion(
             // Pin every tool schema so that builder-backed parsers build an
             // output grammar for replay. The strict level does not affect parsing.
             tool_strict_level: Some(ToolStrictLevel::Parameter),
-            tool_call_parser: &case.tool_call_parser,
-            reasoning_parser: &case.reasoning_parser,
         },
     )?;
     processor.initialize(&prompt_token_ids)?;
@@ -1082,7 +1124,9 @@ fn decoded_completion_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
+        prompt_token_id_logprobs: None,
     }];
 
     let chunks = match completion_body(tokenizer, completion, assistant_stop_suffix)? {
@@ -1132,7 +1176,6 @@ fn decoded_completion_stream(
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
-                    sampling_mask: None,
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
@@ -1148,7 +1191,6 @@ fn decoded_completion_stream(
                 finish_reason: FinishReason::stop_eos(),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
-                sampling_mask: None,
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
@@ -1157,8 +1199,10 @@ fn decoded_completion_stream(
             events.push(DecodedTextEvent::TextDelta {
                 decoded: chunk.delta,
                 sampled: vllm_text::SampledDelta {
+                    timestamp: 0.0,
                     token_ids: chunk.token_ids,
                     logprobs: None,
+                    sampling_mask: None,
                 },
                 finished: finished.map(Box::new),
             });
@@ -1392,6 +1436,18 @@ fn check_grammar_replay_file(
             CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
         };
         generation_token_ids.push(stop_token_id);
+        // The engine stops at the first stop token, such as Harmony's `<|call|>`
+        // after the first of several calls.
+        let (completion, generation_token_ids) = match generation_token_ids
+            .iter()
+            .position(|token_id| all_stop_token_ids.contains(token_id))
+        {
+            Some(stop) if stop + 1 < generation_token_ids.len() => (
+                tokenizer.decode(&generation_token_ids[..stop], false)?,
+                generation_token_ids[..=stop].to_vec(),
+            ),
+            _ => (completion, generation_token_ids),
+        };
         let generation = GrammarReplayGeneration {
             completion,
             generation_token_ids,
