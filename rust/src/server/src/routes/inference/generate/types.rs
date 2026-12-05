@@ -79,6 +79,9 @@ pub struct GenerateRequest {
     /// expanded placeholders in `token_ids`.
     pub features: Option<MultiModalFeatures>,
     pub return_token_ids: Option<bool>,
+    /// Encoding of the output logprobs that `sampling_params` requests;
+    /// `json` when absent.
+    pub logprobs_format: Option<LogprobsFormat>,
     pub output_mode: Option<GenerateOutputMode>,
     /// Whether reasoning has ended before the first generated token, as
     /// resolved by `/render`. `true` applies structured outputs from the first
@@ -101,6 +104,19 @@ pub enum GenerateOutputMode {
     /// Token IDs plus detokenized text and logprobs with decoded token
     /// strings.
     Text,
+}
+
+/// Encoding of a choice's output logprobs, mirroring Python's
+/// `logprobs_format`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogprobsFormat {
+    /// Per-token `logprobs.content`.
+    #[default]
+    Json,
+    /// The base64 `.npy` arrays of `logprobs.npy`; non-streaming `tokens`
+    /// output only, without prompt logprobs.
+    Npy,
 }
 
 /// Output logprobs of one choice, shaped by the response level.
@@ -224,9 +240,25 @@ pub struct PlaceholderRangeInfo {
 
 /// Mirrors the Python vLLM `GenerateLogProbs` class: output logprobs for one
 /// choice, carrying integer token ids rather than the OpenAI string token.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct GenerateLogProbs {
     pub content: Option<Vec<GenerateLogProbsContent>>,
+    /// Set instead of `content` for `logprobs_format='npy'`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub npy: Option<NpyLogprobs>,
+}
+
+/// Mirrors Python's `logprobs.npy` block: engine slots `1..=k` of every
+/// generated position (the top-k in rank order, or the `logprob_token_ids` in
+/// request order), each array a base64 `.npy` of shape `(num_positions, k)`,
+/// as `numpy2base64` writes it. In a response, `token_ids` and `logprobs` hold
+/// placeholders that `npy_logprobs_response` replaces with the encoded arrays.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct NpyLogprobs {
+    /// `<i4` token ids.
+    pub token_ids: String,
+    /// `<f4` raw engine logprobs (not clamped).
+    pub logprobs: String,
 }
 
 /// Mirrors the Python vLLM `GenerateLogProbsContent` class: the sampled token

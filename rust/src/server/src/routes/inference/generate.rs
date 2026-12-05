@@ -3,6 +3,7 @@
 
 mod convert;
 mod features;
+mod npy_logprobs;
 mod types;
 mod validate;
 
@@ -30,6 +31,7 @@ use vllm_text::{
 
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
+use self::npy_logprobs::{NpyLogprobsAccumulator, npy_logprobs_response};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
@@ -162,31 +164,95 @@ pub async fn generate(
         ));
     }
 
-    let collected = future::try_join_all(
-        text_streams.into_iter().map(|text_stream| text_stream.collect_output()),
+    collect_response(
+        text_streams,
+        prepared.request_id,
+        prepared.response_model,
+        created,
+        api_server_options,
+        prepared.options,
+        mm_info,
     )
-    .instrument(request_span.clone())
+    .instrument(request_span)
+    .await
+}
+
+/// Collect the choices of a non-streaming raw generate request into its HTTP
+/// response.
+async fn collect_response(
+    text_streams: Vec<impl TextOutputStream>,
+    request_id: String,
+    response_model: String,
+    created: u64,
+    api_server_options: ApiServerOptions,
+    options: ResponseOptions,
+    mm_info: Option<MmResponseInfo>,
+) -> Result<Response, ApiError> {
+    let collected = future::try_join_all(
+        text_streams.into_iter().map(|text_stream| collect_choice(text_stream, options)),
+    )
     .await
     .map_err(|error| text_request_error("failed to collect raw generate response", error))?;
+    let (collected, npy): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
+    let npy = npy
+        .into_iter()
+        .flatten()
+        .map(NpyLogprobsAccumulator::finish)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::server_error)?;
 
-    // Inside the request span, so the logs it emits carry the request ID.
-    let responses = request_span.in_scope(|| {
-        collected
-            .into_iter()
-            .map(|collected| {
-                collect_generate(
-                    collected,
-                    prepared.request_id.clone(),
-                    prepared.response_model.clone(),
-                    created,
-                    api_server_options,
-                    prepared.options,
-                    mm_info.clone(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    Ok(Json(merge_choice_responses(responses)).into_response())
+    // The `npy` block replaces the rendered `content`.
+    let render_options = ResponseOptions {
+        include_logprobs: options.include_logprobs && options.npy_logprobs.is_none(),
+        ..options
+    };
+    let responses = collected
+        .into_iter()
+        .map(|collected| {
+            collect_generate(
+                collected,
+                request_id.clone(),
+                response_model.clone(),
+                created,
+                api_server_options,
+                render_options,
+                mm_info.clone(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let response = merge_choice_responses(responses);
+    Ok(match options.npy_logprobs {
+        None => Json(response).into_response(),
+        Some(_) => npy_logprobs_response(response, npy),
+    })
+}
+
+/// Collect one choice, encoding its `npy` logprobs as they arrive when
+/// requested.
+async fn collect_choice(
+    text_stream: impl TextOutputStream,
+    options: ResponseOptions,
+) -> vllm_text::Result<(CollectedTextOutput, Option<NpyLogprobsAccumulator>)> {
+    // Shared because `collect_output` takes a `'static` stream.
+    let npy = (options.npy_logprobs)
+        .map(|k| Arc::new(std::sync::Mutex::new(NpyLogprobsAccumulator::new(k))));
+    let sink = npy.clone();
+    let collected = text_stream
+        .map_ok(move |mut event| {
+            if let (Some(sink), DecodedTextEvent::TextDelta { sampled, .. }) = (&sink, &mut event) {
+                (sink.lock().expect("npy accumulator lock"))
+                    .push(sampled.token_ids.len(), sampled.logprobs.take());
+            }
+            event
+        })
+        .collect_output()
+        .await?;
+    let npy = npy.map(|npy| {
+        (Arc::into_inner(npy).expect("the collected stream is dropped"))
+            .into_inner()
+            .expect("npy accumulator lock")
+    });
+    Ok((collected, npy))
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -245,6 +311,8 @@ async fn generate_chunk_stream(
         prompt_logprob_start: _,
         return_token_ids,
         output_mode,
+        // Rejected for streaming at validation.
+        npy_logprobs: _,
     }: ResponseOptions,
     mut mm_info: Option<MmResponseInfo>,
     mut y: TryYielder<GenerateStreamResponse, ApiError>,
@@ -423,6 +491,8 @@ fn collect_generate(
         prompt_logprob_start,
         return_token_ids,
         output_mode,
+        // The caller renders output logprobs as the `npy` block instead.
+        npy_logprobs: _,
     }: ResponseOptions,
     mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
@@ -599,6 +669,7 @@ fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogPro
 
     Ok(GenerateLogProbs {
         content: Some(content),
+        ..Default::default()
     })
 }
 
@@ -696,9 +767,10 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
+    use super::npy_logprobs::tests::{decode_npy, engine_slots};
     use super::*;
 
-    fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
+    pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
@@ -1534,5 +1606,250 @@ mod tests {
         assert_eq!(usage["completion_tokens"], 1);
         assert_eq!(usage["total_tokens"], 5);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3);
+    }
+
+    /// One engine step carrying `rows` as raw engine logprobs.
+    fn step(
+        prompt_token_ids: Option<&[u32]>,
+        token_ids: Vec<u32>,
+        rows: Option<&[DecodedPositionLogprobs]>,
+        finish_reason: Option<FinishReason>,
+    ) -> GenerateOutput {
+        let mut output = stream_output(prompt_token_ids, token_ids, finish_reason);
+        output.logprobs = rows.map(|rows| vllm_llm::Logprobs {
+            positions: rows
+                .iter()
+                .map(|row| vllm_llm::PositionLogprobs {
+                    entries: row
+                        .entries
+                        .iter()
+                        .map(|entry| vllm_llm::TokenLogprob {
+                            token_id: entry.token_id,
+                            logprob: entry.logprob,
+                            rank: entry.rank,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+        output
+    }
+
+    /// The body of a non-streaming response with one choice per step list, or
+    /// its status if it is an error.
+    async fn response_body(
+        choices: Vec<Vec<GenerateOutput>>,
+        options: ResponseOptions,
+    ) -> Result<String, axum::http::StatusCode> {
+        let response = collect_response(
+            choices.into_iter().map(text_events).collect(),
+            "npy-1".to_string(),
+            "model".to_string(),
+            0,
+            ApiServerOptions::default(),
+            options,
+            None,
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+        if response.status() != axum::http::StatusCode::OK {
+            return Err(response.status());
+        }
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        // Every response carries a Content-Length: set explicitly for the
+        // streamed `npy` body, from the exact size of a buffered one.
+        let length = (response.headers().get("content-length"))
+            .map(|length| length.to_str().unwrap().parse().unwrap())
+            .or(http_body::Body::size_hint(response.body()).exact());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(length, Some(body.len() as u64));
+        Ok(String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn npy_options(k: usize) -> ResponseOptions {
+        ResponseOptions {
+            include_logprobs: true,
+            npy_logprobs: Some(k),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn npy_body_is_exact() {
+        let steps = |row: &[(u32, f32, u32)]| {
+            vec![vec![step(
+                Some(&[11]),
+                vec![7],
+                Some(&[position(row)]),
+                Some(FinishReason::Length),
+            )]]
+        };
+        let body = response_body(
+            steps(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
+            npy_options(1),
+        )
+        .await
+        .expect("npy response");
+        assert_eq!(
+            body,
+            [
+                r#"{"request_id":"npy-1","model":"model","created":0,"usage":{"#,
+                r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
+                r#""completion_tokens_details":null},"output_mode":"tokens","#,
+                r#""choices":[{"index":0,"logprobs":{"#,
+                r#""content":null,"npy":{"#,
+                // numpy2base64(np.array([[3]], "<i4")), (np.array([[-1.0]], "<f4"))
+                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
+                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/"}},"#,
+                r#""finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
+                r#""routed_experts":null,"sampling_mask":null,"weight_versions":null}],"#,
+                r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
+                r#""prompt_token_ids":null,"mm_placeholders":null,"mm_hashes":null,"#,
+                r#""kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}"#,
+            ]
+            .concat()
+        );
+        // Raw engine bits: the -inf candidate is not clamped.
+        let body = response_body(
+            steps(&[(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
+            npy_options(1),
+        )
+        .await
+        .expect("npy response");
+        assert!(
+            body.contains(concat!(
+                r#""logprobs":{"content":null,"npy":{"#,
+                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
+                // numpy2base64(np.array([[-np.inf]], "<f4"))
+                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/"}},"#
+            )),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn npy_matches_default_render_of_the_same_rows() {
+        // Greedy rows (sampled token = top-1), so the default `top_logprobs`
+        // and the `npy` engine slots 1..=k name the same candidates.
+        let rows: Vec<DecodedPositionLogprobs> = (0..300_u32)
+            .map(|i| {
+                let mut entries = vec![(i, -0.1 - i as f32 * 1e-3, 1)];
+                entries.extend((0..3).map(|j| (i + j * 1000, -0.1 - (i + j) as f32 * 1e-3, j + 1)));
+                position(&entries)
+            })
+            .collect();
+        let steps = || {
+            vec![
+                step(Some(&[11]), (0..100).collect(), Some(&rows[..100]), None),
+                step(None, (100..300).collect(), Some(&rows[100..]), None),
+                // Abort: terminal output with no new tokens or logprobs.
+                step(None, vec![], None, Some(FinishReason::Abort)),
+            ]
+        };
+        let parse = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        let default = parse(
+            response_body(
+                vec![steps()],
+                ResponseOptions {
+                    include_logprobs: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        // Two choices (n = 2), each with its own block.
+        let npy = parse(response_body(vec![steps(), steps()], npy_options(3)).await.unwrap());
+
+        let content = default["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        let default_top: Vec<(i32, f32)> = content
+            .iter()
+            .flat_map(|c| c["top_logprobs"].as_array().unwrap())
+            .map(|entry| {
+                (
+                    entry["token_id"].as_i64().unwrap() as i32,
+                    entry["logprob"].as_f64().unwrap() as f32,
+                )
+            })
+            .collect();
+        let choices = npy["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        for choice in choices {
+            let logprobs = &choice["logprobs"];
+            assert!(logprobs["content"].is_null());
+            assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
+            assert_eq!(choice["finish_reason"], "abort");
+            let (token_ids, bits) = decode_npy(&logprobs["npy"], [300, 3]);
+            assert_eq!((token_ids.clone(), bits.clone()), engine_slots(&rows, 3));
+            let npy_top: Vec<(i32, f32)> =
+                token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();
+            assert_eq!(npy_top, default_top);
+        }
+    }
+
+    /// Outputs the layout cannot represent fail the request with a 500.
+    #[tokio::test]
+    async fn npy_malformed_outputs_fail_the_request() {
+        let row = |id: u32, width: u32| {
+            position(
+                &(0..width)
+                    .map(|slot| (id + slot, -0.25 * slot as f32, slot.max(1)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let last = |token: u32, rows: &[DecodedPositionLogprobs]| {
+            vec![step(
+                Some(&[11]),
+                vec![token],
+                Some(rows),
+                Some(FinishReason::Length),
+            )]
+        };
+        let cases = [
+            (
+                "token id beyond int32",
+                last(
+                    1,
+                    &[position(&[(1, -0.1, 1), (1 << 31, -0.2, 1), (2, -0.3, 2)])],
+                ),
+            ),
+            (
+                "token without payload",
+                vec![
+                    step(Some(&[11]), vec![1], None, None),
+                    step(
+                        None,
+                        vec![2],
+                        Some(&[row(2, 3)]),
+                        Some(FinishReason::Length),
+                    ),
+                ],
+            ),
+            ("row narrower than k + 1", last(1, &[row(1, 2)])),
+            (
+                "empty row",
+                last(1, &[DecodedPositionLogprobs { entries: vec![] }]),
+            ),
+        ];
+        // Only emitted (slots `1..=k`) ids must fit int32; the sampled slot and the
+        // padding are not checked.
+        let wide = position(&[
+            (u32::MAX, -0.1, 1),
+            (1, -0.2, 1),
+            (2, -0.3, 2),
+            (u32::MAX, -1.0, 3),
+        ]);
+        assert!(response_body(vec![last(1, &[wide])], npy_options(2)).await.is_ok());
+        for (name, steps) in cases {
+            let status = response_body(vec![steps], npy_options(2)).await.expect_err(name);
+            assert_eq!(
+                status,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{name}"
+            );
+        }
     }
 }

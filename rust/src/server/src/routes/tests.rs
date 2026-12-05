@@ -17042,3 +17042,135 @@ async fn request_validation_reports_canonical_param_across_routes() {
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
 }
+
+/// Send one raw HTTP/1.1 POST and return (lower-cased header block, body).
+async fn raw_http_post(addr: &str, path: &str, body: String) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("header end");
+    let head = String::from_utf8(raw[..split].to_vec()).unwrap().to_ascii_lowercase();
+    (head, raw[split + 4..].to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() {
+    // 20,000 positions: several encoded segments.
+    let tokens: Vec<u32> = (100..20_100).collect();
+    // Caller order, not rank order: the engine scores these in slots `1..=k`.
+    let label_ids = [50_u32, 3, 41];
+    let rows = Logprobs {
+        positions: tokens
+            .iter()
+            .map(|&token_id| PositionLogprobs {
+                entries: [
+                    (token_id, -0.1, 1),
+                    (50, -3.0, 9),
+                    (3, -0.5, 2),
+                    (41, -2.0, 5),
+                ]
+                .into_iter()
+                .map(|(token_id, logprob, rank)| TokenLogprob {
+                    token_id,
+                    logprob,
+                    rank,
+                })
+                .collect(),
+            })
+            .collect(),
+    };
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-raw-generate-npy-framing".to_vec(),
+        move |request_id| {
+            RequestBatchOutputs {
+                outputs: vec![request_output_with_logprobs(
+                    request_id,
+                    tokens.clone(),
+                    Some(EngineCoreFinishReason::Stop),
+                    None,
+                    Some(rows),
+                    None,
+                )],
+                ..Default::default()
+            }
+            .into()
+        },
+        move |request| {
+            // `logprob_token_ids` alone reaches the engine, which derives `k`.
+            let params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(params.logprobs, None);
+            assert_eq!(params.logprob_token_ids.as_deref(), Some(&label_ids[..]));
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let app = build_router_with_gates(
+        Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        )),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let listener = crate::listener::Listener::bind(&crate::config::HttpListenerMode::BindTcp {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+    })
+    .await
+    .expect("bind");
+    let addr = listener.local_addr_display().expect("local addr");
+    // The production connection loop (hyper http1 + graceful drain), not
+    // `axum::serve`.
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(crate::serve_connections(
+        listener,
+        app,
+        shutdown.clone().cancelled_owned(),
+        crate::ConnectionTimeouts {
+            header_read: Duration::from_secs(30),
+            keep_alive_enabled: true,
+        },
+    ));
+
+    // `npy` block: exact Content-Length.
+    let request = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "token_ids": [11, 22],
+        "sampling_params": {"max_tokens": 20_000, "logprob_token_ids": label_ids},
+        "logprobs_format": "npy"
+    });
+    let (head, body) = raw_http_post(&addr, "/inference/v1/generate", request.to_string()).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(
+        head.contains(&format!("content-length: {}", body.len())),
+        "{head}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let logprobs = &json["choices"][0]["logprobs"];
+    assert!(logprobs["content"].is_null());
+    let npy = BASE64
+        .decode(logprobs["npy"]["token_ids"].as_str().expect("token_ids"))
+        .expect("base64");
+    let ids = npy
+        .strip_prefix(crate::utils::npy_header("<i4", &[20_000, 3]).as_slice())
+        .expect("npy header");
+    assert_eq!(ids.len(), 4 * 3 * 20_000);
+    let row: Vec<u8> = label_ids.iter().flat_map(|&id| (id as i32).to_le_bytes()).collect();
+    assert!(ids.chunks_exact(row.len()).all(|chunk| chunk == row));
+
+    shutdown.cancel();
+    server.await.expect("serve task").expect("serve_connections");
+    engine_task.abort_and_join().await;
+}

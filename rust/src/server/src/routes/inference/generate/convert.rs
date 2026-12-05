@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
-use super::types::{GenerateOutputMode, GenerateRequest};
+use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
 use super::validate;
 use crate::error::ApiError;
 use crate::lora::LoraModelResolution;
@@ -44,6 +44,8 @@ pub(super) struct ResponseOptions {
     pub return_token_ids: bool,
     /// The response level.
     pub output_mode: GenerateOutputMode,
+    /// The request's `num_logprobs` when output logprobs are the `npy` block.
+    pub npy_logprobs: Option<usize>,
 }
 
 /// Validate and lower one raw generate request into the internal
@@ -74,6 +76,9 @@ pub(super) fn prepare_generate_request(
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);
+    // Validation guarantees `k >= 1` for `npy`.
+    let npy_logprobs = (request.logprobs_format == Some(LogprobsFormat::Npy))
+        .then(|| request.sampling_params.inner.num_logprobs().unwrap_or(1).max(1) as usize);
     let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);
     // The `tokens` level returns no text, so its output is decoded just to
@@ -107,7 +112,8 @@ pub(super) fn prepare_generate_request(
         mm_features,
         sampling_params,
         decode_options,
-        intermediate: stream,
+        // `npy` encodes each step's logprobs as it arrives.
+        intermediate: stream || npy_logprobs.is_some(),
         prompt_truncation: None,
         priority: ctx.priority.unwrap_or(request.priority),
         cache_salt: request.cache_salt,
@@ -135,6 +141,7 @@ pub(super) fn prepare_generate_request(
             prompt_logprob_start,
             return_token_ids,
             output_mode,
+            npy_logprobs,
         },
     })
 }

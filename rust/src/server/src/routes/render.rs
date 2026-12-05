@@ -137,6 +137,7 @@ fn lower_render_request(
         content_parts: None,
         features,
         return_token_ids,
+        logprobs_format: None,
         output_mode: None,
         // Carry what the chat route would pass to the engine, so the engine
         // gates structured outputs the same way on `/inference/v1/generate`.
