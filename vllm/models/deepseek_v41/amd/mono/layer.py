@@ -37,6 +37,7 @@ from .attention.device import (
 from .attention.plan import (
     COPIES,
     HIDDEN,
+    TILE,
     WINDOW,
     Dims,
     back_scratch,
@@ -120,10 +121,18 @@ class MonoBuild:
 
     @property
     def tuned_front(self) -> bool:
+        """K1's tuned seam and front: gfx950 at TP4 / TP8, and gfx942 at TP4 on
+        steps of at most two token tiles. The tuned seam keeps every tile's mix
+        partials in LDS (`seam.red_words`, 16 KB a tile): a third tile passes
+        gfx942's 64 KB."""
         from vllm.platforms.rocm import get_cdna_version
 
+        if self.generic:
+            return self.tuned
+        cdna = get_cdna_version()
         return self.tuned or (
-            get_cdna_version() == 4 and not self.generic and self.tp in (4, 8)
+            (cdna == 4 and self.tp in (4, 8))
+            or (cdna == 3 and self.tp == 4 and self.tokens <= 2 * TILE)
         )
 
     @property

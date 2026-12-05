@@ -50,6 +50,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
 from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
 from vllm.models.deepseek_v41.amd.mono.common.sync import preg
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
+    TILE,
     ld_bf,
     ld_f32,
     ld_vec,
@@ -423,11 +424,11 @@ def slice_mix_all(c, task):
     for pas in range_constexpr(0, total, THREADS):
         u = pas + tid
         if u < total:
-            ti = u // (MIX * 16)
-            loc = u % (MIX * 16)
+            ti = u // (MIX * TILE)
+            loc = u % (MIX * TILE)
             tl = loc // MIX
             j = loc % MIX
-            t = ti * 16 + tl
+            t = ti * TILE + tl
             h = j // 16
             ln = 16 * ((j % 16) // 4) + tl
             tot = fx.Float32(0.0)

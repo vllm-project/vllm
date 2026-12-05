@@ -774,6 +774,9 @@ def _replay_942(rank: int, tp: int, device) -> None:
     w13, w13_s, w2, w2_s = e.mono942
     (sgu, sgu_s), (sw2, sw2_s) = sh.gate_up_proj.mono942, sh.down_proj.mono942
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
+    # the tuned builds' reference (``MonoBuild.generic``): at TP4 the tuned K1
+    # and FFN seam must match the generic builds bit for bit.
+    generic = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, generic=True)
 
     def inputs(M: int):
         """The layer's inputs at the attention seam, the same on every rank:
@@ -790,21 +793,21 @@ def _replay_942(rank: int, tp: int, device) -> None:
         pre = (torch.sigmoid(torch.randn(M, HC, generator=gi)) + 1e-6).to(device)
         return x, res, post, comb.to(device), pre
 
-    def launch(mw, s, ins, part, whole=None, ffn=None):
+    def launch(mw, s, ins, part, whole=None, ffn=None, run=runner):
         """The whole layer (K1 + K2) and the FFN launch of one step. The FFN
         launch takes the step's inputs as its attention seam's outputs."""
         x, res, post, comb, pre = ins
-        whole = runner.forward(
+        whole = run.forward(
             mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
             s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
             topk_indices=s["topk"], comp_cache=s["comp_cache"],
             comp_block_table=s["comp_block_table"], outs=whole,
         )  # fmt: skip
-        ffn = runner.ffn(mw, part, res, post, comb, pre, outs=ffn)
+        ffn = run.ffn(mw, part, res, post, comb, pre, outs=ffn)
         return [*whole, *ffn]
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6), (1, 1, 1), (2, 2, 6)):
         with set_current_vllm_config(VllmConfig()):
             rope = build_deepseek_v4_rope(
                 cfg, head_dim=HEAD_DIM, rope_head_dim=ROPE,
@@ -845,6 +848,10 @@ def _replay_942(rank: int, tp: int, device) -> None:
             if not bool(t.isfinite().all())
         ]
         assert not nonfinite, f"{tag}: rows that are not finite, by output: {nonfinite}"
+        if runner.build(M, ratio).tuned_front:
+            want = launch(mw, s, ins, part, run=generic)
+            for i, (t, w) in enumerate(zip(outs, want)):
+                assert torch.equal(t, w), f"{tag}: output {i} differs from generic"
 
         if M == 8:
             # The second GEMV pass holds rows 6 and 7 and four padding rows.
