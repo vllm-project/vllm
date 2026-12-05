@@ -2391,7 +2391,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_WSL2_ENABLE_PIN_MEMORY": lambda: bool(
         int(os.getenv("VLLM_WSL2_ENABLE_PIN_MEMORY", "0"))
     ),
-    # Disable logging of vLLM logo at server startup time.
+    # Deprecated: use --disable-log-logo instead.
+    # This environment variable will be removed in v0.36.0.
     "VLLM_DISABLE_LOG_LOGO": lambda: bool(int(os.getenv("VLLM_DISABLE_LOG_LOGO", "0"))),
     # Disable PDL for LoRA, as enabling PDL with LoRA on SM100 causes
     # Triton compilation to fail.

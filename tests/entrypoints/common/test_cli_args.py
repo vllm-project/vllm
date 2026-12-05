@@ -291,6 +291,20 @@ def test_enable_auto_choice_passes_with_tool_call_parser(serve_parser):
     validate_parsed_serve_args(args)
 
 
+@pytest.mark.parametrize(
+    ("cli_args", "expected"),
+    [
+        ([], None),
+        (["--disable-log-logo"], True),
+        (["--no-disable-log-logo"], False),
+        (["--enable-log-logo"], False),
+    ],
+)
+def test_disable_log_logo(serve_parser, cli_args, expected):
+    args = serve_parser.parse_args(args=cli_args)
+    assert args.disable_log_logo is expected
+
+
 def test_auto_tool_choice_with_reasoning_parser_passes(serve_parser):
     """Auto tool choice combined with a reasoning parser is supported.
 

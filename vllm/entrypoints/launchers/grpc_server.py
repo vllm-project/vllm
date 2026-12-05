@@ -165,7 +165,12 @@ async def serve_grpc(args: argparse.Namespace):
         args: Parsed command line arguments
 
     """
-    log_version_and_model(logger, VLLM_VERSION, args.model)
+    log_version_and_model(
+        logger,
+        VLLM_VERSION,
+        args.model,
+        disable_log_logo=args.disable_log_logo,
+    )
     logger.info("vLLM gRPC server args: %s", args)
 
     start_time = time.time()
@@ -304,6 +309,13 @@ def main():
         type=int,
         default=50051,
         help="Port to bind gRPC server to",
+    )
+    parser.add_argument(
+        "--disable-log-logo",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Disable logging of the vLLM ASCII logo at server startup time. "
+        "Replaces the deprecated VLLM_DISABLE_LOG_LOGO environment variable.",
     )
     parser = AsyncEngineArgs.add_cli_args(parser)
 
