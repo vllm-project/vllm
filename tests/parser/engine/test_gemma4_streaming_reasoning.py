@@ -1699,6 +1699,8 @@ _TRUNCATED_BODIES = [
     f'a:{_D}hello<|"',
     f"a:{_D}x{_D},b:{_D}open",
     f"a:{_D}",
+    f"todos:[{{t:{_D}open ]",
+    f'cfg:{{k:[1,2],m:{{t:{_D}x<|"',
 ]
 
 
@@ -1813,10 +1815,19 @@ class TestGemma4ArgValueExtender:
         assert streamed_before_close(extender=True) == '{"location": "Paris'
         assert streamed_before_close(extender=False) == '{"location": "'
 
+    @pytest.mark.parametrize(
+        "opener, item, closer",
+        [
+            (_D, "word, ", _D),
+            ("[", f"{{t:{_D}x{_D},n:1}},", "0]"),
+            ("{", f"k:{{t:{_D}x{_D},n:1}},", "last:0}"),
+        ],
+        ids=["string", "list", "object"],
+    )
     def test_conversions_do_not_grow_with_value_length(
-        self, tool_call_tokenizer, mock_request
+        self, tool_call_tokenizer, mock_request, opener, item, closer
     ):
-        def streaming_conversions(words: int) -> int:
+        def streaming_conversions(items: int) -> int:
             calls = 0
             base = gemma4_config()
 
@@ -1833,27 +1844,53 @@ class TestGemma4ArgValueExtender:
                     base, arg_converter=counting_converter
                 ),
             )
-            value = "word, " * words
-            text = f"<|tool_call>call:f{{a:{_D}{value}{_D},n:1}}<tool_call|>"
+            value = opener + item * items + closer
+            text = f"<|tool_call>call:f{{a:{value},n:1}}<tool_call|>"
             _stream_args(parser, mock_request, _pieces(text, 4))
             return calls
 
-        assert streaming_conversions(words=40) == streaming_conversions(words=400)
+        assert streaming_conversions(items=40) == streaming_conversions(items=400)
 
     @pytest.mark.parametrize(
         "raw_args",
         [
             f"a:{_D}closed{_D}",
             f"a:{_D}x{_D},{_D}open ke",
-            f"nested:{{inner:{_D}deep",
             f"a:{_D}x{_D},b:{_D}y{_D},a:{_D}dup",
             "a:tr",
             'a:<|"',
         ],
-        ids=["closed", "open_key", "nested", "duplicate_key", "bare", "opener"],
+        ids=["closed", "open_key", "duplicate_key", "bare", "opener"],
     )
-    def test_factory_declines_without_open_last_string_value(self, raw_args):
+    def test_factory_declines_without_open_last_value(self, raw_args):
         assert _gemma4_arg_value_extender(raw_args) is None
+
+    @pytest.mark.parametrize(
+        "head, deltas",
+        [
+            (f"todos:[{{t:{_D}a ]", [' b<|"', "|>,n:[1,", "2]", "]"]),
+            (f"cfg:{{k:{_D}a {{", [f" b{_D},m:{{n:1", "},l:[1", "}"]),
+            (f"  cfg:{{k:{_D}v{_D}}}", [",b:", "1,"]),
+            ("a:", [f"[1],b:{_D}x", f"{_D},a:[2],c:0,a:[,", "1,", "]"]),
+        ],
+        ids=["array", "object", "dropped_closer", "repeated_key"],
+    )
+    def test_open_container_streams_as_converter_does(
+        self, tool_call_tokenizer, request_obj, head, deltas
+    ):
+        """Holding an open object or array only skips conversions: every
+        delta streams what the converter-only path streams."""
+        chunks = [f"<|tool_call>call:f{{{head}", *deltas, ",n:1,", "}<tool_call|>"]
+
+        def streamed(extender: bool) -> list[str]:
+            parser = self._parser(tool_call_tokenizer, [], extender)
+            last = len(chunks) - 1
+            return [
+                _stream_args(parser, request_obj, [chunk], finished=i == last)
+                for i, chunk in enumerate(chunks)
+            ]
+
+        assert streamed(extender=True) == streamed(extender=False)
 
     def test_extender_holds_back_what_the_converter_hides(self):
         extend = _gemma4_arg_value_extender(f"a:{_D}hello")
