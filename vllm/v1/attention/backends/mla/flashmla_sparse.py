@@ -53,6 +53,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
+    get_sparse_decode_padded_heads,
 )
 from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
@@ -83,14 +84,10 @@ FP8_MIXED_BATCH_CHUNK_TOKENS = 8192
 
 
 def fp8_mixed_batch_chunk_tokens(num_heads: int) -> int:
-    """Tokens per mixed-batch kernel call. FP8_MIXED_BATCH_CHUNK_TOKENS is
-    for 64 padded heads; ShardQ calls attend every head (up to 128 padded), so
-    they take proportionally fewer tokens at the same transient memory."""
-    padded_heads = FlashMLASparseImpl._compute_fp8_decode_padded_heads(num_heads)
-    return max(1, FP8_MIXED_BATCH_CHUNK_TOKENS * 64 // padded_heads)
+    """Limit mixed-batch calls to half the usual token count at 128 heads."""
+    return max(1, FP8_MIXED_BATCH_CHUNK_TOKENS // (2 if num_heads > 64 else 1))
 
 
-# The fp8 sparse decode kernel runs 64 or 128 query heads.
 FP8_SPARSE_DECODE_MAX_HEADS = 128
 
 
@@ -503,9 +500,8 @@ class FlashMLASparseMetadataBuilder(
                     "prefill/decode path returns the LSE for decode tokens "
                     "only, while the DCP merge needs it for every token"
                 )
-            # The fp8 kernel runs on the DCP-gathered query heads: it pads them
-            # to 64 or 128 at run time and FlashMLA builds its scheduler
-            # metadata on the first call, so only its head limit applies.
+            # The kernel sees the gathered query, so its head limit applies
+            # after DCP all-gather.
             if self.use_pcp:
                 gathered_num_heads = (
                     self.num_heads * parallel_config.tensor_parallel_size
@@ -803,11 +799,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     supports_dcp: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
-    @staticmethod
-    def _compute_fp8_decode_padded_heads(num_heads: int) -> int:
-        # FP8 decode kernel only supports h_q = 64 or 128
-        # Compute padded head count for decode
-        return 64 if num_heads <= 64 else 128
+    _compute_fp8_decode_padded_heads = staticmethod(get_sparse_decode_padded_heads)
 
     def __init__(
         self,
@@ -1518,7 +1510,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         actual_num_heads = q.size(2)
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
 
-        # Pad query if needed (kernel only supports h_q = 64 or 128)
         if actual_num_heads < padded_num_heads:
             logger.warning_once(
                 f"Padding num_heads from {actual_num_heads} to "
