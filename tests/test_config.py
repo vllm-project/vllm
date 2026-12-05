@@ -4243,6 +4243,34 @@ def test_get_and_verify_max_len_with_nope_layers(
 
 
 @pytest.mark.parametrize(
+    ("max_model_len", "expected_max_len"),
+    [(None, 2048), (-1, 2048), (4096, 4096)],
+)
+def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_len):
+    """-1 (auto) resolves like None when the config has no length key."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config.model import _get_and_verify_max_len
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    hf_config = PreTrainedConfig()
+    model_arch_config = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    actual_max_len = _get_and_verify_max_len(
+        hf_config=hf_config,
+        model_arch_config=model_arch_config,
+        tokenizer_config=None,
+        max_model_len=max_model_len,
+        disable_sliding_window=False,
+        sliding_window=None,
+    )
+
+    assert actual_max_len == expected_max_len
+
+
+@pytest.mark.parametrize(
     ("rope_type", "factor", "expected_max_len"),
     [
         # 32768 already scaled from 8192 by 4
