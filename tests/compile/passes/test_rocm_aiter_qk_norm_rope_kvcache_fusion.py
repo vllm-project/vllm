@@ -961,6 +961,12 @@ def test_qk_norm_rope_kvcache_fusion_gemma4_v_norm(
     monkeypatch: pytest.MonkeyPatch,
 ):
     num_heads, num_kv_heads, head_size = layer_shape
+    expect_fusion = (
+        use_shuffle_kv_layout != "1"
+        or rocm_aiter_ops.qk_norm_rope_shuffle_layout_supported(
+            head_size, kv_cache_dtype
+        )
+    )
     _run_qk_norm_rope_kvcache_fusion_test(
         attn_backend=attn_backend,
         enable_aiter_triton_rope=False,
@@ -980,6 +986,7 @@ def test_qk_norm_rope_kvcache_fusion_gemma4_v_norm(
         monkeypatch=monkeypatch,
         has_v_norm=True,
         extra_layer_shape=other_layer_shape,
+        expect_fusion=expect_fusion,
     )
 
 
