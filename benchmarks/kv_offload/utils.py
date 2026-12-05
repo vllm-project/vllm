@@ -191,6 +191,7 @@ class VLLMServer:
     def __init__(
         self,
         model: str,
+        block_size: int,
         tensor_parallel_size: int,
         kv_cache_bytes: int,
         config_path: Path | None,
@@ -199,6 +200,7 @@ class VLLMServer:
         shm_engine_id: str | None = None,
     ) -> None:
         self.model = model
+        self.block_size = block_size
         self.tensor_parallel_size = tensor_parallel_size
         self.kv_cache_bytes = kv_cache_bytes
         self.config_path = config_path
@@ -230,6 +232,8 @@ class VLLMServer:
             str(self.tensor_parallel_size),
             "--kv-cache-memory-bytes",
             str(self.kv_cache_bytes),
+            "--block-size",
+            str(self.block_size),
         ]
         if self.config_path is not None:
             cmd += ["--kv-transfer-config", self.config_path.read_text()]

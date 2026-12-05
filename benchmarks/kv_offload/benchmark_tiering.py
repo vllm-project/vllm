@@ -401,6 +401,7 @@ class BenchmarkRun:
         print("  [3/5] Starting vLLM server...")
         with VLLMServer(
             MODEL,
+            BLOCK_SIZE,
             TP_SIZE,
             self.spec.gpu.get_num_bytes() // TP_SIZE,
             config_path,
