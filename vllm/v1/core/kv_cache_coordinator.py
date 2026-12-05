@@ -151,6 +151,11 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        self._boundary_tracking_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if manager.tracks_reachable_boundaries
+        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -240,6 +245,20 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                 )
         return num_blocks_to_allocate
+
+    def set_reachable_boundaries(self, request: Request) -> None:
+        """Tell managers which positions `cache_blocks` can keep for `request`."""
+        if not self._boundary_tracking_managers:
+            return
+        boundaries = (
+            *replay_boundaries(
+                request.num_prompt_tokens,
+                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+            ),
+            request.shared_prefix_boundary,
+        )
+        for manager in self._boundary_tracking_managers:
+            manager.set_reachable_boundaries(request.request_id, boundaries)
 
     def allocate_new_computed_blocks(
         self,
