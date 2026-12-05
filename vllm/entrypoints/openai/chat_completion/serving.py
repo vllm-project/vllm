@@ -23,7 +23,7 @@ from vllm.entrypoints.generate.base.serving import (
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     chat_top_logprobs_limit,
-    clamp_prompt_logprobs,
+    clamp_prompt_logprobs_async,
     format_token_id_placeholder,
 )
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
@@ -1146,6 +1146,7 @@ class OpenAIServingChat(GenerateBaseServing):
         # ``final_res.prompt`` is the rendered chat-templated prompt text
         prompt_text = final_res.prompt if request.return_prompt_text else None
 
+        prompt_logprobs = await clamp_prompt_logprobs_async(final_res.prompt_logprobs)
         response = ChatCompletionResponse(
             id=request_id,
             created=created_time,
@@ -1153,7 +1154,9 @@ class OpenAIServingChat(GenerateBaseServing):
             choices=choices,
             usage=usage,
             system_fingerprint=self.system_fingerprint,
-            prompt_logprobs=clamp_prompt_logprobs(final_res.prompt_logprobs),
+            prompt_logprobs=(
+                None if isinstance(prompt_logprobs, list) else prompt_logprobs
+            ),
             prompt_token_ids=(
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
@@ -1162,6 +1165,8 @@ class OpenAIServingChat(GenerateBaseServing):
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
         )
+        if isinstance(prompt_logprobs, list):
+            response.prompt_logprobs = prompt_logprobs
 
         # Log complete response if output logging is enabled
         if self.enable_log_outputs and self.request_logger:

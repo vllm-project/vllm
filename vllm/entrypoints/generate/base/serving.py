@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
+import itertools
 import json
 from collections.abc import Awaitable
 from http import HTTPStatus
@@ -382,6 +384,9 @@ def completion_top_logprobs_limit(
     return max(logprobs + 1, 0)
 
 
+_CLAMP_PROMPT_LOGPROBS_CHUNK_ENTRIES = 2_048
+
+
 def clamp_prompt_logprobs(
     prompt_logprobs: PromptLogprobs | None,
 ) -> PromptLogprobs | None:
@@ -394,4 +399,48 @@ def clamp_prompt_logprobs(
         for logprob_values in logprob_dict.values():
             if logprob_values.logprob == float("-inf"):
                 logprob_values.logprob = -9999.0
+    return prompt_logprobs
+
+
+async def clamp_prompt_logprobs_async(
+    prompt_logprobs: PromptLogprobs | None,
+    chunk_entries: int = _CLAMP_PROMPT_LOGPROBS_CHUNK_ENTRIES,
+) -> PromptLogprobs | None:
+    """Clamp `-inf` prompt logprobs to `-9999.0`, yielding every
+    `chunk_entries` entries (including within wide rows)."""
+    if prompt_logprobs is None:
+        return prompt_logprobs
+
+    chunk_entries = max(1, chunk_entries)
+    neg_inf = float("-inf")
+    budget = chunk_entries
+    for logprob_dict in prompt_logprobs:
+        if not logprob_dict:
+            if budget <= 0:
+                await asyncio.sleep(0)
+                budget = chunk_entries
+            budget -= 1
+            continue
+        n_vals = len(logprob_dict)
+        if n_vals <= chunk_entries:
+            if n_vals > budget:
+                await asyncio.sleep(0)
+                budget = chunk_entries
+            for lp in logprob_dict.values():
+                if lp.logprob == neg_inf:
+                    lp.logprob = -9999.0
+            budget -= n_vals
+        else:
+            it = iter(logprob_dict.values())
+            remaining = n_vals
+            while remaining > 0:
+                if budget <= 0:
+                    await asyncio.sleep(0)
+                    budget = chunk_entries
+                take = min(budget, remaining)
+                for lp in itertools.islice(it, take):
+                    if lp.logprob == neg_inf:
+                        lp.logprob = -9999.0
+                budget -= take
+                remaining -= take
     return prompt_logprobs
