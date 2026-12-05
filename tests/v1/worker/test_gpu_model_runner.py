@@ -14,10 +14,7 @@ from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.model_loader.base_loader import (
-    BaseModelLoader,
-    bind_model_loader,
-)
+from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -564,7 +561,6 @@ def test_reload_weights_uses_fresh_generic_loader(monkeypatch):
     expert filters) that must not leak into a reload."""
     load_config = LoadConfig(load_format="auto")
     model = nn.Module()
-    bind_model_loader(model, DefaultModelLoader(load_config))
     fresh = Mock()
     monkeypatch.setattr(reload_inplace_module, "get_model_loader", lambda _: fresh)
 
@@ -574,6 +570,7 @@ def test_reload_weights_uses_fresh_generic_loader(monkeypatch):
         weights_iterator=None,
         weights_path=None,
         is_checkpoint_format=True,
+        model_loader=DefaultModelLoader(load_config),
     )
 
     fresh.reload_model.assert_called_once()

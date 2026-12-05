@@ -23,7 +23,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader import BaseModelLoader, get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
@@ -131,6 +131,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         self.device = device
         self.model: torch.nn.Module
+        self.model_loader: BaseModelLoader | None = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -238,15 +239,20 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.load_config.load_format = "dummy"
 
         with DeviceMemoryProfiler() as m:
-            model_loader = get_model_loader(self.vllm_config.load_config)
-            logger.info_once("Loading model from scratch...")
+            if model is None:
+                model_loader = get_model_loader(self.vllm_config.load_config)
+                self.model_loader = model_loader
+                logger.info_once("Loading model from scratch...")
 
-            # Capture warmup providers selected while constructing the model.
-            with self.jit_warmup_registry.activate():
-                self.model = model or model_loader.load_model(
-                    vllm_config=self.vllm_config,
-                    model_config=self.vllm_config.model_config,
-                )
+                # Capture warmup providers selected while constructing the model.
+                with self.jit_warmup_registry.activate():
+                    self.model = model_loader.load_model(
+                        vllm_config=self.vllm_config,
+                        model_config=self.vllm_config.model_config,
+                    )
+            else:
+                self.model_loader = None
+                self.model = model
             log_layer_backends(self.model, self.vllm_config.model_config)
             if self.lora_config:
                 self.model = self.load_lora_model(
@@ -350,7 +356,12 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         vllm_config = self.vllm_config
         model = self.get_model()
         reload_weights(
-            vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
+            vllm_config,
+            model,
+            weights_iterator,
+            weights_path,
+            is_checkpoint_format,
+            model_loader=getattr(self, "model_loader", None),
         )
         self.reset_encoder_cache()
         self.reset_mm_cache()
@@ -1338,6 +1349,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             del self.model_state
         # Detach the layer-level KV/state cache tensors before dropping the
         # model; the model object can outlive this runner.
+        self.model_loader = None
         if hasattr(self, "model"):
             clear_layer_kv_caches(self.model.modules())
             del self.model

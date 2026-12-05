@@ -33,7 +33,6 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
 
     from torch import nn
 
-    from vllm.model_executor.model_loader.base_loader import bind_model_loader
     from vllm.v1.worker.gpu_worker import Worker
 
     calls: list[tuple[str, object]] = []
@@ -48,14 +47,13 @@ def test_worker_drives_communicator_suspension(monkeypatch, enable_nccl_comm_sus
     worker = object.__new__(Worker)
     worker._sleep_mode_backend = Backend()
     model = nn.Module()
-    bind_model_loader(
-        model,
-        SimpleNamespace(
-            on_sleep=lambda level: calls.append(("loader.on_sleep", level)),
-            on_wake_up=lambda tags: calls.append(("loader.on_wake_up", tuple(tags))),
-        ),
+    loader = SimpleNamespace(
+        on_sleep=lambda level: calls.append(("loader.on_sleep", level)),
+        on_wake_up=lambda tags: calls.append(("loader.on_wake_up", tuple(tags))),
     )
-    worker.model_runner = SimpleNamespace(extensible_kv_cache=None, model=model)
+    worker.model_runner = SimpleNamespace(
+        extensible_kv_cache=None, model=model, model_loader=loader
+    )
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(enable_nccl_comm_suspend=enable_nccl_comm_suspend)
     )

@@ -10,10 +10,7 @@ from vllm.config import VllmConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model_loader, get_model_loader_cls
-from vllm.model_executor.model_loader.base_loader import (
-    BaseModelLoader,
-    get_bound_model_loader,
-)
+from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed
 
@@ -46,6 +43,7 @@ def reload_weights(
     weights_iterator: Iterable[tuple[str, torch.Tensor]] | None,
     weights_path: str | None,
     is_checkpoint_format: bool,
+    model_loader: BaseModelLoader | None = None,
 ) -> None:
     """Reload a model's weights in place from a weights iterator, or else
     through the model loader's `reload_model`.
@@ -63,6 +61,8 @@ def reload_weights(
             provided. Use path of original model if neither is provided.
         is_checkpoint_format: set to False if weights have already been
             processed into kernel format (repacking, renaming, etc.)
+        model_loader: the loader instance that originally loaded `model`, if
+            available. Reused when it overrides `reload_model`.
 
     """
     for module in model.modules():
@@ -92,23 +92,27 @@ def reload_weights(
         model_config.model_weights = ""
         model_config.revision = None
 
-    model_loader = _get_reload_loader(model, vllm_config.load_config)
-    model_loader.reload_model(
+    resolved_loader = _get_reload_loader(
+        vllm_config.load_config, model_loader=model_loader
+    )
+    resolved_loader.reload_model(
         vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
     )
 
 
-def _get_reload_loader(model: nn.Module, load_config: LoadConfig) -> BaseModelLoader:
-    """Reuse the loader that loaded `model` if it overrides `reload_model`, so
+def _get_reload_loader(
+    load_config: LoadConfig,
+    model_loader: BaseModelLoader | None = None,
+) -> BaseModelLoader:
+    """Reuse the loader that loaded the model if it overrides `reload_model`, so
     state it keeps across sleep/wake sees the reload. Other loaders are created
     fresh, so per-load state (e.g. EP expert filters) cannot go stale."""
-    loader = get_bound_model_loader(model)
     if (
-        loader is not None
-        and type(loader) is get_model_loader_cls(load_config)
-        and type(loader).reload_model is not BaseModelLoader.reload_model
+        model_loader is not None
+        and type(model_loader) is get_model_loader_cls(load_config)
+        and type(model_loader).reload_model is not BaseModelLoader.reload_model
     ):
-        return loader
+        return model_loader
     return get_model_loader(load_config)
 
 
