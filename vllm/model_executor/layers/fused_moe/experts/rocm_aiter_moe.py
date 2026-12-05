@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static32,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 if TYPE_CHECKING:
@@ -350,11 +351,17 @@ def mxfp4_w4a16_extra_kwargs(
             "bias1": quant_config.w1_bias,
             "bias2": quant_config.w2_bias,
         }
-    return {
+    kwargs = {
         "gate_mode_override": GateMode.INTERLEAVE.value,
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
+    if quant_config.deferred_activation_key == kMxfp8Dynamic:
+        # Must match what a MoRI MXFP8 dispatch hands over.
+        from aiter import dtypes
+
+        kwargs["q_dtype_a"] = dtypes.fp8
+    return kwargs
 
 
 def rocm_aiter_fused_experts(
@@ -647,6 +654,21 @@ class AiterUnquantizedExperts(AiterExperts):
     """Unquantized (bf16/fp16) weights and activations."""
 
     _AITER_QUANT_TYPE = AiterQuantType.NO
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        # Only AITER's bf16 a16wmix path applies the clamp; CK has no
+        # clamped epilogue for unquantized fp16.
+        if (
+            moe_config.swiglu_limit is not None
+            and moe_config.in_dtype != torch.bfloat16
+        ):
+            return False, "kernel supports the SwiGLU clamp only with bf16"
+        return AiterExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_quant_scheme(

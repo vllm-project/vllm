@@ -17,6 +17,7 @@ steps:
     - vllm/models/hy_v4/nvidia/dfly.py
     - vllm/models/hy_v4/nvidia/dfly_speculator.py
     - vllm/models/hy_v4/common/
+    - vllm/models/hy_v4_flash/
     - vllm/models/qwen4_exp/
     - vllm/platforms/
     - vllm/sampling_params.py
