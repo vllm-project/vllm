@@ -101,7 +101,17 @@ LAGUNA_DFLASH_NVFP4 = DFlashCorrectnessConfig(
 )
 
 
-def test_dflash_reference_acceptance_lengths(vllm_runner):
+QWEN3_DFLASH_EXPECTED_ACCEPTANCE_LENGTHS = {
+    # Table 1 in https://arxiv.org/pdf/2602.06036.
+    "mt-bench": 4.24,
+    "humaneval": 6.50,
+    "gsm8k": 6.54 * 0.975,
+}
+
+
+# One case per dataset, so CI can run the datasets in different shards.
+@pytest.mark.parametrize("dataset", list(QWEN3_DFLASH_EXPECTED_ACCEPTANCE_LENGTHS))
+def test_dflash_reference_acceptance_lengths(dataset: str, vllm_runner):
     run_acceptance_length_eval(
         vllm_runner,
         spec_config={
@@ -117,11 +127,8 @@ def test_dflash_reference_acceptance_lengths(vllm_runner):
             "enforce_eager": False,
             "disable_log_stats": False,
         },
-        # Table 1 in https://arxiv.org/pdf/2602.06036.
         expected_acceptance_lengths={
-            "mt-bench": 4.24,
-            "humaneval": 6.50,
-            "gsm8k": 6.54 * 0.975,
+            dataset: QWEN3_DFLASH_EXPECTED_ACCEPTANCE_LENGTHS[dataset],
         },
         chat_template_kwargs={"enable_thinking": False},
     )
