@@ -83,6 +83,12 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # node disappeared after registration). Keyed by D request_id.
         self._push_registration_deadlines: dict[ReqId, float] = {}
 
+        # D-side: request IDs whose remote-prefill handoff was bypassed on
+        # allocation (`num_external_tokens <= 0`). Tracked privately on the
+        # scheduler instead of mutating shared `request.kv_transfer_params`
+        # so sibling connectors in a `MultiConnector` are unaffected.
+        self._bypassed_remote_prefill_reqs: set[ReqId] = set()
+
         # P-side: block IDs for finished requests, kept for the lease and
         # used to drive ``has_pending_push_work``.
         self._finished_request_blocks: dict[ReqId, BlockIds] = {}
@@ -116,7 +122,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             params,
         )
 
-        if params is not None and params.get("do_remote_prefill"):
+        if (
+            params is not None
+            and params.get("do_remote_prefill")
+            and request.request_id not in self._bypassed_remote_prefill_reqs
+        ):
             actual = self._get_remote_prefill_token_count(request)
             count = actual - num_computed_tokens
             if count > 0:
@@ -151,14 +161,22 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_save[request.request_id] = request
             return
 
-        # D side: only act on the first call (``do_remote_prefill`` is
-        # unset on re-entry by the marker below).
-        if not params.get("do_remote_prefill"):
+        # D side: only act on the first call (`do_remote_prefill` is
+        # unset on registration, or tracked in `_bypassed_remote_prefill_reqs`
+        # when allocation required zero external tokens).
+        if (
+            not params.get("do_remote_prefill")
+            or request.request_id in self._bypassed_remote_prefill_reqs
+        ):
             return
 
         if num_external_tokens <= 0:
-            # Nothing to receive: full prefix-cache hit on D, no
-            # registration to stage.
+            # D needs no remote KV from this connector (full local prefix-cache
+            # hit, or another child connector was chosen by `MultiConnector`).
+            # Stop renewing P's lease and mark the handoff bypassed locally
+            # without mutating shared `params`.
+            self._stop_heartbeat(request.request_id)
+            self._bypassed_remote_prefill_reqs.add(request.request_id)
             return
 
         # First-pass D path: stash registration data the worker will
@@ -225,11 +243,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         is_p_node = bool(params.get("do_remote_decode"))
 
         self._stop_heartbeat(request.request_id)
-        # Drop any pending registration deadline; the request either
-        # completed or was cancelled.
+        # Drop any pending registration deadline or bypass marker; the request
+        # either completed or was cancelled.
         self._push_registration_deadlines.pop(request.request_id, None)
+        was_bypassed = request.request_id in self._bypassed_remote_prefill_reqs
+        self._bypassed_remote_prefill_reqs.discard(request.request_id)
 
-        if params.get("do_remote_prefill"):
+        if params.get("do_remote_prefill") and not was_bypassed:
             # ``do_remote_prefill`` is still set, which means
             # ``update_state_after_alloc`` never ran (it would have
             # flipped this flag to False). The request was aborted
