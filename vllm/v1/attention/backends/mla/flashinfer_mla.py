@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import flashinfer.mla
 import torch
 from flashinfer.autotuner import AutoTuner
 from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
+
+# Launch-only trtllm-gen decode, absent from older FlashInfer releases.
+_prepare_trtllm_gen_mla_decode = getattr(
+    flashinfer.mla, "prepare_trtllm_batch_decode_with_kv_cache_mla", None
+)
 
 
 def _trtllm_gen_mla_decode_supports_num_heads(num_heads: int) -> bool:
@@ -314,6 +320,7 @@ class FlashInferMLAImpl(MLACommonImpl[FlashInferMLAMetadata]):
             _sched.max_num_batched_tokens or _sched.max_num_seqs
         )
         self._mla_counter_bytes: int | None = None
+        self._prepared_decode: Any = None
 
     def forward_mqa(
         self,
@@ -439,16 +446,41 @@ class FlashInferMLAImpl(MLACommonImpl[FlashInferMLAMetadata]):
                     runtime_num_heads,
                     get_device_sm_count(q.device),
                 )
-            extra_kwargs["multi_ctas_kv_counter_buffer"] = (
-                _get_multi_ctas_kv_counter_buffer(self._mla_counter_bytes, q.device)
+            counter_buffer = _get_multi_ctas_kv_counter_buffer(
+                self._mla_counter_bytes, q.device
             )
             # Auto selection costs more host time per call than the kernel. Skip
             # it in eager calls (e.g. mixed batches); graph capture and autotuning
             # keep it so they pick up the tuned kernel.
-            if not (
+            eager = not (
                 torch.cuda.is_current_stream_capturing()
                 or AutoTuner.get().is_tuning_mode
-            ):
+            )
+            # The prepared runner also skips the entry point's per-call checks.
+            if eager and _prepare_trtllm_gen_mla_decode and cum_seq_lens_q is None:
+                if self._prepared_decode is None:
+                    self._prepared_decode = _prepare_trtllm_gen_mla_decode(
+                        workspace_buffer,
+                        num_heads=runtime_num_heads,
+                        kv_lora_rank=self.kv_lora_rank,
+                        qk_rope_head_dim=self.qk_rope_head_dim,
+                        page_size=kv_c_and_k_pe_cache.shape[-2],
+                        max_batch_size=self._mla_counter_max_batch,
+                        dtype=q.dtype,
+                        bmm1_scale=self.bmm1_scale,
+                        bmm2_scale=self.bmm2_scale,
+                        multi_ctas_kv_counter_buffer=counter_buffer,
+                    )
+                o = self._prepared_decode(
+                    q,
+                    kv_c_and_k_pe_cache,
+                    block_table,
+                    seq_lens,
+                    attn_metadata.max_seq_len,
+                )
+                return o.view(-1, o.shape[-2], o.shape[-1]), None
+            extra_kwargs["multi_ctas_kv_counter_buffer"] = counter_buffer
+            if eager:
                 extra_kwargs["backend"] = "trtllm-gen"
         kernel_out = trtllm_batch_decode_with_kv_cache_mla(
             query=q,
