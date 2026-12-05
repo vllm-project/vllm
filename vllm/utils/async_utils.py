@@ -48,36 +48,43 @@ def make_async_with_semaphore(
     executor: Executor,
     *,
     max_concurrency: int | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> Callable[P, Awaitable[T]]:
     """Offload blocking work while bounding submitted, unfinished calls.
 
+    A supplied semaphore can coordinate calls wrapped by multiple functions.
     Cancellation skips work that has not started, including queued executor jobs.
     Running workers retain their slots until completion, even after cancellation.
     The function must be thread safe. By default, use the thread pool's size;
     other executor implementations require an explicit `max_concurrency`.
     """
-    if max_concurrency is None:
-        if not isinstance(executor, ThreadPoolExecutor):
-            raise ValueError("max_concurrency is required for this executor")
-        max_concurrency = executor._max_workers
-    if max_concurrency < 1:
-        raise ValueError("max_concurrency must be positive")
-    semaphore = asyncio.Semaphore(max_concurrency)
+    if semaphore is None:
+        if max_concurrency is None:
+            if not isinstance(executor, ThreadPoolExecutor):
+                raise ValueError("max_concurrency is required for this executor")
+            max_concurrency = executor._max_workers
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        semaphore = asyncio.Semaphore(max_concurrency)
+    elif max_concurrency is not None:
+        raise ValueError("Specify either semaphore or max_concurrency, not both")
+
+    shared_semaphore = semaphore
 
     def release(future: Future[T]) -> None:
-        semaphore.release()
+        shared_semaphore.release()
         # Observe errors even if the caller disconnected before completion.
         if not future.cancelled():
             future.exception()
 
     async def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        await semaphore.acquire()
+        await shared_semaphore.acquire()
         try:
             loop = asyncio.get_running_loop()
             worker = executor.submit(partial(func, *args, **kwargs))
             future = asyncio.wrap_future(worker, loop=loop)
         except BaseException:
-            semaphore.release()
+            shared_semaphore.release()
             raise
         future.add_done_callback(release)
         try:

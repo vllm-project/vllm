@@ -142,6 +142,7 @@ class OpenAIServingChat(GenerateBaseServing):
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
         enable_per_request_metrics: bool = False,
+        parse_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -152,11 +153,14 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         # Admit one parser job at a time so long responses do not fill the
-        # shared renderer pool or multiply Python parser GIL contention.
+        # shared renderer pool or multiply Python parser GIL contention. API
+        # handlers sharing a renderer also share this semaphore.
+        if parse_semaphore is None:
+            parse_semaphore = asyncio.Semaphore(1)
         self._parse_full_response_async = make_async_with_semaphore(
             self._parse_full_response,
             executor=self.renderer._executor,
-            max_concurrency=1,
+            semaphore=parse_semaphore,
         )
         self.response_role = response_role
         self.enable_log_outputs = enable_log_outputs
