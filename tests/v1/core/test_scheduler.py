@@ -427,6 +427,7 @@ def test_queued_workload_covers_every_waiting_queue(policy):
         request.status = status
         request.num_computed_tokens = num_computed_tokens
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
     scheduler.async_kv_waiting.add_request(parked)
     assert scheduler.kv_holding_waiting and len(scheduler.deferred_waiting) == 3
 
@@ -513,7 +514,7 @@ def test_add_requests():
     for i, request in enumerate(requests):
         scheduler.add_request(request)
         assert request.request_id in scheduler.requests
-        assert len(scheduler.waiting) == i + 1
+        assert len(scheduler.added_requests) == i + 1
 
 
 def _aux_output_connector(scheduler: Scheduler) -> InlineAuxOutputSchedulerConnector:
@@ -770,7 +771,7 @@ def test_finish_request():
     for i, request in enumerate(requests):
         scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         assert request.request_id not in scheduler.requests
-        assert len(scheduler.waiting) == 9 - i
+        assert len(scheduler.added_requests) == 9 - i
         scheduler.aux_output_connector.request_finished.assert_called_with(request)
 
 
@@ -1654,6 +1655,7 @@ def test_cache_aware_admission_keeps_blocked_and_started_requests_in_place():
     # the guard under test is for one whose state changed while queued.
     for request in (cold, blocked, started, warm, tail):
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
     blocked.status = RequestStatus.WAITING_FOR_REMOTE_KVS
     started.num_computed_tokens = 16
 
@@ -1719,6 +1721,7 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     requests = create_requests(num_requests=3, num_tokens=48, req_ids=["a", "b", "c"])
     for request in requests:
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
 
     # Probing is safe, reports no reusable prefix, and leaves arrival order.
     assert all(
@@ -3889,6 +3892,36 @@ def test_scheduler_stats_waiting_queues():
     assert stats.num_skipped_waiting_reqs == 2  # 2 blocked by constraints
 
 
+def test_requests_added_mid_step_are_not_waiting_until_scheduled():
+    """A request added during a step joins the waiting queues, and so the
+    waiting stats, once a schedule() call has seen it."""
+    scheduler = create_scheduler(max_num_seqs=2, enable_logging_iteration_details=True)
+    requests = create_requests(num_requests=5)
+    scheduler.add_request(requests[0])
+    output = scheduler.schedule()
+
+    # Added mid-step: one plain, one blocked on grammar, one aborted.
+    scheduler.add_request(requests[1])
+    requests[2].status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    scheduler.add_request(requests[2])
+    scheduler.add_request(requests[3])
+    scheduler.finish_requests(requests[3].request_id, RequestStatus.FINISHED_ABORTED)
+    _model_output(scheduler, output, [[1]])
+    stats = scheduler.make_stats()
+    assert (stats.num_waiting_reqs, stats.num_skipped_waiting_reqs) == (0, 0)
+    assert stats.queued_workload == QueuedWorkload()
+    # They are still unfinished requests, so the engine keeps stepping.
+    assert scheduler.get_request_counts() == (1, 2)
+
+    # requests[1] takes the last seat, so requests[4] waits on capacity.
+    scheduler.add_request(requests[4])
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[1], [1]])
+    stats = scheduler.make_stats()
+    assert (stats.num_running_reqs, stats.num_waiting_reqs) == (2, 1)
+    assert stats.num_skipped_waiting_reqs == 1
+
+
 def _assert_right_scheduler_output(
     output: SchedulerOutput,
     num_requests: int,
@@ -5454,6 +5487,7 @@ def test_priority_scheduling_heap_property():
     # Add all requests
     for request in requests:
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
 
     # Schedule one request at a time and verify priority order
     scheduled_priorities = []
@@ -7285,6 +7319,7 @@ def test_prepend_skipped_requests_order():
     requests = create_requests(num_requests=4)
     for request in requests:
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
 
     # 4 requests waiting, capture their order
     expected_waiting_reqs = list(scheduler.waiting)
@@ -7329,6 +7364,7 @@ def test_remote_kv_promotion_drains_before_grammar_prefix():
     req_remote.status = RequestStatus.WAITING_FOR_REMOTE_KVS
     for request in requests:
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
     assert list(scheduler.kv_holding_waiting) == [req_remote]
     scheduler.finished_recving_kv_req_ids.add(req_remote.request_id)
     scheduler._update_waiting_for_remote_kv = Mock()  # type: ignore[method-assign]

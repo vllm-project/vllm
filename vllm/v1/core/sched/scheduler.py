@@ -267,6 +267,9 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        # New requests that no schedule() call has seen. The next one moves
+        # them into the waiting queues.
+        self.added_requests: list[Request] = []
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -741,6 +744,7 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self._enqueue_added_requests()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -3025,6 +3029,11 @@ class Scheduler(SchedulerInterface):
         if self.queued_workload_tally is not None:
             self.queued_workload_tally.refresh(request)
 
+    def _enqueue_added_requests(self) -> None:
+        for request in self.added_requests:
+            self._enqueue_waiting_request(request)
+        self.added_requests.clear()
+
     def _enqueue_waiting_request(self, request: Request) -> None:
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
@@ -3299,7 +3308,8 @@ class Scheduler(SchedulerInterface):
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
         return len(self.running), (
-            len(self.waiting)
+            len(self.added_requests)
+            + len(self.waiting)
             + len(self.kv_holding_waiting)
             + len(self.async_kv_waiting)
         )
@@ -3332,7 +3342,7 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
-            self._enqueue_waiting_request(request)
+            self.added_requests.append(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
@@ -3421,6 +3431,9 @@ class Scheduler(SchedulerInterface):
             self.kv_holding_waiting.remove_requests(waiting_requests_to_remove)
             self.async_kv_waiting.remove_requests(waiting_requests_to_remove)
             self.deferred_waiting.difference_update(waiting_requests_to_remove)
+            self.added_requests = remove_all(
+                self.added_requests, set(waiting_requests_to_remove)
+            )
 
         # Second pass: set status and free requests
         for request in valid_requests:
@@ -3726,14 +3739,19 @@ class Scheduler(SchedulerInterface):
         ec_connector_stats_payload = (
             ec_connector_stats.data if ec_connector_stats else None
         )
-        num_running, num_waiting = self.get_request_counts()
+        # Only the waiting queues: schedule() hasn't seen self.added_requests.
+        num_waiting = (
+            len(self.waiting)
+            + len(self.kv_holding_waiting)
+            + len(self.async_kv_waiting)
+        )
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()
         return SchedulerStats(
-            num_running_reqs=num_running,
+            num_running_reqs=len(self.running),
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
