@@ -971,7 +971,7 @@ class ParserEngine(Parser):
             elif self._tool_slots:
                 if self._drop_ws_only_content_before_tools:
                     content_str = ""
-            elif not finished:
+            elif not finished and self._drop_ws_only_content_before_tools:
                 self._deferred_content = content_str
                 content_str = ""
 
