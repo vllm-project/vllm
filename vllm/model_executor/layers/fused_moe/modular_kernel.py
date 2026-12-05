@@ -934,6 +934,15 @@ class FusedMoEExpertsModular(FusedMoEExperts):
     def is_monolithic() -> bool:
         return False
 
+    def should_defer_input_quant(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> bool:
+        """Whether this batch should be quantized by the experts after prepare."""
+        return self.expects_unquantized_inputs
+
     def moe_problem_size(
         self,
         a1: torch.Tensor,
@@ -1391,6 +1400,9 @@ class FusedMoEKernelModularImpl:
         """The _prepare method is a wrapper around self.prepare_finalize.prepare
         that handles DBO and async.
         """
+        defer_input_quant = self.fused_experts.should_defer_input_quant(
+            hidden_states, topk_ids, expert_map
+        )
         if not self.prepare_finalize.supports_async():
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
@@ -1414,7 +1426,7 @@ class FusedMoEKernelModularImpl:
                 expert_map,
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
-                defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                defer_input_quant=defer_input_quant,
             )
         else:
             # Overlap shared expert compute with all2all dispatch.
@@ -1427,7 +1439,7 @@ class FusedMoEKernelModularImpl:
                 expert_map,
                 apply_router_weight_on_input,
                 self.fused_experts.quant_config,
-                defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                defer_input_quant=defer_input_quant,
             )
 
             # TODO(lucas): refactor this in the alternative schedules followup

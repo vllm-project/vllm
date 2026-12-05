@@ -758,6 +758,81 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
     torch.testing.assert_close(layer.w2_weight_scale, expected[3], rtol=0, atol=0)
 
 
+def test_sm120_tiny_scatter_layout():
+    from vllm.model_executor.layers.fused_moe.sm120_quant_scatter import (
+        is_tiny_scatter_layout,
+    )
+
+    assert is_tiny_scatter_layout(16, 96, 96 * 128, 128)
+    assert not is_tiny_scatter_layout(17, 102, 102 * 128, 128)
+    assert not is_tiny_scatter_layout(16, 96, 96 * 64, 64)
+    assert not is_tiny_scatter_layout(16, 96, 95 * 128, 128)
+    assert not is_tiny_scatter_layout(0, 0, 0, 128)
+
+
+@pytest.mark.parametrize("m", [1, 2, 8, 16])
+@pytest.mark.parametrize("k,experts", [(4096, 256), (5120, 384), (7168, 384)])
+def test_sm120_fp4_quantize_scatter_replay(m, k, experts):
+    from vllm.model_executor.layers.fused_moe.sm120_quant_scatter import (
+        quantize_and_scatter,
+    )
+    from vllm.platforms import current_platform
+    from vllm.utils.deep_gemm import (
+        is_deep_gemm_e8m0_used,
+        transform_sf_into_required_layout,
+    )
+
+    if not (
+        current_platform.is_device_capability_family(120) and is_deep_gemm_e8m0_used()
+    ):
+        pytest.skip("Requires SM120 packed UE8M0 DeepGEMM experts")
+
+    gen = torch.Generator().manual_seed(123 + m)
+    x = torch.randn((m, k), generator=gen, dtype=torch.float32).to(
+        "cuda", torch.bfloat16
+    )
+    x[:, :128] = 0
+    x[:, 128:256] = 1.75
+    x[:, 256:384] = 1.765625
+    initial = (
+        torch.arange(m, device="cuda")[:, None]
+        + torch.tensor([0, 2, 3, 255, experts - 128, experts - 1], device="cuda")
+    ) % experts
+    initial = initial.to(torch.int32)
+    second = torch.roll(initial + 7, 1, dims=0) % experts
+    second[::2, 2:5] = -1
+    empty = torch.full_like(initial, -1)
+    ids = initial.clone()
+
+    def operation():
+        q, s = per_token_group_quant_fp8(x, 128, use_ue8m0=True)
+        ref, ref_scales, ref_layout, ref_inv, align = deepgemm_moe_permute(
+            q, s, ids, experts, expert_map=None, expert_tokens_meta=None, block_size=128
+        )
+        ref_scales = transform_sf_into_required_layout(
+            ref_scales, ref.size(0), k, (1, 128)
+        )
+        dest = torch.empty_like(ref)
+        scales, layout, inv = quantize_and_scatter(x, ids, dest, experts, align)
+        return (ref, ref_scales, ref_layout, ref_inv), (dest, scales, layout, inv)
+
+    operation()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        old, new = operation()
+    assert new[1].dtype == old[1].dtype and new[1].stride() == old[1].stride()
+    for routing in (initial, second, empty, initial):
+        ids.copy_(routing)
+        graph.replay()
+        valid = routing >= 0
+        oi, ni = old[3][valid].long(), new[3][valid].long()
+        assert torch.equal(old[2], new[2])
+        assert torch.equal(new[2][ni], routing[valid]) and len(ni.unique()) == len(ni)
+        assert torch.equal(old[0].view(torch.uint8)[oi], new[0].view(torch.uint8)[ni])
+        assert torch.equal(old[1][oi], new[1][ni])
+
+
 # ---------------------------------------------------------------------------
 # FP4 padded-decode tests (DeepEP v2 decode/cudagraph path)
 # ---------------------------------------------------------------------------
