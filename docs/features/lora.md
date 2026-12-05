@@ -544,6 +544,10 @@ weights whose rank exceeds the configured expert slot rank.
 vllm serve model --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4
 ```
 
+### Configuring `max_loras`
+
+`--max-loras` is the number of different adapters that can run in one batch. When requests need more adapters than that, the extra ones wait for a slot. While one waits, the adapter that has held its slot the longest admits no new requests, so that its slot frees once its running requests finish. The wait therefore lasts at most as long as the longest of those requests. Set `--max-loras` to the number of adapters you expect to be in use at the same time to avoid the wait.
+
 ### Restricting LoRA to Specific Modules
 
 The `--lora-target-modules` parameter allows you to restrict which model modules have LoRA applied at deployment time. This is useful for performance tuning when you only need LoRA on specific layers:
