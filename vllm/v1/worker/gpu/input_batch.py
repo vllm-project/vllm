@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
@@ -143,6 +144,8 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        for_capture: bool = False,
+        cg_mode: "CUDAGraphMode | None" = None,
         uniform_token_count: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
@@ -208,6 +211,13 @@ class InputBatch:
         seq_lens_cpu_upper_bound = torch.from_numpy(
             np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
         )
+        # For FULL graphs, FA3 combine kernel tile scheduler is frozen at
+        # capture time. Scheduler choice depends on max_query_len; using the
+        # per-request average (ceil(num_tokens/num_reqs)) causes scheduler
+        # mismatch when replaying a single large request. Use num_tokens as
+        # the upper bound to ensure scheduler matches replay reality (#62626).
+        if for_capture and cg_mode == CUDAGraphMode.FULL:
+            seq_lens_cpu_upper_bound[:] = num_tokens
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
