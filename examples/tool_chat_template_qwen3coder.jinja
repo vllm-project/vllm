@@ -36,7 +36,7 @@
             {%- set tool = tool.function %}
         {%- endif %}
         {{- "\n<function>\n<name>" ~ tool.name ~ "</name>" }}
-        {%- if tool.description is defined %}
+        {%- if tool.description is string %}
             {{- '\n<description>' ~ (tool.description | trim) ~ '</description>' }}
         {%- endif %}
         {{- '\n<parameters>' }}
