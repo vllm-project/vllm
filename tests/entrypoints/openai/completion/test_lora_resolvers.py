@@ -7,6 +7,7 @@ from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from huggingface_hub.errors import OfflineModeIsEnabled
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
@@ -16,6 +17,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
+from vllm.plugins.lora_resolvers import hf_hub_resolver
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -87,8 +89,6 @@ class MockLoRAResolver(LoRAResolver):
                 lora_int_id=2,
                 lora_path="/fake/path/invalid-lora",
             )
-        elif lora_name == "raising-lora":
-            raise KeyError("peft_type")
         return None
 
 
@@ -243,12 +243,19 @@ async def test_serving_completion_resolver_add_lora_fails(
 
 @pytest.mark.asyncio
 async def test_serving_completion_resolver_raises(mock_serving_setup, monkeypatch):
-    """A resolver that raises must not fail the request or stop the loop."""
+    """A Hub error inside HfHubResolver must not fail the request with a 500
+    or stop the remaining resolvers from running."""
     monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "true")
 
     mock_engine, serving_completion = mock_serving_setup
 
-    raising_model = "raising-lora"
+    raising_model = "org/lora-repo"
+    hf_api = MagicMock()
+    hf_api.list_repo_files.side_effect = OfflineModeIsEnabled("offline mode")
+    monkeypatch.setattr(hf_hub_resolver, "hf_api", lambda: hf_api)
+    serving_completion.models.lora_resolvers.insert(
+        0, hf_hub_resolver.HfHubResolver([raising_model])
+    )
     req = CompletionRequest(
         model=raising_model,
         prompt="what is 1+1?",
