@@ -1041,6 +1041,18 @@ class RoutedExperts(PluggableLayer):
 
         for expert_name, loaded_weight in weights:
             # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
+            if expert_name == "e_score_correction_bias":
+                bias = self.e_score_correction_bias
+                if bias is None:
+                    raise ValueError(f"{self.layer_name} has no router bias")
+                if bias.shape != loaded_weight.shape:
+                    raise ValueError(
+                        f"Router bias shape {loaded_weight.shape} does not match "
+                        f"{bias.shape} for {self.layer_name}"
+                    )
+                copy_weight_(bias, loaded_weight)
+                yield expert_name
+                continue
             qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
