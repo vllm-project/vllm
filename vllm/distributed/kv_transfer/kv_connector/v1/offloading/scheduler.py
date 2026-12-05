@@ -1012,11 +1012,6 @@ class OffloadingConnectorScheduler:
             )
             return None, False
 
-        if request.resumable and self.num_hash_lookahead_tokens:
-            # Core may have recomputed block hashes after preemption.
-            for group_state in req_status.group_states:
-                group_state.offload_keys.clear()
-        req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
@@ -1391,7 +1386,6 @@ class OffloadingConnectorScheduler:
 
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
             req_status = self._req_status[req_id]
-            req_status.update_offload_keys()
 
             if is_full_table:
                 for group_state in req_status.group_states:
@@ -1859,10 +1853,6 @@ class OffloadingConnectorScheduler:
             return False, None
 
         self._maybe_observe_lookup_async_delay(req_status)
-
-        # Update offload keys with final block hash so the store handlers can
-        # create store jobs for the last block(s) on the next schedule step.
-        req_status.update_offload_keys()
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.

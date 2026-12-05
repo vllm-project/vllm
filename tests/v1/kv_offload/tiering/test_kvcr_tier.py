@@ -441,11 +441,11 @@ def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     ctx = ReqContext(req_id="req")
-    head, middle, tail, future = map(OffloadKey, (b"h", b"m", b"t", b"f"))
-    for key, end_token in ((tail, 48), (head, 16), (middle, 32), (future, 64)):
-        ctx.set_offload_key_position(key, end_token)
+    hashes = [b"h", b"m", b"t", b"f"]
+    ctx.use_hash_positions(hashes, tokens_per_hash=16, strides={0: 1})
+    head, middle, tail = (make_offload_key(h, 0) for h in hashes[:3])
     other = ReqContext(req_id="other")
-    other.set_offload_key_position(head, 16)
+    other.use_hash_positions(hashes[:1], tokens_per_hash=16, strides={0: 1})
     tier.submit_store(_job(7, ctx, key=tail))
     tier.submit_load(_job(8, ctx, key=middle))
     tier.submit_store(_job(9, other, key=head))

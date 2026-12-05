@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -112,12 +112,18 @@ class ReqContext:
     # kv_transfer_params and kv_hints once (in on_new_request) and read the
     # result back on later calls for the same request.
     _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
-    # End-token position for each key in this request. The scheduler records
-    # these positions so managers can recover prefix order even when store
-    # calls arrive out of order (for example, SWA backfills).
+    # Explicit positions for partial chunks and keys from rewritable hashes.
     _offload_key_positions: dict[OffloadKey, int] = field(
         default_factory=dict, repr=False, init=False
     )
+
+    _request_hashes: Sequence[bytes] = field(default=(), repr=False, init=False)
+    _tokens_per_hash: int = field(default=0, repr=False, init=False)
+    _group_strides: dict[int, int] = field(default_factory=dict, repr=False, init=False)
+    _hash_indices: dict[bytes, int] = field(
+        default_factory=dict, repr=False, init=False
+    )
+    _indexed_hash_count: int = field(default=0, repr=False, init=False)
 
     @property
     def num_computed_tokens(self) -> int | None:
@@ -145,11 +151,61 @@ class ReqContext:
     def get_state(self, cls: type[_T]) -> _T | None:
         return self._state.get(cls)
 
+    def use_hash_positions(
+        self, hashes: Sequence[bytes], tokens_per_hash: int, strides: dict[int, int]
+    ) -> None:
+        self._request_hashes = hashes
+        self._tokens_per_hash = tokens_per_hash
+        self._group_strides = strides
+
     def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
         self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._offload_key_positions.get(key)
+        position = self._offload_key_positions.get(key)
+        if position is not None or not self._group_strides:
+            return position
+        stride = self._group_strides.get(get_offload_group_idx(key))
+        if stride is None:
+            return None
+        hashes = self._request_hashes
+        # A chained hash covers the entire prefix, even if a streaming update
+        # replaced the tail and grew the list before this lookup.
+        last = self._indexed_hash_count - 1
+        if last >= 0 and (
+            last >= len(hashes) or self._hash_indices.get(hashes[last]) != last
+        ):
+            self._hash_indices.clear()
+            self._indexed_hash_count = 0
+        block_hash = get_offload_block_hash(key)
+        idx = self._hash_indices.get(block_hash)
+        if idx is None and self._indexed_hash_count < len(hashes):
+            self._hash_indices.update(
+                (hashes[i], i) for i in range(self._indexed_hash_count, len(hashes))
+            )
+            self._indexed_hash_count = len(hashes)
+            idx = self._hash_indices.get(block_hash)
+        if idx is not None and (idx + 1) % stride == 0:
+            return (idx + 1) * self._tokens_per_hash
+        return None
+
+    def iter_offload_keys(
+        self, end_token: int | None
+    ) -> Iterator[tuple[OffloadKey, int]]:
+        """Yield request keys through the given prefix, including partial chunks."""
+        hashes = self._request_hashes
+        stop = len(hashes)
+        if end_token is not None and self._tokens_per_hash:
+            stop = min(stop, end_token // self._tokens_per_hash)
+        for group_idx, stride in self._group_strides.items():
+            suffix = group_idx.to_bytes(4, "big")
+            for idx in range(stride - 1, stop, stride):
+                key = OffloadKey(hashes[idx] + suffix)
+                if key not in self._offload_key_positions:
+                    yield key, (idx + 1) * self._tokens_per_hash
+        for key, position in self._offload_key_positions.items():
+            if end_token is None or position <= end_token:
+                yield key, position
 
 
 class LookupResult(Enum):
