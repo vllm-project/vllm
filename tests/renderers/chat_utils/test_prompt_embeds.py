@@ -904,3 +904,43 @@ def test_truncation_keeps_the_mixed_mask_aligned_with_the_prompt():
     assert result["prompt_is_token_ids"] == [False] * 3 + [True] * num_tail
     assert result["prompt_token_ids"] == token_ids[-keep:]
     assert torch.equal(result["prompt_embeds"], embeds[-keep:])
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_chat_prompt_embeds_are_trimmed_before_expansion(tokenizer, side):
+    mc = _make_mock_model_config()
+    mc.renderer_num_workers = 1
+    mc.supports_multimodal_inputs = False
+    mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
+    renderer = HfRenderer(
+        SimpleNamespace(
+            model_config=mc,
+            parallel_config=SimpleNamespace(_api_process_rank=0),
+        ),
+        tokenizer,
+    )
+    tensor = torch.arange(500 * _MOCK_HIDDEN_SIZE, dtype=_MOCK_DTYPE).reshape(
+        500, _MOCK_HIDDEN_SIZE
+    )
+    prompt = {
+        "prompt_token_ids": [1, 0, 2],
+        "_deferred_prompt_embeds": ([tensor], 0, None),
+    }
+    try:
+        renderer._expand_deferred_prompt_embeds(
+            prompt,
+            TokenizeParams(
+                max_total_tokens=100,
+                truncate_prompt_tokens=100,
+                truncation_side=side,
+            ),
+        )
+    finally:
+        renderer.shutdown()
+
+    assert len(prompt["prompt_token_ids"]) == 100
+    assert prompt["prompt_embeds"].shape == (100, _MOCK_HIDDEN_SIZE)
+    assert sum(not is_token for is_token in prompt["prompt_is_token_ids"]) == 99
+    expected = tensor[:99] if side == "right" else tensor[-99:]
+    mask = torch.tensor(prompt["prompt_is_token_ids"])
+    assert torch.equal(prompt["prompt_embeds"][~mask], expected)
