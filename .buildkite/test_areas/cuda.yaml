@@ -14,11 +14,13 @@ steps:
   - vllm/plugins/
   - vllm/utils/
   - tests/cuda
+  - tests/platforms/test_interface.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/cuda/test_cuda_context.py
     - pytest -v -s tests/cuda/test_platform_no_cuda_init.py
     - pytest -v -s tests/cuda/test_cuda_compatibility_path.py
+    - pytest -v -s tests/platforms/test_interface.py
   mirror:
     amd:
       automatic_shard: true
@@ -32,6 +34,7 @@ steps:
       source_file_dependencies:
       - vllm/
       - tests/cuda
+      - tests/platforms/test_interface.py
 
 - label: ":nvidia: (H200 MIG 18GB) CUDAGraph"
   device: h200_18gb
