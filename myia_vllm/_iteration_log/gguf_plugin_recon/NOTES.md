@@ -403,7 +403,33 @@ Deux points, tous deux dans `quantization/linear.py`, Python pur (extension comp
   pas `health=200` (leçon nightly `3d7020db`). Comparaison perf avec llama.cpp 138,8 tok/s et le
   tableau §7.5.
 
-⇒ **Statut du correctif Qwen4 : cause racine établie et localisée, plan de patch écrit, NON implémenté
-ni validé** (image absente + C: contraint). Prochaine action = fenêtre annoncée : pull image, patch
-8.3, boot GPU 2, complétion vérifiée, puis banc apparié.
+⇒ **Statut du correctif Qwen4 au 04/12 19:3xZ : cause racine établie et localisée, plan de patch écrit,
+NON implémenté ni validé** (image absente + C: contraint).
+
+### 8.5 Implémenté et testé au niveau stockage (2026-12-05 ~00:1xZ) — toujours pas validé au runtime
+
+Le plan 8.3 est écrit, poussé et couvert par un test. Deux commits sur
+`integration/pending-prs-20261204` du fork `jsboige/vllm-gguf-plugin` :
+
+- **`b237eb7` `fix(qwen4): reinterpret a dense shard inside the byte container`** — `_create_padded_weight_param`
+  ne suppose plus un dtype de conteneur unique : le chemin plat garde **un seul stockage d'octets** et
+  note dans `shard_dtype_map` les shards à réinterpréter ; `apply()` les revoit dans leur dtype réel
+  avant le noyau et le chemin rapide mono-appel est sauté quand un tel shard existe. Pour un conteneur
+  100 % uint8, la comptabilité en octets est identique à l'ancienne en éléments — c'est ce que vérifie
+  `test_dense_kernels.py` (4 passed / 49 skipped). Test neuf : un shard bf16 dans un conteneur
+  d'octets, aller-retour octet-exact.
+- **`bb4143b` `test(plugin): follow the config-source contract of EngineArgs.model`** — la branche était
+  **rouge** à cause de notre propre `4285a3f` (rupture 2, §7) : 6 assertions de `tests/test_plugin.py`
+  portaient encore l'ancien contrat. Réalignées sur le nouveau (poids dans `model_weights`/`served_model_name`,
+  `model` = source de config). `test_plugin.py` **25 passed**.
+
+Mesures : conteneur **CPU** `vllm/vllm-openai:nightly-647a76866b` (sans `--gpus`), `PYTHONPATH=/plugin`,
+`pip install gguf`. Commentaire mesuré posté sur l'amont `vllm-project/vllm-gguf-plugin#169`.
+
+**Ce qui n'est toujours pas établi** : la sortie du noyau pour le shard bf16 d'une couche mixte, et le
+remap `["q","k","v"]` (l.404) — les deux exigent un boot réel. `--kv-cache-dtype nvfp4` reste refusé
+par vLLM avant tout code GGUF (§8.2), donc le profil d'éval `eval-qwen4-35b-a3b.yml` est passé à
+`fp8` par défaut (PR #699, `nvfp4` toujours accessible par `KV_DTYPE_QWEN4`). Le prérequis de validation
+de 8.4 est inchangé : image `qwen4` à re-tirer (~15-20 Go) sur C: à 10,7 % — **fenêtre escaladée
+(registre Q89), pas d'office.**
 
