@@ -99,6 +99,8 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self._failed_read_block_ids_to_zero: set[int] = set()
         self._mamba_block_size = 16
         self._is_hma_required = False
+        self._write_recvs_in_flight: dict[str, moriio_connector._WriteRecv] = {}
+        self._write_recv_timer = moriio_connector._WriteRecvTimerScheduler(None)
         self.kv_cache_config = SimpleNamespace(
             kv_cache_groups=[None, None],
             select_transfer_block_ids=lambda block_ids: tuple(block_ids),
@@ -233,6 +235,7 @@ def _gate_vllm_config(
                 "notify_port": 6002,
             },
             kv_role="kv_consumer",
+            kv_load_failure_policy="fail",
         ),
         speculative_config=speculative_config,
         cache_config=SimpleNamespace(block_size=block_size),
