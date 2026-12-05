@@ -75,8 +75,8 @@ pub(super) struct Blocks {
     places: BTreeMap<Place, Ledger<Held>>,
     rests: Rests,
     next: u64,
-    /// Batches were lost since the cache was last empty: the blocks may lack some that the
-    /// cache holds and hold some that it dropped.
+    /// Batches were lost or a digest key collided since the cache was last cleared: the
+    /// ledger may lack blocks that the cache holds.
     incomplete: bool,
 }
 
@@ -86,7 +86,10 @@ impl Blocks {
     pub fn apply(&mut self, batch: &pb::KvEventBatch) {
         use pb::kv_cache_event::Event;
 
-        self.incomplete |= batch.sequence_number != self.next;
+        if batch.sequence_number != self.next {
+            self.places.clear();
+            self.incomplete = true;
+        }
         for event in &batch.events {
             match &event.event {
                 Some(Event::BlockStored(stored)) => self.store(stored),
@@ -154,10 +157,15 @@ impl Blocks {
         let per_block = stored.extra_keys.iter().any(|entry| !entry.keys.is_empty());
         let mut of_store: Option<Arc<pb::BlockStored>> = None;
         let mut parent = stored.parent_block_hash.as_ref().map(hash_key);
+        let mut collision = false;
         for (at, hash) in stored.block_hashes.iter().enumerate() {
             let key = hash_key(hash);
             match ledger.get_mut(key) {
-                Some(held) => held.copies += u32::from(COUNTS_COPIES),
+                Some(held) if held.block.hash == *hash => held.copies += u32::from(COUNTS_COPIES),
+                Some(_) => {
+                    collision = true;
+                    break;
+                }
                 None => {
                     let rest = match &of_store {
                         Some(rest) if !per_block => rest.clone(),
@@ -180,6 +188,7 @@ impl Blocks {
             }
             parent = Some(key);
         }
+        self.incomplete |= collision;
     }
 
     fn remove(&mut self, removed: &pb::BlockRemoved) {
@@ -190,15 +199,18 @@ impl Blocks {
         let Some(ledger) = self.places.get_mut(&place) else {
             return;
         };
+        let mut collision = false;
         for hash in &removed.block_hashes {
             let key = hash_key(hash);
             match ledger.get_mut(key) {
+                Some(held) if held.block.hash != *hash => collision = true,
                 Some(held) if held.copies > 1 => held.copies -= 1,
                 _ => {
                     ledger.remove(key);
                 }
             }
         }
+        self.incomplete |= collision;
     }
 }
 
@@ -598,5 +610,35 @@ mod tests {
             blocks.apply(&batch(0, [Event::BlockStored(store.clone())]));
             assert_eq!(snapshot(&blocks), per_block(&store));
         }
+    }
+
+    #[test]
+    fn a_digest_suffix_collision_marks_snapshot_incomplete() {
+        let digest = |hi: u8| pb::BlockHash {
+            value: Some(pb::block_hash::Value::Digest(vec![
+                hi, 0, 0, 0, 0, 0, 0, 0, 42,
+            ])),
+        };
+        let store = |hi: u8, token: u32| {
+            Event::BlockStored(pb::BlockStored {
+                block_hashes: vec![digest(hi)],
+                token_ids: vec![token],
+                block_size: 1,
+                medium: Some(DEVICE_MEDIUM.to_string()),
+                ..Default::default()
+            })
+        };
+
+        let mut blocks = Blocks::default();
+        blocks.apply(&batch(0, [store(1, 100)]));
+        blocks.apply(&batch(1, [store(2, 200)]));
+        let stored = snapshot(&blocks);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].token_ids, vec![100]);
+        let end = match blocks.snapshot().last().and_then(|r| r.item) {
+            Some(pb::get_kv_snapshot_response::Item::End(end)) => end,
+            other => panic!("expected snapshot end, got {other:?}"),
+        };
+        assert!(!end.complete);
     }
 }

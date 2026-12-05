@@ -4797,13 +4797,22 @@ async fn kv_snapshot_is_incomplete_after_lost_batches_until_the_cache_is_cleared
     read_kv_events_up_to(&mut live, 1).await;
     assert!(kv_snapshot(&service).await.1.complete);
 
-    // Batch 2 is lost.
-    publisher.publish(3, &kv_event_batch(vec![])).await;
+    // Batch 2 is lost: pre-gap blocks are dropped and the snapshot stays incomplete.
+    publisher
+        .publish(
+            3,
+            &kv_event_batch(vec![KvCacheEvent::BlockStored(kv_blocks_stored(
+                &[2],
+                None,
+                &[22],
+            ))]),
+        )
+        .await;
     read_kv_events_up_to(&mut live, 3).await;
     let (stores, end) = kv_snapshot(&service).await;
     assert_eq!(
         (stores, end.next_sequence_number, end.complete),
-        (vec![kv_snapshot_store(&[1], &[11])], 4, false)
+        (vec![kv_snapshot_store(&[2], &[22])], 4, false)
     );
 
     // A non-GPU clear does not drop GPU blocks or clear `incomplete`.
@@ -4819,7 +4828,7 @@ async fn kv_snapshot_is_incomplete_after_lost_batches_until_the_cache_is_cleared
     let (stores, end) = kv_snapshot(&service).await;
     assert_eq!(
         (stores, end.next_sequence_number, end.complete),
-        (vec![kv_snapshot_store(&[1], &[11])], 5, false)
+        (vec![kv_snapshot_store(&[2], &[22])], 5, false)
     );
 
     publisher.publish(5, &cleared_then_stored("GPU", 8, 18)).await;
