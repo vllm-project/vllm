@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Multi-GPU equivalence tests for Qwen4Exp HC and MoE sequence parallelism."""
+"""Multi-GPU equivalence tests for Qwen4Exp sequence and data parallelism."""
 
 from dataclasses import MISSING, fields
 from types import SimpleNamespace
@@ -71,13 +71,15 @@ class _TPAttentionProjection(nn.Module):
         return self.proj(hidden_states)[0]
 
 
-def _make_config(rank: int, *, hc_sp: bool = False, moe_sp: bool = False) -> VllmConfig:
-    """Configure HC SP explicitly or MoE SP through TP=2, DP=2 and EP."""
+def _make_config(
+    rank: int, *, hc_sp: bool = False, moe_sp: bool = False, dp: bool = False
+) -> VllmConfig:
+    """Configure HC SP, MoE SP through TP=2, DP=2 and EP, or DP=2 without EP."""
     config = VllmConfig(
         parallel_config=ParallelConfig(
-            tensor_parallel_size=2,
-            data_parallel_size=2 if moe_sp else 1,
-            data_parallel_rank=rank // 2,
+            tensor_parallel_size=1 if dp else 2,
+            data_parallel_size=2 if moe_sp or dp else 1,
+            data_parallel_rank=rank if dp else rank // 2,
             enable_expert_parallel=moe_sp,
             enable_hc_sp=hc_sp,
             all2all_backend="allgather_reducescatter",
@@ -99,7 +101,7 @@ def _make_config(rank: int, *, hc_sp: bool = False, moe_sp: bool = False) -> Vll
             num_experts_per_tok=2,
             moe_intermediate_size=256,
             shared_expert_intermediate_size=256,
-            ple_layer_ids=[] if moe_sp else [1],
+            ple_layer_ids=[] if moe_sp or dp else [1],
             ple_embed_dim=128,
             heads_per_ngram=2,
             ngram_vocab_size_base=32,
@@ -239,6 +241,56 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.02)
 
 
+def _check_dp_shared_add(rank: int) -> None:
+    """Compare the gated add fused into HC with the shared expert inside the MoE."""
+    # Separate configs: each one registers its MoE layers by name.
+    configs = [_make_config(rank, dp=True) for _ in range(2)]
+    with patch.object(
+        qwen4_model.Qwen4ExpSparseMoeBlock,
+        "_run_shared_expert_outside_moe",
+        return_value=False,
+    ):
+        reference = _make_decoder(configs[0], rank)
+    layer = _make_decoder(configs[1], rank)
+    assert layer.mlp.defer_shared_add and not reference.mlp.defer_shared_add
+    weights = dict(reference.named_parameters())
+    for name, param in layer.named_parameters():
+        param.data.copy_(weights[name])
+
+    # Unequal DP batches, each ending in one padding row.
+    counts = torch.tensor([4, 6], device="cpu")
+    num_tokens = int(counts[rank])
+    torch.manual_seed(30 + rank)
+    hidden = torch.randn(num_tokens, 256)
+    positions = torch.arange(num_tokens)
+    outputs = []
+    for config, module in zip(configs, (reference, layer)):
+        with (
+            set_current_vllm_config(config),
+            set_forward_context(
+                None,
+                config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=counts,
+                is_padding=positions == num_tokens - 1,
+            ),
+        ):
+            output = module(
+                hidden,
+                None,
+                None,
+                positions,
+                input_ids=None,
+                query_start_loc=None,
+                ngram_context=None,
+            )
+            # The next layer's combine consumes the MoE output.
+            combined = reference.attn_hyper_connection.combine_and_mix(*output)
+            outputs.append(tuple(x[:-1].clone() for x in combined if x is not None))
+    # The fused add skips the unfused tail's BF16 roundings.
+    torch.testing.assert_close(outputs[1], outputs[0], atol=0.02, rtol=0.02)
+
+
 def _check_compiled_sp_ops() -> None:
     """Compiled SP collectives stay correct for token counts unseen at trace time."""
     from vllm.models.qwen4_exp.amd.ops.sequence_parallel import (
@@ -266,11 +318,13 @@ def _check_compiled_sp_ops() -> None:
         torch.testing.assert_close(compiled(x), collectives(x), atol=0, rtol=0)
 
 
-def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> None:
+def _run_sp(
+    rank: int, port: int, moe_sp: bool, compiled_ops: bool = False, dp: bool = False
+) -> None:
     """Initialize rank-local runtime state and run one equivalence check."""
     torch.accelerator.set_device_index(rank)
     torch.set_num_threads(1)
-    config = _make_config(rank, moe_sp=moe_sp)
+    config = _make_config(rank, moe_sp=moe_sp, dp=dp)
     init_distributed_environment(
         world_size=4 if moe_sp else 2,
         rank=rank,
@@ -281,10 +335,12 @@ def _run_sp(rank: int, port: int, moe_sp: bool, compiled_ops: bool = False) -> N
         # Spawned ranks bypass the GPU worker's workspace initialization.
         init_workspace_manager(torch.device(f"cuda:{rank}"))
         with set_current_vllm_config(config):
-            initialize_model_parallel(tensor_model_parallel_size=2)
+            initialize_model_parallel(tensor_model_parallel_size=1 if dp else 2)
             with torch.device(f"cuda:{rank}"), torch.inference_mode():
                 torch.set_default_dtype(torch.bfloat16)
-                if moe_sp:
+                if dp:
+                    _check_dp_shared_add(rank)
+                elif moe_sp:
                     _check_moe_sp(rank, config)
                 elif compiled_ops:
                     _check_compiled_sp_ops()
@@ -306,6 +362,14 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
     """Native MoE SP preserves outputs with unequal DP batches and padding."""
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     mp.spawn(_run_sp, args=(get_open_port(), True), nprocs=4)
+
+
+@pytest.mark.skipif(current_platform.is_rocm(), reason="NVIDIA shared-expert path")
+@multi_gpu_test(num_gpus=2)
+def test_dp_deferred_shared_add(monkeypatch) -> None:
+    """DP without EP keeps outputs when the shared expert's add moves into HC."""
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    mp.spawn(_run_sp, args=(get_open_port(), False, False, True), nprocs=2)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only SP ops")

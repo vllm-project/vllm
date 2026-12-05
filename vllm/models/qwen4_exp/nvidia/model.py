@@ -210,13 +210,16 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         # TP1 only: at larger TP the MoE runner all-reduces the routed and
         # shared partial sums together.
+        parallel_config = vllm_config.parallel_config
         self.defer_shared_add = (
             self.tp_size == 1
-            and self.ep_size == 1
+            # Without EP, `ep_size` is the DP size and the runner combines the
+            # routed output before returning it.
+            and (self.ep_size == 1 or not parallel_config.enable_expert_parallel)
+            and parallel_config.prefill_context_parallel_size == 1
             and not self.is_sequence_parallel
-            and vllm_config.parallel_config.data_parallel_size == 1
             # One event pair; the MoE runner keeps one per DBO ubatch.
-            and not vllm_config.parallel_config.use_ubatching
+            and not parallel_config.use_ubatching
             and not is_hc_sequence_parallel_enabled(vllm_config)
             and vllm_config.model_config.hf_text_config.shared_expert_intermediate_size
             > 0
