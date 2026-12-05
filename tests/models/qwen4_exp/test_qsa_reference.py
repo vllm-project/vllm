@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -498,6 +499,51 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
+@pytest.mark.parametrize(
+    ("capability", "flashinfer_writer"),
+    [
+        ((8, 0), True),
+        ((8, 9), True),
+        ((9, 0), True),
+        ((10, 0), False),
+        ((12, 0), False),
+    ],
+)
+def test_qsa_nvfp4_flashinfer_writer_scope(
+    monkeypatch, capability, flashinfer_writer
+) -> None:
+    """FlashInfer writes the cache on SM80-90, where its default kernel reads it."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(*capability),
+    )
+    assert qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer() is flashinfer_writer
+
+
+def _nvfp4_layer(checkpoint_scale: float = 1.0) -> SimpleNamespace:
+    """A layer with the scale buffers a QSA layer holds, as float32 CUDA scalars.
+
+    `_k_scale`/`_v_scale` are what a checkpoint's serialized cache scales load
+    into; `_nvfp4_unit_scale` is the cache write's own 1.0.
+    """
+
+    def scalar(value: float) -> torch.Tensor:
+        return torch.full((), value, dtype=torch.float32, device="cuda")
+
+    return SimpleNamespace(
+        _k_scale=scalar(checkpoint_scale),
+        _v_scale=scalar(checkpoint_scale),
+        _nvfp4_unit_scale=scalar(1.0),
+    )
+
+
+def _flashinfer_write(layer, cache_k, cache_v, slots, key, value) -> None:
+    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
+        cache_k, cache_v, slots, key, value, layer._nvfp4_unit_scale
+    )
+
+
 def _dequantize_nvfp4_rows(cache: torch.Tensor) -> torch.Tensor:
     """Decode `[data | E4M3 scale]` rows of a 256-wide head to bf16."""
     data, scales = cache.split([128, 16], dim=-1)
@@ -538,6 +584,8 @@ def test_qsa_nvfp4_flashinfer_writer_confines_special_values() -> None:
     for row, head, block in ((0, 0, 0), (1, 0, 3), (2, 1, 5), (3, 0, 7)):
         offending[row, head, block] = True
 
+    layer = _nvfp4_layer()
+
     def write(src):
         backing = torch.full(
             (1, num_heads, 16, 2 * 144), 0xFF, dtype=torch.uint8, device=device
@@ -545,9 +593,7 @@ def test_qsa_nvfp4_flashinfer_writer_confines_special_values() -> None:
         cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
         key, value = src.flatten(-2).unbind()
         slots = torch.arange(rows, device=device)
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
-            cache_k, cache_v, slots, key, value
-        )
+        _flashinfer_write(layer, cache_k, cache_v, slots, key, value)
         return cache_k[0, :rows], cache_v[0, :rows]
 
     clean_rows = write(clean)
@@ -590,7 +636,7 @@ def test_qsa_nvfp4_flashinfer_writer_matches_reference() -> None:
     src[:, 1, 1, 3] = 0
     key, value = src.flatten(-2).unbind()
 
-    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(cache_k, cache_v, slots, key, value)
+    _flashinfer_write(_nvfp4_layer(), cache_k, cache_v, slots, key, value)
 
     grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
     for x, cache in ((key, cache_k), (value, cache_v)):
@@ -632,12 +678,38 @@ def test_qsa_nvfp4_impl_writes_without_triton(monkeypatch) -> None:
     kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
     slots = torch.tensor([3, 20], device="cuda")
     key, value = torch.randn(2, 2, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
-    impl.do_kv_cache_update(None, key, value, kv_cache, slots)
+    impl.do_kv_cache_update(_nvfp4_layer(), key, value, kv_cache, slots)
     rows = kv_cache.transpose(1, 2).reshape(32, 2, 288)
     written = torch.zeros(32, dtype=torch.bool, device="cuda")
     written[slots] = True
     assert (rows[written] != 0xFF).any(-1).all()
     assert (rows[~written] == 0xFF).all()
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes and reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_impl_write_ignores_serialized_cache_scale() -> None:
+    """A checkpoint's cache scales load into `_k_scale`/`_v_scale`; the reader
+    ignores them, so the write must too."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4")
+    assert impl.flashinfer_writer
+    slots = torch.tensor([3, 20], device="cuda")
+    key, value = torch.randn(2, 2, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
+
+    def write(layer):
+        kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+        impl.do_kv_cache_update(layer, key, value, kv_cache, slots)
+        return kv_cache
+
+    unit = write(_nvfp4_layer())
+    assert (unit != 0xFF).any()
+    assert torch.equal(write(_nvfp4_layer(checkpoint_scale=2.0)), unit)
 
 
 @requires_qsa_kernels
@@ -649,11 +721,12 @@ def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph() -> None:
     ).unbind()
     slots = torch.tensor([3, 20, -1, 17], device="cuda")
 
+    # The scales exist before capture, as the layer's buffers do.
+    layer = _nvfp4_layer()
+
     def write(backing):
         cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
-            cache_k, cache_v, slots, key, value
-        )
+        _flashinfer_write(layer, cache_k, cache_v, slots, key, value)
 
     def new_backing():
         return torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
@@ -684,7 +757,7 @@ def nvfp4_reader_inputs():
     )
     # Fill the cache with the writer the backend pairs with the reader here.
     if qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer():
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(k, v, slots, key, value)
+        _flashinfer_write(_nvfp4_layer(), k, v, slots, key, value)
     else:
         qsa_nvfp4_ops.qsa_store_nvfp4_cache(k, slots, key)
         qsa_nvfp4_ops.qsa_store_nvfp4_cache(v, slots, value)
@@ -3217,9 +3290,10 @@ def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(nvfp4_reader_inputs) -> None
     key, value = data["key"].clone(), data["value"].clone()
     slots = data["slots"].clone()
     cache = torch.full_like(data["cache"], 0xFF)
+    layer = _nvfp4_layer()
 
     def update(target):
-        impl.do_kv_cache_update(None, key, value, target, slots)
+        impl.do_kv_cache_update(layer, key, value, target, slots)
 
     update(cache)  # eager: loads the kernel before capture
     graph = torch.cuda.CUDAGraph()
@@ -3290,9 +3364,7 @@ def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) 
     key[residue == 1, 1, 20] = torch.inf
     value[residue == 2, 0, 40] = -torch.inf
     key[residue == 3, 1, 64:80] = 2**-12
-    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
-        data["k"], data["v"], data["slots"], key, value
-    )
+    _flashinfer_write(_nvfp4_layer(), data["k"], data["v"], data["slots"], key, value)
     data["decoded_k"] = _dequantize_nvfp4_rows(data["k"])
     data["decoded_v"] = _dequantize_nvfp4_rows(data["v"])
     assert data["decoded_k"].isfinite().all()

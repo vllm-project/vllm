@@ -478,7 +478,12 @@ class Qwen4ExpQSAImpl(
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
         if self.flashinfer_writer:
             qsa_store_nvfp4_cache_flashinfer(
-                key_cache, value_cache, slot_mapping, key, value
+                key_cache,
+                value_cache,
+                slot_mapping,
+                key,
+                value,
+                layer._nvfp4_unit_scale,
             )
             return
         if self.is_nvfp4:
@@ -860,6 +865,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        if self.kv_cache_dtype == "nvfp4":
+            # The FlashInfer cache write and read both use unit global scales.
+            # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
+            # from a checkpoint's serialized cache scales (see
+            # `_remap_qsa_cache_scale_name`), and the reader ignores them.
+            self.register_buffer(
+                "_nvfp4_unit_scale",
+                torch.ones((), dtype=torch.float32),
+                persistent=False,
+            )
 
         index_group = build_qsa_hisparse_index_group(
             vllm_config,
