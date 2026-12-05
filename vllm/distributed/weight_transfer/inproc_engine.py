@@ -49,7 +49,7 @@ class InprocWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     in place immediately, and the layerwise fallback clones each tensor on pull."""
 
 
-class InprocWeightTransferEngine(  # unref: ignore[unused-class]
+class InprocWeightTransferEngine(
     WeightTransferEngine[InprocWeightTransferInitInfo, InprocWeightTransferUpdateInfo]
 ):
     """Loads tensors handed over by reference from a trainer in this process."""
