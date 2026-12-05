@@ -1818,17 +1818,6 @@ presets:
           prefill:
             json_args:
               "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000, lazy_offload: true, cpu_lru_eviction: null } } }
-      c2048:
-        label: "2048 (4 prefill workers)"
-        concurrency: 2048
-        roles:
-          prefill:
-            json_args:
-              "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000, lazy_offload: true, cpu_lru_eviction: null } } }
-          decode:
-            args: ["--max-num-seqs", "128"]
-            json_args:
-              "--compilation-config": { cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 60, 72, 84, 96, 120, 144, 168, 192, 240, 288, 336, 384, 480, 576, 768], max_cudagraph_capture_size: 768 }
     runbook: |
       The MI355X disaggregated AgentX lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/)
       (`dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg`,
@@ -1869,7 +1858,7 @@ presets:
       | Concurrency | Prefill | Decode | GPUs |
       | ---: | --- | --- | ---: |
       | 512, 768 | 2 DEP2 workers on one node | DEP8 on a second node | 12 |
-      | 1024, 1280, 2048 | 4 DEP2 workers on one node | DEP8 on a second node | 16 |
+      | 1024, 1280 | 4 DEP2 workers on one node | DEP8 on a second node | 16 |
 
       - **Prefill: one server per DP rank.** A DEP2 worker is two `vllm serve` processes
         with `--data-parallel-size 2 --data-parallel-rank <0|1> --data-parallel-external-lb`
@@ -1929,9 +1918,8 @@ presets:
         8192-token chunks.
       - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes with the S49
         placement and GPU-resident Engram tables shared across the DP ranks.
-        `--max-num-seqs` is 72 per rank (128 at 2048). CUDA graphs cover every running-request
-        count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and a coarser grid up
-        to 768 at 2048.
+        `--max-num-seqs` is 72 per rank. CUDA graphs cover every running-request count: one
+        graph per multiple of 6 (1 + 5 draft tokens) up to 432.
       - **Decode environment.** `MORI_SHMEM_HEAP_SIZE=16G`, `VLLM_RPC_TIMEOUT=600000` and
         vLLM's default `VLLM_RANDOMIZE_DP_DUMMY_INPUTS=0` (the single-node DEP8 preset sets 1).
       - **Precision.** BF16 all-reduce (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE`) and a
