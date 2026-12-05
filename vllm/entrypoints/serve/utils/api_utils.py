@@ -3,21 +3,248 @@
 
 import asyncio
 import functools
-from collections.abc import Sequence
+import itertools
+import secrets
+from collections.abc import AsyncIterator, Mapping, Sequence
 from http import HTTPStatus
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import orjson
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, TypeAdapter
 from starlette.background import BackgroundTask, BackgroundTasks
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
+
+_CHUNKED_PROMPT_LOGPROBS_MIN_ENTRIES = 16_384
+_CHUNKED_PROMPT_LOGPROBS_CHUNK_ENTRIES = 2_048
+_PROMPT_LOGPROBS_ADAPTER = TypeAdapter(list[dict[int, Logprob] | None])
+_PROMPT_LOGPROBS_ROW_ADAPTER = TypeAdapter(dict[int, Logprob])
+_SHELL_DICT_ADAPTER = TypeAdapter(dict[str, Any])
+_RENDER_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_render_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _RENDER_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RENDER_LOCKS[loop] = lock
+    return lock
+
+
+def _estimate_prompt_logprobs_width(plp: list[Any]) -> int:
+    last = plp[-1]
+    if isinstance(last, Mapping) and last:
+        return len(last)
+    return next((len(row) for row in plp if isinstance(row, Mapping) and row), 1)
+
+
+def _get_model_prompt_logprobs(obj: Any) -> tuple[list[Any], int] | None:
+    if (
+        not isinstance(obj, BaseModel)
+        or "prompt_logprobs" not in type(obj).model_fields
+    ):
+        return None
+    plp = obj.prompt_logprobs  # type: ignore[attr-defined]
+    if not isinstance(plp, list) or not plp:
+        return None
+    return plp, _estimate_prompt_logprobs_width(plp)
+
+
+async def _serialize_prompt_logprobs_chunked(plp: list[Any], width: int) -> list[bytes]:
+    chunk_entries = max(1, _CHUNKED_PROMPT_LOGPROBS_CHUNK_ENTRIES)
+    total_rows = len(plp)
+    if width <= chunk_entries:
+        chunk_rows = max(1, chunk_entries // max(width, 1))
+        if total_rows <= chunk_rows:
+            return [_PROMPT_LOGPROBS_ADAPTER.dump_json(plp)]
+        chunks: list[bytes] = []
+        for start in range(0, total_rows, chunk_rows):
+            if start > 0:
+                await asyncio.sleep(0)
+            end = start + chunk_rows
+            raw = _PROMPT_LOGPROBS_ADAPTER.dump_json(plp[start:end])
+            chunks.append(
+                raw[:-1]
+                if start == 0
+                else b"," + (raw[1:-1] if end < total_rows else raw[1:])
+            )
+        return chunks
+
+    chunks = []
+    pending_prefix: list[bytes] = [b"["]
+    yielded = False
+
+    def _emit(payload: bytes) -> None:
+        if pending_prefix:
+            pending_prefix.append(payload)
+            chunks.append(b"".join(pending_prefix))
+            pending_prefix.clear()
+        else:
+            chunks.append(payload)
+
+    for idx, row in enumerate(plp):
+        if idx > 0:
+            pending_prefix.append(b",")
+        if row is None:
+            pending_prefix.append(b"null")
+            continue
+        if not row:
+            pending_prefix.append(b"{}")
+            continue
+        n_items = len(row)
+        if n_items <= chunk_entries:
+            if yielded:
+                await asyncio.sleep(0)
+            yielded = True
+            _emit(_PROMPT_LOGPROBS_ROW_ADAPTER.dump_json(row))
+        else:
+            it = iter(row.items())
+            remaining = n_items
+            first_slice = True
+            while remaining > 0:
+                if yielded:
+                    await asyncio.sleep(0)
+                yielded = True
+                take = min(chunk_entries, remaining)
+                sub_dict = dict(itertools.islice(it, take))
+                remaining -= take
+                raw = _PROMPT_LOGPROBS_ROW_ADAPTER.dump_json(sub_dict)
+                if first_slice:
+                    first_slice = False
+                    _emit(raw[:-1])
+                elif remaining > 0:
+                    _emit(b"," + raw[1:-1])
+                else:
+                    _emit(b"," + raw[1:])
+
+    pending_prefix.append(b"]")
+    if chunks:
+        chunks[-1] += b"".join(pending_prefix)
+    else:
+        chunks.append(b"".join(pending_prefix))
+    return chunks
+
+
+async def _send_parts(parts: list[bytes]) -> AsyncIterator[bytes]:
+    """Yields `parts`, dropping each so sent slices can be freed."""
+    parts.reverse()
+    while parts:
+        yield parts.pop()
+
+
+async def create_model_json_response(
+    model: BaseModel,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Response:
+    """Serialize a Pydantic response model with `model_dump_json()`.
+
+    For responses whose aggregate `prompt_logprobs` entries reach
+    `_CHUNKED_PROMPT_LOGPROBS_MIN_ENTRIES`, serializes each unique
+    `prompt_logprobs` list cooperatively in chunks (yielding with
+    `await asyncio.sleep(0)` between chunks and within ultra-wide rows) and
+    streams the byte slices with an exact `content-length` header.
+    """
+    top_slot = _get_model_prompt_logprobs(model)
+    total_entries = len(top_slot[0]) * top_slot[1] if top_slot is not None else 0
+
+    choice_slots: list[tuple[int, list[Any], int]] = []
+    choices = getattr(model, "choices", None)
+    if isinstance(choices, (list, tuple)):
+        for idx, choice in enumerate(choices):
+            if (slot := _get_model_prompt_logprobs(choice)) is not None:
+                plp, width = slot
+                choice_slots.append((idx, plp, width))
+                total_entries += len(plp) * width
+
+    if total_entries < _CHUNKED_PROMPT_LOGPROBS_MIN_ENTRIES or (
+        top_slot is None and not choice_slots
+    ):
+        return Response(
+            content=model.model_dump_json(),
+            media_type="application/json",
+            headers=headers,
+        )
+
+    updates: dict[str, Any] = {}
+    if top_slot is not None:
+        updates["prompt_logprobs"] = None
+    if choice_slots:
+        assert isinstance(choices, (list, tuple))
+        slot_indices = {idx for idx, _, _ in choice_slots}
+        updates["choices"] = [
+            choice.model_copy(update={"prompt_logprobs": None})
+            if idx in slot_indices
+            else choice
+            for idx, choice in enumerate(choices)
+        ]
+
+    shell_dict = model.model_copy(update=updates).model_dump(mode="json")
+    replacements: list[tuple[bytes, list[Any], int]] = []
+
+    def _add_top_slot() -> None:
+        if top_slot is not None:
+            token = f"__vllm_plp_{secrets.token_hex(16)}__"
+            shell_dict["prompt_logprobs"] = token
+            replacements.append((f'"{token}"'.encode(), top_slot[0], top_slot[1]))
+
+    def _add_choice_slots() -> None:
+        for idx, plp, width in choice_slots:
+            token = f"__vllm_plp_{secrets.token_hex(16)}__"
+            shell_dict["choices"][idx]["prompt_logprobs"] = token
+            replacements.append((f'"{token}"'.encode(), plp, width))
+
+    fields = list(type(model).model_fields)
+    if (
+        top_slot is not None
+        and choice_slots
+        and "choices" in fields
+        and fields.index("choices") < fields.index("prompt_logprobs")
+    ):
+        _add_choice_slots()
+        _add_top_slot()
+    else:
+        _add_top_slot()
+        _add_choice_slots()
+
+    remaining = _SHELL_DICT_ADAPTER.dump_json(shell_dict)
+    parts: list[bytes] = []
+    async with _get_render_lock():
+        serialized_by_id: dict[int, list[bytes]] = {}
+        for marker, plp, width in replacements:
+            if (plp_parts := serialized_by_id.get(id(plp))) is None:
+                plp_parts = await _serialize_prompt_logprobs_chunked(plp, width)
+                serialized_by_id[id(plp)] = plp_parts
+            prefix, sep, remaining = remaining.partition(marker)
+            if not sep:
+                raise RuntimeError(
+                    "prompt_logprobs placeholder missing from serialized model"
+                )
+            if prefix:
+                parts.append(prefix)
+            parts.extend(plp_parts)
+    if remaining:
+        if parts and len(remaining) < 64:
+            parts[-1] = parts[-1] + remaining
+        else:
+            parts.append(remaining)
+
+    response_headers = dict(headers) if headers else {}
+    response_headers["content-length"] = str(sum(len(p) for p in parts))
+    return StreamingResponse(
+        _send_parts(parts), media_type="application/json", headers=response_headers
+    )
 
 
 def create_json_response(

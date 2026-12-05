@@ -21,6 +21,7 @@ from vllm.entrypoints.generate.base.serving import (
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     clamp_prompt_logprobs,
+    clamp_prompt_logprobs_async,
     completion_top_logprobs_limit,
     format_token_id_placeholder,
 )
@@ -334,6 +335,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 # with the inputs token IDs
                 if final_res.prompt is None:
                     final_res.prompt = self._extract_prompt_text(engine_inputs[i])
+                if final_res.prompt_logprobs is not None:
+                    await clamp_prompt_logprobs_async(final_res.prompt_logprobs)
 
             final_res_batch_checked = cast(list[RequestOutput], final_res_batch)
 
@@ -353,6 +356,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     if request.echo and request.logprobs is not None
                     else None
                 ),
+                should_clamp_prompt_logprobs=False,
             )
 
             if self.enable_log_outputs and self.request_logger:
@@ -707,6 +711,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         *,
         prompt_echo_masks: list[list[bool] | None] | None = None,
+        should_clamp_prompt_logprobs: bool = True,
     ) -> CompletionResponse:
         choices: list[CompletionResponseChoice] = []
         num_prompt_tokens = 0
@@ -718,13 +723,20 @@ class OpenAIServingCompletion(GenerateBaseServing):
             last_final_res = final_res
             prompt_token_ids = final_res.prompt_token_ids
             assert prompt_token_ids is not None
-            prompt_logprobs = clamp_prompt_logprobs(final_res.prompt_logprobs)
+            prompt_logprobs = (
+                clamp_prompt_logprobs(final_res.prompt_logprobs)
+                if should_clamp_prompt_logprobs
+                else final_res.prompt_logprobs
+            )
+            validated_prompt_logprobs: list[dict[int, Logprob] | None] | None = (
+                prompt_logprobs if isinstance(prompt_logprobs, list) else None
+            )
             prompt_text = final_res.prompt
 
             token_ids: GenericSequence[int]
             out_logprobs: GenericSequence[dict[int, Logprob] | None] | None
 
-            for output in final_res.outputs:
+            for output_idx, output in enumerate(final_res.outputs):
                 self._raise_if_error(output.finish_reason, request_id)
 
                 assert request.max_tokens is not None
@@ -791,7 +803,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     logprobs=logprobs,
                     finish_reason=output.finish_reason,
                     stop_reason=output.stop_reason,
-                    prompt_logprobs=final_res.prompt_logprobs,
+                    prompt_logprobs=(
+                        None
+                        if validated_prompt_logprobs is not None or output_idx > 0
+                        else prompt_logprobs
+                    ),
                     prompt_token_ids=(
                         prompt_token_ids if request.return_token_ids else None
                     ),
@@ -805,6 +821,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         else None
                     ),
                 )
+                if validated_prompt_logprobs is not None:
+                    choice_data.prompt_logprobs = validated_prompt_logprobs
+                elif output_idx == 0:
+                    validated_prompt_logprobs = choice_data.prompt_logprobs
                 choices.append(choice_data)
 
                 num_generated_tokens += len(output.token_ids)
