@@ -178,7 +178,11 @@ def _count_encoder_calls(llm: LLM) -> int:
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="Requires an accelerator (CUDA, ROCm or XPU)",
 )
-def test_uuid_only_image_survives_gpu_embedding_eviction(vllm_runner) -> None:
+def test_uuid_only_image_survives_gpu_embedding_eviction(
+    vllm_runner, monkeypatch
+) -> None:
+    # Inspect the resident GPU keys without serializing a callback.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     image = Image.new("RGB", (512, 512), "red")
     prompt = {
         "prompt": (
