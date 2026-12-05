@@ -11,6 +11,7 @@ from vllm.config import DeviceConfig, VllmConfig
 from vllm.v1.structured_output.backend_guidance import GuidanceBackend
 from vllm.v1.structured_output.backend_outlines import OutlinesBackend
 from vllm.v1.structured_output.backend_types import (
+    GrammarCompileOptions,
     StructuredOutputBackend,
     StructuredOutputOptions,
 )
@@ -122,3 +123,30 @@ def test_accept_tokens_rejection_is_atomic(tokenizer, backend: str):
 
     assert not grammar.accept_tokens("request", [first, invalid])
     assert grammar.accept_tokens("request", [first])
+
+
+@pytest.mark.parametrize(
+    ("backend", "pattern", "accepted", "rejected"),
+    [
+        ("guidance", "", '{"a":1}', '{"a": 1}'),
+        ("guidance", "[ ]?", '{"a": 1}', '{\n"a":1}'),
+        ("outlines", "", '{"a":1}', '{"a": 1}'),
+        # outlines places one match per gap; `|` must not split its regex.
+        ("outlines", " |\n", '{\n"a" :\n1 }', '{"a":1}'),
+    ],
+)
+def test_whitespace_pattern(tokenizer, backend, pattern, accepted, rejected):
+    structured_output_backend = BACKEND_CLASSES[backend](
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        tokenizer,
+        len(tokenizer),
+    )
+    grammar = structured_output_backend.compile_grammar(
+        StructuredOutputOptions.JSON,
+        '{"type": "object", "properties": {"a": {"type": "integer"}}}',
+        options=GrammarCompileOptions(whitespace_pattern=pattern),
+    )
+    tokens = tokenizer.encode(accepted)
+    assert grammar.validate_tokens(tokens) == tokens
+    tokens = tokenizer.encode(rejected)
+    assert grammar.validate_tokens(tokens) != tokens
