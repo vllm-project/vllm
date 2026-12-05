@@ -44,7 +44,12 @@ def _ergo_arg_converter(raw_args: str, partial: bool) -> str:
     if partial:
         return ""
     args = extract_json_member_object(raw_args, "arguments")
-    return "{}" if args is None else json.dumps(json.loads(args), ensure_ascii=False)
+    if args is None:
+        return "{}"
+    try:
+        return json.dumps(json.loads(args), ensure_ascii=False)
+    except json.JSONDecodeError:
+        return args
 
 
 def _drop(state: ParserState) -> Transition:
