@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
+    VLLM_DP_DUMMY_BATCH_SYNC: bool = False
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
     VLLM_RAY_DP_PLACEMENT_NODE_IPS: str = ""
     VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
@@ -1643,6 +1644,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": lambda: (
         os.environ.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "0") == "1"
     ),
+    # Synchronize the device after each Data Parallel dummy batch, so that idle
+    # DP ranks cannot queue dummy steps far ahead of the GPU. Off by default.
+    "VLLM_DP_DUMMY_BATCH_SYNC": lambda: (
+        os.environ.get("VLLM_DP_DUMMY_BATCH_SYNC", "0") == "1"
+    ),
     # Strategy to pack the data parallel ranks for Ray.
     # Available options:
     # - "fill":
@@ -2595,6 +2601,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
+        "VLLM_DP_DUMMY_BATCH_SYNC",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",
         "VLLM_RAY_BUNDLE_INDICES",

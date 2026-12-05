@@ -1209,3 +1209,22 @@ def test_probe_forward_leaves_serving_state(fails):
     assert (error is not None and "injected" in error) == fails
     assert not connector.disabled
     assert not worker.iteration_timer.method_calls
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_dummy_batch_sync_is_opt_in(monkeypatch: pytest.MonkeyPatch, sync: bool):
+    """VLLM_DP_DUMMY_BATCH_SYNC=1 waits for the device after the dummy run."""
+    monkeypatch.setenv("VLLM_DP_DUMMY_BATCH_SYNC", "1" if sync else "0")
+    log: list[str] = []
+    worker = object.__new__(gpu_worker.Worker)
+    worker.iteration_timer = None
+    worker.parallel_config = SimpleNamespace(data_parallel_size=2)
+    worker.model_runner = SimpleNamespace(
+        decode_query_len=1,
+        _dummy_run=lambda *args, **kwargs: log.append("dummy"),
+    )
+    worker.synchronize_device = lambda: log.append("sync")  # type: ignore[method-assign]
+
+    worker.execute_dummy_batch()
+
+    assert log == (["dummy", "sync"] if sync else ["dummy"])
