@@ -38,6 +38,41 @@ do not need a transformers dependency for output parsing.
 import regex as re
 
 _TOOL_RESPONSE_START_TAG = "<|tool_response>"
+_STRING_DELIM = '<|"|>'
+_STRING_DELIM_LEN = len(_STRING_DELIM)
+
+
+def _extract_braced_args(text: str, open_brace_idx: int) -> tuple[str, int] | None:
+    """Extract the balanced ``{...}`` argument body starting at *open_brace_idx*.
+
+    Respects Gemma4's ``<|"|>`` string delimiters so braces inside string
+    literals and nested object arguments do not prematurely terminate the match.
+
+    Returns:
+        ``(inner_args, end_idx)`` where *end_idx* is the index just past the
+        matching ``}``, or ``None`` if the opening brace is never closed.
+
+    """
+    depth = 1
+    in_string = False
+    i = open_brace_idx + 1
+    n = len(text)
+
+    while i < n:
+        if text.startswith(_STRING_DELIM, i):
+            in_string = not in_string
+            i += _STRING_DELIM_LEN
+            continue
+        if not in_string:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_brace_idx + 1 : i], i + 1
+        i += 1
+    return None
 
 
 def _parse_tool_arguments(args_str: str) -> dict[str, str]:
@@ -118,15 +153,25 @@ def parse_tool_calls(text: str, *, strict: bool = False) -> list[dict]:
 
     # Tier 2: Fallback for known Gemma4 output variations.
     # Matches: <call>name{args}, call:name{args}, or bare call:name{args}<eos>
-    fallback_pattern = r"(?:<call>|(?:^|\s)call:)(\w+)\{(.*?)\}"
-    for match in re.finditer(fallback_pattern, text, re.DOTALL):
-        name, args_str = match.group(1), match.group(2)
+    fallback_prefix = re.compile(r"(?:<call>|(?:^|\s)call:)(\w+)\{")
+    pos = 0
+    while True:
+        match = fallback_prefix.search(text, pos)
+        if match is None:
+            break
+        name = match.group(1)
+        extracted = _extract_braced_args(text, match.end() - 1)
+        if extracted is None:
+            pos = match.end()
+            continue
+        args_str, end_idx = extracted
         results.append(
             {
                 "name": name,
                 "arguments": _parse_tool_arguments(args_str),
             }
         )
+        pos = end_idx
 
     return results
 
