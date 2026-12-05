@@ -6982,14 +6982,16 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
 }
 
-/// Render on the engine-backed server returns tensors even with the shm
-/// processor cache: its handles are only readable by the engine's workers,
-/// and nothing would consume them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_chat_bypasses_shm_processor_cache() {
-    use base64::Engine as _;
-
+async fn test_shm_chat_app<F>(
+    script: F,
+) -> (
+    axum::Router,
+    Arc<vllm_chat::multimodal::MmProcessorCache>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let cache = Arc::new(
         MmProcessorShmCache::create(MmCacheConfig {
             shm_name: MmCacheConfig::unique_shm_name(),
@@ -7009,16 +7011,28 @@ async fn render_chat_bypasses_shm_processor_cache() {
             state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
             state
         },
-        |_, _| boxed_test_future(async {}),
+        script,
     )
     .await;
-    let mut app = build_router_with_gates(
+    let app = build_router_with_gates(
         state,
         RouteGates {
             scale_out: true,
             ..RouteGates::default()
         },
     );
+    (app, cache, engine_task)
+}
+
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let (mut app, cache, engine_task) = test_shm_chat_app(|_, _| boxed_test_future(async {})).await;
 
     let (status, rendered) = post_json(
         &mut app,
@@ -7047,6 +7061,83 @@ async fn render_chat_bypasses_shm_processor_cache() {
         0,
         "render must not put into the shm cache"
     );
+    engine_task.await.expect("mock engine task");
+}
+
+/// With the SHM processor cache enabled, a warm UUID-only `/v1/chat/completions`
+/// request reuses the cached SHM address without fetching/decoding, while an
+/// uncached UUID-only reference returns 400 without reaching the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
+        boxed_test_future(async move {
+            let mut first_data = None;
+            for _ in 0..2 {
+                let add = recv_engine_message(dealer).await;
+                let req = decode_add_request(&add);
+                let [feature] = req.mm_features.as_deref().expect("mm_features") else {
+                    panic!("expected one mm feature");
+                };
+                assert_eq!(feature.mm_hash.as_deref(), Some("uuid:image-1"));
+                let data = feature.data.as_ref().expect("feature data");
+                match &first_data {
+                    None => {
+                        assert!(data.contains_key("address"));
+                        assert!(data.contains_key("monotonic_id"));
+                        assert!(data.contains_key("signature"));
+                        first_data = Some(data.clone());
+                    }
+                    Some(prev) => assert_eq!(data, prev, "UUID-only hit must reuse SHM address"),
+                }
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&req.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let chat_req = |url: &str, uuid: &str| {
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": url}, "uuid": uuid}
+            ]}]
+        })
+    };
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(TINY_PNG_DATA_URI, "image-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cache.is_cached("uuid:image-1"));
+
+    let (status, body) = post_json(&mut app, "/v1/chat/completions", chat_req("", "image-1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("", "missing-uuid"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Cache miss for image at index 0 but data is not provided."),
+        "{body}"
+    );
+
     engine_task.await.expect("mock engine task");
 }
 
