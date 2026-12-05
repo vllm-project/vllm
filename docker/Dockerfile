@@ -1288,6 +1288,16 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             uv pip uninstall --system mooncake-transfer-engine 2>/dev/null || true; \
             uv pip install --system -c /tmp/kv-constraints.txt "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"; \
         fi; \
+        # The nixl meta-package depends on both nixl-cu12 and nixl-cu13 and imports
+        # the one matching torch's CUDA major, so on CUDA 13 nixl-cu12 is unused.
+        # Drop it, as the CI image does (kv_connectors_cuda.txt omits nixl-cu12).
+        # Both wheels install the same example scripts and asio.pc, which the
+        # uninstall removes, so reinstall nixl-cu13 to restore them.
+        NIXL_CU13_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('nixl-cu13'))" 2>/dev/null || true) && \
+        if [ "${CUDA_MAJOR}" = "13" ] && [ -n "${NIXL_CU13_VERSION}" ]; then \
+            uv pip uninstall --system nixl-cu12 2>/dev/null || true; \
+            uv pip install --system --no-deps --reinstall "nixl-cu13==${NIXL_CU13_VERSION}"; \
+        fi; \
         rm -f /tmp/kv-installed.txt /tmp/kv-constraints.txt; \
     fi
 
