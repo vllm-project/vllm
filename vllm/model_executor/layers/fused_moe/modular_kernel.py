@@ -572,6 +572,10 @@ class FusedMoEExperts(ABC):
     # into, replacing the experts' own top-k reduction.
     post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
 
+    # The experts zero `output` and only accumulate into it, so on ROCm the
+    # caller's buffer can be passed as `output` instead of copied into.
+    writes_output_from_zero: bool = False
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1522,7 +1526,10 @@ class FusedMoEKernelModularImpl:
         if current_platform.is_rocm():
             from vllm._aiter_ops import rocm_aiter_ops
 
-            if use_output_alias and rocm_aiter_ops.is_fused_moe_enabled():
+            if use_output_alias and (
+                rocm_aiter_ops.is_fused_moe_enabled()
+                or self.fused_experts.writes_output_from_zero
+            ):
                 fused_out = output_alias
         elif use_output_alias:
             fused_out = output_alias
