@@ -19,8 +19,10 @@ def _gemma_rms_norm(x, w, eps, HIDDEN_SIZE: tl.constexpr):
 def _fused_pre_fc_norms_kernel(
     embeds_ptr,
     embeds_stride,
+    embeds_col_stride,
     hidden_ptr,
     hidden_stride,
+    hidden_col_stride,
     emb_w_ptr,
     hid_w_ptr,
     eps,
@@ -33,12 +35,20 @@ def _fused_pre_fc_norms_kernel(
     off = tl.arange(0, BLOCK)
     mask = off < H
 
-    e = tl.load(embeds_ptr + tok * embeds_stride + off, mask=mask, other=0.0)
+    e = tl.load(
+        embeds_ptr + tok * embeds_stride + off * embeds_col_stride,
+        mask=mask,
+        other=0.0,
+    )
     ew = tl.load(emb_w_ptr + off, mask=mask)
     e_normed = _gemma_rms_norm(e, ew, eps, H)
     tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
 
-    h = tl.load(hidden_ptr + tok * hidden_stride + off, mask=mask, other=0.0)
+    h = tl.load(
+        hidden_ptr + tok * hidden_stride + off * hidden_col_stride,
+        mask=mask,
+        other=0.0,
+    )
     hw = tl.load(hid_w_ptr + off, mask=mask)
     h_normed = _gemma_rms_norm(h, hw, eps, H)
     tl.store(out_ptr + tok * out_stride + H + off, h_normed, mask=mask)
@@ -61,8 +71,10 @@ def fused_pre_fc_norms(
     _fused_pre_fc_norms_kernel[(n,)](
         inputs_embeds,
         inputs_embeds.stride(0),
+        inputs_embeds.stride(1),
         hidden_states,
         hidden_states.stride(0),
+        hidden_states.stride(1),
         emb_weight,
         hid_weight,
         eps,
