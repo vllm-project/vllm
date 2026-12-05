@@ -178,6 +178,10 @@ if TYPE_CHECKING:
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
     VLLM_ROCM_ENGRAM_HIP_VMM: bool = False
+    # Whether env_override.py preloads libtorch_cpu.so with RTLD_GLOBAL so
+    # rocprofiler-sdk/kineto can trace GPU kernels. Off avoids a segfault with
+    # Triton 3.8+ (libtriton.so binds its own symbols to libtorch_cpu's).
+    VLLM_PROMOTE_TORCH_SYMBOLS_FOR_PROFILING: bool = True
     VLLM_ROCM_PARALLEL_INDEX_TOPK: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
@@ -1528,6 +1532,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keeps it allocated after every process exits (ROCm/rocm-systems#13573).
     "VLLM_ROCM_ENGRAM_HIP_VMM": lambda: (
         os.getenv("VLLM_ROCM_ENGRAM_HIP_VMM", "False").lower() in ("true", "1")
+    ),
+    # Preload torch/lib/libtorch_cpu.so with RTLD_GLOBAL before importing torch
+    # so rocprofiler-sdk/kineto can trace GPU kernels. Turning it off only loses
+    # that tracing, and avoids a segfault with Triton 3.8+, whose libtriton.so
+    # binds its own C++/LLVM symbols to the globally promoted libtorch_cpu ones.
+    "VLLM_PROMOTE_TORCH_SYMBOLS_FOR_PROFILING": lambda: (
+        os.getenv("VLLM_PROMOTE_TORCH_SYMBOLS_FOR_PROFILING", "1").strip().lower()
+        in ("1", "true")
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
