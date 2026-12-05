@@ -140,6 +140,10 @@ class TieringMetricsTracker:
             self._observe_promotion_latency(job_metadata, result)
         self._decrement_tier_state(job_metadata)
 
+    def on_job_cancelled(self, job_metadata: _JobMetadataLike) -> None:
+        """Undo `on_job_registered` for a job that was never submitted."""
+        self._decrement_tier_state(job_metadata)
+
     def on_release_deferred(self, tier_idx: int, chunk_count: int) -> None:
         self._tier_states[tier_idx].deferred_release_chunk_count += chunk_count
 

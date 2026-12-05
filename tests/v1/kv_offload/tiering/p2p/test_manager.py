@@ -435,7 +435,7 @@ class _RecordingParent:
     def lookup(self, key, ctx):
         return LookupResult.MISS
 
-    def create_store_job(self, keys, ctx):
+    def claim_hits(self, keys, ctx):
         raise AssertionError("unreachable")
 
     def on_request_finished(self, ctx) -> None:
@@ -3568,9 +3568,10 @@ def test_pd_store_counts_only_fetched_keys_as_demand():
             tiering.on_schedule_end(step_end)
         consumer.submit_load(_job_metadata(10, [fetched], [0], ctx.kv_transfer_params))
         tiering.on_schedule_end(step_end)
-        job = tiering.create_store_job(
-            [fetched, unfetched], _req_context(_remote_decoder_kv_params())
-        )
+        job = tiering._claim(
+            [fetched, unfetched], _req_context(_remote_decoder_kv_params()), 0
+        ).job
+        assert job is not None
         producer.submit_store(job)
         tiering.on_schedule_end(step_end)
         assert list(consumer.get_finished_jobs()) == [JobResult(10, True)]

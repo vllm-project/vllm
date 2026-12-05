@@ -1326,6 +1326,122 @@ class TestTieringOffloadingManager:
         assert list(job_metadata.keys) == [shared_chunk]
         assert job_metadata.req_context is ctx_a
 
+    def test_claim_serves_residents_while_promotions_held(self, manager_setup):
+        resident, secondary = to_keys([40, 41])
+        self._start_request()
+        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        self.primary_tier.complete_write([resident], _CTX, success=True)
+        self.secondary_tier1.chunks[secondary] = True
+        self.manager._promotions_held = True
+
+        claim = self.manager._claim([resident, secondary], _CTX, 0)
+
+        assert claim.job is not None
+        assert list(claim.job.keys) == [resident]
+        assert claim.missing_keys == [secondary]
+        resident_chunk = self.primary_tier._policy.get(resident)
+        assert resident_chunk is not None
+        assert resident_chunk.ref_cnt == 1
+
+    def test_claim_retries_promotion_without_double_allocation(
+        self, manager_setup, monkeypatch
+    ):
+        chunk = to_keys([42])[0]
+        # _claim excludes the claiming tier; use the second secondary tier.
+        self.secondary_tier2.chunks[chunk] = True
+        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
+        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
+
+        first = self.manager._claim([chunk], _CTX, 0)
+        second = self.manager._claim([chunk], _CTX, 0)
+
+        assert first.pending_keys == [chunk]
+        assert second.pending_keys == [chunk]
+        prepare_write.assert_called_once()
+        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+
+    def test_claim_rejects_a_promotion_batch_that_does_not_fit(self, manager_setup):
+        """A tier's promotions are all or nothing: a batch the primary cannot
+        take whole is rejected, and nothing is promoted."""
+        first, second = to_keys([44, 45])
+        self._start_request()
+        self.secondary_tier2.chunks[first] = True
+        self.secondary_tier2.chunks[second] = True
+        # Leave one free primary chunk; in-flight writes cannot be evicted.
+        for key in to_keys(range(70, 74)):
+            assert self.primary_tier.prepare_write([key], _CTX) is not None
+
+        claim = self.manager._claim([first, second], _CTX, 0)
+
+        assert sorted(claim.rejected_keys) == sorted([first, second])
+        assert claim.pending_keys == []
+        assert self.primary_tier.lookup(first, _CTX) is LookupResult.MISS
+
+    def test_failed_claim_releases_its_resident_pin(self, manager_setup, monkeypatch):
+        """A claim whose promotion setup raises leaves no pin behind: the
+        serving tier's poll thread survives the error and claims again."""
+        resident, secondary = to_keys([46, 47])
+        self._start_request()
+        self.manager.prepare_store([resident], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(
+            [resident], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        self._simulate_on_schedule_end()
+        self.secondary_tier2.chunks[secondary] = True
+        chunk = self.primary_tier._policy.get(resident)
+        assert chunk is not None
+        ref_cnt, jobs = chunk.ref_cnt, set(self.manager._jobs)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("prepare_write failed")
+
+        monkeypatch.setattr(self.primary_tier, "prepare_write", fail)
+        with pytest.raises(RuntimeError):
+            self.manager._claim([resident, secondary], _CTX, 0)
+
+        assert chunk.ref_cnt == ref_cnt
+        assert set(self.manager._jobs) == jobs
+
+    def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
+        chunk = to_keys([43])[0]
+        self.secondary_tier1.chunks[chunk] = True
+        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
+        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
+
+        claim = self.manager._claim([chunk], _CTX, 0, promote=False)
+
+        assert claim.job is None
+        assert claim.missing_keys == [chunk]
+        prepare_write.assert_not_called()
+
+    def test_claim_promotes_a_key_after_its_promotion_failed(
+        self, manager_setup, monkeypatch
+    ):
+        """A failed promotion frees the primary chunk but not the copy; a later
+        claim is what starts the retry."""
+        from vllm.v1.kv_offload.tiering.base import JobResult
+
+        chunk = to_keys([44])[0]
+        # _claim excludes the claiming tier; use the second secondary tier.
+        self.secondary_tier2.chunks[chunk] = True
+        self._start_request()
+
+        def submit_failing(job_metadata):
+            self.secondary_tier2.completed_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+
+        monkeypatch.setattr(self.secondary_tier2, "submit_load", submit_failing)
+        assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+
+        claim = self.manager._claim([chunk], _CTX, 0)
+
+        assert claim.pending_keys == [chunk]
+        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+
     def test_complete_store_forwards_req_context_to_submit_store(
         self, manager_setup, monkeypatch
     ):
