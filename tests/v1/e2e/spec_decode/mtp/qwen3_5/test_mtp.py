@@ -444,6 +444,45 @@ def test_mtp_draft_lm_head_quantization(
 
 
 @single_gpu_only
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="b12x is CUDA-only")
+def test_mtp_fp8_draft_lm_head_with_forced_linear_backend(
+    sampling_config: SamplingParams,
+    vllm_runner,
+):
+    """--linear-backend b12x has no kernel for the fp8 draft copy (b12x needs
+    static activation scales), so the drafter selects its own linear backend
+    with speculative_config.linear_backend and matches the default backend."""
+    prompts = get_test_prompts(mm_enabled=False)
+    outputs = []
+    for linear_backend, draft_linear_backend in (("auto", None), ("b12x", "auto")):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B-Base",
+            block_size=None,
+            enable_chunked_prefill=None,
+            max_model_len=2048,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+            linear_backend=linear_backend,
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 3,
+                "draft_lm_head_quantization": "fp8",
+                "linear_backend": draft_linear_backend,
+            },
+        ) as runner:
+            outputs.append(runner.llm.chat(prompts, sampling_config))
+
+    ref_outputs, outputs = outputs
+    assert_request_outputs_match(
+        ref_outputs,
+        outputs,
+        # Not bit-exact: vLLM is not batch invariant, so two runs can flip a
+        # near-tied greedy token.
+        required_matches=int(0.8 * len(ref_outputs)) + 1,
+        context="--linear-backend b12x",
+    )
+
+
+@single_gpu_only
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )

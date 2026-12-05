@@ -12,7 +12,9 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 import torch
@@ -282,18 +284,41 @@ from vllm.platforms import PlatformEnum, current_platform
 logger = init_logger(__name__)
 
 
+_LINEAR_BACKEND_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "_LINEAR_BACKEND_OVERRIDE", default=None
+)
+
+
+@contextmanager
+def override_linear_backend(backend: str | None) -> Iterator[None]:
+    """Select kernels as if --linear-backend were `backend` (no-op if None).
+
+    For layers vLLM derives at runtime outside the config that selects their
+    backend, e.g. a drafter's quantized copy of the target lm_head, which
+    follows `speculative_config.linear_backend`. Per-quantization overrides in
+    `linear_backend_per_quant` still apply.
+    """
+    token = _LINEAR_BACKEND_OVERRIDE.set(backend)
+    try:
+        yield
+    finally:
+        _LINEAR_BACKEND_OVERRIDE.reset(token)
+
+
 def _get_linear_backend(*, quantization: str) -> str:
     """Get the linear_backend setting from the current vllm config."""
     from vllm.config import get_current_vllm_config_or_none
 
     if (config := get_current_vllm_config_or_none()) is None:
-        return "auto"
+        return _LINEAR_BACKEND_OVERRIDE.get() or "auto"
     overrides = config.kernel_config.linear_backend_per_quant
     if overrides is not None and (override := overrides.get(quantization)):
         logger.info_once(
             "Applied linear backend override for %r: %r", quantization, override
         )
         return override
+    if (backend := _LINEAR_BACKEND_OVERRIDE.get()) is not None:
+        return backend
     return config.kernel_config.linear_backend
 
 
@@ -1511,6 +1536,7 @@ __all__ = [
     "init_int8_linear_kernel",
     "init_nvfp4_linear_kernel",
     "choose_mp_linear_kernel",
+    "override_linear_backend",
     "register_linear_kernel",
     "init_wfp8_a16_linear_kernel",
     "FP8ScaledMMLinearKernel",

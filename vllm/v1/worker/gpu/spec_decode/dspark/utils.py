@@ -151,6 +151,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
         can_share=draft_output_vocab_size == target_vocab_size,
+        linear_backend=speculative_config.linear_backend,
     )
 
     return draft_model
