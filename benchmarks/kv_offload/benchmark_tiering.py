@@ -409,14 +409,14 @@ class BenchmarkRun:
             shm_engine_id=self.shm_engine_id if config_path is not None else None,
         ) as server:
             print("  [4/5] Running guidellm benchmark...")
-            guidellm_result = self.guidellm.run(
+            status, guidellm_result = self.guidellm.run(
                 self.spec, self.run_dir / "guidellm.log"
             )
             server.assert_running()
             result = {
                 "name": self.spec.name,
                 "spec": asdict(self.spec),
-                "status": "ok",
+                "status": status,
                 **guidellm_result,
             }
         return result

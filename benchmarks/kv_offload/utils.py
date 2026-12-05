@@ -448,7 +448,7 @@ class GuideLLM:
         self.turns = turns
         self.random_seed = random_seed
 
-    def run(self, spec: Scenario, log_path: Path) -> dict:
+    def run(self, spec: Scenario, log_path: Path) -> tuple[str, dict]:
         prefix_count = max(4 * spec.concurrency, 256)
         data = {
             "kind": "synthetic_text",
@@ -497,7 +497,16 @@ class GuideLLM:
                 raise
         if return_code != 0:
             raise subprocess.CalledProcessError(return_code, cmd)
-        return self._parse_report(log_path.with_name("guidellm.json"))
+        result = self._parse_report(log_path.with_name("guidellm.json"))
+        return self.status_from_request_totals(result["request_totals"]), result
+
+    @staticmethod
+    def status_from_request_totals(request_totals: dict[str, int]) -> str:
+        if request_totals["successful"] == 0:
+            return "failed"
+        if request_totals["errored"] > 0:
+            return "partial"
+        return "ok"
 
     def _parse_report(self, json_path: Path) -> dict:
         """Extract aggregate metrics from the guidellm JSON report.
@@ -508,6 +517,12 @@ class GuideLLM:
         report = json.loads(json_path.read_text())
         benchmark = report["benchmarks"][0]
         metrics = benchmark["metrics"]
+        request_totals = metrics.get("request_totals")
+        if not isinstance(request_totals, dict) or any(
+            type(request_totals.get(key)) is not int or request_totals[key] < 0
+            for key in ("successful", "errored", "incomplete", "total")
+        ):
+            raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
 
         def successful(field: str) -> dict:
             return metrics.get(field, {}).get("successful") or {}
@@ -516,6 +531,7 @@ class GuideLLM:
             return successful(field).get("percentiles", {}).get(p)
 
         result = {
+            "request_totals": request_totals,
             "request_throughput": successful("requests_per_second").get("mean"),
             "request_latency_mean": successful("request_latency").get("mean"),
             "request_latency_p99": percentile("request_latency", "p99"),
