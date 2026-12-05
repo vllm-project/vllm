@@ -19,6 +19,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.lora.ops.triton_ops import fused_moe_lora
+from vllm.lora.ops.triton_ops.fused_moe_lora_op import _can_use_aligned_lora_a
 from vllm.lora.ops.triton_ops.utils import FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -809,6 +810,106 @@ def test_fused_moe_lora_kernel_row_map(
     run(grouped_x, grouped_out, row_map)
     expected[row_map[valid].long()] = out[valid]
     torch.testing.assert_close(grouped_out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("misaligned", [False, True])
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_one_shot_lora_a_alignment(
+    misaligned: bool, device: str
+) -> None:
+    """One-shot output is correct with aligned or misaligned LoRA A."""
+    torch.set_default_device(device)
+    set_random_seed(0)
+    num_tokens = 128
+    top_k_num = 2
+    num_experts = 8
+    max_loras = 2
+    max_lora_rank = 32
+    k = 256
+    n = 256
+    block_size = 64
+    dtype = torch.bfloat16
+
+    topk_ids, topk_weights, token_lora_mapping, lora_ids = sample_data(
+        num_tokens, 4, max_loras, num_experts, top_k_num
+    )
+    lora_a = torch.rand((max_loras, num_experts, max_lora_rank, k), dtype=dtype)
+    if misaligned:
+        # One element past an aligned allocation: data_ptr() % 16 == 2.
+        storage = torch.empty(lora_a.numel() + 1, dtype=dtype)
+        misaligned_lora_a = storage[1:].view_as(lora_a)
+        misaligned_lora_a.copy_(lora_a)
+        lora_a = misaligned_lora_a
+        assert lora_a.data_ptr() % 16 != 0
+
+    lora_a_stacked = [lora_a]
+    lora_b_stacked = [
+        torch.rand((max_loras, num_experts, n, max_lora_rank), dtype=dtype)
+    ]
+    hidden_states = torch.rand((num_tokens, k), dtype=dtype)
+    output = torch.zeros((num_tokens, top_k_num, n), dtype=dtype)
+
+    assert _can_use_aligned_lora_a(lora_a_stacked, output) == (not misaligned)
+
+    use_fused_moe_lora_kernel(
+        topk_ids,
+        topk_weights,
+        token_lora_mapping,
+        max_lora_rank,
+        top_k_num,
+        lora_ids,
+        lora_a_stacked,
+        lora_b_stacked,
+        hidden_states,
+        output,
+        max_loras,
+        num_experts,
+        block_size,
+    )
+    output_ref = use_torch(
+        hidden_states,
+        token_lora_mapping,
+        topk_ids,
+        lora_a_stacked,
+        lora_b_stacked,
+        top_k_num,
+    )
+
+    torch.testing.assert_close(output, output_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_one_shot_lora_a_alignment_strides(device: str) -> None:
+    """The aligned path accepts aligned strides and rejects the rest."""
+    torch.set_default_device(device)
+    shape = (2, 8, 32, 256)
+    output = torch.empty((64, 2, 256), dtype=torch.bfloat16)
+    aligned_lora_a = torch.empty(shape, dtype=output.dtype)
+    assert aligned_lora_a.data_ptr() % 16 == 0
+    assert _can_use_aligned_lora_a([aligned_lora_a], output)
+
+    # Shared LoRA weights use a stride-0 expert view.
+    shared_lora_a = torch.empty((2, 1, 32, 256), dtype=output.dtype)
+    expanded_lora_a = shared_lora_a.expand(-1, 8, -1, -1)
+    assert expanded_lora_a.stride(1) == 0
+    assert _can_use_aligned_lora_a([expanded_lora_a], output)
+
+    # The rank stride is 4 elements here, or 8 bytes.
+    bad_rank_stride = torch.empty((2, 8, 4, 4), dtype=output.dtype)
+    assert bad_rank_stride.data_ptr() % 16 == 0
+    assert not _can_use_aligned_lora_a([bad_rank_stride], output)
+
+    # A later slice must use the same strides and stay aligned.
+    padded_lora_a = torch.empty((2, 8, 32, 260), dtype=output.dtype)
+    different_stride = padded_lora_a[..., :256]
+    assert different_stride.shape == aligned_lora_a.shape
+    assert different_stride.stride() != aligned_lora_a.stride()
+    assert not _can_use_aligned_lora_a([aligned_lora_a, different_stride], output)
+
+    storage = torch.empty(aligned_lora_a.numel() + 1, dtype=output.dtype)
+    misaligned_slice = storage[1:].view_as(aligned_lora_a)
+    assert misaligned_slice.data_ptr() % 16 != 0
+    assert not _can_use_aligned_lora_a([aligned_lora_a, misaligned_slice], output)
 
 
 @multi_gpu_test(num_gpus=2)
