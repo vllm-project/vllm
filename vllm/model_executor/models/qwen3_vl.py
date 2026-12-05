@@ -80,6 +80,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.mrope_position_cache import MRoPEPositionCache
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -1947,6 +1948,16 @@ class Qwen3VLForConditionalGeneration(
         self.is_multimodal_pruning_enabled = (
             multimodal_config.is_multimodal_pruning_enabled()
         )
+        # EVS positions are content-dependent; cache them with the KV so that
+        # requests reusing cached blocks (prefix cache, P/D) can restore them.
+        self.mrope_position_cache = (
+            MRoPEPositionCache(
+                num_dims=get_current_vllm_config().model_config.mrope_num_dims,
+                prefix="mrope_position_cache",
+            )
+            if self.is_multimodal_pruning_enabled
+            else None
+        )
 
     def _init_marker_embed_tokens(self, vllm_config: VllmConfig, prefix: str) -> None:
         """Keep the token embedding on an encoder-only instance that prunes.
@@ -2950,6 +2961,9 @@ class Qwen3VLForConditionalGeneration(
             )
         else:
             deepstack_input_embeds = None
+
+        if self.mrope_position_cache is not None:
+            self.mrope_position_cache(positions)
 
         hidden_states = self.language_model.model(
             input_ids=input_ids,
