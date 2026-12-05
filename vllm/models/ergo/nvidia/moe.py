@@ -9,6 +9,11 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS
+from vllm.distributed import (
+    get_ep_group,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -22,6 +27,9 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
     DeepGemmExperts,
+)
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
+    FlashInferMoeEpExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
@@ -44,6 +52,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.math_utils import cdiv
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -177,6 +186,26 @@ class ErgoMoE(nn.Module):
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        # The FlashInfer MoE-EP megakernel dispatches a rank's tokens and
+        # returns them finished. Without DP the TP ranks hold the same tokens,
+        # so each routes an even slice and the outputs are gathered.
+        self.chunk_routes_over_tp = (
+            vllm_config.kernel_config.moe_backend in FLASHINFER_MOE_EP_BACKENDS
+            and moe_parallel.use_ep
+            and moe_parallel.dp_size == 1
+            and get_tensor_model_parallel_world_size() > 1
+            and not self.is_sequence_parallel
+        )
+        if self.chunk_routes_over_tp:
+            # A rank routes at most its slice of the batch; the kernel sizes
+            # its symmetric workspace by this count.
+            routed_experts.moe_config.max_num_tokens = cdiv(
+                routed_experts.moe_config.max_num_tokens,
+                get_tensor_model_parallel_world_size(),
+            )
+        # Norm scale of every expert, by global id, for kernels that return
+        # each route to its token's rank (set after loading).
+        self._routes_norm_scale: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -250,6 +279,7 @@ class ErgoMoE(nn.Module):
         experts = None if moe_kernel is None else moe_kernel.fused_experts
         hookable = (
             DeepGemmExperts,
+            FlashInferMoeEpExperts,
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
@@ -257,14 +287,54 @@ class ErgoMoE(nn.Module):
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
-                f"{type(experts).__name__} from {type(quant_method).__name__}."
+                "DeepGEMM, FlashInfer MoE-EP, Marlin, Triton or TRTLLM-Gen MXFP4 "
+                f"experts; got {type(experts).__name__} from "
+                f"{type(quant_method).__name__}."
             )
+        if isinstance(experts, FlashInferMoeEpExperts):
+            self._gather_routes_norm_scale()
         experts.post_gemm2_hook = self._finalize_routes
+
+    def _gather_routes_norm_scale(self) -> None:
+        """All experts' norm scales on every rank, in global expert order.
+
+        FlashInfer MoE-EP places experts linearly, so the EP ranks' local rows
+        concatenate in order. Collective over the EP group. A rerun refills
+        the first buffer, which captured CUDA graphs read.
+        """
+        assert self.n_redundant_experts == 0
+        routed_experts = self.experts.routed_experts
+        local = routed_experts.expert_output_norm_scale.data
+        ep_group = get_ep_group()
+        scale = (
+            ep_group.all_gather(local.contiguous(), dim=0)
+            if ep_group.world_size > 1
+            else local.clone()
+        )
+        assert scale.shape == (self.n_logical_experts, local.shape[1]), scale.shape
+        if self._routes_norm_scale is None:
+            self._routes_norm_scale = scale
+        else:
+            self._routes_norm_scale.copy_(scale)
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
     ) -> None:
+        if self._routes_norm_scale is not None:
+            # Every route of the rank's tokens, remote experts included.
+            num_tokens, top_k = unfinalized.expert_weights.shape
+            fused_post_expert_finalize(
+                unfinalized.gemm2_permuted.view(num_tokens, top_k, output.shape[-1]),
+                self._routes_norm_scale,
+                unfinalized.expert_weights,
+                self.eps,
+                0.0,
+                False,
+                output,
+                topk_ids=unfinalized.topk_ids,
+                round_routes=True,
+            )
+            return
         routed_experts = self.experts.routed_experts
         routed = unfinalized.gemm2_permuted
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
@@ -302,10 +372,11 @@ class ErgoMoE(nn.Module):
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None
         num_tokens = x.shape[0]
-        routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
+        chunked = self.is_sequence_parallel or self.chunk_routes_over_tp
+        routed_input = sequence_parallel_chunk(x) if chunked else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
-        if self.is_sequence_parallel:
+        if chunked:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
         if self.tp_experts:
             shared, self._tp_shared = self._tp_shared, None
