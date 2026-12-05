@@ -79,7 +79,7 @@ class DeepGemmQuantScaleFMT(Enum):
     # Keep the scales in Float32 tensor.
     FLOAT32_CEIL_UE8M0 = 1
     # Compute float32 scales and ceil the scales to UE8M0.
-    # Pack the scales into a int32 tensor where each int32
+    # Pack the scales into an int32 tensor where each int32
     # element contains 4 scale values.
     UE8M0 = 2
 

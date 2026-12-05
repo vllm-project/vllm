@@ -683,7 +683,7 @@ class CpuPlatform(Platform):
     def import_kernels(cls) -> None:
         if Platform.get_cpu_architecture() in (CpuArchEnum.X86,):
             # Note: The lib name is _C_AVX2/AVX512, but the module name is _C.
-            # This will cause a exception "dynamic module does define
+            # This will cause an exception "dynamic module does define
             # module export function". But the library is imported
             # successfully. So ignore the exception for now, until we find
             # a solution.
