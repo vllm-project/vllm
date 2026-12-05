@@ -183,6 +183,11 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `whole_row_gqa` (via `kv_connector_extra_config`): When the layout is block-outermost (`VLLM_KV_CACHE_LAYOUT=BLHNC`), register a full-attention (GQA/MHA) KV cache as one region whose block is the whole row (every layer's page), so each block moves as one descriptor instead of one per layer. (Optional)
+    - Default: false
+    - Applies only when every layer is full attention, all layers share one storage and block stride, and no host buffer is used; otherwise per-layer regions are kept. Set it on both P and D. In pull mode, a whole-row decoder rejects a prefiller whose rows differ (for example per-layer regions, or a different number of KV heads per rank) at handshake, while a BLHNC decoder without the option can expand a whole-row prefiller's rows into per-layer regions.
+    - Example: `VLLM_KV_CACHE_LAYOUT=BLHNC vllm serve <MODEL> --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_connector_extra_config": {"whole_row_gqa": true}}'`
+
 - `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
     - Default: `false`
     - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
