@@ -11,16 +11,25 @@ from typing import Any
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
-# HF long-form defaults.
+# HF long-form temperatures and logprob cutoff. HF's gzip cutoff is 1.35,
+# which also matches a normal sentence said twice inside one 30s chunk.
+# That retry drops the repetition (test_long_audio_request). N-gram loops
+# compress far above 2.4, so this still catches them.
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
-COMPRESSION_RATIO_THRESHOLD = 1.35
+COMPRESSION_RATIO_THRESHOLD = 2.4
 LOGPROB_THRESHOLD = -1.0
+
+
+def _ratio(raw: bytes) -> float:
+    if not raw:
+        return 0.0
+    return len(raw) / len(zlib.compress(raw))
 
 
 def compression_ratio(token_ids: Sequence[int], vocab_size: int) -> float:
     width = int(math.log2(vocab_size) / 8) + 1
-    raw = b"".join(t.to_bytes(width, "little") for t in token_ids)
-    return len(raw) / len(zlib.compress(raw))
+    raw = b"".join(int(t).to_bytes(width, "little") for t in token_ids)
+    return _ratio(raw)
 
 
 def needs_fallback(completion: CompletionOutput, vocab_size: int) -> bool:
@@ -28,7 +37,11 @@ def needs_fallback(completion: CompletionOutput, vocab_size: int) -> bool:
     # Unlike HF, vLLM strips EOS, so an immediate EOS yields no tokens at all.
     if not token_ids:
         return True
-    if compression_ratio(token_ids, vocab_size) > COMPRESSION_RATIO_THRESHOLD:
+    # Gzip the decoded text, as HF does. Token bytes are only a stand-in when
+    # the completion has not been detokenized.
+    text = completion.text
+    ratio = _ratio(text.encode()) if text else compression_ratio(token_ids, vocab_size)
+    if ratio > COMPRESSION_RATIO_THRESHOLD:
         return True
     logprob = completion.cumulative_logprob
     return logprob is not None and logprob / len(token_ids) < LOGPROB_THRESHOLD

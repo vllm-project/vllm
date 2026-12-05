@@ -19,9 +19,9 @@ LOOPING = [7, 8, 9, 10] * 80
 DIVERSE = list(range(1000, 50000, 613))
 
 
-def _completion(token_ids, cumulative_logprob=None):
+def _completion(token_ids, cumulative_logprob=None, text=""):
     return SimpleNamespace(
-        token_ids=token_ids, cumulative_logprob=cumulative_logprob, text=""
+        token_ids=token_ids, cumulative_logprob=cumulative_logprob, text=text
     )
 
 
@@ -38,6 +38,19 @@ def _completion(token_ids, cumulative_logprob=None):
 def test_needs_fallback(token_ids, cumulative_logprob, expected):
     completion = _completion(token_ids, cumulative_logprob)
     assert needs_fallback(completion, VOCAB_SIZE) is expected
+
+
+def test_repeated_sentence_is_not_treated_as_a_loop():
+    """A sentence said twice in one 30s chunk is normal long-form audio."""
+    text = "Mary had a little lamb, its fleece was white as snow. " * 2
+    completion = _completion(list(range(40)), text=text)
+    assert needs_fallback(completion, VOCAB_SIZE) is False
+
+
+def test_repeated_short_phrase_still_needs_fallback():
+    text = "thank you. " * 12
+    completion = _completion([7, 8] * 12, text=text)
+    assert needs_fallback(completion, VOCAB_SIZE) is True
 
 
 @pytest.mark.asyncio
