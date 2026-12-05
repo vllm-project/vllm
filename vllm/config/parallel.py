@@ -179,8 +179,6 @@ class PCLBConfig:
     """Pull cost in forecast tokens (None: 320 TP, 256 DP)."""
     swap_cost_floor: int = Field(default=128, ge=0, le=2**31 - 1)
     """Lower bound of the swap cost."""
-    forecast_decay: float | None = Field(default=None, ge=0.0, lt=1.0)
-    """Base decay of per-layer forecast (None: 0.88 TP, 0.80 DP)."""
     max_balanced_layers: int | None = Field(default=None, ge=1)
     """Balance only the first N MoE layers; None balances all."""
 
