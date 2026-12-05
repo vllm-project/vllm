@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -168,9 +169,11 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
-        # Callbacks for blocks released with ``unpin_blocks`` whose contents
-        # are still being read until the pool reuses them.
-        self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Callbacks for blocks released with `unpin_blocks` or registered via
+        # `watch_block_reuse` until the pool reuses them or resets.
+        self._reuse_watchers: dict[int, list[Callable[[KVCacheBlock], None]]] = {}
+        # Opt-in contiguous-ID allocation window factor (0 or 1 disables).
+        self._contiguous_alloc_window_factor: int = 0
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -685,7 +688,10 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self._contiguous_alloc_window_factor > 1 and num_blocks > 1:
+            ret = self._pop_contiguous_blocks(num_blocks)
+        else:
+            ret = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -713,11 +719,152 @@ class BlockPool:
                     self.metrics_collector.on_block_allocated(block)
         return ret
 
+    def set_contiguous_alloc_window(self, window_factor: int) -> None:
+        """Enable or disable preferring contiguous block-ID runs on allocation.
+
+        Args:
+            window_factor: Lookahead multiplier (`0` or `1` disables; `>= 2`
+                scans the oldest `window_factor * num_blocks` free blocks).
+
+        """
+        if window_factor < 0:
+            raise ValueError(f"window_factor must be non-negative, got {window_factor}")
+        self._contiguous_alloc_window_factor = window_factor
+
+    @staticmethod
+    def _select_longest_runs(
+        candidates: list[KVCacheBlock],
+        count: int,
+        pos: dict[int, int],
+    ) -> list[KVCacheBlock]:
+        """Select `count` blocks preferring longest consecutive-ID runs."""
+        if count == 0:
+            return []
+        if len(candidates) <= count:
+            return sorted(candidates, key=lambda b: b.block_id)
+
+        by_id = sorted(candidates, key=lambda b: b.block_id)
+        runs: list[list[KVCacheBlock]] = []
+        curr_run: list[KVCacheBlock] = [by_id[0]]
+        for blk in by_id[1:]:
+            if blk.block_id == curr_run[-1].block_id + 1:
+                curr_run.append(blk)
+            else:
+                runs.append(curr_run)
+                curr_run = [blk]
+        runs.append(curr_run)
+
+        runs.sort(key=lambda run: (-len(run), min(pos[b.block_id] for b in run)))
+
+        selected: list[KVCacheBlock] = []
+        remaining = count
+        for run in runs:
+            if len(run) <= remaining:
+                selected.extend(run)
+                remaining -= len(run)
+                if remaining == 0:
+                    break
+            else:
+                best_start = min(
+                    range(len(run) - remaining + 1),
+                    key=lambda i: min(pos[b.block_id] for b in run[i : i + remaining]),
+                )
+                selected.extend(run[best_start : best_start + remaining])
+                break
+
+        selected.sort(key=lambda b: b.block_id)
+        return selected
+
+    def _pop_contiguous_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Pop `num_blocks` preferring contiguous IDs in the eviction window
+        without evicting more cached blocks than `popleft_n(num_blocks)`."""
+        window_size = min(
+            self._contiguous_alloc_window_factor * num_blocks,
+            self.free_block_queue.num_free_blocks,
+        )
+        if window_size <= num_blocks:
+            return self.free_block_queue.popleft_n(num_blocks)
+
+        window = list(
+            itertools.islice(self.free_block_queue.iter_blocks_after(None), window_size)
+        )
+        pos = {b.block_id: idx for idx, b in enumerate(window)}
+        baseline_cached = (
+            sum(1 for b in window[:num_blocks] if b.block_hash is not None)
+            if self.enable_caching
+            else 0
+        )
+
+        if not self.enable_caching or baseline_cached == num_blocks:
+            selected = self._select_longest_runs(window, num_blocks, pos)
+        else:
+            uncached = [b for b in window if b.block_hash is None]
+            if len(uncached) >= num_blocks:
+                selected = self._select_longest_runs(uncached, num_blocks, pos)
+            else:
+                cached = [b for b in window if b.block_hash is not None]
+                selected = uncached + self._select_longest_runs(
+                    cached, num_blocks - len(uncached), pos
+                )
+                selected.sort(key=lambda b: b.block_id)
+
+        for block in selected:
+            self.free_block_queue.remove(block)
+        return selected
+
+    def _add_reuse_watcher(
+        self,
+        block_id: int,
+        on_reuse: Callable[[KVCacheBlock], None],
+    ) -> None:
+        watchers = self._reuse_watchers.setdefault(block_id, [])
+        if on_reuse not in watchers:
+            watchers.append(on_reuse)
+
+    def watch_block_reuse(
+        self,
+        block_ids: Iterable[int],
+        on_reuse: Callable[[KVCacheBlock], None],
+    ) -> None:
+        """Register a callback to fire when any given block is next reused.
+
+        Does not alter reference counts or free-queue membership.
+        """
+        for block_id in block_ids:
+            if not 0 <= block_id < len(self.blocks):
+                raise ValueError(
+                    f"block_id {block_id} out of range [0, {len(self.blocks)})"
+                )
+            if self.blocks[block_id].is_null:
+                raise ValueError("Cannot watch null_block for reuse")
+            self._add_reuse_watcher(block_id, on_reuse)
+
+    def unwatch_block_reuse(
+        self,
+        block_ids: Iterable[int],
+        on_reuse: Callable[[KVCacheBlock], None] | None = None,
+    ) -> None:
+        """Remove `on_reuse` (or all watchers when `None`) for `block_ids`."""
+        for block_id in block_ids:
+            if on_reuse is None:
+                self._reuse_watchers.pop(block_id, None)
+                continue
+            watchers = self._reuse_watchers.get(block_id)
+            if watchers is None:
+                continue
+            try:
+                watchers.remove(on_reuse)
+            except ValueError:
+                continue
+            if not watchers:
+                del self._reuse_watchers[block_id]
+
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
-            watcher = self._reuse_watchers.pop(block.block_id, None)
-            if watcher is not None:
-                watcher(block)
+            watchers = self._reuse_watchers.pop(block.block_id, None)
+            if watchers is not None:
+                for watcher in watchers:
+                    watcher(block)
 
     def unpin_blocks(
         self,
@@ -735,7 +882,7 @@ class BlockPool:
         for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
-            self._reuse_watchers[block.block_id] = on_reuse
+            self._add_reuse_watcher(block.block_id, on_reuse)
             if block.ref_cnt == 0:
                 released.append(block)
         self.free_block_queue.append_n(released)
