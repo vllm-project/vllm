@@ -473,7 +473,10 @@ class AiterTritonPerTensorFp8ScaledMMLinearKernel(ROCmFP8ScaledMMLinearKernel):
             return False, "requires ROCm."
         if current_platform.is_fp8_fnuz():
             return False, "requires OCP FP8, FNUZ is not supported."
-        if not rocm_aiter_ops.is_linear_fp8_enabled():
+        if not (
+            rocm_aiter_ops.is_linear_fp8_enabled()
+            or rocm_aiter_ops.is_rdna_linear_enabled()
+        ):
             return (
                 False,
                 (
