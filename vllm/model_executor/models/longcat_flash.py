@@ -74,6 +74,7 @@ from .interfaces import SupportsLoRA, SupportsPP
 from .utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    checkpoint_params_dict,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -466,7 +467,7 @@ class FlashModel(nn.Module):
         expert_params_mapping = self.get_expert_mapping()
         loaded_params: set[str] = set()
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue

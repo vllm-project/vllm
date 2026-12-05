@@ -35,6 +35,7 @@ from .laguna import LagunaDecoderLayer
 from .qwen3_dflash import DFlashQwen3Model
 from .utils import (
     AutoWeightsLoader,
+    checkpoint_params_dict,
     get_draft_quant_config,
     maybe_prefix,
     process_eagle_weight,
@@ -219,7 +220,7 @@ class DFlashLagunaModel(DFlashQwen3Model, EagleModelMixin):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if self.quant_config is not None:
             weights = self.quant_config.get_cache_scale_mapper().apply(weights)
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "scale" in name:

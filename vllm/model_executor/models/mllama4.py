@@ -84,7 +84,12 @@ from .interfaces import (
     SupportsPP,
 )
 from .llama4 import Llama4ForCausalLM
-from .utils import AutoWeightsLoader, StageMissingLayer, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    StageMissingLayer,
+    checkpoint_params_dict,
+    maybe_prefix,
+)
 from .vision import is_vit_use_data_parallel, run_dp_sharded_vision_model
 
 
@@ -1133,7 +1138,7 @@ class Llama4ForConditionalGeneration(
             (".feed_forward.gate_up_proj", ".feed_forward.gate_proj", 0),
             (".feed_forward.gate_up_proj", ".feed_forward.up_proj", 1),
         ]
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         updated_params: set[str] = set()
 
         # Stream thelanguage-model weights straight into

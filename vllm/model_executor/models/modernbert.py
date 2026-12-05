@@ -33,7 +33,12 @@ from vllm.sequence import IntermediateTensors
 
 from .interfaces import SupportsCrossEncoding, SupportsLoRA
 from .interfaces_base import attn_type, default_pooling_type
-from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    checkpoint_params_dict,
+    maybe_prefix,
+)
 
 
 class ModernBertEmbeddings(nn.Module):
@@ -280,7 +285,7 @@ class ModernBertModel(nn.Module, SupportsLoRA):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         weights = self.hf_to_vllm_mapper.apply(weights)
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if name.endswith(".bias") and name not in params_dict:
@@ -399,7 +404,7 @@ class ModernBertForSequenceClassification(nn.Module, SupportsCrossEncoding):
 
         self.model.load_weights(weight_filter())
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
 
         for name, loaded_weight in self_weights:
             if name.startswith("classifier"):

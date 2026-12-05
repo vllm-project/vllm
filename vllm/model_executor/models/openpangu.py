@@ -73,6 +73,7 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
+    checkpoint_params_dict,
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -1066,7 +1067,7 @@ class OpenPanguModel(nn.Module):
         # The attention layout is config-dependent: MLA with a fused low-rank
         # projection, MLA without it, or standard qkv. Only add the stacked
         # entries whose fused target actually exists as a parameter.
-        param_names = list(dict(self.named_parameters()))
+        param_names = list(checkpoint_params_dict(self))
         if any(".fused_qkv_a_proj." in n for n in param_names):
             stacked[".q_a_proj"] = (".fused_qkv_a_proj", 0)
             stacked[".kv_a_proj_with_mqa"] = (".fused_qkv_a_proj", 1)

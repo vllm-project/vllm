@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from transformers import DeepseekV2Config
 
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -56,7 +57,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     get_masked_input_and_mask,
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
-from vllm.model_executor.models.deepseek_v2 import DeepSeekV2FusedQkvAProjLinear
+from vllm.model_executor.models.deepseek_v2 import (
+    DeepSeekV2FusedQkvAProjLinear,
+    DeepseekV2Model,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -273,6 +277,53 @@ def test_base_layer_with_lora_delegates_load_weights():
 
     assert layer.load_weights(weights) == {"weight"}
     assert base_layer.loaded_weights == weights
+
+
+@pytest.mark.parametrize("peft_names", [False, True])
+def test_hand_rolled_loader_takes_checkpoint_names_under_lora(dist_init, peft_names):
+    """A hand-rolled `load_weights` loads LoRA-wrapped dense and expert layers
+    from plain or PEFT (`base_layer`) names and reports the plain names."""
+    from vllm.lora.model_manager import accept_peft_weight_names
+
+    def load_expert(param, weight, name, shard_id, expert_id, return_success):
+        param.data[expert_id] = weight
+        return True
+
+    experts = BaseLayerWithLoRA()
+    experts.base_layer = torch.nn.Module()
+    experts.base_layer.routed_experts = torch.nn.Module()
+    w13 = torch.nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+    w13.weight_loader = load_expert
+    experts.base_layer.routed_experts.w13_weight = w13
+    o_proj = RowParallelLinearWithLoRA(RowParallelLinear(4, 4, bias=False))
+    layer = torch.nn.Module()
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.o_proj = o_proj
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = experts
+    model = DeepseekV2Model.__new__(DeepseekV2Model)
+    torch.nn.Module.__init__(model)
+    model.config = DeepseekV2Config(n_routed_experts=2, num_hidden_layers=1)
+    model.use_mha = False
+    model.num_redundant_experts = 0
+    model.fused_shared_expert_layers = set()
+    model.layers = torch.nn.ModuleList([layer])
+    accept_peft_weight_names(model)  # as `LoRAModelManager` does
+
+    leaf = "base_layer.weight" if peft_names else "weight"
+    loaded = model.load_weights(
+        [
+            (f"layers.0.self_attn.o_proj.{leaf}", torch.ones(4, 4)),
+            (f"layers.0.mlp.experts.1.gate_proj.{leaf}", torch.ones(4)),
+        ]
+    )
+
+    assert loaded == {
+        "layers.0.self_attn.o_proj.weight",
+        "layers.0.mlp.experts.routed_experts.w13_weight",
+    }
+    assert torch.equal(o_proj.base_layer.weight, torch.ones(4, 4))
+    assert torch.equal(w13[1], torch.ones(4))
 
 
 def test_moe_lora_reload_processes_routed_experts_once(default_vllm_config):

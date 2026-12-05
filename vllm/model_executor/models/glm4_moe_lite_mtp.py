@@ -61,6 +61,7 @@ from .glm4_moe_lite import (
 )
 from .interfaces import SupportsPP
 from .utils import (
+    checkpoint_params_dict,
     extract_layer_index,
     get_fused_shared_expert_layers,
     get_spec_layer_idx_from_weight_name,
@@ -295,7 +296,7 @@ class Glm4MoeLiteMTP(nn.Module, SupportsPP, Glm4MixtureOfExperts):
             + (self.config.n_shared_experts if fused_shared_expert_layers else 0),
         )
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:

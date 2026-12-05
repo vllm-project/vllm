@@ -93,7 +93,7 @@ def test_model_refits_lora_wrapped_conv(dist_init, tmp_path):
             (f"layers.0.self_attn.{part}_conv1d.weight", weight)
             for part, weight in zip("qkv", weights, strict=True)
         )
-    assert loaded == {"layers.0.self_attn.conv1d.base_layer.weight"}
+    assert loaded == {"layers.0.self_attn.conv1d.weight"}
     assert torch.equal(_kernel_view(attn.conv1d), torch.cat(weights).squeeze(1))
 
 

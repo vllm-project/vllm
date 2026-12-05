@@ -47,7 +47,10 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     remap_moe_expert_weights,
 )
-from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.model_executor.models.utils import (
+    checkpoint_params_dict,
+    sequence_parallel_chunk,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -563,7 +566,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
         weights: Iterable[tuple[str, torch.Tensor]],
         stacked_params_mapping: list[tuple[str, str, str]],
     ) -> set[str]:
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
 
         use_ep = self.parallel_config.enable_expert_parallel
@@ -750,7 +753,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
         weights: Iterable[tuple[str, torch.Tensor]],
         stacked_params_mapping: list[tuple[str, str, str]],
     ) -> set[str]:
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
 
         use_ep = self.parallel_config.enable_expert_parallel
@@ -1156,7 +1159,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
         weights: Iterable[tuple[str, torch.Tensor]],
         stacked_params_mapping: list[tuple[str, str, str]],
     ) -> set[str]:
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
 
         use_ep = self.parallel_config.enable_expert_parallel
@@ -1278,12 +1281,9 @@ class GptOssModel(nn.Module, EagleModelMixin):
         if not separator or not expert_id_str.isdigit():
             return None
         expert_id = int(expert_id_str)
-        for base_layer_prefix in ("", "base_layer."):
-            fused_name = (
-                f"{prefix}.mlp.experts.{base_layer_prefix}routed_experts.{param_suffix}"
-            )
-            if fused_name in params_dict:
-                return expert_id, fused_name, shard_id
+        fused_name = f"{prefix}.mlp.experts.routed_experts.{param_suffix}"
+        if fused_name in params_dict:
+            return expert_id, fused_name, shard_id
         return None
 
     @classmethod

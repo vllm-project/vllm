@@ -144,7 +144,7 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
     )
     draft.pad_shared_expert = False
     draft.quant_config = None
-    draft.named_parameters = lambda: [(param_name, param)]
+    draft.named_parameters = lambda **kwargs: [(param_name, param)]
 
     # With EP=2, rank 0 owns physical slots 0..4; slots 0 and 4 both map to expert 0.
     checkpoint_weight = torch.tensor([3.0, 7.0])

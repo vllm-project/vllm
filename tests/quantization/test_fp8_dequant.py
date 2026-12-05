@@ -403,6 +403,7 @@ def test_glm5next_attn_loader_renames_weight_scale(model_config, lora_wrapped):
     from vllm.config.lora import LoRAConfig
     from vllm.lora.layers import MergedColumnParallelLinearWithLoRA
     from vllm.lora.utils import from_layer
+    from vllm.model_executor.models.utils import checkpoint_params_dict
     from vllm.models.glm5next.common.model import _mla_proj_checkpoint_tensor
 
     model = _MlaModel("block")
@@ -416,9 +417,10 @@ def test_glm5next_attn_loader_renames_weight_scale(model_config, lora_wrapped):
         assert isinstance(model.qkv_a, MergedColumnParallelLinearWithLoRA)
     projection = model.qkv_a
     prefix = "layers.3.self_attn"
+    named = torch.nn.ModuleDict({"fused_qkv_a_proj": projection})
     params = {
-        f"language_model.model.{prefix}.fused_qkv_a_proj.{name}": param
-        for name, param in projection.named_parameters()
+        f"language_model.model.{prefix}.{name}": param
+        for name, param in checkpoint_params_dict(named).items()
     }
     config = Glm5NextTextConfig(kv_lora_rank=_OUT[1])
     checkpoint = _mla_checkpoint(53, "block")

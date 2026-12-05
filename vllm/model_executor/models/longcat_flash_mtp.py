@@ -23,7 +23,7 @@ from vllm.sequence import IntermediateTensors
 
 from .deepseek_v2 import DeepseekV2DecoderLayer
 from .longcat_flash import scale_mla_lora_norms_on_load
-from .utils import maybe_prefix
+from .utils import checkpoint_params_dict, maybe_prefix
 
 
 class LongCatMultiTokenPredictorLayer(nn.Module):
@@ -209,7 +209,7 @@ class LongCatFlashMTP(nn.Module):
             "model.mtp.norm.weight": "final_layernorm.weight",
         }
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:

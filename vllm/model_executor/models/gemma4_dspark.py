@@ -33,7 +33,7 @@ from .qwen3_dspark import (
     DSparkMarkovHead,
     Qwen3DSparkForCausalLM,
 )
-from .utils import extract_layer_index, maybe_prefix
+from .utils import checkpoint_params_dict, extract_layer_index, maybe_prefix
 
 
 class Gemma4DSparkAttention(Gemma4MTPAttention):
@@ -331,7 +331,7 @@ class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked = [("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1)]
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         for name, w in weights:

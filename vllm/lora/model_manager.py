@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TypeVar
 
 import torch
@@ -60,6 +61,23 @@ DEFAULT_LANGUAGE_WRAPPER_KEY = "language_model"
 
 
 class SupportsLoRAModel(nn.Module, SupportsLoRA): ...
+
+
+def accept_peft_weight_names(model: nn.Module) -> None:
+    """Make `model.load_weights` drop PEFT's `.base_layer.` from incoming names,
+    since its loaders take checkpoint names, which LoRA wrapping leaves as is."""
+    load_weights = getattr(model, "load_weights", None)
+    if load_weights is None:
+        return
+
+    @functools.wraps(load_weights)
+    def checkpoint_load_weights(
+        weights: Iterable[tuple[str, torch.Tensor]], *args, **kwargs
+    ):
+        weights = ((n.replace(".base_layer.", "."), w) for n, w in weights)
+        return load_weights(weights, *args, **kwargs)
+
+    model.load_weights = checkpoint_load_weights
 
 
 class AdapterLRUCache(LRUCache[int, T]):
@@ -165,6 +183,7 @@ class LoRAModelManager:
         )
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
         self._create_lora_modules()
+        accept_peft_weight_names(self.model)
 
         self._classification_head: tuple[str, BaseClassificationHeadWithLoRA] | None = (
             None

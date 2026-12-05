@@ -26,7 +26,12 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV3ForCausalLM,
 )
 
-from .utils import AutoWeightsLoader, maybe_prefix, process_eagle_weight
+from .utils import (
+    AutoWeightsLoader,
+    checkpoint_params_dict,
+    maybe_prefix,
+    process_eagle_weight,
+)
 
 
 @support_torch_compile
@@ -116,7 +121,7 @@ class DeepseekV2Model(nn.Module):
             num_experts=self.config.n_routed_experts,
         )
 
-        params_dict = dict(self.named_parameters())
+        params_dict = checkpoint_params_dict(self)
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:

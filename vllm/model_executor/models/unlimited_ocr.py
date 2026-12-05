@@ -104,6 +104,7 @@ from .deepseek_ocr import (
     DeepseekOCRProcessingInfo,
 )
 from .utils import (
+    checkpoint_params_dict,
     get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -368,7 +369,7 @@ class UnlimitedOCR2Model(DeepseekV2Model):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = dict(self.named_parameters())
+        params = checkpoint_params_dict(self)
         loaded = set()
 
         def backbone_weights():
