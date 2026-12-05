@@ -563,6 +563,8 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
 Use `--enable-lora-embedding-modules` to enable both alongside the default modules. The Python `LLM` argument is `enable_lora_embedding_modules=True`.
 
+For a compressed-tensors model with packed INT input embeddings, use `--lora-target-modules embed_tokens` to enable input embedding LoRA without enabling `lm_head` LoRA.
+
 ```bash
 vllm serve model --enable-lora --enable-lora-embedding-modules
 ```
