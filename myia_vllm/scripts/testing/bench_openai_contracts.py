@@ -31,11 +31,14 @@ inside words). Parse both answers and compare decoded values instead.
 
 The key is read from ``--key-env`` (default OPENAI_API_KEY) or, if absent, by
 regex from ``--env-file``; no Authorization header is sent when there is none.
-It is never printed: only its sha256[:12]. Results go to ``--out`` as JSON
-(never inside the repository: they carry the seat's measurements). Each run
-keeps ``stages`` and ``failures`` (per-stage reasons, capped at 200 distinct
-texts, no answers or prompts), so a failing report still says why. The printed
-banner and the report carry ``--base``: keep them out of public issues.
+It is never printed: only its sha256[:12]. An echoed key in an error body is
+scrubbed from ``detail`` before it reaches the report, and a non-numeric
+``usage.completion_tokens`` is dropped rather than summed. Results go to
+``--out`` as JSON (never inside the repository: they carry the seat's
+measurements). Each run keeps ``stages`` and ``failures`` (per-stage reasons,
+capped at 200 distinct texts, no answers or prompts), so a failing report still
+says why. The printed banner and the report carry ``--base``: keep them out of
+public issues.
 """
 import argparse
 import hashlib
@@ -48,6 +51,19 @@ import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+
+def secret_of(headers):
+    """The credential the client presents, so any echo of it can be scrubbed."""
+    for name, value in (headers or {}).items():
+        if name.lower() == "authorization" and isinstance(value, str):
+            parts = value.split(None, 1)
+            return parts[1].strip() if len(parts) == 2 else ""
+    return ""
+
+
+def scrub(text, secret):
+    return text.replace(secret, "<key>") if secret and secret in text else text
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_voltron_contracts as vc  # noqa: E402
@@ -148,6 +164,7 @@ def answer_text(payload):
 class Client:
     def __init__(self, base, headers, timeout, model, max_tokens, temperature, template_kwargs):
         self.base, self.headers, self.timeout = base.rstrip("/"), headers, timeout
+        self.secret = secret_of(headers)
         self.model, self.max_tokens = model, max_tokens
         self.temperature, self.template_kwargs = temperature, template_kwargs
 
@@ -173,7 +190,13 @@ class Client:
                "detail": ""}
         if status != 200:
             out["stage"] = f"http_{status}"
-            out["detail"] = raw[:160].decode("utf-8", "replace")
+            # Scrub before truncating. Cutting at 160 bytes first would leave a
+            # recognisable prefix of the key in ``detail`` whenever the key
+            # straddles that byte. The window only has to cover the retained
+            # cut: 160 characters is at most 640 bytes, so 4 KiB always holds
+            # any occurrence that survives truncation.
+            body = raw[:4096].decode("utf-8", "replace")
+            out["detail"] = scrub(body, self.secret)[:160]
             return out
         try:
             payload = json.loads(raw.decode("utf-8", "replace"))
@@ -187,7 +210,9 @@ class Client:
             text, stage = answer_text(payload)
             out["served"] = str(payload.get("model") or "")
             usage = payload.get("usage") or {}
-            out["completion_tokens"] = usage.get("completion_tokens")
+            v = usage.get("completion_tokens")
+            # A non-numeric count (a string, a dict) must not reach sum() below.
+            out["completion_tokens"] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
         except Exception as exc:
             out["stage"], out["detail"] = "shape", f"{type(exc).__name__}: {exc}"[:200]
             return out
