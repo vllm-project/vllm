@@ -502,7 +502,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             for d_req_id, (transfer_id, needs_data) in request.reqs.items():
                 send_meta = self.reqs_need_send.get(transfer_id)
                 if send_meta is None:
-                    if transfer_id in self._expired_transfer_ids:
+                    if transfer_id in self._freed_transfer_ids:
                         # The prefiller freed these blocks already; waiting for
                         # them would only end at the ready timeout.
                         logger.warning(
