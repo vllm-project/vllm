@@ -6,7 +6,7 @@
 Up to 8 verify tokens x GQA 8 (64 query columns) per KV head (for fewer tokens the
 unused columns duplicate the last token and their tiles are trimmed), one wave per KV
 head, one workgroup per (request, split); BF16 Q, FP8 e4m3 paged KV
-`[pages, 16 or 32, kv_heads, 64]`, split-KV FP32 partials. QK and PV run on BF16
+`[pages, 16 or 32, kv_heads, 64]`, split-KV FP16 partials. QK and PV run on BF16
 MFMAs (K and V upcast exactly from FP8).
 
 Transposed form per wave: S^T = K Q^T (keys x query columns) and O^T = V^T P^T on
@@ -61,6 +61,9 @@ RESCALE = 8.0
 # = 0, never NaN.
 M_INIT = -1.0e30
 LDS_CU = 160 * 1024  # gfx950 LDS per CU
+# LDS row of the sliding-window epilogue's transpose (64 FP16 dims + 16 bytes of
+# padding, so the 16 columns of a tile start in different banks)
+XROW = 144
 
 
 def _raw(v):
@@ -174,7 +177,9 @@ def _launcher(
         # occupancy pin: V stages padded so at most wg_per_cu workgroups share a CU (the
         # grid is sized for exactly that; when registers allow 2 waves / SIMD the
         # dispatcher otherwise stacks workgroups unevenly)
-        v: fx.Array[fx.Int8, max(kvh * lds_wave, LDS_CU // wg_per_cu - 1024), 16]
+        v: fx.Array[
+            fx.Int8, max(kvh * (lds_wave + 16 * XROW), LDS_CU // wg_per_cu - 1024), 16
+        ]
 
     @flyc.kernel(name="gqa_verify_fly")
     def kernel(
@@ -221,7 +226,9 @@ def _launcher(
         else:
             k_v = buffer_view(k, fx.Int32, 4)
             v_v = buffer_view(v, fx.Int32, 4)
-        p_v = buffer_view(part, fx.Float32, 4)
+        # FP16 partials, 4 (p8_v) or 8 (p16_v) per access
+        p8_v = buffer_view(part, fx.Int32, 2)
+        p16_v = buffer_view(part, fx.Int32, 4)
         m_v = buffer_view(maxi, fx.Float32)
         d_v = buffer_view(den, fx.Float32)
 
@@ -245,12 +252,16 @@ def _launcher(
             begin = bal_begin
             end = (bal_end < nchunks).select(bal_end, nchunks)
         else:
-            # chunks per split rounded up to whole slot groups, so only the last busy
-            # split runs dummy chunks
-            span = nchunks - first
-            cps = ((span + splits - 1) // splits + NS - 1) // NS * NS
-            begin = first + split * cps
-            end = (begin + cps < nchunks).select(begin + cps, nchunks)
+            # in whole slot groups: split 0 takes the window's first group (its
+            # masked head), the others the rest evenly; only the last busy split
+            # runs dummy chunks
+            rest = (nchunks - first + NS - 1) // NS - 1
+            rest = (rest > 0).select(rest, fx.Int32(0))
+            per = (rest + splits - 2) // (splits - 1)
+            g0 = (split > 0).select(1 + (split - 1) * per, fx.Int32(0))
+            begin = first + g0 * NS
+            end = begin + (split > 0).select(per, fx.Int32(1)) * NS
+            end = (end < nchunks).select(end, nchunks)
         begin = (begin < end).select(begin, end)
         start = begin
         if fx.const_expr(window):
@@ -576,10 +587,9 @@ def _launcher(
             n = li + 16 * nt
             t = col_tok(n)
             qh = n % GQA
-            if fx.const_expr(balanced):
-                state = (work * ql + t) * heads + h * GQA + qh
-            else:
-                state = ((seq * ql + t) * heads + h * GQA + qh) * splits + split
+            # partial row (workgroup, token, head); for sliding windows the workgroup
+            # is request * splits + split
+            state = (work * ql + t) * heads + h * GQA + qh
             l2 = fx.Vector(l_run[nt], shape=2, dtype=fx.Float32)
             l_tot = _allreduce_groups(arith.addf(_raw(l2[0]), _raw(l2[1])), False)
             m_fin = arith.subf(
@@ -587,13 +597,51 @@ def _launcher(
             )
             m_v[state] = fx.Float32(m_fin)
             d_v[state] = fx.Float32(l_tot)
-            for mt in range_constexpr(4):
-                store_vec(
-                    p_v,
-                    state * HD + mt * 16 + g * 4,
-                    fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32),
-                    4,
-                )
+            # partials are FP16 O / l: a convex combination of V rows
+            lt = fx.Float32(l_tot)
+            inv_l = (lt > fx.Float32(0.0)).select(fx.Float32(1.0) / lt, fx.Float32(0.0))
+            if fx.const_expr(balanced):
+                for mt in range_constexpr(4):
+                    o16 = (
+                        fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32)
+                        * inv_l
+                    ).to(fx.Float16)
+                    store_vec(
+                        p8_v,
+                        state * (HD // 2) + mt * 8 + g * 2,
+                        o16.bitcast(fx.Int32),
+                        2,
+                    )
+            else:
+                # short splits: the partial stores are a large part of the call. The
+                # column tile goes through wave-private LDS ([column][dim] rows) so
+                # each store instruction writes 1 KB of consecutive rows instead of
+                # pieces of 16 rows. Lanes read rows other lanes wrote: no barrier, as
+                # one wave's LDS accesses execute in issue order (as for the V stages)
+                xbase = kvh * lds_wave + h * (16 * XROW)
+                for mt in range_constexpr(4):
+                    o16 = (
+                        fx.Vector(o_acc[mt * NT + nt], shape=4, dtype=fx.Float32)
+                        * inv_l
+                    ).to(fx.Float16)
+                    fx.ptr_store(
+                        o16.bitcast(fx.Int32),
+                        vptr + fx.Int64(xbase + li * XROW + mt * 32 + g * 8),
+                    )
+                for i in range_constexpr(2):
+                    c = 8 * i + lane // 8
+                    n_c = c + 16 * nt
+                    row = (work * ql + col_tok(n_c)) * heads + h * GQA + n_c % GQA
+                    raw = fx.ptr_load(
+                        vptr + fx.Int64(xbase + c * XROW + (lane % 8) * 16),
+                        T.vec(4, T.i32),
+                    )
+                    store_vec(
+                        p16_v,
+                        row * (HD // 2) + (lane % 8) * 4,
+                        fx.Vector(raw, shape=4, dtype=fx.Int32),
+                        4,
+                    )
 
     @flyc.jit
     def launch(
@@ -649,11 +697,13 @@ def _partials(
     wgmap=None,
     window=0,
 ):
-    """FP32 split-KV partials plus max / denom (log2 domain).
+    """Split-KV partials (FP16, normalized by their denominators) plus FP32 max /
+    denom (log2 domain).
 
-    Sliding window (`wgmap` None): equal splits, partials `[tokens, heads, splits(,
-    64)]`. Full attention (`wgmap` from `balance_map`): `splits` is the workgroup
-    count G and the partials are `[G, query_len, heads(, 64)]`, indexed by workgroup.
+    Sliding window (`wgmap` None): `pick_window_splits`, partials `[requests,
+    splits, query_len, heads(, 64)]`. Full attention (`wgmap` from
+    `balance_map`): `splits` is the workgroup count G and the partials are
+    `[G, query_len, heads(, 64)]`, indexed by workgroup.
     """
     import torch
 
@@ -667,8 +717,8 @@ def _partials(
         return 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
 
     addr64 = max(_span(k), _span(v)) * k.element_size() >= 2**31
-    st = (splits, query_len, heads) if balanced else (q.shape[0], heads, splits)
-    part = torch.empty((*st, HD), dtype=torch.float32, device=q.device)
+    st = (splits, query_len, heads) if balanced else (n, splits, query_len, heads)
+    part = torch.empty((*st, HD), dtype=torch.float16, device=q.device)
     maxi = torch.empty(st, dtype=torch.float32, device=q.device)
     den = torch.empty(st, dtype=torch.float32, device=q.device)
     _run_compiled(
@@ -706,6 +756,29 @@ def _partials(
 
 
 @triton.jit
+def _store_output(
+    OUT,
+    o,
+    token,
+    head,
+    o_stride_0,
+    o_stride_1,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
+):
+    # a row's 64 dims, optionally through RMSNorm (no weight) x sigmoid(gate)
+    d = tl.arange(0, 64)
+    if GATED:
+        # the norm sees the attention output in the output dtype, as unfused
+        o = o.to(OUT.dtype.element_ty).to(tl.float32)
+        gate = tl.load(GATE + token * g_stride_0 + head * 64 + d).to(tl.float32)
+        o = o * (1 / tl.sqrt(tl.sum(o * o, axis=0) / 64 + EPS)) * tl.sigmoid(gate)
+    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, o)
+
+
+@triton.jit
 def _reduce_splits(
     PARTIAL,
     MAXIMUM,
@@ -716,34 +789,67 @@ def _reduce_splits(
     SPLITS: tl.constexpr,
     o_stride_0,
     o_stride_1,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
+    QLEN: tl.constexpr,
+    BLOCK_S: tl.constexpr,
 ):
-    # log2-domain merge of a row's equal splits
+    # log2-domain merge of a row's splits
     token, head = tl.program_id(0), tl.program_id(1)
-    segments = tl.arange(0, SPLITS)
+    segments = tl.arange(0, BLOCK_S)
+    valid_s = segments < SPLITS
     d = tl.arange(0, 64)
-    index = (token * HEADS + head) * SPLITS + segments
-    maximum = tl.load(MAXIMUM + index)
-    denom = tl.load(DENOM + index)
+    index = ((token // QLEN * SPLITS + segments) * QLEN + token % QLEN) * HEADS + head
+    maximum = tl.load(MAXIMUM + index, mask=valid_s, other=float("-inf"))
+    denom = tl.load(DENOM + index, mask=valid_s, other=0.0)
     global_max = tl.max(tl.where(denom > 0, maximum, float("-inf")), axis=0)
     global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
     weights = tl.where(denom > 0, tl.exp2(maximum - global_max), 0.0)
     total = tl.sum(denom * weights, axis=0)
-    partial = tl.load(PARTIAL + index[:, None] * 64 + d[None, :])
-    accum = tl.sum(partial * weights[:, None], axis=0)
+    # the partials are O / denom
+    partial = tl.load(
+        PARTIAL + index[:, None] * 64 + d[None, :], mask=valid_s[:, None], other=0.0
+    ).to(tl.float32)
+    accum = tl.sum(partial * (denom * weights)[:, None], axis=0)
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        EPS,
+        GATED,
+    )
 
 
-def pick_window_splits(num_seqs: int, kv_heads: int, num_cus: int) -> int:
-    """Splits per request of the sliding-window verify (a power of two). A window
-    spans few chunks: one or two requests split it finely, larger batches use fewer,
-    longer splits once the grid covers the CUs.
+def pick_window_splits(
+    num_seqs: int, kv_heads: int, num_cus: int, window: int, query_len: int
+) -> int:
+    """Splits per request of the sliding-window verify: the first split takes the
+    window's first slot group, the others `g` slot groups each: one group for up to
+    4 requests, then three up to 16 (two up to 8 with 2 or fewer KV heads), then the
+    fewest groups from five up that keep the grid within one workgroup per CU (two
+    with 2 or fewer KV heads). The partial stores and the merge grow with the grid,
+    so medium batches take longer splits than the CUs would allow.
     """
-    if num_seqs <= 2:
-        return 64 // num_seqs
-    if num_seqs * 16 <= num_cus:
-        return 16
-    return 8 if num_seqs * kv_heads * 2 <= num_cus else 4
+    groups = ((window + query_len + CHUNK - 1) // CHUNK + NS) // NS
+    few = kv_heads <= 2
+    if num_seqs <= 4:
+        g = 1
+    elif num_seqs <= 16:
+        g = 2 if few and num_seqs <= 8 else 3
+    else:
+        slots = num_cus * (2 if few else 1)
+        g = 5
+        while num_seqs * (1 + -(-(groups - 1) // g)) > slots and g < groups:
+            g += 1
+    return 1 + max(1, -(-(groups - 1) // g))
 
 
 def gqa_verify_window(
@@ -760,9 +866,15 @@ def gqa_verify_window(
     query_len,
     window,
     num_cus,
+    gate=None,
+    eps=0.0,
 ):
-    """Sliding-window verify with equal splits per request, merged into `out`."""
-    splits = pick_window_splits(seq_lens.numel(), k.shape[2], num_cus)
+    """Sliding-window verify split per request (`pick_window_splits`), merged into
+    `out` (with a `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per
+    head)."""
+    splits = pick_window_splits(
+        seq_lens.numel(), k.shape[2], num_cus, window, query_len
+    )
     partial, maximum, denom = _partials(
         q,
         k,
@@ -787,6 +899,12 @@ def gqa_verify_window(
         splits,
         out.stride(0),
         out.stride(1),
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        eps,
+        gate is not None,
+        query_len,
+        triton.next_power_of_2(splits),
         num_warps=2,
     )
 
@@ -875,6 +993,10 @@ def _reduce_balanced(
     o_stride_0,
     o_stride_1,
     QLEN: tl.constexpr,
+    GATE,
+    g_stride_0,
+    EPS,
+    GATED: tl.constexpr,
 ):
     # log2-domain merge, online over the request's variable workgroup range
     token, head = tl.program_id(0), tl.program_id(1)
@@ -896,14 +1018,26 @@ def _reduce_balanced(
         m_new = tl.maximum(m_run, tl.max(tl.where(valid, maximum, -1.0e30), axis=0))
         alpha = tl.exp2(m_run - m_new)
         weights = tl.where(valid, tl.exp2(maximum - m_new), 0.0)
+        # the partials are O / denom
         partial = tl.load(
             PARTIAL + index[:, None] * 64 + d[None, :], mask=sm[:, None], other=0.0
-        )
-        accum = accum * alpha + tl.sum(partial * weights[:, None], axis=0)
+        ).to(tl.float32)
+        accum = accum * alpha + tl.sum(partial * (denom * weights)[:, None], axis=0)
         total = total * alpha + tl.sum(denom * weights, axis=0)
         m_run = m_new
     inverse = tl.where(total > 0, 1.0 / total, 0.0) * tl.load(V_SCALE)
-    tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
+    _store_output(
+        OUT,
+        accum * inverse,
+        token,
+        head,
+        o_stride_0,
+        o_stride_1,
+        GATE,
+        g_stride_0,
+        EPS,
+        GATED,
+    )
 
 
 MAP_BLOCK_G = 16
@@ -911,6 +1045,12 @@ MAP_WARPS = 4
 TWO_WG_PER_CU_MIN_REQUESTS = 24
 # with 2 or fewer KV heads (one wave each) a single workgroup per CU leaves SIMDs idle
 TWO_WG_PER_CU_MIN_REQUESTS_FEW_HEADS = 3
+
+
+def reduce_block(groups: int, num_seqs: int) -> int:
+    """Partials the balanced merge reads per step: a request owns about groups /
+    num_seqs workgroups, so few requests mean long rows (one owns them all)."""
+    return min(128, max(32, triton.next_power_of_2(-(-groups // num_seqs))))
 
 
 def pick_balanced(
@@ -976,8 +1116,11 @@ def gqa_verify_balanced(
     query_len,
     grid,
     maps,
+    gate=None,
+    eps=0.0,
 ):
-    """Full-attention verify on the length-balanced grid, merged into `out`.
+    """Full-attention verify on the length-balanced grid, merged into `out` (with
+    a `gate`: through RMSNorm (no weight, `eps`) x sigmoid(gate) per head).
 
     `grid` is `pick_balanced`'s (groups, wg_per_cu, waves_per_eu); `maps` the
     `balance_map` of `seq_lens` for those groups.
@@ -1006,9 +1149,13 @@ def gqa_verify_balanced(
         v_scale,
         wgstart,
         q.shape[1],
-        16,
+        reduce_block(groups, seq_lens.numel()),
         out.stride(0),
         out.stride(1),
         query_len,
+        out if gate is None else gate,
+        0 if gate is None else gate.stride(0),
+        eps,
+        gate is not None,
         num_warps=2,
     )

@@ -20,6 +20,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -1276,6 +1277,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 "needs gfx942 or gfx950 and an FP8 KV cache in the default layout."
             )
 
+        # The decode kernels apply `output_gate` in their merge epilogue.
+        self.supports_output_norm_gate = self._fast_verify
+
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
                 "Only decoder self-attention is supported for "
@@ -1529,6 +1533,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with AiterFlashAttention.
 
@@ -1545,6 +1550,10 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 by this backend.
             output_block_scale: Block scale for fused output quantization;
                 not supported by this backend.
+            output_gate: Only when `supports_output_norm_gate`: the output is
+                RMSNorm(o) * sigmoid(output_gate) per head, with no norm weight
+                and `layer.output_norm_gate_eps`; shape = [num_tokens, num_heads,
+                head_size], contiguous per token (any row stride).
 
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -1558,11 +1567,46 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 "fused output quantization is not yet supported "
                 "for AiterFlashAttentionImpl"
             )
-
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
+        gated = self._forward(
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output,
+            output_gate,
+        )
+        if output_gate is not None:
+            start = attn_metadata.num_decode_tokens if gated else 0
+            end = attn_metadata.num_actual_tokens
+            if start < end:
+                output[start:end] = rms_norm_gated(
+                    output[start:end],
+                    output_gate[start:end],
+                    None,
+                    None,
+                    "sigmoid",
+                    eps=layer.output_norm_gate_eps,
+                )
+        return output
 
+    def _forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        kv_cache: torch.Tensor,
+        attn_metadata: AiterFlashAttentionMetadata,
+        output: torch.Tensor,
+        output_gate: torch.Tensor | None,
+    ) -> bool:
+        """Attention into `output`; returns whether the decode rows went through
+        the output gate already."""
         # IMPORTANT!
         # NOTE(woosuk): With piece-wise CUDA graphs, this method is
         # executed in eager-mode PyTorch. Thus, we need to be careful
@@ -1703,9 +1747,11 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     self.sliding_window[0] + 1,
                     layer,
                     attn_metadata.decode_metadata.verify_map,
+                    output_gate,
+                    layer.output_norm_gate_eps,
                 )
             ):
-                return output
+                return True
 
             # Use unified_attention for the decodes the paged kernels can't
             # take: sliding window, sinks, or a multi-token batch
@@ -1792,7 +1838,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         v_descale=v_descale,
                         sinks=self.sinks,
                     )
-                return
+                return False
 
             # The ll4mi kernel in paged_attention_v1 requires
             # HEAD_SIZE >= 16 * NWARPS (= 64 on ROCm with NWARPS=4).
@@ -1947,7 +1993,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     self.sliding_window[0] + 1,
                 )
 
-        return output
+        return False
 
     def _split_kv_cache(
         self, kv_cache: torch.Tensor, use_typed: bool = False
