@@ -751,6 +751,15 @@ class Worker(WorkerBase):
                 weights_iterator, weights_path, is_checkpoint_format
             )
 
+    def apply_snapshot_device_map(self, device_map: str) -> None:
+        """Point a restored worker's device visibility at the target GPU."""
+        from vllm.snapshot.device_map import (
+            apply_device_map_environment,
+            parse_device_map,
+        )
+
+        apply_device_map_environment(parse_device_map(device_map))
+
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""

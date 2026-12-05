@@ -3,10 +3,17 @@
 """Create and restore transaction orchestration for local snapshots."""
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
 
+from vllm.snapshot.device_map import (
+    SnapshotDeviceMapError,
+    build_auto_device_map,
+    is_auto_device_map,
+    resolve_device_map,
+)
 from vllm.snapshot.manifest import (
     read_manifest,
     validate_artifact_root,
@@ -133,7 +140,27 @@ def restore_snapshot(
             f"restore requested "
             f"{'portable' if requested_portable else 'in place'}"
         )
-    validate_identity(manifest, toolset.current_identity(manifest.gpu_uuid))
+    device_map_spec = getattr(args, "device_map", None)
+    try:
+        if is_auto_device_map(device_map_spec):
+            device_map = build_auto_device_map(
+                manifest.gpu_uuid,
+                manifest.gpu_inventory,
+                toolset.visible_gpu_uuids(),
+                cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
+            )
+        else:
+            device_map = resolve_device_map(device_map_spec, manifest.gpu_uuid)
+    except SnapshotDeviceMapError as error:
+        raise SnapshotRestoreError(str(error)) from error
+    if device_map is None:
+        identity = toolset.current_identity(manifest.gpu_uuid)
+    else:
+        toolset.require_device_map_support()
+        identity = toolset.current_identity(
+            device_map.target_uuid, device_map=device_map
+        )
+    validate_identity(manifest, identity, device_map=device_map)
 
     # The manifest is the only source for the work directory: the barrier
     # paths are frozen into the captured argv, so restore takes no --work-dir.
@@ -141,9 +168,9 @@ def restore_snapshot(
     root_pid: int | None = None
     failed = False
     try:
-        root_pid = toolset.restore(artifact, manifest)
+        root_pid = toolset.restore(artifact, manifest, device_map=device_map)
         # The tree is still waiting at the barrier.
-        toolset.release(work_dir, args.host, args.port)
+        toolset.release(work_dir, args.host, args.port, device_map=device_map)
         toolset.wait_listener(root_pid, args.host, args.port)
         actual = toolset.request_oracle(args.host, args.port, manifest)
         expected = Oracle(
