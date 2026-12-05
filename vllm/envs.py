@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_DFLASH2_FUSED_OPS: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1150,6 +1151,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables decode chunking.
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    ),
+    # Enable fused Triton kernels for DFlash / DFlash2 Qwen3 draft models:
+    # fused QK-norm + RoPE, fused grouped-conv finish + residual add + RMSNorm,
+    # and single-kernel context K/V norm + RoPE + cache scatter. Set to "0" to
+    # disable.
+    "VLLM_DFLASH2_FUSED_OPS": lambda: (
+        os.environ.get("VLLM_DFLASH2_FUSED_OPS", "1") == "1"
     ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
