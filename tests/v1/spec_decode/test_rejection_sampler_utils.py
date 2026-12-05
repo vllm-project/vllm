@@ -1908,3 +1908,148 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7, 1.0])
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_coupled_gumbel_seed_invariance(temperature: float, use_fp64: bool):
+    """Coupled Gumbel-max verification emits tokens bit-for-bit identical to
+    non-speculative gumbel_sample regardless of what the draft proposes."""
+    torch.manual_seed(42)
+    device = DEVICE
+    vocab_size = 256
+    num_trials = 64
+    num_steps = 4
+    target_logits_1d = torch.randn(vocab_size, device=device)
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        target_logits_1d,
+        num_speculative_steps=num_steps,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    inputs["draft_logits"] = None
+    # Non-speculative ground truth for every (req, pos) row.
+    expected = gumbel_sample(
+        inputs["target_logits"],
+        inputs["expanded_idx_mapping"],
+        inputs["temperature"],
+        inputs["seed"],
+        inputs["pos"],
+        apply_temperature=False,
+        is_drafting=False,
+        use_fp64=use_fp64,
+    ).view(num_trials, num_steps + 1)
+
+    # Adversarial draft A (all zeros), adversarial draft B (all ones),
+    # and coupled draft C (exact match with expected -> 100% acceptance).
+    draft_a = inputs["draft_sampled"].view(num_trials, num_steps + 1).clone()
+    draft_a[:, 1:] = 0
+    draft_b = draft_a.clone()
+    draft_b[:, 1:] = 1
+    draft_c = draft_a.clone()
+    draft_c[:, 1:] = expected[:, :-1]
+
+    for draft_2d, expect_all_accepted in [
+        (draft_a, False),
+        (draft_b, False),
+        (draft_c, True),
+    ]:
+        cur = dict(inputs, draft_sampled=draft_2d.reshape(-1))
+        sampled, num_sampled = _rejection_sample(
+            **cur,
+            num_speculative_steps=num_steps,
+            use_fp64=use_fp64,
+            use_gumbel_coupling=True,
+        )
+        if expect_all_accepted:
+            assert (num_sampled == num_steps + 1).all()
+            assert torch.equal(sampled, expected)
+        else:
+            # Every emitted token must exactly match the non-speculative draw.
+            valid = torch.arange(num_steps + 1, device=device) < num_sampled[:, None]
+            assert torch.equal(sampled[valid], expected[valid])
+
+
+def test_coupled_gumbel_placeholders_and_bonus_only():
+    """Placeholders (-1) force rejection and bonus-only requests emit 1 token."""
+    torch.manual_seed(7)
+    device = DEVICE
+    vocab_size = 64
+    num_steps = 3
+    counts = [4, 4, 1]  # normal, placeholder at step 1, bonus-only
+    total_rows = sum(counts)
+    target_logits = torch.randn(total_rows, vocab_size, device=device)
+    cu_num_logits = torch.tensor([0, 4, 8, 9], dtype=torch.int32, device=device)
+    idx_mapping = torch.arange(3, dtype=torch.int32, device=device)
+    expanded_idx_mapping = torch.tensor(
+        [0, 0, 0, 0, 1, 1, 1, 1, 2], dtype=torch.int32, device=device
+    )
+    expanded_local_pos = torch.tensor(
+        [0, 1, 2, 3, 0, 1, 2, 3, 0], dtype=torch.int32, device=device
+    )
+    pos = torch.arange(total_rows, dtype=torch.int32, device=device)
+    temperature = torch.ones(3, dtype=torch.float32, device=device)
+    seed = torch.tensor([11, 22, 33], dtype=torch.int64, device=device)
+
+    expected = gumbel_sample(
+        target_logits,
+        expanded_idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=False,
+        is_drafting=False,
+    )
+    draft_sampled = torch.zeros(total_rows, dtype=torch.int64, device=device)
+    # Request 0: match all 3 drafts -> accept 3 + bonus = 4.
+    draft_sampled[1:4] = expected[0:3]
+    # Request 1: match step 0, placeholder (-1) at step 1 -> accept 1 + resampled = 2.
+    draft_sampled[5] = expected[4]
+    draft_sampled[6] = -1
+    draft_sampled[7] = expected[6]
+
+    sampled, num_sampled = _rejection_sample(
+        target_logits=target_logits,
+        draft_logits=None,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx_mapping,
+        expanded_local_pos=expanded_local_pos,
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_gumbel_coupling=True,
+    )
+    assert num_sampled.tolist() == [4, 2, 1]
+    assert torch.equal(sampled[0, :4], expected[0:4])
+    assert torch.equal(sampled[1, :2], expected[4:6])
+    assert sampled[2, 0].item() == expected[8].item()
+
+
+def test_coupled_gumbel_distribution_match():
+    """Coupled Gumbel-max verification preserves the exact target distribution."""
+    torch.manual_seed(123)
+    device = DEVICE
+    vocab_size = 32
+    num_trials = 10_000
+    target_logits_1d = torch.randn(vocab_size, device=device)
+    target_probs = torch.softmax(target_logits_1d, dim=0)
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        torch.zeros_like(target_logits_1d),
+        num_speculative_steps=3,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    inputs["draft_logits"] = None
+    sampled, _ = _rejection_sample(
+        **inputs,
+        num_speculative_steps=3,
+        use_gumbel_coupling=True,
+    )
+    _assert_distribution_match(sampled[:, 0], target_probs, str(device), label="gumbel")

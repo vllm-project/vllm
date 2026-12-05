@@ -119,7 +119,7 @@ SpeculativeMethod = Literal[
     NgramGPUTypes,
     DSparkModelTypes,
 ]
-RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
+RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly", "gumbel"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
 
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
@@ -609,7 +609,12 @@ class SpeculativeConfig:
     probability calibrated to synthetic_acceptance_rate. 'block' uses block
     verification (Sun et al.), which jointly verifies the draft tokens as a
     block instead of one at a time. 'fly' applies FLy's lossy, entropy-gated
-    deferred window to the native per-token acceptance decisions."""
+    deferred window to the native per-token acceptance decisions. 'gumbel' uses
+    coupled Gumbel-max verification: target tokens are drawn deterministically
+    via the same per-position Gumbel-max kernel as non-speculative sampling,
+    and drafts are accepted iff they match that draw. This guarantees outputs
+    are invariant to the draft model even conditioned on the request seed and
+    requires no draft logits cache."""
 
     synthetic_acceptance_rates: list[float] | None = None
     """Per-position *unconditional* acceptance rates for synthetic rejection

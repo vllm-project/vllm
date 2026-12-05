@@ -5,6 +5,7 @@ import torch
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
+    gumbel_sample,
     spec_step_seed,
     tl_rand32,
 )
@@ -1136,6 +1137,52 @@ def _insert_resampled_kernel(
     )
 
 
+@triton.jit
+def _coupled_gumbel_accept_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_logits]
+    target_sampled_ptr,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+):
+    """Accept drafts iff they match the target's deterministic Gumbel-max draw.
+
+    Because every emitted token equals `target_sampled` at that position (and
+    `target_sampled` depends only on target logits, seed, and pos), the output
+    is bit-for-bit invariant to the draft model even conditioned on the seed.
+    """
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    accepted_length = tl.zeros((), tl.int64)
+    verifying = True
+    for i in range(num_draft_tokens):
+        logit_idx = start_idx + i
+        draft_token = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+        target_token = tl.load(target_sampled_ptr + logit_idx).to(tl.int64)
+        if verifying:
+            accepted = (draft_token >= 0) & (draft_token == target_token)
+            tl.store(sampled_ptr + req_idx * sampled_stride + i, target_token)
+            accepted_length += accepted
+            verifying = accepted
+
+    if verifying:
+        bonus_token = tl.load(target_sampled_ptr + end_idx - 1).to(tl.int64)
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + accepted_length,
+            bonus_token,
+        )
+    tl.store(num_sampled_ptr + req_idx, (accepted_length + 1).to(tl.int32))
+
+
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
@@ -1161,6 +1208,7 @@ def rejection_sample(
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
     use_block_verification: bool = False,
+    use_gumbel_coupling: bool = False,
     contexts: torch.Tensor | None = None,
     watermarking: torch.Tensor | None = None,
     watermarking_skip_mask: torch.Tensor | None = None,
@@ -1171,6 +1219,38 @@ def rejection_sample(
     skip_masked_vocab_blocks: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    num_reqs = cu_num_logits.shape[0] - 1
+
+    if use_gumbel_coupling:
+        assert not use_block_verification
+        assert synthetic_conditional_rates is None
+        assert fly_window_size == 0
+        assert contexts is None
+        target_sampled = gumbel_sample(
+            target_logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=use_fp64,
+        )
+        sampled = draft_sampled.new_empty(
+            num_reqs, num_speculative_steps + 1, dtype=torch.int64
+        )
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        _coupled_gumbel_accept_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            target_sampled,
+            draft_sampled,
+            cu_num_logits,
+            num_warps=1,
+        )
+        return sampled, num_sampled
+
     draft_logits = None
     draft_logits_row_mapping = None
     if draft_logits_cache is not None:
@@ -1179,7 +1259,6 @@ def rejection_sample(
     assert draft_logits is None or (
         draft_logits.ndim == 3 and draft_logits.stride(-1) == 1
     )
-    num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
 
     watermark = contexts is not None
