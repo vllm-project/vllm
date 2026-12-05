@@ -1660,6 +1660,39 @@ mod tests {
     }
 
     #[test]
+    fn lower_sampling_params_limits_stop_token_ids_sent_to_engine() {
+        // The engine re-checks `VLLM_MAX_STOP_TOKEN_IDS` while decoding the
+        // request, after the generation-config EOS IDs were merged in.
+        let lower = |stop_token_ids: Vec<u32>, ignore_eos: bool| {
+            lower_sampling_params(
+                SamplingParams {
+                    stop_token_ids: Some(stop_token_ids),
+                    ignore_eos,
+                    ..Default::default()
+                },
+                sample_sampling_hints(),
+                sample_sampling_limits(),
+                StructuredOutputBackend::Xgrammar,
+                3,
+                &stub_tokenizer(),
+            )
+        };
+
+        let error = lower((100..229).collect(), true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Too many stop_token_ids: 129. The max number is 128."
+        );
+        assert_eq!(
+            error.kind(),
+            crate::ErrorKind::invalid_param("stop_token_ids")
+        );
+        // Extra EOS ID 77 makes 129.
+        assert!(lower((100..228).collect(), false).is_err());
+        assert!(lower((100..228).collect(), true).is_ok());
+    }
+
+    #[test]
     fn lower_sampling_params_tokenizes_bad_words_like_python() {
         let tokenizer = TestTokenizer::new()
             .with_regular_token("blocked", 300)
