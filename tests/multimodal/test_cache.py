@@ -1131,6 +1131,87 @@ async def test_keep_pause_keeps_shm_handles_of_queued_requests():
         renderer.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False])
+async def test_keep_sleep_keeps_shm_handles_of_queued_requests(is_async: bool):
+    """Sleeping at level >= 1 with mode="keep" leaves requests queued with
+    handles into the SHM sender cache, so neither AsyncLLM.sleep nor
+    LLMEngine.sleep may clear that cache."""
+    vllm_config = _small_shm_vllm_config()
+    renderer = renderer_from_config(vllm_config)
+    receiver_cache = ShmObjectStoreReceiverCache(vllm_config, mp.Lock())
+    mm_hash = "image_A"
+    item = MultiModalKwargsItem.dummy(1024)
+
+    try:
+        sender_cache = renderer.mm_processor_cache
+        assert isinstance(sender_cache, ShmObjectStoreSenderCache)
+        queued_item, _ = sender_cache.get_and_update_item((item, []), mm_hash)
+
+        if is_async:
+            engine_core = SimpleNamespace(sleep_async=AsyncMock())
+            engine = SimpleNamespace(
+                renderer=renderer, engine_core=engine_core, logger_manager=None
+            )
+            await AsyncLLM.sleep(engine, level=1, mode="keep")
+            engine_core.sleep_async.assert_awaited_once_with(1, "keep", True)
+        else:
+            engine_core = SimpleNamespace(sleep=Mock())
+            engine = SimpleNamespace(
+                renderer=renderer, engine_core=engine_core, logger_manager=None
+            )
+            LLMEngine.sleep(engine, level=1, mode="keep")
+            engine_core.sleep.assert_called_once_with(1, "keep", True)
+
+        # An image added while sleeping must not take the queued item's place.
+        sender_cache.get_and_update_item(
+            (MultiModalKwargsItem.dummy(2048), []), "image_B"
+        )
+        queued = MultiModalFeatureSpec(
+            data=queued_item,
+            modality="image",
+            identifier=mm_hash,
+            mm_position=PlaceholderRange(offset=0, length=1),
+            mm_hash=mm_hash,
+        )
+        receiver_cache.get_and_update_features([queued])
+        assert queued.data == item
+    finally:
+        receiver_cache._shm_cache.close()
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+async def test_frontend_sleep_clears_mm_cache_only_for_non_keep(mode: str):
+    """Non-keep level >= 1 sleeps still clear the frontend MM cache."""
+    async_renderer = SimpleNamespace(clear_mm_cache_async=AsyncMock())
+    async_core = SimpleNamespace(sleep_async=AsyncMock())
+    async_engine = SimpleNamespace(
+        renderer=async_renderer, engine_core=async_core, logger_manager=None
+    )
+
+    await AsyncLLM.sleep(async_engine, level=1, mode=mode)
+    async_core.sleep_async.assert_awaited_once_with(1, mode, True)
+    if mode == "keep":
+        async_renderer.clear_mm_cache_async.assert_not_awaited()
+    else:
+        async_renderer.clear_mm_cache_async.assert_awaited_once()
+
+    sync_renderer = SimpleNamespace(clear_mm_cache=Mock())
+    sync_core = SimpleNamespace(sleep=Mock())
+    sync_engine = SimpleNamespace(
+        renderer=sync_renderer, engine_core=sync_core, logger_manager=None
+    )
+
+    LLMEngine.sleep(sync_engine, level=1, mode=mode)
+    sync_core.sleep.assert_called_once_with(1, mode, True)
+    if mode == "keep":
+        sync_renderer.clear_mm_cache.assert_not_called()
+    else:
+        sync_renderer.clear_mm_cache.assert_called_once()
+
+
 def test_processor_cache_shared_across_loras():
     """Test that processor cache uses mm_hash to share data across LoRAs."""
     model_config = ModelConfig(

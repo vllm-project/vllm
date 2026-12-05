@@ -1163,6 +1163,7 @@ class EngineCore:
             mode=mode,
             clear_cache=clear_prefix_cache,
             reset_connector=reset_connector,
+            reset_mm_cache=mode != "keep",
         )
         if level < 1:
             return pause_future

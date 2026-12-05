@@ -1327,7 +1327,7 @@ class AsyncLLM(EngineClient):
     async def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
-        if level >= 1:
+        if level >= 1 and mode != "keep":
             await self.renderer.clear_mm_cache_async()
         await self.engine_core.sleep_async(level, mode, reset_connector)
 

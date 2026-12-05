@@ -1200,3 +1200,22 @@ def test_clearing_pause_keeps_mm_cache_only_for_keep(mode: str):
         assert resets == ["reset_encoder_cache"]
     else:
         assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+
+
+@pytest.mark.parametrize("mode", ["abort", "wait", "keep"])
+def test_sleep_keeps_mm_cache_only_for_keep(mode: str):
+    """Sleeping at level >= 1 clears the prefix and encoder caches, but keeps
+    the multimodal processor cache when mode="keep" because queued requests may
+    still read it on wake-up."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.mm_receiver_cache = None
+
+    core.sleep(level=1, mode=mode)
+
+    scheduler.reset_prefix_cache.assert_called_once_with(True, True)
+    resets = [name for name in _executor_calls(core) if name.startswith("reset_")]
+    if mode == "keep":
+        assert resets == ["reset_encoder_cache"]
+    else:
+        assert resets == ["reset_mm_cache", "reset_encoder_cache"]
+    core.model_executor.sleep.assert_called_once_with(1)
