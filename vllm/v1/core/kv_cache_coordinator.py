@@ -18,6 +18,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
     create_single_type_manager,
 )
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -115,18 +116,36 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        # Device block pools by `KVCacheGroup.pool_id`; pool 0 is shared.
+        self.block_pools: list[BlockPool] = [self.block_pool]
+        for pool_id, num_blocks in sorted(
+            kv_cache_config.private_pool_num_blocks.items()
+        ):
+            assert pool_id == len(self.block_pools)
+            self.block_pools.append(
+                SharedEventQueueBlockPool(
+                    num_gpu_blocks=num_blocks,
+                    enable_caching=enable_caching,
+                    hash_block_size=hash_block_size,
+                    enable_kv_cache_events=enable_kv_cache_events,
+                    num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+                    event_owner=self.block_pool,
+                )
+            )
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.block_pools[kv_cache_group.pool_id],
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
                 scheduler_block_size=self.scheduler_block_size,
-                needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing,
+                # Only the shared pool holds groups of different precisions.
+                needs_kv_cache_zeroing=self.kv_cache_config.needs_kv_cache_zeroing
+                and not kv_cache_group.pool_id,
                 retention_interval=kv_cache_config.prefix_cache_retention_interval,
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
@@ -155,7 +174,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
-    ) -> int:
+    ) -> list[int]:
         """Get the number of device blocks needed to be allocated for the request.
 
         Args:
@@ -182,15 +201,17 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
 
         Returns:
-            The number of blocks to allocate.
+            The number of blocks to allocate from each device block pool, by
+            `KVCacheGroup.pool_id`.
 
         """
-        num_blocks_to_allocate = 0
+        num_blocks_to_allocate = [0] * len(self.block_pools)
         for i, manager in enumerate(self.single_type_managers):
+            pool_id = self.kv_cache_config.kv_cache_groups[i].pool_id
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate[pool_id] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -200,7 +221,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate[pool_id] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -218,9 +239,9 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
-                        num_blocks_to_allocate += reservation
+                        num_blocks_to_allocate[pool_id] += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate[pool_id] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],

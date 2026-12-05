@@ -429,6 +429,7 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=True),
@@ -440,6 +441,55 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
     else:
         VllmConfig._resolve_extensible_kv_cache(config)
         assert config.cache_config.enable_extensible_kv_cache is False
+
+
+@pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_on_with_draft_kv_pool(monkeypatch, requested):
+    """--draft-kv-pool gives its pool its own allocation under the extensible
+    cache, which therefore stays on."""
+    import vllm.platforms
+    from vllm.config.vllm import VllmConfig
+
+    monkeypatch.setattr(
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(is_cuda_alike=lambda: True, is_rocm=lambda: False),
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            _extensible_kv_cache_resolved=False,
+            enable_extensible_kv_cache=requested,
+            kv_cache_memory_bytes=None,
+            num_gpu_blocks_override=None,
+            draft_kv_pool=True,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(enable_elastic_ep=False),
+        kv_transfer_config=None,
+    )
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is True
+
+
+@pytest.mark.parametrize("requested", [None, True])
+def test_extensible_kv_cache_off_with_draft_kv_pool_and_connector(
+    monkeypatch, requested
+):
+    """A KV connector expects the drafter's pool in the shared pool's
+    allocation, which the extensible cache keeps apart: with --draft-kv-pool it
+    stays off by default and an explicit request is an error."""
+    from vllm.config.vllm import VllmConfig
+
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch, rocm=False, requested=requested, imex_channel=True
+    )
+    config.cache_config.draft_kv_pool = True
+    if requested:
+        with pytest.raises(ValueError, match="draft-kv-pool"):
+            VllmConfig._resolve_extensible_kv_cache(config)
+        return
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache is False
 
 
 @pytest.mark.parametrize(
@@ -613,6 +663,7 @@ def _nixl_config_for_extensible_kv_cache(
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
@@ -714,6 +765,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             enable_extensible_kv_cache=requested,
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
+            draft_kv_pool=False,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),

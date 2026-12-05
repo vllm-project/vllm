@@ -74,6 +74,18 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+## Draft KV pool
+
+`--draft-kv-pool` (off by default) gives a DFlash or DSpark drafter's
+sliding-window KV its own block pool, sized for the window each request keeps.
+Without it, the drafter takes blocks from the shared pool, which are as large
+as the target's widest KV cache group, so the target gets less KV cache.
+`--draft-kv-pool-cache-fraction` (default `0.5`) adds pool blocks for
+prefix-cached drafter KV. The flag requires the hybrid KV cache manager and a
+drafter with sliding-window layers. It does not support HiSparse. The only KV
+connector it supports is `NixlConnector`, and a KV consumer must also set
+`--max-num-inflight-kv-loads`.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method
