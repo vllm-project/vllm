@@ -493,3 +493,310 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "torch_dtype", "expected_state_bytes", "expected_page_bytes"),
+    [
+        ("nvfp4", torch.uint8, 288, 576),
+        ("fp8", torch.uint8, None, 1024),
+        ("fp8_e4m3", torch.uint8, None, 1024),
+        ("bfloat16", torch.bfloat16, None, 2048),
+        ("auto", torch.bfloat16, None, 2048),
+    ],
+)
+def test_qsa_backend_customize_spec_page_bytes(
+    cache_dtype: str,
+    torch_dtype: torch.dtype,
+    expected_state_bytes: int | None,
+    expected_page_bytes: int,
+) -> None:
+    """NVIDIA QSA NVFP4 packs K and V side-by-side per KV head (576 B/tok)."""
+    from vllm.models.qwen4_exp.nvidia.qsa import (
+        Qwen4ExpQSABackend,
+        Qwen4ExpQSAHiSparseBackend,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    spec = AttentionSpec(
+        block_size=1,
+        num_kv_heads=2,
+        head_size=256,
+        dtype=torch_dtype,
+        kv_quant_mode=get_kv_quant_mode(cache_dtype),
+    )
+    customized = Qwen4ExpQSABackend.customize_spec(spec)
+    assert customized.num_head_slots is None
+    assert customized.state_content_bytes == expected_state_bytes
+    assert customized.page_size_bytes == expected_page_bytes
+    # Idempotent when state_content_bytes is already populated by the layer.
+    assert Qwen4ExpQSABackend.customize_spec(customized) == customized
+    assert Qwen4ExpQSAHiSparseBackend.customize_spec(spec) == customized
+
+
+@pytest.mark.parametrize(
+    ("num_spec", "mamba_page_bytes", "ring_align", "expected_block_size"),
+    [
+        # Qwen4-35B-A3B TP=1: GDN conv(8192*3*2) + ssm(32*128*128*4) = 2,146,304 B
+        (0, 2_146_304, 4, 3776),
+        # With MTP k=3: conv grows by 3*8192*2 -> 2,195,456 B
+        (3, 2_195_456, 8, 3840),
+    ],
+    ids=["spec_none", "spec_mtp3"],
+)
+def test_qsa_nvfp4_hybrid_block_size_alignment_and_prefix_match_unit(
+    monkeypatch,
+    num_spec: int,
+    mamba_page_bytes: int,
+    ring_align: int,
+    expected_block_size: int,
+) -> None:
+    """Hybrid alignment uses NVFP4's 576 B/tok page, eliminates QSA padding in
+    unify_kv_cache_spec_page_size, and stays compatible with --prefix-match-unit 64."""
+    import vllm.config.vllm as vllm_config_mod
+    import vllm.model_executor.layers.mamba.abstract as mamba_abstract
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
+    from vllm.platforms.interface import Platform
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheConfig,
+        KVCacheGroup,
+        MambaSpec,
+        MLAAttentionSpec,
+        SparseCacheRole,
+        get_kv_quant_mode,
+    )
+
+    model_cls = SimpleNamespace(
+        get_mamba_specs_from_config=lambda _: [
+            SimpleNamespace(page_size_bytes=mamba_page_bytes)
+        ]
+    )
+    indexer_backend = SimpleNamespace(
+        get_supported_kernel_block_sizes=lambda: [MultipleOf(ring_align)]
+    )
+    monkeypatch.setattr(
+        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, None)
+    )
+    monkeypatch.setattr(
+        vllm_config_mod, "set_current_vllm_config", lambda _: nullcontext()
+    )
+    monkeypatch.setattr(
+        mamba_abstract, "get_mamba_prefill_checkpoint_alignment", lambda _: 64
+    )
+    monkeypatch.setattr(
+        Platform,
+        "_find_non_ssm_backends",
+        classmethod(lambda cls, _: [Qwen4ExpQSABackend, indexer_backend]),
+    )
+
+    cache_config = SimpleNamespace(
+        cache_dtype="nvfp4",
+        block_size=16,
+        mamba_block_size=None,
+        enable_prefix_caching=True,
+        mamba_page_size_padded=None,
+        kv_cache_dtype_skip_layers=None,
+        prefix_match_unit=64,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=cache_config,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=None,
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_mla=False,
+            architecture="Qwen4MoeForConditionalGeneration",
+            get_num_kv_heads=lambda _: 2,
+            get_head_size=lambda: 256,
+        ),
+    )
+
+    Platform._align_hybrid_block_size(vllm_config, Qwen4ExpQSABackend)
+
+    assert cache_config.block_size == expected_block_size
+    assert cache_config.mamba_block_size == expected_block_size
+    expected_page = expected_block_size * 576
+    assert cache_config.mamba_page_size_padded == expected_page
+
+    # Build the actual QSA main, QSA compressed (FP8), and GDN Mamba specs.
+    qsa_spec = Qwen4ExpQSABackend.customize_spec(
+        AttentionSpec(
+            block_size=cache_config.block_size,
+            num_kv_heads=2,
+            head_size=256,
+            head_size_v=256,
+            dtype=torch.uint8,
+            kv_quant_mode=get_kv_quant_mode("nvfp4"),
+            cache_role=SparseCacheRole.SPARSE,
+        )
+    )
+    compressed_spec = MLAAttentionSpec(
+        block_size=cache_config.block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((mamba_page_bytes,),),
+        dtypes=(torch.uint8,),
+        block_size=cache_config.mamba_block_size,
+        page_size_padded=cache_config.mamba_page_size_padded,
+    )
+    unified = unify_kv_cache_spec_page_size(
+        {
+            "qsa": FullAttentionManager.layer_config(qsa_spec),
+            "compressed": FullAttentionManager.layer_config(compressed_spec),
+            "gdn": MambaManager.layer_config(
+                mamba_spec,
+                enable_prefix_caching=True,
+                num_speculative_blocks=num_spec,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=64,
+            ),
+        }
+    )
+    # Zero QSA dead padding; compressed FP8 cache divides 576/32 = 18 cleanly.
+    assert unified["qsa"].spec.page_size_padded is None
+    assert unified["qsa"].spec.page_size_bytes == expected_page
+    assert unified["compressed"].spec.block_size == expected_block_size * 18
+    assert unified["compressed"].spec.page_size_bytes == expected_page
+
+    # --prefix-match-unit 64 divides the aligned block size and compress_ratio=4.
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"qsa": unified["qsa"]}),
+            KVCacheGroup.from_layers({"compressed": unified["compressed"]}),
+            KVCacheGroup.from_layers({"gdn": unified["gdn"]}),
+        ],
+    )
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    assert sched_bs == expected_block_size * 18
+    assert hash_bs == 64
+
+
+@pytest.mark.parametrize("backend", ["nvidia", "amd"])
+def test_qsa_registers_owner_backend_before_indexer(backend: str) -> None:
+    """Qwen4ExpQSAAttention must register itself in static_forward_context
+    before QSAIndexer registers its side caches, so
+    Platform._find_non_ssm_backends() returns Qwen4ExpQSABackend first."""
+    from vllm.models.qwen4_exp.common.qsa_indexer import (
+        QSAIndexerBackend,
+        QSARawKeyCache,
+    )
+    from vllm.platforms.interface import Platform
+
+    # Pre-import the model package (matching test_rocm_attention_backends_selection)
+    # to avoid a circular import between `qsa.py` and `model.py`.
+    import_module(f"vllm.models.qwen4_exp.{backend}.model")
+    qsa_mod = import_module(f"vllm.models.qwen4_exp.{backend}.qsa")
+    text_cfg = _text_config(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+    )
+    static_context: dict[str, object] = {}
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            cache_dtype="bfloat16",
+            block_size=16,
+            kv_cache_dtype_skip_layers=(),
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            architecture="Qwen4MoeForConditionalGeneration",
+            multimodal_config=None,
+            uses_mrope=False,
+        ),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        compilation_config=SimpleNamespace(static_forward_context=static_context),
+        lora_config=None,
+        speculative_config=None,
+        num_speculative_tokens=0,
+    )
+
+    class _FakeIndexer(torch.nn.Module):
+        def __init__(self, *, vllm_config, prefix, **kwargs) -> None:
+            super().__init__()
+            self.token_topk = 64
+            self.compress_ratio = 4
+            self.output_width = 67
+            self.use_fused_pre_indexer = False
+            self.index_qk_proj = SimpleNamespace(output_size=96, quant_method=None)
+            self.raw_key_cache = QSARawKeyCache(
+                head_size=32,
+                dtype=torch.bfloat16,
+                prefix=f"{prefix}.raw_key_cache",
+                cache_config=vllm_config.cache_config,
+                compress_ratio=4,
+                vllm_config=vllm_config,
+            )
+
+    class _DummyLinear(torch.nn.Module):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__()
+            self.quant_method = None
+
+    with (
+        patch.object(qsa_mod, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(qsa_mod, "QKVParallelLinear", _DummyLinear),
+        patch.object(qsa_mod, "RowParallelLinear", _DummyLinear),
+        patch.object(qsa_mod, "GemmaRMSNorm", _DummyLinear),
+        patch.object(
+            qsa_mod,
+            "get_rope",
+            return_value=SimpleNamespace(is_neox_style=False, dtype=torch.bfloat16),
+        ),
+        patch.object(qsa_mod, "QSAIndexer", _FakeIndexer),
+        (
+            patch.object(qsa_mod, "is_flashinfer_qsa_supported", return_value=False)
+            if backend == "nvidia"
+            else nullcontext()
+        ),
+        (
+            patch.object(
+                qsa_mod, "Qwen4ExpQSAQKVIndexerLinear", lambda qkv, *a, **k: qkv
+            )
+            if backend == "nvidia"
+            else nullcontext()
+        ),
+    ):
+        init_kwargs: dict[str, object] = {
+            "vllm_config": vllm_config,
+            "config": text_cfg,
+            "layer_id": 3,
+            "prefix": "model.layers.3.self_attn",
+        }
+        if backend == "nvidia":
+            init_kwargs["topk_indices_buffer"] = torch.empty(16, 16, dtype=torch.int32)
+        qsa_mod.Qwen4ExpQSAAttention(**init_kwargs)
+
+    assert Platform._find_non_ssm_backends(vllm_config) == [
+        qsa_mod.Qwen4ExpQSABackend,
+        QSAIndexerBackend,
+    ]
