@@ -35,6 +35,7 @@ use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use tower::ServiceExt as _;
+use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
@@ -134,7 +135,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         // Health & monitoring
         .route("/health", get(health::health))
         .route("/health_generate", get(health::health_generate))
-        .route("/metrics", get(metrics::scrape))
+        .route(
+            "/metrics",
+            get(metrics::scrape).layer(CompressionLayer::new()),
+        )
         .route("/load", get(load::load))
         .route("/version", get(version::version))
         // OpenAI-compatible endpoints
