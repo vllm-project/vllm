@@ -164,6 +164,7 @@ def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     sampler.add_request(3, SamplingParams())
 
     assert not sampler.needs_logits_processing[3]
+    assert not sampler.runs_logits_processors[3]
 
 
 class _GateProcessor(LogitsProcessor):
@@ -187,6 +188,7 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
+    assert sampler.runs_logits_processors[3] == admitted
 
 
 def test_logits_processing_cache_only_checks_active_requests():
@@ -199,3 +201,71 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("with_logit_bias", [False, True])
+def test_temperature_matches_unfused_order(with_logit_bias: bool):
+    """Temperature is fused into the FP32 copy only when no logits processor
+    runs; either way the logits match bias-then-temperature exactly."""
+    sampler = _make_sampler()
+    params = [
+        SamplingParams(temperature=0.7, top_p=0.9),
+        SamplingParams(temperature=0.0),
+        SamplingParams(temperature=1.0, top_p=0.9),
+        SamplingParams(temperature=1.3, top_k=5),
+    ]
+    if with_logit_bias:
+        params[3] = SamplingParams(temperature=1.3, top_k=5, logit_bias={7: 2.5})
+    for i, p in enumerate(params):
+        sampler.add_request(i, p)
+    sampler.apply_staged_writes()
+    idx_mapping_np = np.arange(len(params), dtype=np.int32)
+    assert np.any(sampler.runs_logits_processors[idx_mapping_np]) == with_logit_bias
+
+    idx_mapping = torch.arange(len(params), dtype=torch.int64, device=DEVICE)
+    logits = torch.randn(len(params), VOCAB_SIZE, device=DEVICE).to(torch.bfloat16)
+    out = sampler.apply_sampling_params(
+        logits,
+        idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        torch.zeros(len(params), dtype=torch.int64, device=DEVICE),
+        torch.zeros(len(params), dtype=torch.int32, device=DEVICE),
+        torch.zeros(len(params), dtype=torch.int32, device=DEVICE),
+        np.ones(len(params), dtype=np.int32),
+        skip_top_k_top_p=True,
+    )
+
+    expected = logits.float()
+    if with_logit_bias:
+        expected[3, 7] += 2.5
+    expected[0] /= 0.7
+    expected[3] /= 1.3
+    assert out.dtype == torch.float32
+    assert torch.equal(out, expected)
+
+
+def test_fused_copy_only_when_all_temperatures_are_unit():
+    """Temperature=1.0 with top_p still copies logits to FP32 without mutating input."""
+    sampler = _make_sampler()
+    sampler.add_request(0, SamplingParams(temperature=1.0, top_p=0.9))
+    sampler.add_request(1, SamplingParams(temperature=0.0))
+    sampler.apply_staged_writes()
+    idx_mapping_np = np.array([0, 1], dtype=np.int32)
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int64, device=DEVICE)
+    logits = torch.randn(2, VOCAB_SIZE, device=DEVICE).to(torch.bfloat16)
+    orig = logits.clone()
+    out = sampler.apply_sampling_params(
+        logits,
+        idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        torch.zeros(2, dtype=torch.int64, device=DEVICE),
+        torch.zeros(2, dtype=torch.int32, device=DEVICE),
+        torch.zeros(2, dtype=torch.int32, device=DEVICE),
+        np.ones(2, dtype=np.int32),
+        skip_top_k_top_p=True,
+    )
+    assert out.dtype == torch.float32
+    assert torch.equal(out, orig.float())
+    assert torch.equal(logits, orig)
