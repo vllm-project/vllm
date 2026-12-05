@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AITER MegaMoE experts (fused dispatch, MXFP4 GEMMs, combine) for DeepSeek V4."""
 
+import functools
+import inspect
 from typing import Any
 
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
 from vllm.model_executor.layers.quantization.online.base import (
     ONLINE_SHARED_EXPERT_QUANTIZERS,
@@ -25,6 +29,8 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2, prev_power_of_2
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -118,6 +124,85 @@ def _eplb_place_experts_kernel(
         )
 
 
+@functools.cache
+def _takes_shared_in(mega_cls: Any) -> bool:
+    """Whether MegaMoEV2 computes a shared expert in its routed call
+    (forward(shared_in=), ROCm/aiter#8878)."""
+    return "shared_in" in inspect.signature(mega_cls.forward).parameters
+
+
+def _block_scales(linear: nn.Module) -> torch.Tensor | None:
+    """The 32 x 32-block E8M0 scales [N / 32, K / 32] of an MXFP8 linear whose
+    row-major [N, K / 32] scales repeat each block over its 32 rows, else None."""
+    n, k = linear.weight.shape
+    scale = linear.weight_scale.data.view(torch.uint8)
+    if tuple(scale.shape) != (n, k // 32) or n % 32:
+        return None
+    blocks = scale[::32].contiguous()
+    repeated = blocks.unsqueeze(1).expand(-1, 32, -1)
+    if not torch.equal(scale.view(n // 32, 32, -1), repeated):
+        return None
+    return blocks
+
+
+def _preshuffled_block_weights(
+    linear: nn.Module,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """An MXFP8 linear's E4M3 weight in AITER's (16, 16) preshuffle and its
+    32 x 32-block E8M0 scales [N / 32, K / 32], where its kernel keeps both:
+    RocmDotScaledMxfp8LinearKernel on AITER's block-scaled GEMM (32 x 32
+    checkpoints with tuned rows), or AiterFlyDSLMxfp8LinearKernel (row-major
+    [N, K / 32] scales repeating each block). Else (None, None)."""
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import (
+        AiterFlyDSLMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        RocmDotScaledMxfp8LinearKernel,
+    )
+
+    kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+    if isinstance(kernel, RocmDotScaledMxfp8LinearKernel):
+        w = getattr(linear, "weight_preshuffled", None)
+        n, k = linear.weight.shape
+        scale = linear.weight_scale.data
+        if w is None or tuple(scale.shape) != (n // 32, k // 32):
+            return None, None
+        return w, scale.view(torch.uint8).contiguous()
+    if isinstance(kernel, AiterFlyDSLMxfp8LinearKernel):
+        return linear.weight.data, _block_scales(linear)
+    return None, None
+
+
+def _shared_in_weights(
+    mlp: nn.Module, hidden_size: int, intermediate_size: int, swiglu_limit: float
+) -> tuple[tuple[torch.Tensor, ...] | None, str | None]:
+    """(gate_up, its block scales, down, its block scales) as
+    SharedExpertInput reads them: E4M3 in AITER's (16, 16) preshuffle with
+    32 x 32-block E8M0 scales. Else (None, why not)."""
+    if getattr(mlp, "_gateup_scale", None) is not None:
+        return None, "gate_up runs the group-128 FP8 preshuffle GEMM"
+    if getattr(mlp.act_fn, "swiglu_limit", 0.0) != swiglu_limit:
+        return None, "its SwiGLU clamp differs from the routed experts'"
+    weights: list[torch.Tensor] = []
+    for linear, shape in (
+        (mlp.gate_up_proj, (2 * intermediate_size, hidden_size)),
+        (mlp.down_proj, (hidden_size, intermediate_size)),
+    ):
+        if getattr(linear, "bias", None) is not None:
+            return None, f"{linear.prefix} has a bias"
+        w = getattr(linear, "weight", None)
+        if w is None or w.dtype != torch.float8_e4m3fn or tuple(w.shape) != shape:
+            return None, f"{linear.prefix} is not an E4M3 {shape} weight"
+        w, blocks = _preshuffled_block_weights(linear)
+        if w is None or blocks is None:
+            return None, (
+                f"{linear.prefix} is not on AITER's preshuffled 32 x 32-block "
+                "MXFP8 GEMM"
+            )
+        weights += [w, blocks]
+    return tuple(weights), None
+
+
 class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
@@ -181,6 +266,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         self.w2_weight_scale = make_param(hidden_size, intermediate_size // 32)
         # (max_tok_per_rank, runtime), ascending by capacity.
         self._runtimes: list[tuple[int, Any]] = []
+        # The unfused shared expert every routed call hands to MegaMoEV2
+        # (attach_shared_in), kept off the module tree, and its weights.
+        self.shared_in: tuple[nn.Module, tuple[torch.Tensor, ...]] | None = None
 
     def weight_loader(
         self,
@@ -229,6 +317,70 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             )
             weight.data[slot].copy_(packed.view(torch.uint8))
             weight_scale.data[slot].copy_(scale.view(torch.uint8))
+
+    def attach_shared_in(self, mlp: nn.Module) -> str | None:
+        """Hand `mlp` to every routed call as MegaMoEV2's shared_in; returns
+        why it stays a separate dense expert instead, or None."""
+        from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
+
+        if not _takes_shared_in(MegaMoEV2):
+            return "this AITER's MegaMoEV2 has no forward(shared_in=)"
+        from aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert import (
+            v41_shared_in_layout,
+        )
+
+        # AITER computes shared_in in its kernels on these layouts only and
+        # runs it dense on every other (the DSpark draft layers among them).
+        if not v41_shared_in_layout(
+            self.ep_size,
+            self.num_local_experts,
+            self.hidden_size,
+            self.intermediate_size,
+        ):
+            return "not a DeepSeek-V4.1-Flash main-model MegaMoE layout"
+        weights, reason = _shared_in_weights(
+            mlp, self.hidden_size, self.intermediate_size, self.swiglu_limit
+        )
+        if weights is None:
+            return reason
+        self.shared_in = (mlp, weights)
+        return None
+
+    def _shared_input(self, hidden_states: torch.Tensor) -> Any:
+        from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            mxfp8_e4m3_quantize,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp8Dynamic,
+        )
+        from vllm.models.deepseek_v4.amd.model import mxfp8_input
+
+        assert self.shared_in is not None
+        mlp, (gate_up, gate_up_scale, down, down_scale) = self.shared_in
+        rows = hidden_states.shape[0]
+        # The mHC seam's MXFP8 copy, which the dense gate_up would read too.
+        qa = mxfp8_input(hidden_states)
+        if (
+            qa is not None
+            and qa.quant_key == kMxfp8Dynamic
+            and qa.data.shape == hidden_states.shape
+        ):
+            x_fp8, x_scale = qa.data, qa.scale
+        else:
+            x_fp8, x_scale = mxfp8_e4m3_quantize(hidden_states)
+        return SharedExpertInput(
+            x_fp8=x_fp8.contiguous(),
+            x_scale=x_scale.view(torch.uint8)
+            .reshape(rows, self.hidden_size // 32)
+            .contiguous(),
+            gate_up=gate_up,
+            gate_up_scale=gate_up_scale,
+            down=down,
+            down_scale=down_scale,
+            dense=lambda: mlp(hidden_states),
+        )
 
     def finalize_weights(self) -> None:
         if self._runtimes:
@@ -453,17 +605,43 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         runtime._s1_w1_scale = self.w13_weight_scale
         runtime.w2 = self.w2_weight
         runtime.w2_scale = self.w2_weight_scale
-        return runtime.forward(hidden_states.contiguous(), topk_weights, topk_ids)
+        extra = {}
+        if self.shared_in is not None and hidden_states.shape[0]:
+            # routed + shared: in the kernels where AITER can, else dense
+            extra["shared_in"] = self._shared_input(hidden_states)
+        return runtime.forward(
+            hidden_states.contiguous(), topk_weights, topk_ids, **extra
+        )
 
 
 DeepseekV4AiterMegaMoEExperts.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
 def finalize_mega_moe_weights(model: nn.Module) -> None:
+    shared_in = 0
+    dense: list[str] = []
     for module in list(model.modules()):
         experts = getattr(module, "experts", None)
         if isinstance(experts, DeepseekV4AiterMegaMoEExperts):
             if experts.fuse_shared_expert:
                 experts.load_shared_expert(module.shared_experts)
                 module.shared_experts = None
+            elif (
+                envs.VLLM_ROCM_AITER_MEGA_MOE_SHARED_IN
+                and getattr(module, "shared_experts", None) is not None
+                and experts.shared_in is None
+            ):
+                reason = experts.attach_shared_in(module.shared_experts)
+                if reason is None:
+                    shared_in += 1
+                else:
+                    dense.append(reason)
             experts.finalize_weights()
+    if envs.VLLM_ROCM_AITER_MEGA_MOE_SHARED_IN:
+        logger.info(
+            "AITER MegaMoE shared_in: the shared expert goes to the routed call "
+            "on %d layers, stays dense on %d%s",
+            shared_in,
+            len(dense),
+            f" (first: {dense[0]})" if dense else "",
+        )
