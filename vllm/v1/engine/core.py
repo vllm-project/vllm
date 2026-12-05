@@ -174,7 +174,7 @@ class EngineCore:
         self.available_gpu_memory_for_kv_cache = -1
 
         try:
-            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+            if vllm_config.parallel_config.is_elastic_ep_scale_up_launch:
                 self._eep_scale_up_before_kv_init()
 
             measure_encoder_output_widths(vllm_config, self.collective_rpc)
@@ -331,7 +331,7 @@ class EngineCore:
 
         has_kv_cache = any(layer_configs)
         if has_kv_cache:
-            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+            if vllm_config.parallel_config.is_elastic_ep_scale_up_launch:
                 # NOTE(yongji): should already be set
                 # during _eep_scale_up_before_kv_init
                 assert self.available_gpu_memory_for_kv_cache > 0
@@ -409,7 +409,7 @@ class EngineCore:
 
         self.model_executor.initialize_from_config(kv_cache_configs)
         compilation_times = []
-        if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        if not vllm_config.parallel_config.is_elastic_ep_scale_up_launch:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
             num_blocks = finalize_extensible_kv_cache(
@@ -1648,15 +1648,16 @@ class EngineCoreProc(EngineCore):
         parallel_config: ParallelConfig | None = None,
     ) -> EngineZmqAddresses:
         # Send registration message.
-        handshake_socket.send(
-            msgspec.msgpack.encode(
-                {
-                    "status": "HELLO",
-                    "local": local_client,
-                    "headless": headless,
-                }
-            )
-        )
+        hello: dict[str, Any] = {
+            "status": "HELLO",
+            "local": local_client,
+            "headless": headless,
+        }
+        if parallel_config is not None:
+            bootstrap = parallel_config._external_elastic_ep_bootstrap
+            if bootstrap is not None:
+                hello["bootstrap"] = bootstrap
+        handshake_socket.send(msgspec.msgpack.encode(hello))
 
         # Receive initialization message.
         logger.debug("Waiting for init message from front-end.")
@@ -1667,11 +1668,14 @@ class EngineCoreProc(EngineCore):
                 f"minutes"
             )
         init_bytes = handshake_socket.recv()
+        error = msgspec.msgpack.decode(init_bytes).get("error")
+        if error is not None:
+            raise RuntimeError(f"Engine bootstrap rejected: {error}")
         num_redundant_experts: int | None = None
         if (
-            envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
-            and parallel_config is not None
-            and parallel_config.data_parallel_external_lb
+            parallel_config is not None
+            and parallel_config.is_elastic_ep_scale_up_launch
+            and parallel_config.uses_external_elastic_ep
         ):
             from vllm.distributed.elastic_ep.external_elastic_ep import (
                 ExternalElasticEPScaleUpHandshakeMetadata,
@@ -2901,7 +2905,7 @@ class DPEngineCoreProc(EngineCoreProc):
                         raise SystemExit
                     if (
                         state.worker_type == "new"
-                        and self.vllm_config.parallel_config.data_parallel_external_lb
+                        and self.vllm_config.parallel_config.uses_external_elastic_ep
                     ):
                         # An independently launched rank has no external utility
                         # caller to join the post-commit resume barrier.

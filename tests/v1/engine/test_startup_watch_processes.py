@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from multiprocessing import connection
+from multiprocessing import connection, get_context
 from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
@@ -33,6 +34,65 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def _exit_when_released(ready, release, exit_code):
+    ready.set()
+    release.wait()
+    raise SystemExit(exit_code)
+
+
+@pytest.mark.parametrize("planned,exit_code", [(True, 0), (False, 0), (True, 3)])
+def test_engine_group_monitor_preserves_retiring_siblings(planned, exit_code):
+    """Planned clean exits wait for siblings; unexpected exits remain failures."""
+    ctx = get_context("spawn")
+    ready = [ctx.Event(), ctx.Event()]
+    releases = [ctx.Event(), ctx.Event()]
+    processes = [
+        ctx.Process(
+            target=_exit_when_released,
+            args=(ready[index], release, exit_code if index == 0 else 0),
+            name=f"engine-{index}",
+        )
+        for index, release in enumerate(releases)
+    ]
+    stopped, expected_shutdown = Event(), Event()
+    if planned:
+        expected_shutdown.set()
+    try:
+        for proc in processes:
+            proc.start()
+        assert all(event.wait(timeout=30) for event in ready)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            monitor = executor.submit(
+                engine_utils._wait_for_engine_processes,
+                processes,
+                stopped,
+                expected_shutdown,
+            )
+            releases[0].set()
+            assert connection.wait([processes[0].sentinel], timeout=10)
+            assert not connection.wait([processes[1].sentinel], timeout=0)
+            if planned and exit_code == 0:
+                assert not monitor.done()
+                releases[1].set()
+                result = monitor.result(timeout=10)
+                assert result is None, (result, [proc.exitcode for proc in processes])
+            else:
+                assert monitor.result(timeout=10) == processes[0].name
+            processes[0].join(timeout=10)
+            assert processes[0].exitcode == exit_code
+    finally:
+        stopped.set()
+        for release in releases:
+            release.set()
+        for proc in processes:
+            if proc.pid is not None:
+                proc.join(timeout=10)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5)
+                proc.close()
 
 
 def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
@@ -344,17 +404,13 @@ class _FinishedProcess(BaseProcess):
 
 
 def test_wait_for_engine_startup_reports_watched_process_exit():
-    """Update the startup test argument so it reaches frontend failure handling."""
+    """Report a watched frontend's exit while engines are still starting."""
     ctx = zmq.Context()
     handshake_socket = ctx.socket(zmq.ROUTER)
     recv, send = connection.Pipe(duplex=False)
     send.close()
 
-    parallel_config = SimpleNamespace(
-        data_parallel_size_local=1,
-        data_parallel_hybrid_lb=False,
-        data_parallel_external_lb=False,
-    )
+    parallel_config = ParallelConfig()
 
     try:
         launch = CoreEngineLaunch(
