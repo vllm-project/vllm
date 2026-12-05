@@ -22,6 +22,7 @@ use vllm_chat::{
     SamplingParams,
 };
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_metrics::RenderRequestType;
 use vllm_text::{PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide};
 
 use super::convert;
@@ -320,6 +321,7 @@ fn to_chat_request(chat: pb::ChatRequest) -> Result<ChatRequest, Status> {
         decode_options: TextDecodeOptions::default(),
         intermediate: false,
         return_prompt_text: false,
+        render_request_type: RenderRequestType::Chat,
         prompt_truncation: chat.truncation.map(truncation_from_proto).transpose()?,
         priority: 0,
         documents: None,

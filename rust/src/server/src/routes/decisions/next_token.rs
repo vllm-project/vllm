@@ -15,6 +15,7 @@ use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use vllm_chat::{ChatLlm, ChatMessage, ChatOptions, ChatRequest, ChatRole, ResolvedToolContext};
 use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_metrics::RenderRequestType;
 use vllm_text::tokenizer::Tokenizer;
 use vllm_text::{FinishReason, Prompt, TextDecodeOptions, TextOutputStreamExt as _};
 
@@ -276,6 +277,7 @@ fn chat_request(
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
+        render_request_type: RenderRequestType::Chat,
     }
 }
 

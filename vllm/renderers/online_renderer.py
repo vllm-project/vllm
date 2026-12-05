@@ -345,12 +345,15 @@ class OnlineRenderer:
                 tok_params=tok_params,
             )
 
+        self.observe_render_duration("chat", render_start)
+        return conversation, engine_inputs
+
+    def observe_render_duration(self, request_type: str, render_start: float) -> None:
         observe_request_render_duration(
             cast(str, self.model_config.served_model_name),
-            "chat",
+            request_type,
             time.perf_counter() - render_start,
         )
-        return conversation, engine_inputs
 
     async def render_responses(
         self,
@@ -362,6 +365,7 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
+        render_start = time.perf_counter()
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
@@ -371,12 +375,15 @@ class OnlineRenderer:
             return template_error
 
         if self.use_harmony:
-            return self._render_responses_with_harmony(
+            render_result = self._render_responses_with_harmony(
                 request,
                 previous_messages=previous_messages,
                 previous_response_outputs=previous_response_outputs,
                 tool_server=tool_server,
             )
+            if not isinstance(render_result, ErrorResponse):
+                self.observe_render_duration("responses", render_start)
+            return render_result
 
         if previous_messages is not None and any(
             isinstance(message, OpenAIMessage) for message in previous_messages
@@ -427,6 +434,7 @@ class OnlineRenderer:
             parser=self.parser,
             skip_mm_cache=skip_mm_cache,
         )
+        self.observe_render_duration("responses", render_start)
         return self._responses_render_result(messages, engine_inputs)
 
     def _renders_tool_reference(self, tool_dicts: list[dict[str, Any]]) -> bool:
@@ -754,11 +762,7 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
 
-        observe_request_render_duration(
-            cast(str, self.model_config.served_model_name),
-            "completion",
-            time.perf_counter() - render_start,
-        )
+        self.observe_render_duration("completion", render_start)
         return engine_inputs
 
     def create_error_response(
