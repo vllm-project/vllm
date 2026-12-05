@@ -412,10 +412,13 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "xpu": {
         XPUW8A8FP8LinearKernel,
         XPUFp8BlockScaledMMKernel,
+        XPUW4A8IntLinearKernel,
+        XPUwNa16LinearKernel,
     },
     "xpu_woq": {
         XPUW8A16FP8LinearKernel,
         XPUFp8W8A16BlockScaledMMKernel,
+        XPUwNa16LinearKernel,
     },
 }
 
@@ -1084,6 +1087,36 @@ def choose_mp_linear_kernel(
     )
 
 
+def resolve_xpu_inc_wna16_backend(
+    *,
+    bits: int,
+    inc_backend: str | None = None,
+) -> str:
+    """Resolve the XPU INC WNA16 backend using shared linear-backend policy.
+
+    Combines `VLLM_XPU_INC_WNA16_BACKEND` with `--linear-backend` /
+    `linear_backend_per_quant` for `"mixed_precision"`. Explicit
+    `VLLM_XPU_INC_WNA16_BACKEND` overrides take precedence; when it is
+    `"auto"` and the mixed-precision linear backend is `"xpu_woq"`, selects
+    oneDNN `"w4a16"` for int4 layers so weight-only quantization uses
+    `XPUwNa16LinearKernel`.
+    """
+    backend = envs.VLLM_XPU_INC_WNA16_BACKEND if inc_backend is None else inc_backend
+    if backend in ("w4a16", "w4a8"):
+        return backend
+
+    linear_backend = _get_linear_backend(quantization="mixed_precision")
+    if backend == "auto" and linear_backend == "xpu_woq":
+        if bits == 4:
+            return "w4a16"
+        logger.warning_once(
+            "--linear-backend=xpu_woq only covers int4 INC layers on XPU "
+            "(got int%d); falling back to auto selection.",
+            bits,
+        )
+    return backend
+
+
 def init_mxfp8_linear_kernel(
     *,
     weight_shape: tuple[int, int],
@@ -1507,6 +1540,7 @@ __all__ = [
     "init_int8_linear_kernel",
     "init_nvfp4_linear_kernel",
     "choose_mp_linear_kernel",
+    "resolve_xpu_inc_wna16_backend",
     "register_linear_kernel",
     "init_wfp8_a16_linear_kernel",
     "FP8ScaledMMLinearKernel",

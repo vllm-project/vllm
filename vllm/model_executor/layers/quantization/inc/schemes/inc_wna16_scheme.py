@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.model_executor.kernels.linear import resolve_xpu_inc_wna16_backend
 from vllm.platforms import current_platform
 
 from ..inc_linear import INCLinearMethod
@@ -77,7 +78,7 @@ class INCWna16Scheme(INCScheme):
                     INCXPULinearMethod,
                 )
 
-                backend = envs.VLLM_XPU_INC_WNA16_BACKEND
+                backend = resolve_xpu_inc_wna16_backend(bits=layer_config.bits)
                 if backend in XPU_ONEDNN_BACKENDS:
                     if layer_config.bits != 4:
                         raise NotImplementedError(

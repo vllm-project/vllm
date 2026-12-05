@@ -2855,3 +2855,284 @@ def test_e2e_selects_w4a8_for_every_linear(vllm_runner, monkeypatch) -> None:
             assert all(i % 8 == 0 and o % 8 == 0 for i, o in shapes), shapes
 
         vllm_model.apply_model(check_model)
+
+
+def _patch_fake_xpu_platforms(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import vllm.model_executor.kernels.linear as linear_mod
+    import vllm.model_executor.kernels.linear.mixed_precision.xpu as xpu_mp_mod
+    from vllm.model_executor.layers.quantization.inc.schemes import (
+        inc_wna16_linear as inc_lin_mod,
+        inc_wna16_scheme as inc_scheme_mod,
+    )
+    from vllm.platforms import PlatformEnum
+
+    fake_platform = MagicMock()
+    fake_platform._enum = PlatformEnum.XPU
+    fake_platform.is_xpu.return_value = True
+    fake_platform.is_cpu.return_value = False
+    fake_platform.get_device_capability.return_value = None
+
+    for mod in (linear_mod, xpu_mp_mod, inc_lin_mod, inc_scheme_mod):
+        monkeypatch.setattr(mod, "current_platform", fake_platform)
+    return fake_platform
+
+
+def test_xpu_linear_backend_kernel_map_registrations():
+    from vllm.model_executor.kernels.linear import (
+        _LINEAR_BACKEND_KERNEL_MAP,
+        XPUW4A8IntLinearKernel,
+        XPUwNa16LinearKernel,
+    )
+
+    assert XPUW4A8IntLinearKernel in _LINEAR_BACKEND_KERNEL_MAP["xpu"]
+    assert XPUwNa16LinearKernel in _LINEAR_BACKEND_KERNEL_MAP["xpu"]
+    assert XPUwNa16LinearKernel in _LINEAR_BACKEND_KERNEL_MAP["xpu_woq"]
+    assert XPUW4A8IntLinearKernel not in _LINEAR_BACKEND_KERNEL_MAP["xpu_woq"]
+
+
+@pytest.mark.parametrize("backend", ["auto", "xpu", "xpu_woq"])
+@pytest.mark.parametrize("weight_type", ["uint4", "uint4b8"])
+def test_xpu_mp_kernel_selection_no_w4a8_misdispatch(
+    monkeypatch, backend, weight_type
+):
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import (
+        MPLinearLayerConfig,
+        XPUW4A8IntLinearKernel,
+        XPUwNa16LinearKernel,
+        choose_mp_linear_kernel,
+    )
+    from vllm.scalar_type import scalar_types
+
+    _patch_fake_xpu_platforms(monkeypatch)
+    w_type = getattr(scalar_types, weight_type)
+    mp_config = MPLinearLayerConfig(
+        full_weight_shape=(64, 64),
+        partition_weight_shape=(64, 64),
+        weight_type=w_type,
+        act_type=torch.bfloat16,
+        group_size=32,
+        zero_points=False,
+        has_g_idx=False,
+    )
+    cfg = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+    with set_current_vllm_config(cfg):
+        chosen = choose_mp_linear_kernel(mp_config)
+    assert chosen is XPUwNa16LinearKernel
+    assert chosen is not XPUW4A8IntLinearKernel
+
+
+@pytest.mark.parametrize("backend", ["auto", "xpu"])
+def test_xpu_mp_kernel_selection_int4_selects_w4a8(monkeypatch, backend):
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import (
+        MPLinearLayerConfig,
+        XPUW4A8IntLinearKernel,
+        choose_mp_linear_kernel,
+    )
+    from vllm.scalar_type import scalar_types
+
+    _patch_fake_xpu_platforms(monkeypatch)
+    mp_config = MPLinearLayerConfig(
+        full_weight_shape=(64, 64),
+        partition_weight_shape=(64, 64),
+        weight_type=scalar_types.int4,
+        act_type=torch.float16,
+        group_size=32,
+        zero_points=False,
+        has_g_idx=False,
+    )
+    cfg = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+    with set_current_vllm_config(cfg):
+        assert choose_mp_linear_kernel(mp_config) is XPUW4A8IntLinearKernel
+
+
+def test_xpu_inc_resolve_linear_backend_and_scheme_dispatch(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm.model_executor.layers.quantization.inc.schemes.inc_ark_ops as ark_ops
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.kernels.linear import resolve_xpu_inc_wna16_backend
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_linear import (
+        INCARKLinearMethod,
+        INCXPULinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_scheme import (
+        INCWna16Scheme,
+    )
+
+    _patch_fake_xpu_platforms(monkeypatch)
+    monkeypatch.setattr(ark_ops, "get_ark_state", lambda: (True, None, 0, True))
+    monkeypatch.setenv("VLLM_XPU_INC_WNA16_BACKEND", "auto")
+
+    woq_cfg = VllmConfig(kernel_config=KernelConfig(linear_backend="xpu_woq"))
+    with set_current_vllm_config(woq_cfg):
+        assert resolve_xpu_inc_wna16_backend(bits=4) == "w4a16"
+        assert resolve_xpu_inc_wna16_backend(bits=2) == "auto"
+
+        layer_cfg = SimpleNamespace(
+            bits=4, group_size=32, sym=True, is_awq=False, is_gptq=True
+        )
+        method = INCWna16Scheme().get_linear_method(
+            config=None, layer=None, prefix="layer", layer_config=layer_cfg
+        )
+        assert isinstance(method.scheme, INCXPULinearMethod)
+
+    monkeypatch.setenv("VLLM_XPU_INC_WNA16_BACKEND", "ark")
+    with set_current_vllm_config(woq_cfg):
+        assert resolve_xpu_inc_wna16_backend(bits=4) == "ark"
+        method_ark = INCWna16Scheme().get_linear_method(
+            config=None, layer=None, prefix="layer", layer_config=layer_cfg
+        )
+        assert isinstance(method_ark.scheme, INCARKLinearMethod)
+
+
+@pytest.mark.parametrize("is_awq", [False, True])
+def test_xpu_inc_w4a16_binds_shared_kernel_and_preserves_nt_layout(
+    monkeypatch, is_awq
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear import XPUwNa16LinearKernel
+
+    _patch_fake_xpu_platforms(monkeypatch)
+    calls = []
+
+    def fake_w4a16(x, w_q, bias, w_s, w_zp, group_size, reserved):
+        calls.append((x.shape, w_q.shape, w_q.stride(), w_zp.device, group_size))
+        return torch.zeros((x.shape[0], w_q.shape[1]), dtype=x.dtype, device=x.device)
+
+    monkeypatch.setattr(torch.ops._xpu_C, "int4_gemm_w4a16", fake_w4a16, raising=False)
+
+    layer_cfg = SimpleNamespace(bits=4, group_size=32, sym=True, is_awq=is_awq)
+    method = INCXPULinearMethod(layer_cfg)
+    layer = torch.nn.Module()
+    method.create_weights(
+        layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[64],
+        input_size=64,
+        output_size=64,
+        params_dtype=torch.bfloat16,
+    )
+    assert isinstance(method.kernel, XPUwNa16LinearKernel)
+    assert method.kernel.preserve_nt_layout is True
+
+    layer.qweight.data.zero_()
+    layer.scales.data.fill_(1.0)
+    layer.qzeros.data.zero_()
+    method.process_weights_after_loading(layer)
+    assert layer.qweight.shape == (64 // 8, 64)
+    assert layer.qweight.stride() == (1, 64 // 8)
+    assert layer.qzeros.device == layer.qweight.device
+    assert layer.qzeros.dtype == torch.int8
+    assert layer.qzeros.item() == 8
+
+    x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    out = method.apply_weights(layer, x)
+    assert out.shape == (2, 4, 64)
+    assert len(calls) == 1
+    assert calls[0][1] == (64 // 8, 64)
+
+
+def test_xpu_inc_unaligned_and_w4a8_shared_kernel_fallback(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear import XPUW4A8IntLinearKernel
+    from vllm.model_executor.kernels.linear.mixed_precision.xpu import (
+        XPUwNa16LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_w4a8_linear import (
+        INCXPUW4A8LinearMethod,
+    )
+
+    _patch_fake_xpu_platforms(monkeypatch)
+    w4a16_calls = []
+    w4a8_calls = []
+
+    def fake_w4a16(x, w_q, bias, w_s, w_zp, group_size, reserved):
+        w4a16_calls.append(x.shape[0])
+        return torch.zeros((x.shape[0], w_q.shape[1]), dtype=x.dtype, device=x.device)
+
+    def fake_w4a8(q_x, x_scale, x_zero, w_q, w_s, w_zp, group_size, reserved, bias):
+        w4a8_calls.append((q_x.shape[0], x_scale.dtype, w_s.dtype, w_q.shape))
+        return torch.zeros((q_x.shape[0], w_q.shape[1]), dtype=torch.float16)
+
+    def fake_quant(x, sym, bits):
+        return (
+            torch.zeros_like(x, dtype=torch.int8),
+            torch.ones(x.shape[0], dtype=torch.float32),
+            torch.zeros(x.shape[0], dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(torch.ops._xpu_C, "int4_gemm_w4a16", fake_w4a16, raising=False)
+    monkeypatch.setattr(torch.ops._xpu_C, "int4_gemm_w4a8", fake_w4a8, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm._xpu_ops",
+        SimpleNamespace(
+            xpu_ops=SimpleNamespace(dynamic_per_token_int8_quant_ref=fake_quant)
+        ),
+    )
+
+    # Unaligned K=16 falls back from XPUwNa16LinearKernel (% 32) to shared helper.
+    unaligned_cfg = SimpleNamespace(bits=4, group_size=16, sym=True, is_awq=False)
+    unaligned_method = INCXPULinearMethod(unaligned_cfg)
+    unaligned_layer = torch.nn.Module()
+    unaligned_method.create_weights(
+        unaligned_layer,
+        input_size_per_partition=16,
+        output_partition_sizes=[16],
+        input_size=16,
+        output_size=16,
+        params_dtype=torch.bfloat16,
+    )
+    assert unaligned_method.kernel is None
+    unaligned_layer.qweight.data.zero_()
+    unaligned_layer.scales.data.fill_(1.0)
+    unaligned_layer.qzeros.data.zero_()
+    unaligned_method.process_weights_after_loading(unaligned_layer)
+    assert unaligned_layer.qweight.shape == (16 // 8, 16)
+    assert unaligned_method.apply_weights(
+        unaligned_layer, torch.randn(2, 16, dtype=torch.bfloat16)
+    ).shape == (2, 16)
+
+    # W4A8 binds both XPUwNa16LinearKernel and XPUW4A8IntLinearKernel.
+    w4a8_cfg = SimpleNamespace(bits=4, group_size=32, sym=True, is_awq=False)
+    w4a8_method = INCXPUW4A8LinearMethod(w4a8_cfg)
+    w4a8_layer = torch.nn.Module()
+    w4a8_method.create_weights(
+        w4a8_layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[64],
+        input_size=64,
+        output_size=64,
+        params_dtype=torch.bfloat16,
+    )
+    assert isinstance(w4a8_method.kernel, XPUwNa16LinearKernel)
+    assert isinstance(w4a8_method.w4a8_kernel, XPUW4A8IntLinearKernel)
+    assert w4a8_method.w4a8_kernel.prepacked_nt_layout is True
+    assert w4a8_method.w4a8_kernel.x_scale_dtype is torch.float16
+
+    w4a8_layer.qweight.data.zero_()
+    w4a8_layer.scales.data.fill_(1.0)
+    w4a8_layer.qzeros.data.zero_()
+    w4a8_method.process_weights_after_loading(w4a8_layer)
+    assert w4a8_layer.scales_fp16.dtype == torch.float16
+
+    # Small batch falls back to W4A16; large batch uses W4A8.
+    small_out = w4a8_method.apply_weights(
+        w4a8_layer, torch.randn(4, 64, dtype=torch.bfloat16)
+    )
+    large_out = w4a8_method.apply_weights(
+        w4a8_layer, torch.randn(512, 64, dtype=torch.bfloat16)
+    )
+    assert small_out.shape == (4, 64)
+    assert large_out.shape == (512, 64)
+    assert large_out.dtype == torch.bfloat16
+    assert w4a16_calls == [2, 4]
+    assert w4a8_calls == [(512, torch.float16, torch.float16, (8, 64))]
+

@@ -5,6 +5,16 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.kernels.linear import (
+    MPLinearKernel,
+    MPLinearLayerConfig,
+    XPUwNa16LinearKernel,
+    choose_mp_linear_kernel,
+)
+from vllm.model_executor.kernels.linear.mixed_precision.xpu import (
+    apply_xpu_w4a16_gemm,
+    prepare_xpu_w4a16_nt_weights,
+)
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -15,7 +25,8 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
 )
 from vllm.model_executor.utils import replace_parameter, retire_parameter
-from vllm.scalar_type import scalar_types
+from vllm.platforms import current_platform
+from vllm.scalar_type import ScalarType, scalar_types
 
 from .inc_scheme import INCLinearScheme
 
@@ -310,23 +321,102 @@ class INCXPULinearMethod(INCXPULinearBase):
     Supports both GPTQ-packed (`auto_round:auto_gptq`) and AWQ-packed
     (`auto_round:auto_awq`) AutoRound checkpoints. AWQ-packed qweights are
     losslessly repacked into the GPTQ-style nibble layout during
-    `process_weights_after_loading`, before the final oneDNN "NT" transpose
-    that `torch.ops._xpu_C.int4_gemm_w4a16` expects.
+    `process_weights_after_loading`, before delegating to the shared
+    `XPUwNa16LinearKernel` (or `prepare_xpu_w4a16_nt_weights` fallback when
+    off-XPU or unaligned) for the oneDNN "NT" transpose that
+    `torch.ops._xpu_C.int4_gemm_w4a16` expects.
     """
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        device = layer.qweight.data.device
+    def __init__(self, layer_config: "INCLayerConfig") -> None:
+        super().__init__(layer_config)
+        self.kernel: MPLinearKernel | None = None
 
-        qweight_data = layer.qweight.data
-        if self.is_awq_packed:
-            # Lossless repack: AWQ [K, N // pf] → GPTQ [K // pf, N]
-            qweight_data = self._convert_awq_qweight_to_gptq(qweight_data)
-
-        qweight_ct = qweight_data.t().contiguous()
-        replace_parameter(layer, "qweight", qweight_ct.t())
-        replace_parameter(
-            layer, "qzeros", torch.tensor([8], dtype=torch.int8, device=device)
+    def _select_xpu_mp_kernel(
+        self,
+        *,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        weight_type: ScalarType,
+        w_s_param_name: str,
+    ) -> MPLinearKernel | None:
+        if not (current_platform.is_xpu() and self.weight_bits == 4 and self.sym):
+            return None
+        mp_config = MPLinearLayerConfig(
+            full_weight_shape=(input_size, output_size),
+            partition_weight_shape=(
+                input_size_per_partition,
+                sum(output_partition_sizes),
+            ),
+            weight_type=weight_type,
+            act_type=params_dtype,
+            group_size=self.group_size,
+            zero_points=False,
+            has_g_idx=False,
         )
+        try:
+            kernel_cls = choose_mp_linear_kernel(mp_config)
+            return kernel_cls(
+                mp_config,
+                w_q_param_name="qweight",
+                w_s_param_name=w_s_param_name,
+                w_zp_param_name="qzeros",
+            )
+        except ValueError:
+            return None
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        super().create_weights(
+            layer=layer,
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            **extra_weight_attrs,
+        )
+        weight_type = (
+            scalar_types.uint4 if self.is_awq_packed else scalar_types.uint4b8
+        )
+        kernel = self._select_xpu_mp_kernel(
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_type=weight_type,
+            w_s_param_name="scales",
+        )
+        if isinstance(kernel, XPUwNa16LinearKernel):
+            kernel.preserve_nt_layout = True
+        self.kernel = kernel
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.is_awq_packed:
+            # Lossless repack: AWQ [K, N // pf] -> GPTQ [K // pf, N]
+            replace_parameter(
+                layer,
+                "qweight",
+                self._convert_awq_qweight_to_gptq(layer.qweight.data),
+            )
+
+        if self.kernel is not None:
+            self.kernel.process_weights_after_loading(layer)
+        else:
+            prepare_xpu_w4a16_nt_weights(
+                layer, w_q_name="qweight", w_zp_name="qzeros"
+            )
 
     def apply_weights(
         self,
@@ -334,18 +424,16 @@ class INCXPULinearMethod(INCXPULinearBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out_shape = x.shape[:-1] + (layer.qweight.shape[1],)
-        reshaped_x = x.reshape(-1, x.shape[-1])
-        out = torch.ops._xpu_C.int4_gemm_w4a16(
-            reshaped_x,
-            layer.qweight,
-            bias,
-            layer.scales,
-            layer.qzeros,
-            self.group_size,
-            None,  # Retained by the external XPU op ABI.
+        if self.kernel is not None:
+            return self.kernel.apply_weights(layer, x, bias)
+        return apply_xpu_w4a16_gemm(
+            x=x,
+            w_q_nt=layer.qweight,
+            w_s=layer.scales,
+            w_zp=layer.qzeros,
+            group_size=self.group_size,
+            bias=bias,
         )
-        return out.reshape(out_shape)
 
 
 class INCARKLinearMethod(INCXPULinearBase):
