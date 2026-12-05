@@ -2426,3 +2426,268 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# FireRedASR2 audio encoder
+# ---------------------------------------------------------------------------
+
+_FIREREDASR2_FRAME_BUCKETS = (128, 256, 384, 512, 640, 768, 896, 1024)
+
+
+def fireredasr2_token_len(num_frames: int) -> int:
+    # As FireRedASR2FeatureExtractor: subsample the frame mask of the input
+    # padded by 6 frames twice, then halve (adapter), at least 1.
+    mask = torch.zeros(num_frames + 6)
+    mask[:num_frames] = 1
+    return max(1, int(mask[:-2:2][:-2:2].sum()) // 2)
+
+
+def _tiny_fireredasr2(hf_config):
+    # Real architecture, one decoder layer, narrow widths.
+    hf_config.update(
+        dict(
+            num_hidden_layers=1,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+        )
+    )
+    # Called more than once while the config loads; the first call may get a
+    # config without the encoder fields.
+    encoder_conf = getattr(hf_config, "audio_encoder_conf", None)
+    if encoder_conf is not None:
+        hf_config.audio_encoder_conf = {
+            **encoder_conf,
+            "n_layers_enc": 2,
+            "n_head": 2,
+            "d_model": 64,
+        }
+    return hf_config
+
+
+def _make_fireredasr2_mm_kwargs(
+    frame_lens: list[int], device: torch.device, dtype: torch.dtype
+) -> dict[str, Any]:
+    return {
+        "input_features": [
+            torch.randn(n, 80, device=device, dtype=dtype) for n in frame_lens
+        ],
+        "speech_lengths": torch.tensor(frame_lens, device=device),
+        "fake_token_lengths": torch.tensor(
+            [fireredasr2_token_len(n) for n in frame_lens]
+        ),
+    }
+
+
+class TestFireRedASR2EncoderCudaGraphBuckets:
+    """Bucket selection of the FireRedASR2 encoder graphs (plain ints)."""
+
+    def test_axes(self):
+        from vllm.model_executor.models.fireredasr2 import _cudagraph_axes
+
+        assert _cudagraph_axes(4, 3000) == (
+            (4, 2, 1),
+            tuple(reversed(_FIREREDASR2_FRAME_BUCKETS)),
+        )
+        # A max that is not a power of two / a shorter feature extractor.
+        assert _cudagraph_axes(6, 500) == ((6, 4, 2, 1), (500, 384, 256, 128))
+
+    @pytest.mark.parametrize(
+        ("num_items", "num_frames", "axis_keys"),
+        [
+            (1, 1, (1, 128)),
+            (2, 128, (2, 128)),
+            (3, 129, (4, 256)),
+            (4, 1024, (4, 1024)),
+            (5, 300, (None, 384)),
+            (2, 1025, (2, None)),
+        ],
+    )
+    def test_axis_keys(self, num_items, num_frames, axis_keys):
+        from vllm.model_executor.models.fireredasr2 import (
+            _cudagraph_axes,
+            _cudagraph_axis_keys,
+        )
+
+        axes = _cudagraph_axes(4, 3000)
+        assert _cudagraph_axis_keys(axes, num_items, num_frames) == axis_keys
+
+    def test_graph_output_covers_item_tokens(self):
+        from vllm.model_executor.models.fireredasr2 import _subsampled_frames
+
+        # Every item replayed in its frame bucket gets all of its tokens
+        # (context 7, adapter downsample 2).
+        for num_frames in range(1, 1025):
+            bucket = next(b for b in _FIREREDASR2_FRAME_BUCKETS if b >= num_frames)
+            assert _subsampled_frames(bucket, 7) // 2 >= fireredasr2_token_len(
+                num_frames
+            )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+class TestFireRedASR2EncoderCudaGraph:
+    """A small FireRedASR2 built with its real constructor and random weights."""
+
+    @pytest.fixture(autouse=True)
+    def _model(self, dist_init, workspace_init):
+        from vllm.config import (
+            CacheConfig,
+            CompilationConfig,
+            ModelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.utils.torch_utils import set_default_torch_dtype
+
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        vllm_config = VllmConfig(
+            model_config=ModelConfig(
+                "vllm/FireRedASR2-LLM-vllm",
+                dtype=self.dtype,
+                max_model_len=512,
+                hf_overrides=_tiny_fireredasr2,
+            ),
+            cache_config=CacheConfig(),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_max_vision_items_per_batch=4,
+            ),
+        )
+        from vllm.model_executor.models.fireredasr2 import (
+            FireRedASR2ForConditionalGeneration,
+        )
+
+        torch.manual_seed(0)
+        with (
+            set_current_vllm_config(vllm_config),
+            set_default_torch_dtype(self.dtype),
+            torch.device(self.device),
+        ):
+            self.model = FireRedASR2ForConditionalGeneration(vllm_config=vllm_config)
+        for param in self.model.parameters():
+            param.data.normal_(0.0, 0.05)
+        self.mgr = EncoderCudaGraphManager(
+            vllm_config=vllm_config,
+            device=self.device,
+            dtype=self.dtype,
+            model=self.model,
+        )
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def _eager(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        tokens = mm_kwargs["fake_token_lengths"].tolist()
+        out = self.model.encoder_eager_forward(mm_kwargs)
+        return [out[i, :n] for i, n in enumerate(tokens)]
+
+    def _eager_on_graph_shape(self, mm_kwargs, num_items, num_frames):
+        """Eager blocks on the frontend output zero-padded to a graph's shape:
+        exactly what the graph computes, in eager mode."""
+        hidden, mask = self.model._encoder_frontend(mm_kwargs)
+        frames = self.model._subsampled_frames(num_frames)
+        padded_hidden = hidden.new_zeros(num_items, frames, hidden.shape[-1])
+        padded_mask = mask.new_zeros(num_items, 1, frames)
+        padded_hidden[: hidden.shape[0], : hidden.shape[1]] = hidden
+        padded_mask[: mask.shape[0], :, : mask.shape[2]] = mask
+        out = self.model._encoder_blocks(padded_hidden, padded_mask)
+        tokens = mm_kwargs["fake_token_lengths"].tolist()
+        return [out[i, :n] for i, n in enumerate(tokens)]
+
+    def test_captured_graphs(self):
+        assert self.mgr.config.capture_axes == (
+            (4, 2, 1),
+            tuple(reversed(_FIREREDASR2_FRAME_BUCKETS)),
+        )
+        assert self.mgr.max_batch_size == 4
+        assert self.mgr.get_num_graphs_to_capture() == 3 * 8
+
+    def test_item_specs(self):
+        frame_lens = [1000, 250, 37]
+        mm_kwargs = _make_fireredasr2_mm_kwargs(frame_lens, self.device, self.dtype)
+        specs = self.model.get_encoder_cudagraph_item_specs(mm_kwargs)
+        assert [s.input_size for s in specs] == [1000, 250, 37]
+        assert [s.output_tokens for s in specs] == [
+            fireredasr2_token_len(n) for n in (1000, 250, 37)
+        ]
+
+    @pytest.mark.parametrize(
+        ("frame_lens", "indices", "axis_keys"),
+        [
+            ([300, 1000, 50], [1, 2], (2, 1024)),
+            ([300, 1000, 50], [2, 0, 1], (4, 1024)),
+            ([300, 200, 100, 50, 25], [0, 1, 2, 3, 4], (None, 384)),
+            ([1100, 50], [1, 0], (2, None)),
+        ],
+    )
+    def test_select_items(self, frame_lens, indices, axis_keys):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+        )
+
+        mm_kwargs = _make_fireredasr2_mm_kwargs(frame_lens, self.device, self.dtype)
+        selected = self.model.select_encoder_cudagraph_items(mm_kwargs, indices)
+        # Always one key per axis; None marks a batch beyond every bucket.
+        assert selected.pop(ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG) == axis_keys
+        assert selected["speech_lengths"].tolist() == [frame_lens[i] for i in indices]
+        for feature, i in zip(selected["input_features"], indices):
+            assert feature is mm_kwargs["input_features"][i]
+
+    @pytest.mark.parametrize(
+        ("frame_lens", "graph_shape"),
+        [
+            ([300], (1, 384)),
+            ([1024], (1, 1024)),
+            ([130, 1000, 257], (4, 1024)),
+            ([800, 800], (2, 896)),
+            ([128, 129, 5, 64], (4, 256)),
+        ],
+    )
+    def test_replay_matches_eager(self, frame_lens, graph_shape):
+        mm_kwargs = _make_fireredasr2_mm_kwargs(frame_lens, self.device, self.dtype)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses
+        # Same as eager on the graph's padded shape...
+        expected = self._eager_on_graph_shape(mm_kwargs, *graph_shape)
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref)
+        # ...and close to eager on the unpadded batch (BF16, other GEMM shapes).
+        for out, ref in zip(result, self._eager(mm_kwargs)):
+            assert out.shape == ref.shape and out.dtype == ref.dtype
+            torch.testing.assert_close(out, ref, rtol=5e-2, atol=5e-2)
+
+    @pytest.mark.parametrize(
+        "frame_lens",
+        [[400] * 5, [1100, 50]],
+        ids=["more_items_than_largest_bucket", "frames_above_largest_bucket"],
+    )
+    def test_oversized_batch_falls_back_to_eager(self, frame_lens):
+        mm_kwargs = _make_fireredasr2_mm_kwargs(frame_lens, self.device, self.dtype)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses + len(frame_lens)
+        for out, ref in zip(result, self._eager(mm_kwargs)):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    def test_replay_does_not_read_stale_rows(self):
+        # A longer batch leaves its rows in the (2, 1024) graph's buffers; a
+        # shorter batch replayed on the same graph must not see them.
+        small = _make_fireredasr2_mm_kwargs([900, 120], self.device, self.dtype)
+        fresh = [t.clone() for t in self.mgr.execute(small)]
+        big = _make_fireredasr2_mm_kwargs([1000, 1000], self.device, self.dtype)
+        self.mgr.execute(big)
+        for out, ref in zip(self.mgr.execute(small), fresh):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    def test_outputs_survive_next_replay(self):
+        first = self.mgr.execute(
+            _make_fireredasr2_mm_kwargs([300, 280], self.device, self.dtype)
+        )
+        saved = [t.clone() for t in first]
+        second = _make_fireredasr2_mm_kwargs([310, 290], self.device, self.dtype)
+        self.mgr.execute(second)
+        for out, ref in zip(first, saved):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)

@@ -43,8 +43,11 @@ Audio encoders use the same manager and protocol:
 | ------------ | ------ | ----------- | ------------------ |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
+| `FireRedASR2ForConditionalGeneration` | `FireRedASR2-LLM` | Conformer blocks and adapter | Not used (the Conformer computes masked attention itself) |
 
 For these audio towers the conv frontend runs eagerly before each replay; token budgets count encoder output tokens, and the smallest budget is one attention window (104 tokens, 8 s of audio). Other attention backends keep the audio tower eager. `encoder_cudagraph_max_vision_items_per_batch` also caps the number of audio clips per graph.
+
+FireRedASR2 pads features to the longest clip in the batch, so it captures one graph per (clip count, frame count) bucket instead of per token budget: up to 8 clips (or `encoder_cudagraph_max_vision_items_per_batch`) and 1024 frames (10.24 s). Larger or longer batches run eagerly.
 
 Audio frontend optimizations also apply when encoder graphs are disabled.
 
