@@ -3,11 +3,12 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from vllm.config import EPLBConfig, ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
@@ -26,6 +27,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
+from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+    Eagle3SpeculatorConfig,
+    EagleSpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -872,3 +878,299 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+@pytest.mark.parametrize("config_cls", [EagleSpeculatorConfig, Eagle3SpeculatorConfig])
+@pytest.mark.parametrize("draft_is_moe", [False, True])
+@pytest.mark.parametrize("draft_enable_eplb", [False, True])
+def test_eagle_replicated_pcp_collapses_topology_and_resolves_eplb(
+    monkeypatch, config_cls, draft_is_moe, draft_enable_eplb
+):
+    from tests.v1.spec_decode.utils import fake_speculative_config
+
+    monkeypatch.setattr(
+        "vllm.config.parallel.current_platform.supports_eplb", lambda: True
+    )
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=4),
+        distributed_executor_backend="mp",
+    )
+    spec_config = fake_speculative_config(
+        config_cls,
+        draft_model_config=SimpleNamespace(is_moe=draft_is_moe),
+        draft_enable_eplb=draft_enable_eplb,
+        enable_adaptive_verification=False,
+    )
+    target_config = SimpleNamespace(
+        parallel_config=target_parallel,
+        speculative_config=spec_config,
+    )
+
+    class CapturedConfig(Exception):
+        pass
+
+    def capture_init(self, vllm_config, device):
+        raise CapturedConfig(vllm_config)
+
+    monkeypatch.setattr(DraftModelSpeculator, "__init__", capture_init)
+
+    if draft_is_moe and draft_enable_eplb:
+        with pytest.raises(ValueError, match="EPLB requires"):
+            EagleSpeculator(target_config, torch.device("cpu"))
+        return
+
+    with pytest.raises(CapturedConfig) as captured:
+        EagleSpeculator(target_config, torch.device("cpu"))
+
+    draft_parallel = captured.value.args[0].parallel_config
+    assert draft_parallel.prefill_context_parallel_size == 1
+    assert draft_parallel.decode_context_parallel_size == 1
+    assert not draft_parallel.enable_eplb
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert target_parallel.prefill_context_parallel_size == 2
+    assert target_parallel.enable_eplb
+    assert target_parallel.eplb_config.num_redundant_experts == 4
+
+
+def test_eagle_replicated_pcp_disables_target_metadata_reuse(monkeypatch):
+    from tests.v1.spec_decode.utils import fake_speculative_config
+
+    monkeypatch.setattr(
+        "vllm.config.parallel.current_platform.supports_eplb", lambda: True
+    )
+    target_parallel = ParallelConfig(
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=1,
+        distributed_executor_backend="mp",
+    )
+    spec_config = fake_speculative_config(
+        Eagle3SpeculatorConfig,
+        draft_model_config=SimpleNamespace(is_moe=False),
+        draft_enable_eplb=False,
+        enable_adaptive_verification=False,
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=target_parallel,
+        speculative_config=spec_config,
+    )
+    monkeypatch.setattr(
+        TargetDependentARSpeculator, "__init__", lambda self, c, d: None
+    )
+
+    speculator = EagleSpeculator(vllm_config, torch.device("cpu"))
+
+    assert speculator.replicated_pcp_draft is True
+    assert speculator.can_reuse_target_attn_metadata is False
+
+
+def test_replicated_pcp_draft_forces_eager_cudagraphs(monkeypatch):
+    seen_modes = []
+
+    class FakeCGManager:
+        def __init__(self, vllm_config, device, cg_mode, *args, **kwargs):
+            seen_modes.append(cg_mode)
+
+    monkeypatch.setattr(spec_module, "SpeculatorCudaGraphManager", FakeCGManager)
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.SpeculatorCudaGraphManager",
+        FakeCGManager,
+    )
+
+    speculator = object.__new__(_TestSpeculator)
+    speculator.replicated_pcp_draft = True
+    speculator.vllm_config = SimpleNamespace(
+        get_decode_cudagraph_query_lens=lambda _: {1: 4},
+        get_draft_decode_cudagraph_request_sizes=lambda: [1, 2, 4],
+    )
+    speculator.device = torch.device("cpu")
+    speculator.num_speculative_steps = 3
+    speculator.enable_adaptive_verification = False
+    speculator.max_num_reqs = 4
+
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    assert seen_modes == [CUDAGraphMode.NONE, CUDAGraphMode.NONE]
+
+
+@pytest.mark.parametrize(
+    ("method", "dummy_run"),
+    [("eagle", False), ("eagle3", False), ("eagle3", True)],
+)
+def test_replicated_pcp_propose_uses_global_inputs_and_block_tables(
+    monkeypatch, method, dummy_run
+):
+    call_order = []
+    speculator = object.__new__(_TestSpeculator)
+    speculator.replicated_pcp_draft = True
+    speculator.method = method
+    speculator.num_speculative_steps = 3
+    speculator.max_num_reqs = 4
+    speculator.dp_size = 1
+    speculator.dp_rank = 0
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(),
+        model_config=SimpleNamespace(max_model_len=32),
+    )
+    speculator.prefill_cudagraph_manager = object()
+    speculator.hidden_states = torch.zeros(6, 4)
+    speculator.last_token_indices = torch.zeros(4, dtype=torch.int64)
+    speculator.current_draft_step = torch.tensor(0, dtype=torch.int64)
+    speculator.input_buffers = SimpleNamespace(
+        input_ids=torch.zeros(6, dtype=torch.int32)
+    )
+    speculator.draft_tokens = torch.zeros(4, 3, dtype=torch.int64)
+    speculator.model = SimpleNamespace(
+        combine_hidden_states=lambda x: x[:, :4] + x[:, 4:]
+    )
+
+    class _FakeBlockTables:
+        def gather_block_tables(self, idx_mapping, num_reqs_padded):
+            call_order.append(("gather_block_tables", num_reqs_padded))
+
+        def compute_slot_mappings(self, *args, num_tokens_padded):
+            call_order.append(("compute_slot_mappings", num_tokens_padded))
+
+        def get_dummy_block_tables(self, num_reqs_padded):
+            call_order.append(("get_dummy_block_tables", num_reqs_padded))
+
+        def get_dummy_slot_mappings(self, num_tokens_padded):
+            call_order.append(("get_dummy_slot_mappings", num_tokens_padded))
+
+    speculator.block_tables = _FakeBlockTables()
+    speculator.pcp_manager = SimpleNamespace(
+        prepare_draft_prefill=lambda *args: pytest.fail(
+            "replicated PCP draft must not call prepare_draft_prefill"
+        )
+    )
+    monkeypatch.setattr(
+        speculator, "_copy_request_inputs", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *args: None)
+    monkeypatch.setattr(
+        spec_module,
+        "dispatch_cg_and_sync_dp",
+        lambda *args, **kwargs: (
+            BatchExecutionDescriptor(CUDAGraphMode.NONE, 6, 2),
+            None,
+        ),
+    )
+    monkeypatch.setattr(speculator, "_prepare_eplb_forward", lambda _: None)
+    monkeypatch.setattr(
+        speculator,
+        "_build_drafter_attn_metadata",
+        lambda *args, **kwargs: (
+            call_order.append(("build_attn_metadata", None)) or ({}, {})
+        ),
+    )
+    monkeypatch.setattr(speculator, "on_prefill_begin", lambda _: None)
+    monkeypatch.setattr(
+        speculator,
+        "_prefill",
+        lambda *args, **kwargs: call_order.append(("prefill", None)),
+    )
+    monkeypatch.setattr(speculator, "on_prefill_end", lambda _: None)
+    monkeypatch.setattr(
+        speculator,
+        "_run_multi_step_decode",
+        lambda *args, **kwargs: call_order.append(("multi_step_decode", None)),
+    )
+
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=5,
+        num_tokens_after_padding=6,
+        num_scheduled_tokens=torch.tensor([3, 2], dtype=torch.int32).numpy(),
+        seq_lens_cpu_upper_bound=torch.tensor([3, 2], dtype=torch.int32),
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 3, 5], dtype=torch.int32),
+        positions=torch.arange(6, dtype=torch.int64),
+        decode_graph_eligible=False,
+    )
+    last_hidden = torch.arange(24, dtype=torch.float32).view(6, 4)
+    aux_hidden = (
+        [torch.ones(6, 4), torch.full((6, 4), 2.0)] if method == "eagle3" else None
+    )
+
+    speculator.propose(
+        input_batch=input_batch,
+        attn_metadata={},
+        slot_mappings={},
+        last_hidden_states=last_hidden,
+        aux_hidden_states=aux_hidden,
+        num_sampled=torch.ones(2, dtype=torch.int32),
+        num_rejected=torch.zeros(2, dtype=torch.int32),
+        last_sampled=torch.zeros(4, dtype=torch.int64),
+        next_prefill_tokens=torch.zeros(4, dtype=torch.int32),
+        temperature=torch.zeros(4),
+        seeds=torch.zeros(4, dtype=torch.int64),
+        dummy_run=dummy_run,
+    )
+
+    if method == "eagle3":
+        torch.testing.assert_close(speculator.hidden_states, torch.full((6, 4), 3.0))
+    else:
+        torch.testing.assert_close(speculator.hidden_states, last_hidden)
+
+    if dummy_run:
+        assert call_order == [
+            ("get_dummy_block_tables", 2),
+            ("get_dummy_slot_mappings", 6),
+            ("build_attn_metadata", None),
+            ("prefill", None),
+            ("multi_step_decode", None),
+        ]
+    else:
+        assert call_order == [
+            ("gather_block_tables", 2),
+            ("compute_slot_mappings", 6),
+            ("build_attn_metadata", None),
+            ("prefill", None),
+            ("multi_step_decode", None),
+        ]
+
+
+def test_replicated_pcp_run_model_skips_pcp_input_buffers(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.ones(4, 3))
+    speculator.replicated_pcp_draft = True
+    speculator.pcp_manager = SimpleNamespace(
+        get_draft_input_buffers=lambda *args: pytest.fail(
+            "replicated PCP draft must not call get_draft_input_buffers"
+        ),
+        restore_draft_prefill=lambda *args: pytest.fail(
+            "replicated PCP draft must not call restore_draft_prefill"
+        ),
+    )
+    seen_is_padding = []
+    monkeypatch.setattr(
+        spec_module,
+        "set_forward_context",
+        lambda *args, **kwargs: (
+            seen_is_padding.append(kwargs.get("is_padding")) or nullcontext()
+        ),
+    )
+    speculator.last_token_indices = torch.tensor([1, 3], dtype=torch.int64)
+    speculator.input_buffers = SimpleNamespace(
+        input_ids=torch.arange(4),
+        positions=torch.arange(4),
+    )
+    speculator.idx_mapping = torch.tensor([0, 1])
+    speculator.temperature = torch.zeros(2)
+    speculator.seeds = torch.zeros(2, dtype=torch.int64)
+    speculator.current_draft_step = torch.tensor(0, dtype=torch.int64)
+    speculator.draft_logits = None
+    speculator.draft_tokens = torch.zeros(2, 2, dtype=torch.int64)
+    speculator.sample_src_positions = torch.zeros(2, dtype=torch.int64)
+    with patch.object(
+        speculator, "sample_draft", return_value=torch.tensor([7, 8], dtype=torch.int64)
+    ):
+        speculator._prefill(2, 4, None, None, None)
+
+    assert seen_is_padding == [None]
+    assert speculator.draft_tokens[:2, 0].tolist() == [7, 8]
