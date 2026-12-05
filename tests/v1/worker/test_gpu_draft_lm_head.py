@@ -54,7 +54,7 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
 _COPY_RECIPES = [
     pytest.param(key, id=str(quant_key_name(key)))
     for key, method_cls in _ONLINE_LINEAR_METHODS.items()
-    if method_cls.supports_lm_head_copy
+    if getattr(method_cls, "supports_lm_head_copy", False)
 ]
 
 
