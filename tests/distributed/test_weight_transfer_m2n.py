@@ -618,6 +618,8 @@ class TestWireTypes:
             assert engine._handle is None and engine._plan is None
             worker_init_env.communicator.abort.assert_called_once_with()
             assert direct_reload_active(engine.model)
+            engine.abort_weight_update()
+            assert not direct_reload_active(engine.model)
             return
         engine.receive_weights(update)
         engine.receive_weights(update)

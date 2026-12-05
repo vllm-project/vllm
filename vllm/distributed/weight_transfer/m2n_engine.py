@@ -476,6 +476,11 @@ class M2NWeightTransferEngine(
         finally:
             self._staging = None
 
+    def abort_weight_update(self) -> None:
+        from vllm.model_executor.model_loader.reload import abort_reload
+
+        abort_reload(self.model)
+
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
         """Stream the agreed destinations, yielding only fallbacks to the loader."""
         if self._handle is None or self.model_update_group is None:
