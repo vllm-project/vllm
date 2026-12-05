@@ -20,6 +20,7 @@ re-measured there and may deserve their own table once retuned.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,6 +35,7 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.utils import get_flashinfer_bf16_dispatch
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -933,7 +935,14 @@ def try_low_latency_gemm(
     return _run_residual_plan(_build_residual_plan(spec), x, weight, residual)
 
 
+# Set by `enable_kimi_k3_low_latency_gemm` under --linear-backend=flashinfer:
+# the unified BF16 dispatch for the packed DSA/MLA projections.
+_unified_gemm: Callable[..., torch.Tensor] | None = None
+
+
 def low_latency_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if _unified_gemm is not None:
+        return _unified_gemm(None, x, weight)
     out = try_low_latency_gemm(x, weight)
     return out if out is not None else F.linear(x, weight)
 
@@ -941,6 +950,8 @@ def low_latency_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 def request_low_latency_warmup(weight: torch.Tensor) -> None:
     """Warm up the measured CuTe configs for a weight that no linear module owns
     (`enable_kimi_k3_low_latency_gemm` only covers modules)."""
+    if _unified_gemm is not None:
+        return
     table = _low_latency_table()
     spec = table.get(tuple(weight.shape)) if table is not None else None
     if spec is not None and shape_dynamic_skinny_gemm.is_available():
@@ -1056,6 +1067,12 @@ def enable_kimi_k3_low_latency_gemm(
     table = _low_latency_table()
     if table is None:
         return
+    # --linear-backend=flashinfer: plain GEMMs (linear layers, LM head, packed
+    # DSA/MLA projections) use the unified BF16 dispatch. Residual-fused GEMMs
+    # and the KDA projection overlap keep their kernels.
+    global _unified_gemm
+    _unified_gemm = get_flashinfer_bf16_dispatch()
+    unified = _unified_gemm is not None
 
     warmup_configs: set[SkinnyGemmConfig] = set()
     residual_warmup_configs: set[SkinnyGemmConfig] = set()
@@ -1070,7 +1087,7 @@ def enable_kimi_k3_low_latency_gemm(
             isinstance(child, ParallelLMHead)
             and type(child.quant_method) is UnquantizedEmbeddingMethod
         )
-        if not (is_linear or is_head):
+        if not (is_linear or is_head) or (unified and is_head):
             continue
         weight = getattr(child, "weight", None)
         if weight is None or weight.dim() != 2:
@@ -1079,14 +1096,16 @@ def enable_kimi_k3_low_latency_gemm(
         if spec is None:
             continue
         if is_linear:
+            # An empty plan sends plain GEMMs to UnquantizedLinearMethod.apply.
             child.quant_method = KimiK3LowLatencyLinearMethod(
-                _build_plan(spec), _build_residual_plan(spec)
+                {} if unified else _build_plan(spec), _build_residual_plan(spec)
             )
         else:
             child.quant_method = KimiK3LowLatencyEmbeddingMethod(_build_plan(spec))
         # Warm up only the configs measured for this module's local (N, K) so a
         # TP8 deployment does not compile TP4 configs and vice versa.
-        warmup_configs.update(config for _, config in spec.cute_configs)
+        if not unified:
+            warmup_configs.update(config for _, config in spec.cute_configs)
         residual_warmup_configs.update(config for _, config in spec.residual_configs)
     if _enable_kda_projection_overlap(module):
         from vllm.models.kimi_k3.nvidia.ops.cute_dsl.kda_skinny_gemm import (
