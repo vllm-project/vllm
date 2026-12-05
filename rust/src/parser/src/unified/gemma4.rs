@@ -3,12 +3,12 @@
 
 use serde_json::{Map, Number, Value};
 use vllm_tokenizer::{DecodedText, DynTokenizer};
-use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, delimited, eof, opt, separated, seq, terminated};
+use winnow::ascii::{multispace0 as ws0, take_escaped};
+use winnow::combinator::{alt, delimited, eof, opt, peek, separated, seq, terminated};
 use winnow::error::{ContextError, ErrMode, ModalResult};
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
-use winnow::token::{literal, take_till, take_until};
+use winnow::token::{any, literal, one_of, take_till, take_until};
 
 use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, token_id};
 use crate::reasoning::last_reasoning_boundary;
@@ -479,24 +479,82 @@ fn gemma4_pair(input: &mut &str) -> ModalResult<(String, Value)> {
     Ok((key, value))
 }
 
-/// Parse a Gemma4 bare key.
+/// Parse a Gemma4 key, unwrapping `<|"|>`, a quoted literal, or stray ASCII quotes around it.
 fn gemma4_key(input: &mut &str) -> ModalResult<String> {
-    let key = take_till(1.., |char: char| char == ':').parse_next(input)?.trim();
+    let key = alt((
+        gemma4_string.map(str::to_string),
+        terminated(gemma4_quoted_literal, peek((ws0, ':'))),
+        take_till(1.., |char: char| char == ':')
+            .map(|key: &str| key.trim().trim_matches(['"', '\'']).to_string()),
+    ))
+    .parse_next(input)?;
     if key.is_empty() {
         return Err(ErrMode::Cut(ContextError::new()));
     }
-    Ok(key.to_string())
+    Ok(key)
 }
 
 /// Parse a Gemma4 value.
 fn gemma4_value(input: &mut &str) -> ModalResult<Value> {
     alt((
         gemma4_string.map(|value: &str| Value::String(value.to_string())),
+        gemma4_quoted_string.map(Value::String),
         gemma4_object.map(Value::Object),
         gemma4_array_value.map(Value::Array),
         gemma4_bare_value,
     ))
     .parse_next(input)
+}
+
+/// Parse a JSON or Python string literal that Gemma4 writes in place of a `<|"|>` string,
+/// mostly inside arrays and objects. It counts only as the whole value; otherwise the
+/// value stays bare.
+fn gemma4_quoted_string(input: &mut &str) -> ModalResult<String> {
+    terminated(
+        gemma4_quoted_literal,
+        peek((ws0, alt((one_of([',', '}', ']']).void(), eof.void())))),
+    )
+    .parse_next(input)
+}
+
+/// Parse a double- or single-quoted literal with backslash escapes, decoded.
+fn gemma4_quoted_literal(input: &mut &str) -> ModalResult<String> {
+    let quoted = |quote: char| {
+        delimited(
+            quote,
+            take_escaped(take_till(1.., [quote, '\\']), '\\', any),
+            quote,
+        )
+    };
+    alt((quoted('"'), quoted('\'')))
+        .take()
+        .map(decode_quoted_string)
+        .parse_next(input)
+}
+
+/// Decode a quoted literal as a JSON string, reading `\'` as `'` and a bare `"` as `\"` so
+/// that Python's single-quoted spelling decodes too. Escapes JSON rejects keep the text
+/// between the quotes as written.
+fn decode_quoted_string(literal: &str) -> String {
+    let inner = &literal[1..literal.len() - 1];
+    let mut json = String::from("\"");
+    let mut chars = inner.chars();
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' if chars.as_str().starts_with('\'') => {
+                chars.next();
+                json.push('\'');
+            }
+            '\\' => {
+                json.push('\\');
+                json.extend(chars.next());
+            }
+            '"' => json.push_str("\\\""),
+            _ => json.push(char),
+        }
+    }
+    json.push('"');
+    serde_json::from_str(&json).unwrap_or_else(|_| inner.to_string())
 }
 
 /// Parse a Gemma4 string delimited by `<|"|>`.
@@ -810,9 +868,47 @@ mod tests {
     }
 
     #[test]
+    fn gemma4_parse_args_unwraps_quoted_keys() {
+        // String-keyed dicts get `<|"|>`-wrapped keys; JSON or Python slips leave ASCII quotes.
+        let parsed = parse_gemma4_args(
+            "labels:{<|\"|>3<|\"|>:<|\"|>c<|\"|>,<|\"|>10:30<|\"|>:<|\"|>d<|\"|>,\"10:45\": <|\"|>e<|\"|>},<|\"|>path<|\"|>:<|\"|>a.py<|\"|>,start_line\": 400,\"end_line\":500,'mode':1",
+        )
+        .unwrap();
+
+        assert_eq!(
+            Value::Object(parsed),
+            json!({
+                "labels": { "3": "c", "10:30": "d", "10:45": "e" },
+                "path": "a.py",
+                "start_line": 400,
+                "end_line": 500,
+                "mode": 1,
+            })
+        );
+    }
+
+    #[test]
     fn gemma4_parse_array_handles_bare_values() {
         let parsed = parse_gemma4_array("42,true,114.514").unwrap();
         assert_eq!(Value::Array(parsed), json!([42, true, 114.514]));
+    }
+
+    #[test]
+    fn gemma4_parse_args_decodes_json_and_python_string_literals() {
+        let parsed = parse_gemma4_args(
+            r#"data_refs:['ds_152a4bfd970b4313'],return_vars:["DUPE_RESULTS", "EVASION, RESULTS", "say \"hi\"", 'it\'s'],opts:{"mode": "fast"},bare:"x" y"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            Value::Object(parsed),
+            json!({
+                "data_refs": ["ds_152a4bfd970b4313"],
+                "return_vars": ["DUPE_RESULTS", "EVASION, RESULTS", "say \"hi\"", "it's"],
+                "opts": { "mode": "fast" },
+                "bare": "\"x\" y",
+            })
+        );
     }
 
     #[test]
