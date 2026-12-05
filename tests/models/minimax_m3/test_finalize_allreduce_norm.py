@@ -22,9 +22,7 @@ def test_disabled_custom_all_reduce_skips_fused_finalize(tmp_path, monkeypatch):
     LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(str(tmp_path), dtype="bfloat16"),
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=4, disable_custom_all_reduce=True
-        ),
+        parallel_config=ParallelConfig(disable_custom_all_reduce=True),
         device_config=DeviceConfig(device="cpu"),
     )
     platform = CudaPlatform()
