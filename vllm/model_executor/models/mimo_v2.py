@@ -6,6 +6,7 @@ from itertools import islice
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
     CacheConfig,
@@ -51,8 +52,10 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import _encode_layer_name
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -370,6 +373,16 @@ class MiMoV2Attention(nn.Module):
             head_size_v=self.v_head_dim,
         )
 
+        self.fuse_rope_kv = (
+            envs.VLLM_ROCM_MIMO_ROPE_KV_FUSION
+            and current_platform.is_rocm()
+            and hasattr(self.attn.impl, "_split_kv_cache")
+        )
+        if self.fuse_rope_kv:
+            from vllm.models.mimo_v2.amd import rope_kv
+
+            self.attention_without_kv_update = rope_kv.attention_without_kv_update
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -379,13 +392,25 @@ class MiMoV2Attention(nn.Module):
         q, k, v = _split_qkv(
             qkv, self.q_size, self.k_size, self.v_size, self.kv_chunk_rows
         )
-        q, k = self.rotary_emb(positions, q, k)
+        if self.fuse_rope_kv:
+            kv_dep, q = torch.ops.vllm.mimo_rope_kv_update(
+                q.reshape(-1, self.num_heads, self.head_dim),
+                k.reshape(-1, self.num_kv_heads, self.head_dim),
+                v.reshape(-1, self.num_kv_heads, self.v_head_dim),
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                1.0 if self.v_scale is None else self.v_scale,
+                _encode_layer_name(self.attn.layer_name),
+            )
+            attn_output = self.attention_without_kv_update(self.attn, q, k, v, kv_dep)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
 
-        # Apply v_scale before attention
-        if self.v_scale is not None:
-            v = v * self.v_scale
+            # Apply v_scale before attention
+            if self.v_scale is not None:
+                v = v * self.v_scale
 
-        attn_output = self.attn(q, k, v)
+            attn_output = self.attn(q, k, v)
 
         output, _ = self.o_proj(attn_output)
         return output
