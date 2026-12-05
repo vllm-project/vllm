@@ -367,7 +367,6 @@ def selection_experts(intermediate, real, paired=False):
         expand(q2),
         expand(s13),
         expand(s2),
-        _cache_permute_indices={},
     )[:4]
     _WEIGHTS.clear()
     _WEIGHTS[key] = weights

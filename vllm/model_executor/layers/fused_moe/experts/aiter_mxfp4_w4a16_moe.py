@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -451,7 +452,44 @@ def aiter_triton_kernel_w4a16_moe_forward(
     return out
 
 
+def _interleave_gate_up(w: torch.Tensor) -> torch.Tensor:
+    """AITER moe_gemm_a16w4 needs gate/up interleaved."""
+    gate, up = w.chunk(2, dim=1)
+    return torch.stack((gate, up), dim=2).reshape(w.shape)
+
+
 class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            Mxfp4MoeBackend,
+            _gfx1250_mx_scale_kwidth,
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            w13_transform=_interleave_gate_up,
+            scale_kwidth=_gfx1250_mx_scale_kwidth(
+                Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16, layer.moe_config.activation
+            ),
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

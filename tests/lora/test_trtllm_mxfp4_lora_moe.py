@@ -63,7 +63,6 @@ def _make_experts(has_bias: bool, activation=MoEActivation.SILU):
         s2.clone(),
         None if b13 is None else b13.clone(),
         None if b2 is None else b2.clone(),
-        _cache_permute_indices={},
     )
     config = make_dummy_moe_config(
         num_experts=E,

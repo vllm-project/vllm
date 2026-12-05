@@ -153,7 +153,6 @@ def experts():
         w2_scale.to(DEVICE),
         None,
         None,
-        _cache_permute_indices={},
     )
     clamp = torch.full((e,), 10.0, dtype=torch.float32, device=DEVICE)
     return w13, w13_scale, w2, w2_scale, clamp
