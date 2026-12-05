@@ -1840,15 +1840,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
-        output_bin_counts = None
-        if self.is_last_pp_rank:
-            assert self.sampler is not None
-            output_bin_counts = self.sampler.penalties_state.output_bin_counts
         post_update(
             idx_mapping,
             self.req_states.num_computed_tokens.gpu,
             self.req_states.last_sampled_tokens,
-            output_bin_counts,
             sampled_tokens,
             num_sampled,
             num_rejected,
