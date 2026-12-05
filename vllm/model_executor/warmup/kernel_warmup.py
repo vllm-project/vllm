@@ -47,6 +47,9 @@ from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
 )
+from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
+    rocm_mxfp4_indexer_warmup,
+)
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
@@ -326,6 +329,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        if current_platform.is_rocm():
+            rocm_mxfp4_indexer_warmup(worker)
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
