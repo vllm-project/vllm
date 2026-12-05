@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from packaging.version import Version
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
@@ -79,7 +80,7 @@ def _require_prims_ts():
         ) from exc
     import flashinfer
 
-    if tuple(int(p) for p in flashinfer.__version__.split(".")[:3]) < (0, 7, 4):
+    if Version(flashinfer.__version__).release < (0, 7, 4):
         raise RuntimeError(
             f"FLASHINFER_TS needs flashinfer-python>=0.7.4, found "
             f"{flashinfer.__version__}: earlier builds of prims_ts take "
