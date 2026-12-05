@@ -32,10 +32,12 @@ steps:
   source_file_dependencies:
   - vllm/entrypoints
   - vllm/utils/flashinfer.py
+  - tests/entrypoints/cli
   - tests/entrypoints/unit_tests
   - tests/entrypoints/launchers
   - tests/entrypoints/common
   commands:
+  - pytest -v -s tests/entrypoints/cli
   - pytest -v -s tests/entrypoints/unit_tests
   - pytest -v -s tests/entrypoints/launchers
   - pytest -v -s tests/entrypoints/common

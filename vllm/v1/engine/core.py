@@ -1724,7 +1724,7 @@ class EngineCoreProc(EngineCore):
                 process_title = "EngineCore"
             set_process_title(process_title)
             maybe_init_worker_tracer("vllm.engine_core", "engine_core", process_title)
-            decorate_logs()
+            decorate_logs(process_title)
             if parallel_config.numa_bind:
                 numa_utils.log_current_affinity_state(process_title)
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import socket
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -531,11 +532,24 @@ def test_log_numactl_show(monkeypatch):
     ]
 
 
-def test_get_numactl_executable_points_to_fixed_wrapper(monkeypatch):
-    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/numactl")
+def test_get_numactl_executable_points_to_fixed_wrapper():
     executable, debug_str = numa_utils._get_numactl_executable()
     assert executable.endswith("/vllm/utils/numa_wrapper.sh")
     assert "_VLLM_INTERNAL_NUMACTL_ARGS" in debug_str
+
+
+def test_configure_subprocess_requires_numactl_for_explicit_binding(monkeypatch):
+    from vllm.config import VllmConfig
+
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(numa_bind=True, numa_bind_nodes=[0])
+    )
+    with (
+        pytest.raises(RuntimeError, match="numactl is required for NUMA binding"),
+        numa_utils.configure_subprocess(config, local_rank=0),
+    ):
+        pass
 
 
 def test_set_numa_wrapper_env_restores_previous_values():
@@ -649,6 +663,29 @@ def _patch_auto_numa(
         return real_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(numa_utils.Path, "read_text", read_text)
+
+
+def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch):
+    from vllm.config import VllmConfig
+    from vllm.entrypoints.cli.direct_engine import _POLICY_FD_ENV, try_run_direct_engine
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.executor import UniProcExecutor
+
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0])
+    monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run([]))
+    config = VllmConfig(
+        parallel_config=ParallelConfig(distributed_executor_backend="uni")
+    )
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args([])
+
+    reader, writer = socket.socketpair(type=socket.SOCK_DGRAM)
+    with reader, writer:
+        monkeypatch.setenv(_POLICY_FD_ENV, str(writer.detach()))
+        assert not try_run_direct_engine(args, config, UniProcExecutor, "unused", False)
+
+    assert config.parallel_config.numa_bind is True
+    assert config.parallel_config.numa_bind_nodes == [0]
 
 
 @pytest.mark.parametrize("nodes", [[0], [0, 1]])
