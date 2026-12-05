@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_FUSED_NORM_NVFP4_MOE: bool = True
+    VLLM_FUSED_NORM_NVFP4_CUTEDSL: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1150,6 +1152,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 disables decode chunking.
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    ),
+    # Fuse MoE post_attention_layernorm with unswizzled NVFP4 quantization on
+    # SM100+ so FlashInfer NVLink one-sided / NaiveDPEP dispatch skips the
+    # separate scaled_fp4_quant kernel launch and BF16 re-read. Set to "0"
+    # to disable.
+    "VLLM_FUSED_NORM_NVFP4_MOE": lambda: (
+        os.environ.get("VLLM_FUSED_NORM_NVFP4_MOE", "1") == "1"
+    ),
+    # Use the CuTeDSL + PDL fused Add+RMSNorm+NVFP4 kernel on SM100+ when
+    # nvidia-cutlass-dsl is available (all M; falls back to Triton when
+    # unsupported). Set to "0" to restrict fused norm+NVFP4 to prefill Triton.
+    "VLLM_FUSED_NORM_NVFP4_CUTEDSL": lambda: (
+        os.environ.get("VLLM_FUSED_NORM_NVFP4_CUTEDSL", "1") == "1"
     ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.

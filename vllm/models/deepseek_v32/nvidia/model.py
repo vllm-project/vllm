@@ -20,6 +20,10 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.quantization.utils.nvfp4_norm_quant import (
+    fused_add_rms_norm_nvfp4_quant,
+    should_use_fused_norm_nvfp4,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -117,6 +121,62 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+        self._tp_size = parallel_config.tensor_parallel_size
+        self._fuse_post_attn_moe_nvfp4: bool | None = None
+        self._prequant_moe_nvfp4_target: tuple[typing.Any, torch.Tensor] | None = None
+
+    def _get_prequant_moe_nvfp4_target(
+        self,
+    ) -> tuple[typing.Any, torch.Tensor] | None:
+        if self._fuse_post_attn_moe_nvfp4 is None:
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_one_sided import (  # noqa: E501
+                FlashInferNVLinkOneSidedPrepareAndFinalize,
+            )
+            from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (  # noqa: E501
+                MoEPrepareAndFinalizeNaiveDPEPModular,
+            )
+            from vllm.platforms import current_platform
+
+            target: tuple[typing.Any, torch.Tensor] | None = None
+            if (
+                envs.VLLM_FUSED_NORM_NVFP4_MOE
+                and self._tp_size == 1
+                and not self.use_sequence_parallel
+                and self.hidden_size % 16 == 0
+                and current_platform.is_cuda()
+                and current_platform.has_device_capability(100)
+                and isinstance(self.mlp, DeepseekV2MoE)
+            ):
+                runner = self.mlp.experts
+                qm = getattr(runner.routed_experts, "quant_method", None)
+                mk = getattr(qm, "moe_kernel", None) if qm is not None else None
+                if (
+                    mk is not None
+                    and not mk.is_monolithic
+                    and runner.routed_input_transform is None
+                    and runner.moe_config.hidden_dim == self.hidden_size
+                    and not mk.fused_experts.expects_unquantized_inputs
+                ):
+                    pf = mk.prepare_finalize
+                    qcfg = mk.fused_experts.quant_config
+                    a1_gscale = qcfg.a1_gscale
+                    if (
+                        isinstance(
+                            pf,
+                            (
+                                FlashInferNVLinkOneSidedPrepareAndFinalize,
+                                MoEPrepareAndFinalizeNaiveDPEPModular,
+                            ),
+                        )
+                        and qcfg.quant_dtype == "nvfp4"
+                        and a1_gscale is not None
+                        and a1_gscale.numel() == 1
+                        and a1_gscale.dtype == torch.float32
+                    ):
+                        target = (pf, a1_gscale)
+            self._prequant_moe_nvfp4_target = target
+            self._fuse_post_attn_moe_nvfp4 = target is not None
+        return self._prequant_moe_nvfp4_target
 
     def forward(
         self,
@@ -153,6 +213,23 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
+        elif (
+            moe_nvfp4 := self._get_prequant_moe_nvfp4_target()
+        ) is not None and should_use_fused_norm_nvfp4(
+            hidden_states,
+            residual,
+            self.post_attention_layernorm.weight,
+            moe_nvfp4[1],
+        ):
+            pf, a1_gscale = moe_nvfp4
+            hidden_states, residual, fp4_q, fp4_sf = fused_add_rms_norm_nvfp4_quant(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                a1_gscale,
+            )
+            pf._prequant_nvfp4_input = (hidden_states, fp4_q, fp4_sf)
         else:
             hidden_states, residual = fused_allreduce_rms_norm(
                 hidden_states, residual, self.post_attention_layernorm
