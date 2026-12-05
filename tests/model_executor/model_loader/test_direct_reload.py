@@ -739,14 +739,6 @@ def _config(**overrides) -> SimpleNamespace:
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             "sharded_rdt",
         ),
-        (
-            "auto",
-            {
-                "weight_transfer_config": SimpleNamespace(backend="sharded_rdt"),
-                "lora_config": object(),
-            },
-            "sharded_rdt.*LoRA",
-        ),
     ],
     ids=[
         "defaults",
@@ -758,7 +750,6 @@ def _config(**overrides) -> SimpleNamespace:
         "draft-lm-head-quant",
         "sharded-rdt",
         "layerwise-sharded-rdt",
-        "auto-lora-sharded-rdt",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):
@@ -779,7 +770,7 @@ _IPC = SimpleNamespace(backend="ipc")
     [
         ({"weight_transfer_config": _IPC}, True),
         ({}, False),
-        ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
+        ({"weight_transfer_config": _IPC, "lora_config": object()}, True),
     ],
     ids=["updates", "no-updates", "lora"],
 )

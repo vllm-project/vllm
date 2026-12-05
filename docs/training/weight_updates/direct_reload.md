@@ -23,6 +23,11 @@ those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
 No layer is buffered and no tensor changes address, so captured CUDA graphs
 stay valid. Each update must send every weight.
 
+LoRA engines reload directly from the base model's checkpoint names. Some
+models whose `load_weights` looks parameters up by name itself (e.g.
+DeepSeek-V2, Llama 4) load LoRA-wrapped layers only under PEFT names
+(`...base_layer.weight`).
+
 The [sharded RDT](engines/sharded_rdt.md) backend requires direct
 reload: it writes each worker's slices straight into the tensors the load plan
 names. With `VLLM_RELOAD_MODE=layerwise`, or a configuration direct reload
@@ -55,7 +60,6 @@ arrives, and an update that delivers only one of them fails at finish.
 ## Refused Configurations
 
 - Weight offloading, `torchao` quantization, and `draft_lm_head_quantization`.
-- LoRA, in `auto` mode only.
 - Online quantization. With `VLLM_RELOAD_MODE=direct` the schemes in the table
   above reload directly, except `mxfp4` and `mxfp4_hadamard32` linear layers,
   `int8_per_channel_weight_only`, `lut_b_moe`, a quantized lm_head, activation
