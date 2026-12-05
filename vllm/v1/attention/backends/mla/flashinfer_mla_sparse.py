@@ -318,8 +318,12 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         vllm_config: VllmConfig,
         kv_cache_spec: KVCacheSpec,
     ) -> int | None:
-        # Decode uses device request boundaries; prefill metadata is not graph-safe.
-        return max_decode_query_len(vllm_config)
+        # Decode uses device request boundaries; on SM100 trtllm-gen sparse MLA,
+        # bounded bubble-prefill chunks up to VLLM_BUBBLE_PREFILL_MAX_Q are
+        # varlen FULL-CG safe.
+        import vllm.envs as envs
+
+        return max(max_decode_query_len(vllm_config), envs.VLLM_BUBBLE_PREFILL_MAX_Q)
 
     def __init__(
         self,

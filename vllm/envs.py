@@ -198,6 +198,9 @@ if TYPE_CHECKING:
     VLLM_DP_SIZE: int = 1
     VLLM_USE_STANDALONE_COMPILE: bool = True
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
+    VLLM_BUBBLE_PREFILL_MAX_Q: int = 0
+    VLLM_BUBBLE_AUTO_SCHED: bool = False
+    VLLM_BUBBLE_FLUSH_INTERVAL: int = 0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -791,6 +794,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_USE_STANDALONE_COMPILE", "1") == "1"
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
+    # If set, allow bounded causal prefill chunks up to this query length to
+    # execute inside varlen FULL decode CUDA graphs on supported MLA backends.
+    "VLLM_BUBBLE_PREFILL_MAX_Q": lambda: int(
+        os.environ.get("VLLM_BUBBLE_PREFILL_MAX_Q", "0")
+    ),
+    # If set alongside VLLM_BUBBLE_PREFILL_MAX_Q > 0, under-loaded DP ranks
+    # automatically cap scheduled tokens to the prior step's DP-padded FULL
+    # budget and cap per-request prefill chunks to VLLM_BUBBLE_PREFILL_MAX_Q.
+    "VLLM_BUBBLE_AUTO_SCHED": lambda: (
+        os.environ.get("VLLM_BUBBLE_AUTO_SCHED", "0") == "1"
+    ),
+    # Optional anti-starvation cadence (steps) for deferring cold prefills on
+    # saturated straggler ranks when VLLM_BUBBLE_AUTO_SCHED=1 (0 = disabled).
+    "VLLM_BUBBLE_FLUSH_INTERVAL": lambda: int(
+        os.environ.get("VLLM_BUBBLE_FLUSH_INTERVAL", "0")
+    ),
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
     ),

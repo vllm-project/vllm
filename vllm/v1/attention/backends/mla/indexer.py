@@ -1080,10 +1080,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         next_n = self.num_speculative_tokens + 1
-        self.decode_threshold = next_n
+        bubble_max_q = envs.VLLM_BUBBLE_PREFILL_MAX_Q
+        self.supports_varlen = _supports_varlen_paged_mqa_logits()
+        self.decode_threshold = (
+            max(next_n, bubble_max_q)
+            if (self.supports_varlen and bubble_max_q > 0)
+            else next_n
+        )
         self.reorder_batch_threshold = None
         self.use_flattening = _use_flattening(self.vllm_config)
-        self.supports_varlen = _supports_varlen_paged_mqa_logits()
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_cache=%s)",
@@ -1144,7 +1149,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Only decode tokens are expanded: at most next_n per request. Allocated
         # after the memory profile, so it must not scale with the token budget.
         max_decode_tokens = min(
-            scheduler_config.max_num_seqs * next_n,
+            max(scheduler_config.max_num_seqs * next_n, self.decode_threshold * 2),
             scheduler_config.max_num_batched_tokens,
         )
         self.expanded_block_table_buffer = torch.zeros(
@@ -1577,10 +1582,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode=None,
             )
 
+        eff_decode_threshold = (
+            self.decode_threshold
+            if num_tokens <= self.expanded_block_table_buffer.shape[0]
+            else (self.num_speculative_tokens + 1)
+        )
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
-                decode_threshold=self.decode_threshold,
+                decode_threshold=eff_decode_threshold,
                 require_uniform=not (self.use_flattening or self.supports_varlen),
                 treat_short_extends_as_decodes=not self.use_pcp,
             )

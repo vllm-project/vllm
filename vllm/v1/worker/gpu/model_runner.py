@@ -837,7 +837,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.decode_query_len
             ),
             lora_capture_cases=self.lora_capture_cases,
-            varlen_decode=self.adaptive_verification is not None,
+            varlen_decode=(
+                self.adaptive_verification is not None
+                or envs.VLLM_BUBBLE_PREFILL_MAX_Q > 0
+            ),
             ubatch_runner=self.ubatch_runner,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
@@ -1473,8 +1476,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
-            one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
-            prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
+            bubble_max_q = envs.VLLM_BUBBLE_PREFILL_MAX_Q
+            if bubble_max_q > 0:
+                bubble_ok = num_new_tokens <= bubble_max_q
+                prefill_runs_as_decode_np = is_prefilling_np & bubble_ok
+            else:
+                one_token_ext = (num_new_tokens == 1) & (
+                    num_computed_prefill_tokens_np > 0
+                )
+                prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )

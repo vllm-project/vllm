@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -811,6 +812,26 @@ class Scheduler(SchedulerInterface):
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
         )
+
+        bubble_max_q = envs.VLLM_BUBBLE_PREFILL_MAX_Q
+        if bubble_max_q > 0 and envs.VLLM_BUBBLE_AUTO_SCHED:
+            from vllm.v1.worker.gpu.dp_utils import get_last_dp_sync_state
+
+            q_pad_prev, was_full = get_last_dp_sync_state()
+            next_n = (spec.num_speculative_tokens + 1) if spec is not None else 1
+            run_dec_toks = sum(next_n for r in self.running if not r.is_prefill_chunk)
+            if was_full and q_pad_prev > 0 and run_dec_toks > 0:
+                if q_pad_prev > run_dec_toks:
+                    token_budget = min(token_budget, q_pad_prev)
+                    long_prefill_token_threshold = (
+                        bubble_max_q
+                        if long_prefill_token_threshold <= 0
+                        else min(long_prefill_token_threshold, bubble_max_q)
+                    )
+                else:
+                    k_flush = envs.VLLM_BUBBLE_FLUSH_INTERVAL
+                    if k_flush > 1 and (self.num_executed_steps + 1) % k_flush != 0:
+                        defer_prefills = True
 
         # First, schedule the RUNNING requests.
         req_index = 0

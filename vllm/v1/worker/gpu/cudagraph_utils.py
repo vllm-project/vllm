@@ -309,11 +309,24 @@ class CudaGraphManager:
         # With one routine for every batch, decode batches take token-keyed graphs.
         capture_decode = separate_decode_routine and decode_mode != CUDAGraphMode.NONE
         if capture_decode and self.varlen_decode:
-            # Varlen decode graphs take any mix of 1..decode_query_len tokens per
+            import vllm.envs as envs
+
+            bubble_max_q = envs.VLLM_BUBBLE_PREFILL_MAX_Q
+            eff_max_q = max(self.decode_query_len, bubble_max_q)
+            # Varlen decode graphs take any mix of 1..eff_max_q tokens per
             # request, worst case 1 token per request (or max_num_reqs).
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
                 self.decode_query_len
             )
+            if bubble_max_q > 0 and decode_sizes:
+                max_cap = min(
+                    max(decode_sizes) * self.decode_query_len,
+                    self.vllm_config.scheduler_config.max_num_batched_tokens,
+                )
+                varlen_sizes = sorted(
+                    {s for s in decode_sizes if s <= max_cap}
+                    | {s for s in varlen_sizes if s <= max_cap}
+                )
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
@@ -322,7 +335,11 @@ class CudaGraphManager:
                         cg_mode=decode_mode,
                         num_tokens=num_tokens,
                         num_reqs=min(num_tokens, self.max_num_reqs),
-                        max_query_len=self.decode_query_len,
+                        max_query_len=(
+                            min(num_tokens, eff_max_q)
+                            if bubble_max_q > 0
+                            else self.decode_query_len
+                        ),
                         num_active_loras=num_active_loras,
                     )
                 )
