@@ -32,6 +32,7 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     supports_current_device,
     validate_flashinfer_moe_ep_layer,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.self_dispatching import (
     SelfDispatchingExperts,
 )
@@ -53,7 +54,11 @@ _supported_weight_quant_schemes: frozenset[QuantKey] = frozenset(
     (kNvfp4Static, kMxfp4Static, kFp8Static128BlockSym)
 )
 
-_supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU,))
+# Non-gated ReLU^2 runs on Hopper MXFP4 only
+# (`flashinfer_moe_ep_unsupported_reasons`).
+_supported_activations: frozenset[MoEActivation] = frozenset(
+    (MoEActivation.SILU, MoEActivation.RELU2_NO_MUL)
+)
 
 
 class FlashInferMoeEpExperts(SelfDispatchingExperts):
@@ -131,6 +136,10 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
         return supports_current_device()
 
     @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -165,6 +174,9 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
             else cast(FlashInferMoeEpWeightFormat, self.quant_config.weight_quant_dtype)
         )
         epilogue = epilogue_from_quant_config(self.quant_config)
+        # Models that use ReLU^2 experts here (Ergo) normalize every route
+        # before the top-k sum, so the kernel hands back unreduced rows.
+        unfinalized = self.moe_config.activation == MoEActivation.RELU2_NO_MUL
         if is_sm107_device():
             # Every rank refuses a reload here, before any collective.
             if getattr(layer, "_experts_sm107_loaded", False):
@@ -201,6 +213,7 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
             ),
             weight_format=weight_format,
+            unfinalized=unfinalized,
         )
         adapter.warmup()
         for name, tensor in zip(names, adapter.kernel_weights()):
@@ -227,7 +240,28 @@ class FlashInferMoeEpExperts(SelfDispatchingExperts):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
-        output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
+        if not self._adapter.unfinalized:
+            output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
+            return
+        rows, route_map = self._adapter.forward_unfinalized(
+            hidden_states, topk_ids, topk_weights
+        )
+        num_tokens, top_k = topk_ids.shape
+        if self._uses_post_gemm2_hook(num_tokens):
+            # Every route is back on its token's rank: the map has no -1.
+            self._run_post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=rows,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=route_map,
+                    route_major=True,
+                    topk_ids=topk_ids,
+                ),
+                output,
+            )
+            return
+        routes = rows.view(num_tokens, top_k, rows.shape[-1]).float()
+        output.copy_((routes * topk_weights.float().unsqueeze(-1)).sum(dim=1))
 
 
 def epilogue_from_quant_config(
