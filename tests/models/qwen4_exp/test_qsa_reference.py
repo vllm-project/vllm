@@ -45,9 +45,9 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_pre_sm89 = pytest.mark.skipif(
-    not current_platform.is_cuda() or current_platform.has_device_capability(89),
-    reason="Software E4M3 scale rounding runs only below SM89",
+requires_sm89 = pytest.mark.skipif(
+    not current_platform.has_device_capability(89),
+    reason="NVFP4 scales need SM89+",
 )
 HAS_PRIMTS_NVFP4 = current_platform.get_device_capability() in (
     (10, 0),
@@ -447,6 +447,7 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
+@requires_sm89
 def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     """Compare written cache bytes with independent QAT quantization."""
     device = torch.device("cuda")
@@ -498,39 +499,77 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
 
 
 @requires_qsa_kernels
-@requires_pre_sm89
-def test_qsa_nvfp4_scale_rounding_matches_e4m3_cast() -> None:
-    """Below SM89 the written scale bytes equal a round-to-nearest-even E4M3 cast."""
+def test_qsa_nvfp4_flashinfer_writer_matches_reference() -> None:
+    """FlashInfer's CUDA writer fills the `[data | scale]` rows within E2M1 error."""
     device = torch.device("cuda")
-    page_size, head_dim = 16, 64
-    codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-    grid = torch.sort(codes[codes.isfinite() & (codes > 0)]).values
-    ties = (grid[1:] + grid[:-1]) / 2
-    inf = torch.tensor(torch.inf)
-    around = torch.cat([ties, torch.nextafter(ties, inf), torch.nextafter(ties, -inf)])
-    gen = torch.Generator().manual_seed(7)
-    sweep = torch.exp2(torch.rand(1 << 14, generator=gen) * 20 - 11)
-    edges = torch.tensor([0.0, 1e-30, 2.0**-10, 2.0**-9, 448.0, 449.0, 1e4, 1e30])
-    amax = torch.cat([around, sweep, edges]) * 6
-    # Pad the last page; truncating it would drop the edge values.
-    amax = torch.cat([amax, amax.new_ones(-amax.numel() % page_size)]).to(device)
-    rows = torch.zeros(amax.numel(), 1, head_dim, device=device)
-    rows[:, 0, ::16] = amax[:, None]
-
+    gen = torch.Generator(device=device).manual_seed(13)
+    page_size, head_dim, num_heads = 16, 256, 2
     row_width = head_dim // 2 + head_dim // 16
-    num_pages = amax.numel() // page_size
-    backing = torch.zeros(
-        num_pages, 1, page_size, 2 * row_width, dtype=torch.uint8, device=device
+    # Match the backend's view, including interleaved K/V within each head slot.
+    backing = torch.full(
+        (2, num_heads, page_size, 2 * row_width), 0xFF, dtype=torch.uint8, device=device
     )
-    packed, _ = backing.transpose(1, 2).split(row_width, dim=-1)
-    slots = torch.arange(amax.numel(), device=device)
-    qsa_nvfp4_ops.qsa_store_nvfp4_cache(packed, slots, rows)
+    cache_k, cache_v = backing.transpose(1, 2).split(row_width, dim=-1)
+    slots = torch.tensor([17, 0, 5, 30, -1], device=device)
+    src = torch.randn(
+        2, 6, num_heads, head_dim, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    # Blocks span several binades; one block is all zeros.
+    blocks = torch.randint(
+        -1, 5, (2, 6, num_heads, head_dim // 16, 1), device=device, generator=gen
+    )
+    src = (src.unflatten(-1, (-1, 16)) * torch.exp2(blocks.float())).to(src.dtype)
+    src[:, 1, 1, 3] = 0
+    key, value = src.flatten(-2).unbind()
 
-    expected = (
-        (amax * (1 / 6)).clamp(2**-9, 448).to(torch.float8_e4m3fn).view(torch.uint8)
-    )
-    written = packed[slots // page_size, slots % page_size][:, 0, head_dim // 2 :]
-    assert torch.equal(written, expected[:, None].expand(-1, head_dim // 16))
+    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(cache_k, cache_v, slots, key, value)
+
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    for x, cache in ((key, cache_k), (value, cache_v)):
+        selected = cache[slots[:4] // page_size, slots[:4] % page_size]
+        data, scale = selected.split([head_dim // 2, head_dim // 16], dim=-1)
+        values = x[:4].float().unflatten(-1, (-1, 16))
+        amax = values.abs().amax(-1)
+        scale = scale.view(torch.float8_e4m3fn).float()
+        # The scale is amax / 6 rounded to E4M3 (a 1/16 relative step).
+        assert (scale - amax / 6).abs().le(amax / 6 / 16 * 1.01 + 2**-10).all()
+        assert (scale[amax == 0] == 0).all()
+        codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
+        decoded = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
+        decoded = decoded.unflatten(-1, (-1, 16)) * scale[..., None]
+        # Nearest E2M1 grid point is at most one scale step away.
+        assert (decoded - values).abs().le(scale[..., None] * 1.001).all()
+        written = torch.zeros((2, page_size), dtype=torch.bool, device=device)
+        written[slots[:4] // page_size, slots[:4] % page_size] = True
+        assert (cache[~written] == 0xFF).all()
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_impl_writes_without_triton(monkeypatch) -> None:
+    """Where FlashInfer reads the NVFP4 cache, it writes it: no Triton launch."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    class NoTriton:
+        def __getitem__(self, grid):
+            raise AssertionError("NVFP4 write launched a Triton kernel")
+
+    monkeypatch.setattr(qsa_nvfp4_ops, "_store_nvfp4_kernel", NoTriton())
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4")
+    assert impl.flashinfer_writer
+    kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+    slots = torch.tensor([3, 20], device="cuda")
+    key, value = torch.randn(2, 2, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
+    impl.do_kv_cache_update(None, key, value, kv_cache, slots)
+    rows = kv_cache.transpose(1, 2).reshape(32, 2, 288)
+    written = torch.zeros(32, dtype=torch.bool, device="cuda")
+    written[slots] = True
+    assert (rows[written] != 0xFF).any(-1).all()
+    assert (rows[~written] == 0xFF).all()
 
 
 @pytest.fixture
@@ -540,11 +579,16 @@ def nvfp4_reader_inputs():
     backing = torch.empty(6, 2, 16, 288, device="cuda", dtype=torch.uint8)
     k, v = backing.transpose(1, 2).split(144, dim=-1)
     slots = torch.arange(96, device="cuda")
-    for cache in (k, v):
-        rows = torch.randn(
-            96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
-        )
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    key, value = (
+        torch.randn(96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+        for _ in range(2)
+    )
+    # Fill the cache with the writer the backend pairs with the reader here.
+    if qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer():
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(k, v, slots, key, value)
+    else:
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(k, slots, key)
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(v, slots, value)
 
     def dequantize(cache):
         data, scales = cache.split([128, 16], dim=-1)
