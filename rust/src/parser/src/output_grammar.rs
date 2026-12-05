@@ -6,15 +6,17 @@
 use std::{fmt, str::FromStr};
 
 use serde::Serialize;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use thiserror::Error;
 use xgrammar_structural_tag::builders::{StructuralTagBuilder, StructuralTagOptions};
-use xgrammar_structural_tag::format::Format;
+use xgrammar_structural_tag::format::{
+    EndBoundary, Format, JsonSchemaStyle, TagBoundary, TagFormat,
+};
 use xgrammar_structural_tag::tool::ToolChoiceValue;
 use xgrammar_structural_tag::{
     FunctionDefinition, FunctionToolParam, NormalizedToolChoice, ToolChoice, ToolParam,
-    build_structural_tag,
+    bind_marker_tokens, build_structural_tag,
 };
 
 use crate::tool::Tool;
@@ -194,14 +196,165 @@ fn format_from_builder(
         return Ok(None);
     }
 
+    // Rewrite the plain-text tags first, then bind marker tokens like
+    // `build_structural_tag` would, so the rewrite sees the builder's strings.
+    let token_markers = options.token_markers;
     let structural_tag = build_structural_tag(
         builder,
         &tool_params(ctx.tools, ctx.tool_strict_level),
         ctx.tool_choice.clone(),
-        options.with_parallel_tool_calls(ctx.parallel_tool_calls),
+        options
+            .with_parallel_tool_calls(ctx.parallel_tool_calls)
+            .with_token_markers(false),
     )?;
+    let mut format = structural_tag.format;
+    allow_qwen_xml_empty_calls(&mut format);
+    if token_markers {
+        let markers = builder
+            .marker_tokens()
+            .ok_or(xgrammar_structural_tag::Error::TokenMarkersUnsupported)?;
+        format = bind_marker_tokens(format, markers)?;
+    }
 
-    Ok(Some(structural_tag.format))
+    Ok(Some(format))
+}
+
+const QWEN_XML_CALL_BEGIN: &str = "<tool_call>\n<function=";
+const QWEN_XML_CALL_END: &str = "\n</function>\n</tool_call>";
+const QWEN_XML_EMPTY_CALL_END: &str = "</function>\n</tool_call>";
+
+/// Keywords whose effect on `{}` this check does not evaluate; a schema using
+/// any of them keeps the builder's grammar.
+const UNCHECKED_SCHEMA_KEYWORDS: &[&str] = &[
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "$ref",
+    "dependentRequired",
+    "enum",
+    "const",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyCallKind {
+    /// The schema accepts only `{}`: the call has no parameters.
+    Only,
+    /// The schema accepts `{}` and also some parameters.
+    Optional,
+}
+
+/// Whether a tool's argument schema accepts `{}`, and whether only `{}`.
+///
+/// Mirrors Python's `_empty_call_kind`. Without a JSON-schema validator this
+/// decides `Optional` from the schema's structure, so schemas that need one
+/// (combinators, `$ref`, `enum`/`const`) return `None` and stay unchanged.
+fn empty_call_kind(schema: &Value) -> Option<EmptyCallKind> {
+    let schema = match schema {
+        Value::Bool(true) => return Some(EmptyCallKind::Optional),
+        Value::Object(schema) => schema,
+        _ => return None,
+    };
+    if UNCHECKED_SCHEMA_KEYWORDS.iter().any(|key| schema.contains_key(*key)) {
+        return None;
+    }
+    let object_type = match schema.get("type") {
+        None => true,
+        Some(Value::String(kind)) => kind == "object",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "object"),
+        Some(_) => false,
+    };
+    let no_required = match schema.get("required") {
+        None => true,
+        Some(Value::Array(required)) => required.is_empty(),
+        Some(_) => false,
+    };
+    let no_min_properties =
+        schema.get("minProperties").and_then(Value::as_f64).is_none_or(|min| min <= 0.0);
+    if !(object_type && no_required && no_min_properties) {
+        return None;
+    }
+    let only = schema.get("type").is_none_or(|kind| kind == "object")
+        && schema.get("properties").and_then(Value::as_object).is_some_and(Map::is_empty)
+        && schema
+            .get("patternProperties")
+            .is_none_or(|patterns| patterns.as_object().is_some_and(Map::is_empty))
+        && matches!(
+            schema.get("additionalProperties"),
+            None | Some(Value::Bool(false))
+        );
+    Some(if only {
+        EmptyCallKind::Only
+    } else {
+        EmptyCallKind::Optional
+    })
+}
+
+/// Let Qwen XML tool calls whose schema accepts `{}` close right after the
+/// function header, the way the Qwen chat templates render them:
+/// `<tool_call>\n<function=NAME>\n</function>\n</tool_call>`.
+///
+/// The crate's Qwen XML tags end in `\n</function>` after the arguments, and
+/// an empty argument grammar only takes whitespace there, so the template's own
+/// zero-argument form was rejected; the model could only continue with an
+/// invented `<parameter=...>` (vllm-project/vllm#50989). Mirrors Python's
+/// `_allow_qwen_xml_empty_call` (vllm-project/vllm#69963); other tags are left
+/// unchanged.
+fn allow_qwen_xml_empty_calls(format: &mut Format) {
+    match format {
+        Format::Tag(tag) => allow_qwen_xml_empty_call(tag),
+        Format::TriggeredTags(triggered) => {
+            triggered.tags.iter_mut().for_each(allow_qwen_xml_empty_call)
+        }
+        Format::TokenTriggeredTags(triggered) => {
+            triggered.tags.iter_mut().for_each(allow_qwen_xml_empty_call);
+        }
+        Format::TagsWithSeparator(tags) => tags.tags.iter_mut().for_each(allow_qwen_xml_empty_call),
+        Format::Sequence(sequence) => {
+            sequence.elements.iter_mut().for_each(allow_qwen_xml_empty_calls)
+        }
+        Format::Or(or) => or.elements.iter_mut().for_each(allow_qwen_xml_empty_calls),
+        Format::Optional(optional) => allow_qwen_xml_empty_calls(&mut optional.content),
+        Format::Plus(plus) => allow_qwen_xml_empty_calls(&mut plus.content),
+        Format::Star(star) => allow_qwen_xml_empty_calls(&mut star.content),
+        Format::Repeat(repeat) => allow_qwen_xml_empty_calls(&mut repeat.content),
+        Format::Dispatch(dispatch) => {
+            dispatch.rules.iter_mut().for_each(|(_, rule)| allow_qwen_xml_empty_calls(rule))
+        }
+        Format::TokenDispatch(dispatch) => {
+            dispatch.rules.iter_mut().for_each(|(_, rule)| allow_qwen_xml_empty_calls(rule))
+        }
+        _ => {}
+    }
+}
+
+fn allow_qwen_xml_empty_call(tag: &mut TagFormat) {
+    let is_qwen_xml_call = matches!(&tag.begin, TagBoundary::Text(begin) if begin.starts_with(QWEN_XML_CALL_BEGIN))
+        && matches!(&tag.end, EndBoundary::Text(end) if end == QWEN_XML_CALL_END);
+    let kind = match &*tag.content {
+        Format::JsonSchema(content)
+            if is_qwen_xml_call && content.style == JsonSchemaStyle::QwenXml =>
+        {
+            empty_call_kind(&content.json_schema)
+        }
+        _ => {
+            allow_qwen_xml_empty_calls(&mut tag.content);
+            return;
+        }
+    };
+    let Some(kind) = kind else {
+        return;
+    };
+    let arguments = std::mem::replace(&mut *tag.content, Format::const_string(""));
+    *tag.content = match kind {
+        EmptyCallKind::Only => Format::optional(Format::const_string("\n")),
+        EmptyCallKind::Optional => Format::or(vec![
+            Format::sequence(vec![arguments, Format::const_string("\n")]),
+            Format::const_string(""),
+        ]),
+    };
+    tag.end = EndBoundary::Text(QWEN_XML_EMPTY_CALL_END.to_string());
 }
 
 #[cfg(test)]
@@ -351,6 +504,225 @@ mod tests {
 
     fn tag_string(format: &Format) -> String {
         serde_json::to_string(format).unwrap()
+    }
+
+    fn qwen_xml_tool(name: &str, parameters: Value, strict: Option<bool>) -> Tool {
+        Tool {
+            name: name.to_string(),
+            description: None,
+            parameters,
+            strict,
+            defer_loading: None,
+        }
+    }
+
+    /// The single-call request that exposed vllm-project/vllm#50989.
+    fn build_qwen_xml(tools: &[Tool], token_markers: bool) -> Format {
+        visible_format_from_builder(
+            Some(&xgrammar_structural_tag::Model::Qwen3Coder),
+            &OutputGrammarContext {
+                tools,
+                tool_choice: &ToolChoice::auto(),
+                tool_strict_level: ToolStrictLevel::Auto,
+                parallel_tool_calls: false,
+                answer: None,
+            },
+            token_markers,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn collect_tags<'a>(format: &'a Format, tags: &mut Vec<&'a TagFormat>) {
+        match format {
+            Format::Tag(tag) => tags.push(tag),
+            Format::TriggeredTags(triggered) => tags.extend(&triggered.tags),
+            Format::TokenTriggeredTags(triggered) => tags.extend(&triggered.tags),
+            Format::TagsWithSeparator(separated) => tags.extend(&separated.tags),
+            Format::Sequence(sequence) => {
+                sequence.elements.iter().for_each(|f| collect_tags(f, tags))
+            }
+            Format::Or(or) => or.elements.iter().for_each(|f| collect_tags(f, tags)),
+            _ => {}
+        }
+    }
+
+    fn call_tag<'a>(format: &'a Format, name: &str) -> &'a TagFormat {
+        let mut tags = Vec::new();
+        collect_tags(format, &mut tags);
+        tags.into_iter()
+            .find(|tag| serde_json::to_string(tag).unwrap().contains(&format!("<function={name}>")))
+            .unwrap_or_else(|| panic!("no call tag for {name} in {}", tag_string(format)))
+    }
+
+    fn no_parameters() -> Value {
+        json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+    }
+
+    fn is_empty_or_arguments(content: &Format) -> bool {
+        matches!(content, Format::Or(or) if or.elements.len() == 2
+            && matches!(&or.elements[0], Format::Sequence(s) if matches!(s.elements[0], Format::JsonSchema(_)))
+            && or.elements[1] == Format::const_string(""))
+    }
+
+    #[test]
+    fn non_strict_zero_argument_call_may_close_after_the_header() {
+        // A non-strict tool's arguments are unconstrained (`true`), so the
+        // single-call envelope must also accept the template's empty call.
+        let tools = [qwen_xml_tool("activate_revision", no_parameters(), None)];
+        let format = build_qwen_xml(&tools, false);
+        let tag = call_tag(&format, "activate_revision");
+
+        assert_eq!(
+            tag.begin,
+            TagBoundary::Text("<tool_call>\n<function=activate_revision>\n".into())
+        );
+        assert!(
+            is_empty_or_arguments(&tag.content),
+            "{}",
+            tag_string(&format)
+        );
+        assert_eq!(
+            tag.end,
+            EndBoundary::Text("</function>\n</tool_call>".into())
+        );
+    }
+
+    #[test]
+    fn strict_zero_argument_call_closes_after_the_header() {
+        let tools = [qwen_xml_tool(
+            "activate_revision",
+            no_parameters(),
+            Some(true),
+        )];
+        let format = build_qwen_xml(&tools, false);
+        let tag = call_tag(&format, "activate_revision");
+
+        assert_eq!(*tag.content, Format::optional(Format::const_string("\n")));
+        assert_eq!(
+            tag.end,
+            EndBoundary::Text("</function>\n</tool_call>".into())
+        );
+    }
+
+    #[test]
+    fn zero_argument_call_keeps_marker_tokens() {
+        let tools = [qwen_xml_tool(
+            "activate_revision",
+            no_parameters(),
+            Some(true),
+        )];
+        let format = build_qwen_xml(&tools, true);
+        let tag = call_tag(&format, "activate_revision");
+        let tag_json = serde_json::to_value(tag).unwrap();
+
+        assert_eq!(tag_json["begin"]["token"], "<tool_call>");
+        assert_eq!(tag_json["end"]["token"], "</tool_call>");
+        let Format::Sequence(content) = &*tag.content else {
+            panic!("expected the header, empty body and close in sequence: {tag_json}");
+        };
+        assert!(content.elements.contains(&Format::optional(Format::const_string("\n"))));
+        assert_eq!(
+            content.elements.last(),
+            Some(&Format::const_string("</function>\n"))
+        );
+        assert!(!tag_string(&format).contains("<parameter="));
+    }
+
+    #[test]
+    fn strict_call_with_required_arguments_is_unchanged() {
+        let tools = [tool("search", Some(true))];
+        let format = build_qwen_xml(&tools, false);
+        let tag = call_tag(&format, "search");
+
+        assert!(matches!(&*tag.content, Format::JsonSchema(_)));
+        assert_eq!(
+            tag.end,
+            EndBoundary::Text("\n</function>\n</tool_call>".into())
+        );
+    }
+
+    #[test]
+    fn strict_call_with_optional_arguments_allows_both_forms() {
+        let tools = [qwen_xml_tool(
+            "list_files",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            Some(true),
+        )];
+        let format = build_qwen_xml(&tools, false);
+        let tag = call_tag(&format, "list_files");
+
+        assert!(
+            is_empty_or_arguments(&tag.content),
+            "{}",
+            tag_string(&format)
+        );
+        assert_eq!(
+            tag.end,
+            EndBoundary::Text("</function>\n</tool_call>".into())
+        );
+    }
+
+    #[test]
+    fn other_builders_are_untouched() {
+        // Qwen3's JSON tags do not use the XML call shape.
+        let tools = [qwen_xml_tool(
+            "activate_revision",
+            no_parameters(),
+            Some(true),
+        )];
+        let format = visible_format_from_builder(
+            Some(&Qwen3Builder),
+            &OutputGrammarContext {
+                tools: &tools,
+                tool_choice: &ToolChoice::auto(),
+                tool_strict_level: ToolStrictLevel::Auto,
+                parallel_tool_calls: false,
+                answer: None,
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!tag_string(&format).contains("</function>"));
+        assert!(tag_string(&format).contains("activate_revision"));
+    }
+
+    #[test]
+    fn empty_call_kind_follows_the_schema() {
+        use EmptyCallKind::{Only, Optional};
+        let cases = [
+            (json!({"type": "object", "properties": {}}), Some(Only)),
+            (no_parameters(), Some(Only)),
+            (
+                json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+                Some(Optional),
+            ),
+            (
+                json!({"type": "object", "properties": {}, "additionalProperties": true}),
+                Some(Optional),
+            ),
+            (
+                json!({"type": ["object", "null"], "properties": {}}),
+                Some(Optional),
+            ),
+            (json!(true), Some(Optional)),
+            (
+                json!({"type": "object", "properties": {"a": {}}, "required": ["a"]}),
+                None,
+            ),
+            (
+                json!({"type": "object", "properties": {}, "minProperties": 1}),
+                None,
+            ),
+            (json!({"type": "string"}), None),
+            (json!({"anyOf": [{"type": "object"}]}), None),
+            (json!({"type": "object", "enum": [{}]}), None),
+            (json!(false), None),
+        ];
+        for (schema, expected) in cases {
+            assert_eq!(empty_call_kind(&schema), expected, "{schema}");
+        }
     }
 
     #[test]
