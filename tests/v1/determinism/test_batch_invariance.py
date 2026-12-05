@@ -194,139 +194,101 @@ def test_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
         },
     )
 
-    prompts = [_prompt_with_tokens(random.randint(1920, 2048)) for _ in range(32)]
+    try:
+        prompts = [_prompt_with_tokens(random.randint(1920, 2048)) for _ in range(32)]
 
-    # Chunked prefill is covered by
-    # test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill below.
+        # Chunked prefill is covered by
+        # test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill below.
 
-    sp = SamplingParams(
-        temperature=0.6,
-        top_p=1.0,
-        max_tokens=16,
-        seed=1234,
-        logprobs=5,
-    )
-
-    # BS=1: run prompts individually and collect logprobs per step.
-    print("\n" + "=" * 80)
-    print("STARTING BS=1 RUNS (each prompt individually)")
-    print("=" * 80 + "\n")
-
-    bs1_logprobs_per_prompt = []
-    bs1_tokens_per_prompt = []
-    for idx, p in enumerate(prompts):
-        print(f"\n[BS=1] Running prompt {idx}/{len(prompts)} - Preview: {p[:80]}...")
-        outs = llm.generate([p], sp, use_tqdm=False)
-        assert len(outs) == 1
-        step_logprobs, token_ids = _extract_step_logprobs(outs[0])
-        if step_logprobs is None:
-            pytest.skip(
-                "Logits are not available on RequestOutput; "
-                "enable logprobs return to run this test."
-            )
-        bs1_logprobs_per_prompt.append(step_logprobs)
-        bs1_tokens_per_prompt.append(token_ids)
-        print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
-
-    # BS=N: run prompts in a batch and collect logprobs per step for each
-    # prompt.
-    print("\n" + "=" * 80)
-    print(f"STARTING BS={len(prompts)} RUN (all prompts batched)")
-    print("=" * 80 + "\n")
-
-    outs_batched = llm.generate(prompts, sp, use_tqdm=False)
-    assert len(outs_batched) == len(prompts)
-    bsN_logprobs_per_prompt = []
-    bsN_tokens_per_prompt = []
-
-    print(f"\n[BS={len(prompts)}] Processing batched outputs...")
-    for idx, o in enumerate(outs_batched):
-        tokens = o.outputs[0].token_ids if o.outputs else "N/A"
-        print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
-        step_logprobs, token_ids = _extract_step_logprobs(o)
-        if step_logprobs is None:
-            pytest.skip(
-                "Logits are not available on RequestOutput; "
-                "enable logprobs return to run this test."
-            )
-        bsN_logprobs_per_prompt.append(step_logprobs)
-        bsN_tokens_per_prompt.append(token_ids)
-
-    # Compare step-by-step logprobs for each prompt between BS=1 and BS=N runs.
-    failed_prompts = []
-    for i, (logprobs_bs1, logprobs_bsN, tokens_bs1, tokens_bsN) in enumerate(
-        zip(
-            bs1_logprobs_per_prompt,
-            bsN_logprobs_per_prompt,
-            bs1_tokens_per_prompt,
-            bsN_tokens_per_prompt,
+        sp = SamplingParams(
+            temperature=0.6,
+            top_p=1.0,
+            max_tokens=16,
+            seed=1234,
+            logprobs=5,
         )
-    ):
-        if len(logprobs_bs1) != len(logprobs_bsN):
-            reason = (
-                f"Different number of steps: {len(logprobs_bs1)} (BS=1) "
-                f"vs {len(logprobs_bsN)} (BS=N)"
-            )
-            failed_prompts.append(
-                {
-                    "prompt_idx": i,
-                    "step": "all",
-                    "reason": reason,
-                    "prompt_preview": prompts[i][:100],
-                    "bs1_tokens": tokens_bs1,
-                    "bsN_tokens": tokens_bsN,
-                }
-            )
-            continue
 
-        # Check if tokens match first
-        if tokens_bs1 != tokens_bsN:
-            failed_prompts.append(
-                {
-                    "prompt_idx": i,
-                    "step": "sampling",
-                    "reason": "Different tokens sampled",
-                    "prompt_preview": prompts[i][:100],
-                    "bs1_tokens": tokens_bs1,
-                    "bsN_tokens": tokens_bsN,
-                    "bs1_all_logprobs": [
-                        logprobs_bs1[s].tolist() for s in range(len(logprobs_bs1))
-                    ],
-                    "bsN_all_logprobs": [
-                        logprobs_bsN[s].tolist() for s in range(len(logprobs_bsN))
-                    ],
-                }
-            )
-            continue
+        # BS=1: run prompts individually and collect logprobs per step.
+        print("\n" + "=" * 80)
+        print("STARTING BS=1 RUNS (each prompt individually)")
+        print("=" * 80 + "\n")
 
-        for t, (a, b) in enumerate(zip(logprobs_bs1, logprobs_bsN)):
-            if a.shape != b.shape:
+        bs1_logprobs_per_prompt = []
+        bs1_tokens_per_prompt = []
+        for idx, p in enumerate(prompts):
+            print(
+                f"\n[BS=1] Running prompt {idx}/{len(prompts)} - Preview: {p[:80]}..."
+            )
+            outs = llm.generate([p], sp, use_tqdm=False)
+            assert len(outs) == 1
+            step_logprobs, token_ids = _extract_step_logprobs(outs[0])
+            if step_logprobs is None:
+                pytest.skip(
+                    "Logits are not available on RequestOutput; "
+                    "enable logprobs return to run this test."
+                )
+            bs1_logprobs_per_prompt.append(step_logprobs)
+            bs1_tokens_per_prompt.append(token_ids)
+            print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
+
+        # BS=N: run prompts in a batch and collect logprobs per step for each
+        # prompt.
+        print("\n" + "=" * 80)
+        print(f"STARTING BS={len(prompts)} RUN (all prompts batched)")
+        print("=" * 80 + "\n")
+
+        outs_batched = llm.generate(prompts, sp, use_tqdm=False)
+        assert len(outs_batched) == len(prompts)
+        bsN_logprobs_per_prompt = []
+        bsN_tokens_per_prompt = []
+
+        print(f"\n[BS={len(prompts)}] Processing batched outputs...")
+        for idx, o in enumerate(outs_batched):
+            tokens = o.outputs[0].token_ids if o.outputs else "N/A"
+            print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
+            step_logprobs, token_ids = _extract_step_logprobs(o)
+            if step_logprobs is None:
+                pytest.skip(
+                    "Logits are not available on RequestOutput; "
+                    "enable logprobs return to run this test."
+                )
+            bsN_logprobs_per_prompt.append(step_logprobs)
+            bsN_tokens_per_prompt.append(token_ids)
+
+        # Compare step-by-step logprobs for each prompt between BS=1 and BS=N runs.
+        failed_prompts = []
+        for i, (logprobs_bs1, logprobs_bsN, tokens_bs1, tokens_bsN) in enumerate(
+            zip(
+                bs1_logprobs_per_prompt,
+                bsN_logprobs_per_prompt,
+                bs1_tokens_per_prompt,
+                bsN_tokens_per_prompt,
+            )
+        ):
+            if len(logprobs_bs1) != len(logprobs_bsN):
+                reason = (
+                    f"Different number of steps: {len(logprobs_bs1)} (BS=1) "
+                    f"vs {len(logprobs_bsN)} (BS=N)"
+                )
                 failed_prompts.append(
                     {
                         "prompt_idx": i,
-                        "step": t,
-                        "reason": f"Shape mismatch: {a.shape} vs {b.shape}",
+                        "step": "all",
+                        "reason": reason,
                         "prompt_preview": prompts[i][:100],
                         "bs1_tokens": tokens_bs1,
                         "bsN_tokens": tokens_bsN,
                     }
                 )
-                break
+                continue
 
-            if not torch.equal(a, b):
-                max_diff = torch.abs(a - b).max().item()
-                # Print which token failed
-                print(f"\n[DIVERGENCE] Prompt {i}, Token {t}: max_diff={max_diff:.6e}")
-                bs1_tok = tokens_bs1[t] if t < len(tokens_bs1) else "N/A"
-                bsN_tok = tokens_bsN[t] if t < len(tokens_bsN) else "N/A"
-                print(f"  Token IDs: bs1={bs1_tok}, bsN={bsN_tok}")
-                print(f"  BS=1 logprob: {a.tolist()}")
-                print(f"  BS=N logprob: {b.tolist()}")
+            # Check if tokens match first
+            if tokens_bs1 != tokens_bsN:
                 failed_prompts.append(
                     {
                         "prompt_idx": i,
-                        "step": t,
-                        "reason": f"Bitwise mismatch (max_diff={max_diff:.6e})",
+                        "step": "sampling",
+                        "reason": "Different tokens sampled",
                         "prompt_preview": prompts[i][:100],
                         "bs1_tokens": tokens_bs1,
                         "bsN_tokens": tokens_bsN,
@@ -338,43 +300,95 @@ def test_logprobs_bitwise_batch_invariance_bs1_vs_bsN(
                         ],
                     }
                 )
-                break
+                continue
 
-    # Print summary of all failures
-    if failed_prompts:
-        print(f"\n{'=' * 80}")
-        fail_msg = (
-            f"BATCH INVARIANCE FAILURES: {len(failed_prompts)}/"
-            f"{len(prompts)} prompts failed"
-        )
-        print(fail_msg)
-        print(f"{'=' * 80}")
-        for fail in failed_prompts:
-            print(f"\nPrompt {fail['prompt_idx']} (step {fail['step']}):")
-            print(f"  Reason: {fail['reason']}")
-            print(f"  Preview: {fail['prompt_preview']}...")
+            for t, (a, b) in enumerate(zip(logprobs_bs1, logprobs_bsN)):
+                if a.shape != b.shape:
+                    failed_prompts.append(
+                        {
+                            "prompt_idx": i,
+                            "step": t,
+                            "reason": f"Shape mismatch: {a.shape} vs {b.shape}",
+                            "prompt_preview": prompts[i][:100],
+                            "bs1_tokens": tokens_bs1,
+                            "bsN_tokens": tokens_bsN,
+                        }
+                    )
+                    break
 
-            # Always show the tokens
-            if "bs1_tokens" in fail:
-                print(f"  BS=1 tokens: {fail['bs1_tokens']}")
-            if "bsN_tokens" in fail:
-                print(f"  BS=N tokens: {fail['bsN_tokens']}")
+                if not torch.equal(a, b):
+                    max_diff = torch.abs(a - b).max().item()
+                    # Print which token failed
+                    print(
+                        f"\n[DIVERGENCE] Prompt {i}, Token {t}: max_diff={max_diff:.6e}"
+                    )
+                    bs1_tok = tokens_bs1[t] if t < len(tokens_bs1) else "N/A"
+                    bsN_tok = tokens_bsN[t] if t < len(tokens_bsN) else "N/A"
+                    print(f"  Token IDs: bs1={bs1_tok}, bsN={bsN_tok}")
+                    print(f"  BS=1 logprob: {a.tolist()}")
+                    print(f"  BS=N logprob: {b.tolist()}")
+                    failed_prompts.append(
+                        {
+                            "prompt_idx": i,
+                            "step": t,
+                            "reason": f"Bitwise mismatch (max_diff={max_diff:.6e})",
+                            "prompt_preview": prompts[i][:100],
+                            "bs1_tokens": tokens_bs1,
+                            "bsN_tokens": tokens_bsN,
+                            "bs1_all_logprobs": [
+                                logprobs_bs1[s].tolist()
+                                for s in range(len(logprobs_bs1))
+                            ],
+                            "bsN_all_logprobs": [
+                                logprobs_bsN[s].tolist()
+                                for s in range(len(logprobs_bsN))
+                            ],
+                        }
+                    )
+                    break
 
-            if "bs1_all_logprobs" in fail:
-                print(f"  BS=1 logprobs for all {len(fail['bs1_all_logprobs'])} steps:")
-                for step_idx, logprobs in enumerate(fail["bs1_all_logprobs"]):
-                    print(f"    Step {step_idx}: {logprobs}")
-                print(f"  BS=N logprobs for all {len(fail['bsN_all_logprobs'])} steps:")
-                for step_idx, logprobs in enumerate(fail["bsN_all_logprobs"]):
-                    print(f"    Step {step_idx}: {logprobs}")
-        print(f"{'=' * 80}\n")
+        # Print summary of all failures
+        if failed_prompts:
+            print(f"\n{'=' * 80}")
+            fail_msg = (
+                f"BATCH INVARIANCE FAILURES: {len(failed_prompts)}/"
+                f"{len(prompts)} prompts failed"
+            )
+            print(fail_msg)
+            print(f"{'=' * 80}")
+            for fail in failed_prompts:
+                print(f"\nPrompt {fail['prompt_idx']} (step {fail['step']}):")
+                print(f"  Reason: {fail['reason']}")
+                print(f"  Preview: {fail['prompt_preview']}...")
 
-        # Fail the test with summary
-        msg = (
-            f"Batch invariance violated in {len(failed_prompts)}/"
-            f"{len(prompts)} prompts. See output above for details."
-        )
-        pytest.fail(msg)
+                # Always show the tokens
+                if "bs1_tokens" in fail:
+                    print(f"  BS=1 tokens: {fail['bs1_tokens']}")
+                if "bsN_tokens" in fail:
+                    print(f"  BS=N tokens: {fail['bsN_tokens']}")
+
+                if "bs1_all_logprobs" in fail:
+                    print(
+                        f" BS=1 logprobs for all {len(fail['bs1_all_logprobs'])} steps:"
+                    )
+                    for step_idx, logprobs in enumerate(fail["bs1_all_logprobs"]):
+                        print(f"    Step {step_idx}: {logprobs}")
+                    print(
+                        f" BS=N logprobs for all {len(fail['bsN_all_logprobs'])} steps:"
+                    )
+                    for step_idx, logprobs in enumerate(fail["bsN_all_logprobs"]):
+                        print(f"    Step {step_idx}: {logprobs}")
+            print(f"{'=' * 80}\n")
+
+            # Fail the test with summary
+            msg = (
+                f"Batch invariance violated in {len(failed_prompts)}/"
+                f"{len(prompts)} prompts. See output above for details."
+            )
+            pytest.fail(msg)
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
 
 
 @skip_unsupported
@@ -535,183 +549,189 @@ def test_logprobs_without_batch_invariance_should_fail(
         attention_config={"backend": backend},
     )
 
-    # build ragged prompts to change shapes significantly across BS=1 vs BS=N
-    long_min = int(os.getenv("VLLM_MIN_PROMPT", "768"))
-    long_max = int(os.getenv("VLLM_MAX_PROMPT", "2048"))
-    prompts: list[str] = []
-    options = [
-        (max(long_min, 1536), max(long_max, 3072)),  # very long
-        (max(1024, long_min), max(2048, long_max)),  # long
-        (256, 512),  # mid
-        (10, 20),  # short
-    ]
+    try:
+        # build ragged prompts to change shapes significantly across BS=1 vs BS=N
+        long_min = int(os.getenv("VLLM_MIN_PROMPT", "768"))
+        long_max = int(os.getenv("VLLM_MAX_PROMPT", "2048"))
+        prompts: list[str] = []
+        options = [
+            (max(long_min, 1536), max(long_max, 3072)),  # very long
+            (max(1024, long_min), max(2048, long_max)),  # long
+            (256, 512),  # mid
+            (10, 20),  # short
+        ]
 
-    for _ in range(32):
-        lo, hi = random.choice(options)
-        prompts.append(_random_prompt(lo, hi))
+        for _ in range(32):
+            lo, hi = random.choice(options)
+            prompts.append(_random_prompt(lo, hi))
 
-    sp = SamplingParams(
-        temperature=0.6,
-        top_p=1.0,
-        max_tokens=8,
-        seed=1234,
-        logprobs=5,
-    )
-
-    # BS=1: run prompts individually and collect logprobs per step.
-    print("\n" + "=" * 80)
-    print("STARTING BS=1 RUNS (each prompt individually)")
-    print("=" * 80 + "\n")
-
-    bs1_logprobs_per_prompt = []
-    bs1_tokens_per_prompt = []
-    for idx, p in enumerate(prompts):
-        print(f"\n[BS=1] Running prompt {idx}/{len(prompts)} - Preview: {p[:80]}...")
-        outs = llm.generate([p], sp, use_tqdm=False)
-        assert len(outs) == 1
-        step_logprobs, token_ids = _extract_step_logprobs(outs[0])
-        if step_logprobs is None:
-            pytest.skip(
-                "Logits are not available on RequestOutput; "
-                "enable logprobs return to run this test."
-            )
-        bs1_logprobs_per_prompt.append(step_logprobs)
-        bs1_tokens_per_prompt.append(token_ids)
-        print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
-
-    # BS=N: run prompts in a batch and collect logprobs per step for each prompt.
-    print("\n" + "=" * 80)
-    print(f"STARTING BS={len(prompts)} RUN (all prompts batched)")
-    print("=" * 80 + "\n")
-
-    outs_batched = llm.generate(prompts, sp, use_tqdm=False)
-    assert len(outs_batched) == len(prompts)
-    bsN_logprobs_per_prompt = []
-    bsN_tokens_per_prompt = []
-
-    print(f"\n[BS={len(prompts)}] Processing batched outputs...")
-    for idx, o in enumerate(outs_batched):
-        tokens = o.outputs[0].token_ids if o.outputs else "N/A"
-        print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
-        step_logprobs, token_ids = _extract_step_logprobs(o)
-        if step_logprobs is None:
-            pytest.skip(
-                "Logits are not available on RequestOutput; "
-                "enable logprobs return to run this test."
-            )
-        bsN_logprobs_per_prompt.append(step_logprobs)
-        bsN_tokens_per_prompt.append(token_ids)
-
-    # Compare step-by-step logprobs for each prompt between BS=1 and BS=N runs.
-    differences_found = []
-    for i, (logprobs_bs1, logprobs_bsN, tokens_bs1, tokens_bsN) in enumerate(
-        zip(
-            bs1_logprobs_per_prompt,
-            bsN_logprobs_per_prompt,
-            bs1_tokens_per_prompt,
-            bsN_tokens_per_prompt,
+        sp = SamplingParams(
+            temperature=0.6,
+            top_p=1.0,
+            max_tokens=8,
+            seed=1234,
+            logprobs=5,
         )
-    ):
-        if len(logprobs_bs1) != len(logprobs_bsN):
-            reason = (
-                f"Different number of steps: {len(logprobs_bs1)} (BS=1) "
-                f"vs {len(logprobs_bsN)} (BS=N)"
-            )
-            differences_found.append(
-                {
-                    "prompt_idx": i,
-                    "step": "all",
-                    "reason": reason,
-                    "prompt_preview": prompts[i][:100],
-                    "bs1_tokens": tokens_bs1,
-                    "bsN_tokens": tokens_bsN,
-                }
-            )
-            continue
 
-        # Check if tokens match first
-        if tokens_bs1 != tokens_bsN:
-            differences_found.append(
-                {
-                    "prompt_idx": i,
-                    "step": "sampling",
-                    "reason": "Different tokens sampled",
-                    "prompt_preview": prompts[i][:100],
-                    "bs1_tokens": tokens_bs1,
-                    "bsN_tokens": tokens_bsN,
-                }
-            )
-            continue
+        # BS=1: run prompts individually and collect logprobs per step.
+        print("\n" + "=" * 80)
+        print("STARTING BS=1 RUNS (each prompt individually)")
+        print("=" * 80 + "\n")
 
-        for t, (a, b) in enumerate(zip(logprobs_bs1, logprobs_bsN)):
-            if a.shape != b.shape:
+        bs1_logprobs_per_prompt = []
+        bs1_tokens_per_prompt = []
+        for idx, p in enumerate(prompts):
+            print(
+                f"\n[BS=1] Running prompt {idx}/{len(prompts)} - Preview: {p[:80]}..."
+            )
+            outs = llm.generate([p], sp, use_tqdm=False)
+            assert len(outs) == 1
+            step_logprobs, token_ids = _extract_step_logprobs(outs[0])
+            if step_logprobs is None:
+                pytest.skip(
+                    "Logits are not available on RequestOutput; "
+                    "enable logprobs return to run this test."
+                )
+            bs1_logprobs_per_prompt.append(step_logprobs)
+            bs1_tokens_per_prompt.append(token_ids)
+            print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
+
+        # BS=N: run prompts in a batch and collect logprobs per step for each prompt.
+        print("\n" + "=" * 80)
+        print(f"STARTING BS={len(prompts)} RUN (all prompts batched)")
+        print("=" * 80 + "\n")
+
+        outs_batched = llm.generate(prompts, sp, use_tqdm=False)
+        assert len(outs_batched) == len(prompts)
+        bsN_logprobs_per_prompt = []
+        bsN_tokens_per_prompt = []
+
+        print(f"\n[BS={len(prompts)}] Processing batched outputs...")
+        for idx, o in enumerate(outs_batched):
+            tokens = o.outputs[0].token_ids if o.outputs else "N/A"
+            print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
+            step_logprobs, token_ids = _extract_step_logprobs(o)
+            if step_logprobs is None:
+                pytest.skip(
+                    "Logits are not available on RequestOutput; "
+                    "enable logprobs return to run this test."
+                )
+            bsN_logprobs_per_prompt.append(step_logprobs)
+            bsN_tokens_per_prompt.append(token_ids)
+
+        # Compare step-by-step logprobs for each prompt between BS=1 and BS=N runs.
+        differences_found = []
+        for i, (logprobs_bs1, logprobs_bsN, tokens_bs1, tokens_bsN) in enumerate(
+            zip(
+                bs1_logprobs_per_prompt,
+                bsN_logprobs_per_prompt,
+                bs1_tokens_per_prompt,
+                bsN_tokens_per_prompt,
+            )
+        ):
+            if len(logprobs_bs1) != len(logprobs_bsN):
+                reason = (
+                    f"Different number of steps: {len(logprobs_bs1)} (BS=1) "
+                    f"vs {len(logprobs_bsN)} (BS=N)"
+                )
                 differences_found.append(
                     {
                         "prompt_idx": i,
-                        "step": t,
-                        "reason": f"Shape mismatch: {a.shape} vs {b.shape}",
+                        "step": "all",
+                        "reason": reason,
                         "prompt_preview": prompts[i][:100],
                         "bs1_tokens": tokens_bs1,
                         "bsN_tokens": tokens_bsN,
                     }
                 )
-                break
+                continue
 
-            if not torch.equal(a, b):
-                max_diff = torch.abs(a - b).max().item()
-                print(
-                    f"\n[EXPECTED DIVERGENCE FOUND] Prompt {i}, "
-                    f"Token {t}: max_diff={max_diff:.6e}"
-                )
-                bs1_tok = tokens_bs1[t] if t < len(tokens_bs1) else "N/A"
-                bsN_tok = tokens_bsN[t] if t < len(tokens_bsN) else "N/A"
-                print(f"  Token IDs: bs1={bs1_tok}, bsN={bsN_tok}")
-                print(f"  BS=1 logprob: {a.tolist()}")
-                print(f"  BS=N logprob: {b.tolist()}")
+            # Check if tokens match first
+            if tokens_bs1 != tokens_bsN:
                 differences_found.append(
                     {
                         "prompt_idx": i,
-                        "step": t,
-                        "reason": f"Bitwise mismatch (max_diff={max_diff:.6e})",
+                        "step": "sampling",
+                        "reason": "Different tokens sampled",
                         "prompt_preview": prompts[i][:100],
                         "bs1_tokens": tokens_bs1,
                         "bsN_tokens": tokens_bsN,
                     }
                 )
-                break
+                continue
 
-    # Print summary
-    print(f"\n{'=' * 80}")
-    if differences_found:
-        success_msg = (
-            f"✓ SUCCESS: Batch invariance is doing something! "
-            f"Found {len(differences_found)}/{len(prompts)} prompts "
-            f"with differences when batch invariance was DISABLED."
-        )
-        print(success_msg)
-        print(f"{'=' * 80}")
-        for diff in differences_found:
-            print(f"\nPrompt {diff['prompt_idx']} (step {diff['step']}):")
-            print(f"  Reason: {diff['reason']}")
-            print(f"  Preview: {diff['prompt_preview']}...")
-            if "bs1_tokens" in diff:
-                print(f"  BS=1 tokens: {diff['bs1_tokens']}")
-            if "bsN_tokens" in diff:
-                print(f"  BS=N tokens: {diff['bsN_tokens']}")
-        print(f"{'=' * 80}\n")
-        # Test PASSES because we found differences (batch invariance matters!)
-        return
-    else:
-        # Test FAILS because everything matched even without batch invariance
-        fail_msg = (
-            f"✗ UNEXPECTED: All {len(prompts)} prompts matched "
-            f"between BS=1 and BS=N even with batch invariance DISABLED. "
-            f"This suggests batch invariance might not be necessary, "
-            f"or the test needs more sensitive prompts."
-        )
-        print(fail_msg)
-        print(f"{'=' * 80}\n")
-        pytest.fail(fail_msg)
+            for t, (a, b) in enumerate(zip(logprobs_bs1, logprobs_bsN)):
+                if a.shape != b.shape:
+                    differences_found.append(
+                        {
+                            "prompt_idx": i,
+                            "step": t,
+                            "reason": f"Shape mismatch: {a.shape} vs {b.shape}",
+                            "prompt_preview": prompts[i][:100],
+                            "bs1_tokens": tokens_bs1,
+                            "bsN_tokens": tokens_bsN,
+                        }
+                    )
+                    break
+
+                if not torch.equal(a, b):
+                    max_diff = torch.abs(a - b).max().item()
+                    print(
+                        f"\n[EXPECTED DIVERGENCE FOUND] Prompt {i}, "
+                        f"Token {t}: max_diff={max_diff:.6e}"
+                    )
+                    bs1_tok = tokens_bs1[t] if t < len(tokens_bs1) else "N/A"
+                    bsN_tok = tokens_bsN[t] if t < len(tokens_bsN) else "N/A"
+                    print(f"  Token IDs: bs1={bs1_tok}, bsN={bsN_tok}")
+                    print(f"  BS=1 logprob: {a.tolist()}")
+                    print(f"  BS=N logprob: {b.tolist()}")
+                    differences_found.append(
+                        {
+                            "prompt_idx": i,
+                            "step": t,
+                            "reason": f"Bitwise mismatch (max_diff={max_diff:.6e})",
+                            "prompt_preview": prompts[i][:100],
+                            "bs1_tokens": tokens_bs1,
+                            "bsN_tokens": tokens_bsN,
+                        }
+                    )
+                    break
+
+        # Print summary
+        print(f"\n{'=' * 80}")
+        if differences_found:
+            success_msg = (
+                f"✓ SUCCESS: Batch invariance is doing something! "
+                f"Found {len(differences_found)}/{len(prompts)} prompts "
+                f"with differences when batch invariance was DISABLED."
+            )
+            print(success_msg)
+            print(f"{'=' * 80}")
+            for diff in differences_found:
+                print(f"\nPrompt {diff['prompt_idx']} (step {diff['step']}):")
+                print(f"  Reason: {diff['reason']}")
+                print(f"  Preview: {diff['prompt_preview']}...")
+                if "bs1_tokens" in diff:
+                    print(f"  BS=1 tokens: {diff['bs1_tokens']}")
+                if "bsN_tokens" in diff:
+                    print(f"  BS=N tokens: {diff['bsN_tokens']}")
+            print(f"{'=' * 80}\n")
+            # Test PASSES because we found differences (batch invariance matters!)
+            return
+        else:
+            # Test FAILS because everything matched even without batch invariance
+            fail_msg = (
+                f"✗ UNEXPECTED: All {len(prompts)} prompts matched "
+                f"between BS=1 and BS=N even with batch invariance DISABLED. "
+                f"This suggests batch invariance might not be necessary, "
+                f"or the test needs more sensitive prompts."
+            )
+            print(fail_msg)
+            print(f"{'=' * 80}\n")
+            pytest.fail(fail_msg)
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
 
 
 @skip_if_not_cuda_alike
@@ -746,209 +766,225 @@ def test_decode_logprobs_match_prefill_logprobs(
         attention_config={"backend": backend},
     )
 
-    # Use a few test prompts
-    num_test_prompts = int(os.getenv("VLLM_DECODE_PREFILL_NUM_PROMPTS", "4"))
-    prompts = [_random_prompt(10, 50) for _ in range(num_test_prompts)]
+    try:
+        # Use a few test prompts
+        num_test_prompts = int(os.getenv("VLLM_DECODE_PREFILL_NUM_PROMPTS", "4"))
+        prompts = [_random_prompt(10, 50) for _ in range(num_test_prompts)]
 
-    # Generate longer sequences to test multiple decode steps
-    max_tokens = int(os.getenv("VLLM_DECODE_PREFILL_MAX_TOKENS", "16"))
+        # Generate longer sequences to test multiple decode steps
+        max_tokens = int(os.getenv("VLLM_DECODE_PREFILL_MAX_TOKENS", "16"))
 
-    sp = SamplingParams(
-        temperature=0.0,  # Greedy for determinism
-        max_tokens=max_tokens,
-        logprobs=5,
-    )
-
-    print("\n" + "=" * 80)
-    print("STEP 1: Running decode to generate tokens and collect logprobs")
-    print("=" * 80 + "\n")
-
-    # Step 1: Run decode and collect logprobs
-    decode_outputs = llm.generate(prompts, sp, use_tqdm=False)
-
-    failed_comparisons = []
-
-    for prompt_idx, (prompt, decode_output) in enumerate(zip(prompts, decode_outputs)):
-        print(f"\n[Prompt {prompt_idx}] Testing: {prompt[:80]}...")
-
-        # Extract decode logprobs and tokens
-        decode_logprobs, token_ids = _extract_step_logprobs(decode_output)
-        if decode_logprobs is None:
-            pytest.skip(
-                "Logprobs are not available on RequestOutput; "
-                "enable logprobs return to run this test."
-            )
-
-        print(f"[Prompt {prompt_idx}] Generated {len(token_ids)} tokens: {token_ids}")
-        print(f"[Prompt {prompt_idx}] Decode logprobs: {decode_logprobs.tolist()}")
-
-        # Step 2: For each token position, run prefill and compare.
-        prompt_token_ids = list(decode_output.prompt_token_ids or [])
-
-        print(f"\n[Prompt {prompt_idx}] Verifying each token via prefill...")
-
-        for token_idx in range(len(token_ids)):
-            # Construct the prefix up to (but not including) this token using
-            # token ids directly.
-            current_token = token_ids[token_idx]
-            prefix_token_ids = prompt_token_ids + list(token_ids[:token_idx])
-
-            # Now run prefill with max_tokens=1 to get the logprob of the next token
-            prefill_sp = SamplingParams(
-                temperature=0.0,
-                max_tokens=1,
-                logprobs=5,
-            )
-
-            print(
-                f"  [Token {token_idx}] Running prefill for prefix "
-                f"(num_tokens={len(prefix_token_ids)})..."
-            )
-            prefill_output = llm.generate(
-                [TokensPrompt(prompt_token_ids=prefix_token_ids)],
-                prefill_sp,
-                use_tqdm=False,
-            )[0]
-            prefill_logprobs, prefill_token_ids_out = _extract_step_logprobs(
-                prefill_output
-            )
-
-            if prefill_logprobs is None:
-                print(f"  [Token {token_idx}] Warning: No prefill logprobs available")
-                continue
-
-            # The first token from prefill should match the current token
-            prefill_token = prefill_token_ids_out[0]
-            prefill_logprob = prefill_logprobs[0].item()
-            decode_logprob = decode_logprobs[token_idx].item()
-
-            print(
-                f"  [Token {token_idx}] Decode token: {current_token}, "
-                f"logprob: {decode_logprob:.8f}"
-            )
-            print(
-                f"  [Token {token_idx}] Prefill token: {prefill_token}, "
-                f"logprob: {prefill_logprob:.8f}"
-            )
-
-            # Check if tokens match
-            if current_token != prefill_token:
-                failed_comparisons.append(
-                    {
-                        "prompt_idx": prompt_idx,
-                        "token_idx": token_idx,
-                        "reason": "Token mismatch",
-                        "decode_token": current_token,
-                        "prefill_token": prefill_token,
-                        "decode_logprob": decode_logprob,
-                        "prefill_logprob": prefill_logprob,
-                        "prompt_text": prompt[:100],
-                        "prefix_token_ids": prefix_token_ids[:50],
-                    }
-                )
-                print(f"  [Token {token_idx}] ✗ TOKEN MISMATCH!")
-                continue
-
-            # Check if logprobs match bitwise
-            if decode_logprob != prefill_logprob:
-                diff = abs(decode_logprob - prefill_logprob)
-                failed_comparisons.append(
-                    {
-                        "prompt_idx": prompt_idx,
-                        "token_idx": token_idx,
-                        "reason": "Logprob mismatch",
-                        "decode_token": current_token,
-                        "prefill_token": prefill_token,
-                        "decode_logprob": decode_logprob,
-                        "prefill_logprob": prefill_logprob,
-                        "diff": diff,
-                        "prompt_text": prompt[:100],
-                        "prefix_token_ids": prefix_token_ids[:50],
-                        "decode_all_tokens": token_ids,
-                        "decode_all_logprobs": decode_logprobs.tolist(),
-                    }
-                )
-                print(f"  [Token {token_idx}] ✗ LOGPROB MISMATCH! diff={diff:.8e}")
-            else:
-                print(f"  [Token {token_idx}] ✓ Match (bitwise equal)")
-
-    # Print summary
-    print(f"\n{'=' * 80}")
-    if failed_comparisons:
-        print(f"DECODE-PREFILL MISMATCH: {len(failed_comparisons)} failures detected")
-        print(f"{'=' * 80}")
-
-        # Group failures by prompt for better readability
-        failures_by_prompt: dict[int, list[dict]] = {}
-        for fail in failed_comparisons:
-            pid = fail["prompt_idx"]
-            if pid not in failures_by_prompt:
-                failures_by_prompt[pid] = []
-            failures_by_prompt[pid].append(fail)
-
-        for prompt_idx, failures in failures_by_prompt.items():
-            print(f"\n{'=' * 80}")
-            print(f"PROMPT {prompt_idx}: {failures[0]['prompt_text']}...")
-            print(f"{'=' * 80}")
-            print(f"Total failures for this prompt: {len(failures)}")
-
-            # Show where mismatches occur (which token positions)
-            mismatch_positions = [f["token_idx"] for f in failures]
-            print(f"Mismatch at token positions: {mismatch_positions}")
-
-            # Show first few failures in detail
-            for i, fail in enumerate(failures[:5]):  # Show first 5 failures per prompt
-                print(f"\n  [Failure {i + 1}] Token position {fail['token_idx']}:")
-                print(f"    Reason: {fail['reason']}")
-                print(f"    Prefix token ids: {fail['prefix_token_ids']}...")
-                print(
-                    f"    Decode:  token={fail['decode_token']}, "
-                    f"logprob={fail['decode_logprob']:.10f}"
-                )
-                print(
-                    f"    Prefill: token={fail['prefill_token']}, "
-                    f"logprob={fail['prefill_logprob']:.10f}"
-                )
-                if "diff" in fail:
-                    print(f"    Difference: {fail['diff']:.10e}")
-                    # Show in hex to see bitwise difference
-                    import struct
-
-                    decode_hex = struct.pack("f", fail["decode_logprob"]).hex()
-                    prefill_hex = struct.pack("f", fail["prefill_logprob"]).hex()
-                    print(f"    Decode logprob (hex):  0x{decode_hex}")
-                    print(f"    Prefill logprob (hex): 0x{prefill_hex}")
-
-                # If we have all tokens/logprobs, show the context
-                if "decode_all_tokens" in fail and "decode_all_logprobs" in fail:
-                    token_idx = fail["token_idx"]
-                    all_tokens = fail["decode_all_tokens"]
-                    all_logprobs = fail["decode_all_logprobs"]
-
-                    # Show context: 2 tokens before and after
-                    start = max(0, token_idx - 2)
-                    end = min(len(all_tokens), token_idx + 3)
-
-                    print(f"    Context (tokens {start} to {end - 1}):")
-                    for j in range(start, end):
-                        marker = " <-- MISMATCH" if j == token_idx else ""
-                        print(
-                            f"      [{j}] token={all_tokens[j]}, "
-                            f"logprob={all_logprobs[j]:.8f}{marker}"
-                        )
-
-            if len(failures) > 5:
-                print(f"\n  ... and {len(failures) - 5} more failures for this prompt")
-
-        print(f"\n{'=' * 80}\n")
-
-        pytest.fail(
-            f"Decode logprobs do not match prefill logprobs: "
-            f"{len(failed_comparisons)} mismatches found."
+        sp = SamplingParams(
+            temperature=0.0,  # Greedy for determinism
+            max_tokens=max_tokens,
+            logprobs=5,
         )
-    else:
-        print("✓ SUCCESS: All decode logprobs match prefill logprobs bitwise!")
-        print(f"{'=' * 80}\n")
+
+        print("\n" + "=" * 80)
+        print("STEP 1: Running decode to generate tokens and collect logprobs")
+        print("=" * 80 + "\n")
+
+        # Step 1: Run decode and collect logprobs
+        decode_outputs = llm.generate(prompts, sp, use_tqdm=False)
+
+        failed_comparisons = []
+
+        for prompt_idx, (prompt, decode_output) in enumerate(
+            zip(prompts, decode_outputs)
+        ):
+            print(f"\n[Prompt {prompt_idx}] Testing: {prompt[:80]}...")
+
+            # Extract decode logprobs and tokens
+            decode_logprobs, token_ids = _extract_step_logprobs(decode_output)
+            if decode_logprobs is None:
+                pytest.skip(
+                    "Logprobs are not available on RequestOutput; "
+                    "enable logprobs return to run this test."
+                )
+
+            print(
+                f"[Prompt {prompt_idx}] Generated {len(token_ids)} tokens: {token_ids}"
+            )
+            print(f"[Prompt {prompt_idx}] Decode logprobs: {decode_logprobs.tolist()}")
+
+            # Step 2: For each token position, run prefill and compare.
+            prompt_token_ids = list(decode_output.prompt_token_ids or [])
+
+            print(f"\n[Prompt {prompt_idx}] Verifying each token via prefill...")
+
+            for token_idx in range(len(token_ids)):
+                # Construct the prefix up to (but not including) this token using
+                # token ids directly.
+                current_token = token_ids[token_idx]
+                prefix_token_ids = prompt_token_ids + list(token_ids[:token_idx])
+
+                # Now run prefill with max_tokens=1 to get the logprob of the next token
+                prefill_sp = SamplingParams(
+                    temperature=0.0,
+                    max_tokens=1,
+                    logprobs=5,
+                )
+
+                print(
+                    f"  [Token {token_idx}] Running prefill for prefix "
+                    f"(num_tokens={len(prefix_token_ids)})..."
+                )
+                prefill_output = llm.generate(
+                    [TokensPrompt(prompt_token_ids=prefix_token_ids)],
+                    prefill_sp,
+                    use_tqdm=False,
+                )[0]
+                prefill_logprobs, prefill_token_ids_out = _extract_step_logprobs(
+                    prefill_output
+                )
+
+                if prefill_logprobs is None:
+                    print(
+                        f"  [Token {token_idx}] Warning: No prefill logprobs available"
+                    )
+                    continue
+
+                # The first token from prefill should match the current token
+                prefill_token = prefill_token_ids_out[0]
+                prefill_logprob = prefill_logprobs[0].item()
+                decode_logprob = decode_logprobs[token_idx].item()
+
+                print(
+                    f"  [Token {token_idx}] Decode token: {current_token}, "
+                    f"logprob: {decode_logprob:.8f}"
+                )
+                print(
+                    f"  [Token {token_idx}] Prefill token: {prefill_token}, "
+                    f"logprob: {prefill_logprob:.8f}"
+                )
+
+                # Check if tokens match
+                if current_token != prefill_token:
+                    failed_comparisons.append(
+                        {
+                            "prompt_idx": prompt_idx,
+                            "token_idx": token_idx,
+                            "reason": "Token mismatch",
+                            "decode_token": current_token,
+                            "prefill_token": prefill_token,
+                            "decode_logprob": decode_logprob,
+                            "prefill_logprob": prefill_logprob,
+                            "prompt_text": prompt[:100],
+                            "prefix_token_ids": prefix_token_ids[:50],
+                        }
+                    )
+                    print(f"  [Token {token_idx}] ✗ TOKEN MISMATCH!")
+                    continue
+
+                # Check if logprobs match bitwise
+                if decode_logprob != prefill_logprob:
+                    diff = abs(decode_logprob - prefill_logprob)
+                    failed_comparisons.append(
+                        {
+                            "prompt_idx": prompt_idx,
+                            "token_idx": token_idx,
+                            "reason": "Logprob mismatch",
+                            "decode_token": current_token,
+                            "prefill_token": prefill_token,
+                            "decode_logprob": decode_logprob,
+                            "prefill_logprob": prefill_logprob,
+                            "diff": diff,
+                            "prompt_text": prompt[:100],
+                            "prefix_token_ids": prefix_token_ids[:50],
+                            "decode_all_tokens": token_ids,
+                            "decode_all_logprobs": decode_logprobs.tolist(),
+                        }
+                    )
+                    print(f"  [Token {token_idx}] MISMATCH! diff={diff:.8e}")
+                else:
+                    print(f"  [Token {token_idx}] ✓ Match (bitwise equal)")
+
+        # Print summary
+        print(f"\n{'=' * 80}")
+        if failed_comparisons:
+            print(
+                f"DECODE-PREFILL MISMATCH: {len(failed_comparisons)} failures detected"
+            )
+            print(f"{'=' * 80}")
+
+            # Group failures by prompt for better readability
+            failures_by_prompt: dict[int, list[dict]] = {}
+            for fail in failed_comparisons:
+                pid = fail["prompt_idx"]
+                if pid not in failures_by_prompt:
+                    failures_by_prompt[pid] = []
+                failures_by_prompt[pid].append(fail)
+
+            for prompt_idx, failures in failures_by_prompt.items():
+                print(f"\n{'=' * 80}")
+                print(f"PROMPT {prompt_idx}: {failures[0]['prompt_text']}...")
+                print(f"{'=' * 80}")
+                print(f"Total failures for this prompt: {len(failures)}")
+
+                # Show where mismatches occur (which token positions)
+                mismatch_positions = [f["token_idx"] for f in failures]
+                print(f"Mismatch at token positions: {mismatch_positions}")
+
+                # Show first few failures in detail
+                for i, fail in enumerate(
+                    failures[:5]
+                ):  # Show first 5 failures per prompt
+                    print(f"\n  [Failure {i + 1}] Token position {fail['token_idx']}:")
+                    print(f"    Reason: {fail['reason']}")
+                    print(f"    Prefix token ids: {fail['prefix_token_ids']}...")
+                    print(
+                        f"    Decode:  token={fail['decode_token']}, "
+                        f"logprob={fail['decode_logprob']:.10f}"
+                    )
+                    print(
+                        f"    Prefill: token={fail['prefill_token']}, "
+                        f"logprob={fail['prefill_logprob']:.10f}"
+                    )
+                    if "diff" in fail:
+                        print(f"    Difference: {fail['diff']:.10e}")
+                        # Show in hex to see bitwise difference
+                        import struct
+
+                        decode_hex = struct.pack("f", fail["decode_logprob"]).hex()
+                        prefill_hex = struct.pack("f", fail["prefill_logprob"]).hex()
+                        print(f"    Decode logprob (hex):  0x{decode_hex}")
+                        print(f"    Prefill logprob (hex): 0x{prefill_hex}")
+
+                    # If we have all tokens/logprobs, show the context
+                    if "decode_all_tokens" in fail and "decode_all_logprobs" in fail:
+                        token_idx = fail["token_idx"]
+                        all_tokens = fail["decode_all_tokens"]
+                        all_logprobs = fail["decode_all_logprobs"]
+
+                        # Show context: 2 tokens before and after
+                        start = max(0, token_idx - 2)
+                        end = min(len(all_tokens), token_idx + 3)
+
+                        print(f"    Context (tokens {start} to {end - 1}):")
+                        for j in range(start, end):
+                            marker = " <-- MISMATCH" if j == token_idx else ""
+                            print(
+                                f"      [{j}] token={all_tokens[j]}, "
+                                f"logprob={all_logprobs[j]:.8f}{marker}"
+                            )
+
+                if len(failures) > 5:
+                    print(
+                        f"\n  ... and {len(failures) - 5} more failures for this prompt"
+                    )
+
+            print(f"\n{'=' * 80}\n")
+
+            pytest.fail(
+                f"Decode logprobs do not match prefill logprobs: "
+                f"{len(failed_comparisons)} mismatches found."
+            )
+        else:
+            print("✓ SUCCESS: All decode logprobs match prefill logprobs bitwise!")
+            print(f"{'=' * 80}\n")
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
 
 
 def _supports_online_fp8() -> bool:
