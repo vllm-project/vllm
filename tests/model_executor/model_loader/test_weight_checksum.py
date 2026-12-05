@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from torch.testing._internal.two_tensor import TwoTensor
 
 from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
+from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -91,3 +93,46 @@ def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
         worker.parallel_config.reconfigure_for_independent_dp_rank()
         prefixes.append(worker._weight_checksum_prefix())
     assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
+
+
+_ACCEL_TYPE = (
+    accel.type
+    if torch.accelerator.is_available()
+    and (accel := torch.accelerator.current_accelerator()) is not None
+    else None
+)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            _ACCEL_TYPE or "cuda",
+            marks=pytest.mark.skipif(_ACCEL_TYPE is None, reason="no accelerator"),
+        ),
+    ],
+)
+def test_digests_match_serial_sha256_per_tensor(device, monkeypatch):
+    # An odd chunk size so tensors span several chunks and end in a partial one.
+    monkeypatch.setattr(weight_checksum, "_CHUNK_BYTES", 96, raising=False)
+    model = _Model()
+    model.big = nn.Parameter(torch.randn(1000, dtype=torch.bfloat16))
+    # Many distinct parameters so a name/digest mix-up across threads shows.
+    model.many = nn.ParameterList(
+        nn.Parameter(torch.full((64, 3), float(i), dtype=torch.bfloat16)[:, ::2])
+        for i in range(32)
+    )
+    model.sub = nn.Parameter(
+        TwoTensor(torch.ones(2, 2), torch.full((2, 2), 2.0)), requires_grad=False
+    )
+    model.to(device)
+    expected = {}
+    for name, param in model.named_parameters():
+        parts = [(name, param)]
+        if name == "sub":
+            parts = [(f"{name}.{a}", getattr(param, a)) for a in ("a", "b")]
+        for key, t in parts:
+            data = t.detach().cpu().contiguous().view(-1).view(torch.uint8).numpy()
+            expected[key] = hashlib.sha256(data).hexdigest()
+    assert compute_tensor_digests(model) == expected
