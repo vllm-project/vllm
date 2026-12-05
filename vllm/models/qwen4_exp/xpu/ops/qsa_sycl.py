@@ -7,6 +7,12 @@
 vllm-xpu-kernels provides it and keeps the Triton kernel otherwise (older
 vllm-xpu-kernels, FP8 caches, resolved-row ``valid_counts`` calls).
 ``VLLM_XPU_QWEN4_QSA_SYCL=0`` forces the Triton kernel.
+
+``int8_per_token_head`` caches run only through the SYCL op (there is no
+Triton INT8 QSA kernel on XPU). Each (slot, kv head) packs
+``[K | K scale | V | V scale]``: ``head_dim`` int8 values per side followed by
+one float32 dequant scale padded to 16 bytes, which keeps every K and V row
+16-byte aligned for vectorized loads.
 """
 
 import functools
@@ -36,6 +42,34 @@ def sycl_qsa_available() -> bool:
     return _sycl_qsa_op() is not None
 
 
+INT8_ROW_PAD = 16
+
+
+def int8_per_token_head_slot_size(head_dim: int) -> int:
+    """Bytes per (slot, kv head) of an int8_per_token_head QSA cache (K + V)."""
+    return 2 * (head_dim + INT8_ROW_PAD)
+
+
+def split_int8_per_token_head_cache(
+    kv_cache: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Views of a ``[blocks, kv_heads, page, 2 * (head_dim + 16)]`` int8 cache.
+
+    Returns K and V data ``[blocks, page, kv_heads, head_dim]`` (int8) and K and
+    V scales ``[blocks, page, kv_heads]`` (float32), all aliasing ``kv_cache``.
+    """
+    assert kv_cache.dtype == torch.int8 and kv_cache.shape[-1] % 2 == 0
+    padded = kv_cache.shape[-1] // 2
+    head_dim = padded - INT8_ROW_PAD
+    key_rows, value_rows = kv_cache.transpose(1, 2).split(padded, dim=-1)
+    return (
+        key_rows[..., :head_dim],
+        value_rows[..., :head_dim],
+        key_rows[..., head_dim : head_dim + 4].view(torch.float32).squeeze(-1),
+        value_rows[..., head_dim : head_dim + 4].view(torch.float32).squeeze(-1),
+    )
+
+
 def try_sycl_qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -48,19 +82,24 @@ def try_sycl_qsa_sparse_paged_attention(
     output_gate: torch.Tensor,
     positions: torch.Tensor | None,
     compress_ratio: int,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> bool:
     """Run QSA with the SYCL op if it covers this call; return whether it ran.
 
     Takes the same compressed-block-ID form as ``qsa_sparse_paged_attention``
-    (``indices`` [rows, block_topk], -1 padded) over a BF16 paged cache.
+    (``indices`` [rows, block_topk], -1 padded) over a BF16 paged cache, or
+    over an int8 cache with its ``k_scale_cache``/``v_scale_cache`` views.
     """
+    is_int8 = k_cache.dtype == torch.int8
     op = _sycl_qsa_op()
     if (
         op is None
         or positions is None
         or compress_ratio <= 0
         or q.dtype != torch.bfloat16
-        or k_cache.dtype != torch.bfloat16
+        or k_cache.dtype not in (torch.bfloat16, torch.int8)
+        or (is_int8 and (k_scale_cache is None or v_scale_cache is None))
         or out.shape != q.shape
         or not output_gate.is_contiguous()
     ):
@@ -78,5 +117,7 @@ def try_sycl_qsa_sparse_paged_attention(
         output_gate.view_as(q),
         compress_ratio=compress_ratio,
         out=out,
+        k_scale_cache=k_scale_cache if is_int8 else None,
+        v_scale_cache=v_scale_cache if is_int8 else None,
     )
     return True
