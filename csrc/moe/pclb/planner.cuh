@@ -33,7 +33,6 @@ struct PlanParams {
   int32_t min_quota;
   int32_t swap_cost;
   int32_t swap_cost_floor;
-  float ema_decay;
   bool mtile;
   bool whole_expert;
 };
@@ -316,8 +315,9 @@ __global__ void __launch_bounds__(kBlock, 1)
       float deff = 0.0f;
       if (n1t > 1e-6f && n2t > 1e-6f) {
         cv = fminf(fmaxf(dt * rsqrtf(n1t) * rsqrtf(n2t), 0.0f), 1.0f);
-        const float c2 = cv * cv;
-        deff = p.ema_decay * c2 * c2 * c2;
+        // Parameter-free linear gate: flushes stale history for cos <= 0.5 and
+        // caps steady-state history weight at 0.5.
+        deff = 0.5f * fmaxf(0.0f, 2.0f * cv - 1.0f);
       }
       sCosMatch = cv;
       sEmaDec = deff;
@@ -534,14 +534,14 @@ __global__ void __launch_bounds__(kBlock, 1)
           const int64_t rem = diff_tr - g;
           const int64_t nd = (g < rem) ? g : rem;
           if (nd >= min_q) {
-            const int64_t kw = (nd << 23) | ((65535LL - g_cl) << 7) |
-                               static_cast<int64_t>(127 - o);
+            const int64_t kw =
+                (nd << 23) | (g_cl << 7) | static_cast<int64_t>(127 - o);
             if (kw > best_kw) best_kw = kw;
           }
         }
         const int64_t rel = (g < gap) ? g : gap;
-        const int64_t kp = (rel << 23) | ((65535LL - g_cl) << 7) |
-                           static_cast<int64_t>(127 - o);
+        const int64_t kp =
+            (rel << 23) | (g_cl << 7) | static_cast<int64_t>(127 - o);
         if (kp > best_kp) best_kp = kp;
       }
 #pragma unroll
