@@ -325,6 +325,10 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         kv_sharing_target_layer_name: str | None = None,
         **kwargs,
     ):
+        if alibi_slopes is not None:
+            raise NotImplementedError("TurboQuant does not support ALiBi.")
+        if logits_soft_cap not in (None, 0):
+            raise NotImplementedError("TurboQuant does not support logits soft cap.")
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = scale
