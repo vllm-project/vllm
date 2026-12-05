@@ -112,11 +112,12 @@ def config(tmp_path, request, monkeypatch):
         model_config=ModelConfig(
             model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True
         ),
+        # The hook turns chunked prefill off, and then a step has to hold the
+        # longest prompt.
         scheduler_config=SchedulerConfig(
             max_model_len=128,
             max_num_seqs=2,
-            max_num_batched_tokens=64,
-            max_num_scheduled_tokens=32,
+            max_num_batched_tokens=128,
             is_encoder_decoder=False,
             enable_chunked_prefill=True,
         ),
