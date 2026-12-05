@@ -10,10 +10,14 @@ separate paired accuracy evaluation because that mode is unsupported for GDN.
 """
 
 import os
+import pathlib
+import socket
 
 import pytest
 
+import vllm.platforms
 from vllm import LLM, SamplingParams
+from vllm.v1.engine.core_client import SyncMPClient
 
 
 def _graph_identity(worker):
@@ -130,3 +134,56 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
         llm.sleep(level=1)
     finally:
         llm.llm_engine.engine_core.shutdown()
+
+
+def _has_cpu_offload_mapping(worker: object) -> bool:
+    return "/dev/shm/vllm_offload_" in pathlib.Path("/proc/self/maps").read_text()
+
+
+@pytest.mark.skipif(
+    not vllm.platforms.current_platform.is_cuda(), reason="requires CUDA"
+)
+@pytest.mark.parametrize("tier", ["cpu", "cpu-async", "p2p"])
+def test_checkpoint_startup_defers_offload_tiers(monkeypatch, tier):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config: dict[str, object] = {
+        "cpu_bytes_to_use": 128 * 1024**2,
+        "async_init": tier == "cpu-async",
+    }
+    with socket.socket() as reservation:
+        if tier == "p2p":
+            pytest.importorskip("nixl")
+            # An eager P2P listener would fail to bind during startup.
+            reservation.bind(("127.0.0.1", 0))
+            reservation.listen()
+            host, port = reservation.getsockname()
+            config.update(
+                spec_name="TieringOffloadingSpec",
+                secondary_tiers=[{"type": "p2p", "host": host, "port": port}],
+            )
+        llm = LLM(
+            os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
+            enable_sleep_mode=True,
+            checkpoint_prepare_on_startup=True,
+            enforce_eager=True,
+            max_model_len=512,
+            max_num_seqs=2,
+            kv_cache_memory_bytes=128 * 1024**2,
+            kv_transfer_config={
+                "kv_connector": "OffloadingConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": config,
+            },
+        )
+
+    core = llm.llm_engine.engine_core
+    assert isinstance(core, SyncMPClient)
+    try:
+        assert not any(llm.collective_rpc(_has_cpu_offload_mapping))
+        core.call_utility("checkpoint_restore")
+        assert all(llm.collective_rpc(_has_cpu_offload_mapping))
+        if tier == "p2p":
+            with socket.create_connection((host, port), timeout=5):
+                pass
+    finally:
+        core.shutdown()
