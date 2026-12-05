@@ -2497,7 +2497,7 @@ class MooncakeConnectorWorker:
             entry = agent_meta.req_blocks.get(d_req_id)
             if entry is None:
                 err_reqs.append(d_req_id)
-                err_msg = err_msg or "KV group count mismatch"
+                err_msg = err_msg or f"Missing remote block ids for request {d_req_id}"
                 continue
             requests.append(
                 TransferRequest(
@@ -2583,19 +2583,21 @@ class MooncakeConnectorWorker:
         without this, NVLink transfers fail for TP ranks > 0."""
         current_platform.set_device(self.device_id)
 
-    def _send_blocks(
+    def _transfer_blocks(
         self,
+        op: TransferOp,
         remote_session: str,
-        src_ptrs: NDArray[np.uint64],
-        dst_ptrs: NDArray[np.uint64],
+        local_ptrs: NDArray[np.uint64],
+        remote_ptrs: NDArray[np.uint64],
         lengths: NDArray[np.uint64],
     ) -> str | None:
-        """Moves one submission and returns why it failed, or None on success."""
+        """Move one submission and return why it failed, or None on success."""
         total_bytes = int(lengths.sum())
-        num_ranges = len(src_ptrs)
+        num_ranges = len(local_ptrs)
+        verb = "Reading from" if op is TransferOp.READ else "Sending to"
         start_time = time.perf_counter()
         result = self.transfer_backend.transfer_sync_arrays(
-            remote_session, TransferOp.WRITE, src_ptrs, dst_ptrs, lengths
+            remote_session, op, local_ptrs, remote_ptrs, lengths
         )
         duration = time.perf_counter() - start_time
         if result.num_ranges != num_ranges:
@@ -2609,18 +2611,30 @@ class MooncakeConnectorWorker:
                 total_bytes=total_bytes,
                 num_descs=num_ranges,
             )
-            logger.debug("Sending to %s done, took %s", remote_session, duration)
+            logger.debug("%s %s done, took %s", verb, remote_session, duration)
             return None
         self.xfer_stats.record_failed_transfer()
         logger.warning(
-            "Sending to %s failed (%s) after %s (%d descriptors, %d bytes)",
+            "%s %s failed (%s) after %s (%d descriptors, %d bytes)",
+            verb,
             remote_session,
             result.error,
             duration,
             num_ranges,
             total_bytes,
         )
-        return result.error or "Mooncake transfer engine failed"
+        return result.error or f"Mooncake transfer engine state {result.state.name}"
+
+    def _send_blocks(
+        self,
+        remote_session: str,
+        src_ptrs: NDArray[np.uint64],
+        dst_ptrs: NDArray[np.uint64],
+        lengths: NDArray[np.uint64],
+    ) -> str | None:
+        return self._transfer_blocks(
+            TransferOp.WRITE, remote_session, src_ptrs, dst_ptrs, lengths
+        )
 
     @staticmethod
     def _memory_regions(
@@ -3015,6 +3029,12 @@ class MooncakeConnectorWorker:
             return None
         return self.xfer_stats.clone_and_reset()
 
+    def _forget_peer_agents(self, worker_addr: str) -> None:
+        """Drop a lost peer's engine so the next request queries it again."""
+        for engine_id, agents in list(self._remote_agents.items()):
+            if any(worker_addr in pp_addrs.values() for pp_addrs in agents.values()):
+                del self._remote_agents[engine_id]
+
     async def receive_kv_from_single_worker(
         self,
         worker_addr: str,
@@ -3064,12 +3084,7 @@ class MooncakeConnectorWorker:
                         ret_msg = await _recv_unless_lost(sock, monitor)
                         if ret_msg is None:
                             # Look P up again: it may have restarted elsewhere.
-                            for engine_id, agents in list(self._remote_agents.items()):
-                                if any(
-                                    worker_addr in pp_addrs.values()
-                                    for pp_addrs in agents.values()
-                                ):
-                                    del self._remote_agents[engine_id]
+                            self._forget_peer_agents(worker_addr)
                             self._handle_failed_recv(
                                 pull_metas,
                                 req_ids,
@@ -3779,6 +3794,11 @@ class MooncakeConnectorWorker:
             row_offsets=row_offsets,
         )
 
+    def _total_num_kv_heads(self) -> int | None:
+        if self.use_mla or self.kv_cache_config.has_mamba_layers:
+            return None
+        return self.transfer_topo.total_num_kv_heads
+
     def _get_sender_transfer_plan(
         self,
         local_kv_block_len: int,
@@ -3794,11 +3814,7 @@ class MooncakeConnectorWorker:
             local_kv_block_len=local_kv_block_len,
             remote_kv_block_len=remote_kv_block_len,
             producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=(
-                None
-                if self.use_mla or self.kv_cache_config.has_mamba_layers
-                else self.transfer_topo.total_num_kv_heads
-            ),
+            total_num_kv_heads=self._total_num_kv_heads(),
         )
 
     def _log_debug_cache_registration(
