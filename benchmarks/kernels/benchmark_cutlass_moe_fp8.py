@@ -17,6 +17,9 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import CutlassExpertsFp8
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts, fused_topk
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -123,17 +126,14 @@ def bench_run(
     a1_scale = torch.full((), 1e-2, device=device, dtype=torch.float32)
     a2_scale = torch.full((), 1e-2, device=device, dtype=torch.float32)
 
-    # Force per-tensor quantization for all cases
-    per_act_token = False
-
-    # Pre-create quantization config to avoid creating it inside CUDA graph
+    # Force per-tensor quantization for all cases. The config is built here
+    # rather than inside the CUDA graph.
     quant_config = fp8_w8a8_moe_quant_config(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,
         a2_scale=a2_scale,
-        per_act_token_quant=per_act_token,
-        per_out_ch_quant=per_out_ch,
+        weight_quant_key=(kFp8StaticChannelSym if per_out_ch else None),
     )
 
     moe_config = make_dummy_moe_config(

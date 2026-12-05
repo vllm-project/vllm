@@ -23,6 +23,7 @@ from tests.kernels.moe.utils import (
     make_dummy_moe_config,
     make_test_quant_config,
     modular_triton_fused_moe,
+    quant_keys,
 )
 from tests.kernels.utils import opcheck, stack_and_dev, torch_experts, torch_moe
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -3048,7 +3049,7 @@ def test_static_int8_modular_matches_legacy(
         w2_bias=torch.linspace(-0.125, 0.125, experts * hidden, device="cuda").reshape(
             experts, hidden
         ),
-        per_out_ch_quant=per_out_ch_quant,
+        **quant_keys(torch.int8, False, per_out_ch_quant),
     )
     kernel = mk.FusedMoEKernel(
         MoEPrepareAndFinalizeNoDPEPModular(),

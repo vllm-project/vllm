@@ -237,6 +237,10 @@ def select_nvfp4_moe_backend(
     activation_key: QuantKey | None,
 ) -> tuple[NvFp4MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary NvFP4 MoE backend
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
@@ -244,6 +248,8 @@ def select_nvfp4_moe_backend(
     source = NvFp4MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    activation_key = NvFp4MoEKernelOracle.resolve_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     # FLASHINFER_B12X is intentionally excluded from auto-selection until

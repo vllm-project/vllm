@@ -151,7 +151,12 @@ def _fused_moe_grouped_gemm_may_use_deep_gemm(module: torch.nn.Module) -> bool:
         return False
 
     quant_method = module._quant_method
-    moe_quant_config = quant_method.get_fused_moe_quant_config(module.routed_experts)
+    from vllm.config.quantization import layer_target_spec_scope
+
+    with layer_target_spec_scope(module.routed_experts):
+        moe_quant_config = quant_method.get_fused_moe_quant_config(
+            module.routed_experts
+        )
 
     if (
         moe_quant_config is None

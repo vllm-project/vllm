@@ -535,13 +535,17 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             else:
                 activation_key = kFp8DynamicTensorSym
         self.weight_quant_key = weight_key
-        self.per_act_token_quant = activation_key == kFp8DynamicTokenSym
+        # `quantization_config.moe.activation` (or the layer's `targets` spec) is
+        # applied where the key is used: by the oracle when it picks a backend,
+        # and by the quant config builder, which reads the spec the weight
+        # loading paths keep visible.
+        self.activation_quant_key = activation_key
 
         # Select Fp8 MoE backend
         self.fp8_backend, self.experts_cls = select_fp8_moe_backend(
             config=self.moe,
             weight_key=weight_key,
-            activation_key=activation_key,
+            activation_key=self.activation_quant_key,
             allow_vllm_cutlass=False,
         )
 
@@ -818,11 +822,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
-            block_shape=self.moe_block_shape,
-            per_act_token_quant=self.per_act_token_quant,
-            # Weight scales are per-tensor or block-wise, never per-channel, even
-            # with per-token activations (VLLM_BATCH_INVARIANT).
-            per_out_ch_quant=False,
+            activation_quant_key=self.activation_quant_key,
+            weight_quant_key=self.weight_quant_key,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             gemm1_alpha=getattr(layer, "swiglu_alpha", None),
             gemm1_beta=getattr(layer, "swiglu_beta", None),

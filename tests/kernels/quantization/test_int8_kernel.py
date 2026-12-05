@@ -14,6 +14,10 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.quantization.utils.int8_utils import (
     per_token_quant_int8,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kInt8DynamicTokenSym,
+    kInt8StaticChannelSym,
+)
 from vllm.platforms import current_platform
 
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
@@ -143,9 +147,8 @@ def test_w8a8_fp8_fused_moe(default_vllm_config, M, N, K, E, topk, dtype, seed):
 
     quant_config = FusedMoEQuantConfig.make(
         torch.int8,
-        per_act_token_quant=True,
-        per_out_ch_quant=True,
-        block_shape=None,
+        activation_quant_key=kInt8DynamicTokenSym,
+        weight_quant_key=kInt8StaticChannelSym,
         w1_scale=w1_s,
         w2_scale=w2_s,
     )

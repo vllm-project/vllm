@@ -35,7 +35,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 from ...utils import multi_gpu_test
 from .parallel_utils import ProcessGroupInfo, parallel_launch
-from .utils import make_dummy_moe_config, make_test_weights
+from .utils import fp8_block_quant_keys, make_dummy_moe_config, make_test_weights
 
 if has_deep_ep():
     from vllm.model_executor.layers.fused_moe.prepare_finalize.deepep_ht import (
@@ -295,7 +295,7 @@ def deepep_deepgemm_moe_impl(
         w2_scale=w2_scale,
         # Low-Latency kernels can't dispatch scales.
         a1_scale=(None if test_config.low_latency else test_tensors.rank_token_scales),
-        block_shape=test_config.block_size,
+        **fp8_block_quant_keys(test_config.block_size),
     )
 
     # Make modular kernel
@@ -340,7 +340,7 @@ def triton_impl(
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         a1_scale=a1_scale,
-        block_shape=block_shape,
+        **fp8_block_quant_keys(block_shape),
     )
 
     return fused_experts(

@@ -109,6 +109,11 @@ def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
 
     class SupportedExperts:
         @staticmethod
+        def executed_activation_key(weight_key, activation_key):
+            # Supports exactly the activation it is probed with.
+            return activation_key
+
+        @staticmethod
         def is_supported_config(*args, **kwargs):
             return True, None
 
@@ -116,7 +121,7 @@ def test_qwen38_tep8_selects_native_aiter(requested_backend, monkeypatch):
     config.moe_backend = requested_backend
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setattr(mxfp4_oracle, "moe_activation_override", lambda: (None, False))
     monkeypatch.setattr(
         mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [SupportedExperts]
     )
@@ -135,9 +140,7 @@ def mxfp4_oracle_config():
     so backend dispatch resolves without a real model / user override."""
     from unittest.mock import patch
 
-    with patch(
-        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config"
-    ) as mock_get_config:
+    with patch("vllm.config.get_current_vllm_config_or_none") as mock_get_config:
         mock_get_config.return_value.model_config.quantization_config = None
         yield
 

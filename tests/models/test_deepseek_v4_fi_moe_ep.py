@@ -8,7 +8,7 @@ import pytest
 import regex as re
 import torch
 
-from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.kernels.moe.utils import fp8_block_quant_keys, make_dummy_moe_config
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
     FLASHINFER_MOE_EP_CUTEDSL,
@@ -357,7 +357,7 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
     )
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
     quant_config = fp8_w8a8_moe_quant_config(
-        w1_scale=None, w2_scale=None, block_shape=[128, 128]
+        w1_scale=None, w2_scale=None, **fp8_block_quant_keys([128, 128])
     )
     assert fi_ep.sm90_weight_format(quant_config) == "fp8_block"
     assert _is_supported(cutedsl, kFp8Static128BlockSym, kFp8Dynamic128Sym) == (
