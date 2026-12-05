@@ -199,21 +199,21 @@ def test_request_content_iterator_can_be_rendered_repeatedly(content, stream):
 
 
 @pytest.mark.parametrize(
-    ("role", "responses_type"),
-    [("user", "input_text"), ("assistant", "output_text")],
+    "message",
+    [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "hello"}]},
+        {"role": "assistant", "content": None, "refusal": "hello"},
+    ],
+    ids=["input_text", "output_text", "refusal_part", "refusal_field"],
 )
-def test_responses_text_parts_match_chat_text_parts(role, responses_type):
-    responses_message = {
-        "role": role,
-        "content": [{"type": responses_type, "text": "hello"}],
-    }
+def test_text_like_content_matches_chat_text_parts(message):
     chat_message = {
-        "role": role,
+        "role": message["role"],
         "content": [{"type": "text", "text": "hello"}],
     }
-    assert render([responses_message], thinking=False) == render(
-        [chat_message], thinking=False
-    )
+    assert render([message], thinking=False) == render([chat_message], thinking=False)
 
 
 def test_mid_system_gets_its_own_marker_and_generation_header():
