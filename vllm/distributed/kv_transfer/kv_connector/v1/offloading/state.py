@@ -243,10 +243,15 @@ class SchedulerOffloadConfig(NamedTuple):
             sync_load_budget_bytes=int(
                 spec.extra_config.get("sync_load_budget_bytes", 0)
             ),
-            kv_bytes_per_token=sum(
-                kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
-                // g.tokens_per_block
-                for g in spec.config.groups
+            # Sized for the pipeline stage with the most bytes per token.
+            kv_bytes_per_token=max(
+                sum(
+                    groups[g.group_id].page_size_bytes // g.tokens_per_block
+                    for g in spec.config.groups
+                )
+                for groups in map(
+                    kv_cache_config.stage_groups, kv_cache_config.pipeline_stages
+                )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,

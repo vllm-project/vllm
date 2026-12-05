@@ -727,7 +727,8 @@ class MoRIIOConnectorScheduler:
             if self.mode == MoRIIOMode.WRITE and any(
                 issubclass(g.manager_cls, SlidingWindowManager)
                 and not any(
-                    isinstance(spec, MLAAttentionSpec) for spec in g.distinct_specs
+                    isinstance(spec, MLAAttentionSpec)
+                    for spec in g.kv_cache_specs.values()
                 )
                 for g in kv_cache_config.transfer_groups
             ):

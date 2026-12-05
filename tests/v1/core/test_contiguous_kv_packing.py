@@ -31,7 +31,6 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -411,9 +410,8 @@ class TestCSALinearGrouping:
             config, _make_csa_linear_specs(enable_prefix_caching=True)
         )
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
-        scheduler_config = generate_scheduler_kv_cache_config([kv_cache_config])
         manager = KVCacheManager(
-            scheduler_config,
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=16,
@@ -422,13 +420,13 @@ class TestCSALinearGrouping:
         blocks = manager.create_kv_cache_blocks(
             tuple(
                 manager.block_pool.get_new_blocks(3) if group.prefix_cacheable else []
-                for group in scheduler_config.kv_cache_groups
+                for group in kv_cache_config.kv_cache_groups
             )
         )
         truncated = manager.truncate_computed_blocks(blocks, 48)
         scratch_index = next(
             i
-            for i, group in enumerate(scheduler_config.kv_cache_groups)
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
             if not group.prefix_cacheable
         )
         assert truncated.blocks[scratch_index] == []
@@ -856,7 +854,7 @@ class TestCompressorRingGroup:
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (128, 64)
         manager = KVCacheManager(
-            generate_scheduler_kv_cache_config([kv_cache_config]),
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=64,
@@ -905,7 +903,7 @@ class TestSWABoundedReplayGrouping:
         ] * 4 + [(True, 0)]
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         manager = KVCacheManager(
-            generate_scheduler_kv_cache_config([kv_cache_config]),
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=128,

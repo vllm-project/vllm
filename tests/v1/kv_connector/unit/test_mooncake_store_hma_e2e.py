@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import as_pipeline_stage, as_single_stage
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -49,10 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
 )
 from vllm.distributed.utils import get_pp_indices
-from vllm.v1.core.kv_cache_planning import (
-    _project_kv_cache_groups_to_worker,
-    get_kv_cache_config_from_groups,
-)
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -128,13 +126,6 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
         patch.dict(sys.modules, {"mooncake.store": fake_mooncake_store}),
         patch.object(mooncake_store_worker, "MooncakeStoreConfig") as MCfg,
         patch.object(mooncake_store_worker, "LookupKeyServer"),
-        patch.object(mooncake_store_worker, "get_pp_group"),
-        patch(
-            "torch.distributed.all_gather_object",
-            side_effect=lambda output, local, **_: output.__setitem__(
-                slice(None), [local] * len(output)
-            ),
-        ),
     ):
         sc = MCfg.load_from_config.return_value
         sc.metadata_server = ""
@@ -174,7 +165,7 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
             mock_pcp.return_value.world_size = 1
             mock_dcp.return_value.world_size = 1
             worker = mooncake_store_worker.MooncakeStoreWorker(
-                vllm_config, kv_cache_config=kv_cache_config
+                vllm_config, kv_cache_config=as_single_stage(kv_cache_config)
             )
     return worker
 
@@ -585,24 +576,17 @@ _INDEXER = AttentionSpec(
 _PP_MODELS = ["dense", "two_specs", "attn_mamba", "longcat"]
 
 
-def _pp_groups(model: str, layers: range) -> list:
-    """KV cache groups of `model` on the PP stage holding `layers`. Groups are
-    formed over the whole model, so every stage has each of them."""
+def _pp_groups(model: str) -> list:
+    """KV cache groups of `model`, formed over the whole model."""
+    layers = range(_PP_NUM_LAYERS)
     if model == "attn_last":
         # Like Nemotron-H at a large PP size: the attention group has no layers
         # on the stages that hold only Mamba layers.
         last = _PP_NUM_LAYERS - 1
-        whole = [
+        return [
             make_kv_cache_group([f"layers.{last}.attn"], _ATTN),
             make_kv_cache_group([f"layers.{i}.mamba" for i in range(last)], _MAMBA),
         ]
-        stage = {
-            name: KVCacheLayerConfig(group.manager_config, spec)
-            for group in whole
-            for name, spec in group.kv_cache_specs.items()
-            if int(name.split(".")[1]) in layers
-        }
-        return _project_kv_cache_groups_to_worker(whole, stage)
     if model == "dense":
         return [make_kv_cache_group([f"layers.{i}.attn" for i in layers], _ATTN)]
     if model == "longcat":
@@ -641,14 +625,27 @@ def _pp_stage(
 ):
     """Worker and KV caches of one PP stage of a `store_pp_size=2` instance,
     through the planner's real layout."""
-    groups = _pp_groups(model, range(*get_pp_indices(_PP_NUM_LAYERS, rank, pp_size)))
+    whole = _pp_groups(model)
+    stage_layers = [
+        {
+            name
+            for group in whole
+            for name in group.layer_names
+            if mooncake_store_worker._decoder_layer_index(name)
+            in range(*get_pp_indices(_PP_NUM_LAYERS, stage, pp_size))
+        }
+        for stage in range(pp_size)
+    ]
+    groups = [group.for_layers(stage_layers[rank]) for group in whole]
     cfg, kv_caches = _plan_kv_caches(groups, layout, num_blocks, model)
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
     vllm_config.parallel_config.rank = rank
     vllm_config.model_config.get_total_num_hidden_layers.return_value = _PP_NUM_LAYERS
     vllm_config.kv_transfer_config.kv_connector_extra_config = {"store_pp_size": 2}
-    worker = _build_worker_with_dict_store(vllm_config, cfg, store or _DictStore())
+    worker = _build_worker_with_dict_store(
+        vllm_config, as_pipeline_stage(cfg, whole, stage_layers), store or _DictStore()
+    )
     _register_with_fake_threads(worker, kv_caches)
     return worker, kv_caches
 
@@ -707,7 +704,7 @@ def test_store_pp_size_objects_hold_the_same_bytes_at_every_pp_size(
     for rank in range(2):
         stages |= _stored_objects(_pp_stage(model, stage_layout, 2, rank), block)
 
-    assert len(whole) == 2 * len(_pp_groups(model, range(_PP_NUM_LAYERS)))
+    assert len(whole) == 2 * len(_pp_groups(model))
     assert {key: b"".join(value) for key, value in whole.items()} == {
         key: b"".join(value) for key, value in stages.items()
     }

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
@@ -61,6 +61,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -266,6 +267,50 @@ def KVCacheGroupSpec(layer_names, spec, **kwargs):
     return make_kv_cache_group(list(layer_names), spec, **kwargs)
 
 
+def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """`kv_cache_config` as the only pipeline stage of its model, unless it has
+    stages. A block takes the bytes its device tensors place per block, or
+    its groups' pages when it places none."""
+    if kv_cache_config.pipeline_stages:
+        return kv_cache_config
+    groups = kv_cache_config.kv_cache_groups
+    tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
+    kv_cache_config.global_kv_cache_groups = tuple(groups)
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=tensors[0].size // kv_cache_config.num_blocks
+            if tensors and kv_cache_config.num_blocks
+            else sum(group.page_size_bytes for group in groups),
+            layers=frozenset(name for g in groups for name in g.layer_names),
+        ),
+    )
+    return kv_cache_config
+
+
+def as_pipeline_stage(
+    kv_cache_config: KVCacheConfig,
+    global_groups: Sequence[KVCacheGroup],
+    stage_layers: Sequence[Collection[str]],
+    draft_layers: Collection[str] = (),
+) -> KVCacheConfig:
+    """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
+    of the model whose groups are `global_groups` and whose stages hold
+    `stage_layers`, of which `draft_layers` belong to the draft model. A block
+    takes the bytes of its groups' pages."""
+    kv_cache_config.global_kv_cache_groups = tuple(global_groups)
+    kv_cache_config.pipeline_stages = tuple(
+        KVCacheStage(
+            bytes_per_block=sum(
+                group.for_layers(layers).page_size_bytes for group in global_groups
+            ),
+            layers=frozenset(layers),
+        )
+        for layers in stage_layers
+    )
+    kv_cache_config.draft_layers = frozenset(draft_layers)
+    return kv_cache_config
+
+
 def create_scheduler(
     vllm_config: VllmConfig,
     num_blocks: int = 10000,
@@ -302,7 +347,7 @@ def create_scheduler(
     )
     return scheduler_cls(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size or block_size,
@@ -640,8 +685,10 @@ def make_kv_cache_config(
                 MambaManager.config(enable_prefix_caching=enable_prefix_caching),
             )
         )
-    return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        )
     )
 
 

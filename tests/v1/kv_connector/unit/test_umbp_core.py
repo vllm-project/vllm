@@ -9,6 +9,7 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
     _CancellableWorkerHandle,
@@ -73,7 +74,6 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
 )
@@ -171,7 +171,7 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core():
     # Force the hybrid coordinator path with a second group.
     group = kv_config.kv_cache_groups[0]
     kv_config.kv_cache_groups.append(
-        replace(group, kv_cache_specs={"draft": group.distinct_specs[0]})
+        replace(group, kv_cache_specs={"draft": uniform_spec(group)})
     )
     codec = BlockIdentityCodec(UMBPNamespace("lookahead-hit"))
     init_none_hash(sha256)
@@ -491,9 +491,7 @@ def test_scheduler_uses_worker_namespace_for_uniform_type_groups(monkeypatch):
     worker_config = _uniform_type_kv_cache_config(block_stride=192)
     vllm_config = _vllm_config({"mode": "embedded"})
     scheduler = UMBPStoreConnector(
-        vllm_config,
-        KVConnectorRole.SCHEDULER,
-        generate_scheduler_kv_cache_config([worker_config]),
+        vllm_config, KVConnectorRole.SCHEDULER, worker_config
     )
     worker = UMBPStoreConnector(vllm_config, KVConnectorRole.WORKER, worker_config)
     try:

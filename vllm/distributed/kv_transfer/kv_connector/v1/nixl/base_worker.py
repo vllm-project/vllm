@@ -614,9 +614,15 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
+        # The whole model's groups, so a group with no layer on this stage still
+        # has a spec type.
+        global_transfer_groups = [
+            kv_cache_config.global_kv_cache_groups[group_id]
+            for group_id in kv_cache_config.transfer_group_ids
+        ]
         transfer_block_sizes = [
             group.block_size
-            for group in kv_cache_config.transfer_groups
+            for group in global_transfer_groups
             if not _is_ssm_spec(get_representative_spec_type(group))
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -977,13 +983,12 @@ class NixlBaseConnectorWorker:
         self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
         self._group_spec_types = tuple(
-            get_representative_spec_type(g)
-            for g in self.kv_cache_config.transfer_groups
+            get_representative_spec_type(g) for g in global_transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
-            self.kv_cache_config.transfer_groups
+            global_transfer_groups
         )
         # Per region, the length of its blocks.
         self.block_len_per_layer = list[int]()

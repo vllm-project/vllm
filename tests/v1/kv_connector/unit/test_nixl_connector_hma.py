@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .utils import (
+    as_single_stage,
     create_request,
     create_vllm_config,
     make_kv_cache_config,
@@ -1719,7 +1720,9 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "test-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "test-engine", as_single_stage(kv_cache_config)
+        )
         worker.use_mla = True
         worker.nixl_wrapper.get_agent_metadata.return_value = b"metadata"
         worker.register_kv_caches({"mla.host": host_cache, "mla.device": device_cache})

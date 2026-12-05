@@ -62,14 +62,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
-    get_pipeline_stages,
+    get_scheduler_kv_cache_config,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     frontend_block_hashes,
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
@@ -352,11 +350,14 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
-            vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+        scheduler_kv_cache_config, worker_kv_cache_tensors = (
+            get_scheduler_kv_cache_config(
+                vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+            )
         )
-        for kv_cache_config in kv_cache_configs:
-            kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+        scheduler_kv_cache_config.kv_cache_layout = (
+            vllm_config.cache_config.kv_cache_layout
+        )
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
         # This is needed because workers were spawned before memory profiling
@@ -365,7 +366,6 @@ class EngineCore:
         if max_model_len_after != max_model_len_before:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -398,25 +398,22 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
-        # The scheduler's config is a deep copy taken before these are resolved,
-        # so set them there too: the KV connector's scheduler side reads the same
-        # fields as its workers.
-        for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
-            kv_cache_config.hash_block_size = hash_block_size
-            kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-            kv_cache_config.pipeline_stages = pipeline_stages
+        scheduler_kv_cache_config.hash_block_size = hash_block_size
+        scheduler_kv_cache_config.cache_hit_alignment_tokens = (
+            cache_hit_alignment_tokens
+        )
 
-        self.model_executor.initialize_from_config(kv_cache_configs)
+        self.model_executor.initialize_from_config(
+            scheduler_kv_cache_config.for_workers(
+                layer_configs, worker_kv_cache_tensors
+            )
+        )
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
             num_blocks = finalize_extensible_kv_cache(
-                vllm_config,
-                kv_cache_configs,
-                scheduler_kv_cache_config,
-                compilation_times,
+                vllm_config, scheduler_kv_cache_config, compilation_times
             )
             max_model_len = vllm_config.model_config.max_model_len
             if max_model_len != max_model_len_after:
@@ -550,7 +547,7 @@ class EngineCore:
                 {
                     "group_idx": group_idx,
                     "kind": get_kv_cache_kind(
-                        group.manager_config, group.distinct_specs
+                        group.manager_config, group.kv_cache_specs.values()
                     ).value,
                     "block_size": manager.block_size,
                     "sliding_window": getattr(

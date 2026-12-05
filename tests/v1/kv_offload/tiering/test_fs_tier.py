@@ -25,6 +25,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -1291,7 +1292,9 @@ def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC"):
         kv_cache_tensors=[],
         kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
     )
-    return TieringOffloadingSpec(build_offloading_config(config, kv_config))
+    return TieringOffloadingSpec(
+        build_offloading_config(config, as_single_stage(kv_config))
+    )
 
 
 @pytest.mark.parametrize(

@@ -54,7 +54,7 @@ from vllm.v1.simple_kv_offload.metrics import (
     MetricName,
     SimpleCPUOffloadStats,
 )
-from vllm.v1.simple_kv_offload.sizing import gpu_total_bytes, num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -283,25 +283,14 @@ class SimpleCPUOffloadScheduler:
         cpu_capacity_bytes: int,
         num_cpu_blocks: int | None = None,
     ) -> "KVCacheConfig":
-        """Derive a CPU KVCacheConfig from the GPU config.
-        Same kv_cache_groups, num_blocks scaled by CPU/GPU memory ratio.
+        """Derive the CPU block pool's KVCacheConfig from the GPU config: the
+        same kv_cache_groups, and as many blocks as the capacity holds for the
+        pipeline stage with the largest blocks.
 
-        An explicit `num_cpu_blocks` is checked against local capacity."""
-        # Import here to avoid potential circular imports
-        from vllm.v1.kv_cache_interface import KVCacheTensor
-
-        assert len(gpu_config.kv_cache_tensors) > 0
-
-        num_gpu_blocks = gpu_config.num_blocks
-        local_capacity = (
-            num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes(gpu_config)
-        )
+        An explicit `num_cpu_blocks` is checked against that capacity."""
+        local_capacity = cpu_capacity_bytes // gpu_config.max_stage_bytes_per_block
         if num_cpu_blocks is None:
-            num_cpu_blocks = num_offload_blocks(
-                gpu_config,
-                cpu_capacity_bytes,
-                gpu_total_bytes(gpu_config) // num_gpu_blocks,
-            )
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         elif (
             type(num_cpu_blocks) is not int or not 0 < num_cpu_blocks <= local_capacity
         ):
@@ -309,23 +298,7 @@ class SimpleCPUOffloadScheduler:
                 f"num_cpu_blocks={num_cpu_blocks!r} must be between 1 and "
                 f"local offload capacity {local_capacity}"
             )
-        # Create CPU kv_cache_tensors mirroring GPU by scaling size proportionally.
-        cpu_tensors = [
-            KVCacheTensor(
-                size=t.size // num_gpu_blocks * num_cpu_blocks,
-                layers=list(t.layers),
-                layer_stride=t.layer_stride,
-                block_stride=t.block_stride,
-                offset=t.offset,
-            )
-            for t in gpu_config.kv_cache_tensors
-        ]
-
-        return replace(
-            gpu_config,
-            num_blocks=num_cpu_blocks,
-            kv_cache_tensors=cpu_tensors,
-        )
+        return replace(gpu_config, num_blocks=num_cpu_blocks, kv_cache_tensors=[])
 
     @staticmethod
     def _estimate_lazy_target_blocks(
@@ -1214,7 +1187,7 @@ class SimpleCPUOffloadScheduler:
                             extra_keys=to_event_extra_keys(extra_keys and [extra_keys]),
                             group_idx=group_idx,
                             kv_cache_spec_kind=get_kv_cache_kind(
-                                group.manager_config, group.distinct_specs
+                                group.manager_config, group.kv_cache_specs.values()
                             ).value,
                             kv_cache_spec_sliding_window=getattr(
                                 group.manager_config.params, "sliding_window", None

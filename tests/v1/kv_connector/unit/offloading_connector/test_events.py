@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import create_vllm_config
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import (
@@ -1063,7 +1063,9 @@ def test_tiering_accepts_self_describing_kv_events():
         ],
     )
 
-    spec = TieringOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    spec = TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
     tracker = OffloadingEventsTracker(spec.kv_events_config)
 
     assert spec.kv_events_config.enable_kv_cache_events
@@ -1104,7 +1106,9 @@ def _build_tiering_spec(secondary_tiers, *, top_level_backpressure=None):
             )
         ],
     )
-    return TieringOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    return TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
 
 
 def test_partial_tier_backpressure_inherits_top_level_defaults():

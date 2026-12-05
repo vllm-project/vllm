@@ -17,9 +17,8 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    get_scheduler_kv_cache_config,
 )
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.engine.core import EngineCore as V1EngineCore
 
 from ..utils import (
@@ -137,13 +136,12 @@ def can_initialize(
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
         )
-        kv_cache_configs = get_kv_cache_configs(
+        scheduler_kv_cache_config, _ = get_scheduler_kv_cache_config(
             vllm_config,
             layer_configs,
             [10 * GiB_bytes],
             global_kv_cache_groups,
         )
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:

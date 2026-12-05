@@ -12,7 +12,11 @@ import torch
 
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import create_scheduler, set_mtp_config
+from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
+    create_scheduler,
+    set_mtp_config,
+)
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -128,11 +132,12 @@ def _make_kv_cache_config(
             )
         )
         byte_offset += _BYTES_PER_BLOCK * num_blocks
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_scratch_kv_cache_config(
@@ -159,7 +164,7 @@ def _make_scratch_kv_cache_config(
     )
     assert not scratch_group.prefix_cacheable
     scratch_bytes = scratch_spec.page_size_bytes * num_blocks
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=fa_config.kv_cache_tensors
         + [
@@ -172,6 +177,7 @@ def _make_scratch_kv_cache_config(
         ],
         kv_cache_groups=fa_config.kv_cache_groups + [scratch_group],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_vllm_config(block_size: int = BLOCK_SIZE) -> VllmConfig:
@@ -472,7 +478,7 @@ def make_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
@@ -2870,14 +2876,14 @@ def test_cp_lazy_target_blocks_scaling(cp_world_size: int) -> None:
 # Test 18: PP / spec-decode sizing alignment
 # ---------------------------------------------------------------------------
 def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
-    """The scheduler holds stage 0's config, but sizes the pool by the stage
-    whose blocks are largest, as every worker does."""
+    """The scheduler sizes the pool by the stage whose blocks are largest, as
+    every worker does."""
     num_gpu_blocks = 16
     cpu_capacity = 4 * _BYTES_PER_BLOCK
     light = _make_kv_cache_config(num_gpu_blocks, num_groups=1)
-    light.pipeline_stages = (
-        KVCacheStage(_BYTES_PER_BLOCK),
-        KVCacheStage(3 * _BYTES_PER_BLOCK),
+    light.pipeline_stages = tuple(
+        KVCacheStage(bytes_per_block, frozenset())
+        for bytes_per_block in (_BYTES_PER_BLOCK, 3 * _BYTES_PER_BLOCK)
     )
 
     sched = SimpleCPUOffloadScheduler(
@@ -2980,7 +2986,7 @@ def _make_two_group_scheduler(
     cpu_capacity_bytes = tensors[0].size // num_gpu_blocks * num_cpu_blocks
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
@@ -3784,11 +3790,12 @@ def _make_qsa_hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
         )
         for group in groups
     ]
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_scheduler(
