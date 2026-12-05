@@ -300,6 +300,31 @@ class SdsaFixture:
         return selected
 
 
+def test_decode_topk_drops_invalid_keys_without_reordering():
+    """The cache consumers require a prefix of valid keys followed by padding."""
+    capacity = 2 * PAGE
+    values = torch.tensor(
+        [
+            [0, capacity, PAGE, -2, capacity - 1],
+            [3, 1, -1, -1, -1],
+            [-1, 4, -1, 2, -1],
+            [-1, -1, -1, -1, -1],
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    backend._bound_decode_topk(values, capacity)
+    expected = values.new_tensor(
+        [
+            [0, PAGE, capacity - 1, -1, -1],
+            [3, 1, -1, -1, -1],
+            [4, 2, -1, -1, -1],
+            [-1, -1, -1, -1, -1],
+        ]
+    )
+    torch.testing.assert_close(values, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize("spec", SHAPES, ids=[spec.name for spec in SHAPES])
 @pytest.mark.parametrize(

@@ -11,7 +11,11 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.nemotron_shortcut.nvidia.moe import NemotronShortcutMoE
-from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import has_cute_dsl_options
+from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import (
+    NemotronShortcutCuteDslMxfp8Experts,
+    has_cute_dsl_mxfp8,
+    has_cute_dsl_options,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -184,6 +188,55 @@ def test_loads_nvfp4_expert_scales_without_folding_twice():
         torch.testing.assert_close(
             alphas.flatten(), expected[weight].flatten() * expected[activation].max()
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100) or not has_cute_dsl_mxfp8(),
+    reason="The CuTe-DSL MXFP8 experts need SM10x and FlashInfer",
+)
+def test_cute_dsl_mxfp8_padding_keeps_real_routes_and_outputs(monkeypatch):
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    quant = ModelOptMxFp8Config(
+        is_checkpoint_mxfp8_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=["*.fc1_latent_proj", "*.fc2_latent_proj"],
+    )
+    config = make_config(
+        hidden_size=256,
+        moe_latent_size=128,
+        moe_intermediate_size=128,
+        moe_shared_expert_intermediate_size=None,
+        moe_router_bias_space="logit",
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        moe = NemotronShortcutMoE(config, quant_config=quant, prefix="moe")
+        hidden = torch.rand(4, config.hidden_size)
+        padding = torch.tensor([False, True, False, True], dtype=torch.bool)
+    for name, param in moe.named_parameters():
+        if name.endswith("_weight_scale"):
+            param.fill_(127)  # E8M0 scale of one.
+        elif param.dtype == torch.float8_e4m3fn:
+            param.copy_(torch.full(param.shape, 0.125, device=param.device))
+        else:
+            param.uniform_(0.01, 0.1)
+    experts = moe.experts.routed_experts
+    experts.quant_method.process_weights_after_loading(experts)
+    kernel = experts.quant_method.moe_kernel
+    assert kernel is not None
+    assert isinstance(kernel.fused_experts, NemotronShortcutCuteDslMxfp8Experts)
+
+    captured = []
+    moe.experts.router.set_capture_fn(captured.append)
+    expected = moe(hidden, hidden)
+    assert torch.count_nonzero(expected[padding]) > 0
+    with set_forward_context(None, get_current_vllm_config(), is_padding=padding):
+        actual = moe(hidden, hidden)
+    torch.testing.assert_close(actual[~padding], expected[~padding])
+    assert torch.count_nonzero(actual[padding]) == 0
+    before, after = captured
+    assert torch.equal(before, after)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

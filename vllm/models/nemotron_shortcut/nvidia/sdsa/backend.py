@@ -39,6 +39,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     union_group,
 )
 from vllm.platforms.interface import DeviceCapability
+from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -70,6 +71,37 @@ SDSA_CORE_HEAD_SIZE = 256
 # DCP's prefill gather (sdsa/dcp.py) holds pages of the BF16 core cache, the
 # largest SDSA page under DCP ([K | V] rows; the indexer's pages reuse it).
 DCP_GATHER_PAGE_BYTES = PAGE * 2 * SDSA_CORE_HEAD_SIZE * torch.bfloat16.itemsize
+
+
+@triton.jit(do_not_specialize=["max_keys"])
+def _bound_decode_topk_kernel(
+    positions,
+    max_keys,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = positions + tl.program_id(0).to(tl.int64) * TOP_K
+    columns = tl.arange(0, BLOCK)
+    active = columns < TOP_K
+    keys = tl.load(row + columns, mask=active, other=-1)
+    valid = active & (keys >= 0) & (keys < max_keys)
+    count = tl.sum(valid.to(tl.int32), axis=0)
+    needs_compaction = active & tl.where(columns < count, ~valid, keys != -1)
+    if tl.sum(needs_compaction.to(tl.int32), axis=0) > 0:
+        # FlashInfer expects valid keys first. Keep their selection order.
+        prefix = tl.cumsum(valid.to(tl.int32), axis=0)
+        dest = tl.where(valid, prefix - 1, count + columns - prefix)
+        tl.debug_barrier()
+        tl.store(row + dest, tl.where(valid, keys, -1), mask=active)
+
+
+def _bound_decode_topk(positions: torch.Tensor, max_keys: int) -> None:
+    """Drop keys outside the block table before passing rows to FlashInfer."""
+    rows, top_k = positions.shape
+    if rows:
+        _bound_decode_topk_kernel[(rows,)](
+            positions, max_keys, top_k, triton.next_power_of_2(top_k)
+        )
 
 
 class SdsaIndexerBackend(AttentionBackend):
@@ -1073,6 +1105,9 @@ class SdsaAttentionImpl(AttentionImpl):
         ):
             split = 1
         tokens_per_launch = min(max_tokens, _CORE_MAX_ROWS) // split
+        _bound_decode_topk(
+            self.topk_indices_buffer[:decode_tokens], PAGE * indexer.block_table.size(1)
+        )
         if self.nvfp4_kv and decode_tokens:
             from flashinfer.sdsa.token_sparse import (
                 compact_nvfp4_kv_cache,
