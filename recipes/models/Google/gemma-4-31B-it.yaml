@@ -10,6 +10,7 @@ meta:
     - text
   performance_headline: "Unified multimodal model with structured thinking, function calling, dynamic vision resolution"
   related_recipes: []
+  default_variant: { l40s: w4a16 }
   hardware:
     h100: verified
     mi300x: verified
@@ -19,6 +20,7 @@ meta:
     ironwood: verified
     arc_pro_b60: verified
     arc_pro_b70: verified
+    l40s: verified
 
 model:
   model_id: "google/gemma-4-31B-it"
@@ -126,6 +128,11 @@ variants:
     precision: int4
     vram_minimum_gb: 20
     description: "W4A16 QAT (4-bit weights, 16-bit activations, group_size=32) via compressed-tensors — runs on any GPU"
+    hardware_overrides:
+      l40s:
+        extra_args:
+          - "--max-model-len"
+          - "131072"
 
   redhat_fp8:
     model_id: "RedHatAI/gemma-4-31B-it-FP8-block"
