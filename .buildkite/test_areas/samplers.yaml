@@ -12,6 +12,8 @@ steps:
   - vllm/sampling_metadata.py
   - tests/samplers
   - tests/conftest.py
+  - tests/utils.py
+  - vllm/sampling_params.py
   - vllm/entrypoints/generate/beam_search
   working_dir: "/vllm-workspace/"
   commands:
@@ -35,6 +37,8 @@ steps:
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers
       - tests/conftest.py
+      - tests/utils.py
+      - vllm/sampling_params.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
