@@ -714,6 +714,7 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -771,6 +772,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
