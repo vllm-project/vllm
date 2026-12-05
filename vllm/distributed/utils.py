@@ -140,6 +140,23 @@ def cpu_all_reduce_(
     return tensor
 
 
+def batch_send_recv(
+    group: ProcessGroup, ops: Sequence[tuple[bool, torch.Tensor, int]]
+) -> None:
+    """Coalesced device P2P; each op is (is_send, tensor, group-local peer).
+
+    Same as `torch.distributed.batch_isend_irecv`, but also works with
+    stateless (unregistered) process groups.
+    """
+    if not ops:
+        return
+    device = ops[0][1].device
+    group._start_coalescing(device)
+    for is_send, tensor, peer in ops:
+        (group.send if is_send else group.recv)([tensor], peer, 0)
+    group._end_coalescing(device).wait()
+
+
 def divide(numerator, denominator):
     """Ensure that numerator is divisible by the denominator and return
     the division value."""

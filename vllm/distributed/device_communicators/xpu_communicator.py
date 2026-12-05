@@ -9,6 +9,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm.logger import init_logger
 
+from ..utils import StatelessProcessGroup, batch_send_recv
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
@@ -25,10 +26,19 @@ class XpuCommunicator(DeviceCommunicatorBase):
         device: torch.device | None = None,
         device_group: ProcessGroup | None = None,
         unique_name: str = "",
+        global_ranks: list[int] | None = None,
+        global_world_size: int | None = None,
+        tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
         super().__init__(
-            cpu_group, device, device_group, unique_name, use_all2all=use_all2all
+            cpu_group,
+            device,
+            device_group,
+            unique_name,
+            global_ranks,
+            global_world_size,
+            use_all2all=use_all2all,
         )
         self.ca_comm: None = None
         if self.use_all2all:
@@ -43,6 +53,14 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 # only needs this manager for group metadata.
                 self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
                 logger.info("Using AgRs manager on XPU device.")
+
+            elif self.all2all_backend == "mooncake_ep":
+                from .mooncake_ep import MooncakeEPAll2AllManager
+
+                self.all2all_manager = MooncakeEPAll2AllManager(
+                    self.cpu_group, tcp_store_group
+                )
+                logger.info("Using Mooncake EP manager on XPU device.")
 
             else:  # type: ignore[has-type]
                 logger.warning(
@@ -357,6 +375,14 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
     def broadcast(self, input_: torch.Tensor, src: int = 0) -> None:
         dist.broadcast(input_, src=src, group=self.device_group)
+
+    def batch_isend_irecv(self, p2p_ops: list):
+        # Elastic EP weight transfer passes ops that carry only op, tensor and a
+        # group-local peer, on a possibly stateless device group.
+        batch_send_recv(
+            self.device_group,
+            [(op.op is dist.isend, op.tensor, op.group_peer) for op in p2p_ops],
+        )
 
     def dispatch_router_logits(
         self,

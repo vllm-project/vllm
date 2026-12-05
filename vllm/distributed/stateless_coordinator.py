@@ -6,6 +6,7 @@ import torch
 from torch.distributed import Backend, ProcessGroup, Store
 
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+from vllm.distributed.device_communicators.xpu_communicator import XpuCommunicator
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     TensorMetadata,
@@ -134,15 +135,15 @@ class StatelessGroupCoordinator(GroupCoordinator):
         self.device_group = self_device_group
         self.tcp_store_group = self_tcp_store_group
 
-        if current_platform.is_cuda_alike():
+        if current_platform.is_cuda_alike() or current_platform.is_xpu():
             visible_device_index = (
                 current_platform.logical_device_id_to_visible_device_id(
                     self.device_index
                 )
             )
-            self.device = torch.device(f"cuda:{visible_device_index}")
-        elif current_platform.is_xpu():
-            self.device = torch.device(f"xpu:{self.device_index}")
+            self.device = torch.device(
+                f"{current_platform.device_type}:{visible_device_index}"
+            )
         elif current_platform.is_out_of_tree():
             self.device = torch.device(
                 f"{current_platform.device_name}:{self.device_index}"
@@ -156,8 +157,8 @@ class StatelessGroupCoordinator(GroupCoordinator):
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
             )
-            assert device_comm_cls == CudaCommunicator
-            self.device_communicator = CudaCommunicator(
+            assert device_comm_cls in (CudaCommunicator, XpuCommunicator)
+            self.device_communicator = device_comm_cls(
                 cpu_group=self.cpu_group,
                 device=self.device,
                 device_group=self.device_group,

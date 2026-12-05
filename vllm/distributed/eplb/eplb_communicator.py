@@ -31,7 +31,7 @@ from vllm.distributed.parallel_state import (
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
-from vllm.distributed.utils import is_weak_contiguous
+from vllm.distributed.utils import batch_send_recv, is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -304,27 +304,10 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
         if not self._ops:
             return
 
-        p2p_ops: list[P2POp] = []
-        try:
-            for op, tensor, peer_rank in self._ops:
-                send_or_recv = (
-                    torch.distributed.isend if op == "send" else torch.distributed.irecv
-                )
-                p2p_ops.append(
-                    P2POp(
-                        send_or_recv,
-                        tensor,
-                        peer_rank,
-                        self._ep_group,
-                    )
-                )
-        finally:
-            self._ops.clear()
-
+        ops = [(op == "send", tensor, peer) for op, tensor, peer in self._ops]
+        self._ops.clear()
         with device_stream(self._stream):
-            reqs = batch_isend_irecv(p2p_ops)
-            for req in reqs:
-                req.wait()
+            batch_send_recv(self._ep_group, ops)
 
 
 class NixlEplbCommunicator(EplbCommunicator):
@@ -925,6 +908,9 @@ def create_eplb_communicator(
             ) from exc
 
     is_stateless = isinstance(group_coordinator, StatelessGroupCoordinator)
+    if is_stateless and backend == "torch_xccl":
+        # Its coalesced P2P also works on stateless XCCL device groups.
+        return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group)
     if is_stateless and backend != "nixl":
         if backend not in ("torch_nccl", "pynccl"):
             raise ValueError(
