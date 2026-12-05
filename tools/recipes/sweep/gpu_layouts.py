@@ -3,14 +3,17 @@
 
 """Bounded GPU-aware parallel layouts for recipe sweeps.
 
-The planner verifies visibility and attention-head partitioning. It cannot
-prove weight/KV-cache fit; startup failures remain isolated by the sweep runner.
+The planner checks visibility, attention-head partitioning and estimated memory.
+Actual server startup is still required to validate memory fit.
 """
 
 from __future__ import annotations
 
+import math
+import warnings
 from typing import Any
 
+from core.memory_estimation import estimate_kv_bytes, estimate_weight_bytes
 from core.model_constraints import load_head_constraints
 from core.tuning import WorkloadHints
 from hardware.gpu import GPULayoutPolicy
@@ -78,10 +81,57 @@ def build_gpu_parallel_layout_plan(
 
     skipped: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
+    usable = None
+    weight_bytes = None
+    # Do not infer GPU-resident weight size for offloaded or alternate formats.
+    if (
+        policy.devices
+        and not config.get("cpu-offload-gb")
+        and not config.get("offload-params")
+        and config.get("quantization") not in ("bitsandbytes", "gguf")
+        and config.get("load-format") in (None, "auto", "safetensors")
+    ):
+        try:
+            weight_bytes, _ = estimate_weight_bytes(config)
+            utilization = float(config.get("gpu-memory-utilization", 0.9))
+            usable = min(
+                min(
+                    d.free_memory_bytes
+                    - int(d.total_memory_bytes * policy.reserve_fraction),
+                    int(d.total_memory_bytes * utilization),
+                )
+                for d in policy.devices
+            )
+        except Exception as exc:
+            warnings.warn(f"GPU sweep memory estimate unavailable: {exc}", stacklevel=2)
+
     tps = sorted(set(policy.supported_tp) | {recipe_tp}, reverse=True)
+    # Always measure the recipe TP first, even if the estimate is pessimistic.
+    tps.remove(recipe_tp)
+    tps.insert(0, recipe_tp)
     for tp in tps:
         if tp > gpu_count:
             continue
+        if tp < recipe_tp and weight_bytes is not None and usable is not None:
+            required = (
+                math.ceil(weight_bytes * policy.weight_multiplier / tp)
+                + policy.runtime_reserve_bytes
+            )
+            try:
+                required += estimate_kv_bytes(config, tp)
+            except Exception as exc:
+                warnings.warn(f"TP={tp} KV estimate unavailable: {exc}", stacklevel=2)
+            if required > usable:
+                skipped.append(
+                    {
+                        "_benchmark_name": f"tp{tp}_dp1",
+                        "policy": "estimated_memory_fit",
+                        "reason": "Estimated per-GPU memory exceeds budget",
+                        "estimated_per_gpu_bytes": required,
+                        "usable_per_gpu_bytes": usable,
+                    }
+                )
+                continue
         if constraints is None and tp != recipe_tp:
             skipped.append(
                 {
@@ -122,6 +172,11 @@ def build_gpu_parallel_layout_plan(
                 seqs, batch = _scheduler_baseline_for_dp(config, workload, dp)
                 candidate["max_num_seqs"] = seqs
                 candidate["max_num_batched_tokens"] = batch
+            else:
+                # Record fixed recipe values so recommendations preserve them.
+                for key in ("max-num-seqs", "max-num-batched-tokens"):
+                    if key in config:
+                        candidate[key.replace("-", "_")] = config[key]
             candidates.append(candidate)
 
     if not candidates:

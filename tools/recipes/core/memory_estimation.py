@@ -74,16 +74,19 @@ def estimate_kv_bytes(config: dict[str, Any], tp: int) -> int:
         text, "max_position_embeddings", None
     )
     if not all(
-        isinstance(x, int) and x > 0 for x in (layers, heads, kv_heads, hidden, maximum)
+        isinstance(x, int) and x > 0 for x in (layers, heads, kv_heads, maximum)
     ):
         raise ValueError("Model context limit and standard decoder dimensions required")
-    if hidden % heads:
+    head_dim = getattr(text, "head_dim", None)
+    if head_dim is None:
+        if not isinstance(hidden, int) or hidden <= 0 or hidden % heads:
+            raise ValueError("Unsupported attention head dimension")
+        head_dim = hidden // heads
+    if not isinstance(head_dim, int) or head_dim <= 0:
         raise ValueError("Unsupported attention head dimension")
     if config.get("kv-cache-dtype", "auto") not in ("auto", "bfloat16", "float16"):
         raise ValueError("Unsupported KV-cache dtype for conservative fit estimate")
     # vLLM partitions KV heads unless they are fewer than TP, when replicated.
     local_kv_heads = math.ceil(kv_heads / tp) if kv_heads >= tp else 1
     # At least 2 bytes/element; include 25% padding for cache block allocation.
-    return math.ceil(
-        2 * layers * local_kv_heads * (hidden // heads) * maximum * 2 * 1.25
-    )
+    return math.ceil(2 * layers * local_kv_heads * head_dim * maximum * 2 * 1.25)

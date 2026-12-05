@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from core.parallelism import GPUFallbackPolicy, select_gpu_fallback
@@ -183,7 +183,16 @@ def fit_parallelism(
 
 
 def sweep_kwargs(hardware: XPUHardwareInfo) -> dict[str, Any]:
-    return {"gpu_count": hardware.gpu_count, "gpu_layout_policy": GPU_LAYOUT_POLICY}
+    return {
+        "gpu_count": hardware.gpu_count,
+        "gpu_layout_policy": replace(
+            GPU_LAYOUT_POLICY,
+            devices=hardware.devices,
+            reserve_fraction=FALLBACK_POLICY.reserve_fraction,
+            weight_multiplier=FALLBACK_POLICY.weight_multiplier,
+            runtime_reserve_bytes=FALLBACK_POLICY.runtime_reserve_bytes,
+        ),
+    }
 
 
 # A consistent detector name is used by the backend registry.

@@ -343,8 +343,11 @@ behavior.
 When TTFT and/or TPOT objectives are supplied, Recipes uses an **adaptive SLA
 boundary search** instead of uniformly sampling the entire workload range.
 
-The supplied `--concurrency` is the seed. The controller grows upward until it
-finds the first SLA failure (or shrinks downward when the seed fails), then
+The controller always measures concurrency 1 as a single-request baseline.
+The supplied `--concurrency` remains the seed, which is measured next unless
+it is already 1. The controller grows upward until it finds the first SLA
+failure (or shrinks downward when the seed fails), reuses the baseline result
+when reaching 1, then
 binary-searches the integer PASS/FAIL bracket. One vLLM server remains running
 throughout this refinement, so midpoint probes do not reload the model.
 

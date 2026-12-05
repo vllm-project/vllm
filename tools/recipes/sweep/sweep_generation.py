@@ -583,15 +583,14 @@ fi
 # recipe tools may be newer than the installed vLLM package. Only pass the
 # resilience flag when this vLLM CLI actually supports it.
 CONTINUE_ON_ERROR_ARG=""
-if vllm bench sweep serve --help 2>&1 | grep -q -- "--continue-on-error"; then
+if vllm bench sweep serve --help 2>&1 | grep -- "--continue-on-error" >/dev/null; then
   CONTINUE_ON_ERROR_ARG="--continue-on-error"
 fi
 
-# On older vLLM versions, a failed benchmark aborts the sweep process. Retry the
-# interrupted sweep with --resume so one transient run failure does not discard
-# completed work or force a manual restart.
+# Avoid repeating deterministic startup failures by default. Users may opt in
+# to retrying an interrupted sweep with VLLM_RECIPE_SWEEP_RETRIES.
 SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
-MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-2}}"
+MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-0}}"
 
 {prepare_config}vllm bench sweep serve \
   --serve-cmd "vllm serve --config '${{CONFIG_PATH}}' --port ${{SWEEP_PORT}}" \
@@ -924,7 +923,13 @@ def write_parallel_layout_sweep_files(
     env_rel = _relative_to(directory, env_path)
     request_model, tokenizer = _benchmark_models(config)
 
-    _write_sweep_config(parallel_config, config)
+    if gpu_count is not None:
+        # Compare GPU layouts with the recipe's known scheduler baseline.
+        parallel_config.write_text(
+            yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
+        )
+    else:
+        _write_sweep_config(parallel_config, config)
     benchmark_config_rel = initial_config_rel if tune_scheduler else parallel_config_rel
 
     if gpu_count is not None:
@@ -987,8 +992,9 @@ def write_parallel_layout_sweep_files(
             f"""# Parallel-Layout Sweep ({layout_policy.title})
 
 This package evaluates bounded GPU TP/DP layouts with {gpu_count} visible GPUs.
-Model attention/KV head compatibility is checked before candidate generation;
-weight/KV memory fit is validated only when a candidate server starts.
+Model attention/KV head compatibility and available memory estimates are checked.
+Smaller TP candidates exceeding the estimated memory budget are skipped;
+actual memory fit is validated only when a candidate server starts.
 Review skipped candidates in `parallel_layout_skips.json`.
 Pass `--max-model-len` to the converter when needed, as large model context
 defaults may exceed available {layout_policy.memory_label} KV-cache memory.
@@ -1145,15 +1151,15 @@ fi
 # resilience flag when this vLLM CLI actually supports it.
 CONTINUE_ON_ERROR_ARG=""
 if [[ "{int(use_adaptive_sla_search)}" == "1" ]] || \
-   vllm bench sweep serve_workload --help 2>&1 | grep -q -- "--continue-on-error"; then
+   vllm bench sweep serve_workload --help 2>&1 | \
+   grep -- "--continue-on-error" >/dev/null; then
   CONTINUE_ON_ERROR_ARG="--continue-on-error"
 fi
 
-# On older vLLM versions, a failed benchmark aborts the sweep process. Retry the
-# interrupted sweep with --resume so one transient run failure does not discard
-# completed work or force a manual restart.
+# Avoid repeating deterministic startup failures by default. Users may opt in
+# to retrying an interrupted sweep with VLLM_RECIPE_SWEEP_RETRIES.
 SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
-MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-2}}"
+MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-0}}"
 SERVER_READY_TIMEOUT="${{VLLM_RECIPE_SERVER_READY_TIMEOUT:-1800}}"
 
 run_concurrency_sweep() {{
@@ -1435,9 +1441,10 @@ Or run each stage explicitly:
 ./recommend.py
 ```
 
-Generated recipe sweeps use `--continue-on-error`. An isolated warmup or
-benchmark invocation failure is recorded and skipped. A combination with no
-successful measured runs remains retryable with `--resume`.
+Generated recipe sweeps use `--continue-on-error` when supported by the
+installed CLI. A combination with no successful measured runs remains retryable
+with `--resume`. Automatic retries default to zero; set
+`VLLM_RECIPE_SWEEP_RETRIES` to opt in.
 """
     path.write_text(content, encoding="utf-8")
 

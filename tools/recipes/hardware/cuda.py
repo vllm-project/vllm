@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from core.tuning import Policy, TuningResult, WorkloadHints
@@ -90,5 +91,5 @@ DEFAULT_POLICIES: tuple[Policy, ...] = (_validate_device_count,)
 def sweep_kwargs(hardware: GPUHardwareInfo) -> dict[str, Any]:
     return {
         "gpu_count": hardware.gpu_count,
-        "gpu_layout_policy": CUDA_LAYOUT_POLICY,
+        "gpu_layout_policy": replace(CUDA_LAYOUT_POLICY, devices=hardware.devices),
     }
