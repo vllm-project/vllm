@@ -352,6 +352,10 @@ class GenerateRequest(BaseModel):
         ),
     )
 
+    logprobs_format: Literal["json", "npy"] = "json"
+    """Encoding of the output logprobs: `"npy"` returns them as the
+    `logprobs.npy` arrays (see `NpyLogprobs`) with `logprobs.content` null."""
+
     output_mode: OutputMode = Field(
         default="tokens",
         description=(
@@ -480,6 +484,27 @@ class GenerateRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_npy_logprobs(self) -> "GenerateRequest":
+        if self.logprobs_format != "npy":
+            return self
+        if self.stream:
+            raise ValueError("logprobs_format='npy' is not supported with stream=true")
+        if self.output_mode != "tokens":
+            raise ValueError("logprobs_format='npy' requires output_mode='tokens'")
+        num_logprobs = self.sampling_params.num_logprobs
+        if num_logprobs is None or num_logprobs < 1:
+            raise ValueError(
+                "logprobs_format='npy' requires sampling_params.logprobs >= 1 "
+                f"or logprob_token_ids, got {num_logprobs}"
+            )
+        if self.sampling_params.prompt_logprobs is not None:
+            raise ValueError(
+                "logprobs_format='npy' is not supported with "
+                "sampling_params.prompt_logprobs"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_multimodal_feature_bounds(self) -> "GenerateRequest":
         if self.features is None:
             return self
@@ -548,6 +573,17 @@ class GenerateLogProbsContent(GenerateLogProb):
     top_logprobs: list[GenerateLogProb] = []
 
 
+class NpyLogprobs(BaseModel):
+    """Output logprobs as base64 `.npy` arrays of shape `[num_positions, k]`,
+    without the sampled token; the columns are the top-k in rank order, or the
+    `logprob_token_ids` in request order."""
+
+    token_ids: str
+    """int32 candidate token ids."""
+    logprobs: str
+    """float32 raw candidate logprobs."""
+
+
 class GenerateLogProbs(BaseModel):
     """Output logprobs for one choice.
 
@@ -555,6 +591,9 @@ class GenerateLogProbs(BaseModel):
     """
 
     content: list[GenerateLogProbsContent] | None = None
+    npy: NpyLogprobs | None = Field(default=None, exclude_if=lambda v: v is None)
+    """Set, with `content` null, only for `logprobs_format="npy"` requests;
+    omitted from the output otherwise."""
 
 
 class GenerateChoiceBase(BaseModel):
