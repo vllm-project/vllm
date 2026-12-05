@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from vllm.outputs import (
+    STREAM_FINISHED,
     ClassificationRequestOutput,
     CompletionOutput,
     EmbeddingRequestOutput,
@@ -112,3 +113,23 @@ def test_request_output_add_preserves_terminal_spec_decode_metrics():
     assert output.finish_reason == "length"
     assert accumulated.finished
     assert output.spec_decode_metrics is spec_decode_metrics
+
+
+@pytest.mark.parametrize("aggregate", [True, False], ids=["delta", "cumulative"])
+def test_request_output_add_preserves_cache_stats_on_stream_end(aggregate):
+    output = RequestOutput(
+        request_id="request",
+        prompt=None,
+        prompt_token_ids=list(range(8)),
+        prompt_logprobs=None,
+        outputs=[],
+        finished=False,
+        num_cached_tokens=0,
+        num_cache_creation_tokens=8,
+    )
+
+    assert STREAM_FINISHED.num_cached_tokens is None
+    output.add(STREAM_FINISHED, aggregate=aggregate)
+
+    assert output.finished
+    assert (output.num_cached_tokens, output.num_cache_creation_tokens) == (0, 8)
