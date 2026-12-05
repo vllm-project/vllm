@@ -85,6 +85,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk) -> ()");
   rocm_ops.impl("moe_gptq_gemm_rdna3", torch::kCUDA, &moe_gptq_gemm_rdna3);
+
+  // Qwen4Exp HyperConnection combine_and_mix for decode.
+  rocm_ops.def(
+      "qwen4_hc_combine_mix(Tensor h, Tensor block_out, Tensor inj, "
+      "Tensor norm_w, Tensor wd, Tensor wu, float eps) -> Tensor[]");
+  rocm_ops.impl("qwen4_hc_combine_mix", torch::kCUDA, &qwen4_hc_combine_mix);
+  rocm_ops.def("qwen4_hc_up_mix(Tensor dl, Tensor xn, Tensor wu) -> Tensor[]");
+  rocm_ops.impl("qwen4_hc_up_mix", torch::kCUDA, &qwen4_hc_up_mix);
 #endif
 
 #ifdef VLLM_ROCM_GFX11
