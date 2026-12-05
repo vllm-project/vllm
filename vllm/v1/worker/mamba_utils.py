@@ -16,7 +16,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -718,17 +717,16 @@ def _get_mamba_gpu_state_copy_funcs(
     state_copy_funcs = copy_funcs[spec.mamba_type]
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
-            spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
-            or len(spec.shapes) != 6
-            or len(spec.dtypes) != 6
+            len(spec.shapes) not in (3, 6)
+            or len(spec.shapes) != len(spec.dtypes)
+            or spec.shapes[-1] != (2,)
+            or spec.dtypes[-1] != torch.int32
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require two canonical Mamba2 "
-                "states, three ring states and the ring trackers"
+                "ReplaySSM needs conv and temporal states and int32 trackers"
             )
-        # The rings and their trackers move together between block columns.
-        state_copy_funcs += (get_temporal_copy_spec,) * 4
+        state_copy_funcs += (get_temporal_copy_spec,) * (len(spec.shapes) - 2)
     return state_copy_funcs
 
 
@@ -952,17 +950,17 @@ class MambaSpecDecodeGPUContext:
                 state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
-                kv_caches: list[torch.Tensor] = attention.kv_cache
+                kv_caches = attention.kv_cache
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
                 )
                 has_baseline_layer |= not uses_replayssm_trackers
                 if uses_replayssm_trackers:
-                    if len(kv_caches) != len(state_copy_funcs):
-                        raise ValueError(
-                            "ReplaySSM trackers require six bound Mamba2 states"
-                        )
+                    if len(kv_caches) != 6:
+                        raise ValueError("ReplaySSM requires six bound state views")
+                    # An extra ring block is bound but is not part of the state page.
+                    kv_caches = (*kv_caches[: len(state_copy_funcs) - 1], kv_caches[-1])
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
@@ -1151,6 +1149,10 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
+        if self.replayssm is not None and self.replayssm.materializer is not None:
+            self.replayssm.materializer.fold_before_copy(
+                self.replayssm, idx_mapping, src_col_gpu, state_idx_gpu, num_reqs
+            )
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](

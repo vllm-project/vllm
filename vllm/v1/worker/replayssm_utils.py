@@ -436,7 +436,8 @@ class ReplaySSMModelContext:
     src_slots_ptrs: torch.Tensor
     dst_slots_ptrs: torch.Tensor
     num_layers: torch.Tensor
-    materialize_tables: _ReplaySSMMaterializeTables
+    materialize_tables: _ReplaySSMMaterializeTables | None
+    materializer: Any
     src_slots: torch.Tensor
     dst_slots: torch.Tensor
     plan_ring_start: torch.Tensor
@@ -458,6 +459,7 @@ class ReplaySSMModelContext:
         mixers = [mixer for group, _, _ in grouped for mixer in group]
         first = mixers[0]
         first_spec = grouped[0][1]
+        factory = getattr(first, "replayssm_materializer", None)
         # Homogeneous groups share cache-hit lookup, logical columns, and replay
         # transitions. The scheduler still assigns each group its own slots.
         assert all(spec == first_spec for _, spec, _ in grouped), (
@@ -466,7 +468,7 @@ class ReplaySSMModelContext:
         geometry = [(state.shape[1:], state.dtype) for state in first.kv_cache[1:]]
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
-            and mixer.A.dtype == first.A.dtype
+            and (factory is not None or mixer.A.dtype == first.A.dtype)
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
@@ -526,7 +528,10 @@ class ReplaySSMModelContext:
                 dtype=torch.int32,
                 device=device,
             ),
-            materialize_tables=_ReplaySSMMaterializeTables(
+            materializer=factory(grouped) if factory and materialize_prefixes else None,
+            materialize_tables=None
+            if factory
+            else _ReplaySSMMaterializeTables(
                 state_ptrs=_cuda_i64_ptrs([m.kv_cache[1] for m in mixers]),
                 state_slot_strides=_cuda_i64_slot_strides(
                     [m.kv_cache[1] for m in mixers]
@@ -563,8 +568,24 @@ class ReplaySSMModelContext:
             materialize_prefixes=materialize_prefixes,
         )
 
-    def _materialize(self, num_reqs: int) -> None:
-        """Publish all canonical prefix snapshots in one kernel launch."""
+    def materialize(
+        self,
+        idx_mapping: torch.Tensor | None,
+        live_cols: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
+        """Apply the current flush plan to its active requests."""
+        _compact_replayssm_requests_kernel[(1,)](
+            self.plan_flush_count,
+            self.active_request_indices,
+            num_reqs,
+            MAX_NUM_REQS=self.max_num_reqs,
+            BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
+        )
+        if self.materializer is not None:
+            self.materializer(self, idx_mapping, live_cols, num_reqs)
+            return
+        assert self.materialize_tables is not None
         first = self.mixers[0]
         mamba_config = first.mamba_config
         if not first.use_flashinfer_replayssm:
@@ -690,14 +711,7 @@ class ReplaySSMModelContext:
         )
         if not self.materialize_prefixes:
             return
-        _compact_replayssm_requests_kernel[(1,)](
-            self.plan_flush_count,
-            self.active_request_indices,
-            num_reqs,
-            MAX_NUM_REQS=self.max_num_reqs,
-            BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
-        )
-        self._materialize(num_reqs)
+        self.materialize(idx_mapping, live_cols, num_reqs)
 
 
 def _cuda_i64_ptrs(tensors: list[torch.Tensor]) -> torch.Tensor:

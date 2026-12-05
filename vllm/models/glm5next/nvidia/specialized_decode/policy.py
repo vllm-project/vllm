@@ -87,8 +87,8 @@ def _kda_restrictions(vllm_config) -> list[str]:
             "KDA cache dtypes other than a BF16 conv state and an FP32 recurrent "
             "state (mamba cache dtype)"
         )
-    if cache.use_replayssm or cache.use_kda_recoverssm:
-        reasons.append("ReplaySSM / RecoverSSM (--use-replayssm)")
+    if cache.use_kda_recoverssm:
+        reasons.append("RecoverSSM (--use-replayssm)")
     return reasons
 
 
@@ -156,9 +156,13 @@ def platform_policy(
 ) -> dict[str, str]:
     from vllm.platforms import current_platform
 
+    policy = overrides.copy()
+    if vllm_config.cache_config.use_replayssm:
+        # KdaSplit does not maintain the replay rings.
+        policy["kda"] = ""
     if not current_platform.is_device_capability_family(90):
-        return overrides
-    policy = _SM90_OVERRIDES | overrides
+        return policy
+    policy = _SM90_OVERRIDES | policy
     if not _supports_sm90_dsa(vllm_config):
         if strict and policy.get("dsa_attn", True):
             raise ValueError(
