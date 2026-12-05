@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use futures::Stream;
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{RequestTimestamps, WeightVersionSpan};
 use vllm_text::{
@@ -26,8 +27,12 @@ pub struct CollectedAssistantMessage {
     /// See [`ChatEventStream::prompt_text`].
     pub prompt_text: Option<String>,
     pub prompt_logprobs: Option<DecodedPromptLogprobs>,
+    /// Flat `prompt_token_id_logprobs` tensor emitted on request start, if any.
+    pub prompt_token_id_logprobs: Option<WireNdArray>,
     pub logprobs: Option<DecodedLogprobs>,
     pub token_ids: Vec<u32>,
+    /// Accumulated bit-packed allowed-token mask rows across generated steps.
+    pub sampling_mask: Option<SamplingMask>,
     pub usage: ChatTokenUsage,
     pub timestamps: RequestTimestamps,
     /// Per-request speculative-decoding statistics emitted by the engine.
@@ -104,10 +109,12 @@ impl ChatEventStream {
 
         let mut message = AssistantMessage::default();
         let mut prompt_logprobs = None;
+        let mut prompt_token_id_logprobs = None;
         let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
         let prompt_text = self.prompt_text.take();
         let mut logprob_positions: Vec<DecodedPositionLogprobs> = Vec::new();
         let mut token_ids: Vec<u32> = Vec::new();
+        let mut sampling_mask: Option<SamplingMask> = None;
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
@@ -118,6 +125,13 @@ impl ChatEventStream {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
                 }
+                ChatEvent::PromptTokenIdLogprobs(arr) => {
+                    prompt_token_id_logprobs = Some(*arr);
+                }
+                ChatEvent::SamplingMask(mask) => match sampling_mask.as_mut() {
+                    Some(existing) => existing.rows.extend(mask.rows),
+                    None => sampling_mask = Some(mask),
+                },
                 ChatEvent::BlockEnd { block, .. } => message.push_block(block),
                 ChatEvent::LogprobsDelta {
                     logprobs,
@@ -145,10 +159,12 @@ impl ChatEventStream {
                         prompt_token_ids,
                         prompt_text,
                         prompt_logprobs,
+                        prompt_token_id_logprobs,
                         logprobs: (!logprob_positions.is_empty()).then_some(DecodedLogprobs {
                             positions: logprob_positions,
                         }),
                         token_ids,
+                        sampling_mask,
                         usage,
                         timestamps,
                         spec_decode_metrics: spec_decode_metrics.map(|value| *value),
@@ -312,6 +328,7 @@ mod tests {
                         }],
                     }],
                 }),
+                prompt_token_id_logprobs: None,
                 logprobs: Some(DecodedLogprobs {
                     positions: vec![DecodedPositionLogprobs {
                         entries: vec![DecodedTokenLogprob {
@@ -323,6 +340,7 @@ mod tests {
                     }],
                 }),
                 token_ids: vec![],
+                sampling_mask: None,
                 usage: ChatTokenUsage::from(vllm_llm::TokenUsage {
                     prompt_token_count: 2,
                     output_token_count: 1,

@@ -3,13 +3,15 @@
 
 use std::num::NonZeroU32;
 
+use vllm_chat::{ChatToolChoice, ResolvedToolContext};
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
 use super::types::{GenerateOutputMode, GenerateRequest};
 use super::validate;
-use crate::error::ApiError;
+use crate::error::{ApiError, chat_request_error};
 use crate::lora::LoraModelResolution;
+use crate::routes::openai::chat_completions::convert::{convert_tool_choice, convert_tools};
 use crate::routes::openai::utils::resolve_n;
 use crate::routes::openai::utils::types::StringOrArray;
 use crate::utils::{ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params};
@@ -24,8 +26,26 @@ pub(super) struct PreparedRequest {
     /// Number of parallel samples to generate.
     pub n: NonZeroU32,
     pub stream: bool,
+    /// Resolved parsing context when `output_mode="derender"`.
+    pub derender: Option<PreparedDerender>,
     /// Public response rendering options for route-layer helpers.
     pub options: ResponseOptions,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PreparedDerender {
+    /// Whether the caller explicitly provided `parse_context`.
+    pub has_parse_context: bool,
+    /// Resolved tool context passed to `vllm-chat` output parsing.
+    pub tool_context: ResolvedToolContext,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct DerenderResponseOptions {
+    pub include_reasoning: bool,
+    pub return_tokens_as_token_ids: Option<bool>,
+    pub is_named_tool_choice: bool,
+    pub top_logprobs: i32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -44,6 +64,8 @@ pub(super) struct ResponseOptions {
     pub return_token_ids: bool,
     /// The response level.
     pub output_mode: GenerateOutputMode,
+    /// Derender-specific formatting options when `output_mode="derender"`.
+    pub derender: Option<DerenderResponseOptions>,
 }
 
 /// Validate and lower one raw generate request into the internal
@@ -70,17 +92,60 @@ pub(super) fn prepare_generate_request(
             .as_ref()
             .and_then(|options| options.continuous_usage_stats)
             .unwrap_or(false);
-    let include_logprobs = request.sampling_params.inner.logprobs.is_some();
+    let output_mode = request.output_mode.unwrap_or_default();
+    let has_logprob_token_ids = request
+        .sampling_params
+        .inner
+        .logprob_token_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.is_empty());
+    let include_logprobs = request.sampling_params.inner.logprobs.is_some()
+        || (output_mode == GenerateOutputMode::Derender && has_logprob_token_ids);
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);
-    let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);
     // The `tokens` level returns no text, so its output is decoded just to
     // match stop strings. Python decodes it regardless, with the same response.
     let detokenize = request.sampling_params.detokenize.unwrap_or(true)
-        && (output_mode == GenerateOutputMode::Text
+        && (output_mode != GenerateOutputMode::Tokens
             || stop_strings.as_ref().is_some_and(|stops| !stops.is_empty()));
+
+    let (derender, derender_options) = if output_mode == GenerateOutputMode::Derender {
+        let has_parse_context = request.parse_context.is_some();
+        let parse_context = request.parse_context.unwrap_or_default();
+        let tools = convert_tools(parse_context.tools)?;
+        let tool_choice =
+            parse_context.tool_choice.as_ref().map(convert_tool_choice).transpose()?;
+        let tool_context = ResolvedToolContext::new(
+            &[],
+            tools,
+            tool_choice,
+            parse_context.parallel_tool_calls.unwrap_or(true),
+        )
+        .map_err(|error| chat_request_error("invalid parse_context", error))?;
+        let is_named_tool_choice =
+            matches!(tool_context.tool_choice, ChatToolChoice::Function { .. });
+        let top_logprobs = if has_logprob_token_ids {
+            -1
+        } else {
+            request.sampling_params.inner.logprobs.unwrap_or(0)
+        };
+        (
+            Some(PreparedDerender {
+                has_parse_context,
+                tool_context,
+            }),
+            Some(DerenderResponseOptions {
+                include_reasoning: parse_context.include_reasoning,
+                return_tokens_as_token_ids: parse_context.return_tokens_as_token_ids,
+                is_named_tool_choice,
+                top_logprobs,
+            }),
+        )
+    } else {
+        (None, None)
+    };
     let decode_options = TextDecodeOptions {
         skip_special_tokens: request.sampling_params.skip_special_tokens,
         include_stop_str_in_output: request
@@ -127,6 +192,7 @@ pub(super) fn prepare_generate_request(
         text_request,
         n,
         stream,
+        derender,
         options: ResponseOptions {
             include_usage,
             include_continuous_usage,
@@ -135,6 +201,7 @@ pub(super) fn prepare_generate_request(
             prompt_logprob_start,
             return_token_ids,
             output_mode,
+            derender: derender_options,
         },
     })
 }
@@ -452,5 +519,97 @@ mod tests {
 
         assert!(!prepared.options.include_usage);
         assert!(!prepared.options.include_continuous_usage);
+    }
+
+    #[test]
+    fn prepare_generate_request_derender_lowers_parse_context_and_logprobs() {
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {"logprobs": 2},
+            "parse_context": {
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                "parallel_tool_calls": false,
+                "include_reasoning": false,
+                "return_tokens_as_token_ids": true
+            }
+        }))
+        .expect("parse request");
+        let prepared = prepare_generate_request(
+            request,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+            None,
+        )
+        .expect("prepare");
+        assert!(prepared.text_request.decode_options.detokenize);
+        let derender_opts = prepared.options.derender.expect("derender opts");
+        assert!(!derender_opts.include_reasoning);
+        assert_eq!(derender_opts.return_tokens_as_token_ids, Some(true));
+        assert!(derender_opts.is_named_tool_choice);
+        assert_eq!(derender_opts.top_logprobs, 2);
+
+        // logprob_token_ids keeps all candidates (-1) even when logprobs=1.
+        let with_token_ids: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {"logprobs": 1, "logprob_token_ids": [33]}
+        }))
+        .expect("parse request");
+        let prepared = prepare_generate_request(
+            with_token_ids,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+            None,
+        )
+        .expect("prepare");
+        assert_eq!(prepared.options.derender.unwrap().top_logprobs, -1);
+
+        // Omitted tool_choice defaults to `none`; unknown named tool_choice is rejected.
+        let omitted_choice: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {},
+            "parse_context": {
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+            }
+        }))
+        .expect("parse request");
+        let prepared = prepare_generate_request(
+            omitted_choice,
+            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+            ResolvedRequestContext::default(),
+            None,
+        )
+        .expect("prepare");
+        assert_eq!(
+            prepared.derender.unwrap().tool_context.tool_choice,
+            vllm_chat::ChatToolChoice::None
+        );
+
+        let missing_named: GenerateRequest = serde_json::from_value(json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {},
+            "parse_context": {
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": {"type": "function", "function": {"name": "missing"}}
+            }
+        }))
+        .expect("parse request");
+        assert!(
+            prepare_generate_request(
+                missing_named,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+                None,
+            )
+            .is_err()
+        );
     }
 }

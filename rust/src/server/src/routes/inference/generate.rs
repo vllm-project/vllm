@@ -16,30 +16,38 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
 use tracing::{error, info};
 use tracing_futures::Instrument as _;
 use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::{
+    AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStreamTrait, ChatTokenUsage,
+    CollectedAssistantMessage,
+};
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
-use vllm_llm::FinishReason;
+use vllm_llm::{FinishReason, TokenUsage};
 use vllm_text::{
     CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, Finished,
     SampledDelta, TextOutputStream, TextOutputStreamExt as _,
 };
 
-use self::convert::{ResponseOptions, prepare_generate_request};
+use self::convert::{DerenderResponseOptions, ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
-    GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
-    PlaceholderRangeInfo,
+    GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, MultiModalHashes,
+    MultiModalPlaceholders, PerRequestMetrics, PlaceholderRangeInfo,
 };
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, engine_error, server_error, text_request_error};
+use crate::error::{ApiError, chat_request_error, engine_error, server_error, text_request_error};
+use crate::routes::openai::chat_completions::chat_finish_reason_to_openai;
+use crate::routes::openai::chat_completions::types::{
+    AssistantRole, ChatCompletionMessage, ChatMessageDelta,
+};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
@@ -50,7 +58,7 @@ use crate::routes::openai::utils::metrics::{
 use crate::routes::openai::utils::types::{ChatLogProbs, Usage};
 use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::validate_n_limit;
-use crate::routes::output_log::LoggedOutput;
+use crate::routes::output_log::{LoggedOutput, chat_output_text};
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
@@ -103,14 +111,28 @@ pub async fn generate(
         engine_request_id = tracing::field::Empty,
     );
 
-    if prepared.options.output_mode == GenerateOutputMode::Text
+    if prepared.options.output_mode != GenerateOutputMode::Tokens
         && !state.chat.text().has_tokenizer()
     {
+        let mode = prepared.options.output_mode.as_str();
         return Err(ApiError::invalid_request(
-            "output_mode='text' requires a tokenizer, but this server does not load one \
-             (--skip-tokenizer-init). Send the request to a server that loads a tokenizer, \
-             or use output_mode='tokens'.",
+            format!(
+                "output_mode='{mode}' requires a tokenizer, but this server does not load one \
+                 (--skip-tokenizer-init). Send the request to a server that loads a tokenizer, \
+                 or use output_mode='tokens'."
+            ),
             Some("output_mode"),
+        ));
+    }
+
+    if let Some(derender) = &prepared.derender
+        && state.chat.has_output_parser()
+        && !derender.has_parse_context
+    {
+        return Err(ApiError::invalid_request(
+            "output_mode='derender' requires parse_context on a server with a tool or reasoning \
+             parser. Use the one returned by /render.",
+            Some("parse_context"),
         ));
     }
 
@@ -119,6 +141,76 @@ pub async fn generate(
 
     let stream = prepared.stream;
     let created = unix_timestamp();
+    if let Some(derender) = prepared.derender {
+        let has_output_parser = state.chat.has_output_parser();
+        let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+        let derender_options = prepared.options.derender.unwrap_or_default();
+        // Like Python's token-in-token-out route, record no render duration.
+        let chat_streams = state
+            .chat
+            .derender_n(prepared.text_request, derender.tool_context, prepared.n)
+            .instrument(request_span.clone())
+            .await
+            .map_err(|error| {
+                chat_request_error("failed to submit derender generate request", error)
+            })?;
+
+        if stream {
+            let chunk_streams = chat_streams
+                .into_iter()
+                .map(|chat_stream| {
+                    derender_chunk_stream(
+                        chat_stream,
+                        prepared.request_id.clone(),
+                        api_server_options,
+                        prepared.options,
+                        derender_options,
+                        has_output_parser,
+                        count_reasoning_tokens,
+                        mm_info.clone(),
+                    )
+                })
+                .collect();
+            let sse_stream = openai_sse_stream(merge_generate_chunk_streams(chunk_streams))
+                .instrument(request_span);
+
+            return Ok(sse_response(
+                sse_stream,
+                api_server_options.sse_keep_alive_interval,
+            ));
+        }
+
+        let collected = future::try_join_all(
+            chat_streams.into_iter().map(|chat_stream| chat_stream.collect_message()),
+        )
+        .instrument(request_span.clone())
+        .await
+        .map_err(|error| {
+            chat_request_error("failed to collect derender generate response", error)
+        })?;
+
+        let responses = request_span.in_scope(|| {
+            collected
+                .into_iter()
+                .map(|collected| {
+                    collect_derender(
+                        collected,
+                        prepared.request_id.clone(),
+                        prepared.response_model.clone(),
+                        created,
+                        api_server_options,
+                        prepared.options,
+                        derender_options,
+                        has_output_parser,
+                        count_reasoning_tokens,
+                        mm_info.clone(),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        return Ok(Json(merge_choice_responses(responses)).into_response());
+    }
+
     // Like Python's token-in-token-out route, record no render duration: lower
     // and submit directly rather than through `TextLlm::generate`.
     let text = state.chat.text();
@@ -143,18 +235,8 @@ pub async fn generate(
                 )
             })
             .collect();
-        // Like Python, the prompt metadata goes out once, on the first chunk.
-        let mut prompt_sent = false;
-        let chunk_stream = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
-            if prompt_sent {
-                chunk.prompt_token_ids = None;
-                chunk.mm_placeholders = None;
-                chunk.mm_hashes = None;
-            }
-            prompt_sent |= chunk.prompt_token_ids.is_some();
-            chunk
-        });
-        let sse_stream = openai_sse_stream(chunk_stream).instrument(request_span);
+        let sse_stream =
+            openai_sse_stream(merge_generate_chunk_streams(chunk_streams)).instrument(request_span);
 
         return Ok(sse_response(
             sse_stream,
@@ -225,6 +307,65 @@ impl ChoiceChunk for GenerateStreamResponse {
     }
 }
 
+fn merge_generate_chunk_streams(
+    chunk_streams: Vec<
+        impl Stream<Item = Result<GenerateStreamResponse, ApiError>> + Send + 'static,
+    >,
+) -> impl Stream<Item = Result<GenerateStreamResponse, ApiError>> {
+    // Like Python, the prompt metadata goes out once, on the first chunk.
+    let mut prompt_sent = false;
+    merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+        if prompt_sent {
+            chunk.prompt_token_ids = None;
+            chunk.mm_placeholders = None;
+            chunk.mm_hashes = None;
+        }
+        prompt_sent |= chunk.prompt_token_ids.is_some();
+        chunk
+    })
+}
+
+fn take_prompt_metadata_for_chunk(
+    prompt_token_ids: &mut Option<Vec<u32>>,
+    mm_info: &mut Option<MmResponseInfo>,
+) -> (
+    Option<Vec<u32>>,
+    Option<MultiModalPlaceholders>,
+    Option<MultiModalHashes>,
+) {
+    let prompt_token_ids = prompt_token_ids.take();
+    let mm_info = prompt_token_ids.as_ref().and_then(|_| mm_info.take());
+    let (mm_placeholders, mm_hashes) =
+        mm_info.map(|info| (info.mm_placeholders, info.mm_hashes)).unzip();
+    (prompt_token_ids, mm_placeholders, mm_hashes)
+}
+
+fn final_usage_stream_chunk(
+    request_id: String,
+    output_mode: GenerateOutputMode,
+    usage: TokenUsage,
+    enable_prompt_tokens_details: bool,
+    reasoning_tokens: Option<usize>,
+    spec_decode_metrics: Option<SpeculativeDecodingMetrics>,
+) -> GenerateStreamResponse {
+    GenerateStreamResponse {
+        request_id,
+        output_mode,
+        choices: Vec::new(),
+        usage: Some(Usage::from_token_usage(
+            usage,
+            enable_prompt_tokens_details,
+            reasoning_tokens,
+        )),
+        prompt_token_ids: None,
+        mm_placeholders: None,
+        mm_hashes: None,
+        metrics: spec_decode_metrics.map(|speculative_decoding| PerRequestMetrics {
+            speculative_decoding: StreamingSpeculativeDecodingMetrics::from(speculative_decoding),
+        }),
+    }
+}
+
 #[try_stream]
 async fn generate_chunk_stream(
     stream: impl TextOutputStream,
@@ -236,19 +377,20 @@ async fn generate_chunk_stream(
         force_include_usage,
         ..
     }: ApiServerOptions,
-    ResponseOptions {
+    options: ResponseOptions,
+    mut mm_info: Option<MmResponseInfo>,
+    mut y: TryYielder<GenerateStreamResponse, ApiError>,
+) -> Result<(), ApiError> {
+    let ResponseOptions {
         include_usage,
         include_continuous_usage,
         include_logprobs,
-        // Ignored: raw generate streaming has no prompt-logprobs wire shape.
         include_prompt_logprobs: _,
         prompt_logprob_start: _,
         return_token_ids,
         output_mode,
-    }: ResponseOptions,
-    mut mm_info: Option<MmResponseInfo>,
-    mut y: TryYielder<GenerateStreamResponse, ApiError>,
-) -> Result<(), ApiError> {
+        derender: _,
+    } = options;
     let include_usage = include_usage || force_include_usage;
     let include_continuous_usage = include_continuous_usage || force_include_usage;
     pin_mut!(stream);
@@ -322,7 +464,7 @@ async fn generate_chunk_stream(
         let logprobs = if include_logprobs && !token_ids.is_empty() {
             Some(choice_logprobs(
                 logprobs.as_ref(),
-                output_mode,
+                options,
                 default_return_tokens_as_token_ids,
             )?)
         } else {
@@ -349,20 +491,19 @@ async fn generate_chunk_stream(
         };
         let stop_reason =
             finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
-        let prompt_token_ids = prompt_token_ids.take();
-        let mm_info = prompt_token_ids.as_ref().and_then(|_| mm_info.take());
-        let (mm_placeholders, mm_hashes) =
-            mm_info.map(|info| (info.mm_placeholders, info.mm_hashes)).unzip();
+        let (prompt_token_ids, mm_placeholders, mm_hashes) =
+            take_prompt_metadata_for_chunk(&mut prompt_token_ids, &mut mm_info);
         y.yield_ok(GenerateStreamResponse {
             request_id: request_id.clone(),
             output_mode,
             choices: vec![GenerateResponseStreamChoice {
                 index: 0,
                 text,
+                delta: None,
                 logprobs,
                 finish_reason: finish_reason.map(|reason| reason.as_str().to_string()),
                 stop_reason,
-                token_ids,
+                token_ids: Some(token_ids),
                 routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
                 sampling_mask: sampling_mask.map(|mask| mask.rows),
                 weight_versions,
@@ -377,24 +518,280 @@ async fn generate_chunk_stream(
     }
 
     if include_usage && let Some(usage) = usage {
-        y.yield_ok(GenerateStreamResponse {
+        y.yield_ok(final_usage_stream_chunk(
             request_id,
             output_mode,
-            choices: Vec::new(),
-            usage: Some(Usage::from_token_usage(
-                usage,
-                enable_prompt_tokens_details,
-                None,
-            )),
-            prompt_token_ids: None,
-            mm_placeholders: None,
-            mm_hashes: None,
-            metrics: spec_decode_metrics.map(|speculative_decoding| PerRequestMetrics {
-                speculative_decoding: StreamingSpeculativeDecodingMetrics::from(
-                    speculative_decoding,
-                ),
-            }),
-        })
+            usage,
+            enable_prompt_tokens_details,
+            None,
+            spec_decode_metrics,
+        ))
+        .await;
+    }
+
+    Ok(())
+}
+
+/// In-flight `output_mode="derender"` chunk buffered until that decoded
+/// update's `LogprobsDelta` arrives (or `Done` flushes trailing parser output).
+#[derive(Debug, Default)]
+struct PendingDerenderChunk {
+    delta: ChatMessageDelta,
+    logprobs: Option<GenerateChoiceLogProbs>,
+    token_ids: Option<Vec<u32>>,
+    sampling_mask: Option<Vec<Vec<u32>>>,
+}
+
+impl PendingDerenderChunk {
+    fn has_emittable_content(&self) -> bool {
+        !self.delta.is_empty_payload()
+            || self.logprobs.is_some()
+            || self.token_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[try_stream]
+async fn derender_chunk_stream(
+    stream: impl ChatEventStreamTrait + Unpin,
+    request_id: String,
+    ApiServerOptions {
+        enable_log_requests,
+        enable_prompt_tokens_details,
+        default_return_tokens_as_token_ids,
+        force_include_usage,
+        ..
+    }: ApiServerOptions,
+    options: ResponseOptions,
+    derender: DerenderResponseOptions,
+    has_output_parser: bool,
+    count_reasoning_tokens: bool,
+    mut mm_info: Option<MmResponseInfo>,
+    mut y: TryYielder<GenerateStreamResponse, ApiError>,
+) -> Result<(), ApiError> {
+    let include_usage = options.include_usage || force_include_usage;
+    let include_continuous_usage = options.include_continuous_usage || force_include_usage;
+    let hide_all_metadata = !derender.include_reasoning && has_output_parser;
+    pin_mut!(stream);
+
+    let mut prompt_token_ids = None;
+    let mut continuous_usage = ContinuousUsage::new(count_reasoning_tokens);
+    let mut usage: Option<ChatTokenUsage> = None;
+    let mut spec_decode_metrics = None;
+    let mut sent_role = false;
+    let mut saw_tool_calls = false;
+    let mut inside_hidden_reasoning = false;
+    let mut suppress_current_update_metadata = false;
+    let mut pending = PendingDerenderChunk::default();
+
+    while let Some(next) = stream.next().await {
+        match next {
+            Ok(ChatEvent::Start {
+                prompt_token_ids: start_prompt_token_ids,
+                ..
+            }) => {
+                continuous_usage.set_prompt_tokens(start_prompt_token_ids.len());
+                if options.return_token_ids {
+                    prompt_token_ids = Some(start_prompt_token_ids.to_vec());
+                }
+            }
+            Ok(ChatEvent::BlockStart { kind, .. }) => {
+                if !derender.include_reasoning && matches!(kind, AssistantBlockKind::Reasoning) {
+                    inside_hidden_reasoning = true;
+                    suppress_current_update_metadata = true;
+                }
+            }
+            Ok(ChatEvent::BlockDelta {
+                kind,
+                delta,
+                token_count,
+                ..
+            }) => {
+                if matches!(kind, AssistantBlockKind::Reasoning)
+                    && let Some(token_count) = token_count
+                {
+                    continuous_usage.add_reasoning_tokens(token_count);
+                }
+                if derender.include_reasoning || !matches!(kind, AssistantBlockKind::Reasoning) {
+                    pending.delta.push_block_delta(kind, delta);
+                } else {
+                    suppress_current_update_metadata = true;
+                }
+            }
+            Ok(ChatEvent::BlockEnd { .. }) => {
+                if inside_hidden_reasoning {
+                    inside_hidden_reasoning = false;
+                    suppress_current_update_metadata = true;
+                }
+            }
+            Ok(ChatEvent::ToolCallStart { index, id, name }) => {
+                saw_tool_calls = true;
+                pending.delta.push_tool_call_start(index as u32, id, name);
+            }
+            Ok(ChatEvent::ToolCallArgumentsDelta { index, delta }) => {
+                pending.delta.push_tool_call_arguments(index as u32, delta);
+            }
+            Ok(ChatEvent::SamplingMask(mask)) => {
+                pending.sampling_mask = Some(mask.rows);
+            }
+            Ok(ChatEvent::LogprobsDelta {
+                logprobs,
+                token_ids,
+            }) => {
+                continuous_usage.add_output_tokens(token_ids.len());
+                let include_metadata = !hide_all_metadata
+                    && !suppress_current_update_metadata
+                    && !inside_hidden_reasoning;
+                suppress_current_update_metadata = false;
+
+                if include_metadata {
+                    pending.logprobs = if options.include_logprobs && !token_ids.is_empty() {
+                        Some(choice_logprobs(
+                            logprobs.as_ref(),
+                            options,
+                            default_return_tokens_as_token_ids,
+                        )?)
+                    } else {
+                        None
+                    };
+                    pending.token_ids = Some(token_ids);
+                } else {
+                    pending.logprobs = None;
+                    pending.token_ids = None;
+                    pending.sampling_mask = None;
+                }
+
+                if pending.has_emittable_content() {
+                    let mut delta = pending.delta.take_delta();
+                    if !sent_role {
+                        sent_role = true;
+                        delta.role = Some(AssistantRole);
+                    }
+                    let (chunk_prompt_token_ids, mm_placeholders, mm_hashes) =
+                        take_prompt_metadata_for_chunk(&mut prompt_token_ids, &mut mm_info);
+                    y.yield_ok(GenerateStreamResponse {
+                        request_id: request_id.clone(),
+                        output_mode: options.output_mode,
+                        choices: vec![GenerateResponseStreamChoice {
+                            index: 0,
+                            text: None,
+                            delta: Some(delta),
+                            logprobs: pending.logprobs.take(),
+                            finish_reason: None,
+                            stop_reason: None,
+                            token_ids: pending.token_ids.take(),
+                            routed_experts: None,
+                            sampling_mask: pending.sampling_mask.take(),
+                            weight_versions: None,
+                        }],
+                        usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
+                        prompt_token_ids: chunk_prompt_token_ids,
+                        mm_placeholders,
+                        mm_hashes,
+                        metrics: None,
+                    })
+                    .await;
+                }
+            }
+            Ok(ChatEvent::ToolCallEnd { .. } | ChatEvent::PromptTokenIdLogprobs(..)) => {}
+            Ok(ChatEvent::Done {
+                usage: final_usage,
+                spec_decode_metrics: metrics,
+                finish_reason,
+                weight_versions,
+                routed_experts,
+                ..
+            }) => {
+                if let FinishReason::Error(error) = &finish_reason {
+                    return Err(engine_error(error.as_deref()));
+                }
+                if enable_log_requests {
+                    info!(
+                        stream = true,
+                        prompt_tokens = final_usage.engine.prompt_token_count,
+                        output_tokens = final_usage.engine.output_token_count,
+                        finish_reason = finish_reason.as_str(),
+                        "derender generate finished"
+                    );
+                }
+                continuous_usage.set_final_counts(
+                    final_usage.engine.prompt_token_count,
+                    final_usage.engine.output_token_count,
+                );
+                continuous_usage.set_reasoning_tokens(final_usage.reasoning_tokens);
+                usage = Some(final_usage);
+                spec_decode_metrics = metrics.map(|m| SpeculativeDecodingMetrics::from(*m));
+
+                let mut delta = pending.delta.take_delta();
+                if !sent_role {
+                    delta.role = Some(AssistantRole);
+                }
+                let include_metadata = !hide_all_metadata
+                    && !suppress_current_update_metadata
+                    && !inside_hidden_reasoning;
+                let (logprobs, token_ids, sampling_mask) = if include_metadata {
+                    (
+                        pending.logprobs.take(),
+                        Some(pending.token_ids.take().unwrap_or_default()),
+                        pending.sampling_mask.take(),
+                    )
+                } else {
+                    pending.logprobs = None;
+                    pending.token_ids = None;
+                    pending.sampling_mask = None;
+                    (None, None, None)
+                };
+                let stop_reason = finish_reason.as_stop_reason().cloned();
+                let finish_reason = chat_finish_reason_to_openai(
+                    &finish_reason,
+                    saw_tool_calls && !derender.is_named_tool_choice,
+                )?;
+                let (chunk_prompt_token_ids, mm_placeholders, mm_hashes) =
+                    take_prompt_metadata_for_chunk(&mut prompt_token_ids, &mut mm_info);
+
+                y.yield_ok(GenerateStreamResponse {
+                    request_id: request_id.clone(),
+                    output_mode: options.output_mode,
+                    choices: vec![GenerateResponseStreamChoice {
+                        index: 0,
+                        text: None,
+                        delta: Some(delta),
+                        logprobs,
+                        finish_reason: Some(finish_reason.to_string()),
+                        stop_reason,
+                        token_ids,
+                        routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
+                        sampling_mask,
+                        weight_versions,
+                    }],
+                    usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
+                    prompt_token_ids: chunk_prompt_token_ids,
+                    mm_placeholders,
+                    mm_hashes,
+                    metrics: None,
+                })
+                .await;
+                break;
+            }
+            Err(error) => {
+                error!(
+                    error = %error.as_report(),
+                    "derender generate stream failed"
+                );
+                return Err(chat_request_error("derender generate stream failed", error));
+            }
+        }
+    }
+
+    if include_usage && let Some(final_usage) = usage {
+        y.yield_ok(final_usage_stream_chunk(
+            request_id,
+            options.output_mode,
+            final_usage.engine,
+            enable_prompt_tokens_details,
+            count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
+            spec_decode_metrics,
+        ))
         .await;
     }
 
@@ -413,19 +810,19 @@ fn collect_generate(
         default_return_tokens_as_token_ids,
         ..
     }: ApiServerOptions,
-    ResponseOptions {
-        // Ignored: like Python, non-streaming responses always include usage.
+    options: ResponseOptions,
+    mm_info: Option<MmResponseInfo>,
+) -> Result<GenerateResponse, ApiError> {
+    let ResponseOptions {
         include_usage: _,
-        // Ignored: continuous usage is a streaming-only option.
         include_continuous_usage: _,
         include_logprobs,
         include_prompt_logprobs,
         prompt_logprob_start,
         return_token_ids,
         output_mode,
-    }: ResponseOptions,
-    mm_info: Option<MmResponseInfo>,
-) -> Result<GenerateResponse, ApiError> {
+        derender: _,
+    } = options;
     let (mm_placeholders, mm_hashes) = return_token_ids
         .then_some(mm_info)
         .flatten()
@@ -447,7 +844,7 @@ fn collect_generate(
                 .logprobs
                 .as_ref()
                 .or(collected.token_ids.is_empty().then_some(&no_positions)),
-            output_mode,
+            options,
             default_return_tokens_as_token_ids,
         )?)
     } else {
@@ -492,10 +889,11 @@ fn collect_generate(
         choices: vec![GenerateResponseChoice {
             index: 0,
             text: (output_mode == GenerateOutputMode::Text).then_some(collected.text),
+            message: None,
             logprobs,
             finish_reason: Some(finish_reason),
             stop_reason,
-            token_ids: collected.token_ids,
+            token_ids: Some(collected.token_ids),
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             sampling_mask: collected.sampling_mask.map(|mask| mask.rows),
             weight_versions: collected.weight_versions,
@@ -512,6 +910,154 @@ fn collect_generate(
         kv_transfer_params: collected.kv_transfer_params,
         ec_transfer_params: collected.ec_transfer_params,
         metrics: collected.spec_decode_metrics.map(|metrics| PerRequestMetrics {
+            speculative_decoding: SpeculativeDecodingMetrics::from(metrics),
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_derender(
+    collected: CollectedAssistantMessage,
+    request_id: String,
+    response_model: String,
+    created: u64,
+    ApiServerOptions {
+        enable_log_requests,
+        enable_prompt_tokens_details,
+        log_outputs,
+        default_return_tokens_as_token_ids,
+        ..
+    }: ApiServerOptions,
+    options: ResponseOptions,
+    derender: DerenderResponseOptions,
+    has_output_parser: bool,
+    count_reasoning_tokens: bool,
+    mm_info: Option<MmResponseInfo>,
+) -> Result<GenerateResponse, ApiError> {
+    let CollectedAssistantMessage {
+        message,
+        prompt_token_ids,
+        prompt_text: _,
+        prompt_logprobs,
+        prompt_token_id_logprobs,
+        logprobs,
+        token_ids,
+        sampling_mask,
+        usage,
+        timestamps: _,
+        spec_decode_metrics,
+        finish_reason,
+        kv_transfer_params,
+        ec_transfer_params,
+        weight_versions,
+        routed_experts,
+    } = collected;
+    if let FinishReason::Error(error) = &finish_reason {
+        return Err(engine_error(error.as_deref()));
+    }
+    let (mm_placeholders, mm_hashes) = options
+        .return_token_ids
+        .then_some(mm_info)
+        .flatten()
+        .map(|info| (info.mm_placeholders, info.mm_hashes))
+        .unzip();
+
+    let saw_tool_calls = message.tool_calls().next().is_some();
+    let reasoning = message.reasoning();
+    let include_output_metadata =
+        derender.include_reasoning || (!has_output_parser && reasoning.is_none());
+    let stop_reason = finish_reason.as_stop_reason().cloned();
+    let finish_reason = chat_finish_reason_to_openai(
+        &finish_reason,
+        saw_tool_calls && !derender.is_named_tool_choice,
+    )?
+    .to_string();
+
+    let logprobs = if options.include_logprobs && include_output_metadata {
+        let no_positions = DecodedLogprobs {
+            positions: Vec::new(),
+        };
+        Some(choice_logprobs(
+            logprobs.as_ref().or(token_ids.is_empty().then_some(&no_positions)),
+            options,
+            default_return_tokens_as_token_ids,
+        )?)
+    } else {
+        None
+    };
+    let prompt_logprobs = options.include_prompt_logprobs.then(|| {
+        raw_prompt_logprobs_to_maps(
+            prompt_logprobs
+                .as_ref()
+                .map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions),
+            options.prompt_logprob_start,
+        )
+    });
+
+    if enable_log_requests {
+        info!(
+            prompt_tokens = prompt_token_ids.len(),
+            output_tokens = token_ids.len(),
+            %finish_reason,
+            "derender generate finished"
+        );
+    }
+
+    let wire_message =
+        ChatCompletionMessage::from_assistant_message(&message, None, derender.include_reasoning);
+    if log_outputs.logs_complete() {
+        let output = chat_output_text(
+            wire_message.content.as_deref().unwrap_or_default(),
+            wire_message.tool_calls.iter().map(|call| {
+                (
+                    call.function.name.as_str(),
+                    call.function.arguments.as_deref().unwrap_or_default(),
+                )
+            }),
+        );
+        if !output.is_empty() {
+            log_outputs.log(
+                LoggedOutput::Response,
+                &output,
+                include_output_metadata.then_some(&token_ids[..]),
+                Some(&finish_reason),
+            );
+        }
+    }
+
+    Ok(GenerateResponse {
+        request_id,
+        model: response_model,
+        created,
+        usage: Usage::from_token_usage(
+            usage.engine,
+            enable_prompt_tokens_details,
+            count_reasoning_tokens.then_some(usage.reasoning_tokens),
+        ),
+        output_mode: options.output_mode,
+        choices: vec![GenerateResponseChoice {
+            index: 0,
+            text: None,
+            message: Some(wire_message),
+            logprobs,
+            finish_reason: Some(finish_reason),
+            stop_reason,
+            token_ids: include_output_metadata.then_some(token_ids),
+            routed_experts: routed_experts.as_ref().map(npy_base64).transpose()?,
+            sampling_mask: include_output_metadata
+                .then_some(sampling_mask)
+                .flatten()
+                .map(|mask| mask.rows),
+            weight_versions,
+        }],
+        prompt_logprobs,
+        prompt_token_id_logprobs: prompt_token_id_logprobs.as_ref().map(npy_base64).transpose()?,
+        prompt_token_ids: options.return_token_ids.then(|| prompt_token_ids.to_vec()),
+        mm_placeholders,
+        mm_hashes,
+        kv_transfer_params,
+        ec_transfer_params,
+        metrics: spec_decode_metrics.map(|metrics| PerRequestMetrics {
             speculative_decoding: SpeculativeDecodingMetrics::from(metrics),
         }),
     })
@@ -553,21 +1099,33 @@ fn extract_mm_response_info(features: Option<&[MmFeatureSpec]>) -> Option<MmResp
 }
 
 /// The choice's output logprobs at its response level: decoded token strings at
-/// the `text` level, token IDs at the `tokens` level.
+/// the `text` and `derender` levels, token IDs at the `tokens` level.
 fn choice_logprobs(
     logprobs: Option<&DecodedLogprobs>,
-    output_mode: GenerateOutputMode,
-    return_tokens_as_token_ids: bool,
+    options: ResponseOptions,
+    default_return_tokens_as_token_ids: bool,
 ) -> Result<GenerateChoiceLogProbs, ApiError> {
     let logprobs = logprobs.ok_or_else(|| {
         server_error!("raw generate response requested logprobs but generation returned none")
     })?;
-    Ok(match output_mode {
+    Ok(match options.output_mode {
         GenerateOutputMode::Tokens => {
             GenerateChoiceLogProbs::Tokens(raw_logprobs_to_generate(logprobs)?)
         }
-        GenerateOutputMode::Text => {
-            GenerateChoiceLogProbs::Text(text_logprobs(logprobs, return_tokens_as_token_ids)?)
+        GenerateOutputMode::Text => GenerateChoiceLogProbs::Text(text_logprobs(
+            logprobs,
+            default_return_tokens_as_token_ids,
+        )?),
+        GenerateOutputMode::Derender => {
+            let derender = options.derender.unwrap_or_default();
+            let return_tokens_as_token_ids = derender
+                .return_tokens_as_token_ids
+                .unwrap_or(default_return_tokens_as_token_ids);
+            GenerateChoiceLogProbs::Text(decoded_logprobs_to_openai_chat(
+                logprobs,
+                derender.top_logprobs,
+                return_tokens_as_token_ids,
+            )?)
         }
     })
 }
@@ -1534,5 +2092,160 @@ mod tests {
         assert_eq!(usage["completion_tokens"], 1);
         assert_eq!(usage["total_tokens"], 5);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3);
+    }
+
+    #[test]
+    fn collect_derender_preserves_sampling_mask_and_prompt_token_id_logprobs() {
+        use serde_json::json;
+        use vllm_chat::{AssistantContentBlock, AssistantMessage};
+        use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
+        use vllm_engine_core_client::protocol::tensor::WireNdArray;
+
+        let message = AssistantMessage {
+            content: vec![
+                AssistantContentBlock::Reasoning {
+                    text: "think".to_string(),
+                },
+                AssistantContentBlock::Text {
+                    text: "ok".to_string(),
+                },
+            ],
+        };
+
+        let base = |include_reasoning: bool| {
+            collect_derender(
+                CollectedAssistantMessage {
+                    message: message.clone(),
+                    prompt_token_ids: vec![10, 20].into(),
+                    prompt_text: None,
+                    prompt_logprobs: None,
+                    prompt_token_id_logprobs: Some(
+                        WireNdArray::from_f32(vec![1], vec![-0.25]).unwrap(),
+                    ),
+                    logprobs: None,
+                    token_ids: vec![30, 40],
+                    sampling_mask: Some(SamplingMask {
+                        rows: vec![vec![3], vec![7]],
+                    }),
+                    usage: ChatTokenUsage {
+                        engine: TokenUsage {
+                            prompt_token_count: 2,
+                            output_token_count: 2,
+                            prompt_cache_usage: PromptCacheUsage::default(),
+                        },
+                        reasoning_tokens: 1,
+                    },
+                    timestamps: Default::default(),
+                    spec_decode_metrics: None,
+                    finish_reason: FinishReason::stop_eos(),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                },
+                "derender-mask".to_string(),
+                "model".to_string(),
+                0,
+                ApiServerOptions::default(),
+                ResponseOptions {
+                    output_mode: GenerateOutputMode::Derender,
+                    ..Default::default()
+                },
+                DerenderResponseOptions {
+                    include_reasoning,
+                    ..Default::default()
+                },
+                true,
+                true,
+                None,
+            )
+            .expect("collect derender")
+        };
+
+        let visible = serde_json::to_value(base(true)).unwrap();
+        assert_eq!(visible["choices"][0]["sampling_mask"], json!([[3], [7]]));
+        assert_eq!(visible["choices"][0]["token_ids"], json!([30, 40]));
+        assert!(visible["prompt_token_id_logprobs"].is_string());
+        assert_eq!(
+            visible["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
+
+        let hidden = serde_json::to_value(base(false)).unwrap();
+        assert!(hidden["choices"][0]["message"]["reasoning"].is_null());
+        assert!(hidden["choices"][0]["sampling_mask"].is_null());
+        assert!(hidden["choices"][0]["token_ids"].is_null());
+        assert_eq!(
+            hidden["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn derender_chunk_stream_abort_emits_role_and_finish_reason() {
+        use futures::stream;
+        use serde_json::json;
+        use vllm_chat::AssistantMessage;
+
+        let chat_stream = Box::pin(stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![11, 22].into(),
+                prompt_cache_usage: PromptCacheUsage::default(),
+                prompt_logprobs: None,
+            }),
+            Ok(ChatEvent::Done {
+                message: AssistantMessage::default(),
+                usage: ChatTokenUsage {
+                    engine: TokenUsage {
+                        prompt_token_count: 2,
+                        output_token_count: 0,
+                        prompt_cache_usage: PromptCacheUsage::default(),
+                    },
+                    reasoning_tokens: 0,
+                },
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::Abort,
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]));
+
+        let chunks: Vec<_> = derender_chunk_stream(
+            chat_stream,
+            "derender-abort".to_string(),
+            ApiServerOptions::default(),
+            ResponseOptions {
+                output_mode: GenerateOutputMode::Derender,
+                return_token_ids: true,
+                include_usage: true,
+                ..Default::default()
+            },
+            DerenderResponseOptions {
+                include_reasoning: true,
+                ..Default::default()
+            },
+            false,
+            false,
+            None,
+        )
+        .try_collect()
+        .await
+        .expect("chunks");
+
+        assert_eq!(chunks.len(), 2);
+        let first = serde_json::to_value(&chunks[0]).unwrap();
+        assert_eq!(first["output_mode"], "derender");
+        assert_eq!(first["prompt_token_ids"], json!([11, 22]));
+        assert_eq!(first["choices"][0]["delta"], json!({"role": "assistant"}));
+        assert_eq!(first["choices"][0]["finish_reason"], "abort");
+        assert_eq!(first["choices"][0]["token_ids"], json!([]));
+        let usage = serde_json::to_value(&chunks[1]).unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["prompt_tokens"], 2);
+        assert_eq!(usage["usage"]["completion_tokens"], 0);
     }
 }

@@ -272,6 +272,12 @@ pub(crate) async fn structured_chat_event_stream(
                 })
                 .await;
             }
+            AssistantEvent::PromptTokenIdLogprobs(logprobs) => {
+                y.yield_ok(ChatEvent::PromptTokenIdLogprobs(logprobs)).await;
+            }
+            AssistantEvent::SamplingMask(mask) => {
+                y.yield_ok(ChatEvent::SamplingMask(mask)).await;
+            }
             AssistantEvent::TextDelta {
                 kind,
                 delta,

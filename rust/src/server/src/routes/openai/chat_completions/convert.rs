@@ -461,7 +461,7 @@ fn convert_message_tools(tools: Option<Vec<Tool>>) -> Result<Option<Vec<ChatTool
     Ok((!tools.is_empty()).then_some(tools))
 }
 
-fn convert_tool_choice(tool_choice: &ToolChoice) -> Result<ChatToolChoice, ApiError> {
+pub(crate) fn convert_tool_choice(tool_choice: &ToolChoice) -> Result<ChatToolChoice, ApiError> {
     match tool_choice {
         ToolChoice::Value(ToolChoiceValue::Auto) => Ok(ChatToolChoice::Auto),
         ToolChoice::Value(ToolChoiceValue::None) => Ok(ChatToolChoice::None),

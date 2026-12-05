@@ -251,7 +251,7 @@ pub(crate) async fn unified_event_stream(
                 prompt_token_ids,
                 prompt_cache_usage,
                 prompt_logprobs,
-                ..
+                prompt_token_id_logprobs,
             } => {
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
@@ -259,6 +259,12 @@ pub(crate) async fn unified_event_stream(
                     prompt_logprobs,
                 })
                 .await;
+                if let Some(prompt_token_id_logprobs) = prompt_token_id_logprobs {
+                    y.yield_ok(AssistantEvent::PromptTokenIdLogprobs(Box::new(
+                        prompt_token_id_logprobs,
+                    )))
+                    .await;
+                }
             }
             DecodedTextEvent::TextDelta {
                 decoded,
@@ -267,13 +273,16 @@ pub(crate) async fn unified_event_stream(
                         timestamp,
                         token_ids,
                         logprobs,
-                        ..
+                        sampling_mask,
                     },
                 finished,
             } => {
                 for next in state.process_delta(decoded)? {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
+                }
+                if let Some(sampling_mask) = sampling_mask {
+                    y.yield_ok(AssistantEvent::SamplingMask(sampling_mask)).await;
                 }
                 if logprobs.is_some() || !token_ids.is_empty() {
                     y.yield_ok(AssistantEvent::LogprobsDelta {

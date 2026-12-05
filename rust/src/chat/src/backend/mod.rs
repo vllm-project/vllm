@@ -55,6 +55,12 @@ pub trait ChatBackend: Send + Sync {
     fn reasoning_parser_name(&self) -> Option<&str> {
         None
     }
+
+    /// Whether this backend configures any output parser (tool call or
+    /// reasoning).
+    fn has_output_parser(&self) -> bool {
+        self.tool_call_parser_name().is_some() || self.reasoning_parser_name().is_some()
+    }
 }
 
 /// Shared trait-object form of [`ChatBackend`].

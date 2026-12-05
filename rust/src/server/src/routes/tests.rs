@@ -17042,3 +17042,623 @@ async fn request_validation_reports_canonical_param_across_routes() {
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
 }
+
+async fn test_scale_out_app_with_backend(
+    backend: Arc<dyn ChatTextBackend>,
+    output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+) -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) =
+        test_models_with_engine_outputs_and_backend(b"engine-openai", output_specs, backend).await;
+    (
+        build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        ),
+        engine_task,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_derender_returns_assistant_message_and_stream_deltas() {
+    // Non-streaming without parser or parse_context: plain decoded text becomes content.
+    let (mut app, engine_task) = test_app_with_stream_output_specs(vec![
+        (bytes_to_token_ids(b"hi"), None),
+        (bytes_to_token_ids(b"!"), Some(EngineCoreFinishReason::Stop)),
+    ])
+    .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "request_id": "derender-batch",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {"max_tokens": 4}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["request_id"], "generate-tokens-derender-batch");
+    assert_eq!(json["output_mode"], "derender");
+    assert_eq!(json["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(json["choices"][0]["message"]["content"], "hi");
+    assert!(json["choices"][0].get("text").is_none());
+    assert_eq!(json["choices"][0]["token_ids"], json!([b'h', b'i', b'!']));
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    assert!(json["usage"]["completion_tokens_details"].is_null());
+
+    // Streaming without parser: role appears on first emitted choice chunk only.
+    let (mut app, engine_task) = test_app_with_stream_output_specs(vec![
+        (bytes_to_token_ids(b"hi"), None),
+        (
+            bytes_to_token_ids(b" there"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ])
+    .await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/inference/v1/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen/Qwen1.5-0.5B-Chat",
+                        "request_id": "derender-stream",
+                        "token_ids": [11, 22],
+                        "output_mode": "derender",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "return_token_ids": true,
+                        "sampling_params": {"max_tokens": 8}
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_data_payloads(&text);
+    assert_eq!(*payloads.last().unwrap(), "[DONE]");
+
+    let chunks: Vec<serde_json::Value> = payloads[..payloads.len() - 1]
+        .iter()
+        .map(|raw| serde_json::from_str(raw).expect("chunk json"))
+        .collect();
+    assert!(chunks.len() >= 3, "{text}");
+    assert_eq!(chunks[0]["output_mode"], "derender");
+    assert_eq!(chunks[0]["prompt_token_ids"], json!([11, 22]));
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "hi");
+    assert!(chunks[0]["choices"][0].get("text").is_none());
+    assert!(chunks[1]["choices"][0]["delta"].get("role").is_none());
+    assert!(chunks[1].get("prompt_token_ids").is_none());
+
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(content, "hi there");
+    let finished = &chunks[chunks.len() - 2];
+    assert_eq!(finished["choices"][0]["finish_reason"], "length");
+    let usage = &chunks[chunks.len() - 1];
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(usage["usage"]["prompt_tokens"], 2);
+    assert_eq!(usage["usage"]["completion_tokens"], 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_derender_parses_reasoning_and_tool_calls_batch_and_stream() {
+    let weather_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}}
+            }
+        }
+    });
+
+    // 1. Batch with tool_choice="auto": parses reasoning + tool_calls, finish_reason="tool_calls".
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        weather_tool_call_output_specs(),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {
+                "tools": [weather_tool],
+                "tool_choice": "auto",
+            },
+            "sampling_params": {"max_tokens": 64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(json["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(json["choices"][0]["message"]["reasoning"], "Need tool.");
+    assert!(json["choices"][0]["message"]["content"].is_null());
+    assert_eq!(
+        json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    assert_eq!(
+        json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        "{\"city\":\"Paris\"}"
+    );
+    assert!(json["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() > 0);
+
+    // 2. Batch with named tool_choice: finish_reason stays "stop".
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        weather_tool_call_output_specs(),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {
+                "tools": [weather_tool],
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            },
+            "sampling_params": {"max_tokens": 64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+
+    // 3. Batch with omitted tool_choice defaults to "none": no tool_calls returned.
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        weather_tool_call_output_specs(),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {
+                "tools": [weather_tool],
+            },
+            "sampling_params": {"max_tokens": 64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    assert!(json["choices"][0]["message"].get("tool_calls").is_none());
+
+    // 4. Streaming reasoning + tool_calls + continuous usage + reasoning_tokens.
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        weather_tool_call_output_specs(),
+    )
+    .await;
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/inference/v1/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen/Qwen1.5-0.5B-Chat",
+                        "token_ids": [11, 22],
+                        "output_mode": "derender",
+                        "stream": true,
+                        "stream_options": {
+                            "include_usage": true,
+                            "continuous_usage_stats": true
+                        },
+                        "parse_context": {
+                            "tools": [weather_tool],
+                            "tool_choice": "auto",
+                        },
+                        "sampling_params": {"max_tokens": 64}
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_data_payloads(&text);
+    assert_eq!(*payloads.last().unwrap(), "[DONE]");
+
+    let chunks: Vec<serde_json::Value> = payloads[..payloads.len() - 1]
+        .iter()
+        .map(|raw| serde_json::from_str(raw).expect("chunk json"))
+        .collect();
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    for chunk in &chunks[1..] {
+        if let Some(choice) = chunk["choices"].get(0) {
+            assert!(choice["delta"].get("role").is_none(), "{chunk}");
+        }
+    }
+    let reasoning: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["reasoning"].as_str())
+        .collect();
+    assert_eq!(reasoning, "Need tool.");
+    let tool_names: Vec<&str> = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|tc| tc["function"]["name"].as_str())
+        .collect();
+    assert_eq!(tool_names, vec!["get_weather"]);
+    let tool_args: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|tc| tc["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(tool_args, "{\"city\":\"Paris\"}");
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "tool_calls");
+    let usage_chunk = &chunks[chunks.len() - 1];
+    assert!(
+        usage_chunk["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_derender_include_reasoning_false_suppresses_metadata_and_keeps_reasoning_tokens()
+{
+    let specs = vec![
+        (token_ids("<think>think</think>"), None),
+        (
+            bytes_to_token_ids(b"answer"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ];
+
+    // Non-streaming: suppresses reasoning, token_ids, and logprobs while keeping reasoning_tokens.
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        specs.clone(),
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {"include_reasoning": false},
+            "sampling_params": {"logprobs": 1, "max_tokens": 16}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["choices"][0]["message"]["content"], "answer");
+    assert!(json["choices"][0]["message"]["reasoning"].is_null());
+    assert!(json["choices"][0]["token_ids"].is_null());
+    assert!(json["choices"][0]["logprobs"].is_null());
+    assert!(json["choices"][0]["sampling_mask"].is_null());
+    assert_eq!(
+        json["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+
+    // Streaming: drops hidden reasoning deltas, sets token_ids=null and logprobs omitted/null.
+    let (mut app, engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        specs,
+    )
+    .await;
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/inference/v1/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "Qwen/Qwen1.5-0.5B-Chat",
+                        "token_ids": [11, 22],
+                        "output_mode": "derender",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "parse_context": {"include_reasoning": false},
+                        "sampling_params": {"logprobs": 1, "max_tokens": 16}
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_data_payloads(&text);
+    let chunks: Vec<serde_json::Value> = payloads[..payloads.len() - 1]
+        .iter()
+        .map(|raw| serde_json::from_str(raw).expect("chunk json"))
+        .collect();
+    for chunk in &chunks {
+        if let Some(choice) = chunk["choices"].get(0) {
+            assert!(choice["delta"].get("reasoning").is_none(), "{chunk}");
+            assert!(choice["token_ids"].is_null(), "{chunk}");
+            assert!(choice.get("logprobs").is_none(), "{chunk}");
+        }
+    }
+    let content: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(content, "answer");
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    let usage = &chunks[chunks.len() - 1];
+    assert_eq!(
+        usage["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_derender_validation_rejects_missing_tokenizer_detokenize_and_parse_context() {
+    // 1. Missing parse_context on parser-configured backend -> 400 before engine.
+    let (mut app, _engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        default_stream_output_specs(),
+    )
+    .await;
+    let (status, error) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["param"], "parse_context");
+
+    // 2. Unknown fields in parse_context rejected in derender, accepted in tokens.
+    let (status, error) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {"extra_unknown_key": 1},
+            "sampling_params": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["param"], "parse_context");
+
+    let (status, ok_json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "tokens",
+            "parse_context": {"extra_unknown_key": 1},
+            "sampling_params": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_json}");
+
+    // 3. detokenize=false rejected in derender.
+    let (status, error) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {},
+            "sampling_params": {"detokenize": false}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(
+        error["error"]["message"],
+        "output_mode='derender' requires sampling_params.detokenize to be true"
+    );
+
+    // 4. Missing tokenizer (--skip-tokenizer-init) rejected before submission.
+    let (mut no_tok_app, _engine_task) = test_scale_out_app_with_backend(
+        Arc::new(FakeChatBackend::without_tokenizer()),
+        default_stream_output_specs(),
+    )
+    .await;
+    let (status, error) = post_json(
+        &mut no_tok_app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(
+        error["error"]["message"],
+        "output_mode='derender' requires a tokenizer, but this server does not load one \
+         (--skip-tokenizer-init). Send the request to a server that loads a tokenizer, \
+         or use output_mode='tokens'."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_derender_logprobs_n_choices_and_stop_strings() {
+    // 1. Logprobs top_logprobs=1 cut + return_tokens_as_token_ids override + stop string cut.
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-derender-logprobs".to_vec(),
+        |dealer, push| {
+            boxed_test_future(async move {
+                let add = recv_engine_message(dealer).await;
+                let request = decode_add_request(&add);
+                let token_ids = bytes_to_token_ids(b"hi!x");
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output_with_logprobs(
+                            &request.request_id,
+                            token_ids.clone(),
+                            Some(EngineCoreFinishReason::Length),
+                            None,
+                            Some(sample_logprobs_for_tokens(&token_ids)),
+                            None,
+                        )],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    ));
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address)
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        )),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let (status, json) = post_json(
+        &mut app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "parse_context": {"return_tokens_as_token_ids": true},
+            "sampling_params": {
+                "logprobs": 1,
+                "stop": ["!"],
+                "max_tokens": 8
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["choices"][0]["message"]["content"], "hi");
+    assert_eq!(json["choices"][0]["stop_reason"], "!");
+    assert_eq!(json["choices"][0]["token_ids"], json!([b'h', b'i', b'!']));
+    let logprob_pos0 = &json["choices"][0]["logprobs"]["content"][0];
+    assert_eq!(logprob_pos0["token"], format!("token_id:{}", b'h'));
+    assert_eq!(logprob_pos0["top_logprobs"].as_array().unwrap().len(), 1);
+    assert!(logprob_pos0["bytes"].is_array());
+
+    // 2. Parallel sampling n=2 merges choices and sums completion tokens.
+    let (mut parallel_app, engine_task, requests_rx) = test_app_with_parallel_samples(vec![
+        vec![(
+            bytes_to_token_ids(b"one"),
+            Some(EngineCoreFinishReason::Length),
+        )],
+        vec![(
+            bytes_to_token_ids(b"two!"),
+            Some(EngineCoreFinishReason::Stop),
+        )],
+    ])
+    .await;
+    let (status, json) = post_json(
+        &mut parallel_app,
+        "/inference/v1/generate",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "token_ids": [11, 22],
+            "output_mode": "derender",
+            "sampling_params": {"n": 2, "max_tokens": 8}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    assert_eq!(requests_rx.await.unwrap().len(), 2);
+    assert_eq!(json["choices"][0]["index"], 0);
+    assert_eq!(json["choices"][0]["message"]["content"], "one");
+    assert_eq!(json["choices"][1]["index"], 1);
+    assert_eq!(json["choices"][1]["message"]["content"], "two");
+    assert_eq!(json["usage"]["prompt_tokens"], 2);
+    assert_eq!(json["usage"]["completion_tokens"], 7);
+}

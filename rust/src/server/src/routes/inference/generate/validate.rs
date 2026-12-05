@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use itertools::Itertools as _;
 use vllm_llm::LlmInfo;
 
 use super::types::{GenerateOutputMode, GenerateRequest};
@@ -13,12 +14,25 @@ use crate::error::{ApiError, bail_invalid_request};
 /// IDs, `cache_salt`, prompt length/truncation) belong in `vllm-text`, not
 /// here.
 pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError> {
-    if request.output_mode == Some(GenerateOutputMode::Text)
+    let output_mode = request.output_mode.unwrap_or_default();
+    if output_mode != GenerateOutputMode::Tokens
         && request.sampling_params.detokenize == Some(false)
     {
+        let mode = output_mode.as_str();
         bail_invalid_request!(
             param = "output_mode",
-            "output_mode='text' requires sampling_params.detokenize to be true"
+            "output_mode='{mode}' requires sampling_params.detokenize to be true"
+        );
+    }
+
+    if output_mode == GenerateOutputMode::Derender
+        && let Some(parse_context) = &request.parse_context
+        && !parse_context.other.is_empty()
+    {
+        let unexpected = parse_context.other.keys().join(", ");
+        bail_invalid_request!(
+            param = "parse_context",
+            "Extra inputs are not permitted in parse_context: {unexpected}"
         );
     }
 
@@ -143,6 +157,9 @@ mod tests {
             (json!("text"), json!(null), true),
             (json!("text"), json!(true), true),
             (json!("text"), json!(false), false),
+            (json!("derender"), json!(null), true),
+            (json!("derender"), json!(true), true),
+            (json!("derender"), json!(false), false),
         ] {
             let request: GenerateRequest = serde_json::from_value(json!({
                 "token_ids": [11, 22],
@@ -222,5 +239,19 @@ mod tests {
         }))
         .expect("parse request");
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn validate_request_rejects_unknown_parse_context_fields_only_in_derender() {
+        for (output_mode, ok) in [("tokens", true), ("text", true), ("derender", false)] {
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "token_ids": [11, 22],
+                "sampling_params": {},
+                "output_mode": output_mode,
+                "parse_context": {"unknown_v2_field": 123}
+            }))
+            .expect("parse request");
+            assert_eq!(validate_request(&request).is_ok(), ok, "{output_mode}");
+        }
     }
 }

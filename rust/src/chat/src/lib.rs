@@ -545,6 +545,12 @@ impl ChatLlm {
         self.processor.backend.reasoning_parser_name()
     }
 
+    /// Whether this model configures an output parser (tool call or
+    /// reasoning).
+    pub fn has_output_parser(&self) -> bool {
+        self.processor.backend.has_output_parser()
+    }
+
     /// Render, tokenize, and submit one chat request.
     pub async fn chat(&self, request: ChatRequest) -> Result<ChatEventStream> {
         let mut streams = self.chat_n(request, NonZeroU32::MIN).await?;
@@ -586,6 +592,63 @@ impl ChatLlm {
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),
                 )
+            })
+            .collect()
+    }
+
+    /// Submit one already-tokenized [`TextRequest`] as `n` parallel samples
+    /// and parse each sample's decoded text stream into a [`ChatEventStream`]
+    /// using the given parsing context.
+    ///
+    /// Unlike [`Self::chat_n`], this performs no chat-template rendering, builds
+    /// no output grammar, and records no render metrics, matching
+    /// `/inference/v1/generate` with `output_mode="derender"`.
+    pub async fn derender_n(
+        &self,
+        mut text_request: TextRequest,
+        tool_context: ResolvedToolContext,
+        n: NonZeroU32,
+    ) -> Result<Vec<ChatEventStream>> {
+        let mut parsing_request = ChatRequest::for_output_parsing(
+            text_request.request_id.clone(),
+            text_request.sampling_params.clone(),
+            tool_context,
+            text_request.decode_options.clone(),
+        );
+        let mut output_processors = (0..n.get())
+            .map(|_| {
+                self.processor.backend.new_chat_output_processor(
+                    &mut parsing_request,
+                    NewChatOutputProcessorOptions {
+                        tool_strict_level: self.processor.tool_strict_level,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Propagate any parser-mandated `skip_special_tokens=false` override
+        // onto the text decode options before preparing the engine request.
+        text_request.decode_options.skip_special_tokens =
+            parsing_request.decode_options.skip_special_tokens;
+
+        let request_id = text_request.request_id.clone();
+        let prepared = self.text.request_processor().prepare(text_request)?;
+        for output_processor in &mut output_processors {
+            output_processor.initialize(&prepared.generate_request.prompt_token_ids)?;
+        }
+        let sampling = prepared.effective_sampling();
+        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+
+        output_processors
+            .into_iter()
+            .zip(decoded_streams)
+            .map(|(output_processor, decoded_stream)| {
+                let structured_stream =
+                    output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+                Ok(ChatEventStream::new(
+                    request_id.clone(),
+                    sampling,
+                    structured_stream,
+                ))
             })
             .collect()
     }

@@ -8,6 +8,7 @@ use futures::Stream;
 use trait_set::trait_set;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
@@ -35,6 +36,8 @@ pub(crate) enum AssistantEvent {
         prompt_cache_usage: PromptCacheUsage,
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
+    PromptTokenIdLogprobs(Box<WireNdArray>),
+    SamplingMask(SamplingMask),
     TextDelta {
         kind: AssistantBlockKind,
         delta: String,
@@ -47,10 +50,15 @@ pub(crate) enum AssistantEvent {
         token_ids: Vec<u32>,
     },
     /// The start of a new tool call, with its declared name and generated ID.
-    ToolCallStart { id: String, name: String },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
     /// A delta for the arguments of the currently open tool call. Must follow a
     /// `ToolCallStart`.
-    ToolCallArgumentsDelta { delta: String },
+    ToolCallArgumentsDelta {
+        delta: String,
+    },
     Done {
         usage: ChatTokenUsage,
         timestamps: RequestTimestamps,

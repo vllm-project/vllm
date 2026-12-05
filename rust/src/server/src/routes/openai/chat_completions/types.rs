@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DefaultOnNull, SerializeDisplay};
-use vllm_chat::ChatDocument;
+use vllm_chat::{AssistantBlockKind, AssistantMessage, AssistantMessageExt as _, ChatDocument};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_llm::WeightVersionSpan;
@@ -19,9 +19,9 @@ use crate::routes::inference::generate::MmPayload;
 use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestMetrics};
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
-    ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
-    StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
+    ChatLogProbs, ChatMessage, ContentPart, FunctionCallDelta, FunctionCallResponse,
+    PromptLogprobs, ReasoningEffort, StreamOptions, StreamResponseEnvelope, StringOrArray, Tool,
+    ToolCall, ToolCallDelta, ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -412,7 +412,7 @@ pub(super) struct ChatCompletionChoice {
 /// A literal type for the "assistant" role, since the API only allows that
 /// specific value in responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SerializeDisplay)]
-pub(super) struct AssistantRole;
+pub(crate) struct AssistantRole;
 
 impl fmt::Display for AssistantRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -422,7 +422,7 @@ impl fmt::Display for AssistantRole {
 
 /// Mirrors the Python vLLM response `ChatMessage` class.
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct ChatCompletionMessage {
+pub(crate) struct ChatCompletionMessage {
     pub role: AssistantRole,
     pub content: Option<String>,
     // OpenAI fields the Rust frontend never produces; always `None`.
@@ -436,6 +436,44 @@ pub(super) struct ChatCompletionMessage {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     pub reasoning: Option<String>,
+}
+
+impl ChatCompletionMessage {
+    /// Convert an assembled [`AssistantMessage`] into the OpenAI wire
+    /// message, optionally overriding or omitting `content` and hiding
+    /// `reasoning` when `include_reasoning` is false.
+    pub(crate) fn from_assistant_message(
+        message: &AssistantMessage,
+        content_override: Option<String>,
+        include_reasoning: bool,
+    ) -> Self {
+        let reasoning = include_reasoning.then(|| message.reasoning()).flatten();
+        let tool_calls = message
+            .tool_calls()
+            .map(|call| ToolCall {
+                id: call.id.clone(),
+                tool_type: "function".to_string(),
+                function: FunctionCallResponse {
+                    name: call.name.clone(),
+                    arguments: Some(call.arguments.clone()),
+                },
+            })
+            .collect();
+        let content = content_override.or_else(|| {
+            let text = message.text();
+            (!text.is_empty()).then_some(text)
+        });
+        Self {
+            role: AssistantRole,
+            content,
+            refusal: None,
+            annotations: None,
+            audio: None,
+            function_call: None,
+            tool_calls,
+            reasoning,
+        }
+    }
 }
 
 /// Mirrors the Python vLLM `ChatCompletionStreamResponse` class.
@@ -500,11 +538,70 @@ pub(super) struct ChatCompletionStreamChoice {
 /// Mirrors the Python vLLM `DeltaMessage` class.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize)]
-pub(super) struct ChatMessageDelta {
+pub(crate) struct ChatMessageDelta {
     pub role: Option<AssistantRole>,
     pub content: Option<String>,
     pub tool_calls: Option<Vec<ToolCallDelta>>,
     pub reasoning: Option<String>,
+}
+
+impl ChatMessageDelta {
+    /// Append one assistant text or reasoning block delta into this delta.
+    pub(crate) fn push_block_delta(&mut self, kind: AssistantBlockKind, delta: String) {
+        let slot = match kind {
+            AssistantBlockKind::Text => &mut self.content,
+            AssistantBlockKind::Reasoning => &mut self.reasoning,
+            AssistantBlockKind::ToolCall => {
+                unreachable!("tool calls must flow through dedicated tool-call chunks")
+            }
+        };
+        match slot {
+            Some(existing) => existing.push_str(&delta),
+            None => *slot = Some(delta),
+        }
+    }
+
+    /// Append one OpenAI tool-call start entry into this delta.
+    pub(crate) fn push_tool_call_start(&mut self, index: u32, id: String, name: String) {
+        self.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
+            index,
+            id: Some(id),
+            tool_type: Some("function".to_string()),
+            function: Some(FunctionCallDelta {
+                name: Some(name),
+                arguments: None,
+            }),
+        });
+    }
+
+    /// Append one incremental tool-call argument fragment into this delta.
+    pub(crate) fn push_tool_call_arguments(&mut self, index: u32, delta: String) {
+        self.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
+            index,
+            id: None,
+            tool_type: None,
+            function: Some(FunctionCallDelta {
+                name: None,
+                arguments: Some(delta),
+            }),
+        });
+    }
+
+    /// Whether no semantic fields (`content`, `reasoning`, `tool_calls`) have
+    /// been populated on this delta.
+    pub(crate) fn is_empty_payload(&self) -> bool {
+        self.content.is_none() && self.reasoning.is_none() && self.tool_calls.is_none()
+    }
+
+    /// Take the buffered delta fields, leaving `self` empty.
+    pub(crate) fn take_delta(&mut self) -> Self {
+        Self {
+            role: self.role.take(),
+            content: self.content.take(),
+            tool_calls: self.tool_calls.take(),
+            reasoning: self.reasoning.take(),
+        }
+    }
 }
 
 #[cfg(test)]
