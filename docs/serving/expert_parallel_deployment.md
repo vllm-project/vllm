@@ -175,11 +175,13 @@ Behavior:
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
 - Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
-### Optional FlashInfer GenPhase workspace
+### Optional FlashInfer MegaMoE workspace on Rubin
 
-With `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel`, set `VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY` to a positive number of rows per rank to enable a second workspace on SM107. This uses the public weight-sharing API introduced in FlashInfer 0.7.6. Use the same value on every worker. The value must be at most 1024 and smaller than the backend's full workspace capacity. The default of 0 leaves the full inference workspace as the only owner.
+With `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel`, set `VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY` to a positive number of rows per rank. Use the same value on every worker. The value must be at most 1024 and smaller than the full workspace capacity. This requires FlashInfer's per-workspace variant overrides.
 
-This option uses DP token counts to select the workspace. Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and microbatching disabled. Both owners share packed weights and are warmed at startup. vLLM selects the GenPhase owner when the largest executed row count across EP ranks fits, including CUDA graph padding. Larger batches and calls without DP token counts use the full inference owner. A captured graph keeps the workspace selected during capture for every replay. Keeping both workspaces resident adds memory use.
+Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and microbatching disabled. Both workspaces share packed weights. vLLM uses the smaller workspace when it fits the largest padded row count across EP ranks. Larger batches and calls without DP counts use the full workspace. Each CUDA graph replays with the workspace selected at capture.
+
+By default, the small workspace uses GenPhase and the full workspace uses the inference variant. Set `VLLM_FLASHINFER_MOE_EP_AUTOTUNE=1` to ask FlashInfer to select the variant and tactics at startup. vLLM uses the largest configured capture size that maps to each workspace, or the workspace capacity if no capture size maps to it. FlashInfer reuses matching cached selections and tunes misses before capture. Disabling FlashInfer autotuning in vLLM overrides this setting.
 
 ## Multi-Node Deployment
 

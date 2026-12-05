@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
@@ -458,13 +458,6 @@ class FlashInferMoeEp:
             if sm107 and spec.kernel == "cutedsl"
             else 0
         )
-        if genphase_capacity and not callable(
-            getattr(api.MoEEpMegaLayer, "get_transformed_weights", None)
-        ):
-            raise RuntimeError(
-                "VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY requires the public "
-                "get_transformed_weights API from FlashInfer 0.7.6 or newer."
-            )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
@@ -574,15 +567,17 @@ class FlashInferMoeEp:
                 for capacity in _SM90_WORKSPACE_CAPACITIES
                 if capacity < moe.max_num_tokens
             ]
-        self._genphase_layer: Any | None = None
-        self._genphase_capacity = 0
+        self._small_capacity = genphase_capacity
         self._ep_world_size = ep_group.world_size
+        self._full_workspace: Any | None = None
+        self._device = weights.w13.device
+        self._hidden_size = moe.hidden_dim
+        self._max_num_tokens = moe.max_num_tokens
+        self._num_experts = moe.num_experts
+        self._top_k = moe.experts_per_token
+        self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
+        self._sm90_format = sm90_format
         if genphase_capacity:
-            if megakernel.kernel_name not in (
-                "sm107_nvfp4_nvfp4_bf16_cutedsl",
-                "sm107_mxfp8_mxfp4_bf16_cutedsl",
-            ):
-                raise ValueError("Prepared GenPhase requires a native FP4 config")
             if (
                 not 0 < genphase_capacity < moe.max_num_tokens
                 or genphase_capacity > 1024
@@ -602,42 +597,99 @@ class FlashInferMoeEp:
                 or parallel.data_parallel_size != ep_group.world_size
             ):
                 raise ValueError(
-                    "GenPhase workspaces require fixed TP1/PP1/PCP1 with DP=EP, "
-                    "sequence parallelism and microbatching disabled"
+                    "Rubin capacity workspaces require fixed TP1/PP1/PCP1 with "
+                    "DP=EP, sequence parallelism and microbatching disabled"
                 )
-            # Each workspace inherits its owner's kernel variant.
-            genphase: dict[str, Any] = dict(
-                kernel_variant="genphase",
-                knobs=None,
-                cluster_shape_mn=(4, 1),
-                fallback_cluster_shape_mn=None,
-                fc2_use_bulk=True,
-                in_kernel_fc2_reduce=False,
-            )
-            self._genphase_layer = api.MoEEpMegaLayer(
-                bootstrap,
-                replace(fleet_params, max_tokens_per_rank=genphase_capacity),
-                None,
-                replace(
-                    backend,
-                    megakernel=replace(megakernel, **genphase),
-                    preprocess_weights=False,
-                    transformed_weights=self._mega_layer.get_transformed_weights(),
-                ),
-            )
-            self._genphase_capacity = genphase_capacity
-        self._device = weights.w13.device
-        self._hidden_size = moe.hidden_dim
-        self._max_num_tokens = moe.max_num_tokens
-        self._num_experts = moe.num_experts
-        self._top_k = moe.experts_per_token
-        self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
+            self._prepare_capacity_workspaces()
         # SM107 uses FlashInfer's owned output, which reduces only the live rows.
         self._return_workspace_view = (
             moe.routing_method is RoutingMethodType.DeepseekV4 and not sm107
         )
-        self._sm90_format = sm90_format
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+
+    @torch.inference_mode()
+    def _prepare_capacity_workspaces(self) -> None:
+        layer = self._mega_layer
+        assert layer is not None
+        profiles: list[dict[str, Any]] = [
+            dict(
+                max_tokens_per_rank=self._small_capacity,
+                kernel_variant="genphase",
+                knobs={
+                    "cluster_shape_mn": (4, 1),
+                    "fallback_cluster_shape_mn": None,
+                    "fc2_use_bulk": True,
+                },
+            ),
+            dict(max_tokens_per_rank=self._max_num_tokens),
+        ]
+        config = get_current_vllm_config()
+        if (
+            envs.VLLM_FLASHINFER_MOE_EP_AUTOTUNE
+            and config.kernel_config.enable_flashinfer_autotune is not False
+        ):
+            from flashinfer import autotune_v2
+
+            from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+                resolve_flashinfer_autotune_v2_root,
+            )
+
+            capture_sizes = config.compilation_config.cudagraph_capture_sizes or ()
+            rank = get_ep_group().rank_in_group
+            with autotune_v2(
+                mode="tune",
+                cache_scope="context",
+                cache_root=resolve_flashinfer_autotune_v2_root(),
+                skip_ops=set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ()) or None,
+            ):
+                previous_capacity = 0
+                for profile in profiles:
+                    capacity = profile["max_tokens_per_rank"]
+                    rows = max(
+                        (n for n in capture_sizes if previous_capacity < n <= capacity),
+                        default=capacity,
+                    )
+                    previous_capacity = capacity
+                    winner = layer.tune_workspace(
+                        self._tuning_batch(rows, rank), capacity
+                    )
+                    if winner is not None:
+                        profile.update(
+                            kernel_variant=winner.kernel_variant, knobs=winner.knobs
+                        )
+        small = layer.create_workspace(**profiles[0])
+        try:
+            self._full_workspace = layer.create_workspace(**profiles[1])
+        except Exception:
+            small.destroy()
+            raise
+        self._workspaces = [(self._small_capacity, small)]
+
+    def _tuning_batch(self, rows: int, rank: int) -> Any:
+        hidden_states = torch.randn(
+            (rows, self._hidden_size),
+            dtype=torch.bfloat16,
+            device=self._device,
+            generator=torch.Generator(device=self._device).manual_seed(rank),
+        )
+        slots = rows * self._top_k
+        topk_ids = (
+            torch.arange(
+                rank * slots,
+                (rank + 1) * slots,
+                dtype=self.topk_indices_dtype,
+                device=self._device,
+            )
+            .remainder_(self._num_experts)
+            .view(rows, self._top_k)
+        )
+        topk_weights = torch.full(
+            (rows, self._top_k),
+            1.0 / self._top_k,
+            dtype=torch.float32,
+            device=self._device,
+        )
+        return self._tensors(hidden_states, topk_ids, topk_weights)
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -688,55 +740,37 @@ class FlashInferMoeEp:
         tensors = self._tensors(
             hidden_states, topk_ids.to(self.topk_indices_dtype), topk_weights
         )
-        layer = (
-            self._mega_layer
-            if self._genphase_layer is None
-            else self._layer(hidden_states.shape[0])
-        )
-        return layer.forward(
+        return self._mega_layer.forward(
             tensors,
-            workspace=self._workspace() if layer is self._mega_layer else None,
+            workspace=self._workspace(hidden_states.shape[0]),
             return_workspace_view=self._return_workspace_view
-            and getattr(layer, "supports_output_view", False),
+            and getattr(self._mega_layer, "supports_output_view", False),
         )
 
-    def _layer(self, local_rows: int) -> Any:
-        if self._genphase_layer is None or not is_forward_context_available():
-            return self._mega_layer
+    def _workspace(self, local_rows: int) -> Any | None:
+        if not self._workspaces or not is_forward_context_available():
+            return self._full_workspace
         metadata = get_forward_context().dp_metadata
         if metadata is None:
-            return self._mega_layer
-        counts = metadata.local_sizes
-        if counts is None:
-            if metadata.num_tokens_across_dp_cpu.device.type != "cpu":
-                raise ValueError("GenPhase selection requires CPU DP counts")
-            counts = metadata.num_tokens_across_dp_cpu.tolist()
-        if len(counts) != self._ep_world_size:
-            return self._mega_layer
-        # These counts already include the runner's execution padding.
-        rows = max(counts)
-        if local_rows > rows or rows > self._max_num_tokens:
-            raise ValueError("DP execution rows do not fit the MoE workspace")
-        if rows <= self._genphase_capacity:
-            return self._genphase_layer
-        return self._mega_layer
-
-    def _workspace(self) -> Any | None:
-        """The smallest workspace that fits the batch on every EP rank.
-
-        All ranks must use the same buffer, so without the DP-wide token
-        counts this falls back to the default workspace.
-        """
-        if not self._workspaces or not is_forward_context_available():
-            return None
-        dp_metadata = get_forward_context().dp_metadata
-        if dp_metadata is None:
-            return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
+            return self._full_workspace
+        if self._full_workspace is None:
+            rows = int(metadata.num_tokens_across_dp_cpu.max())
+        else:
+            counts = metadata.local_sizes
+            if counts is None:
+                if metadata.num_tokens_across_dp_cpu.device.type != "cpu":
+                    raise ValueError("MoE workspace selection requires CPU DP counts")
+                counts = metadata.num_tokens_across_dp_cpu.tolist()
+            if len(counts) != self._ep_world_size:
+                return self._full_workspace
+            # These counts already include the runner's execution padding.
+            rows = max(counts)
+            if local_rows > rows or rows > self._max_num_tokens:
+                raise ValueError("DP execution rows do not fit the MoE workspace")
         for capacity, workspace in self._workspaces:
-            if num_tokens <= capacity:
+            if rows <= capacity:
                 return workspace
-        return None
+        return self._full_workspace
 
     @torch.inference_mode()
     def warmup(self) -> None:
@@ -762,11 +796,9 @@ class FlashInferMoeEp:
             device=self._device,
         )
         tensors = self._tensors(hidden_states, topk_ids, topk_weights)
-        self._mega_layer.warmup(tensors)
+        self._mega_layer.warmup(tensors, workspace=self._full_workspace)
         for _, workspace in self._workspaces:
             self._mega_layer.warmup(tensors, workspace=workspace)
-        if self._genphase_layer is not None:
-            self._genphase_layer.warmup(tensors)
 
     def kernel_weights(
         self,
@@ -805,13 +837,10 @@ class FlashInferMoeEp:
         mega_layer = self._mega_layer
         if mega_layer is None:
             return
-        genphase_layer = getattr(self, "_genphase_layer", None)
-        if genphase_layer is not None:
-            genphase_layer.destroy()
-            self._genphase_layer = None
         mega_layer.destroy()
         self._mega_layer = None
         self._workspaces = []
+        self._full_workspace = None
         self._epilogue = None
 
     def __del__(self) -> None:
