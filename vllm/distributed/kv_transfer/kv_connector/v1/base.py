@@ -99,6 +99,23 @@ class KVConnectorTransferResults:
     failed_recving: set[str] = field(default_factory=set)
 
 
+@dataclass(frozen=True, slots=True)
+class KVProvenance:
+    """Where the KV a connector loads for a request comes from, when it is not
+    the KV the model computes from the request's tokens (e.g. translated from
+    another model, or compressed).
+
+    The request's prefix-cache entries are keyed under `tag`, so only requests
+    with the same tag reuse them.
+    """
+
+    tag: str
+
+    def __post_init__(self):
+        if not isinstance(self.tag, str) or not self.tag:
+            raise ValueError(f"KVProvenance tag must be a non-empty str: {self.tag!r}")
+
+
 class SupportsHMA(ABC):
     """The class that indicates the corresponding connector supports hybrid memory
     allocator (HMA).
@@ -690,6 +707,24 @@ class KVConnectorBase_V1(ABC):
 
         """
         pass
+
+    def get_kv_provenance(self, request: "Request") -> KVProvenance | None:
+        """Provenance of the KV this connector may load for `request`, or None
+        if it is the KV the model computes from the request's tokens.
+
+        Called when the request is created, before `request.block_hashes`
+        exists (do not read it). It may run in the engine core's input thread
+        while the scheduler runs: it must not change state that this
+        connector's scheduler-side methods use without synchronization, and
+        the KV the connector later loads for the request must match the
+        provenance returned here. The request may still be rejected, or be a
+        later chunk of a streaming-input session (which keeps the provenance
+        of its first chunk), so `on_new_request` and `request_finished` may
+        never run for it: keep no per-request state here. Connectors that key
+        their own store on the request's tokens and `cache_salt` must also key
+        it on `request.kv_provenance`.
+        """
+        return None
 
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.

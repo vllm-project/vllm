@@ -323,7 +323,7 @@ class LLMEngine:
             # Make a new RequestState and queue.
             self.output_processor.add_request(request, prompt_text, None, 0)
             # Add the request to EngineCore.
-            self.engine_core.add_request(request)
+            self._add_to_engine_core(request, req_id)
             return req_id
 
         # Fan out child requests (for n>1).
@@ -339,9 +339,18 @@ class LLMEngine:
                 child_request, prompt_text, parent_req, idx
             )
             # Add the request to EngineCore.
-            self.engine_core.add_request(child_request)
+            self._add_to_engine_core(child_request, req_id)
 
         return req_id
+
+    def _add_to_engine_core(self, request: EngineCoreRequest, req_id: str) -> None:
+        try:
+            self.engine_core.add_request(request)
+        except Exception:
+            # An in-process engine core can reject the request while adding it
+            # (e.g. an invalid KV provenance): drop the state added for it.
+            self.abort_request([req_id], internal=True)
+            raise
 
     def step(self) -> list[RequestOutput | PoolingRequestOutput]:
         if self.should_execute_dummy_batch:
