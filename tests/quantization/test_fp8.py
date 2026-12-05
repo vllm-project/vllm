@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 DEVICE_TYPE = current_platform.device_type
 
@@ -978,6 +979,88 @@ def test_fp8_reloading(
         weight_loader(param, torch.zeros(shape))  # cannot use empty
 
     method.process_weights_after_loading(layer)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU block-FP8 linear.")
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_xpu_block_fp8_linear_activation_scale_fmt(
+    default_vllm_config, batch_invariant, monkeypatch
+):
+    """XPU block-FP8 linears (Triton under VLLM_BATCH_INVARIANT) quantize
+    activations with power-of-two scales only for `scale_fmt: "ue8m0"`."""
+    from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+        TritonFp8BlockScaledMMKernel,
+    )
+    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+        XPUFp8BlockScaledMMKernel,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    # The W8A8 kernel, also on XPUs whose default is weight-only FP8.
+    default_vllm_config.kernel_config.linear_backend = "xpu"
+    default_vllm_config.model_config = ModelConfig()
+    # Block-FP8 models enable it through has_blocked_weights().
+    default_vllm_config.compilation_config.custom_ops.append("+quant_fp8")
+    kernel_cls = (
+        TritonFp8BlockScaledMMKernel if batch_invariant else XPUFp8BlockScaledMMKernel
+    )
+    torch.manual_seed(0)
+    m, n, k = 8, 256, 256
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    weight = torch.randn(n, k, device=DEVICE_TYPE).to(fp8_dtype)
+    weight_scale = torch.rand(n // 128, k // 128, device=DEVICE_TYPE) / 64
+    w_dq = weight.float() * weight_scale.repeat_interleave(128, 0).repeat_interleave(
+        128, 1
+    )
+
+    def expected_scale(ue8m0: bool) -> torch.Tensor:
+        scale = x.float().view(m, k // 128, 128).abs().amax(dim=-1) / fp8_max
+        return torch.exp2(torch.ceil(torch.log2(scale))) if ue8m0 else scale
+
+    for scale_fmt in (None, "ue8m0"):
+        quant_config = Fp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "scale_fmt": scale_fmt,
+            }
+        )
+        layer = torch.nn.Module()
+        # As the model loader does, so that the linear outputs bf16.
+        with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE_TYPE):
+            method = Fp8LinearMethod(quant_config)
+            method.create_weights(
+                layer=layer,
+                input_size_per_partition=k,
+                output_partition_sizes=[n],
+                input_size=k,
+                output_size=n,
+                params_dtype=torch.bfloat16,
+                weight_loader=default_weight_loader,
+            )
+        quant_fp8 = method.fp8_linear.quant_fp8
+        assert type(method.fp8_linear) is kernel_cls
+        assert quant_fp8._forward_method == quant_fp8.forward_xpu
+        layer.weight.data.copy_(weight)
+        layer.weight_scale_inv.data.copy_(weight_scale)
+        method.process_weights_after_loading(layer)
+
+        out = method.apply(layer, x)
+
+        # Same quantization as apply(); fp8 rounding itself is covered by
+        # tests/kernels/quantization/test_fp8_quant_group.py.
+        q, scale = quant_fp8(x)
+        expected = expected_scale(ue8m0=scale_fmt == "ue8m0")
+        torch.testing.assert_close(scale, expected, atol=0, rtol=0)
+        x_dq = q.float().view(m, k // 128, 128) * expected.unsqueeze(-1)
+        ref = (x_dq.view(m, k) @ w_dq.T).to(torch.bfloat16)
+        # atol ~ 2 bf16 ulps of the output.
+        torch.testing.assert_close(out, ref, atol=1e-3, rtol=1.6e-2)
 
 
 def test_kv_cache_scale_sync_to_host_copies():
