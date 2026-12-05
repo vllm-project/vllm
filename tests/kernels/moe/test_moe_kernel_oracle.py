@@ -20,8 +20,13 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import (
+    QuantizationConfigArgs,
+    QuantSpec,
+    layer_target_spec_scope,
+)
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.experts import ocp_mx_emulation_moe
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -34,6 +39,9 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
+)
+from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+    OCP_MXQuantizationEmulationTritonExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
@@ -900,6 +908,133 @@ def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
             Mxfp4MoeBackend.MARLIN,
             MarlinExperts,
         )
+
+
+@pytest.mark.parametrize(
+    ("act_key", "override", "strict", "enabled", "expected", "warn_bf16"),
+    [
+        (
+            kFp8StaticTensorSym,
+            None,
+            False,
+            {"MARLIN", "EMULATION"},
+            Mxfp4MoeBackend.MARLIN,
+            True,
+        ),
+        (
+            kMxfp4Dynamic,
+            None,
+            True,
+            {"MARLIN", "HUMMING", "EMULATION"},
+            Mxfp4MoeBackend.EMULATION,
+            False,
+        ),
+        (
+            kMxfp4Dynamic,
+            "fp8_per_token",
+            True,
+            {"MARLIN", "HUMMING", "EMULATION"},
+            Mxfp4MoeBackend.HUMMING,
+            False,
+        ),
+    ],
+    ids=["bf16-before-emulation", "strict-skips-bf16", "strict-humming-override"],
+)
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_emulation_follows_bf16_fallbacks_unless_strict(
+    monkeypatch,
+    caplog,
+    disable_log_dedup,
+    act_key,
+    override,
+    strict,
+    enabled,
+    expected,
+    warn_bf16,
+):
+    """Hardware W4A16 backends outrank EMULATION unless VLLM_STRICT_QUANT_SCHEME=1,
+    while explicit user activation overrides still try HUMMING before EMULATION."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    monkeypatch.setattr(ocp_mx_emulation_moe, "has_quark", lambda: True)
+    kernels = {
+        Mxfp4MoeBackend.HUMMING: HummingGroupedExperts,
+        Mxfp4MoeBackend.MARLIN: MarlinExperts,
+        Mxfp4MoeBackend.EMULATION: OCP_MXQuantizationEmulationTritonExperts,
+    }
+    # Skip only humming_gemm_type() so the test runs without the humming pkg.
+    monkeypatch.setattr(
+        HummingGroupedExperts,
+        "is_supported_config",
+        staticmethod(mk.FusedMoEExpertsModular.is_supported_config),
+    )
+    for k_cls in kernels.values():
+        monkeypatch.setattr(
+            k_cls, "_supports_current_device", staticmethod(lambda: True)
+        )
+    monkeypatch.setattr(
+        mxfp4_oracle,
+        "backend_to_kernel_cls",
+        lambda b: [kernels[b]] if b.name in enabled else [],
+    )
+
+    spec = None if override is None else QuantSpec(activation=override)
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    caplog.clear()
+    with layer_target_spec_scope(spec):
+        selected = mxfp4_oracle.select_mxfp4_moe_backend(config, activation_key=act_key)
+    assert selected == (expected, kernels[expected])
+    assert ("with BF16 activations." in caplog.text) is warn_bf16
+
+
+@pytest.mark.parametrize(
+    ("backend", "gpt_oss"),
+    [
+        (Mxfp4MoeBackend.EMULATION, False),
+        (Mxfp4MoeBackend.EMULATION, True),
+        (Mxfp4MoeBackend.XPU, False),
+    ],
+    ids=["standard-emulation", "gpt-oss-emulation", "xpu-untouched"],
+)
+def test_convert_weight_mxfp4_emulation_reduces_input_scales(
+    caplog, disable_log_dedup, backend, gpt_oss
+):
+    """EMULATION reduces 1-D per-expert input scales to 0-D float32 max scalars
+    on both standard and gpt-oss paths while leaving XPU's 1-D scales untouched."""
+    layer = torch.nn.Module()
+    scales = {
+        "w13_input_scale": torch.tensor([0.25, 0.75, 0.5], dtype=torch.float16),
+        "w2_input_scale": torch.tensor([0.125, 0.5, 0.25], dtype=torch.float16),
+    }
+    if not gpt_oss:
+        for name, t in scales.items():
+            layer.register_parameter(name, torch.nn.Parameter(t, requires_grad=False))
+
+    w13 = torch.zeros(3, 8, 16, dtype=torch.uint8)
+    w2 = torch.zeros(3, 16, 4, dtype=torch.uint8)
+    w13_scale = torch.ones(3, 8, 1, dtype=torch.uint8)
+    w2_scale = torch.ones(3, 16, 1, dtype=torch.uint8)
+    caplog.clear()
+    if gpt_oss:
+        mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+            backend, layer, w13, w2, w13_scale, w2_scale, **scales
+        )
+    else:
+        mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format(
+            backend, layer, w13, w2, w13_scale, w2_scale
+        )
+
+    if backend is Mxfp4MoeBackend.EMULATION:
+        for name, expected in (("w13_input_scale", 0.75), ("w2_input_scale", 0.5)):
+            scale = getattr(layer, name)
+            assert scale.ndim == 0
+            assert scale.dtype == torch.float32
+            assert scale.item() == pytest.approx(expected)
+        assert "not equal for OCP MX MoE" in caplog.text
+    else:
+        assert layer.w13_input_scale.shape == (3,)
+        assert layer.w2_input_scale.shape == (3,)
+        assert "not equal for OCP MX MoE" not in caplog.text
 
 
 def test_rdna3_int4_int8_experts_check_the_activation_key():
