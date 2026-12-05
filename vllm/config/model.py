@@ -1218,13 +1218,14 @@ class ModelConfig:
         cls += "MultiModal" if self.hf_config is not self.hf_text_config else ""
         cls += "MoE" if self.is_moe else ""
         # Check if the architecture we're wrapping has defaults
+        suffix = None
         runner = None
         task = None
         # architectures is empty for with_hf_config() submodel views.
         if self.architectures and (
             defaults := try_match_architecture_defaults(self.architectures[0])
         ):
-            _, (runner, task) = defaults
+            suffix, (runner, task) = defaults
         # User specified value take precedence
         if self.runner != "auto":
             runner = self.runner
@@ -1232,7 +1233,9 @@ class ModelConfig:
         # an architecture that defaults to pooling. Otherwise, we return the LM class
         # and use adapters.
         if runner == "pooling" and task in {"embed", "classify"}:
-            if task == "embed":
+            if suffix == "ForRetrieval":
+                cls += "ForRetrieval"
+            elif task == "embed":
                 cls += "EmbeddingModel"
             elif task == "classify":
                 cls += "ForSequenceClassification"
@@ -2615,6 +2618,7 @@ _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
     ("LMHeadModel", ("generate", "none")),
     ("ForTextEncoding", ("pooling", "embed")),
     ("EmbeddingModel", ("pooling", "embed")),
+    ("ForRetrieval", ("pooling", "embed")),
     ("ForSequenceClassification", ("pooling", "classify")),
     ("ForTokenClassification", ("pooling", "classify")),
     ("ForAudioClassification", ("pooling", "classify")),

@@ -863,6 +863,8 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
         "transformers",
         "TransformersMultiModalForTranscription",
     ),
+    # Late interaction retrieval models
+    "ColQwen2ForRetrieval": ("transformers", "TransformersMultiModalForRetrieval"),
 }
 
 _TRANSFORMERS_BACKEND_MODELS = {
@@ -904,6 +906,11 @@ _TRANSFORMERS_BACKEND_MODELS = {
     "TransformersMultiModalForSequenceClassification": (
         "transformers",
         "TransformersMultiModalForSequenceClassification",
+    ),
+    # Late interaction retrieval models
+    "TransformersMultiModalForRetrieval": (
+        "transformers",
+        "TransformersMultiModalForRetrieval",
     ),
 }
 

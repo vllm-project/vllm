@@ -697,6 +697,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     ),
     "ColUltraVBertForRetrieval": _HfExamplesInfo("vllm/ColUltraVBERT"),
     "ColPaliForRetrieval": _HfExamplesInfo("vidore/colpali-v1.3-hf"),
+    "ColQwen2ForRetrieval": _HfExamplesInfo("vidore/colqwen2-v1.0-hf"),
     "ModernVBertModel": _HfExamplesInfo("ModernVBERT/colmodernvbert-merged"),
     "UltraVBertModel": _HfExamplesInfo("vllm/ColUltraVBERT"),
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),
@@ -1973,6 +1974,7 @@ _TRANSFORMERS_BACKEND_MODELS = {
     "TransformersMultiModalForSequenceClassification": _HfExamplesInfo(
         "google/gemma-3-4b-it"
     ),
+    "TransformersMultiModalForRetrieval": _HfExamplesInfo("vidore/colqwen2-v1.0-hf"),
 }
 
 _EXAMPLE_MODELS = {

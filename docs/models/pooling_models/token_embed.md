@@ -72,6 +72,12 @@ Models of any architecture can be converted into embedding models using `--conve
 <sup>C</sup> Automatically converted into an embedding model via `--convert embed`. ([details](./README.md#model-conversion))  
 \* Feature support is the same as that of the original model.
 
+Some models are supported only via the [Transformers modeling backend](../supported_models.md#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour.
+
+| Architecture | Models | Inputs | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
+| ------------ | ------ | ----- | ----------------- | ------------------------------ | ------------------------------------------ |
+| `ColQwen2ForRetrieval` | ColQwen2 (Qwen2-VL, Qwen2.5-VL) | T / I | `vidore/colqwen2-v1.0-hf`, `Sahil-Kabir/colqwen2.5-v0.2-hf` | ✅︎ | ✅︎ |
+
 If your model is not in the above list, we will try to automatically convert the model using [as_embedding_model][vllm.model_executor.models.adapters.as_embedding_model].
 
 ### Special models
