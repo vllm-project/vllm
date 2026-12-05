@@ -23,8 +23,11 @@ from vllm.model_executor.kernels.linear import (
     Fp8BlockScaledMMLinearKernel,
     FP8ScaledMMLinearLayerConfig,
     HummingFP8ScaledMMLinearKernel,
+    HummingLinearKernel,
     Int8ScaledMMLinearKernel,
     Int8ScaledMMLinearLayerConfig,
+    MarlinLinearKernel,
+    MPLinearLayerConfig,
     ScaledMMLinearKernel,
     TritonInt8ScaledMMLinearKernel,
     XPUFp8BlockScaledMMKernel,
@@ -32,6 +35,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A8FP8LinearKernel,
     XPUW8A16FP8LinearKernel,
     _get_linear_backend,
+    _prefer_humming_for_int4_g128,
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
@@ -44,6 +48,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.scalar_type import scalar_types
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
@@ -802,3 +807,48 @@ def test_xpu_fp8_fallback_to_w8a8(platform_mock, xpu_platform_mock, monkeypatch,
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+@pytest.mark.parametrize("capability", [80, 89])
+@pytest.mark.parametrize(
+    "weight_type,group_size,zero_points,act_type,expected",
+    [
+        (scalar_types.uint4b8, 128, False, torch.bfloat16, True),
+        (scalar_types.uint4b8, 128, False, torch.float16, True),
+        (scalar_types.uint4, 128, True, torch.float16, True),
+        (scalar_types.uint4b8, 32, False, torch.bfloat16, False),
+        (scalar_types.uint4b8, -1, False, torch.bfloat16, False),
+        (scalar_types.uint8b128, 128, False, torch.bfloat16, False),
+    ],
+)
+def test_humming_priority_int4_g128(
+    weight_type, group_size, zero_points, act_type, expected, capability
+):
+    """On SM80 and SM89, Humming moves directly ahead of Marlin only for int4
+    group-128 weights. No other kernel moves, other devices (SM86 and SM87
+    included) are unchanged, and a single forced backend is kept."""
+    kernels = _POSSIBLE_KERNELS[PlatformEnum.CUDA]
+    original = list(kernels)
+    config = MPLinearLayerConfig(
+        full_weight_shape=(4096, 4096),
+        partition_weight_shape=(4096, 4096),
+        weight_type=weight_type,
+        act_type=act_type,
+        group_size=group_size,
+        zero_points=zero_points,
+    )
+
+    for other in (75, 86, 87, 90, 100, 120):
+        assert _prefer_humming_for_int4_g128(kernels, config, other) == original
+    for forced in ([MarlinLinearKernel], [HummingLinearKernel]):
+        assert _prefer_humming_for_int4_g128(forced, config, capability) == forced
+
+    reordered = _prefer_humming_for_int4_g128(kernels, config, capability)
+    assert kernels == original
+    names = [k.__name__ for k in reordered]
+    humming = names.index("HummingLinearKernel")
+    assert (humming == names.index("MarlinLinearKernel") - 1) == expected
+    if not expected:
+        assert reordered == original
+    del names[humming]
+    assert names == [k.__name__ for k in original if k is not HummingLinearKernel]
