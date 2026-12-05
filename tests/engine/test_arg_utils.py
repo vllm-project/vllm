@@ -14,6 +14,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
+    LoggingConfig,
     ModelConfig,
     config,
 )
@@ -491,6 +492,14 @@ def test_mode_parser(args, expected):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     parsed_args = parser.parse_args(args)
     assert parsed_args.compilation_config.mode == expected
+
+
+def test_logging_config_dict():
+    """`EngineArgs(logging_config={...})` builds a `LoggingConfig`, like the
+    other config dicts, instead of failing later when logging is configured."""
+    args = EngineArgs(model="test", logging_config={"log_level": "DEBUG"})
+    assert args.logging_config == LoggingConfig(log_level="DEBUG")
+    assert args.create_logging_config().log_level == "DEBUG"
 
 
 def test_compilation_config():
