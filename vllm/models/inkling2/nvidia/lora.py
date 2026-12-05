@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LoRA for Inkling2.
 
-Adapters use the checkpoint's names (`model.llm.layers.N...`):
+Adapters use the checkpoint's names (`model.llm.layers.N...`) or, for
+attention, Transformers' (`model.language_model.layers.N.self_attn...`):
 
 - attention `wq_du` / `wr_du` / `gate_attn` / `attn_sink_proj` /
   `wk_dv` / `wv_dv`, packed into `qkvr` (vLLM's variable-slice merged
@@ -51,10 +52,18 @@ PACKED_MODULES_MAPPING = {
 # Adapter name -> module name (``Inkling2ForConditionalGeneration.hf_to_vllm_mapper``).
 # The expert projections become ``mlp_w13`` / ``mlp_w2``, siblings of ``mlp``
 # that vLLM packs into it like q/k/v into qkv.
-LORA_NAME_PREFIXES = {"model.llm.": "model."}
+# PEFT adapters trained on Transformers' model use its renamed attention modules.
+LORA_NAME_PREFIXES = {"model.llm.": "model.", "model.language_model.": "model."}
 LORA_NAME_SUBSTRINGS = {
     ".mlp.experts.w13_weight.": ".mlp_w13.",
     ".mlp.experts.w2_weight.": ".mlp_w2.",
+    ".self_attn.q_proj.linear.": ".attn.wq_du.",
+    ".self_attn.k_proj.linear.": ".attn.wk_dv.",
+    ".self_attn.v_proj.linear.": ".attn.wv_dv.",
+    ".self_attn.relative_position_bias.linear.": ".attn.wr_du.",
+    ".self_attn.o_proj.linear.": ".attn.wo_ud.",
+    ".self_attn.o_proj.gate_proj.": ".attn.gate_attn.",
+    ".self_attn.sink_proj.": ".attn.attn_sink_proj.",
 }
 
 
