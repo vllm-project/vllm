@@ -1735,6 +1735,11 @@ setup(
     extras_require={
         # AMD Zen CPU optimizations via zentorch
         "zen": ["zentorch==2.14.0.3"],
+        # Native waiting-queue radix tree for --scheduling-policy peek-lpm.
+        # Linux x86_64 wheels only.
+        "peek": [
+            "peek-kv>=0.2.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'"
+        ],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],

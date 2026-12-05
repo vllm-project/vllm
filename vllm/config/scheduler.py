@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "peek-lpm"]
 
 
 @config
@@ -203,7 +203,14 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+    - "peek-lpm" means longest-prefix-match: waiting requests are reordered so
+      those with the deepest cached prefix are admitted first (ties by arrival),
+      ranking the whole queue each step from a radix tree of the waiting queue
+      (PEEK, Xie et al. 2026). The depth spans every tier -- the GPU prefix plus
+      any KV-connector / CPU-offload hit. Needs prefix caching and the optional
+      ``peek-kv`` package (``pip install vllm[peek]``); without either it runs
+      as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
