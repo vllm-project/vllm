@@ -796,8 +796,8 @@ def test_handoff_handler_is_absent_without_handoffs(request_runner):
     assert list(runner.connector_scheduler._store_handlers) == [StoreTrigger.ON_COMPUTE]
 
 
-@pytest.mark.parametrize("cow_reuse", [False, True])
-def test_aligned_boundary_store_flushes_before_block_reuse(cow_reuse):
+@pytest.mark.parametrize("reuse_kind", ["block_table", "cow", "prefill_checkpoint"])
+def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     scheduler = _make_partial_tail_scheduler()
     _make_partial_tail_request(scheduler)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -815,8 +815,10 @@ def test_aligned_boundary_store_flushes_before_block_reuse(cow_reuse):
     [job_id] = meta.store_jobs
 
     output = SchedulerOutput.make_empty()
-    if cow_reuse:
+    if reuse_kind == "cow":
         output.kv_cache_block_copies = [KVCacheBlockCopy(98, 99)]
+    elif reuse_kind == "prefill_checkpoint":
+        output.mamba_prefill_checkpoints = {1: {"req": (16, 99)}}
     else:
         output.scheduled_cached_reqs.req_ids = ["req"]
         output.scheduled_cached_reqs.new_block_ids = [([], [99])]
@@ -5311,7 +5313,7 @@ def test_async_load_fences_block_writes(
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
     if layout == "gdn-mtp":
         config.cache_config.prefix_match_unit = 4
-        config.cache_config.prefix_cache_retention_interval = 4
+        config.cache_config.prefix_cache_retention_interval = None
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
         other_group = make_kv_cache_group(
@@ -5345,7 +5347,7 @@ def test_async_load_fences_block_writes(
     )
     if layout == "gdn-mtp":
         cache.cache_hit_alignment_tokens = 4
-        cache.prefix_cache_retention_interval = 4
+        cache.prefix_cache_retention_interval = None
     assert cache.needs_kv_cache_zeroing == (layout != "swa")
     scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
     request.addfinalizer(scheduler.shutdown)
@@ -7879,7 +7881,7 @@ def _make_lookahead_hybrid_engine(lookahead=1):
     )
     config.scheduler_config.async_scheduling = False
     config.cache_config.prefix_match_unit = 4
-    config.cache_config.prefix_cache_retention_interval = 16
+    config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.enable_prefix_caching = True
     set_mtp_config(config, lookahead)
     caches = make_kv_cache_config(
@@ -7889,7 +7891,7 @@ def _make_lookahead_hybrid_engine(lookahead=1):
         num_blocks=32,
     )
     caches.cache_hit_alignment_tokens = 4
-    caches.prefix_cache_retention_interval = 16
+    caches.prefix_cache_retention_interval = None
     group = caches.kv_cache_groups[1]
     group.manager_config = group.manager_config.replace_params(
         num_speculative_blocks=1, num_prefill_checkpoint_blocks=1

@@ -37,9 +37,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.mamba.checkpoint import (
-    compute_mamba_prefill_checkpoints,
-)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -4935,25 +4932,21 @@ def test_lookahead_checkpoint_has_available_hash(
         assert manager.allocate_slots(request, expected_boundary) is not None
         request.num_computed_tokens = expected_boundary
         manager.new_step_starts()
-    assert manager.allocate_slots(request, len(tokens) - request.num_computed_tokens)
+    new_blocks = manager.allocate_slots(
+        request, len(tokens) - request.num_computed_tokens
+    )
+    assert new_blocks is not None
     checkpoint_hash = request.block_hashes[expected_boundary // 64 - 1]
     blocks = manager.block_pool.get_cached_block(checkpoint_hash, [1])
     assert blocks is not None
     assert blocks[0].block_hash_num_tokens == expected_boundary
     if checkpoint_blocks:
-        offsets, cols = compute_mamba_prefill_checkpoints(
-            [prompt_len],
-            [prompt_len],
-            hash_block_size=64,
-            mamba_block_size=512,
-            checkpoint_alignment=64,
-            cache_hit_alignment_tokens=64,
-            num_hash_lookahead_tokens=lookahead,
-        )
-        assert offsets == [expected_boundary]
-        assert (
-            blocks[0].block_id == manager.get_block_ids(request.request_id)[1][cols[0]]
-        )
+        ckpts, retained = manager.take_mamba_prefill_checkpoints()
+        assert ckpts == {
+            1: {request.request_id: (expected_boundary, blocks[0].block_id)}
+        }
+        assert blocks[0].block_id not in manager.get_block_ids(request.request_id)[1]
+        manager.block_pool.free_blocks(retained)
 
     request.num_computed_tokens = len(tokens)
     manager.free(request)
@@ -5546,7 +5539,7 @@ def test_zero_retention_is_ignored_for_full_attention():
 
 def test_positive_retention_rejects_full_attention():
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
-    with pytest.raises(ValueError, match="no sliding-window or Mamba"):
+    with pytest.raises(ValueError, match="no sliding-window"):
         make_kv_cache_manager(
             kv_cache_config,
             max_model_len=8192,
@@ -5554,6 +5547,41 @@ def test_positive_retention_rejects_full_attention():
             hash_block_size=16,
             retention_interval=16,
         )
+
+
+@pytest.mark.parametrize(
+    "group_types",
+    [
+        ["mamba"],
+        ["full", "mamba"],
+        ["full", "sliding_window", "mamba"],
+    ],
+    ids=["pure-mamba", "full-mamba", "full-swa-mamba"],
+)
+@pytest.mark.parametrize("retention_interval", [None, 0, 16, 64, -16])
+def test_mamba_retention_interval_only_allows_zero_or_none(
+    group_types, retention_interval
+):
+    """Mamba and hybrid Mamba models only allow 0 or None retention_interval."""
+    kv_cache_config = _make_hybrid_kv_cache_config(16, 100, group_types)
+    if retention_interval in (0, None):
+        manager = make_kv_cache_manager(
+            kv_cache_config,
+            max_model_len=8192,
+            enable_caching=True,
+            hash_block_size=16,
+            retention_interval=retention_interval,
+        )
+        assert manager.coordinator.retention_interval == retention_interval
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            make_kv_cache_manager(
+                kv_cache_config,
+                max_model_len=8192,
+                enable_caching=True,
+                hash_block_size=16,
+                retention_interval=retention_interval,
+            )
 
 
 def test_hybrid_local_kv_retention_interval_survives_recycling():
@@ -6569,13 +6597,12 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
 
     # Dense retention (None) -> no mask, every block cached.
     assert retained(None) is None
-    # interval == block_size -> every block is a boundary -> stays dense.
-    assert retained(block_size) is None
-    # interval 64 = 4 blocks: segment tails at i%4==3 -> {3,7,11,15}; latest
-    # replay boundary 240//16 - 1 = 14. Sparse subset of the 16 blocks.
-    assert retained(64) == {3, 7, 11, 14, 15}
     # interval 0 -> only the latest replay boundary (block 14).
     assert retained(0) == {14}
+    # Any non-zero interval is rejected for Mamba.
+    for invalid in (block_size, 64, -block_size):
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            retained(invalid)
 
 
 def test_mamba_reachable_block_mask_pins_shared_prefix():
@@ -6613,8 +6640,6 @@ def test_mamba_reachable_block_mask_pins_shared_prefix():
     assert retained(0, 96) == {5, 14}
     # A non-aligned boundary floors to the enclosing aligned boundary.
     assert retained(0, 100) == {5, 14}
-    # Coexists with segment tails (interval 64 -> {3,7,11,15} + replay 14).
-    assert retained(64, 96) == {3, 5, 7, 11, 14, 15}
     # Dense retention ignores the hint (nothing to sparsify).
     assert retained(None, 96) is None
     # Out-of-range boundary is a no-op (only replay 14 remains).
@@ -6912,9 +6937,10 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
-    """A resumed prefill over [0, 95) runs in one pass and exports its checkpoint
-    at 80 into the Mamba block ending at 64. That block must not be cached on
-    free as the decode state at 64, also after later steps were scheduled."""
+    """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under
+    retention_interval=0, neither the skipped block-0 end (64) nor the
+    transient resumed position (80) may be cached; only the reusable prompt
+    replay checkpoint (48) is exported into a detached block."""
     hash_block_size, mamba_block_size = 16, 64
     kv_cache_config = _make_hybrid_kv_cache_config(
         hash_block_size, 100, ["full", "mamba"]
@@ -6963,10 +6989,13 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     manager.free(req)
 
     # The state at 64 was never computed and the one at 80 is transient, so
-    # nothing here is reusable for the Mamba group.
+    # neither is cached; only the reusable prompt replay checkpoint at 48 is
+    # exported into a detached block.
+    assert manager.block_pool.get_cached_block(req.block_hashes[3], [1]) is None
+    assert manager.block_pool.get_cached_block(req.block_hashes[4], [1]) is None
     probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
-    assert num_hit_tokens == 0
+    assert num_hit_tokens == 48
 
 
 @pytest.mark.skip_global_cleanup
@@ -7152,52 +7181,17 @@ def test_mamba_reachable_block_mask_ignores_dcp():
             alignment_tokens=64,
             block_size=spec.spec.block_size,
             manager_config=spec.manager_config,
-            retention_interval=64,  # sparse: one state per 64-token segment
+            retention_interval=0,
             reachable_boundaries=(255,),
             dcp_world_size=dcp_world_size,
         )
         return None if m is None else {i for i, v in enumerate(m) if v}
 
-    # block_size stays 16 regardless of DCP: per_segment = 64 // 16 = 4.
+    # block_size stays 16 regardless of DCP: boundary 192 -> block 11.
     mask_no_dcp = get_mask(dcp_world_size=1)
-    mask_with_dcp = get_mask(dcp_world_size=2)
-
-    assert mask_no_dcp is not None
-    assert mask_with_dcp is not None
-    assert mask_no_dcp == mask_with_dcp, "DCP must not change Mamba retention"
-
-
-def test_mamba_reachable_block_mask_large_dcp_stays_sparse():
-    """A large DCP world size must not scale the Mamba block size, so it can
-    never collapse sparse retention into dense caching."""
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-    spec = _mamba_layer(
-        block_size=8,
-        shapes=(1, 1),
-        dtypes=(torch.float32,),
-        enable_prefix_caching=True,
-    )
-
-    def get_mask(dcp_world_size):
-        return MambaManager.reachable_block_mask(
-            start_block=0,
-            end_block=16,
-            alignment_tokens=64,
-            block_size=spec.spec.block_size,
-            manager_config=spec.manager_config,
-            retention_interval=64,
-            reachable_boundaries=(255,),
-            dcp_world_size=dcp_world_size,
-        )
-
-    # block_size stays 8 regardless of DCP: per_segment = 64 // 8 = 8, sparse.
-    mask_no_dcp = get_mask(dcp_world_size=1)
-    mask_large_dcp = get_mask(dcp_world_size=16)
-
-    assert mask_no_dcp is not None, "Sparse retention expected"
-    assert mask_large_dcp is not None, "Large DCP must not force dense caching"
-    assert mask_no_dcp == mask_large_dcp, "DCP must not change Mamba retention"
+    assert mask_no_dcp == {11}
+    assert get_mask(dcp_world_size=2) == mask_no_dcp
+    assert get_mask(dcp_world_size=16) == mask_no_dcp
 
 
 def test_swa_shared_prefix_reuse_under_zero_retention():
