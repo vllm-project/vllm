@@ -3,7 +3,6 @@
 import asyncio
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from openai_harmony import ToolDescription, ToolNamespaceConfig
@@ -192,7 +191,7 @@ class MCPToolServer(ToolServer):
         if timeout_s > 0:
             sse_kwargs["timeout"] = timeout_s
             sse_kwargs["sse_read_timeout"] = timeout_s
-            session_kwargs["read_timeout_seconds"] = timedelta(seconds=timeout_s)
+            session_kwargs["read_timeout_seconds"] = timeout_s
         async with (
             sse_client(**sse_kwargs) as streams,
             ClientSession(*streams, **session_kwargs) as session,

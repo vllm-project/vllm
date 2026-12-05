@@ -2978,8 +2978,6 @@ async def _collect_async_gen(agen):
 
 @pytest.mark.asyncio
 async def test_mcp_new_session_passes_timeouts_and_bounds_initialize(monkeypatch):
-    from datetime import timedelta
-
     from vllm.entrypoints.mcp.tool_server import MCPToolServer
 
     _set_responses_budgets(monkeypatch, call_timeout_s=0.05)
@@ -3018,7 +3016,7 @@ async def test_mcp_new_session_passes_timeouts_and_bounds_initialize(monkeypatch
 
     assert captured["sse_kwargs"]["timeout"] == pytest.approx(0.05)
     assert captured["sse_kwargs"]["sse_read_timeout"] == pytest.approx(0.05)
-    assert captured["session_kwargs"]["read_timeout_seconds"] == timedelta(seconds=0.05)
+    assert captured["session_kwargs"]["read_timeout_seconds"] == pytest.approx(0.05)
 
 
 @pytest.mark.asyncio
