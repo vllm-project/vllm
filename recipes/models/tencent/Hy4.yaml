@@ -90,7 +90,7 @@ variants:
     supported_hardware: [h200, b200, b300, gb200, gb300]
     supported_features: [tool_calling, reasoning]
     tp: { h200: 8, b200: 8, b300: 8, gb200: 4, gb300: 4 }
-    docker_image: "vllm/vllm-openai:hy4@sha256:e5aafffeed9cc2a0a2fa0a4aee40819cb428e90a46747458043a9650551ecc1b"
+    docker_image: "vllm/vllm-openai:hy4"
     install:
       docker:
         note: "Pinned HY4 CUDA 13.0 image built from vLLM commit 80d0554."
