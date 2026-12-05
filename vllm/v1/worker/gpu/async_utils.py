@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import functools
+import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -138,8 +140,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
-        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
-        self.copy_event = torch.Event(blocking=True)
+        self.copy_event, self._poll_copy_event = new_copy_event(
+            sampler_output.sampled_token_ids.device
+        )
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -193,7 +196,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> ModelRunnerOutput:
         try:
-            self.copy_event.synchronize()
+            wait_for_copy_event(self.copy_event, self._poll_copy_event)
         finally:
             if self.take_kv_transfer_results is not None:
                 # Include transfers that finished while the GPU ran this step.
@@ -307,6 +310,44 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
+
+
+# Seconds between completion checks of a polled copy event.
+_COPY_EVENT_POLL_INTERVAL_S = 2e-4
+
+
+@functools.cache
+def _poll_copy_events(device_index: int) -> bool:
+    return current_platform.is_integrated_gpu(
+        device_index
+    ) and current_platform.is_device_capability_family(110, device_index)
+
+
+def new_copy_event(device: torch.device) -> tuple[torch.Event, bool]:
+    """Create the event `AsyncOutput.get_output()` waits on for its D2H copies.
+
+    Returns the event and whether to wait on it with `Event.query()` polls
+    instead of `Event.synchronize()`; pass both to `wait_for_copy_event()`.
+
+    The event is blocking (sleep), to avoid busy-polling the accelerator
+    driver lock.
+
+    Jetson Thor is the exception. With async scheduling there, synchronizing a
+    blocking event returns only after the next step's GPU work has finished as
+    well, so each output is delivered one step late and the first token waits a
+    full decode step. Polling a spin-wait event returns on time without keeping
+    a CPU core busy.
+    """
+    poll = _poll_copy_events(device.index or 0)
+    return torch.Event(blocking=not poll), poll
+
+
+def wait_for_copy_event(event: torch.Event, poll: bool) -> None:
+    if not poll:
+        event.synchronize()
+        return
+    while not event.query():
+        time.sleep(_COPY_EVENT_POLL_INTERVAL_S)
 
 
 def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
