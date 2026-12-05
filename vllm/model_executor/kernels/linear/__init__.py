@@ -1391,13 +1391,20 @@ def init_nvfp4_linear_kernel(
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
         )
+        # A default listed in VLLM_DISABLED_KERNELS is not forced; selection
+        # falls through to the registry below, which skips it.
+        disabled = envs.VLLM_DISABLED_KERNELS
         cutedsl_ok = (
             cutedsl_ok
             and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
+            and FlashInferCuteDslNvFp4W4A16LinearKernel.__name__ not in disabled
         )
         if compute_capability in (100, 103) and cutedsl_ok:
             force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
-        elif not prefers_humming(compute_capability):
+        elif (
+            not prefers_humming(compute_capability)
+            and MarlinNvFp4LinearKernel.__name__ not in disabled
+        ):
             force_kernel = MarlinNvFp4LinearKernel
 
     if force_kernel is not None:
