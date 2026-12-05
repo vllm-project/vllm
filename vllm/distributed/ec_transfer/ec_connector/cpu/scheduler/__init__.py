@@ -616,9 +616,14 @@ class ECCPUScheduler:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
-        feature = request.mm_features[index]
-        self._prepare_save(feature)
-        mm_hash = feature.identifier
+        self.prepare_local_save(request, index)
+        self.reserve_load(request, index)
+
+    def prepare_local_save(self, request: "Request", index: int) -> None:
+        self._prepare_save(request.mm_features[index])
+
+    def reserve_load(self, request: "Request", index: int) -> None:
+        mm_hash = request.mm_features[index].identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -632,6 +637,15 @@ class ECCPUScheduler:
                     entry.shape,
                 )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        load = self._pending_loads.pop(identifier, None)
+        if load is None:
+            return False
+        transfer_id, _, _ = load
+        del self._load_acks[transfer_id]
+        self._cache.unpin(identifier)
+        return True
 
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
         freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
@@ -716,12 +730,6 @@ class ECCPUScheduler:
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
     def take_events(self) -> list["ECCacheEvent"]:
-        # TODO: CPU events have no reset epoch, unlike GPU events. Because
-        # `reset()` does not clear the CPU region yet, `reset_encoder_cache`
-        # publishes events queued before the reset after `AllECCleared`, and a
-        # save in flight across the reset still reports `ECStored` when it
-        # lands. Both advertise a pre-reset embedding as live; fix with the
-        # reset follow-up.
         return self._cache.take_events()
 
     def has_pending_push_work(self) -> bool:
@@ -750,15 +758,12 @@ class ECCPUScheduler:
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
-            if entry is None:
-                # Never saved, or evicted since. Publishing placeholder
-                # metadata without an address invites an orchestrator to
-                # rewrite the media into a reference to an encoding no
-                # consumer can fetch, leaving the decoder nothing to embed.
-                # Publish neither, so the media stays on the request.
+            if entry is None or entry.stale:
+                # Keep the original media when the consumer cannot fetch
+                # the encoding, including if a reset invalidated it.
                 items[mm_hash]["metadata"] = {}
                 logger.debug(
-                    "EC producer: mm_hash=%s absent at request_finished; "
+                    "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
                     mm_hash,
                 )
@@ -783,6 +788,14 @@ class ECCPUScheduler:
             items,
         )
         return False, items
+
+    def reset(self) -> None:
+        """Stop serving encodings computed before a model weight update.
+
+        Entries a load, save or remote read still holds stay allocated until
+        released, but are never served again (see `EmbeddingCache.reset`).
+        """
+        self._cache.reset()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()

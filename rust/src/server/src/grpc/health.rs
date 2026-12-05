@@ -9,7 +9,7 @@ use tonic_health::server::HealthReporter;
 use tracing::{debug, info, warn};
 use vllm_llm::Llm;
 
-use super::{ControlGrpcService, InferenceGrpcService, RenderGrpcService};
+use super::{ControlGrpcService, InferenceGrpcService, KvEventsGrpcService, RenderGrpcService};
 use crate::state::AppState;
 
 /// Health service for liveness probes. It reports `NOT_SERVING` only after an
@@ -43,8 +43,9 @@ impl EngineHealth {
 pub(crate) struct HealthMonitor {
     reporter: HealthReporter,
     engine: EngineHealth,
-    /// Whether `vllm.Control` is served, so its health is published.
-    serves_control: bool,
+    /// Whether engine-core gRPC services (`vllm.Control`, `vllm.KvEvents`)
+    /// are served, so their health is published.
+    serves_engine_core: bool,
     /// Readiness as last published to `readiness` and `vllm.Inference`.
     ready: bool,
 }
@@ -56,11 +57,12 @@ impl HealthMonitor {
     pub async fn register(
         reporter: HealthReporter,
         mut engine: EngineHealth,
-        serves_control: bool,
+        serves_engine_core: bool,
     ) -> Self {
         let ready = *engine.readiness.borrow_and_update();
-        if serves_control {
+        if serves_engine_core {
             reporter.set_serving::<ControlGrpcService>().await;
+            reporter.set_serving::<KvEventsGrpcService>().await;
         }
         reporter.set_serving::<RenderGrpcService<AppState>>().await;
         reporter.set_service_status(LIVENESS_SERVICE, ServingStatus::Serving).await;
@@ -68,7 +70,7 @@ impl HealthMonitor {
         Self {
             reporter,
             engine,
-            serves_control,
+            serves_engine_core,
             ready,
         }
     }
@@ -112,6 +114,7 @@ impl HealthMonitor {
     async fn run(mut self, shutdown: CancellationToken, withdrawn: &CancellationToken) {
         let inference_service = InferenceGrpcService::NAME;
         let control_service = ControlGrpcService::NAME;
+        let kv_events_service = KvEventsGrpcService::NAME;
         let render_service = RenderGrpcService::<AppState>::NAME;
         let status = ServingStatus::NotServing;
         let mut readiness_open = true;
@@ -160,8 +163,9 @@ impl HealthMonitor {
 
         let reporter = &mut self.reporter;
         set_readiness(reporter, false).await;
-        if self.serves_control {
+        if self.serves_engine_core {
             reporter.set_not_serving::<ControlGrpcService>().await;
+            reporter.set_not_serving::<KvEventsGrpcService>().await;
         }
         reporter.set_not_serving::<RenderGrpcService<AppState>>().await;
         // The gRPC services are served alongside the same engine client, so overall
@@ -181,6 +185,7 @@ impl HealthMonitor {
 
         reporter.clear_service_status(inference_service).await;
         reporter.clear_service_status(control_service).await;
+        reporter.clear_service_status(kv_events_service).await;
         reporter.clear_service_status(render_service).await;
         reporter.clear_service_status("").await;
         reporter.clear_service_status(LIVENESS_SERVICE).await;
@@ -216,12 +221,13 @@ mod tests {
     /// engine signals, which must outlive the test: a closed channel reads as
     /// an engine failure.
     async fn monitor() -> (HealthMonitor, HealthService, [watch::Sender<bool>; 2]) {
-        monitor_serving_control(true).await
+        monitor_serving_engine_core(true).await
     }
 
-    /// Like [`monitor`], with `vllm.Control` served only when `serves_control`.
-    async fn monitor_serving_control(
-        serves_control: bool,
+    /// Like [`monitor`], with engine-core gRPC services served only when
+    /// `serves_engine_core`.
+    async fn monitor_serving_engine_core(
+        serves_engine_core: bool,
     ) -> (HealthMonitor, HealthService, [watch::Sender<bool>; 2]) {
         let (reporter, _) = tonic_health::server::health_reporter();
         let health = HealthService::from_health_reporter(reporter.clone());
@@ -231,7 +237,7 @@ mod tests {
             liveness,
             readiness,
         };
-        let monitor = HealthMonitor::register(reporter, engine, serves_control).await;
+        let monitor = HealthMonitor::register(reporter, engine, serves_engine_core).await;
         (monitor, health, [liveness_tx, readiness_tx])
     }
 
@@ -246,17 +252,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_health_is_published_only_when_served() {
-        for serves_control in [true, false] {
-            let (_monitor, health, _engine) = monitor_serving_control(serves_control).await;
-            let request = Request::new(HealthCheckRequest {
-                service: <ControlGrpcService as NamedService>::NAME.to_string(),
-            });
-            let status = health.check(request).await.map(|response| response.get_ref().status);
-            if serves_control {
-                assert_eq!(status.unwrap(), ServingStatus::Serving as i32);
-            } else {
-                assert_eq!(status.unwrap_err().code(), tonic::Code::NotFound);
+    async fn engine_core_service_health_is_published_only_when_served() {
+        for serves_engine_core in [true, false] {
+            let (_monitor, health, _engine) = monitor_serving_engine_core(serves_engine_core).await;
+            for service in [
+                <ControlGrpcService as NamedService>::NAME,
+                <KvEventsGrpcService as NamedService>::NAME,
+            ] {
+                let request = Request::new(HealthCheckRequest {
+                    service: service.to_string(),
+                });
+                let status = health.check(request).await.map(|response| response.get_ref().status);
+                if serves_engine_core {
+                    assert_eq!(status.unwrap(), ServingStatus::Serving as i32, "{service}");
+                } else {
+                    assert_eq!(
+                        status.unwrap_err().code(),
+                        tonic::Code::NotFound,
+                        "{service}"
+                    );
+                }
             }
         }
     }
