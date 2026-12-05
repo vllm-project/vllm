@@ -367,6 +367,54 @@ def supported_allof_anyof_and_oneof():
     ]
 
 
+@pytest.fixture
+def unsupported_non_pointer_refs():
+    return [
+        # $ref to an $anchor
+        {
+            "type": "object",
+            "properties": {"x": {"$ref": "#num"}},
+            "$defs": {"n": {"$anchor": "num", "type": "integer"}},
+        },
+        # $ref resolved against a nested $id
+        {
+            "$id": "http://example.com/root.json",
+            "type": "object",
+            "properties": {"x": {"$ref": "item.json"}},
+            "$defs": {"i": {"$id": "item.json", "type": "integer"}},
+        },
+        # absolute URI, even when it points at the root's own $defs
+        {
+            "$id": "http://example.com/root.json",
+            "type": "object",
+            "properties": {"x": {"$ref": "http://example.com/root.json#/$defs/n"}},
+            "$defs": {"n": {"type": "integer"}},
+        },
+    ]
+
+
+@pytest.fixture
+def supported_pointer_refs():
+    return [
+        {
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/n"}},
+            "$defs": {"n": {"type": "integer"}},
+        },
+        {
+            "type": "object",
+            "properties": {"x": {"$ref": "#/definitions/n"}},
+            "definitions": {"n": {"type": "integer"}},
+        },
+        {
+            "type": "object",
+            "properties": {"x": {"anyOf": [{"type": "integer"}, {"$ref": "#"}]}},
+        },
+        # "$ref" as a property name, not a reference
+        {"type": "object", "properties": {"$ref": {"type": "string"}}},
+    ]
+
+
 # ================================================
 # Test has_xgrammar_unsupported_json_features functionality
 # ================================================
@@ -384,6 +432,7 @@ class TestHasXGrammarUnsupportedJsonFeatures:
             # vLLM issue #56556
             "unsupported_multibranch_allof",
             "unsupported_vllm_issue_56556_schema",
+            "unsupported_non_pointer_refs",
         ],
     )
     def test_unsupported_json_features(self, schema_type, request):
@@ -403,6 +452,7 @@ class TestHasXGrammarUnsupportedJsonFeatures:
             # Additional test cases implemented during work on
             # vLLM issue #56556
             "supported_allof_anyof_and_oneof",
+            "supported_pointer_refs",
         ],
     )
     def test_supported_json_features(self, schema_type, request):

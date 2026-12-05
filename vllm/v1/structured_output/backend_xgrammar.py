@@ -453,6 +453,14 @@ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
         if isinstance(allof, list) and len(allof) >= 2:
             return True
 
+        # xgrammar resolves only JSON pointer references ("#" and "#/...").
+        # A $ref to an $anchor ("#name") or a URI resolved against a nested
+        # $id ("item.json") compiles without error and leaves that value
+        # unconstrained. guidance resolves both.
+        ref = obj.get("$ref")
+        if isinstance(ref, str) and not (ref == "#" or ref.startswith("#/")):
+            return True
+
         # Recursively check all nested objects and arrays
         for value in obj.values():
             if isinstance(value, dict):
