@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import ray
 import torch
 from transformers import (
     MixtralConfig,
@@ -10,7 +11,7 @@ from transformers import (
     PhimoeForCausalLM,
 )
 
-from tests.utils import multi_process_parallel
+from tests.utils import init_test_distributed_environment, multi_process_parallel
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -116,18 +117,9 @@ def test_load_transformers_in_memory_moe_weights(dist_init, monkeypatch, model):
     _load_and_check(*model, monkeypatch)
 
 
-def _run_tp2_test(rank, world_size, rendezvous, monkeypatch):
-    from vllm.config import VllmConfig
-    from vllm.distributed import init_distributed_environment, initialize_model_parallel
-
-    init_distributed_environment(
-        world_size=world_size,
-        rank=rank,
-        distributed_init_method=f"file://{rendezvous}",
-        local_rank=rank,
-    )
-    with set_current_vllm_config(VllmConfig()):
-        initialize_model_parallel(world_size, 1)
+@ray.remote(num_gpus=1)
+def _run_tp2_test(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
     for model in MODELS:
         _load_and_check(*model, monkeypatch)
 
