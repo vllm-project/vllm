@@ -5572,7 +5572,9 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     ]
 
 
-def test_abort_request_when_structured_output_fsm_cannot_advance():
+def test_abort_request_when_structured_output_fsm_cannot_advance(
+    caplog_vllm: pytest.LogCaptureFixture,
+):
     scheduler = object.__new__(Scheduler)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -5659,6 +5661,10 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     assert engine_core_output.request_id == request.request_id
     assert engine_core_output.new_token_ids == [123]
     assert engine_core_output.finish_reason == FinishReason.ERROR
+    assert any(
+        "grammar rejected tokens" in message and "NaN logits" in message
+        for message in caplog_vllm.messages
+    )
 
 
 @pytest.mark.parametrize(
