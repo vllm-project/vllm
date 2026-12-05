@@ -713,6 +713,164 @@ def _gated_reference(batch, seqs, window_left):
     return expected * torch.sigmoid(lse - sinks).repeat_interleave(HEAD_DIM, dim=1)
 
 
+def _planned_request_counts():
+    """Batch sizes on both sides of the split-KV launch rules on this GPU:
+    the smallest batches, the last whose window splits are each one 64-key
+    block and the first split finer (on gfx942 the switch from four warps
+    over 64-key blocks to two over 32-key ones), and the window's last split
+    and first unsplit batch."""
+    from vllm.models.inkling2.amd.ops.attention import (
+        _max_local_splits,
+        plan_decode_attention,
+    )
+
+    def last(least):
+        n = 1
+        while plan_decode_attention(True, n + 1, 8, 24, 8, REL_EXTENT) >= least:
+            n += 1
+        return n
+
+    wide, split = last(_max_local_splits(REL_EXTENT - 1)), last(2)
+    return [1, 2, wide, wide + 1, split, split + 1]
+
+
+def _poison_unowned(batch, kv_lens, block_size):
+    """NaN in every cache slot past each request's keys and in the null
+    block: a kernel that reads one of them writes NaN."""
+    for cache in (batch.key_cache, batch.value_cache):
+        cache[0] = float("nan")
+        for i, kv_len in enumerate(kv_lens):
+            pages = batch.block_table[i]
+            cache[pages[-(-kv_len // block_size) :].long()] = float("nan")
+            if kv_len % block_size:
+                cache[pages[kv_len // block_size], kv_len % block_size :] = float("nan")
+
+
+@requires_rocm
+@pytest.mark.parametrize("is_local", [False, True])
+@pytest.mark.parametrize(
+    "kv_lens",
+    [
+        "thresholds",
+        # Around the end of the loop without masks or bias loads: the first
+        # relative logit and the 32- and 64-key blocks.
+        list(range(1279, 1314)),
+        [32767, 32768, 32769, 32800, 32801, 32895, 32896, 32897],
+        [59000, 300, 8, 40000],
+    ],
+)
+@torch.inference_mode()
+def test_inkling2_planned_decode_attention(is_local, kv_lens):
+    """Split-KV decode at the split count `plan_decode_attention` gives, on
+    pages of 128 keys, matches the reference: the batch sizes where the
+    launch changes shape, and contexts around the interior loop's end, with
+    NaN in every slot no request owns."""
+    from vllm.models.inkling2.amd.ops.attention import (
+        plan_decode_attention,
+        rel_decode_attention,
+    )
+
+    batches = (
+        [[1500 + 977 * i % 3000 for i in range(n)] for n in _planned_request_counts()]
+        if kv_lens == "thresholds"
+        else [kv_lens]
+    )
+    window_left = REL_EXTENT - 1 if is_local else None
+    for lens in batches:
+        torch.manual_seed(0)
+        seqs = [(8, kv_len) for kv_len in lens]
+        batch = _paged_batch(seqs, 24, 8, 128, num_padding=3)
+        _poison_unowned(batch, lens, 128)
+        num_splits = plan_decode_attention(is_local, len(seqs), 8, 24, 8, REL_EXTENT)
+        out = torch.full_like(batch.gate, float("nan"))
+        rel_decode_attention(
+            batch.q,
+            batch.key_cache,
+            batch.value_cache,
+            shear_rel_logits(batch.rel_logits, seqs, 128, is_local),
+            batch.gate,
+            batch.sinks,
+            out,
+            block_table=batch.block_table,
+            cache_seqlens=batch.seq_lens,
+            cu_seqlens_q=batch.cu_seqlens_q,
+            max_query_len=8,
+            num_actual_tokens=batch.num_tokens,
+            softmax_scale=HEAD_DIM**-0.5,
+            is_local=is_local,
+            num_splits=num_splits,
+        )
+        nt = batch.num_tokens
+        expected = _gated_reference(batch, seqs, window_left)
+        torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+        assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize("window", [0, REL_EXTENT])
+@pytest.mark.parametrize(
+    "kv_lens",
+    [
+        "thresholds",
+        [1, 31, 32, 33, 63, 64, 65, 96],
+        [1023, 1024, 1025, 1056, 1057, 4095, 4096, 4097],
+        [59000, 32769, 300, 8],
+    ],
+)
+@torch.inference_mode()
+def test_inkling2_planned_block_decode_attention(window, kv_lens):
+    """The DSpark draft's block attention at its planned split count: every
+    query of a request's block sees its keys up to the last one, or the last
+    `window` of them, with NaN in every page no request owns."""
+    from vllm.models.inkling2.amd.ops.attention import (
+        block_decode_attention,
+        plan_decode_attention,
+    )
+
+    block, block_size = 8, 64
+    batches = (
+        [[1500 + 977 * i % 3000 for i in range(n)] for n in _planned_request_counts()]
+        if kv_lens == "thresholds"
+        else [kv_lens]
+    )
+    for lens in batches:
+        torch.manual_seed(0)
+        batch = _paged_batch([(block, n) for n in lens], 24, 8, block_size)
+        _poison_unowned(batch, lens, block_size)
+        key_cache, value_cache = batch.key_cache, batch.value_cache
+        q = batch.q[: batch.num_tokens]
+        num_splits = max(
+            1, plan_decode_attention(window > 0, len(lens), block, 24, 8, window)
+        )
+        out = torch.full((q.shape[0], 24 * HEAD_DIM), 7.0, device="cuda").bfloat16()
+        block_decode_attention(
+            q,
+            key_cache,
+            value_cache,
+            out,
+            block_table=batch.block_table,
+            cache_seqlens=batch.seq_lens,
+            cu_seqlens_q=batch.cu_seqlens_q,
+            block=block,
+            window=window,
+            num_splits=num_splits,
+        )
+        expected = torch.empty(out.shape, device="cuda")
+        for i, n in enumerate(lens):
+            k, v = (
+                cache[batch.block_table[i].long()]
+                .flatten(0, 1)[max(0, n - window) if window else 0 : n]
+                .float()
+                .repeat_interleave(3, dim=1)
+                for cache in (key_cache, value_cache)
+            )
+            rows = slice(i * block, (i + 1) * block)
+            scores = torch.einsum("qhd,khd->hqk", q[rows].float(), k) * HEAD_DIM**-0.5
+            o = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
+            expected[rows] = o.reshape(block, -1)
+        torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
+
+
 @requires_rocm
 @pytest.mark.parametrize("is_local", [False, True])
 @torch.inference_mode()
