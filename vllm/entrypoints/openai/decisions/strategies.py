@@ -992,7 +992,11 @@ class JointSchemaStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            # A read that fails before it reaches the engine must not leave the
+            # sender cache believing the engine has the images.
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1186,9 +1190,11 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
+            # A read that fails before it reaches the engine must not leave the
+            # sender cache believing the engine has the images.
             engine_input = (
                 await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
+                    prompt, time.time(), skip_mm_cache=True
                 )
             )
         except ValueError as e:
@@ -1352,7 +1358,11 @@ class D3Strategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            # A read that fails before it reaches the engine must not leave the
+            # sender cache believing the engine has the images.
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
