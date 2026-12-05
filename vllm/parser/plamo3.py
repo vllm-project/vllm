@@ -11,7 +11,6 @@ from itertools import groupby
 from typing import TYPE_CHECKING
 
 from vllm.entrypoints.generate.base.protocol import (
-    DeltaFunctionCall,
     DeltaMessage,
     DeltaToolCall,
 )
@@ -56,6 +55,14 @@ PLAMO_MARKER_TOKENS = frozenset(
         ":plamo|>",
     }
 )
+
+
+def _plamo3_arg_converter(raw_args: str, partial: bool) -> str:
+    """Normalize empty PLaMo3 tool arguments while preserving JSON text verbatim."""
+    stripped = raw_args.lstrip() if partial else raw_args.strip()
+    if not stripped:
+        return "" if partial else "{}"
+    return stripped
 
 
 @functools.cache
@@ -127,10 +134,13 @@ def plamo3_config(thinking: bool = True) -> ParserEngineConfig:
             ),
             (ParserState.TOOL_ARGS, "TOOL_ARGS_END"): Transition(
                 ParserState.TOOL_BETWEEN,
+                (EventType.TOOL_CALL_END,),
             ),
             (ParserState.TOOL_BETWEEN, "TOOL_REQUEST_END"): Transition(
                 ParserState.TOOL_PREAMBLE,
-                (EventType.TOOL_CALL_END,),
+            ),
+            (ParserState.TOOL_BETWEEN, "TOOL_REQUESTS_END"): Transition(
+                ParserState.CONTENT,
             ),
             (ParserState.TOOL_PREAMBLE, "TOOL_REQUESTS_END"): Transition(
                 ParserState.CONTENT,
@@ -154,6 +164,8 @@ def plamo3_config(thinking: bool = True) -> ParserEngineConfig:
         strip_content_whitespace_with_tools=False,
         strip_trailing_reasoning_whitespace=False,
         preserve_tokens=PLAMO_MARKER_TOKENS,
+        arg_converter=_plamo3_arg_converter,
+        incremental_json_args=True,
         tool_args_json=True,
     )
 
@@ -296,18 +308,13 @@ class Plamo3Parser(ParserEngine):
                 event = replace(event, value=stripped)
         name_sent_before = slot.name_sent
         super()._handle_arg_chunk(event, deltas)
-        if event.value and not name_sent_before and slot.name_sent:
-            deltas.append(
-                DeltaToolCall(
-                    index=idx,
-                    function=DeltaFunctionCall(arguments=event.value),
-                )
-            )
+        if not name_sent_before and slot.name_sent:
+            self._append_arg_delta(idx, event.value, deltas)
 
     def _extract_args_json(self, raw_args: str, func_name: str) -> str:
         # Return the raw arguments as JSON
         # since PLaMo3 generates function names and arguments separately.
-        return raw_args.strip() or "{}"
+        return _plamo3_arg_converter(raw_args, False)
 
     def extract_reasoning(
         self,

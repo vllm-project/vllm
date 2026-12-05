@@ -173,6 +173,23 @@ def _pre_v11_function_calls(parsed: Any) -> list[FunctionCall]:
     return function_calls
 
 
+def _mistral_arg_converter(raw_args: str, partial: bool) -> str:
+    """Return the first complete JSON value from Mistral `name{args}` arguments.
+
+    Incomplete JSON is kept verbatim while streaming so `_safe_arg_prefix` and
+    `_fix_arg_types` preserve prefix stability. Once a complete JSON value
+    closes, `raw_decode` drops trailing non-argument text (gh#48975).
+    """
+    stripped = raw_args.lstrip() if partial else raw_args.strip()
+    if not stripped:
+        return "" if partial else "{}"
+    try:
+        _, end = json.JSONDecoder().raw_decode(stripped)
+    except json.JSONDecodeError:
+        return stripped
+    return stripped[:end]
+
+
 @functools.cache
 def mistral_config(
     *,
@@ -288,6 +305,8 @@ def mistral_config(
                 (EventType.TOOL_CALL_END, EventType.TOOL_CALL_START),
             ),
         },
+        arg_converter=_mistral_arg_converter,
+        incremental_json_args=True,
         stream_arg_deltas=True,
         tool_args_json=True,
         strip_trailing_reasoning_whitespace=True,
@@ -932,12 +951,12 @@ class MistralParser(ParserEngine):
         event: SemanticEvent,
         deltas: list[DeltaToolCall],
     ) -> None:
-        """Emit the opening `{` as an arg delta when the name is first sent.
+        """Route the first arg chunk through `_compute_arg_delta` when name was unsent.
 
-        When the TOOL_NAME→TOOL_ARGS transition fires, `{` arrives as an
-        ARG_VALUE_CHUNK before `name_sent` is True.  The parent emits the
-        name delta but not the `{` arg delta.  This override re-emits the
-        current chunk so streaming clients receive a valid JSON prefix.
+        When the TOOL_NAME->TOOL_ARGS transition fires, the first arg chunk arrives
+        before `name_sent` is True. `super()._handle_arg_chunk` emits only the name
+        delta; `_append_arg_delta` then runs `_compute_arg_delta` so prefixes stay
+        type-coerced and synchronized with `slot.streamed_json`.
         """
         idx = event.tool_index
         name_sent_before = (
@@ -945,31 +964,12 @@ class MistralParser(ParserEngine):
         )
         super()._handle_arg_chunk(event, deltas)
         if (
-            event.value
-            and not name_sent_before
+            not name_sent_before
             and 0 <= idx < len(self._tool_slots)
             and self._tool_slots[idx].name_sent
         ):
-            deltas.append(
-                DeltaToolCall(
-                    index=idx,
-                    function=DeltaFunctionCall(arguments=event.value),
-                )
-            )
+            self._append_arg_delta(idx, event.value, deltas)
 
     def _extract_args_json(self, raw_args: str, func_name: str) -> str:
-        """Return the first complete JSON value in `raw_args`.
-
-        v11+ tool calls are emitted as `name{args}` with no terminator, so a
-        model may append ordinary text after the closing brace. Parse the first
-        JSON value with `raw_decode` and drop any trailing output, mirroring
-        the pre-v11 path (fixes gh#48975).
-        """
-        stripped = raw_args.strip()
-        if not stripped:
-            return "{}"
-        try:
-            _, end = json.JSONDecoder().raw_decode(stripped)
-        except json.JSONDecodeError:
-            return stripped
-        return stripped[:end]
+        """Return the first complete JSON value in `raw_args`."""
+        return _mistral_arg_converter(raw_args, False)

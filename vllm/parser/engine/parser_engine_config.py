@@ -119,6 +119,10 @@ class ParserEngineConfig:
     # a terminal prefix. Requires ``arg_converter`` and ``stream_arg_deltas``.
     arg_value_extender: Callable[[str], ArgValueExtender | None] | None = None
 
+    # Stream verbatim JSON object arguments incrementally in O(n) without
+    # re-parsing or re-coercing earlier completed members on each delta.
+    incremental_json_args: bool = False
+
     # Special tokens exempt from auto-drop but not state-machine terminals.
     preserve_tokens: frozenset[str] = field(default_factory=frozenset)
 
@@ -145,6 +149,15 @@ class ParserEngineConfig:
             raise ValueError(
                 f"{self.name}: arg_value_extender requires arg_converter "
                 "and stream_arg_deltas=True"
+            )
+        if self.incremental_json_args and (
+            self.arg_converter is None
+            or not self.stream_arg_deltas
+            or not self.tool_args_json
+        ):
+            raise ValueError(
+                f"{self.name}: incremental_json_args requires arg_converter, "
+                "stream_arg_deltas=True, and tool_args_json=True"
             )
 
     def terminal_literal(self, name: str) -> str | None:
