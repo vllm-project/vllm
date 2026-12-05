@@ -552,8 +552,12 @@ def compare(session_a: Path, session_b: Path) -> None:
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
             if va is not None and vb is not None:
-                delta = (float(vb) - float(va)) / float(va) * 100
-                print(f"{name:<60} {metric:<30} {va:>12} {vb:>12}  ({delta:+.1f}%)")
+                baseline = float(va)
+                change = "n/a"
+                if baseline != 0:
+                    delta = (float(vb) - baseline) / baseline * 100
+                    change = f"{delta:+.1f}%"
+                print(f"{name:<60} {metric:<30} {va:>12} {vb:>12}  ({change})")
 
 
 def preflight(port: int) -> None:
