@@ -22,13 +22,21 @@ from vllm.config import ModelConfig, MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptFp8Config,
+    ModelOptMixedPrecisionConfig,
+)
 from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLDummyInputsBuilder,
     NanoNemotronVLImagePixelInputsDynamic,
     NanoNemotronVLMultiModalProcessor,
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
+    _build_vision_projector,
+    _to_dtype_keep_quantized,
+    _vision_quant_config,
 )
+from vllm.model_executor.models.radio import RadioModel, radio_config_from_args
 from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalDataParser,
@@ -1099,6 +1107,109 @@ def _make_mm_items_with_video_bytes(
         metadata=[{"original_video_bytes": video_bytes}],
     )
     return items
+
+
+def _fp8_recipe(names):
+    return ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {name: {"quant_algo": "FP8"} for name in names},
+            }
+        }
+    )
+
+
+def _fp8_tensors(name, shape):
+    """Checkpoint tensors of one ModelOpt FP8 linear."""
+    weight = torch.randn(shape, generator=torch.Generator().manual_seed(0))
+    scale = weight.abs().max() / 448
+    return {
+        f"{name}.weight": (weight / scale).to(torch.float8_e4m3fn),
+        f"{name}.weight_scale": scale,
+        f"{name}.input_scale": torch.tensor(0.01),
+    }
+
+
+def _assert_holds_fp8(layer, tensors, name):
+    """`layer` holds the checkpoint FP8 codes and scales, not a cast of them."""
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert torch.equal(
+        layer.weight.view(torch.uint8), tensors[f"{name}.weight"].view(torch.uint8)
+    )
+    for scale in ("weight_scale", "input_scale"):
+        param = getattr(layer, scale)
+        assert param.dtype == torch.float32
+        assert torch.all(param == tensors[f"{name}.{scale}"])
+
+
+@pytest.mark.core_model
+def test_vision_projector_loads_fp8_weights(default_vllm_config, dist_init):
+    """A per-layer recipe quantizes the projector, so its FP8 weights load as
+    FP8 instead of being cast to the model dtype without their scales."""
+    model = _vision_norm_model(use_layernorm=False)
+    model.mlp1 = _build_vision_projector(
+        32,
+        64,
+        16,
+        dtype=torch.bfloat16,
+        quant_config=_fp8_recipe(["mlp1.1"]),
+        prefix="mlp1",
+    )
+    tensors = _fp8_tensors("mlp1.1", (64, 32))
+    plain_weight = torch.randn(16, 64).to(torch.bfloat16)
+    model.load_weights([*tensors.items(), ("mlp1.3.weight", plain_weight)])
+
+    _assert_holds_fp8(model.mlp1[1], tensors, "mlp1.1")
+    # A layer without a recipe entry is a plain linear.
+    assert torch.equal(model.mlp1[3].weight, plain_weight)
+
+
+@pytest.mark.core_model
+def test_vision_tower_loads_fp8_weights(default_vllm_config, dist_init):
+    """A recipe with checkpoint (legacy RADIO) layer names quantizes the vision
+    tower: those layers keep FP8 weights, the others get the model dtype."""
+    block = "vision_model.radio_model.model.blocks.0"
+    shapes = {"attn.qkv": (3 * 384, 384), "mlp.fc1": (1536, 384)}
+    quant_config = _vision_quant_config(
+        _fp8_recipe([f"{block}.{name}" for name in shapes]),
+        MultiModalConfig(limit_per_prompt={"image": 1}),
+    )
+    model = _vision_norm_model(use_layernorm=False)
+    model.vision_model = _to_dtype_keep_quantized(
+        RadioModel(
+            radio_config_from_args({"model": "vit_small_patch16_224"}),
+            quant_config,
+            num_hidden_layers_override=2,
+        ),
+        torch.bfloat16,
+    )
+    tensors: dict[str, torch.Tensor] = {}
+    for name, shape in shapes.items():
+        tensors |= _fp8_tensors(f"{block}.{name}", shape)
+    model.load_weights(list(tensors.items()))
+
+    layers = model.vision_model.encoder.layer
+    _assert_holds_fp8(layers[0].attention.qkv, tensors, f"{block}.attn.qkv")
+    _assert_holds_fp8(layers[0].mlp.fc1, tensors, f"{block}.mlp.fc1")
+    assert layers[0].mlp.fc1.bias.dtype == torch.bfloat16
+    assert layers[0].attention.proj.weight.dtype == torch.bfloat16
+    assert layers[1].attention.qkv.weight.dtype == torch.bfloat16
+
+
+@pytest.mark.core_model
+def test_vision_layers_need_a_layer_recipe():
+    """A model-wide algorithm describes the language model, and a text-only run
+    loads no vision weights: neither quantizes the vision layers."""
+    images = MultiModalConfig(limit_per_prompt={"image": 1})
+    text_only = MultiModalConfig(language_model_only=True)
+    recipe = _fp8_recipe(["mlp1.1"])
+    model_wide = ModelOptFp8Config.from_config({"quantization": {"quant_algo": "FP8"}})
+
+    assert _vision_quant_config(recipe, images) is recipe
+    assert _vision_quant_config(recipe, text_only) is None
+    assert _vision_quant_config(model_wide, images) is None
+    assert _vision_quant_config(None, images) is None
 
 
 def test_extract_audio_from_videos_passes_max_duration():
