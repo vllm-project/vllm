@@ -222,6 +222,11 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         ),
         # Kernel stages may bind weight addresses at build.
         "no sleep mode": not vllm_config.model_config.enable_sleep_mode,
+        # The eager run before each capture compiles the stock stages' kernels.
+        "an eager warm-up before every CUDA graph capture "
+        "(VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)": (
+            not envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME
+        ),
         "no LoRA or batch invariance, and no KV transfer other than "
         + " or ".join(STEP_LEVEL_KV_CONNECTORS)
         + " (CPU KV offload)": (

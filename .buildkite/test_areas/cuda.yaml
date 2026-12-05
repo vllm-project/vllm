@@ -44,6 +44,7 @@ steps:
   - vllm/config/vllm.py
   - vllm/compilation
   - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/v1/worker/gpu/cudagraph_warmup.py
   - vllm/v1/worker/gpu/dp_utils.py
   - vllm/v1/worker/encoder_cudagraph.py
   - vllm/v1/worker/encoder_cudagraph_defs.py

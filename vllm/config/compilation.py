@@ -1731,3 +1731,11 @@ class CompilationConfig:
             return []
         endpoints = sorted(set(self.compile_ranges_endpoints))
         return [Range(s + 1, e) for s, e in zip([0] + endpoints[:-1], endpoints)]
+
+    def find_compile_range(
+        self, num_tokens: int, compile_ranges: Iterable[Range]
+    ) -> Range | None:
+        """Exact compile size if listed, else the containing compile range."""
+        if self.compile_sizes and num_tokens in self.compile_sizes:
+            return Range(start=num_tokens, end=num_tokens)
+        return next((r for r in compile_ranges if num_tokens in r), None)
