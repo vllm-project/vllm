@@ -817,7 +817,7 @@ def test_sm120_fp4_quantize_scatter_replay(m, k, experts):
         return (ref, ref_scales, ref_layout, ref_inv), (dest, scales, layout, inv)
 
     operation()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         old, new = operation()
