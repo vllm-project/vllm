@@ -1610,3 +1610,18 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+def test_multi_connector_get_num_finished_retained_tokens_returns_max():
+    """MultiConnector must return the maximum retention count requested by its
+    sub-connectors at request finish time."""
+    from unittest.mock import MagicMock
+
+    mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    mc._connectors[0].get_num_finished_retained_tokens = MagicMock(return_value=0)
+    mc._connectors[1].get_num_finished_retained_tokens = MagicMock(return_value=1)
+
+    req = MagicMock()
+    assert mc.get_num_finished_retained_tokens(req) == 1
+    mc._connectors[0].get_num_finished_retained_tokens.assert_called_once_with(req)
+    mc._connectors[1].get_num_finished_retained_tokens.assert_called_once_with(req)

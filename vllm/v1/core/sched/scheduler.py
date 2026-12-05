@@ -3816,11 +3816,18 @@ class Scheduler(SchedulerInterface):
             )
 
         # Free any out-of-window prefix blocks before we hand the block table to
-        # the connector, on the processed-token basis (see `allocate_slots`).
+        # the connector, on the processed-token basis (see `allocate_slots`),
+        # preserving any trailing window requested by the connector.
+        retained_tokens = max(
+            0, self.connector.get_num_finished_retained_tokens(request)
+        )
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
             processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
+                0,
+                request.num_computed_tokens
+                - request.num_in_flight_tokens
+                - retained_tokens,
             ),
             num_prompt_tokens=request.num_prompt_tokens,
         )

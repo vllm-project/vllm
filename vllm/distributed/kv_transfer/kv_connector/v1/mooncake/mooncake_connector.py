@@ -930,6 +930,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_num_finished_retained_tokens(request)
+
     ############################################################
     # Worker Side Methods
     ############################################################
@@ -1080,6 +1084,10 @@ class MooncakeConnectorScheduler:
                 "mamba_checkpoint_backoff", False
             )
         )
+        self._has_sliding_window = any(
+            isinstance(g.manager_config.params, SlidingWindowManager.Params)
+            for g in kv_cache_config.kv_cache_groups
+        )
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
@@ -1160,27 +1168,44 @@ class MooncakeConnectorScheduler:
         return backoff
 
     def _get_remote_prefill_token_count(self, request: "Request") -> int:
-        """D-side only. The number of prompt tokens to load from the prefiller:
-        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
+        """D-side only. The number of prompt tokens to load from the prefiller.
+
+        Mirrors `_num_prefill_backoff_tokens()` when the prefiller truncates
+        the prompt (Mamba, bounded replay, MTP). For sliding-window attention
+        models, the prefiller computes all N tokens and retains block N - W via
+        `get_num_finished_retained_tokens()`, while the decoder still loads
+        N - 1 tokens so its sliding window stays laid out for recomputing
+        token N - 1 (#65550).
 
         If `remote_num_tokens` is provided in `kv_transfer_params` and
         disagrees with the mirrored cut, follow it unless a recurrent state
         sits past what this decoder must recompute."""
         num_prompt_tokens = len(request.prompt_token_ids or [])
         backoff = self._prefill_backoff()
+        sw_backoff = (
+            1
+            if self._has_sliding_window and not backoff and num_prompt_tokens > 1
+            else 0
+        )
+        effective_backoff = max(backoff, sw_backoff)
         max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
+            num_prompt_tokens - effective_backoff
+            if effective_backoff and num_prompt_tokens > effective_backoff
             else num_prompt_tokens
         )
         if request.skip_reading_external_kv:
             return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
+        if sw_backoff:
+            expected = max_tokens
+        else:
+            expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
+                num_prompt_tokens
+            )
         params = request.kv_transfer_params or {}
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
+            return expected
+        if sw_backoff and remote_num_tokens == num_prompt_tokens:
             return expected
         if remote_num_tokens <= max_tokens or not self._has_mamba:
             logger.warning_once(
@@ -1261,6 +1286,24 @@ class MooncakeConnectorScheduler:
                 params["remote_bootstrap_addr"],
                 params["transfer_id"],
             )
+
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        """Keep the window of the last prompt token on a sliding-window
+        producer so the decoder can load N - 1 tokens and recompute token
+        N - 1 without reading from null_block (#65550), while avoiding
+        P-side prompt truncation that would split trailing multimodal spans.
+        """
+        params = request.kv_transfer_params
+        if (
+            self._has_sliding_window
+            and not self._has_mamba
+            and not self._bounded_replay
+            and params is not None
+            and params.get("do_remote_decode")
+            and request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        ):
+            return 1
+        return 0
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         # Failed pulls are reported here too.

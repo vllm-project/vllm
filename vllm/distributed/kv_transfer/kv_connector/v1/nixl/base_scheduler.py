@@ -109,6 +109,10 @@ class NixlBaseConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
+        self._has_sliding_window = any(
+            isinstance(g.manager_config.params, SlidingWindowManager.Params)
+            for g in kv_cache_config.kv_cache_groups
+        )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
         self._kv_cache_manager: KVCacheManager
@@ -473,6 +477,34 @@ class NixlBaseConnectorScheduler:
             self.vllm_config.num_reprefillable_tokens,
         )
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        """Keep the window of the last prompt token on a sliding-window
+        producer so the decoder can load N - 1 tokens and recompute token
+        N - 1 without reading from null_block (#65550), while avoiding
+        P-side prompt truncation that would split trailing multimodal spans.
+        """
+        from vllm.v1.request import RequestStatus
+
+        params = request.kv_transfer_params
+        if (
+            self._has_sliding_window
+            and not self._has_mamba
+            and not self._bounded_replay
+            and self.vllm_config.num_reprefillable_tokens == 0
+            and params is not None
+            and (
+                params.get("do_remote_decode")
+                or getattr(self, "is_bidirectional_kv_xfer_enabled", False)
+            )
+            and request.status
+            in (
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_STOPPED,
+            )
+        ):
+            return 1
+        return 0
+
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
@@ -500,30 +532,42 @@ class NixlBaseConnectorScheduler:
         return backoff
 
     def _get_remote_prefill_token_count(self, request: "Request") -> int:
-        """D-side only. The number of prompt tokens to load from the prefiller:
-        the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
+        """D-side only. The number of prompt tokens to load from the prefiller.
 
-        In pull mode P also reports its count in `remote_num_tokens`, which
-        wins when the two sides disagree (e.g. a heterogeneous P that cuts at
-        a different Mamba checkpoint); that only costs a prefix-cache entry.
-        Push mode registers D's blocks before P finishes, so it relies on the
-        mirrored cut alone."""
+        Mirrors `_num_prefill_backoff_tokens()` when the prefiller truncates
+        the prompt (Mamba, bounded replay, MTP). For sliding-window attention
+        models, the prefiller computes all N tokens and retains block N - W via
+        `get_num_finished_retained_tokens()`, while the decoder still loads
+        N - 1 tokens so its sliding window stays laid out for recomputing
+        token N - 1 (#65550).
+        """
         num_prompt_tokens = len(request.prompt_token_ids or [])
         backoff = self._prefill_backoff()
+        sw_backoff = (
+            1
+            if self._has_sliding_window and not backoff and num_prompt_tokens > 1
+            else 0
+        )
+        effective_backoff = max(backoff, sw_backoff)
         max_tokens = (
-            num_prompt_tokens - backoff
-            if backoff and num_prompt_tokens > backoff
+            num_prompt_tokens - effective_backoff
+            if effective_backoff and num_prompt_tokens > effective_backoff
             else num_prompt_tokens
         )
         if request.skip_reading_external_kv:
             # P doesn't truncate these, see `_truncate_request_for_prefill`.
             return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
+        if sw_backoff:
+            expected = max_tokens
+        else:
+            expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
+                num_prompt_tokens
+            )
         params = request.kv_transfer_params or {}
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
+            return expected
+        if sw_backoff and remote_num_tokens == num_prompt_tokens:
             return expected
         if remote_num_tokens <= max_tokens or not self._has_mamba:
             # Attention KV is valid for any prefix of what P computed, and a
