@@ -390,7 +390,6 @@ def test_plan_and_pull(k_slots, mode, num_experts):
         32,
         0,
         0,
-        0.8,
     )
 
     assert not cnt[:active, home_slots].any()
@@ -475,7 +474,6 @@ def test_cuda_graph_safety(k_slots, dtype):
             32,
             0,
             0,
-            0.8,
         ),
     ]
     for fn in calls:
@@ -485,3 +483,112 @@ def test_cuda_graph_safety(k_slots, dtype):
             torch.cuda.graph(g),
         ):
             fn()
+
+
+def test_plan_linear_gate_and_heavy_hitter_tiebreak():
+    """Verify linear gate (0.5 * max(0, 2*cos - 1)) and heavy-hitter tie-break."""
+    num_experts = 256
+    k_slots = 2
+    topo = PclbTopology(EP_SIZE, num_experts, 1, k_slots)
+    eh = topo.experts_per_rank
+    home_slots = torch.tensor(topo.home_slot_map(), dtype=torch.long, device=DEVICE)
+
+    cnt = torch.zeros((1, topo.num_physical), dtype=torch.int32, device=DEVICE)
+    ema = torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE)
+    cur_all = torch.tensor(
+        [topo.initial_replica_residents()], dtype=torch.int32, device=DEVICE
+    )
+    own_cur = cur_all[:, :k_slots].clone()
+    plan = torch.zeros((1, 8), dtype=torch.int32, device=DEVICE)
+    stats = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    own_dir = torch.zeros((2, 1, k_slots), dtype=torch.int64, device=DEVICE)
+    dummy_ptrs = torch.zeros((1, EP_SIZE, 1), dtype=torch.int64, device=DEVICE)
+    dummy_dst = torch.zeros((1, k_slots, 1), dtype=torch.int64, device=DEVICE)
+    dummy_nb = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+
+    # Step 1: rank 0 has two experts both >= gap (~1050); heavy-hitter (e=5, 1600)
+    # must be chosen over the smaller sufficient expert (e=2, 1100).
+    hist1 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
+    hist1[2] = 1100
+    hist1[5] = 1600
+    for r in range(1, EP_SIZE):
+        hist1[r * eh] = 600
+    cnt[0, home_slots] = hist1
+    torch.ops._moe_C.pclb_plan_and_pull.default(
+        cnt,
+        ema,
+        own_cur,
+        cur_all,
+        plan,
+        stats,
+        own_dir,
+        dummy_ptrs,
+        dummy_dst,
+        dummy_nb,
+        0,
+        1,
+        1,
+        16,
+        False,
+        False,
+        32,
+        0,
+        0,
+    )
+    replicated = [
+        e for q, e in enumerate(cur_all[0].cpu().tolist()) if e // eh != q // k_slots
+    ]
+    assert 5 in replicated
+    assert torch.allclose(ema[0].cpu(), hist1.float().cpu())
+
+    # Step 2: identical histogram (cos == 1.0) => deff == 0.5, ema = 0.5 * ema + cnt.
+    cnt[0, home_slots] = hist1
+    torch.ops._moe_C.pclb_plan_and_pull.default(
+        cnt,
+        ema,
+        own_cur,
+        cur_all,
+        plan,
+        stats,
+        own_dir,
+        dummy_ptrs,
+        dummy_dst,
+        dummy_nb,
+        0,
+        1,
+        2,
+        16,
+        False,
+        False,
+        32,
+        0,
+        0,
+    )
+    assert torch.allclose(ema[0].cpu(), 1.5 * hist1.float().cpu(), atol=1e-3)
+
+    # Step 3: orthogonal shift (cos == 0.0 <= 0.5) => deff == 0.0, stale EMA flushed.
+    hist2 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
+    hist2[eh + 3] = 2000
+    cnt[0, home_slots] = hist2
+    torch.ops._moe_C.pclb_plan_and_pull.default(
+        cnt,
+        ema,
+        own_cur,
+        cur_all,
+        plan,
+        stats,
+        own_dir,
+        dummy_ptrs,
+        dummy_dst,
+        dummy_nb,
+        0,
+        1,
+        3,
+        16,
+        False,
+        False,
+        32,
+        0,
+        0,
+    )
+    assert torch.allclose(ema[0].cpu(), hist2.float().cpu(), atol=1e-4)
