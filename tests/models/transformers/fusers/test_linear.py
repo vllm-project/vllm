@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.utils.deprecation import deprecate_kwarg
 
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.transformers.fuser import Fusers, get_fuser, get_fusers
 from vllm.model_executor.models.transformers.fusers import (
     GLUFuser,
@@ -918,7 +919,9 @@ def _apply_glu_fuser_with_stubs(module: nn.Module, fuser: GLUFuser):
     return module
 
 
-def _apply_qkv_fuser_with_stubs(module: nn.Module, fuser: QKVFuser):
+def _apply_qkv_fuser_with_stubs(
+    module: nn.Module, fuser: QKVFuser, rope: nn.Module | None = None
+):
     """Apply a fuser using a plain merged `nn.Linear` (no TP sharding)."""
     q, k, v = (
         module.get_submodule(name)
@@ -938,6 +941,8 @@ def _apply_qkv_fuser_with_stubs(module: nn.Module, fuser: QKVFuser):
     setattr(module, fuser.merged_name, merged)
     for name in (fuser.q_name, fuser.k_name, fuser.v_name):
         delattr(module, name)
+    if fuser.fuses_rope:
+        setattr(module, fuser.rope_name, rope)
     module.forward = MethodType(fuser.fused_forward, module)
     return module
 
@@ -1081,6 +1086,122 @@ def test_qkv_identifies_output_projection():
             fuser = get_fuser(cls(), QKVFuser)
             assert fuser is not None
             assert fuser.o_name == "o_proj"
+
+
+@pytest.mark.parametrize(
+    "rope_parameters",
+    [
+        None,
+        dict(
+            rope_type="llama3",
+            rope_theta=500000.0,
+            factor=8.0,
+            low_freq_factor=1.0,
+            high_freq_factor=4.0,
+            original_max_position_embeddings=8192,
+        ),
+    ],
+)
+def test_qkv_hands_llama_rope_to_vllm(default_vllm_config, rope_parameters):
+    """Llama attention rotates q/k with vLLM's RoPE on the split, matching HF's
+    layout and angles."""
+    from transformers import LlamaConfig
+    from transformers.models.llama.modeling_llama import (
+        LlamaAttention,
+        LlamaRotaryEmbedding,
+    )
+
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=16384,
+        rope_parameters=rope_parameters,
+    )
+    config._attn_implementation = "vllm"
+    with torch.device("meta"):
+        fuser = get_fuser(LlamaAttention(config, 0), QKVFuser)
+    assert fuser is not None and fuser.fuses_rope
+
+    real = LlamaAttention(config, 0)
+    real.attn = FakeMQASelfAttn()
+    x = torch.randn(1, 5, 64)
+    positions = torch.tensor([[0, 5, 9000, 12345, 16383]])
+    position_embeddings = LlamaRotaryEmbedding(config)(x, positions)
+    kwargs = dict(position_embeddings=position_embeddings, position_ids=positions)
+    expected, _ = real(x, **kwargs)
+    rope = get_rope(
+        16,
+        max_position=config.max_position_embeddings,
+        rope_parameters=config.rope_parameters,
+        is_neox_style=True,
+    )
+    fused = _apply_qkv_fuser_with_stubs(real, fuser, rope=rope)
+    torch.testing.assert_close(fused(x, **kwargs)[0], expected, atol=1e-5, rtol=1e-5)
+    # Without vLLM's RoPE, the original HF call runs
+    fused.vllm_rotary_emb = None
+    torch.testing.assert_close(fused(x, **kwargs)[0], expected, atol=1e-5, rtol=1e-5)
+
+
+def test_qkv_hands_over_only_standard_rope():
+    """Transformers' standard `rotary_pos_emb` is handed over; a different RoPE
+    (Cohere's interleaved one) is kept, even with the same attention structure."""
+    from transformers import CohereConfig, Qwen2Config
+    from transformers.models.cohere.modeling_cohere import CohereAttention
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2Attention
+
+    cases = [
+        (Qwen2Attention, Qwen2Config, True),
+        (CohereAttention, CohereConfig, False),
+    ]
+    for attn_cls, config_cls, fuses_rope in cases:
+        config = config_cls(
+            hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16
+        )
+        with torch.device("meta"):
+            fuser = get_fuser(attn_cls(config, 0), QKVFuser)
+        assert fuser is not None and fuser.fuses_rope is fuses_rope
+        names = fuser.fused_forward.__code__.co_names
+        assert ("vllm_rotary_emb" in names) is fuses_rope
+
+
+@pytest.mark.parametrize(
+    "config_name, rope_parameters, hands_over",
+    [
+        ("LlamaConfig", None, True),
+        ("Gemma3TextConfig", None, False),
+        (
+            "LlamaConfig",
+            dict(rope_type="default", rope_theta=10000.0, mrope_section=[2, 3, 3]),
+            False,
+        ),
+    ],
+)
+def test_qkv_hands_over_rope_for_one_standard_rope_config(
+    dist_init, default_vllm_config, config_name, rope_parameters, hands_over
+):
+    """The attention's own config decides: M-RoPE and RoPE parameters per layer
+    type keep HF's RoPE."""
+    import transformers
+    from transformers.models.llama.modeling_llama import LlamaAttention
+
+    config = getattr(transformers, config_name)(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rope_parameters=rope_parameters,
+    )
+    config._attn_implementation = "vllm"
+    with torch.device("meta"):
+        module = LlamaAttention(config, 0)
+    fuser = get_fuser(module, QKVFuser)
+    assert fuser is not None and fuser.fuses_rope
+    default_vllm_config.compilation_config.pass_config.fuse_rope_kvcache = True
+    fuser.update_attrs(module, "model.layers.0.self_attn", default_vllm_config)
+    assert (module.vllm_rotary_emb is not None) is hands_over
 
 
 @pytest.mark.parametrize(

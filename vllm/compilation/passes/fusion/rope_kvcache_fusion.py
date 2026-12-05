@@ -8,16 +8,19 @@ from typing import TYPE_CHECKING
 import torch
 import torch._inductor.pattern_matcher as pm
 from torch import fx
-from torch._higher_order_ops import auto_functionalized
 from torch._inductor.fx_passes.post_grad import view_to_reshape
 from torch._inductor.pattern_matcher import PatternMatcherPass
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.utils import Range
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     Attention,
     get_attention_context,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -33,7 +36,11 @@ if TYPE_CHECKING:
 
 from ..inductor_pass import enable_fake_mode
 from ..vllm_inductor_pass import VllmInductorPass, VllmPatternMatcherPass
-from .matcher_utils import MatcherRotaryEmbedding, aiter_fused_rope_supported
+from .matcher_utils import (
+    MatcherQuantFP8,
+    MatcherRotaryEmbedding,
+    aiter_fused_rope_supported,
+)
 from .rms_quant_fusion import (
     empty_bf16,
     empty_i64,
@@ -138,6 +145,7 @@ class RopeStaticQQuantKVCachePattern:
         self,
         layer: Attention,
         is_neox: bool,
+        match_rocm_aiter: bool = False,
     ) -> None:
         self.layer_name = layer.layer_name
         self.num_heads = layer.num_heads
@@ -145,6 +153,7 @@ class RopeStaticQQuantKVCachePattern:
         self.head_size = layer.head_size
         self.head_size_v = layer.head_size_v
         self.is_neox = is_neox
+        self.match_rocm_aiter = match_rocm_aiter
 
         self.q_size = self.num_heads * self.head_size
         self.k_size = self.num_kv_heads * self.head_size
@@ -156,6 +165,17 @@ class RopeStaticQQuantKVCachePattern:
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
         )
+        self.quant_matcher = MatcherQuantFP8(
+            kFp8StaticTensorSym, enabled=True, match_rocm_aiter=match_rocm_aiter
+        )
+
+    def _quantize_query(
+        self, query: torch.Tensor, q_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        q_fp8, scale = self.quant_matcher(query, q_scale)
+        # The AITER op's schema marks scale mutable, so keep its write-back in
+        # the match.
+        return (q_fp8, scale) if self.match_rocm_aiter else (q_fp8,)
 
     def get_inputs(self) -> list:
         T = 5
@@ -173,21 +193,13 @@ class RopeStaticQQuantKVCachePattern:
         def pattern(qkv, positions, cos_sin_cache, q_scale, layer_name):
             q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
             q, k = self.rope_matcher(positions, q, k, cos_sin_cache)
-            q_fp8 = torch.empty(q.shape, device=q.device, dtype=FP8_DTYPE)
-            _, q_fp8 = auto_functionalized(
-                torch.ops._C.static_scaled_fp8_quant.default,
-                result=q_fp8,
-                input=q,
-                scale=q_scale,
-                group_shape=(-1, -1),
-            )
-            q_view = q_fp8.view(-1, self.num_heads, self.head_size)
+            q_fp8, *q_scale_out = self._quantize_query(q, q_scale)
             k_view = k.view(-1, self.num_kv_heads, self.head_size)
             v_view = v.view(-1, self.num_kv_heads, self.head_size_v)
             kv_cache_dummy = torch.ops.vllm.unified_kv_cache_update(
                 k_view, v_view, layer_name
             )
-            return kv_cache_dummy, q_view, k_view, v_view
+            return kv_cache_dummy, q_fp8, k_view, v_view, *q_scale_out
 
         def replacement(qkv, positions, cos_sin_cache, q_scale, layer_name):
             q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
@@ -207,21 +219,13 @@ class RopeStaticQQuantKVCachePattern:
             q_after = rope_kv_results[1]
             k_after = rope_kv_results[2]
             q_after_flat = q_after.view(-1, self.q_size)
-            q_fp8 = torch.empty(
-                q_after_flat.shape, device=q_after_flat.device, dtype=FP8_DTYPE
-            )
-            _, q_fp8 = auto_functionalized(
-                torch.ops._C.static_scaled_fp8_quant.default,
-                result=q_fp8,
-                input=q_after_flat,
-                scale=q_scale,
-                group_shape=(-1, -1),
-            )
+            q_fp8, *q_scale_out = self._quantize_query(q_after_flat, q_scale)
             return (
                 kv_cache_dummy,
-                q_fp8.view(-1, self.num_heads, self.head_size),
+                q_fp8,
                 k_after,
                 v_view,
+                *q_scale_out,
             )
 
         return pattern, replacement
@@ -230,19 +234,11 @@ class RopeStaticQQuantKVCachePattern:
         def pattern(qkv, positions, cos_sin_cache, q_scale):
             q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
             q, k = self.rope_matcher(positions, q, k, cos_sin_cache)
-            q_fp8 = torch.empty(q.shape, device=q.device, dtype=FP8_DTYPE)
-            _, q_fp8 = auto_functionalized(
-                torch.ops._C.static_scaled_fp8_quant.default,
-                result=q_fp8,
-                input=q,
-                scale=q_scale,
-                group_shape=(-1, -1),
-            )
-            q_view = q_fp8.view(-1, self.num_heads, self.head_size)
+            q_fp8, *q_scale_out = self._quantize_query(q, q_scale)
             k_view = k.view(-1, self.num_kv_heads, self.head_size)
             v_view = v.view(-1, self.num_kv_heads, self.head_size_v)
             kv_cache_dummy = torch.ops.vllm.unified_kv_cache_update(k_view, v_view, _ln)
-            return kv_cache_dummy, q_view, k_view, v_view
+            return kv_cache_dummy, q_fp8, k_view, v_view, *q_scale_out
 
         def replacement(qkv, positions, cos_sin_cache, q_scale):
             q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
@@ -262,21 +258,13 @@ class RopeStaticQQuantKVCachePattern:
             q_after = rope_kv_results[1]
             k_after = rope_kv_results[2]
             q_after_flat = q_after.view(-1, self.q_size)
-            q_fp8 = torch.empty(
-                q_after_flat.shape, device=q_after_flat.device, dtype=FP8_DTYPE
-            )
-            _, q_fp8 = auto_functionalized(
-                torch.ops._C.static_scaled_fp8_quant.default,
-                result=q_fp8,
-                input=q_after_flat,
-                scale=q_scale,
-                group_shape=(-1, -1),
-            )
+            q_fp8, *q_scale_out = self._quantize_query(q_after_flat, q_scale)
             return (
                 kv_cache_dummy,
-                q_fp8.view(-1, self.num_heads, self.head_size),
+                q_fp8,
                 k_after,
                 v_view,
+                *q_scale_out,
             )
 
         return pattern, replacement
@@ -469,6 +457,14 @@ class RopeKVCacheFusionPass(VllmPatternMatcherPass):
                             layer=layer,
                             is_neox=is_neox,
                         ).register(self.patterns)
+                        # QuantFP8 dispatches the contiguous Q produced by the
+                        # functional RoPE IR op to the AITER per-tensor quant.
+                        if rocm_aiter_ops.is_linear_fp8_enabled():
+                            RopeStaticQQuantKVCachePattern(
+                                layer=layer,
+                                is_neox=is_neox,
+                                match_rocm_aiter=True,
+                            ).register(self.patterns)
                     RopeReshapeKVCachePattern(
                         layer=layer,
                         is_neox=is_neox,
