@@ -572,6 +572,37 @@ def test_qsa_nvfp4_impl_writes_without_triton(monkeypatch) -> None:
     assert (rows[~written] == 0xFF).all()
 
 
+@requires_qsa_kernels
+def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph() -> None:
+    """A captured FlashInfer write replays to the bytes of the eager write."""
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    key, value = torch.randn(
+        2, 4, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    ).unbind()
+    slots = torch.tensor([3, 20, -1, 17], device="cuda")
+
+    def write(backing):
+        cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
+            cache_k, cache_v, slots, key, value
+        )
+
+    def new_backing():
+        return torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+
+    expected = new_backing()
+    write(expected)  # also loads the kernel before capture
+    replayed = new_backing()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        write(replayed)
+    replayed.fill_(0xFF)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(replayed, expected)
+    assert (expected != 0xFF).any()
+
+
 @pytest.fixture
 def nvfp4_reader_inputs():
     """Strided K/V pages and selections with empty, full, and partial blocks."""
