@@ -388,7 +388,7 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     )
     monkeypatch.setattr(base_renderer, "render_chat_async", render_chat)
     previous_messages = [
-        {"role": "system", "content": "old instructions"},
+        {"role": "system", "content": "explicit system"},
         {"role": "user", "content": "first"},
     ]
     previous_outputs = [
@@ -423,6 +423,7 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert not isinstance(result, ErrorResponse)
     assert result.messages == [
         {"role": "system", "content": "new instructions"},
+        {"role": "system", "content": "explicit system"},
         {"role": "user", "content": "first"},
         {"role": "assistant", "content": "prior answer"},
         {"role": "user", "content": "next"},
@@ -430,7 +431,7 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert result.engine_input["type"] == "token"
     assert result.engine_input["prompt_token_ids"] == [11, 12, 13]
     assert result.engine_input["cache_salt"] == "request-salt"
-    assert previous_messages[0]["content"] == "old instructions"
+    assert previous_messages[0]["content"] == "explicit system"
     assert previous_outputs[0].content[0].text == "prior answer"
 
     chat_params = render_chat.call_args.args[1]
@@ -438,6 +439,89 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert chat_params.chat_template_content_format == "string"
     assert chat_params.chat_template_kwargs["server_default"] == "kept"
     assert chat_params.chat_template_kwargs["request_default"] == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prev_instructions", "stored_messages"),
+    [
+        (
+            "old instructions",
+            [
+                {"role": "system", "content": "old instructions"},
+                {"role": "system", "content": "explicit system"},
+                {"role": "user", "content": "first"},
+            ],
+        ),
+        (
+            None,
+            [
+                {"role": "system", "content": "explicit system"},
+                {"role": "user", "content": "first"},
+            ],
+        ),
+    ],
+)
+async def test_serving_strips_only_prior_instructions_from_stored_history(
+    monkeypatch: pytest.MonkeyPatch,
+    prev_instructions: str | None,
+    stored_messages: list[dict[str, str]],
+):
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.chat_template = None
+    renderer.chat_template_content_format = "string"
+    renderer.default_chat_template_kwargs = {}
+    renderer.parser = None
+    monkeypatch.setattr(
+        renderer,
+        "preprocess_chat",
+        AsyncMock(return_value=([], [tokens_input([11, 12, 13])])),
+    )
+    serving, _ = _make_qwen3_serving()
+    serving.use_harmony = False
+    serving.online_renderer = renderer
+
+    original_stored = [dict(msg) for msg in stored_messages]
+    prev_response = ResponsesResponse.from_request(
+        ResponsesRequest(input="first", instructions=prev_instructions),
+        sampling_params=SamplingParams(),
+        model_name="test-model",
+        created_time=0,
+        output=[
+            ResponseOutputMessage(
+                id="msg_1",
+                content=[
+                    ResponseOutputText(
+                        annotations=[],
+                        text="prior answer",
+                        type="output_text",
+                    )
+                ],
+                role="assistant",
+                status="completed",
+                type="message",
+            )
+        ],
+        status="completed",
+        usage=None,
+    )
+    serving.msg_store[prev_response.id] = [dict(msg) for msg in stored_messages]
+
+    result = await serving._render_resolved_response_inputs(
+        ResponsesRequest(input="next", instructions="new instructions", tools=[]),
+        prev_response,
+    )
+
+    assert not isinstance(result, ErrorResponse)
+    assert result.messages == [
+        {"role": "system", "content": "new instructions"},
+        {"role": "system", "content": "explicit system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "prior answer"},
+        {"role": "user", "content": "next"},
+    ]
+    assert serving.msg_store[prev_response.id] == original_stored
 
 
 _REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"

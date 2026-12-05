@@ -163,3 +163,63 @@ async def test_two_responses_with_same_prev_id(client: openai.AsyncOpenAI):
     print(response3_result)
     assert "John" in response3_result.output[-1].content[0].text
     assert "Mark" not in response3_result.output[-1].content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instructions", [None, "", " ", "Remember marker ALPHA."])
+async def test_system_input_persists_without_inheriting_instructions(
+    client: openai.AsyncOpenAI, instructions: str | None
+):
+    """Stored turns match replay, including equal-text system/instructions,
+    replacement instructions, a third turn and a fork of the original turn.
+    """
+
+    async def create(**kwargs):
+        return await client.responses.create(
+            temperature=0,
+            max_output_tokens=32,
+            store=True,
+            extra_body={
+                "enable_response_messages": True,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            **kwargs,
+        )
+
+    def assistant(response):
+        assert response.output_text
+        return {"role": "assistant", "content": response.output_text}
+
+    def prompt_ids(response):
+        ids = response.input_messages[0]["tokens"]
+        assert ids
+        return ids
+
+    original = [
+        {"role": "system", "content": "Remember marker ALPHA."},
+        {"role": "user", "content": "Say hello."},
+    ]
+    first = await create(input=original, instructions=instructions)
+    history = [*original, assistant(first)]
+    second_input = {"role": "user", "content": "Say goodbye."}
+    second = await create(
+        input=[second_input],
+        instructions="Use marker BETA.",
+        previous_response_id=first.id,
+    )
+    replay = await create(
+        input=[*history, second_input], instructions="Use marker BETA."
+    )
+    assert prompt_ids(second) == prompt_ids(replay)
+
+    third_input = {"role": "user", "content": "Say hello again."}
+    third = await create(input=[third_input], previous_response_id=second.id)
+    replay = await create(
+        input=[*history, second_input, assistant(second), third_input]
+    )
+    assert prompt_ids(third) == prompt_ids(replay)
+
+    # Resolving the second turn must not mutate the first turn's stored history.
+    fork = await create(input=[third_input], previous_response_id=first.id)
+    replay = await create(input=[*history, third_input])
+    assert prompt_ids(fork) == prompt_ids(replay)

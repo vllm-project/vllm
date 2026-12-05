@@ -242,6 +242,12 @@ you can use the [official OpenAI Python client](https://github.com/openai/openai
 
 Code example: [examples/tool_calling/openai_responses_client_with_tools.py](../../../examples/tool_calling/openai_responses_client_with_tools.py)
 
+The Python frontend disables response storage by default. To continue a stored
+conversation with `previous_response_id`, set `VLLM_ENABLE_RESPONSES_API_STORE=1`
+before starting the server. For non-Harmony models,
+explicit `system` messages in `input` remain in that history. Top-level
+`instructions` apply only to their request; send them again to reuse them.
+
 To get prompt token IDs before generation, use
 [`/v1/responses/render`](renderer.md#get-responses-prompt-token-ids). It preprocesses
 a self-contained Responses request without inference and returns the prompt
