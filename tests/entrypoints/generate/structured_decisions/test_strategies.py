@@ -290,12 +290,6 @@ def engine_and_renderer(qwen, request):
         ),
         tokenizer,
     )
-    return make_engine_and_renderer(request, renderer)
-
-
-def make_engine_and_renderer(request, renderer):
-    request.addfinalizer(renderer.shutdown)
-    model_config = renderer.model_config
     engine = MagicMock(spec=EngineClient)
     engine.errored = False
     engine.model_config = model_config
@@ -309,7 +303,8 @@ def make_engine_and_renderer(request, renderer):
         renderer,
         request_logger=None,
     )
-    return engine, online_renderer
+    yield engine, online_renderer
+    renderer.shutdown()
 
 
 def serving(engine, strategy) -> ServingStructuredDecisions:
@@ -981,9 +976,16 @@ def gliner2(request):
     config = ModelConfig(
         model="fastino/GLiNER2.5-Decide", dtype="float32", max_model_len=71
     )
-    engine, online = make_engine_and_renderer(
-        request, renderer_from_config(VllmConfig(model_config=config))
+    renderer = renderer_from_config(VllmConfig(model_config=config))
+    request.addfinalizer(renderer.shutdown)
+    engine = MagicMock(
+        spec=EngineClient,
+        model_config=config,
+        renderer=renderer,
+        input_processor=MagicMock(),
+        errored=False,
     )
+    online = OnlineRenderer(config, renderer, request_logger=None)
     strategy = select_read_strategy(config, ("token_classify",))(
         ReadContext(engine, online)
     )
