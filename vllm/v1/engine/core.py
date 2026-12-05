@@ -1093,10 +1093,13 @@ class EngineCore:
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
+        if clear_cache:
+            # Finished requests keep their blocks until the worker reports
+            # their pending connector transfers (stores, P/D sends), which
+            # still read the KV cache that a sleep discards, and the cache
+            # reset needs those blocks back even when it also resets the
+            # connector. Step until they finish, as EngineCoreProc does
+            # before it completes a pause.
             while self.scheduler.has_requests() or self.batch_queue:
                 _, model_executed = self.step_fn()
                 self.post_step(model_executed)

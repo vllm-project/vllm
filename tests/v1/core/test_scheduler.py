@@ -3127,6 +3127,84 @@ def test_kv_cache_release_after_keep_pause_preserves_requests():
     assert resumed.num_scheduled_tokens == {running.request_id: running.num_tokens}
 
 
+@pytest.mark.parametrize("mode", ["abort", "keep"])
+@pytest.mark.parametrize("reset_connector", [True, False])
+def test_inproc_cache_clearing_pause_waits_for_pending_kv_send(
+    mode: str, reset_connector: bool
+):
+    """A finished P/D producer request holds its blocks until the worker reports
+    its KV send; a cache-clearing pause of the in-process engine waits for that
+    report before it resets the KV cache, whether or not it also resets the
+    connector's cache, as EngineCoreProc does."""
+    from tests.v1.kv_connector.unit.utils import (
+        create_model_runner_output,
+        create_request,
+        create_vllm_config,
+    )
+    from tests.v1.kv_connector.unit.utils import (
+        create_scheduler as create_pd_scheduler,
+    )
+
+    vllm_config = create_vllm_config(kv_role="kv_both")
+    scheduler = create_pd_scheduler(vllm_config)
+    request = create_request(
+        request_id=1,
+        block_size=vllm_config.cache_config.block_size,
+        num_tokens=32,
+        max_tokens=1,
+        do_remote_decode=True,
+    )
+    scheduler.add_request(request)
+    scheduler.update_from_output(
+        scheduler.schedule(), create_model_runner_output(reqs=[request])
+    )
+    assert request.is_finished()
+    # The finished request keeps its blocks for the decode side to read.
+    assert scheduler.requests == {request.request_id: request}
+
+    core = object.__new__(EngineCore)
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.scheduler = scheduler
+    core.model_executor = Mock(
+        is_sleeping=False,
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(enable_extensible_kv_cache=False)
+        ),
+    )
+    core.mm_receiver_cache = None
+    core.batch_queue = None
+    core.check_for_draft_tokens = False
+    num_steps = 0
+
+    def step():
+        # The worker reports the send done on the step after the request
+        # finished.
+        nonlocal num_steps
+        num_steps += 1
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(reqs=[], finished_sending={request.request_id}),
+        )
+        return {}, False
+
+    core.step_fn = step
+
+    assert (
+        core.pause_scheduler(
+            mode=mode, clear_cache=True, reset_connector=reset_connector
+        )
+        is None
+    )
+
+    assert num_steps == 1
+    assert not scheduler.requests
+    assert not scheduler.has_requests()
+    block_pool = scheduler.kv_cache_manager.block_pool
+    # Every block but the null block is free again.
+    assert block_pool.get_num_free_blocks() == block_pool.num_gpu_blocks - 1
+
+
 @pytest.mark.parametrize("extensible", [True, False])
 def test_pause_that_clears_the_kv_cache_lets_weight_updates_borrow_it(extensible):
     """Workers learn that their extensible KV cache holds nothing to keep from
