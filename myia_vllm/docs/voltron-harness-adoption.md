@@ -686,6 +686,23 @@ Limites vendues d'avance : un appelant qui ne pose ni sonde ni nom reste
 `anonymous` dans le compteur — seule sa ligne de journal le distingue, par
 son User-Agent. L'attribution n'est pas une authentification.
 
+**Repli hub (03/12)** : un appel routé par claudish ne porte pas
+`X-Voltron-Caller` — le hub ne transmet pas les en-têtes du client ; il envoie
+sa clé, les en-têtes statiques déclarés sur l'endpoint, et rien d'autre par
+défaut (vérifié dans `ComposedHandler`, claudish). Quand l'endpoint est opté en
+**attribution client** (`clientAttribution: true`, claudish #686), le hub ajoute
+à chaque requête `x-claudish-client: <machine>:<workspace>` (composé de
+`x-claudish-machine` / `x-claudish-workspace` reçus du client, une partie
+manquante lisant `unknown` — jamais absent ; appliqué à chaque construction
+d'en-têtes, donc aussi aux retries ; interrupteur `CLAUDISH_CLIENT_ATTRIBUTION=0`).
+Le service lit ce second en-tête **quand le premier est absent** : la
+déclaration propre du client garde la priorité, et un appel hub tombe sous
+`po-2025_3a_claudish` plutôt que sous `anonymous`. C'est le seul discriminant
+d'appelant derrière un endpoint servi sous une clé unique — sans lui, l'adoption
+venue du hub n'était attribuable à personne (jsboige/vllm#626). Un hub qui
+n'active pas `clientAttribution` n'envoie rien : l'appel reste `anonymous`, ce
+qui est visible dans `by_caller`.
+
 #### Ce que le compteur ne dit pas — les deux limites de l'instrument (03/12)
 
 **1. La ligne `?`.** `by_type["?"]` compte les corps de tâche **sans champ

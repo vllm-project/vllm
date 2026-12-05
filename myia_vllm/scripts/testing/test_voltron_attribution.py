@@ -17,7 +17,12 @@ Couvre :
   4. un job conserve l'appelant déclaré au POST et l'attribue à ses tâches,
      y compris après relecture depuis le disque (clé persistée) ;
   5. le journal d'accès porte l'appelant, sonde/adoption et le User-Agent sur
-     les routes d'exécution — et reste sobre sur /health.
+     les routes d'exécution — et reste sobre sur /health ;
+  6. le repli hub (03/12) : sans X-Voltron-Caller, l'en-tête
+     `x-claudish-client: <machine>:<workspace>` composé par claudish pour un
+     endpoint opté en attribution client (#686) sert d'appelant — priorité à la
+     déclaration propre du client, même normalisation, jamais « anonymous »
+     pour un appel hub identifiable.
 
 Exécution : python -m pytest myia_vllm/scripts/testing/test_voltron_attribution.py -v
 Preuve rouge : VOLTRON_SERVER_SRC=<serveur d'avant l'attribution, à côté de
@@ -201,6 +206,69 @@ def test_journal_accredite_l_appelant():
         assert "caller=-" in adopt_line and "ua='OpenAI/Python 2.54.0'" in adopt_line, adopt_line
         health_line = next(ln for ln in lines if "/health" in ln)
         assert "caller=" not in health_line and "ua=" not in health_line, health_line
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_repli_sur_l_en_tete_client_du_hub():
+    """Repli hub (03/12). Un appel routé par claudish ne porte pas
+    X-Voltron-Caller : le hub compose `x-claudish-client: <machine>:<workspace>`
+    quand l'endpoint est opté en attribution client (#686) — et c'est le seul
+    discriminant d'appelant derrière une clé partagée. Sans ce repli, tout
+    appel hub tombait en « anonymous » et l'adoption n'était pas attribuable
+    (critère de sortie #626 : « attribués par appelant »)."""
+    scratch = tempfile.mkdtemp(prefix="vha_hub_")
+    srv = None
+    try:
+        mod = load_module(scratch, run_task=lambda t: dict(OK_RES))
+        cid = mod.caller_id
+        # 1. le repli s'applique, avec la MÊME normalisation (le `:` est échappé)
+        got = cid({"x-claudish-client": "po-2025:claudish"})
+        assert got == "po-2025_3a_claudish", \
+            f"l'en-tête du hub doit nommer l'appelant, obtenu {got!r}"
+        # 2. la déclaration propre du client, la plus spécifique, garde la priorité
+        assert cid({"X-Voltron-Caller": "lane-a",
+                    "x-claudish-client": "hub:quelconque"}) == "lane-a"
+        # 3. insensible à la casse du nom d'en-tête
+        assert cid({"X-Claudish-Client": "po-2025:claudish"}) == "po-2025_3a_claudish"
+        # 4. une valeur illisible ne fabrique pas d'appelant
+        assert cid({"x-claudish-client": "  ///  "}) is None
+        # 5. un client du hub qui ne s'est pas nommé reste distingué de « anonymous »
+        #    (le hub lit `unknown` — jamais absent)
+        assert cid({"x-claudish-client": "unknown:unknown"}) == "unknown_3a_unknown"
+
+        # 6. de bout en bout : /v1/task n'avec QUE l'en-tête du hub
+        srv, port = serve(mod)
+        mod.Handler.log_message = lambda self, fmt, *args: print(fmt % args, flush=True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert _post_task(port, {"x-claudish-client": "po-2025:claudish"})[0] == 200
+            assert _post_task(port)[0] == 200  # sans aucun en-tête : « anonymous »
+        u = read_usage(mod)
+        assert u["by_caller"]["po-2025_3a_claudish"] == {"n": 1, "ok": 1, "jobs": 0}, u["by_caller"]
+        assert u["by_caller"]["anonymous"] == {"n": 1, "ok": 1, "jobs": 0}, u["by_caller"]
+        lines = [ln for ln in buf.getvalue().splitlines() if "kind=adoption" in ln]
+        assert "caller=po-2025_3a_claudish" in lines[0], lines[0]
+        assert "caller=-" in lines[1], lines[1]
+
+        # 7. un job posté via le hub conserve cet appelant pour ses tâches
+        status, _, raw = call(port, "POST", "/v1/jobs",
+                              {"tasks": [dict(TASK)], "name": "lot-hub"},
+                              headers={"x-claudish-client": "po-2025:claudish"})
+        assert status == 200, (status, raw)
+        jid = json.loads(raw)["job_id"]
+        assert mod._jobs[jid]["caller"] == "po-2025_3a_claudish", mod._jobs[jid]
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            _, _, raw = call(port, "GET", f"/v1/jobs/{jid}")
+            if json.loads(raw).get("status") == "done":
+                break
+            time.sleep(0.05)
+        assert read_usage(mod)["by_caller"]["po-2025_3a_claudish"] == \
+            {"n": 2, "ok": 2, "jobs": 1}, read_usage(mod)["by_caller"]
     finally:
         if srv is not None:
             srv.shutdown()
