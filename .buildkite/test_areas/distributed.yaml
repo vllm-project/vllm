@@ -441,12 +441,18 @@ steps:
       - tests/distributed/test_symm_mem_allreduce.py
       - tests/distributed/test_multiproc_executor.py
       - vllm/platforms/rocm.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - vllm/models/muse_spark/amd/fp8_dense.py
+      - vllm/model_executor/kernels/linear/scaled_mm/aiter.py
+      - vllm/models/muse_spark/amd/ulysses_sp.py
+      - vllm/models/muse_spark/amd/model.py
       commands:
       - pytest -v -s tests/distributed/test_pynccl.py
       - pytest -v -s tests/distributed/test_pp_transport.py
       - pytest -v -s tests/distributed/test_events.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
+      - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
 
 # Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink GPUs
 # (max 4 GPUs) and skip on L4.
@@ -711,6 +717,9 @@ steps:
       - vllm/models/muse_spark/amd/
       - tests/models/test_muse_spark_rocm_mono.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
+      - vllm/models/muse_spark/common/layers.py
       - tests/v1/e2e/general/test_rocm_aiter_custom_ar.py
       - tests/utils.py
       - tests/distributed/test_weight_transfer.py
@@ -734,6 +743,7 @@ steps:
       - pytest -v -s tests/distributed/test_muse_spark_token_shard.py
       - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
       - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
+      - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
 
 # Plain NCCL 2-GPU tests requiring no SM90/NVLink run on 2x L4 instead of 2x H100.
 - label: ":nvidia: (L4) [Nightly] Distributed Features"

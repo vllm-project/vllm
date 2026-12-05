@@ -37,9 +37,9 @@ pub use kv_cache_residency::{
 pub use kv_connector::KvConnectorHandles;
 use kv_connector::KvConnectorMetrics;
 pub use kv_connector::{
-    KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats, MultiConnectorStats,
-    NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
-    UmbpOperationCounts, UmbpStats,
+    HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats,
+    MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData,
+    SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
 };
 pub use log_stats::{
     CudagraphLogKey, CudagraphStats, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval,
@@ -91,7 +91,7 @@ impl SchedulerMetrics {
             spec_decode: SpecDecodeMetrics::register(registry),
             perf: PerfMetrics::register(registry),
             kv_cache_residency: KvCacheResidencyMetrics::register(registry, buckets),
-            kv_connector: KvConnectorMetrics::register(registry),
+            kv_connector: KvConnectorMetrics::register(registry, buckets),
             log_stats: Family::default(),
             kv_cache_device: OnceLock::new(),
         }
