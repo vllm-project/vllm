@@ -883,6 +883,7 @@ def test_scaled_fp8_quant(dtype) -> None:
     [
         "model.layers.0.self_attn.fused_wqa_wkv",
         "model.layers.0.self_attn.wo_b",
+        "model.main_proj",
     ],
 )
 def test_deepseek_v4_target_projections_do_not_force_kernel(
@@ -909,6 +910,7 @@ def test_deepseek_v4_target_projections_do_not_force_kernel(
         ("model.layers.0.self_attn.q_proj", "auto"),
         ("model.layers.0.self_attn.fused_wqa_wkv", "triton"),
         ("model.layers.0.self_attn.wo_b", "auto"),
+        ("model.main_proj", "auto"),
     ],
 )
 def test_deepseek_v4_uses_generic_fp8_linear_method_without_force_kernel(
