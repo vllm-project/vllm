@@ -144,7 +144,8 @@ nearest older commit that has one, searching up to 20 commits back. It stops wit
 error if compiled sources or build configuration (`csrc/`, `cmake/`, `CMakeLists.txt`,
 `pyproject.toml`, `vllm/_custom_ops.py`) changed between that commit and your
 merge-base, and warns if `rust/` or `setup.py` did. This is a source-level check, not
-a guarantee of binary compatibility.
+a guarantee of binary compatibility. For a variant that no longer gets new builds
+(`cu129`, `cu130`), it stops with an error without searching.
 
 Setting `VLLM_PRECOMPILED_WHEEL_LOCATION` or a full SHA in
 `VLLM_PRECOMPILED_WHEEL_COMMIT` skips this search and check.
