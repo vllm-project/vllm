@@ -489,11 +489,6 @@ def render_inkling2_messages(
         if declared_tools
         else None
     )
-    if instruction is not None:
-        if messages and messages[0].get("role") in {"system", "developer"}:
-            messages[0] = _with_appended_text(messages[0], instruction)
-        else:
-            effort_text = f"{effort_text}\n\n{instruction}"
 
     tool_call_id_to_name: dict[str, str] = {}
     for message in messages:
@@ -525,6 +520,11 @@ def render_inkling2_messages(
 
     if effort_text is not None:
         _append_message(input_ids, tokenizer, "system", "text", effort_text)
+
+    # Emit the per-turn tool directive after history to keep the prompt prefix
+    # stable across tool-choice changes.
+    if instruction is not None:
+        _append_message(input_ids, tokenizer, "system", "text", instruction)
 
     if assistant_prefix is not None:
         input_ids.append(tokenizer.encode_special(MESSAGE_MODEL))
@@ -630,17 +630,6 @@ def _inkling2_tool_choice_instruction(
             "If you call a function, call at most one function in your next response."
         )
     return None
-
-
-def _with_appended_text(message: Mapping[str, Any], text: str) -> dict[str, Any]:
-    content = message.get("content")
-    if isinstance(content, str) and content:
-        content = f"{content}\n\n{text}"
-    elif not content:
-        content = text
-    else:
-        content = [*content, {"type": "text", "text": text}]
-    return {**message, "content": content}
 
 
 def _iter_inkling2_parts(content: Any) -> Iterator[tuple[str, str]]:

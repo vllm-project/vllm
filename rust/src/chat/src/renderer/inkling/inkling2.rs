@@ -44,23 +44,9 @@ impl InklingChatRenderer {
         self.write_inkling2_tool_declarations(&mut out, &tools)?;
 
         let mut effort_text = Some(inkling2_effort_text(effort));
-        let mut first_system_content = None;
-        if !tools.is_empty()
-            && let Some(instruction) =
-                tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
-        {
-            match messages.first() {
-                Some(ChatMessage::System { content } | ChatMessage::Developer { content, .. }) => {
-                    first_system_content = Some(with_appended_text(content, &instruction));
-                }
-                _ => {
-                    effort_text = effort_text.map(|text| format!("{text}\n\n{instruction}"));
-                }
-            }
-        }
 
         let mut tool_call_id_to_name = HashMap::new();
-        for (index, message) in messages.iter().enumerate() {
+        for message in messages {
             if !matches!(
                 message,
                 ChatMessage::System { .. } | ChatMessage::Developer { .. }
@@ -71,10 +57,6 @@ impl InklingChatRenderer {
 
             match message {
                 ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                    let content = match &first_system_content {
-                        Some(first) if index == 0 => first,
-                        _ => content,
-                    };
                     self.write_inkling2_content(
                         &mut out,
                         self.special.message_system,
@@ -112,6 +94,15 @@ impl InklingChatRenderer {
         }
         if let Some(text) = effort_text {
             self.write_text_block(&mut out, self.special.message_system, None, &text)?;
+        }
+
+        // Emit the per-turn tool directive after history to keep the prompt prefix
+        // stable across tool-choice changes.
+        if !tools.is_empty()
+            && let Some(instruction) =
+                tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
+        {
+            self.write_text_block(&mut out, self.special.message_system, None, &instruction)?;
         }
 
         if let Some(prefix) = assistant_prefix {
@@ -360,20 +351,6 @@ fn ascii_json_string(text: &str) -> String {
         }
     }
     out
-}
-
-fn with_appended_text(content: &ChatContent, text: &str) -> ChatContent {
-    match content {
-        ChatContent::Text(existing) if !existing.is_empty() => {
-            ChatContent::Text(format!("{existing}\n\n{text}"))
-        }
-        ChatContent::Parts(parts) if !parts.is_empty() => {
-            let mut parts = parts.clone();
-            parts.push(ChatContentPart::text(text));
-            ChatContent::Parts(parts)
-        }
-        ChatContent::Text(_) | ChatContent::Parts(_) => ChatContent::Text(text.to_string()),
-    }
 }
 
 /// Compact JSON with the Inkling2 reference float spelling: Python's shortest
