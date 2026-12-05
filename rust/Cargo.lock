@@ -5910,7 +5910,6 @@ version = "0.1.0"
 dependencies = [
  "asynk-strim-attr",
  "futures",
- "prost-types",
  "serde_json",
  "thiserror-ext",
  "tokio",
@@ -5948,6 +5947,7 @@ dependencies = [
  "libc",
  "llm-multimodal",
  "openssl",
+ "paste",
  "prost",
  "prost-types",
  "rmp-serde",
@@ -5984,6 +5984,7 @@ dependencies = [
  "vllm-metrics",
  "vllm-mm-cache",
  "vllm-proto",
+ "vllm-remote-llm",
  "vllm-text",
  "vllm-tokenizer",
  "vllm-tracing",
@@ -6567,9 +6568,9 @@ checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
 
 [[package]]
 name = "xgrammar-structural-tag"
-version = "0.5.0+xgrammar.0.2.9.8f9a127"
+version = "0.5.1+xgrammar.0.2.9.8f9a127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb1c580c3b8ce497447f7cf3a65307226a4be44c84e649b111cdf5d2b19015e4"
+checksum = "eb2effb19b17113cf4dd76e2a0650d17d865bbef8f9512b50d922fa39716baf3"
 dependencies = [
  "auto_impl",
  "serde",
