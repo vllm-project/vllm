@@ -368,8 +368,10 @@ def qsa_nvfp4_paged_attention(
     is_prefill: bool,
     out: torch.Tensor,
     gate: torch.Tensor,
+    *,
+    backend: str,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """Run gated sparse attention over the packed NVFP4 pages."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices
@@ -401,7 +403,7 @@ def qsa_nvfp4_paged_attention(
         output_gate=gate.reshape_as(q).contiguous(),
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
-        backend="default",
+        backend=backend,
     )
 
 

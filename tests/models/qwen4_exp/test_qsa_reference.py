@@ -526,24 +526,26 @@ def nvfp4_reader_inputs():
     )
     logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
     packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
-    workspace = torch.zeros(
-        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
-            max_num_batched_tokens=8,
-            max_num_seqs=2,
-            max_decode_query_len=5,
-            capture_sizes=[8],
-            num_heads=4,
-            num_kv_heads=2,
-            head_dim=256,
-            page_size=16,
-            max_seq_len=48,
-            block_topk=4,
-            compress_ratio=4,
+    workspace = None
+    if current_platform.is_device_capability_family(100):
+        workspace = torch.zeros(
+            qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+                max_num_batched_tokens=8,
+                max_num_seqs=2,
+                max_decode_query_len=5,
+                capture_sizes=[8],
+                num_heads=4,
+                num_kv_heads=2,
+                head_dim=256,
+                page_size=16,
+                max_seq_len=48,
+                block_topk=4,
+                compress_ratio=4,
+                device=k.device,
+            ),
+            dtype=torch.uint8,
             device=k.device,
-        ),
-        dtype=torch.uint8,
-        device=k.device,
-    )
+        )
     return dict(
         workspace=workspace,
         q=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
@@ -740,8 +742,6 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
 
 @pytest.fixture
 def nvfp4_owner(tmp_path, dist_init):
-    if current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("PrimTS NVFP4 requires SM100, SM103, or SM107")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 
@@ -2998,27 +2998,26 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
-    or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+    or (cap != (12, 0) and (cap < (8, 9) or cap.major not in (8, 9))),
+    reason="Requires the SM89/SM90 or SM120 NVFP4 paged backend",
 )
-def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
-    """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
+def test_qsa_nvfp4_paged_attention_correctness(
+    nvfp4_reader_inputs, nvfp4_owner
+) -> None:
     data = nvfp4_reader_inputs
     out = torch.empty_like(data["q"])
-    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
-        data["q"],
-        data["k"],
-        data["v"],
-        data["blocks"],
-        data["table"],
-        data["token_to_req"],
-        data["positions"],
-        4,
-        False,
-        out,
-        data["gate"],
+    seq_lens = torch.tensor([7, 34], device="cuda", dtype=torch.int32)
+    run = _nvfp4_owner_runner(data, None, seq_lens, False, out, nvfp4_owner)
+    run()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    data["gate"].neg_()
+    graph.replay()
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
