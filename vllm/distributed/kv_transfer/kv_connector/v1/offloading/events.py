@@ -21,8 +21,8 @@ Windowed attention groups keep the legacy placeholder payload.
 """
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import msgspec
 
@@ -34,8 +34,12 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    generate_block_hash_extra_keys,
+    generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
@@ -57,6 +61,8 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
         GroupOffloadConfig,
     )
@@ -109,8 +115,7 @@ class _OffloadEventMetadata(
     block_size: int
     lora_id: int | None
     lora_name: str | None
-    # Deferred: needs the same incremental curr_mm_idx handling as GPU events.
-    extra_keys: tuple[tuple[Any, ...] | None, ...] | None
+    extra_keys: tuple[tuple[Any, ...] | None, ...]
     group_idx: int
     kv_cache_spec: OffloadingEventGroupSpec
     active_residencies: int
@@ -124,6 +129,10 @@ class _RequestEventContext:
     block_hashes: list[BlockHash]
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
+    cache_salt: str | None
+    mm_features: list[MultiModalFeatureSpec]
+    prompt_embeds: "torch.Tensor | None"
+    _prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes]
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
@@ -158,8 +167,46 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
     if len(meta.block_hashes) > 1:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
+    meta.extra_keys = meta.extra_keys[-1:]
+    if meta.lookahead_token_ids is not None:
+        meta.lookahead_token_ids = meta.lookahead_token_ids[-1:]
     meta.token_ids = ()
     return meta
+
+
+def _block_extra_keys(
+    req: Request | _RequestEventContext,
+    start: int,
+    end: int,
+    block_size: int,
+    num_hash_lookahead_tokens: int,
+) -> tuple[tuple[Any, ...] | None, ...]:
+    """Each block's hash extra keys, as the GPU block pool publishes them."""
+    assert (end - start) % block_size == 0
+    if not (req.lora_request or req.mm_features or req.cache_salt) and (
+        req.prompt_embeds is None
+    ):
+        return (None,) * ((end - start) // block_size)
+    keys: list[tuple[Any, ...] | None] = []
+    mm_idx = 0
+    if start > 0 and req.mm_features:
+        mm_idx, _ = get_mm_features_in_window(req.mm_features, start, end)
+    for block_start in range(start, end, block_size):
+        block_end = block_start + block_size
+        if num_hash_lookahead_tokens:
+            block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+                cast(Request, req),
+                block_start,
+                block_end,
+                block_end + num_hash_lookahead_tokens,
+                mm_idx,
+            )
+        else:
+            block_keys, mm_idx = generate_block_hash_extra_keys(
+                cast(Request, req), block_start, block_end, mm_idx
+            )
+        keys.append(block_keys)
+    return tuple(keys)
 
 
 class OffloadingEventsTracker:
@@ -205,6 +252,15 @@ class OffloadingEventsTracker:
                     block_hashes=request.block_hashes,
                     all_token_ids=request.all_token_ids,
                     lora_request=request.lora_request,
+                    cache_salt=request.cache_salt,
+                    mm_features=[
+                        replace(feature, data=None) for feature in request.mm_features
+                    ],
+                    # Retain the tensor for cache misses; the hash helper skips
+                    # even cached digests if it is None. This keeps it alive for
+                    # the context's lifetime, including undrained store events.
+                    prompt_embeds=request.prompt_embeds,
+                    _prompt_embeds_per_block_hashes=request._prompt_embeds_per_block_hashes,
                     resumable=request.resumable,
                     kv_transfer_params=request.kv_transfer_params,
                     group_configs={
@@ -353,7 +409,13 @@ class OffloadingEventsTracker:
             block_size=tokens_per_hash,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=_block_extra_keys(
+                req,
+                chunk_start,
+                boundary_tokens,
+                tokens_per_hash,
+                self.num_hash_lookahead_tokens,
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -480,7 +542,13 @@ class OffloadingEventsTracker:
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=_block_extra_keys(
+                req,
+                tok_start,
+                tok_end,
+                group_config.tokens_per_block,
+                self.num_hash_lookahead_tokens,
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
