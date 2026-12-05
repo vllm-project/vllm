@@ -174,6 +174,9 @@ class KVCacheBlock:
     # Number of prefix tokens covered by block_hash. For full blocks this is
     # the full block boundary; partial entries can end inside a cache block.
     block_hash_num_tokens: int | None = None
+    # Monotonic version incremented whenever a hash is assigned or cleared on
+    # this physical block, detecting eviction/CoW reuse (including ABA).
+    _hash_lifecycle_version: int = field(default=0, compare=False, repr=False)
 
     # Used to construct a doubly linked list for free blocks.
     # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
@@ -193,9 +196,12 @@ class KVCacheBlock:
         )
         self.block_hash = block_hash
         self.block_hash_num_tokens = num_tokens
+        self._hash_lifecycle_version += 1
 
     def reset_hash(self):
         """Reset the block hash when the block is evicted."""
+        if self.block_hash is not None or self.block_hash_num_tokens is not None:
+            self._hash_lifecycle_version += 1
         self.block_hash = None
         self.block_hash_num_tokens = None
 

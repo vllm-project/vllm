@@ -5,12 +5,14 @@ import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
+from weakref import WeakKeyDictionary
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
+    UnitaryKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -30,6 +32,18 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+# Skip memoization bookkeeping for very short prefix hits where dict lookup is trivial.
+_MIN_WAITING_PREFIX_MEMO_BLOCKS = 4
+
+
+@dataclass(slots=True)
+class _WaitingPrefixMemo:
+    """Memoized contiguous prefix-cache hit for a waiting request."""
+
+    blocks: list[KVCacheBlock]
+    versions: list[int]
+    epoch: int
 
 
 @dataclass
@@ -234,6 +248,20 @@ class KVCacheManager:
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
 
+        # Waiting-request prefix-cache hit memoization for standard unitary
+        # full-attention configs (1:1 hash-to-group block size, DCP=1).
+        self._waiting_prefix_memo_eligible = (
+            self.enable_caching
+            and type(self.coordinator) is UnitaryKVCacheCoordinator
+            and type(self.coordinator.single_type_managers[0]) is FullAttentionManager
+            and self.coordinator.dcp_world_size == 1
+            and self.coordinator.group_block_size == self.coordinator.block_size
+            and self.block_pool.hash_block_size == self.coordinator.block_size
+        )
+        self._waiting_prefix_memos: WeakKeyDictionary[Request, _WaitingPrefixMemo] = (
+            WeakKeyDictionary()
+        )
+
     @property
     def usage(self) -> float:
         """Get the KV cache usage.
@@ -278,6 +306,11 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
+        if self._waiting_prefix_memo_eligible:
+            _, num_computed_tokens, _ = self._find_longest_cache_hit_memoized(
+                request, request.num_tokens - 1
+            )
+            return num_computed_tokens
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
             request.block_hashes, request.num_tokens - 1
         )
@@ -349,11 +382,16 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
+        if self._waiting_prefix_memo_eligible:
+            computed_blocks, num_new_computed_tokens, num_uncached = (
+                self._find_longest_cache_hit_memoized(request, max_cache_hit_length)
             )
-        )
+        else:
+            computed_blocks, num_new_computed_tokens, num_uncached = (
+                self.coordinator.find_longest_cache_hit(
+                    request.block_hashes, max_cache_hit_length, request.num_tokens
+                )
+            )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -375,6 +413,77 @@ class KVCacheManager:
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
+
+    def _find_longest_cache_hit_memoized(
+        self, request: Request, max_cache_hit_length: int
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """Fast prefix hit lookup with per-request waiting memoization.
+
+        Maintains O(1) validity verification when BlockPool has had no hash
+        invalidations (`cache_invalidation_epoch` unchanged), and falls back
+        to verifying `_hash_lifecycle_version` per memoized block only when
+        an eviction, CoW hash move, or cache reset intervened.
+        """
+        if max_cache_hit_length <= 0:
+            return ([],), 0, 0
+
+        coordinator = self.coordinator
+        assert isinstance(coordinator, UnitaryKVCacheCoordinator)
+        block_size = coordinator.block_size
+        block_hashes = request.block_hashes
+        limit = min(max_cache_hit_length // block_size, len(block_hashes))
+        if limit <= 0:
+            return ([],), 0, 0
+
+        block_pool = self.block_pool
+        current_epoch = block_pool.cache_invalidation_epoch
+        memo = self._waiting_prefix_memos.get(request)
+
+        if memo is not None:
+            if memo.epoch != current_epoch:
+                valid_len = 0
+                for blk, ver in zip(memo.blocks, memo.versions):
+                    if blk._hash_lifecycle_version != ver:
+                        break
+                    valid_len += 1
+                if valid_len < len(memo.blocks):
+                    del memo.blocks[valid_len:]
+                    del memo.versions[valid_len:]
+                memo.epoch = current_epoch
+
+            memo_len = len(memo.blocks)
+            if memo_len >= limit:
+                return (list(memo.blocks[:limit]),), limit * block_size, 0
+
+            for block_hash in itertools.islice(block_hashes, memo_len, limit):
+                cached_block = block_pool.get_cached_block(block_hash, [0])
+                if not cached_block:
+                    break
+                blk = cached_block[0]
+                memo.blocks.append(blk)
+                memo.versions.append(blk._hash_lifecycle_version)
+            if len(memo.blocks) < _MIN_WAITING_PREFIX_MEMO_BLOCKS:
+                self._waiting_prefix_memos.pop(request, None)
+            # Return a shallow copy so external callers cannot mutate memo state.
+            return (list(memo.blocks),), len(memo.blocks) * block_size, 0
+
+        blocks: list[KVCacheBlock] = []
+        versions: list[int] = []
+        for block_hash in itertools.islice(block_hashes, limit):
+            cached_block = block_pool.get_cached_block(block_hash, [0])
+            if not cached_block:
+                break
+            blk = cached_block[0]
+            blocks.append(blk)
+            versions.append(blk._hash_lifecycle_version)
+
+        if len(blocks) >= _MIN_WAITING_PREFIX_MEMO_BLOCKS:
+            self._waiting_prefix_memos[request] = _WaitingPrefixMemo(
+                blocks=blocks,
+                versions=versions,
+                epoch=current_epoch,
+            )
+        return (list(blocks),), len(blocks) * block_size, 0
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -677,6 +786,8 @@ class KVCacheManager:
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
+            if self._waiting_prefix_memos:
+                self._waiting_prefix_memos.pop(request, None)
             return self.create_kv_cache_blocks(new_blocks)
 
         for mgr in self.coordinator.single_type_managers:
@@ -701,6 +812,8 @@ class KVCacheManager:
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
+        if self._waiting_prefix_memos:
+            self._waiting_prefix_memos.pop(request, None)
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
@@ -712,6 +825,8 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        if self._waiting_prefix_memos:
+            self._waiting_prefix_memos.pop(request, None)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -746,6 +861,8 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
+        if self._waiting_prefix_memos:
+            self._waiting_prefix_memos.pop(request, None)
         return self.coordinator.pop_blocks_for_free(request)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
@@ -769,6 +886,8 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        if self._waiting_prefix_memos:
+            self._waiting_prefix_memos.clear()
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True
