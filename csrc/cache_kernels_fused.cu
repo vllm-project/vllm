@@ -35,12 +35,13 @@ __global__ void concat_and_cache_mla_rope_fused_kernel(
                                      // rot_dim)]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
     const int block_stride, const int entry_stride, const int kv_lora_rank,
-    const int block_size, const float* kv_cache_quant_scale) {
+    const int block_size, const float* kv_cache_quant_scale,
+    const int64_t num_slots) {
   // Each thread block is responsible for one token.
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
   // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t pos = positions[token_idx];
@@ -187,7 +188,8 @@ __global__ void concat_and_cache_mla_rope_fused_kernel(
                           slot_mapping.const_data_ptr<int64_t>(),          \
                           block_stride, entry_stride, kv_lora_rank,        \
                           block_size,                                      \
-                          kv_cache_quant_scale.const_data_ptr<float>());   \
+                          kv_cache_quant_scale.const_data_ptr<float>(),    \
+                          num_slots);                                      \
                 } else {                                                   \
                   vllm::concat_and_cache_mla_rope_fused_kernel<            \
                       qk_t, cos_sin_t, false, RAW_KV_T, CACHE_T, KV_DTYPE> \
@@ -204,7 +206,8 @@ __global__ void concat_and_cache_mla_rope_fused_kernel(
                           slot_mapping.const_data_ptr<int64_t>(),          \
                           block_stride, entry_stride, kv_lora_rank,        \
                           block_size,                                      \
-                          kv_cache_quant_scale.const_data_ptr<float>());   \
+                          kv_cache_quant_scale.const_data_ptr<float>(),    \
+                          num_slots);                                      \
                 }                                                          \
               });                                                          \
         });                                                                \
@@ -286,6 +289,7 @@ void concat_and_cache_mla_rope_fused(
   int64_t kv_c_stride = kv_c.stride(0);
 
   int block_size = kv_cache.size(1);
+  const int64_t num_slots = kv_cache.size(0) * block_size;
 
   int block_stride = kv_cache.stride(0);
   int entry_stride = kv_cache.stride(1);

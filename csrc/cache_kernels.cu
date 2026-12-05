@@ -1135,7 +1135,8 @@ void concat_and_cache_mla(
     vllm::launch_concat_and_cache_nvfp4_ds_mla(
         kv_c.data_ptr(), k_pe.data_ptr(), kv_cache.data_ptr(),
         slot_mapping.const_data_ptr<int64_t>(), block_stride, entry_stride,
-        kv_c_stride, k_pe_stride, block_size, num_tokens, stream);
+        kv_c_stride, k_pe_stride, block_size, kv_cache.size(0) * block_size,
+        num_tokens, stream);
 #else
     STD_TORCH_CHECK(false,
                     "the nvfp4 ds_mla kv-cache format requires a CUDA build "
@@ -2047,9 +2048,9 @@ void cp_gather_and_upconvert_nvfp4_kv_cache(
       workspace_starts.const_data_ptr<int32_t>(),
       seq_starts.has_value() ? seq_starts.value().const_data_ptr<int32_t>()
                              : nullptr,
-      static_cast<int32_t>(batch_size), block_size, total_tokens,
-      block_table_stride, cache_block_stride, cache_entry_stride,
-      dst_entry_stride, stream);
+      static_cast<int32_t>(batch_size), block_size,
+      static_cast<int32_t>(src_cache.size(0)), total_tokens, block_table_stride,
+      cache_block_stride, cache_entry_stride, dst_entry_stride, stream);
 #else
   STD_TORCH_CHECK(false,
                   "the nvfp4 ds_mla kv-cache format requires a CUDA build "
