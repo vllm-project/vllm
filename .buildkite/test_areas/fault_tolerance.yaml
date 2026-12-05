@@ -2,6 +2,7 @@ group: Fault Tolerance
 depends_on:
   - image-build
 steps:
+# No AMD mirror: CPU-only unit tests (MI355 also runs test_engine_core_sentinel in amd-fault-tolerance-e2e-4xh100).
 - label: ":computer: (CPU) Fault Tolerance Unit Tests"
   key: fault-tolerance-cpu
   automatic_shard: true
@@ -18,6 +19,7 @@ steps:
   - pytest -v -s tests/v1/fault_tolerance/test_engine_core_sentinel.py
 
 # test_injected_fault_retry_recovers_all_ranks uses dp_size=2 (2 GPUs).
+# No AMD mirror: test_fault_tolerance_e2e requires CUDA-only nixl_ep (ROCm MoRI baseline stays on fault-tolerance-e2e-4xh100).
 - label: ":nvidia: (H100) Fault Tolerance E2E (2 GPUs)"
   key: fault-tolerance-e2e-2xh100
   optional: true

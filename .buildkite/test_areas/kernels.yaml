@@ -1168,6 +1168,7 @@ steps:
   commands:
     - pytest -v -s tests/kernels/moe/test_cutlass_moe.py
 
+# No AMD mirror: ROCm FP8 MoE coverage runs in standalone amd-fp8-moe-kernels-mi355 (test_flashinfer is CUDA-only).
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] FP8 MoE Kernels"
   key: kernels-fp8-moe-test-h200-35gb
   automatic_shard: true
@@ -1262,6 +1263,7 @@ steps:
 
 # Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
 # runtime) run on 18GB H200 MIG instead of idling a second H100.
+# No AMD mirror: amd-kernels-fusedmoe-layer-test-2-h100s already runs the full non-MoRI test_moe_layer suite.
 - label: ":nvidia: (H200 MIG 18GB) FusedMoE Layer Kernels (1 GPU)"
   key: kernels-fusedmoe-layer-test-1-gpu
   automatic_shard: true

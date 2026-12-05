@@ -138,6 +138,7 @@ steps:
       - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-large-rocm-tp4.txt --tp-size=4
 
 # 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
+# No AMD mirror: ROCm LM eval uses its own model lists (e.g. models-large-rocm-tp4.txt on lm-eval-large-models-4xh100).
 - label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
   key: lm-eval-medium-models-1xh100
   automatic_shard: true
@@ -1048,6 +1049,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-h100.txt
 
+# No AMD mirror: Humming quantization kernels are CUDA-only.
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Default TEMPORARY"
   key: lm-eval-humming-h200-35gb-default
   automatic_shard: true
@@ -1082,6 +1084,7 @@ steps:
   commands:
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/humming/config-act-h100.txt
 
+# No AMD mirror: Humming quantization kernels are CUDA-only.
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] LM Eval Humming Activation FP8/INT8 TEMPORARY"
   key: lm-eval-humming-h200-35gb-act
   automatic_shard: true

@@ -985,6 +985,7 @@ steps:
 
 # Small-model SM90 batch-invariance suites (<=8 GiB) run on 35GB H200 MIG;
 # DeepSeek-V2-Lite BF16 & Qwen3-30B-A3B FP8 (~30 GiB weights at util=0.5) stay on H100.
+# No AMD mirror: amd-batch-invariance-h100 and amd-batch-invariance-b200 already cover these suites on ROCm (vision_fa3 is CUDA-only).
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Batch Invariance"
   key: batch-invariance-h200-35gb
   automatic_shard: true
@@ -1108,6 +1109,7 @@ steps:
       - pytest -v -s tests/v1/determinism/test_mx_linear_batch_invariant.py
 
 # test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
+# No AMD mirror: tests CUDA/FlashInfer fused all-reduce + RMSNorm helpers.
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
   key: batch-invariance-distributed-2xh100
   automatic_shard: true

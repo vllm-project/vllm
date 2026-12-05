@@ -838,6 +838,7 @@ steps:
 # Single-GPU SM80/SM90 DeepSeek-V4.1 decode & quant kernel tests (<1 GiB VRAM)
 # plus host tests that import cuda.bindings run on 35GB H200 MIG instead of
 # idling 7 of 8 H100s; cuda-free CPU files run in basic-models-test-other-cpu.
+# No AMD mirror: tests/models/deepseek_v41/nvidia/ is NVIDIA SM80/SM90-only.
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] DeepSeek-V4.1 SM80 and SM90 Decode (1 GPU)"
   key: dsv41-nvidia-sm80-sm90-decode-1gpu
   optional: true

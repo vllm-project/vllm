@@ -141,6 +141,7 @@ steps:
       - "pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k 'inductor_partition and +rms_norm and +quant_fp8 and qwen3'"
 
 # 6-layer DeepSeek-V3 FP8 requires ~37.5 GiB weights alone (exceeds 35GB MIG).
+# No AMD mirror: MLAAttnFp8GroupQuantPattern is CUDA-only; ROCm quick fusions stay on fusion-e2e-quick-h100.
 - label: ":nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)"
   key: fusion-e2e-quick-deepseek-v3-h100
   automatic_shard: true

@@ -455,6 +455,7 @@ steps:
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
 
 # Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink.
+# No AMD mirror: ROCm runs test_pp_transport and test_symm_mem_allreduce in amd-distributed-compile-comm-4-gpus; symm_mem EPLB is CUDA-only.
 - label: ":nvidia: (H100) [Nightly] Distributed NVLink Comm"
   key: distributed-nvlink-comm-4xh100
   automatic_shard: true
