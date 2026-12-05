@@ -5,9 +5,8 @@
 deterministic top-k of the FP8 MQA indexer's prefill scores with adaptive key
 pruning.
 
-Uses the external `flashtopk` package (https://github.com/Tencent-Hunyuan/FlashTopK,
-Apache-2.0) pinned at commit `a5c9a277262876f236a3c133dc1f738835c2fa62` (installed
-via `pip install --no-deps` from GitHub until a PyPI wheel is published).
+Uses the external `flashtopk` package from PyPI
+(https://github.com/Tencent-Hunyuan/FlashTopK, Apache-2.0, `flashtopk==0.1.0`).
 
 Each call instantiates a transient `flashtopk.Selector` (CuTe DSL and Triton
 kernels are compiled once and cached inside `flashtopk`), so all workspace buffers
@@ -31,17 +30,12 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
-# Pinned upstream FlashTopK revision until PyPI wheels are published.
-FLASHTOPK_GIT_COMMIT = "a5c9a277262876f236a3c133dc1f738835c2fa62"
-FLASHTOPK_INSTALL_SPEC = (
-    "flashtopk @ "
-    f"git+https://github.com/Tencent-Hunyuan/FlashTopK.git@{FLASHTOPK_GIT_COMMIT}"
-)
+FLASHTOPK_VERSION = "0.1.0"
+FLASHTOPK_INSTALL_SPEC = f"flashtopk=={FLASHTOPK_VERSION}"
 
-# FlashTopK prunes keys adaptively from this many keys and rows
-# (flashtopk.plan.ADAPTIVE_MIN_KEYS / ADAPTIVE_MIN_ROWS).
+# FlashTopK prunes keys adaptively from this many keys
+# (`flashtopk.plan.ADAPTIVE_MIN_KEYS`).
 FLASHTOPK_MIN_KEYS = 1 << 17
-FLASHTOPK_MIN_ROWS = 512
 _MAX_SLICE_ROWS = 8192
 
 
@@ -57,9 +51,8 @@ def import_flashtopk():
         raise ImportError(
             "VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk requires the external "
             "`flashtopk` package (along with nvidia-cutlass-dsl and "
-            "apache-tvm-ffi from requirements/cuda.txt). Install the pinned "
-            "revision with:\n"
-            f'  pip install --no-deps "{FLASHTOPK_INSTALL_SPEC}"'
+            "apache-tvm-ffi from requirements/cuda.txt). Install it with:\n"
+            f"  pip install --no-deps {FLASHTOPK_INSTALL_SPEC}"
         ) from e
     return flashtopk
 
@@ -102,9 +95,7 @@ def flashtopk_prunes(index: int, rows: int, keys: int) -> bool:
     """Whether a call of `rows` rows and `keys` keys on `cuda:index` has enough key
     length and query rows for FlashTopK's adaptive pruning to activate."""
     ftk_plan = import_flashtopk().plan
-    min_keys = getattr(ftk_plan, "ADAPTIVE_MIN_KEYS", FLASHTOPK_MIN_KEYS)
-    min_rows = getattr(ftk_plan, "ADAPTIVE_MIN_ROWS", FLASHTOPK_MIN_ROWS)
-    if keys < min_keys or rows < min_rows:
+    if keys < ftk_plan.ADAPTIVE_MIN_KEYS or rows < ftk_plan.ADAPTIVE_MIN_ROWS:
         return False
     return ftk_plan.adaptive_threshold(index, False, keys) > 0.0
 
