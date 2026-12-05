@@ -436,6 +436,8 @@ Supported models:
 
 Flags: `--tool-call-parser kimi_k2`
 
+If generation ends with a malformed tool-call header before any arguments arrive, the parser discards that incomplete call and preserves completed calls.
+
 ### Kolibri 1 Models (`hf`)
 
 Supported models:
