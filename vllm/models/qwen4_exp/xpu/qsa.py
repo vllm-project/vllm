@@ -345,6 +345,23 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
                 "XPU Qwen4 QSA requires matching BF16 or FP8-e4m3 Q and K/V"
             )
 
+        if key_cache.dtype == torch.bfloat16:
+            from .ops.qsa_sycl import try_sycl_qsa_sparse_paged_attention
+
+            if try_sycl_qsa_sparse_paged_attention(
+                query,
+                key_cache,
+                value_cache,
+                selected_indices,
+                block_table,
+                token_to_req,
+                output,
+                output_gate=output_gate,
+                positions=positions,
+                compress_ratio=layer.indexer.compress_ratio,
+            ):
+                return
+
         from .ops.qsa import qsa_sparse_paged_attention
 
         qsa_sparse_paged_attention(
