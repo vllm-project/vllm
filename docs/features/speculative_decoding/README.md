@@ -74,6 +74,14 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
+## DFlash draft dtype
+
+A draft runs in the target's dtype, with one exception: a DFlash or DFlash2
+draft whose checkpoint is `bfloat16` keeps `bfloat16` next to a `float16`
+target, where the platform supports it. Cast to `float16`, such a draft's
+activations overflow and no draft token is accepted. XPress drafts always use
+the target's dtype.
+
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method

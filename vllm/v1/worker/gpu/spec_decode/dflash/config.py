@@ -2,13 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
+import torch
+
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
+    _get_draft_declared_config_class,
 )
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeculativeConfig
+
+logger = init_logger(__name__)
 
 
 class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
@@ -21,6 +28,10 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     supports_watermarking = True
     # Its context K/V is projected from the target's hidden states.
     projects_context_kv = True
+    # Whether a bfloat16 draft next to a float16 target runs in bfloat16 (see
+    # resolve_draft_dtype). DFlashSpeculator casts at the target/draft
+    # boundary; drafts loaded without load_dflash_model opt out.
+    runs_bf16_draft_with_fp16_target = True
 
     @classmethod
     def matches(cls, spec: "SpeculativeConfig") -> bool:
@@ -29,7 +40,57 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         assert cls.base_method is not None
+        # Before wrapping, which hides the checkpoint's own dtype.
+        cls.resolve_draft_dtype(spec)
         wrap_eagle_hf_config(spec, cls.base_method)
+
+    @classmethod
+    def resolve_draft_dtype(cls, spec: "SpeculativeConfig") -> None:
+        """Keep a bfloat16 draft in bfloat16 next to a float16 target, where
+        the platform supports it: in float16 its activations overflow. Every
+        other pairing keeps the target's dtype."""
+        from vllm.transformers_utils.model_arch_config_convertor import (
+            ModelArchConfigConvertorBase,
+        )
+
+        draft = spec.draft_model_config
+        # With method="dflash" this runs on DFlashSpeculatorConfig, so ask the
+        # config the draft model declares (e.g. XPress) whether it opts out.
+        declared = _get_draft_declared_config_class(spec)
+        config_cls = (
+            declared
+            if declared is not None and issubclass(declared, DFlashSpeculatorConfig)
+            else cls
+        )
+        if (
+            not config_cls.runs_bf16_draft_with_fp16_target
+            or draft.dtype != torch.float16
+        ):
+            return
+        checkpoint_dtype = ModelArchConfigConvertorBase.get_torch_dtype(
+            draft.hf_config,
+            draft.model,
+            revision=draft.revision,
+            config_format=draft.config_format,
+        )
+        if checkpoint_dtype != torch.bfloat16:
+            return
+        if torch.bfloat16 not in current_platform.supported_dtypes:
+            logger.warning(
+                "The %s draft %s was trained in bfloat16, which this platform "
+                "does not support; running it in float16, where its activations "
+                "may overflow and few drafts be accepted.",
+                cls.base_method,
+                draft.model,
+            )
+            return
+        logger.info(
+            "Running the bfloat16 %s draft %s in bfloat16 next to the float16 "
+            "target: in float16 its activations overflow.",
+            cls.base_method,
+            draft.model,
+        )
+        draft.dtype = torch.bfloat16
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
