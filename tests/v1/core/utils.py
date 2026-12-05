@@ -8,6 +8,7 @@ from vllm.config import (
     CacheConfig,
     DiffusionConfig,
     ECTransferConfig,
+    FaultToleranceConfig,
     KVTransferConfig,
     LoRAConfig,
     ModelConfig,
@@ -103,6 +104,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    enable_nan_fault_tolerance: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -228,6 +230,9 @@ def create_scheduler(
         parallel_config=ParallelConfig(
             pipeline_parallel_size=pipeline_parallel_size,
             data_parallel_size=data_parallel_size,
+            fault_tolerance_config=FaultToleranceConfig(
+                enable_nan_fault_tolerance=enable_nan_fault_tolerance
+            ),
         ),
         kv_transfer_config=kv_transfer_config,
         speculative_config=speculative_config,
@@ -237,6 +242,7 @@ def create_scheduler(
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
             enable_logging_iteration_details=enable_logging_iteration_details,
+            enable_detect_nans_in_logits=enable_nan_fault_tolerance,
         ),
     )
     if kv_cache_layer_config is None:

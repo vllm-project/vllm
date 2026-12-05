@@ -461,3 +461,22 @@ def test_engine_core_watermarking_overrides_frontend_flag(frontend, reported):
         lora_name=None,
     )
     assert req_stats.is_watermarked == (frontend if reported is None else reported)
+
+
+def test_nan_metrics_follow_output_without_legacy_env(monkeypatch):
+    """Engine-argument detection must count NaNs even with the legacy flag off."""
+    monkeypatch.setenv("VLLM_COMPUTE_NANS_IN_LOGITS", "0")
+    stats = IterationStats()
+    request_stats = RequestStateStats(arrival_time=0.0)
+    for num_nans, corrupted in [(0, False), (3, True), (0, True)]:
+        stats.update_from_output(
+            EngineCoreOutput(
+                request_id="request", new_token_ids=[1], num_nans_in_logits=num_nans
+            ),
+            engine_core_timestamp=1.0,
+            is_prefilling=False,
+            req_stats=request_stats,
+            lora_states=LoRARequestStates(),
+            lora_name=None,
+        )
+        assert request_stats.is_corrupted is corrupted

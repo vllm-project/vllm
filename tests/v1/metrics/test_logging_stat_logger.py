@@ -138,11 +138,11 @@ def test_iteration_lines_have_an_elapsed_time_only_when_timed(manager, caplog_vl
     ]
 
 
-def test_preemptions_and_corrupted_render(manager, caplog_vllm, monkeypatch):
+def test_preemptions_and_corrupted_render(_mock_prometheus, caplog_vllm):
     caplog_vllm.set_level(logging.DEBUG, logger=LOGGER_NAME)
-    monkeypatch.setattr(
-        "vllm.v1.metrics.loggers.envs.VLLM_COMPUTE_NANS_IN_LOGITS", True
-    )
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.observability_config.enable_detect_nans_in_logits = True
+    manager = StatLoggerManager(config)
     it = _iteration(gen_tokens=10)
     it.num_corrupted_reqs = 2
     manager.record(SchedulerStats(num_preempted_reqs=5), it)

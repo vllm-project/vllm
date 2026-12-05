@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import numpy as np
 import torch
 
-import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.logger import init_logger
@@ -545,7 +544,6 @@ class CPUSampler:
         return_sampling_mask: bool = False,
     ):
         self.logprobs_mode = logprobs_mode
-        self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
@@ -613,10 +611,6 @@ class CPUSampler:
         input_ids = input_batch.input_ids[input_batch.logits_indices]
         seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
 
-        # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
-        # that num_nans is computed before applying penalties and temperature.
-        num_nans = get_num_nans(logits) if self.compute_nans else None
-
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
         sampled, processed_logits = self.sample(
@@ -682,7 +676,7 @@ class CPUSampler:
             # token per request.
             sampled_token_ids=sampled.view(-1, 1),
             logprobs_tensors=logprobs_tensors,
-            num_nans=num_nans,
+            num_nans=None,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
