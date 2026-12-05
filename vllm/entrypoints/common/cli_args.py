@@ -164,7 +164,8 @@ class BaseFrontendArgs:
     """If set to True, including usage on every request."""
     sse_keep_alive_interval: int = 0
     """Send an SSE keep-alive comment line every this many seconds when a
-    `/v1/chat/completions` or `/v1/completions` streaming response is idle
+    `/v1/chat/completions`, `/v1/completions` or `/v1/messages` streaming
+    response is idle
     (queued, prefill, or between tokens), to prevent reverse proxies/tunnels
     with read timeouts from closing the connection. Defaults to 0, which
     disables keep-alive comments entirely.
