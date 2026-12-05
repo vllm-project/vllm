@@ -354,7 +354,8 @@ class MonoLmHead:
         return (
             req_states.num_computed_tokens.gpu,
             req_states.last_sampled_tokens,
-            sampler.penalties_state.output_bin_counts,
+            # Output penalty counts are computed on the fly in PenaltiesState.apply().
+            None,
             query_start_loc,
             req_states.all_token_ids.gpu,
             req_states.total_len.gpu,

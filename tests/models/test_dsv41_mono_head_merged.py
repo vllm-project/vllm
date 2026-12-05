@@ -142,7 +142,6 @@ def _state(it: int, device) -> dict[str, torch.Tensor]:
 
     state = dict(
         num_computed=rand(0, 100, (MAX_REQS,), 0),
-        bins=rand(0, 3, (MAX_REQS, VOCAB), 1),
         all_ids=torch.zeros(MAX_REQS, MAX_LEN),
         total_len=rand(20, 100, (MAX_REQS,), 2),
     )
@@ -224,7 +223,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         st_ref = _state(it, device)
         post_update(
             c["idx_mapping"], st_ref["num_computed"], st_ref["last_sampled"],
-            st_ref["bins"], smp_r, ns_r, nr_r, qsl, st_ref["all_ids"],
+            smp_r, ns_r, nr_r, qsl, st_ref["all_ids"],
             st_ref["total_len"],
         )  # fmt: skip
         drafted_r = (draft_tokens[c["idx_mapping"]] != -1).sum(dim=-1)
@@ -246,7 +245,7 @@ def _check_head(rank: int, tp_group, device) -> None:
         smp = torch.full_like(smp_r, -1)
         ns, nr = torch.empty_like(ns_r), torch.empty_like(nr_r)
         drafted, verified = torch.empty_like(drafted_r), torch.empty_like(verified_r)
-        post = (st["num_computed"], st["last_sampled"], st["bins"], qsl,
+        post = (st["num_computed"], st["last_sampled"], None, qsl,
                 st["all_ids"], st["total_len"])  # fmt: skip
         head.final(
             tag, smp, ns, nr, cu, c["idx_mapping"], c["local_pos"],

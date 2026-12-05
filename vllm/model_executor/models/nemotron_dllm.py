@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -635,12 +634,6 @@ class NemotronLabsDiffusionModelState(ModelState):
     num_new_sampled_tokens_per_step: int = 0
 
 
-# Penalty stub for the diffusion path: the runner reads
-# penalties_state.output_bin_counts, and post_update treats None as
-# "no penalty bookkeeping".
-_NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
-
-
 class MaskedDiffusionSampler:
     """Masked diffusion with per-request sampling temperatures.
 
@@ -711,10 +704,6 @@ class MaskedDiffusionSampler:
 
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
-
-    @property
-    def penalties_state(self):
-        return _NO_PENALTIES_STATE
 
     # ------------------------------------------------------------------
     # Prefill
