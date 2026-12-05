@@ -276,6 +276,55 @@ mod tests {
         );
     }
 
+    /// The media origin's status is classified, never passed through to the
+    /// caller. HTTP 408/429 stay internal; exhausted 5xx failures are 422.
+    #[test]
+    fn media_http_errors_match_python_status_and_envelope() {
+        let mut responses = Vec::new();
+        for status in [400, 403, 404, 408, 422, 429, 500, 503] {
+            let response = axum::http::Response::builder().status(status).body("").unwrap();
+            let error = reqwest_0_13::Response::from(response).error_for_status().unwrap_err();
+            let error = vllm_chat::Error::from(llm_multimodal::MultiModalError::Media(
+                llm_multimodal::MediaConnectorError::Http(error),
+            ));
+            let error = chat_request_error("chat failed", error);
+            let body = error.to_error_response();
+            responses.push(format!(
+                "{status} -> {} {}: code={}, param={:?}",
+                error.status_code().as_u16(),
+                body.error.error_type,
+                body.error.code,
+                body.error.param,
+            ));
+        }
+        expect![[r#"
+            [
+                "400 -> 422 UnprocessableEntityError: code=422, param=None",
+                "403 -> 422 UnprocessableEntityError: code=422, param=None",
+                "404 -> 422 UnprocessableEntityError: code=422, param=None",
+                "408 -> 500 InternalServerError: code=500, param=None",
+                "422 -> 422 UnprocessableEntityError: code=422, param=None",
+                "429 -> 500 InternalServerError: code=500, param=None",
+                "500 -> 422 UnprocessableEntityError: code=422, param=None",
+                "503 -> 422 UnprocessableEntityError: code=422, param=None",
+            ]
+        "#]]
+        .assert_debug_eq(&responses);
+    }
+
+    #[test]
+    fn local_media_read_failures_stay_internal() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let error = llm_multimodal::MediaConnectorError::Io(std::io::Error::from(kind));
+            let error = chat_request_error("chat failed", error.into());
+            assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(error.to_error_response().error.code, 500);
+        }
+    }
+
     /// Each error class serializes like Python's `ErrorInfo`: the class name
     /// in `type` and the HTTP status as an integer `code`.
     #[test]
@@ -475,7 +524,7 @@ mod tests {
         expect![[r#"
             {"error":{"message":"media host 'unreachable.invalid' could not be resolved: no such host","type":"UnprocessableEntityError","param":null,"code":422}}
             {"error":{"message":"media fetch of https://example.com/a.png timed out after 5s","type":"UnprocessableEntityError","param":null,"code":422}}
-            {"error":{"message":"invalid media URL: relative URL without a base","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"invalid media URL: relative URL without a base","type":"BadRequestError","param":null,"code":400}}
             {"error":{"message":"data URL parse error: missing comma","type":"BadRequestError","param":null,"code":400}}
             {"error":{"message":"failed to submit chat request: I/O error while decoding media: broken pipe","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&rendered);
     }
