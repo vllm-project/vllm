@@ -22,6 +22,7 @@ from vllm.distributed.eplb.eplb_state import (
 )
 from vllm.distributed.eplb.policy import EplbStats
 from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
+from vllm.distributed.eplb.policy.node_spread import NodeSpreadEplbPolicy
 from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
     EplbPolicyProcessError,
@@ -825,3 +826,57 @@ def test_preserve_intragpu_slots(
         num_ranks,
         slots_per_gpu,
     )
+
+
+def _node_spread(weight, num_replicas, num_nodes, num_gpus, old=None):
+    stats = EplbStats(torch.tensor(weight), num_replicas, 1, num_nodes, num_gpus)
+    return NodeSpreadEplbPolicy().rebalance_experts(stats, old)
+
+
+@pytest.mark.parametrize(
+    "num_layers,num_logical,num_replicas,num_nodes,num_gpus",
+    [(3, 16, 32, 2, 8), (2, 64, 80, 2, 16), (2, 60, 72, 3, 12), (1, 8, 32, 4, 8)],
+)
+def test_node_spread_spreads_replicas(
+    num_layers, num_logical, num_replicas, num_nodes, num_gpus
+):
+    rng = np.random.default_rng(0)
+    weight = rng.zipf(1.5, (num_layers, num_logical)).clip(max=1000).astype(float)
+    phy2log = _node_spread(weight, num_replicas, num_nodes, num_gpus).numpy()
+    slots_per_gpu = num_replicas // num_gpus
+    gpus_per_node = num_gpus // num_nodes
+
+    # Same replica counts as the default policy, every slot filled.
+    _, expected_cnt = DefaultEplbPolicy.replicate_experts(weight, num_replicas)
+    for layer in range(num_layers):
+        cnt = np.bincount(phy2log[layer], minlength=num_logical)
+        np.testing.assert_array_equal(cnt, expected_cnt[layer])
+        gpu = np.arange(num_replicas) // slots_per_gpu
+        node = gpu // gpus_per_node
+        for expert in range(num_logical):
+            slots = np.flatnonzero(phy2log[layer] == expert)
+            # No node holds two more replicas of an expert than another.
+            per_node = np.bincount(node[slots], minlength=num_nodes)
+            assert per_node.max() - per_node.min() <= 1
+            # Replicas on one node use distinct GPUs while they can.
+            for n in range(num_nodes):
+                on_node = gpu[slots][node[slots] == n]
+                if len(on_node) <= gpus_per_node:
+                    assert len(set(on_node)) == len(on_node)
+
+
+def test_node_spread_single_node_is_default():
+    weight = torch.tensor([[90, 132, 40, 61, 104, 165, 39, 4, 73, 56, 183, 86]])
+    stats = EplbStats(weight, 16, 1, 1, 4)
+    torch.testing.assert_close(
+        NodeSpreadEplbPolicy().rebalance_experts(stats),
+        DefaultEplbPolicy().rebalance_experts(stats),
+    )
+
+
+def test_node_spread_keeps_slots_for_unchanged_load():
+    weight = np.array([[90, 132, 40, 61, 104, 165, 39, 4, 73, 56, 183, 86]], float)
+    first = _node_spread(weight, 16, 2, 8)
+    # A GPU-local reshuffle of the old placement must be undone.
+    old = first.reshape(1, 8, 2).flip(-1).reshape(1, 16)
+    torch.testing.assert_close(_node_spread(weight, 16, 2, 8, old), old)
