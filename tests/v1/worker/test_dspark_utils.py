@@ -232,7 +232,9 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
         lambda _: {"target": layer, "draft": layer},
     )
     runner = object.__new__(model_runner.GPUModelRunner)
-    runner.vllm_config = None
+    runner.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(sliding_window_cache_dtype=None)
+    )
     runner.dcp_size = 4
     runner.speculator = object.__new__(DFlashSpeculator)
     runner.speculator.dcp_size = draft_dcp_size
