@@ -14,29 +14,85 @@ serde_json.workspace = true
 serde_with.workspace = true
 thiserror-ext.workspace = true
 time.workspace = true
+tracing.workspace = true
 vllm-chat.workspace = true
 vllm-parser.workspace = true
 vllm-text.workspace = true
 vllm-tokenizer.workspace = true
+winnow.workspace = true
+xgrammar-structural-tag.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+clap.workspace = true
+criterion.workspace = true
+easy-ext.workspace = true
 expect-test.workspace = true
 futures.workspace = true
 half.workspace = true
 itertools.workspace = true
 paste.workspace = true
+regex.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serial_test.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
 vllm-chat = { workspace = true, features = ["test-util"] }
 vllm-engine-core-client.workspace = true
 vllm-llm.workspace = true
 vllm-parser = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
-xgrammar-structural-tag.workspace = true
+
+[[bench]]
+name = "deepseek_v3"
+harness = false
+
+[[bench]]
+name = "deepseek_v31"
+harness = false
+
+[[bench]]
+name = "deepseek_v32"
+harness = false
+
+[[bench]]
+name = "qwen3_coder"
+harness = false
+
+[[bench]]
+name = "qwen3_json"
+harness = false
+
+[[bench]]
+name = "llama3_json"
+harness = false
+
+[[bench]]
+name = "minimax_m2"
+harness = false
+
+[[bench]]
+name = "glm45_moe"
+harness = false
+
+[[bench]]
+name = "kimi_k2"
+harness = false
+
+[[bench]]
+name = "gemma4"
+harness = false
+
+[[bench]]
+name = "granite4"
+harness = false
+
+[[bench]]
+name = "kimi_k3"
+harness = false
 
 [lints]
 workspace = true

@@ -5,7 +5,12 @@
 
 use vllm_chat::ModelRegistry;
 use vllm_parser::reasoning::MiMoReasoningParser;
-use vllm_parser::tool::MiMoToolParser;
+
+use self::tool::mimo::MiMoToolParser;
+
+mod tool {
+    pub(super) mod mimo;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

@@ -4,7 +4,12 @@
 //! Gemma 4: the `gemma4` unified parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::Gemma4UnifiedParser;
+
+use self::unified::gemma4::Gemma4UnifiedParser;
+
+mod unified {
+    pub(super) mod gemma4;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

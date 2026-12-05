@@ -14,6 +14,9 @@ use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode, ResolvedToolContext,
 };
+use vllm_parser::reasoning::{ReasoningParser, ReasoningParserContext};
+use vllm_parser::tool::{Tool, ToolParser, ToolParserContext};
+use vllm_tokenizer::DynTokenizer;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 /// Options for constructing a [`ChatRequest`] from a fixture file.
@@ -366,6 +369,24 @@ pub(crate) fn tool_search_request(references: &[&str]) -> ChatRequest {
         .template_kwargs
         .insert("thinking".into(), Value::Bool(false));
     request
+}
+
+/// Create the reasoning parser registered as `name` in the built-in registry.
+pub(crate) fn reasoning_parser(name: &str, tokenizer: DynTokenizer) -> Box<dyn ReasoningParser> {
+    let registry = crate::registry();
+    let create = registry.reasoning_parsers.get(name).expect("registered reasoning parser");
+    create(ReasoningParserContext { tokenizer }).unwrap()
+}
+
+/// Create the tool parser registered as `name` in the built-in registry.
+pub(crate) fn tool_parser(
+    name: &str,
+    tools: &[Tool],
+    tokenizer: DynTokenizer,
+) -> Box<dyn ToolParser> {
+    let registry = crate::registry();
+    let create = registry.tool_parsers.get(name).expect("registered tool parser");
+    create(ToolParserContext { tools, tokenizer }).unwrap()
 }
 
 /// Resolve the multimodal spec for `metadata` through the built-in registry.

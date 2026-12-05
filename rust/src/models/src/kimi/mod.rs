@@ -5,13 +5,23 @@
 //! reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::{KimiK2ReasoningParser, KimiReasoningParser};
-use vllm_parser::tool::KimiK2ToolParser;
-use vllm_parser::unified::KimiK3UnifiedParser;
+use vllm_parser::reasoning::KimiK2ReasoningParser;
 
+use self::reasoning::kimi::KimiReasoningParser;
 use self::renderer::{KIMI_K31_MODEL_TYPE, KimiK3ChatRenderer};
+use self::tool::kimi_k2::KimiK2ToolParser;
+use self::unified::kimi_k3::KimiK3UnifiedParser;
 
+mod reasoning {
+    pub(super) mod kimi;
+}
 mod renderer;
+mod tool {
+    pub(super) mod kimi_k2;
+}
+mod unified {
+    pub(super) mod kimi_k3;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

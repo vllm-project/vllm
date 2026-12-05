@@ -4,11 +4,14 @@
 //! Ergo: the `ergo` renderer and unified parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::ErgoUnifiedParser;
 
 use self::renderer::ErgoChatRenderer;
+use self::unified::ergo::ErgoUnifiedParser;
 
 mod renderer;
+mod unified {
+    pub(super) mod ergo;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

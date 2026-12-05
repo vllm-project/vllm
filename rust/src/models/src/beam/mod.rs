@@ -4,7 +4,12 @@
 //! Beam: the `beam` unified parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::BeamUnifiedParser;
+
+use self::unified::beam::BeamUnifiedParser;
+
+mod unified {
+    pub(super) mod beam;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry.unified_parsers.register("beam", BeamUnifiedParser::create);

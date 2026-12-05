@@ -5,12 +5,19 @@
 //! parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::{Glm45ReasoningParser, Glm47ReasoningParser};
-use vllm_parser::tool::{Glm45MoeToolParser, Glm47MoeToolParser};
+use vllm_parser::reasoning::Glm47ReasoningParser;
 
+use self::reasoning::glm45::Glm45ReasoningParser;
 use self::renderer::{GLM5_NEXT_MODEL_TYPE, Glm5NextChatRenderer};
+use self::tool::glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 
+mod reasoning {
+    pub(super) mod glm45;
+}
 mod renderer;
+mod tool {
+    pub(super) mod glm_xml;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

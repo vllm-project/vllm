@@ -4,12 +4,22 @@
 //! HY: the HY3 and HY4 unified parsers and the HY4-VL multimodal spec.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::unified::{HyV3UnifiedParser, HyV4UnifiedParser};
+
+use self::unified::hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 
 mod multimodal {
     pub(super) mod hy_v4_vl;
     #[cfg(test)]
     mod tests;
+}
+mod reasoning {
+    pub(super) mod hy;
+}
+mod tool {
+    pub(super) mod hy;
+}
+mod unified {
+    pub(super) mod hy;
 }
 
 pub(crate) fn register(registry: &mut ModelRegistry) {

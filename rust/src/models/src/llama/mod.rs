@@ -4,7 +4,12 @@
 //! Llama 3 and 4: the JSON tool parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::tool::Llama3JsonToolParser;
+
+use self::tool::llama::Llama3JsonToolParser;
+
+mod tool {
+    pub(super) mod llama;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

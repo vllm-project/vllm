@@ -4,7 +4,12 @@
 //! InternLM2: the `internlm` tool parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::tool::Internlm2ToolParser;
+
+use self::tool::internlm2::Internlm2ToolParser;
+
+mod tool {
+    pub(super) mod internlm2;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

@@ -13,8 +13,8 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-server` | HTTP and gRPC entry points, wire DTOs and wire-level validation, lowering DTOs into chat or text requests, building responses, error mapping |
 | `vllm-proto` | gRPC protobuf definitions |
 | `vllm-chat` | Chat template rendering, multimodal inputs, structured assistant events, driving reasoning and tool parsers, response aggregation |
-| `vllm-parser` | Streaming reasoning and tool-call parsers and output grammars; protocol recognition only |
-| `vllm-models` | Model families: their registration rows, native renderers and multimodal specs, registered into a `ModelRegistry` |
+| `vllm-parser` | Parser traits, the shared parsing building blocks (marker scanners, the delimited reasoning parser, JSON tool-call scaffolding), the generic `hf` and combined parsers, and output grammars; protocol recognition only |
+| `vllm-models` | Model families: their registration rows, native renderers, reasoning, tool, and unified parsers, and multimodal specs, registered into a `ModelRegistry` |
 | `vllm-text` | Prompt text handling, tokenizer and model loading, incremental detokenization, lowering text requests into engine generate requests |
 | `vllm-tokenizer` | Tokenizer backends and incremental decoding |
 | `vllm-llm` | Token-in/token-out facade over the engine client, with request timing, metrics, and stats |

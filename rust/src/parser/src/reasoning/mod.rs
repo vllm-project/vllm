@@ -17,17 +17,10 @@
 //! usually reuse one parser here because the prompt token IDs already tell us
 //! which state the stream is entering with.
 
-mod cohere_cmd;
 mod deepseek_r1;
 mod deepseek_v3;
 mod delimited;
-mod glm45;
-mod hy;
-mod kimi;
-mod minimax_m3;
-mod mistral;
 mod qwen3;
-mod seed_oss;
 mod step3p5;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
@@ -39,19 +32,12 @@ use xgrammar_structural_tag::format::Format;
 
 use crate::output_grammar::{self, OutputGrammarContext};
 
-pub use self::cohere_cmd::CohereCmdReasoningParser;
 pub use self::deepseek_r1::DeepSeekR1ReasoningParser;
 pub use self::deepseek_v3::DeepSeekV3ReasoningParser;
 pub use self::delimited::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, last_reasoning_boundary,
 };
-pub use self::glm45::Glm45ReasoningParser;
-pub(crate) use self::hy::HyReasoningParser;
-pub use self::kimi::KimiReasoningParser;
-pub use self::minimax_m3::MiniMaxM3ReasoningParser;
-pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
-pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
 
 /// Nemotron V3 and Step3p5 frame all three reasoning boundaries with one newline.

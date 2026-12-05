@@ -769,9 +769,7 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
         (r#"{"city":}"#, StatusCode::INTERNAL_SERVER_ERROR),
     ] {
         let output = format!(
-            "Checking the weather. <|tool_calls_section_begin|>\
-             <|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>\
-             {arguments}<|tool_call_end|><|tool_calls_section_end|>"
+            r#"Checking the weather. <tool_call>{{"name": "get_weather", "arguments": {arguments}}}</tool_call>"#
         );
         let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
             b"engine-messages-log-outputs",
@@ -779,7 +777,7 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
                 (token_ids(&output), None),
                 (vec![], Some(EngineCoreFinishReason::Stop)),
             ],
-            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            Arc::new(FakeChatBackend::with_model_id("test/tool-call-ids")),
         )
         .await;
         let mut app = build_router(Arc::new(
@@ -812,13 +810,11 @@ async fn messages_logs_completion_only_after_tool_arguments_are_decoded() {
     }
 }
 
-const KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
-    "<|tool_calls_section_begin|>",
-    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
-    r#"{"city":"Paris"}"#,
-    "<|tool_call_end|>",
-    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
-    r#"{"city":"#,
+/// Two calls to `get_weather`, the second cut off inside its arguments. The
+/// parser reports the IDs `functions.get_weather:0` and `:1`.
+const OUTPUT_WITH_TRUNCATED_TOOL_CALL: &str = concat!(
+    r#"<tool_call>{"name": "get_weather", "arguments": {"city":"Paris"}}</tool_call>"#,
+    r#"<tool_call>{"name": "get_weather", "arguments": {"city":"#,
 );
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -830,12 +826,12 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
         (false, Some(STOP_SEQUENCE), "stop_sequence"),
         (true, Some(STOP_SEQUENCE), "stop_sequence"),
     ] {
-        let mut output = KIMI_OUTPUT_WITH_TRUNCATED_TOOL_CALL.to_owned();
+        let mut output = OUTPUT_WITH_TRUNCATED_TOOL_CALL.to_owned();
         if let Some(stop) = stop_sequence {
             output.push_str(stop);
         }
         let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
-            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            Arc::new(FakeChatBackend::with_model_id("test/tool-call-ids")),
             vec![(token_ids(&output), Some(EngineCoreFinishReason::Length))],
         )
         .await;
@@ -894,15 +890,10 @@ async fn truncated_tool_calls_preserve_ids_and_stop_reason() {
     }
 }
 
-const KIMI_OUTPUT_WITH_TWO_TOOL_CALLS: &str = concat!(
-    "<|tool_calls_section_begin|>",
-    "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>",
-    r#"{"city":"Paris"}"#,
-    "<|tool_call_end|>",
-    "<|tool_call_begin|>functions.get_weather:1<|tool_call_argument_begin|>",
-    r#"{"city":"Rome"}"#,
-    "<|tool_call_end|>",
-    "<|tool_calls_section_end|>",
+/// Two calls to `get_weather`.
+const OUTPUT_WITH_TWO_TOOL_CALLS: &str = concat!(
+    r#"<tool_call>{"name": "get_weather", "arguments": {"city":"Paris"}}</tool_call>"#,
+    r#"<tool_call>{"name": "get_weather", "arguments": {"city":"Rome"}}</tool_call>"#,
 );
 
 /// Like Python, which declares `disable_parallel_tool_use` as `bool | None`,
@@ -918,9 +909,9 @@ async fn messages_treat_null_disable_parallel_tool_use_as_omitted() {
         (Some(json!(true)), 1),
     ] {
         let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
-            Arc::new(FakeChatBackend::with_model_id("moonshotai/Kimi-K2.5")),
+            Arc::new(FakeChatBackend::with_model_id("test/tool-call-ids")),
             vec![(
-                token_ids(KIMI_OUTPUT_WITH_TWO_TOOL_CALLS),
+                token_ids(OUTPUT_WITH_TWO_TOOL_CALLS),
                 Some(EngineCoreFinishReason::Stop),
             )],
         )

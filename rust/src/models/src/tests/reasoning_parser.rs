@@ -4,7 +4,14 @@
 use std::sync::Arc;
 
 use vllm_chat::ReasoningParserRegistry;
-use vllm_tokenizer::test_utils::TestTokenizer;
+use vllm_parser::reasoning::test_utils::{
+    MINIMAX_THINK_START_ID, MM_THINK_START_ID, SEED_THINK_START_ID, START_THINKING_ID,
+    THINK_START_ID, attributed_chunks, collect_attributed, fake_tokenizer,
+};
+use vllm_tokenizer::Tokenizer as _;
+use vllm_tokenizer::test_utils::{TestTokenizer, decode_ids};
+
+use crate::test_utils::reasoning_parser;
 
 /// The built-in reasoning parsers.
 fn builtin() -> ReasoningParserRegistry {
@@ -64,5 +71,88 @@ fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
                 "{model} split {split}"
             );
         }
+    }
+}
+
+/// One delimited reasoning family: registered name, start token ID, and end
+/// delimiter in [`fake_tokenizer`].
+type FamilyCase = (&'static str, u32, &'static str);
+
+/// The reasoning families built on
+/// [`DelimitedReasoningParser`](vllm_parser::reasoning::DelimitedReasoningParser). DeepSeek V4,
+/// GLM-4.7, Kimi K2, and MiMo alias the DeepSeek V3 parser.
+fn delimited_families() -> Vec<FamilyCase> {
+    vec![
+        ("qwen3", THINK_START_ID, "</think>"),
+        ("deepseek_r1", THINK_START_ID, "</think>"),
+        ("deepseek_v3", THINK_START_ID, "</think>"),
+        ("glm45", THINK_START_ID, "</think>"),
+        ("kimi", MINIMAX_THINK_START_ID, "◁/think▷"),
+        ("cohere_cmd", START_THINKING_ID, "<|END_THINKING|>"),
+        ("seed_oss", SEED_THINK_START_ID, "</seed:think>"),
+        ("minimax_m3", MM_THINK_START_ID, "</mm:think>"),
+        ("step3p5", THINK_START_ID, "</think>"),
+    ]
+}
+
+#[test]
+fn deepseek_v3_preserves_special_tokens_only_for_special_delimiters() {
+    let create = |tokenizer: TestTokenizer| reasoning_parser("deepseek_v3", Arc::new(tokenizer));
+    let special = TestTokenizer::new()
+        .with_regular_token("<think>", 300)
+        .with_special_token("</think>", 301);
+
+    assert!(!create(fake_tokenizer()).preserve_special_tokens());
+    assert!(create(special).preserve_special_tokens());
+}
+
+#[test]
+fn reasoning_parsers_conserve_token_attributions() {
+    for (name, think_start_id, end_marker) in delimited_families() {
+        let mut parser = reasoning_parser(name, Arc::new(fake_tokenizer()));
+        // Prompt prefills the start marker, opening reasoning before the stream.
+        parser.initialize(&[think_start_id]).unwrap();
+
+        // Script: reasoning text (1), a zero-width token inside reasoning (2),
+        // the end marker token, then visible content (4). The zero-width token
+        // is attributed to reasoning, matching Python's current-state rule;
+        // the marker token is dropped with its span.
+        let chunks = attributed_chunks(&[Some("reason"), None, Some(end_marker), Some("answer")]);
+
+        let collected = collect_attributed(parser.as_mut(), chunks);
+
+        assert_eq!(collected.reasoning_text, "reason", "{name}");
+        assert_eq!(collected.content_text, "answer", "{name}");
+        assert_eq!(collected.reasoning_ids, [1, 2], "{name}");
+        assert_eq!(collected.content_ids, [4], "{name}");
+    }
+}
+
+#[test]
+fn delimited_families_end_reasoning_only_at_the_dedicated_end_token() {
+    let tokenizer = fake_tokenizer();
+    let dedicated = |text: &str| tokenizer.encode(text, false).unwrap();
+    for (name, think_start_id, end_marker) in delimited_families() {
+        let mut parser = reasoning_parser(name, Arc::new(fake_tokenizer()));
+        parser.initialize(&[think_start_id]).unwrap();
+
+        // The model quotes the end delimiter with ordinary tokens, then ends
+        // reasoning with the dedicated token.
+        let ids = [
+            dedicated("quote "),
+            tokenizer.encode_ordinary(end_marker).unwrap(),
+            dedicated(" then"),
+            dedicated(end_marker),
+            dedicated("answer"),
+        ]
+        .concat();
+        let collected = collect_attributed(parser.as_mut(), vec![decode_ids(&tokenizer, &ids)]);
+
+        assert_eq!(
+            collected.reasoning_text,
+            format!("quote {end_marker} then"),
+            "{name}"
+        );
+        assert_eq!(collected.content_text, "answer", "{name}");
     }
 }

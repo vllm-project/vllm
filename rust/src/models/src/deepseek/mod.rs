@@ -9,20 +9,24 @@ use vllm_parser::reasoning::{
     DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, DeepSeekV4ReasoningParser,
     DeepSeekV41ReasoningParser,
 };
-use vllm_parser::tool::{
-    DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
-    DeepSeekV41ToolParser,
-};
 
 use self::renderer::deepseek_v4::DeepSeekV4ChatRenderer;
 use self::renderer::deepseek_v32::DeepSeekV32ChatRenderer;
 use self::renderer::deepseek_v41::DeepSeekV41ChatRenderer;
+use self::tool::deepseek_dsml::{
+    DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser,
+};
+use self::tool::deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
 
 mod renderer {
     pub(super) mod deepseek_v32;
     pub(super) mod deepseek_v4;
     pub(super) mod deepseek_v41;
     mod encoding;
+}
+mod tool {
+    pub(super) mod deepseek_dsml;
+    pub(super) mod deepseek_json;
 }
 
 pub(crate) fn register(registry: &mut ModelRegistry) {

@@ -5228,11 +5228,9 @@ version = "0.1.0"
 name = "vllm-chat"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "asynk-strim-attr",
  "bytes",
  "chrono",
- "clap",
  "easy-ext",
  "expect-test",
  "futures",
@@ -5448,6 +5446,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "clap",
+ "criterion",
+ "easy-ext",
  "expect-test",
  "futures",
  "half",
@@ -5456,6 +5457,7 @@ dependencies = [
  "llm-multimodal",
  "ndarray",
  "paste",
+ "regex",
  "serde",
  "serde-json-fmt",
  "serde_json",
@@ -5465,12 +5467,16 @@ dependencies = [
  "thiserror-ext",
  "time",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "vllm-chat",
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-parser",
  "vllm-text",
  "vllm-tokenizer",
+ "winnow",
  "xgrammar-structural-tag",
 ]
 
@@ -5479,7 +5485,6 @@ name = "vllm-parser"
 version = "0.1.0"
 dependencies = [
  "auto_impl",
- "criterion",
  "easy-ext",
  "educe",
  "expect-test",
@@ -5595,6 +5600,7 @@ dependencies = [
  "vllm-text",
  "vllm-tokenizer",
  "vllm-tracing",
+ "xgrammar-structural-tag",
  "zeromq",
 ]
 

@@ -30,8 +30,9 @@ connects to it via the `async-openai` Rust client, lists models, and then checks
 that a streamed chat completion yields the assistant role chunk, final-answer
 content chunks, and a terminal finish chunk. This example intentionally uses
 `async-openai`'s standard typed `create_stream` API instead of BYOT, so it does
-not inspect the nonstandard `reasoning_content` field even though the Rust
-server may emit it for reasoning-capable models such as Qwen3. For reasoning
+not inspect the nonstandard `reasoning_content` field. It also serves the
+generic frontend without the model families of `vllm-models`, so no reasoning
+parser applies and Qwen3's reasoning arrives as visible content. For reasoning
 behavior itself, use the `vllm-chat` smoke test or the `vllm-server`
 route tests.
 

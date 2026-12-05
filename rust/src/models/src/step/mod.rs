@@ -8,12 +8,16 @@ use vllm_chat::ModelRegistry;
 use vllm_parser::reasoning::{
     DeepSeekV3ReasoningParser, Step3ReasoningParser, Step3p5ReasoningParser,
 };
-use vllm_parser::tool::Step5ToolParser;
+
+use self::tool::step5::Step5ToolParser;
 
 mod multimodal {
     pub(super) mod step3_vl;
     #[cfg(test)]
     mod tests;
+}
+mod tool {
+    pub(super) mod step5;
 }
 
 pub(crate) fn register(registry: &mut ModelRegistry) {

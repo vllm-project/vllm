@@ -7,11 +7,19 @@
 use vllm_chat::ModelRegistry;
 use vllm_chat::multimodal::MmModality;
 use vllm_parser::reasoning::{DeepSeekV3ReasoningParser, Qwen3ReasoningParser};
-use vllm_parser::tool::{Qwen3CoderToolParser, Qwen3JsonToolParser};
 
 use self::renderer::Qwen4ChatRenderer;
+use self::tool::qwen::Qwen3JsonToolParser;
+
+// The Qwen Coder XML tool format, exported to the families that adopt it with
+// their own markers (MiMo, Seed-OSS, Step 5).
+pub(crate) use self::tool::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
 
 mod renderer;
+mod tool {
+    pub(super) mod qwen;
+    pub(super) mod qwen_coder;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry
