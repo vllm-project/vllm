@@ -41,6 +41,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    get_dtype_size,
     kv_cache_dtype_str_to_dtype,
     nvfp4_kv_cache_full_dim,
 )
@@ -381,6 +382,21 @@ class Qwen4ExpQSABackend(AttentionBackend):
 
     # The owner writes K/V before calling the sparse attention implementation.
     forward_includes_kv_cache_update: bool = False
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        """NVFP4 packs K and V side-by-side per KV head as fp4 data plus fp8
+        block scales."""
+        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
+            return spec
+        return replace(
+            spec,
+            state_content_bytes=(
+                nvfp4_kv_cache_full_dim(spec.head_size)
+                + nvfp4_kv_cache_full_dim(spec.head_size_v)
+            )
+            * get_dtype_size(spec.dtype),
+        )
 
     @staticmethod
     def get_name() -> str:
@@ -874,6 +890,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype,
             index_group=index_group,
         )
+        # Register the main QSA owner before QSAIndexer registers its side
+        # caches so Platform._find_non_ssm_backends() sees Qwen4ExpQSABackend
+        # first when sizing hybrid / heterogeneous KV cache pages.
+        static_context = vllm_config.compilation_config.static_forward_context
+        if self.layer_name in static_context:
+            raise ValueError(f"Duplicate layer name: {self.layer_name}")
+        static_context[self.layer_name] = self
         self.indexer = QSAIndexer(
             vllm_config=vllm_config,
             config=config,
@@ -938,11 +961,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # at, so skip_topk steps reuse step 0's open-group tail with its blocks.
         # None elsewhere: attention reads the batch's logical positions.
         self.topk_positions_buffer: torch.Tensor | None = None
-
-        static_context = vllm_config.compilation_config.static_forward_context
-        if self.layer_name in static_context:
-            raise ValueError(f"Duplicate layer name: {self.layer_name}")
-        static_context[self.layer_name] = self
 
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()

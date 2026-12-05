@@ -635,6 +635,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.num_kv_heads,
             self.kv_cache_dtype,
         )
+        # Register the main QSA owner before QSAIndexer registers its side
+        # caches so Platform._find_non_ssm_backends() sees Qwen4ExpQSABackend
+        # first when sizing hybrid / heterogeneous KV cache pages.
+        static_context = vllm_config.compilation_config.static_forward_context
+        if self.layer_name in static_context:
+            raise ValueError(f"Duplicate layer name: {self.layer_name}")
+        static_context[self.layer_name] = self
         self.indexer = QSAIndexer(
             vllm_config=vllm_config,
             config=config,
@@ -661,11 +668,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             ),
             persistent=False,
         )
-
-        static_context = vllm_config.compilation_config.static_forward_context
-        if self.layer_name in static_context:
-            raise ValueError(f"Duplicate layer name: {self.layer_name}")
-        static_context[self.layer_name] = self
 
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()
