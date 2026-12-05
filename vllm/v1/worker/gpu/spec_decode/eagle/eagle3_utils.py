@@ -61,13 +61,14 @@ def reserve_aux_intermediate_tensor_slots(model: nn.Module) -> None:
         return
 
     hidden_size = cast(nn.Module, decoder).config.hidden_size
+    aux_dtype = decoder.aux_hidden_state_dtype
     make_empty = model.make_empty_intermediate_tensors
 
     def make_empty_with_aux(batch_size, dtype, device):
         tensors = make_empty(batch_size, dtype, device)
         for key in upstream_keys:
             tensors[key] = torch.zeros(
-                (batch_size, hidden_size), dtype=dtype, device=device
+                (batch_size, hidden_size), dtype=aux_dtype or dtype, device=device
             )
         return tensors
 

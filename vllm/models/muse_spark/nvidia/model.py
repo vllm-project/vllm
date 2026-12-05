@@ -1741,6 +1741,8 @@ class MuseSparkModel(LlamaModel):
 
         self.default_dtype = torch.get_default_dtype()
         self.residual_dtype = torch.float32
+        # The aux hidden states are taken from the residual stream.
+        self.aux_hidden_state_dtype = self.residual_dtype
 
         self.fuse_across_layers = get_pp_group().world_size == 1
         self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)

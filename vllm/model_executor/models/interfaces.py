@@ -1707,6 +1707,10 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden states this decoder takes, and of the buffers
+    # that receive them on later PP stages. None means the model dtype. Set it
+    # when the taps are wider, e.g. taken from an fp32 residual stream.
+    aux_hidden_state_dtype: torch.dtype | None = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0
@@ -1760,6 +1764,14 @@ class EagleModelMixin:
     ) -> dict[str, torch.Tensor]:
         if not aux_hidden_states:
             return {}
+        dtype = self.aux_hidden_state_dtype
+        if dtype is not None:
+            for t in aux_hidden_states:
+                if t.dtype != dtype:
+                    raise RuntimeError(
+                        f"{type(self).__name__} took a {t.dtype} aux hidden "
+                        f"state but declares aux_hidden_state_dtype={dtype}."
+                    )
         base = self._aux_slot_base_cached
         return {
             f"{self.AUX_HIDDEN_STATE_KEY}{base + i}": t

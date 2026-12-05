@@ -1424,6 +1424,8 @@ class MuseSparkModel(LlamaModel):
 
         self.default_dtype = torch.get_default_dtype()
         self.residual_dtype = torch.float32
+        # The aux hidden states are taken from the residual stream.
+        self.aux_hidden_state_dtype = self.residual_dtype
         self.token_shard_min_tokens = (
             envs.VLLM_ROCM_MUSE_SP_MIN_TOKENS
             if token_sharded_stream_supported(vllm_config)
