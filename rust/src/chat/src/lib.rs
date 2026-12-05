@@ -597,7 +597,6 @@ impl ChatLlm {
         params: BeamSearchParams,
     ) -> Result<Vec<ChatEventStream>> {
         vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
-        let requested_constraint = request.sampling_params.structured_outputs.is_some();
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
             _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
@@ -628,7 +627,7 @@ impl ChatLlm {
         // The engine cannot resume a tool output grammar from a beam's
         // tokens. TODO: enforce it per beam with a frontend grammar matcher, as
         // Python's offline `LLM.beam_search` does.
-        if !requested_constraint && text_request.sampling_params.structured_outputs.is_some() {
+        if text_request.sampling_params.structured_outputs.is_some() {
             return Err(Error::OutputGrammarWithBeamSearch {
                 param: grammar_param,
             });
