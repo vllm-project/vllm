@@ -643,6 +643,92 @@ def test_two_phase_lookup_stays_within_each_data_parallel_replica(socket_dir):
             server.close()
 
 
+def test_a_touch_reaches_each_ranks_own_pool(socket_dir):
+    """The scheduler touches through the same per-rank sockets it looks up
+    through; each worker's pool answers for the keys it holds."""
+
+    class _Pool:
+        def __init__(self, keys):
+            self.keys = set(keys)
+            self.touches = []
+
+        def batch_exists(self, keys):
+            return [key in self.keys for key in keys]
+
+        def batch_touch_and_check(self, keys):
+            self.touches.append(list(keys))
+            return [key in self.keys for key in keys]
+
+    namespace = "routed-touch"
+    topology = RankTopology(tp_size=2)
+    codec = BlockIdentityCodec(UMBPNamespace(namespace))
+    (a0, a1), (b0, b1) = (
+        codec.keys_for_topology(block_hash, topology, (0,))
+        for block_hash in (b"a", b"b")
+    )
+    pools = [_Pool([a0, b0]), _Pool([a1])]
+    servers = []
+    for rank, pool in zip(topology.all_namespaces(), pools, strict=True):
+        server = _MoriLookupServer(
+            _lookup_socket_path(namespace, rank, socket_dir), pool
+        )
+        server.start()
+        servers.append(server)
+    scheduler = _MoriSchedulerHandle(namespace, topology, socket_dir)
+    try:
+        # b1 is gone from its rank; answers come back in the order asked.
+        assert scheduler.touch_and_check([a0, a1, b0, b1]) == [True, True, True, False]
+        assert [pool.touches for pool in pools] == [[[a0, b0]], [[a1, b1]]]
+        # A rank that cannot be asked answers None for its keys, as in a lookup.
+        servers[1].close()
+        assert scheduler.touch_and_check([a0, a1]) == [True, None]
+    finally:
+        for server in servers:
+            server.close()
+
+
+def test_a_worker_on_mori_without_touch_and_check_cannot_say():
+    worker = SimpleNamespace(client=SimpleNamespace())
+    assert _MoriWorkerHandle.batch_touch_and_check(worker, ["k"]) is None
+    worker.client.batch_touch_and_check = lambda keys: [key == "k" for key in keys]
+    assert _MoriWorkerHandle.batch_touch_and_check(worker, ["k", "j"]) == [True, False]
+    assert _MoriWorkerHandle.batch_touch_and_check(worker, []) == []
+    # An older server answers with nothing.
+    worker.client.batch_touch_and_check = lambda keys: []
+    assert _MoriWorkerHandle.batch_touch_and_check(worker, ["k"]) is None
+
+
+def test_a_rank_whose_mori_cannot_touch_and_check_answers_none_for_the_call(
+    socket_dir,
+):
+    class _OldPool:
+        def batch_exists(self, keys):
+            return [True] * len(keys)
+
+    worker = SimpleNamespace(client=_OldPool())
+    namespace = "old-touch"
+    topology = RankTopology()
+    rank = next(iter(topology.all_namespaces()))
+    server = _MoriLookupServer(
+        _lookup_socket_path(namespace, rank, socket_dir),
+        SimpleNamespace(
+            batch_exists=worker.client.batch_exists,
+            batch_touch_and_check=lambda keys: _MoriWorkerHandle.batch_touch_and_check(
+                worker, keys
+            ),
+        ),
+    )
+    server.start()
+    scheduler = _MoriSchedulerHandle(namespace, topology, socket_dir)
+    try:
+        key = BlockIdentityCodec(UMBPNamespace(namespace)).keys_for_topology(
+            b"a", topology, (0,)
+        )[0]
+        assert scheduler.touch_and_check([key]) is None
+    finally:
+        server.close()
+
+
 def test_single_rank_lookup_returns_fresh_results(socket_dir):
     """The only rank also answers legacy keys, and hits are never cached."""
     namespace = "single-route"

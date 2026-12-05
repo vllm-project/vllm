@@ -962,6 +962,182 @@ def test_two_phase_lookup_misses_an_object_only_the_first_rank_holds():
     assert all(":tp0:" in key for key in handle.queries[0])
 
 
+class _TouchingHandle(_SchedulerHandle):
+    def __init__(self, hits, lost=(), answer="per-key", lost_as=False, fail=False):
+        super().__init__(hits)
+        self.lost = set(lost)
+        self.answer = answer
+        self.lost_as = lost_as
+        self.fail = fail
+        self.touches = []
+
+    def touch_and_check(self, keys):
+        self.touches.append(list(keys))
+        if self.fail:
+            raise RuntimeError("touch RPC failed")
+        # Objects evicted since the lookup are no longer found by a lookup either.
+        for key in keys:
+            if key in self.lost:
+                self.hits[key] = False
+        if self.answer == "per-key":
+            return [self.lost_as if key in self.lost else True for key in keys]
+        return self.answer
+
+
+def _touching_scheduler(handle, codec, topology):
+    return UMBPStoreConnectorScheduler(
+        _vllm_config(
+            {"mode": "embedded", "load_async": False},
+            tensor_parallel_size=2,
+            world_size=2,
+        ),
+        _kv_cache_config(),
+        handle,
+        codec,
+        topology,
+    )
+
+
+def _two_rank_hit(name, lost=(), **handle_args):
+    codec = BlockIdentityCodec(UMBPNamespace(name))
+    topology = RankTopology(tp_size=2)
+    block_hashes = [bytes([index]) for index in range(8)]
+    stored = [
+        key
+        for block_hash in block_hashes[:5]
+        for key in codec.keys_for_topology(block_hash, topology, (0,))
+    ]
+    handle = _TouchingHandle(
+        dict.fromkeys(stored, True), lost=[stored[i] for i in lost], **handle_args
+    )
+    request = make_request("req", num_tokens=97, block_hashes=block_hashes)
+    return handle, _touching_scheduler(handle, codec, topology), request, stored
+
+
+def test_a_hit_touches_every_rank_of_exactly_the_objects_it_loads():
+    handle, scheduler, request, stored = _two_rank_hit("touch")
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (80, False)
+    finally:
+        scheduler.close()
+    # The lookup asked about all eight blocks; the touch names the five loaded.
+    assert handle.touches == [stored[::-1]]
+    # The touch answers for itself: one lookup per rank phase, as before.
+    assert len(handle.queries) == 2
+
+
+# False is gone; None is a rank that could not answer, which cannot serve the load.
+@pytest.mark.parametrize("lost_as", [False, None])
+def test_a_touch_that_finds_objects_gone_shortens_the_hit_past_them(lost_as):
+    # The fourth block's second rank was evicted after the lookup.
+    handle, scheduler, request, stored = _two_rank_hit(
+        "touch-lost", lost=[7], lost_as=lost_as
+    )
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
+        scheduler.update_state_after_alloc(
+            request,
+            SimpleNamespace(get_block_ids=lambda group_ids: (list(range(10, 17)),)),
+            48,
+        )
+        plans = scheduler._pending_loads["req"]
+        codec = scheduler.codec
+        assert list(plans.keys) == [
+            codec.key(bytes([index]), group_id=0) for index in range(3)
+        ]
+    finally:
+        scheduler.close()
+    # The shorter hit is touched again; no lookup was needed to find the loss.
+    assert handle.touches == [stored[::-1], stored[:6][::-1]]
+    assert len(handle.queries) == 2
+
+
+# None is a pool that cannot touch and check; an answer of the wrong length is
+# a broken one.
+@pytest.mark.parametrize("answer", [None, []])
+def test_a_touch_that_cannot_say_is_confirmed_by_a_lookup(answer):
+    handle, scheduler, request, stored = _two_rank_hit("touch-unsure", answer=answer)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (80, False)
+    finally:
+        scheduler.close()
+    # Everything was still there, so the hit is whole. The confirming lookup
+    # is a second pass over both rank phases.
+    assert len(handle.touches) == 1
+    assert len(handle.queries) == 4
+
+
+def test_a_failed_touch_loads_nothing():
+    handle, scheduler, request, _ = _two_rank_hit("touch-fail", fail=True)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    finally:
+        scheduler.close()
+
+
+def test_a_handle_without_touch_loads_what_the_lookup_found():
+    codec = BlockIdentityCodec(UMBPNamespace("no-touch"))
+    topology = RankTopology(tp_size=2)
+    block_hashes = [bytes([index]) for index in range(8)]
+    stored = {
+        key
+        for block_hash in block_hashes[:5]
+        for key in codec.keys_for_topology(block_hash, topology, (0,))
+    }
+
+    class _LookupOnlyHandle:
+        def __init__(self, hits):
+            self.hits = hits
+
+        def lookup(self, keys):
+            return [self.hits.get(key, False) for key in keys]
+
+        def clear(self):
+            return True
+
+        def close(self):
+            pass
+
+    scheduler = _touching_scheduler(
+        _LookupOnlyHandle(dict.fromkeys(stored, True)), codec, topology
+    )
+    request = make_request("req", num_tokens=97, block_hashes=block_hashes)
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (80, False)
+    finally:
+        scheduler.close()
+
+
+def test_a_hit_past_a_local_prefix_touches_only_what_it_loads():
+    handle, scheduler, request, stored = _two_rank_hit("touch-local")
+    try:
+        # The first block is already on the GPU; the load starts after it.
+        assert scheduler.get_num_new_matched_tokens(request, 16) == (64, False)
+    finally:
+        scheduler.close()
+    assert handle.touches == [stored[2:][::-1]]
+
+
+def test_a_hit_that_keeps_losing_objects_loads_nothing_after_three_tries():
+    class _LosingHandle(_TouchingHandle):
+        """Loses the last object each touch, as an eviction racing every try."""
+
+        def touch_and_check(self, keys):
+            self.touches.append(list(keys))
+            # Keys come tail first: the first two are the last object's.
+            for key in keys[:2]:
+                self.hits[key] = False
+            return [key not in keys[:2] for key in keys]
+
+    handle, scheduler, request, stored = _two_rank_hit("touch-race")
+    handle.__class__ = _LosingHandle
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    finally:
+        scheduler.close()
+    assert handle.touches == [stored[::-1], stored[:8][::-1], stored[:6][::-1]]
+
+
 def test_load_batch_metadata_roundtrip_preserves_destinations_and_identity():
     batch = BlockLoadBatch(["g1", "g0"], [7, 3], [1, 0], "r")
     meta = UMBPConnectorMetadata(load_requests={"r": batch})

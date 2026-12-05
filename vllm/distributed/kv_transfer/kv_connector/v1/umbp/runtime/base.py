@@ -22,7 +22,16 @@ class UMBPSchedulerHandle(Protocol):
         """Return one answer per key.
 
         True is present and False is absent. None means the owning rank
-        could not be asked. None is not a miss.
+        could not be asked. None is not a miss. A lookup changes nothing in
+        the pool: the scheduler asks about far more than it loads.
+        """
+
+    def touch_and_check(self, keys: Sequence[str]) -> Sequence[bool | None] | None:
+        """Count objects about to be loaded as just used, then answer per key.
+
+        True is still stored, False is gone since the lookup, and None means
+        the owning rank could not be asked. Returns None when the pool cannot
+        touch and check (an older MORI); the caller looks the keys up instead.
         """
 
     def clear(self) -> bool:

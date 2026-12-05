@@ -64,6 +64,8 @@ def _rank_namespace_from_key_prefix(prefix: str) -> tuple[int, int, int, int] | 
 class _LookupClient(Protocol):
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]: ...
 
+    def batch_touch_and_check(self, keys: Sequence[str]) -> Sequence[bool] | None: ...
+
     def clear(self) -> bool: ...
 
 
@@ -162,6 +164,15 @@ class _MoriLookupServer:
                     if isinstance(payload, dict) and payload.get("op") == "clear":
                         connection.sendall(
                             msgspec.json.encode(bool(self.client.clear())) + b"\n"
+                        )
+                        continue
+                    if isinstance(payload, dict) and payload.get("op") == "touch":
+                        held = self.client.batch_touch_and_check(payload["keys"])
+                        connection.sendall(
+                            msgspec.json.encode(
+                                None if held is None else [bool(v) for v in held]
+                            )
+                            + b"\n"
                         )
                         continue
                     result = self.client.batch_exists(payload)
@@ -286,6 +297,31 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
 
     def close(self) -> None:
         return
+
+    def touch_and_check(self, keys: Sequence[str]) -> Sequence[bool | None] | None:
+        indices_by_rank: dict[tuple[int, int, int, int], list[int]] = {}
+        result: list[bool | None] = [None] * len(keys)
+        for index, key in enumerate(keys):
+            rank = _rank_namespace_from_key_prefix(key.rpartition(":")[0] + ":")
+            if rank in self._paths:
+                indices_by_rank.setdefault(rank, []).append(index)
+        for rank, indices in indices_by_rank.items():
+            try:
+                held = self._request(
+                    self._paths[rank],
+                    {"op": "touch", "keys": [keys[index] for index in indices]},
+                )
+            except (OSError, ValueError) as exc:
+                # Its keys stay None, as an unavailable rank's lookup answers.
+                logger.debug("UMBP touch unavailable for rank %s: %s", rank, exc)
+                continue
+            if held is None:
+                return None  # this rank's MORI cannot touch and check
+            if not isinstance(held, list) or len(held) != len(indices):
+                continue
+            for index, value in zip(indices, held):
+                result[index] = bool(value)
+        return result
 
     def clear(self) -> bool:
         success = True
@@ -536,6 +572,14 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
 
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]:
         return [bool(value) for value in self.client.batch_exists(keys)]
+
+    def batch_touch_and_check(self, keys: Sequence[str]) -> Sequence[bool] | None:
+        # MORI builds without BatchTouchAndCheck cannot say.
+        touch = getattr(self.client, "batch_touch_and_check", None)
+        if not callable(touch):
+            return None
+        held = [bool(value) for value in touch(list(keys))] if keys else []
+        return held if len(held) == len(keys) else None
 
     def clear(self) -> bool:
         return bool(self.client.clear())

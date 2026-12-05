@@ -140,8 +140,14 @@ Set these options in `kv_connector_extra_config`:
 | `key_namespace` | derived | Overrides the namespace derived from the model, revision, KV layout, cache groups, parallel topology and draft model. The pool can then hold KV from a different layout, so attention backends that require KV written by their own cache layout fall back as with other connectors. |
 
 Use `kv_load_failure_policy: "recompute"` in `kv_transfer_config`, as in the
-examples above. An object can be evicted between lookup and load; the default
-`fail` policy fails the request instead of recomputing it.
+examples above. Once the scheduler has matched a hit it touches exactly the
+objects the hit loads, which keeps them ahead of the pool's eviction, and
+shortens the hit past any object lost since the lookup. An object can still be
+evicted in the short time between that touch and the load; the default `fail`
+policy fails the request instead of recomputing it. Needs a MORI whose lookups
+change nothing and that has `batch_touch_and_check`; with an older one the
+scheduler looks the loaded objects up again instead. The touch runs on the
+scheduler thread, also with `lookup_async`: one call per request with a hit.
 
 With `kv_role: "kv_consumer"` the connector only restores and never stores.
 

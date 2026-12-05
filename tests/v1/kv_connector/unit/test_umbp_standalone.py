@@ -89,6 +89,9 @@ class _Server:
         self.raises = False
         self.accept_puts = True
         self.clients: list[_Client] = []
+        self.touches: list[list[str]] = []
+        # Evicted between a lookup and the touch that follows it.
+        self.lost_before_touch: set[str] = set()
 
     def lose(self, failure: str) -> None:
         if failure == "server-down":
@@ -142,6 +145,16 @@ class _Client:
     def batch_exists(self, keys):
         self._rpc()
         return [self.server.up and key in self.server.objects for key in keys]
+
+    def batch_touch_and_check(self, keys):
+        self._rpc()
+        self.server.touches.append(list(keys))
+        for key in self.server.lost_before_touch:
+            self.server.objects.pop(key, None)
+        self.server.lost_before_touch.clear()
+        if not self.server.up:
+            return []  # MORI's answer when the call fails
+        return [key in self.server.objects for key in keys]
 
     def batch_put_ranges_from_ptr(self, keys, object_sizes, pointers, sizes, offsets):
         self._rpc()
@@ -1133,6 +1146,70 @@ def test_lost_objects_after_a_hit_mark_blocks_for_recompute(
             time.sleep(0.01)
 
     assert consumer_worker.get_block_ids_with_load_errors() == {5, 6}
+
+
+@pytest.mark.parametrize("load_async", [False, True])
+def test_a_hit_touches_what_it_loads_and_drops_what_was_lost_since_the_lookup(
+    server, make_engine, load_async
+):
+    """An object evicted between the lookup and the touch shortens the hit
+    instead of failing the load: the load reads only what is left."""
+    producer_scheduler, producer_worker = make_engine()
+    consumer_scheduler, consumer_worker = make_engine(load_async=load_async)
+    producer_worker.register_kv_caches(make_kv_caches(fill=True))
+    consumer_worker.register_kv_caches(make_kv_caches())
+    hashes = [b"touch-a", b"touch-b"]
+    _store(
+        producer_scheduler,
+        producer_worker,
+        make_request("producer", num_tokens=33, block_hashes=hashes),
+    )
+    first, second = server.objects
+    server.lost_before_touch.add(second)
+    consumer = make_request("consumer", num_tokens=33, block_hashes=hashes)
+
+    assert consumer_scheduler.get_num_new_matched_tokens(consumer, 0) == (
+        16,
+        load_async,
+    )
+    # The whole hit, then what is left of it once the second block was found lost.
+    assert server.touches == [[second, first], [first]]
+
+    consumer_scheduler.update_state_after_alloc(
+        consumer, SimpleNamespace(get_block_ids=lambda group_ids: ([5, 6],)), 16
+    )
+    metadata = consumer_scheduler.build_connector_meta(
+        make_scheduler_output(
+            new_reqs=[consumer], scheduled_tokens={consumer.req_id: 17}
+        )
+    )
+    assert [plan.key for plan in metadata.load_requests["consumer"]] == [first]
+    consumer_worker.bind_connector_metadata(metadata)
+    consumer_worker.start_load_kv(None)
+    consumer_worker.wait_for_layer_load("layer0")
+    if load_async:
+        deadline = time.monotonic() + 5
+        while consumer_worker.get_finished(set()) != (None, {"consumer"}):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    assert consumer_worker.get_block_ids_with_load_errors() == set()
+
+
+def test_touch_reads_as_unknown_when_the_pool_cannot_say(server, monkeypatch):
+    handle = _runtime().create_scheduler_handle("ns", RankTopology(), None)
+    server.objects["k"] = b"x"
+    assert handle.touch_and_check(["k", "j"]) == [True, False]
+    assert handle.touch_and_check([]) is None
+    # A call that raises could not ask the server, as a failed lookup.
+    server.lose("client-raises")
+    assert handle.touch_and_check(["k"]) == [None]
+    server.raises = False
+    server.up = False  # a failed call, or an older server, answers with nothing
+    assert handle.touch_and_check(["k"]) is None
+    server.up = True
+    monkeypatch.delattr(_Client, "batch_touch_and_check")
+    assert handle.touch_and_check(["k"]) is None
+    handle.close()
 
 
 @pytest.mark.parametrize("failure", ["server-down", "client-raises", "puts-rejected"])

@@ -268,6 +268,23 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def touch_and_check(self, keys: Sequence[str]) -> Sequence[bool | None] | None:
+        # MORI builds without BatchTouchAndCheck cannot say.
+        if not keys or not callable(
+            getattr(self._client, "batch_touch_and_check", None)
+        ):
+            return None
+        try:
+            result = [
+                bool(value) for value in self._call("batch_touch_and_check", list(keys))
+            ]
+        except Exception as exc:
+            # The server could not be asked, as when a lookup fails.
+            self._log_failure("touch", exc)
+            return [None] * len(keys)
+        # An older server, or a failed call, answers with nothing.
+        return result if len(result) == len(keys) else None
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))
