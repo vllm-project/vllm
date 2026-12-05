@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, DeviceConfig, VllmConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -555,6 +555,32 @@ class TestCSALinearGrouping:
 
 
 class TestSlidingWindowBucketCap:
+    @pytest.mark.parametrize("layout", [KVCacheLayout.BLNHC, KVCacheLayout.BLHNC])
+    @pytest.mark.parametrize("head_sizes", [(128, 256), (256, 128)])
+    def test_split_preserves_layers_with_uneven_page_size_counts(
+        self, layout, head_sizes
+    ):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.cache_config.kv_cache_layout = layout.name
+        config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        specs = {"full": full_layer(_mla(384))}
+        for head_size in head_sizes:
+            for i in range(3 if head_size == 128 else 2):
+                specs[f"swa.{head_size}.{i}"] = sliding_window_layer(
+                    _mla(head_size), sliding_window=128
+                )
+
+        groups = get_kv_cache_groups(config, specs)
+        assert len(groups) > 2
+        assert sorted(name for group in groups for name in group.layer_names) == sorted(
+            specs
+        )
+
+        plan = get_kv_cache_config_from_groups(config, groups, num_blocks=NUM_BLOCKS)
+        assert sorted(
+            name for tensor in plan.kv_cache_tensors for name in tensor.layers
+        ) == sorted(specs)
+
     def test_sliding_window_bucket_is_capped_at_the_main_page(self):
         """DeepSeek-V4.1 shape: 43 sliding-window MLA caches beside an
         unbalanced 8-layer paged MLA bucket. Left whole, the SWA bucket would

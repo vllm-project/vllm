@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -799,9 +800,8 @@ def _get_packed_kv_cache_groups(
         page_size_layers: dict[int, list[str]] = defaultdict(list)
         for layer_name, layer_config in bucket.items():
             page_size_layers[layer_config.spec.page_size_bytes].append(layer_name)
-        # Only 1:1 patterns (one layer of each page size per repeat) are
-        # supported; counts sharing a gcd > 1 (e.g. 2:1) could in principle
-        # repeat too, but such buckets are emitted whole instead.
+        # Repeat-based sizing only uses 1:1 patterns. The state cap below
+        # can still split buckets with uneven counts.
         balanced = len(set(map(len, page_size_layers.values()))) == 1
         bucketed.append((bucket_group, page_size_layers, balanced))
 
@@ -882,10 +882,16 @@ def _get_packed_kv_cache_groups(
             groups.append(spec)
             continue
 
-        pattern_repeats = list(zip(*page_size_layers.values()))
+        pattern_repeats = list(zip_longest(*page_size_layers.values()))
+        # Each repeat holds at most one layer of each page size. Splitting
+        # beyond the number of repeats would produce empty groups.
+        num_groups = min(num_groups, len(pattern_repeats))
         for i in range(num_groups):
             group_layer_names = [
-                name for repeat in pattern_repeats[i::num_groups] for name in repeat
+                name
+                for repeat in pattern_repeats[i::num_groups]
+                for name in repeat
+                if name is not None
             ]
             groups.append(
                 KVCacheGroup.from_layers(
