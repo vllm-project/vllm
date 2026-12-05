@@ -26,6 +26,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
+    PREFETCH_REQ_ID,
+    PrefetchJob,
+    PrefetchPlan,
+    decode_prefetch_hashes,
+    plan_prefetch,
+    truncate_plan,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
     RequestGroupState,
@@ -40,6 +48,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -365,6 +374,14 @@ class OffloadingConnectorScheduler:
         self._reset_fence: dict[int, int] = {}
         self._reset_fence_since = 0.0
         self._job_statuses: dict[int, TransferJobStatus] = {}
+        # Prefetch: KV pulled back into the pool ahead of the request that
+        # will hit it. Hinted hashes wait here until a step drains them;
+        # jobs in flight are found by a scan of `_prefetch_jobs`, not by a
+        # request id, because no request exists for them.
+        self._block_pool: BlockPool | None = None
+        self._pending_prefetch_hints: list[tuple[bytes, ...]] = []
+        self._prefetch_jobs: dict[int, PrefetchJob] = {}
+        self._prefetch_seq = 0  # Unique per hint: see PREFETCH_REQ_ID.
 
         # block_id -> pending store job_ids. Used to track jobs that needs
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -967,6 +984,9 @@ class OffloadingConnectorScheduler:
         self._events_tracker.on_new_request(
             req_context, request, self.config.kv_group_configs
         )
+        prefetch_hashes = decode_prefetch_hashes(request.kv_hints)
+        if prefetch_hashes:
+            self._pending_prefetch_hints.append(prefetch_hashes)
 
     def get_num_new_matched_tokens(
         self,
@@ -1567,6 +1587,12 @@ class OffloadingConnectorScheduler:
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
+        # Reservations are made before the flush check and the store handlers
+        # see this step: a pinned block is out of the free queue, so it counts
+        # as re-allocated, and no store trigger can be handed a block a
+        # prefetch already claimed.
+        self._drain_prefetch_hints()
+
         # Fence stores whose source blocks may be written in this step.
         if (
             self._block_id_to_pending_jobs
@@ -1642,6 +1668,8 @@ class OffloadingConnectorScheduler:
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
+            or bool(self._pending_prefetch_hints)
+            or bool(self._prefetch_jobs)
             or self._manager_results.pending
         )
 
@@ -1700,6 +1728,7 @@ class OffloadingConnectorScheduler:
             self._connector_stats.aggregate(transfer_stats)
 
         transfers: list[CompletedTransfer] = []
+        prefetch_done: list[tuple[int, TransferJobStatus]] = []
         # Removed only after on_step_end(): an unfrozen ReqContext reads its
         # counters from _req_status.
         done_req_ids: list[ReqId] = []
@@ -1716,6 +1745,7 @@ class OffloadingConnectorScheduler:
                                 "KV offloading: workers reported every job "
                                 "the cache reset flushed"
                             )
+                self._discard_prefetch_job(job_id)
                 logger.debug(
                     "Skipping stale completed job %d (pre-reset counter: %d)",
                     job_id,
@@ -1729,6 +1759,21 @@ class OffloadingConnectorScheduler:
             if job_status.pending_count > 0:
                 continue
             assert job_status.pending_count == 0
+            if job_id in self._prefetch_jobs:
+                job = self._prefetch_jobs[job_id]
+                # A prefetch has no request state to update, but the manager
+                # still has to settle the load, so it joins this step's
+                # transfers and is torn down once they are reported.
+                transfers.append(
+                    CompletedTransfer(
+                        keys=job_status.keys,
+                        req_context=job.req_context,
+                        trigger=None,
+                        success=not job_status.failed,
+                    )
+                )
+                prefetch_done.append((job_id, job_status))
+                continue
 
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
@@ -1786,6 +1831,8 @@ class OffloadingConnectorScheduler:
         self._manager_results.add(
             self.manager.on_step_end(StepEndContext(transfers=transfers))
         )
+        for job_id, job_status in prefetch_done:
+            self._finish_prefetch_job(job_id, job_status)
         for req_id in done_req_ids:
             self._remove_request(req_id)
 
@@ -1794,6 +1841,170 @@ class OffloadingConnectorScheduler:
         reported no transfers, or its result was already consumed)."""
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
+
+    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+        """Take the GPU block pool that prefetch reservations are made in."""
+        self._block_pool = gpu_block_pool
+
+    def _drain_prefetch_hints(self) -> None:
+        """Turn queued hints into reservations and async load jobs.
+
+        Runs inside a step's metadata build, so the job rides the same worker
+        batch as everything else in that step.
+        """
+        hints, self._pending_prefetch_hints = self._pending_prefetch_hints, []
+        if not hints or self._block_pool is None or not self._offloading_enabled:
+            return
+        # A reservation is per block, an offload key is per chunk and group.
+        group_ids = tuple(sorted(self._group_configs_by_id))
+        if not group_ids:
+            return
+        first_group = self._group_configs_by_id[group_ids[0]]
+        for hashes in hints:
+            plan = plan_prefetch(
+                hashes,
+                hashes_per_chunk=first_group.hashes_per_chunk,
+                blocks_per_chunk=self.config.blocks_per_chunk,
+                group_ids=group_ids,
+            )
+            if plan is None:
+                continue
+            self._prefetch_seq += 1
+            req_context = ReqContext(req_id=f"{PREFETCH_REQ_ID}-{self._prefetch_seq}")
+            if not self._start_prefetch(
+                plan, req_context, group_ids, first_group
+            ):
+                # Nothing will settle this hint, so its lookup references
+                # have to go now: a tier keeps a key's verdict until the
+                # request that asked for it finishes, and a miss pinned by
+                # a hint that walked away would outlive it.
+                self.manager.on_request_finished(req_context)
+
+    def _start_prefetch(
+        self,
+        plan: PrefetchPlan,
+        req_context: ReqContext,
+        group_ids: tuple[int, ...],
+        first_group: GroupOffloadConfig,
+    ) -> bool:
+        """Reserve a plan's blocks and submit its load. False if declined."""
+        assert self._block_pool is not None
+        plan = self._servable_prefix(plan, req_context)
+        if plan is None:
+            logger.debug("Prefetch declined: nothing to load")
+            return False
+        if any(
+            plan.block_hashes[0] in job.plan.block_hashes
+            for job in self._prefetch_jobs.values()
+        ):
+            # Already on its way in: reserving it twice would load it
+            # twice and publish the same hashes twice, stranding the
+            # reservation that loses the race.
+            logger.debug("Prefetch declined: this prefix is already in flight")
+            return False
+        pinned = self._block_pool.pin_blocks_by_hash(
+            plan.block_hashes, group_ids, first_group.tokens_per_block
+        )
+        if pinned is None:
+            logger.debug(
+                "Prefetch declined: the pool cannot spare %d block(s)",
+                len(plan.block_hashes) * len(group_ids),
+            )
+            return False
+        if not pinned:
+            # The GPU cache already serves every hash, so a load would
+            # carry chunk keys with no block left for them to land in.
+            logger.debug("Prefetch skipped: the prefix is already resident")
+            return False
+        # A reserved block is out of the free queue like one a request
+        # allocated, but a finished request's store can still own it:
+        # that store runs at the start of a later step and would read
+        # the block after this load wrote over it.
+        self._current_batch_write_candidate_block_ids.update(
+            block.block_id for pinned_set in pinned for block in pinned_set.blocks
+        )
+        keys = tuple(
+            key for group_id in group_ids for key in plan.keys_by_group[group_id]
+        )
+        src_spec = self.manager.prepare_load(keys, req_context)
+        job_id = self._generate_job_id()
+        # Never sync: a prefetch must not be able to fail a step's forward.
+        self._current_batch_load_jobs[job_id] = TransferJob(
+            req_id=PREFETCH_REQ_ID,
+            src_spec=src_spec,
+            dst_spec=GPULoadStoreSpec(
+                plan.dst_block_ids(pinned),
+                group_sizes=plan.group_sizes(pinned),
+                block_indices=[0] * len(pinned),
+            ),
+            sync=False,
+        )
+        self._job_statuses[job_id] = TransferJobStatus(
+            req_id=PREFETCH_REQ_ID,
+            pending_count=self.config.num_workers,
+            keys=keys,
+            is_store=False,
+            is_sync_load=False,
+        )
+        self._prefetch_jobs[job_id] = PrefetchJob(
+            plan=plan, pinned=pinned, req_context=req_context
+        )
+        logger.debug(
+            "Prefetch job %d: %d chunk(s) over %d group(s)",
+            job_id,
+            plan.num_chunks,
+            len(group_ids),
+        )
+        return True
+
+    def _servable_prefix(
+        self, plan: PrefetchPlan, req_context: ReqContext
+    ) -> PrefetchPlan | None:
+        """How far the tier can serve a plan, as a contiguous prefix."""
+        num_chunks = 0
+        for chunk in range(plan.num_chunks):
+            if any(
+                self.manager.lookup(keys[chunk], req_context) is not LookupResult.HIT
+                for keys in plan.keys_by_group.values()
+            ):
+                break
+            num_chunks += 1
+        return truncate_plan(plan, num_chunks)
+
+    def _finish_prefetch_job(
+        self, job_id: int, job_status: TransferJobStatus
+    ) -> None:
+        """Settle a finished prefetch: publish what landed, free the rest."""
+        job = self._prefetch_jobs.pop(job_id, None)
+        del self._job_statuses[job_id]
+        if job is None:
+            return
+        if job_status.failed:
+            logger.warning(
+                "KV offload prefetch job %d failed; %d reserved block(s) "
+                "returned unpublished.",
+                job_id,
+                sum(len(pinned_set.blocks) for pinned_set in job.pinned),
+            )
+        self._release_prefetch(job, publish=not job_status.failed)
+
+    def _discard_prefetch_job(self, job_id: int) -> None:
+        """Drop a prefetch a cache reset made stale, without publishing it."""
+        job = self._prefetch_jobs.pop(job_id, None)
+        if job is not None:
+            self._release_prefetch(job, publish=False)
+
+    def _release_prefetch(self, job: PrefetchJob, *, publish: bool) -> None:
+        """End the tier's hold on a job's chunks and free its blocks."""
+        assert self._block_pool is not None
+        # The load itself was settled by the on_step_end() call that
+        # reported it.
+        self.manager.on_request_finished(job.req_context)
+        for pinned_set in job.pinned:
+            # Publish first: once released, the pool may hand it out.
+            if publish:
+                self._block_pool.publish_pinned_hashes(pinned_set)
+            self._block_pool.release_pinned(pinned_set)
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -1912,6 +2123,9 @@ class OffloadingConnectorScheduler:
     def _reset_cache(self) -> None:
         # Flush all in-flight jobs
         self._current_batch_jobs_to_flush.update(self._job_statuses.keys())
+        # Nothing hinted survives a reset: the hashes may name blocks the
+        # reset just dropped.
+        self._pending_prefetch_hints.clear()
 
         for req_id, status in list(self._req_status.items()):
             if status.req.is_finished():
