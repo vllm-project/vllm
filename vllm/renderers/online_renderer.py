@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 import time
+import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
+import regex
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
 from openai.types.responses.tool import Mcp, Tool
 from openai_harmony import Message as OpenAIMessage
@@ -48,15 +51,18 @@ from vllm.inputs import (
     PromptType,
     SingletonPrompt,
     TokensPrompt,
+    mm_input,
     tokens_input,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
     has_non_text_content,
+    parse_chat_messages_async,
 )
 from vllm.renderers.hf import HfRenderer, resolve_chat_template_content_format
 from vllm.renderers.inputs.preprocess import (
@@ -789,6 +795,208 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
 
+    async def _assemble_epd_chat(
+        self,
+        request: ChatCompletionRequest,
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> tuple[list[ConversationMessage], EngineInput]:
+        from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+            assemble_media_fragments,
+            find_image_anchors,
+            mm_kwargs_from_features,
+            rebuild_mm_placeholders,
+        )
+        from vllm.entrypoints.scale_out.token_in_token_out.protocol import MediaFragment
+
+        mm_config = self.model_config.multimodal_config
+        from_kv = (request.kv_transfer_params or {}).get("do_remote_prefill") is True
+        if (
+            mm_config is None
+            or not mm_config.allow_missing_mm_embeddings
+            or self.model_config.is_encoder_decoder
+            or not (request.ec_transfer_params or from_kv)
+        ):
+            raise VLLMValidationError("EPD chat fragments require a consumer worker")
+
+        fragments = [
+            MediaFragment.model_validate(fragment)
+            for fragment in request.epd_media_fragments or []
+        ]
+        if not fragments:
+            raise VLLMValidationError("EPD chat requires at least one media fragment")
+        messages: list[Any] = []
+        count = 0
+        for message in request.messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                messages.append(message)
+                continue
+            parts: list[Any] = []
+            for part in content:
+                if part.get("type") != "image_url" and "image_url" not in part:
+                    if part.get("type") != "text":
+                        raise VLLMValidationError(
+                            "EPD chat fragments only support images"
+                        )
+                    parts.append(part)
+                    continue
+                parts.append({"image_url": None, "uuid": f"epd-image-{count}"})
+                count += 1
+            messages.append({**message, "content": parts})
+        if count != len(fragments):
+            raise VLLMValidationError("Expected one EPD fragment per image in messages")
+
+        conversation, prompt = await self.renderer.render_messages_async(
+            messages, chat_params
+        )
+        (tokenized,) = await self.renderer.tokenize_prompts_async([prompt], tok_params)
+        skeleton = cast(TokensPrompt, tokenized).get("prompt_token_ids")
+        if not skeleton:
+            raise VLLMValidationError("No EPD chat prompt skeleton was tokenized")
+        tokens, features = assemble_media_fragments(
+            skeleton, find_image_anchors(skeleton, fragments), fragments
+        )
+        engine_input = mm_input(
+            prompt_token_ids=tokens,
+            mm_kwargs=MultiModalKwargsItems(mm_kwargs_from_features(features)),
+            mm_hashes=features.mm_hashes,
+            mm_placeholders=rebuild_mm_placeholders(features.mm_placeholders),
+            cache_salt=request.cache_salt,
+        )
+        engine_input["skip_mm_cache"] = True
+        if from_kv and not request.ec_transfer_params:
+            engine_input["mm_metadata_only"] = features.metadata_only_indices()
+        return conversation, engine_input
+
+    async def _render_epd_prompt_layout(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+        anchor: list[int],
+    ) -> dict[str, Any] | None:
+        """Trace image occurrences through the template without fetching media."""
+        tag = f"__epd_{uuid.uuid4().hex}_"
+        plain: list[Any] = []
+        marked: list[Any] = []
+        count = 0
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                plain.append(message)
+                marked.append(message)
+                continue
+            parts: list[Any] = []
+            tagged: list[Any] = []
+            for part in content:
+                if "image_url" not in part:
+                    if part.get("type") != "text":
+                        return None
+                    parts.append(part)
+                    tagged.append(part)
+                    continue
+                image = {"image_url": None, "uuid": str(count)}
+                parts.append(image)
+                tagged.extend(
+                    (
+                        {"type": "text", "text": f"{tag}{count}s__"},
+                        image,
+                        {"type": "text", "text": f"{tag}{count}e__"},
+                    )
+                )
+                count += 1
+            plain.append({**message, "content": parts})
+            marked.append({**message, "content": tagged})
+
+        renderer = self.renderer
+        _, prompt = await renderer.render_messages_async(plain, chat_params)
+        _, traced = await renderer.render_messages_async(marked, chat_params)
+        raw, trace = prompt.get("prompt"), traced.get("prompt")
+        if not isinstance(raw, str) or not isinstance(trace, str):
+            return None
+
+        # Reject templates whose output changes when markers are inserted.
+        pattern = regex.compile(rf"{tag}(\d+)([se])__")
+        positions = {}
+        removed = 0
+        for match in pattern.finditer(trace):
+            key = (int(match[1]), match[2])
+            if key in positions:
+                return None
+            positions[key] = match.start() - removed
+            removed += len(match[0])
+        if len(positions) != 2 * count or pattern.sub("", trace) != raw:
+            return None
+
+        anchor_text = renderer.get_tokenizer().decode(anchor, skip_special_tokens=False)
+        if not anchor_text:
+            return None
+        (tokenized,) = await renderer.tokenize_prompts_async(
+            [{"prompt": raw}], replace(tok_params, return_token_offsets=True)
+        )
+        tokens_prompt = cast(TokensPrompt, tokenized)
+        tokens = tokens_prompt.get("prompt_token_ids")
+        offsets = tokens_prompt.get("prompt_token_offsets")
+        if not tokens or not offsets:
+            return None
+        starts = {s: i for i, (s, e) in enumerate(offsets) if s < e}
+        ends = {e: i + 1 for i, (s, e) in enumerate(offsets) if s < e}
+        slots = []
+        for i in range(count):
+            left, right = positions.get((i, "s")), positions.get((i, "e"))
+            if left is None or right is None or left >= right:
+                return None
+            pos = raw.find(anchor_text, left, right)
+            if pos < 0 or raw.find(anchor_text, pos + 1, right) != -1:
+                return None
+            start, end = starts.get(pos), ends.get(pos + len(anchor_text))
+            if start is None or end is None or tokens[start:end] != anchor:
+                return None
+            slots.append([start, end])
+        return {"token_ids": tokens, "slots": slots}
+
+    async def _render_epd_image_shard(
+        self, request: ChatCompletionRequest, tok_params: TokenizeParams
+    ) -> tuple[list[ConversationMessage], EngineInput] | None:
+        indices = request.epd_encode_image_fragments
+        if indices is None:
+            return None
+        if (
+            request.stream
+            or request.epd_media_fragments is not None
+            or (not indices or len(set(indices)) != len(indices) or min(indices) < 0)
+        ):
+            raise VLLMValidationError("Invalid EPD image fragment request")
+        if request.mm_processor_kwargs or request.media_io_kwargs:
+            return None
+        processor = self.renderer.get_mm_processor()
+        anchor = await asyncio.to_thread(lambda: processor.epd_image_anchor)
+        if not anchor:
+            return None
+        conversation, media, uuids = await parse_chat_messages_async(
+            request.messages,
+            self.model_config,
+            content_format="openai",
+            media_io_kwargs=self.renderer._get_default_media_io_kwargs(),
+        )
+        if not media or set(media) != {"image"}:
+            raise VLLMValidationError("EPD fragment encoding accepts only raw images")
+
+        prompt = TokensPrompt(
+            prompt_token_ids=anchor * len(indices),
+            multi_modal_data=media,
+        )
+        if uuids is not None:
+            prompt["multi_modal_uuids"] = uuids
+        if request.cache_salt is not None:
+            prompt["cache_salt"] = request.cache_salt
+        (engine_input,) = await self.renderer.render_cmpl_async(
+            [prompt], tok_params, skip_mm_cache=True
+        )
+        request._epd_image_anchor = anchor
+        return conversation, engine_input
+
     async def preprocess_chat(
         self,
         request: Any,
@@ -826,14 +1034,44 @@ class OnlineRenderer:
             },
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request.epd_encode_image_fragments is not None
+        ):
+            shard = await self._render_epd_image_shard(request, tok_params)
+            if shard is not None:
+                shard_conversation, shard_input = shard
+                if (
+                    request.epd_layout_messages is not None
+                    and request._epd_image_anchor
+                ):
+                    try:
+                        request._epd_prompt_layout = (
+                            await self._render_epd_prompt_layout(
+                                request.epd_layout_messages,
+                                chat_params,
+                                tok_params,
+                                request._epd_image_anchor,
+                            )
+                        )
+                    except ValueError:
+                        logger.debug("EPD template layout unavailable", exc_info=True)
+                return shard_conversation, [shard_input]
 
         reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
-        if reuse_ids:
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request.epd_media_fragments is not None
+        ):
+            conversation, engine_input = await self._assemble_epd_chat(
+                request, chat_params, tok_params
+            )
+        elif reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
             # still runs.
-            conversation: list[ConversationMessage] = []
+            conversation = []
             engine_input = tokens_input(
                 reuse_ids, cache_salt=getattr(request, "cache_salt", None)
             )

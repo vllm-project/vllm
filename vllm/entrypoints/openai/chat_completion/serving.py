@@ -307,6 +307,16 @@ class OpenAIServingChat(GenerateBaseServing):
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
+        if request.epd_encode_image_fragments is not None:
+            cfg = self.engine_client.vllm_config
+            if (
+                not cfg.is_mm_encoder_only
+                or cfg.ec_transfer_config is None
+                or not cfg.ec_transfer_config.is_ec_producer
+            ):
+                return self.create_error_response(
+                    "EPD fragments require an EC producer"
+                )
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
@@ -319,6 +329,25 @@ class OpenAIServingChat(GenerateBaseServing):
             return result
 
         conversation, engine_inputs = result
+
+        fragments = None
+        if request._epd_image_anchor is not None:
+            from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+                split_image_fragments,
+            )
+
+            indices = request.epd_encode_image_fragments
+            assert indices is not None
+            parser_info = self.renderer.get_mm_processor().data_parser
+            try:
+                fragments = split_image_fragments(
+                    engine_inputs[0],
+                    request._epd_image_anchor,
+                    indices,
+                    parser_info.placeholder_metadata_fields,
+                )
+            except ValueError as err:
+                return self.create_error_response(err)
 
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
@@ -429,7 +458,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 mm_token_counts=mm_token_counts,
             )
 
-        return await self.chat_completion_full_generator(
+        response = await self.chat_completion_full_generator(
             request,
             result_generator,
             request_id,
@@ -440,6 +469,12 @@ class OpenAIServingChat(GenerateBaseServing):
             parser=parser,
             mm_token_counts=mm_token_counts,
         )
+        if isinstance(response, ChatCompletionResponse) and fragments is not None:
+            response.epd_media_fragments = [
+                f.model_dump(mode="json") for f in fragments
+            ]
+            response.epd_prompt_layout = request._epd_prompt_layout
+        return response
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
         return get_chat_response_role(request, self.response_role)

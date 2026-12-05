@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +22,7 @@ from transformers.feature_extraction_utils import BatchFeature
 from typing_extensions import TypeVar
 
 from vllm.config import SchedulerConfig
+from vllm.config.multimodal import ImageDummyOptions
 from vllm.exceptions import PromptUpdateMismatchError, VLLMValidationError
 from vllm.inputs import (
     MultiModalEncDecInput,
@@ -1062,6 +1063,55 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self.dummy_inputs = dummy_inputs
 
         self.data_parser = self.info.get_data_parser()
+
+    @cached_property
+    def epd_image_anchor(self) -> list[int] | None:
+        """Find an image marker that expands as independent contiguous items."""
+        tokenizer = self.info.ctx.tokenizer
+        if tokenizer is None:
+            return None
+
+        try:
+            items = []
+            for width, height in ((64, 48), (96, 128)):
+                data = self.dummy_inputs.get_dummy_mm_data(
+                    self.info.ctx.model_config.max_model_len,
+                    {"image": 1},
+                    MultiModalDummyOptions(
+                        image=ImageDummyOptions(width=width, height=height)
+                    ),
+                )["image"]
+                items.append(data[0] if isinstance(data, list) else data)
+
+            def expand(ids, images):
+                items = self.info.parse_mm_data({"image": images}, validate=False)
+                return self.apply(
+                    ProcessorInputs(prompt=ids, mm_data_items=items),
+                    timing_ctx=TimingContext(enabled=False),
+                )
+
+            dummy_text = self.dummy_inputs.get_dummy_text({"image": 1})
+            ids = cached_encode(tokenizer, dummy_text, add_special_tokens=False)
+            result = expand(ids, items[:1])
+            (span,) = result["mm_placeholders"]["image"]
+            expanded = result["prompt_token_ids"]
+            suffix = len(expanded) - span.offset - span.length
+            end = len(ids) - suffix
+            if ids[: span.offset] != expanded[: span.offset] or (
+                ids[end:] != expanded[len(expanded) - suffix :]
+            ):
+                return None
+            anchor = ids[span.offset : end]
+            if not anchor:
+                return None
+            first, second = (expand(anchor, [item]) for item in items)
+            batch = expand(anchor * 2, items)
+            expected = first["prompt_token_ids"] + second["prompt_token_ids"]
+            if batch["prompt_token_ids"] == expected:
+                return anchor
+        except Exception:
+            logger.debug("Could not resolve an EPD image anchor", exc_info=True)
+        return None
 
     def get_dummy_inputs(
         self,

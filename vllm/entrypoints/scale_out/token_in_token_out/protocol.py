@@ -267,6 +267,35 @@ class MultiModalFeatures(BaseModel):
         return self
 
 
+class MediaFragment(BaseModel):
+    """One original media occurrence expanded by an encoder worker."""
+
+    media_index: NonNegativeInt
+    anchor_token_ids: list[NonNegativeInt] = Field(min_length=1)
+    token_ids: list[NonNegativeInt] = Field(min_length=1)
+    features: MultiModalFeatures
+
+    @model_validator(mode="after")
+    def _require_metadata_only(self) -> "MediaFragment":
+        features = self.features
+        if features.kwargs_data is not None or features.kwargs_refs is not None:
+            raise ValueError("EPD media fragments cannot carry processed tensors")
+        metadata = features.mm_metadata
+        if (
+            not metadata
+            or not any(features.mm_hashes.values())
+            or any(item is None for items in metadata.values() for item in items)
+        ):
+            raise ValueError("EPD media fragments require metadata for every feature")
+        if any(
+            p.offset + p.length > len(self.token_ids)
+            for ranges in features.mm_placeholders.values()
+            for p in ranges
+        ):
+            raise ValueError("EPD media fragment placeholder lies outside its tokens")
+        return self
+
+
 class ReasoningParserKwargs(BaseModel):
     """Kwargs for the engine-side reasoning parser that gates structured
     outputs. Typed so clients cannot pass arbitrary constructor kwargs."""

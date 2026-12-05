@@ -188,6 +188,12 @@ class ChatCompletionResponse(OpenAIBaseModel):
     ec_transfer_params: dict[str, Any] | None = Field(
         default=None, description="ECTransfer parameters."
     )
+    epd_media_fragments: list[dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    epd_prompt_layout: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     metrics: PerRequestMetrics | None = None
 
 
@@ -558,6 +564,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "ECTransfer parameters used for encoder-cache disaggregated serving."
         ),
     )
+    epd_media_fragments: list[dict[str, Any]] | None = None
+    epd_encode_image_fragments: list[int] | None = None
+    epd_layout_messages: list[ChatCompletionMessageParam] | None = None
 
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -648,6 +657,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return self
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
+    _epd_image_anchor: list[int] | None = PrivateAttr(default=None)
+    _epd_prompt_layout: dict[str, Any] | None = PrivateAttr(default=None)
     """CAUTION: Should only be set by the parser-engine adapter's adjust_request."""
 
     def resolve_reasoning_ended(
