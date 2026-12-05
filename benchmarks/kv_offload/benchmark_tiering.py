@@ -426,7 +426,6 @@ class BenchmarkRun:
     def _cleanup(self) -> None:
         if self.mode == "fs":
             assert self.fs_options is not None
-            assert self.fs_options.root_dir.is_dir()
             assert self.fs_options.root_dir.name == FS_SCRATCH
             root_dir = self.fs_options.root_dir
             root_dir.mkdir(parents=True, exist_ok=True)
