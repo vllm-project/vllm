@@ -42,7 +42,8 @@ async def health(raw_request: Request) -> Response:
     },
 )
 async def health_generate(
-    raw_request: Request, timeout_s: Annotated[float, Query(gt=0)] = 20.0
+    raw_request: Request,
+    timeout_s: Annotated[float, Query(gt=0, allow_inf_nan=False)] = 20.0,
 ) -> Response:
     """Generation readiness check: 503 when an engine rank cannot run the model.
 

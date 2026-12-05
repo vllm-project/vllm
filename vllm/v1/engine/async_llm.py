@@ -335,6 +335,12 @@ class AsyncLLM(EngineClient):
         if handler is not None:
             cancel_task_threadsafe(handler)
 
+        health_probes = getattr(self, "_health_probe_tasks", None)
+        if health_probes:
+            for task in list(health_probes.values()):
+                cancel_task_threadsafe(task)
+            health_probes.clear()
+
     def get_num_unfinished_requests(self) -> int:
         return self.output_processor.get_num_unfinished_requests()
 
@@ -1196,6 +1202,8 @@ class AsyncLLM(EngineClient):
         """
         await self.check_health()
         engine_ranks = self.engine_core.get_engine_ranks()
+        if not engine_ranks:
+            return
         tasks = {rank: self._health_probe_task(rank) for rank in engine_ranks}
         # asyncio.wait never cancels the probes, so a caller timing out or
         # disconnecting leaves them running for the next caller.
