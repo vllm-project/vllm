@@ -9,16 +9,17 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
-    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -33,10 +34,38 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        # Local requests sharing a remote prefill (e.g. parallel sampling), by
+        # remote request id. P frees it after a single read, so only the first one
+        # reads it and the others reuse its blocks from the local prefix cache.
+        self._shared_prefills: dict[ReqId, list[Request]] = {}
+
+    def on_new_request(self, request: "Request") -> None:
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if params and params.get("do_remote_prefill") and "remote_request_id" in params:
+            group = self._shared_prefills.setdefault(params["remote_request_id"], [])
+            group.append(request)
+
+    def _reader(self, request: "Request", params: dict[str, Any]) -> "Request":
+        """The request reading the remote prefill this one shares."""
+        remote_id = params.get("remote_request_id", "")
+        return self._shared_prefills.get(remote_id, [request])[0]
+
+    def _leave_shared_prefill(self, request: "Request", params: dict[str, Any]) -> bool:
+        """True if another request reads, or may still read, the remote prefill."""
+        group = self._shared_prefills.get(params.get("remote_request_id", ""), [])
+        if request not in group:
+            return False
+        # Once the reader has read, it stays first so no other request reads.
+        if request is not group[0] or params.get("do_remote_prefill"):
+            group.remove(request)
+        if all(r.is_finished() for r in group):
+            del self._shared_prefills[params["remote_request_id"]]
+        return bool(group)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -46,7 +75,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 computed tokens for this request
         Returns:
             * the number of tokens that can be loaded from the
-              external KV cache beyond what is already computed.
+              external KV cache beyond what is already computed, or None
+              while another request reads the remote prefill this one shares.
             * true if the external KV cache tokens will be loaded
               asynchronously (between scheduler steps).
 
@@ -60,6 +90,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            if (reader := self._reader(request, params)) is not request:
+                # Wait for the reader's blocks to be cached, then reuse them.
+                if reader.status in (
+                    RequestStatus.WAITING,
+                    RequestStatus.WAITING_FOR_REMOTE_KVS,
+                ):
+                    return None, False
+                return 0, False
             # Remote prefill: get all prompt blocks from remote.
             actual = self._get_remote_prefill_token_count(request)
             count = actual - num_computed_tokens
@@ -134,7 +172,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             and self.is_bidirectional_kv_xfer_enabled
             and not params.get("_remote_blocks_processed")
         ):
-            if params.get("remote_block_ids"):
+            if (
+                params.get("do_remote_prefill")
+                and self._reader(request, params) is not request
+            ):
+                # P frees the remote prefill after the reader's single read, so
+                # this one must neither read it nor notify P.
+                assert num_external_tokens == 0
+            elif params.get("remote_block_ids"):
                 if all(
                     p in params
                     for p in (
@@ -216,6 +261,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
         is_p_node = bool(params.get("do_remote_decode"))
         is_d_node = not is_p_node
+        shared_prefill_read = self._leave_shared_prefill(request, params)
 
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
@@ -230,7 +276,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # To avoid stranding the prefill blocks in the prefill instance,
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
-            self._reqs_need_recv[request.request_id] = (request, [], (), False)
+            # Unless another request sharing the remote prefill does so.
+            if not shared_prefill_read:
+                self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
             return False, None
 

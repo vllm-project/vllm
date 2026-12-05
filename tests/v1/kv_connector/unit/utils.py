@@ -664,6 +664,7 @@ def make_nixl_scheduler(
     )
 
     sched = object.__new__(NixlConnectorScheduler)
+    sched._shared_prefills = {}
     sched._has_mamba = has_mamba
     sched._bounded_replay = bounded_replay
     sched._mamba_checkpoint_backoff = False
