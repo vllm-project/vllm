@@ -276,6 +276,7 @@ _LATE_INTERACTION_MODELS = {
     "ColQwen3": ("colqwen3", "ColQwen3Model"),
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
+    "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
     "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
 }
 

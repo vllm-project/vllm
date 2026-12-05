@@ -236,6 +236,41 @@ curl -s http://localhost:8000/score -H "Content-Type: application/json" -d '{
 
 An example can be found here: [examples/pooling/score/colqwen3_5_rerank_online.py](../../../examples/pooling/score/colqwen3_5_rerank_online.py)
 
+## OmniEVIE
+
+OmniEVIE returns L2-normalized token vectors for text, images, and video.
+The default width is 2048. Set `PoolingParams(dimensions=...)` to select a
+supported width of 64, 128, 256, 512, 1024, or 2048.
+
+```python
+from vllm import LLM, PoolingParams
+
+llm = LLM("tencent/OmniEVIE-4B", runner="pooling", max_model_len=4096)
+prompt = llm.get_tokenizer().apply_chat_template(
+    [{"role": "user", "content": "What is the capital of France?"}],
+    task="query",
+    tokenize=False,
+)
+(output,) = llm.encode(
+    prompt,
+    pooling_task="token_embed",
+    pooling_params=PoolingParams(dimensions=64),
+)
+vectors = output.outputs.data
+```
+
+Use the checkpoint's chat template to format queries and documents for retrieval.
+For visual input, pass the corresponding image or video in `multi_modal_data`.
+
+To serve full-width vectors with the [Pooling API](README.md#pooling-api), run
+
+```shell
+vllm serve tencent/OmniEVIE-4B --runner pooling --max-model-len 4096
+```
+
+Use the [OmniEVIE package](https://github.com/Tencent/OmniEVIE) for ST-HAC
+compression, query saliency gating, and indexing.
+
 ## ColUltraVBERT Multi-Modal Late Interaction Models
 
 ColUltraVBERT pairs the UltraBERT text encoder with a SigLIP vision encoder and returns per-token vectors for MaxSim scoring.

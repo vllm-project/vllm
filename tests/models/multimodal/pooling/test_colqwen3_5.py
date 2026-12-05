@@ -9,8 +9,13 @@ embeddings for both text and image inputs.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
+from PIL import Image
+
+from vllm import PoolingParams
 
 from ....conftest import VllmRunner
 
@@ -234,3 +239,68 @@ def test_colqwen3_5_encoder_only_attention_has_no_kv_cache_spec() -> None:
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=16))
 
     assert Attention.get_kv_cache_config(attention, vllm_config) is None
+
+
+@pytest.fixture(scope="module")
+def omnievie_model(vllm_runner):
+    with vllm_runner(
+        "tencent/OmniEVIE-4B",
+        runner="pooling",
+        max_model_len=2048,
+        max_num_seqs=4,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    ) as vllm_model:
+        yield vllm_model.llm
+
+
+def test_omnievie_token_embeddings_use_normalized_prefix(omnievie_model) -> None:
+    """Text, image, and video embeddings use the same prefix projection."""
+    image = Image.new("RGB", (256, 256), "red")
+    frames = np.stack([np.asarray(image)] * 4)
+    video_metadata = {
+        "fps": 1.0,
+        "duration": 4.0,
+        "total_num_frames": 4,
+        "frames_indices": list(range(4)),
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    prompts = [
+        "A red square." + "<|endoftext|>" * 10,
+        {
+            "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+            "multi_modal_data": {"image": image},
+        },
+        {
+            "prompt": "<|video_pad|>",
+            "multi_modal_data": {"video": (frames, video_metadata)},
+        },
+    ]
+    for prompt in prompts:
+        # Encode both requests together so the comparison isolates pooling
+        # from numerical differences due to different model batch shapes.
+        full, prefix = omnievie_model.encode(
+            [prompt, prompt],
+            pooling_task="token_embed",
+            pooling_params=[PoolingParams(), PoolingParams(dimensions=64)],
+        )
+        assert full.outputs.data.shape == (len(full.prompt_token_ids), 2048)
+        norms = full.outputs.data.float().norm(dim=-1)
+        torch.testing.assert_close(norms, torch.ones_like(norms))
+        torch.testing.assert_close(
+            prefix.outputs.data.float(),
+            F.normalize(full.outputs.data.float()[:, :64], dim=-1),
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
+
+def test_omnievie_token_embedding_attends_to_suffix(omnievie_model) -> None:
+    outputs = omnievie_model.encode(
+        ["The capital is Paris.", "The capital is Tokyo."],
+        pooling_task="token_embed",
+    )
+    first, second = outputs
+    assert first.prompt_token_ids[0] == second.prompt_token_ids[0]
+    assert not torch.allclose(first.outputs.data[0], second.outputs.data[0])
