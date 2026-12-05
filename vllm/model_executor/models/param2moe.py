@@ -620,9 +620,6 @@ class Param2MoEForCausalLM(
         "lm_head": "output_embeddings",
     }
 
-    # Modules that need vocab-size padding for LoRA.
-    embedding_padding_modules = ["lm_head"]
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
 
