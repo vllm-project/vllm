@@ -49,14 +49,52 @@ FUNC_END = "</function>"
 PARAM_START = "<parameter="
 PARAM_END = "</parameter>"
 
+# Tool call bodies are plain text without escaping, so a value can contain a
+# literal `</parameter>` (an XML file with `<parameter name="x">1</parameter>`
+# elements, code that prints the tag). Such a `</parameter>` must not end the
+# value. A `</parameter>` closes a value only when it is structural: followed,
+# after whitespace, by the next `<parameter=`, by `</function>`, by
+# `</tool_call>`, or (in the final parse) by the end of the arguments. While
+# streaming, a trailing `</parameter>` cannot be classified yet; it is held back
+# until the text after it decides.
+_PARAM_OPEN = r"<\s*parameter\s*=\s*([^>]*)>"
+_STRUCTURAL_NEXT = r"<\s*parameter\s*=|<\s*/\s*function\s*>|<\s*/\s*tool_call\s*>"
 _PARAM_RE = re.compile(
-    r"<\s*parameter\s*=\s*([^>]*)>"
-    r"(.*?)"
-    r"(?:<\s*/\s*parameter\s*>|(?=<\s*parameter\s*=))",
+    _PARAM_OPEN
+    + r"(.*?)"
+    + r"(?:<\s*/\s*parameter\s*>(?=\s*(?:"
+    + _STRUCTURAL_NEXT
+    + r"|$))"
+    + r"|(?=<\s*parameter\s*=))",
     re.DOTALL,
 )
+_PARAM_STREAMING_RE = re.compile(
+    _PARAM_OPEN
+    + r"(.*?)"
+    + r"(?:<\s*/\s*parameter\s*>(?=\s*(?:"
+    + _STRUCTURAL_NEXT
+    + r"))"
+    + r"|(?=<\s*parameter\s*=))",
+    re.DOTALL,
+)
+# What keeps a closed parameter closed: the structural text after its end.
+_STRUCTURAL_FOLLOW_RE = re.compile(r"\s*(?:" + _STRUCTURAL_NEXT + r")")
+_STRUCTURAL_TAGS = (PARAM_START, FUNC_END, TOOL_CALL_END)
 _PARTIAL_PARAM_RE = re.compile(r"<\s*parameter\s*=\s*([^>]+)>(.*)$", re.DOTALL)
 _PARAM_OPENER_RE = re.compile(r"<\s*parameter\s*=")
+
+
+def _withhold_undecided_tail(value: str) -> str:
+    """Cut what cannot yet be attributed to a value that is still growing."""
+    i = value.rfind(PARAM_END)
+    if i != -1:
+        rest = value[i + len(PARAM_END) :].lstrip()
+        if not rest or any(tag.startswith(rest) for tag in _STRUCTURAL_TAGS):
+            return value[:i]
+    for n in range(min(len(PARAM_END) - 1, len(value)), 0, -1):
+        if value.endswith(PARAM_END[:n]):
+            return value[:-n]
+    return value
 
 
 def _trim_wrapping_newlines(value: str) -> str:
@@ -97,22 +135,27 @@ def _qwen3_parse_params(
         pos = closed.end
     start = pos
 
-    for match in _PARAM_RE.finditer(raw_args, pos):
+    # A structural close only; at the end of the text only in the final parse.
+    param_re = _PARAM_STREAMING_RE if partial else _PARAM_RE
+    for match in param_re.finditer(raw_args, pos):
         outside.append(raw_args[pos : match.start()])
         params[match.group(1)] = _trim_wrapping_newlines(match.group(2))
         pos = match.end()
 
     if closed is not None and pos > start:
         # A value closed by the next opener holds only while that opener follows.
-        opener = _PARAM_OPENER_RE.match(raw_args, pos)
-        closed.text = raw_args[: opener.end() if opener else pos]
+        # Likewise a structural `</parameter>` only while what made it structural
+        # follows.
+        follow = _STRUCTURAL_FOLLOW_RE.match(raw_args, pos)
+        closed.text = raw_args[: follow.end() if follow else pos]
         closed.end = pos
         closed.params = dict(params)
         closed.outside = "".join(outside)
 
-    open_param = None
-    if partial:
-        open_param = _PARTIAL_PARAM_RE.search("".join(outside) + raw_args[pos:])
+    # The trailing parameter that has not closed: still streaming (partial), or
+    # never closed structurally (final: the model stopped mid-value, or stray
+    # text follows its last `</parameter>`).
+    open_param = _PARTIAL_PARAM_RE.search("".join(outside) + raw_args[pos:])
     return params, open_param
 
 
@@ -121,7 +164,12 @@ def _qwen3_arg_converter(
 ) -> str:
     params, open_param = _qwen3_parse_params(raw_args, partial, closed)
     if open_param is not None and open_param.group(1):
-        params[open_param.group(1)] = _trim_wrapping_newlines(open_param.group(2))
+        # Hold back a trailing `</parameter>` (or part of one) until what follows
+        # shows whether it closes the value. The final parse keeps an unclosed
+        # value the same way, as streaming already sent it, so the final JSON
+        # extends the streamed one instead of dropping the value.
+        value = _withhold_undecided_tail(open_param.group(2))
+        params[open_param.group(1)] = _trim_wrapping_newlines(value)
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -154,6 +202,10 @@ def _param_value_extender(
     name, value = match.group(1), match.group(2)
     # A repeated key keeps its first position, so its value is not last.
     if name in closed_params:
+        return None
+    # While the value ends in an undecided `</parameter>`, the converter holds
+    # it back; the next deltas must go through the converter, which decides.
+    if _withhold_undecided_tail(value) != value:
         return None
 
     window = _param_value_end_window(value)
