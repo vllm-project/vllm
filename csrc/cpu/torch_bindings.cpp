@@ -139,6 +139,15 @@ void concat_and_cache_mla_cpu(const at::Tensor& kv_c_normed,
                               const at::Tensor& k_pe, at::Tensor& kv_cache,
                               const at::Tensor& slot_mapping);
 
+// vLLM-native: MLA prefill attention in the per-head form on the latent cache.
+void mla_extend_attention_cpu(at::Tensor& q_extend, at::Tensor& o_extend,
+                              at::Tensor& kv_buffer, at::Tensor& w_kc,
+                              at::Tensor& w_vc, at::Tensor& req_to_token,
+                              at::Tensor& req_pool_indices,
+                              at::Tensor& seq_lens, at::Tensor& extend_seq_lens,
+                              at::Tensor& extend_start_loc,
+                              int64_t max_len_extend, double sm_scale);
+
 // Adapted from sglang: DeepSeek-V4 mHC gating kernels
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_pre_fused_cpu(
     at::Tensor& x, at::Tensor& hc_fn, at::Tensor& hc_scale, at::Tensor& hc_base,
@@ -806,6 +815,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "concat_and_cache_mla_cpu(Tensor kv_c_normed, Tensor k_pe, "
       "Tensor(a!) kv_cache, Tensor slot_mapping) -> ()");
   ops.impl("concat_and_cache_mla_cpu", torch::kCPU, &concat_and_cache_mla_cpu);
+
+  ops.def(
+      "mla_extend_attention_cpu(Tensor q_extend, Tensor(a!) o_extend, Tensor "
+      "kv_buffer, Tensor w_kc, Tensor w_vc, Tensor req_to_token, Tensor "
+      "req_pool_indices, Tensor seq_lens, Tensor extend_seq_lens, Tensor "
+      "extend_start_loc, int max_len_extend, float sm_scale) -> ()");
+  ops.impl("mla_extend_attention_cpu", torch::kCPU, &mla_extend_attention_cpu);
 
   // Adapted from sglang: DeepSeek-V4 mHC gating kernels
   ops.def(

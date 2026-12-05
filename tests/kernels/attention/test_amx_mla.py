@@ -24,6 +24,7 @@ from vllm.v1.attention.backends.mla.amx_mla import (  # noqa: E402
     AMXMLAImpl,
     _compute_num_kv_splits,
     _expand_block_table,
+    _use_per_head_prefill,
 )
 
 KV_LORA_RANK = 64
@@ -245,6 +246,105 @@ def test_extend_attention_cpu_matches_reference(prefix_lens, extend_lens):
             torch.testing.assert_close(o_extend[start + t], ref, atol=ATOL, rtol=RTOL)
 
 
+@pytest.mark.parametrize(
+    "prefix_lens,extend_lens",
+    [
+        ([0], [9]),  # fresh prefill, no cached prefix
+        ([64], [17]),  # continuation of a cached prefix
+        ([0, 40, 128], [23, 5, 31]),  # mixed batch
+        ([300, 7], [260, 1]),  # 128 x 256 blocks, partial blocks
+        ([1000], [1025]),  # 256 x 768 blocks
+        ([1000], [4097]),  # 512 x 768 blocks
+    ],
+)
+def test_mla_extend_attention_cpu_matches_per_head_extend(prefix_lens, extend_lens):
+    """mla_extend_attention_cpu up-projects the latent cache's key blocks
+    inside the kernel; it must match extend_attention_cpu on per-head K/V
+    up-projected with bmm_cpu beforehand."""
+    set_random_seed(0)
+    num_seqs = len(prefix_lens)
+    num_heads, qk_nope_head_dim, v_head_dim = 4, 32, 32
+    block_size = 32
+    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+    max_blocks = (max(seq_lens) + block_size - 1) // block_size
+    num_slots = num_seqs * max_blocks * block_size
+
+    kv_cache = _random_paged_cache(num_slots, HEAD_SIZE)
+    block_table = torch.randperm(num_seqs * max_blocks).view(num_seqs, max_blocks)
+    req_to_token = _expand_block_table(block_table.to(torch.int64), block_size)
+    req_pool_indices = torch.arange(num_seqs, dtype=torch.int64)
+    seq_lens_t = torch.tensor(seq_lens, dtype=torch.int64)
+    extend_seq_lens_t = torch.tensor(extend_lens, dtype=torch.int64)
+    extend_start_loc = torch.cumsum(extend_seq_lens_t, dim=0) - extend_seq_lens_t
+    new_token_ids = torch.cat(
+        [
+            req_to_token[i, p : p + e]
+            for i, (p, e) in enumerate(zip(prefix_lens, extend_lens))
+        ]
+    )
+    scale = (qk_nope_head_dim + QK_ROPE_HEAD_DIM) ** -0.5
+    q = torch.randn(
+        sum(extend_lens), num_heads, qk_nope_head_dim + QK_ROPE_HEAD_DIM, dtype=DTYPE
+    )
+    w_kc = torch.ops._C.convert_weight_packed(
+        torch.randn(num_heads, qk_nope_head_dim, KV_LORA_RANK, dtype=DTYPE)
+    )
+    w_vc = torch.ops._C.convert_weight_packed(
+        torch.randn(num_heads, v_head_dim, KV_LORA_RANK, dtype=DTYPE)
+    )
+
+    # Up-project every cache row for every head: (N, S, L) @ (N, P or V, L)^T.
+    kv_c = kv_cache[:, :KV_LORA_RANK].expand(num_heads, -1, -1).contiguous()
+    k_nope = torch.empty(num_heads, num_slots, qk_nope_head_dim, dtype=DTYPE)
+    ops.bmm_cpu(k_nope, kv_c, w_kc, True, None)
+    v = torch.empty(num_heads, num_slots, v_head_dim, dtype=DTYPE)
+    ops.bmm_cpu(v, kv_c, w_vc, True, None)
+    k_pe = kv_cache[:, KV_LORA_RANK:].expand(num_heads, -1, -1)
+    k = torch.cat([k_nope, k_pe], dim=-1).transpose(0, 1).contiguous()
+    v = v.transpose(0, 1).contiguous()
+
+    ref = torch.empty(q.size(0), num_heads, v_head_dim, dtype=DTYPE)
+    ops.cpu_mla_extend(
+        q,
+        k[new_token_ids],
+        v[new_token_ids],
+        ref,
+        k,
+        v,
+        req_to_token,
+        req_pool_indices,
+        seq_lens_t,
+        extend_seq_lens_t,
+        extend_start_loc,
+        max(extend_lens),
+        scale,
+        0.0,
+        False,
+        0,
+        None,
+        None,
+        None,
+    )
+    out = torch.empty_like(ref)
+    ops.cpu_mla_extend_per_head(
+        q,
+        out,
+        kv_cache.view(-1, 1, HEAD_SIZE),
+        w_kc,
+        w_vc,
+        req_to_token,
+        req_pool_indices,
+        seq_lens_t,
+        extend_seq_lens_t,
+        extend_start_loc,
+        max(extend_lens),
+        scale,
+    )
+    # Bit-equal when GCC contracts the softmax update alike in both kernels;
+    # one bf16 ulp is allowed for builds where it does not.
+    torch.testing.assert_close(out, ref, atol=0.0, rtol=2**-7)
+
+
 class _FakeLinear:
     """Minimal duck-typed stand-in for kv_b_proj: only .weight and
     .quant_method are read by get_and_maybe_dequant_weights()."""
@@ -254,9 +354,11 @@ class _FakeLinear:
         self.quant_method = None
 
 
-def _make_amx_mla_impl(num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank):
+def _make_amx_mla_impl(
+    num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank, dtype=DTYPE
+):
     weight = torch.randn(
-        num_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, dtype=DTYPE
+        num_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank, dtype=dtype
     )
     kv_b_proj = _FakeLinear(weight)
     impl = AMXMLAImpl(
@@ -278,13 +380,19 @@ def _make_amx_mla_impl(num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank):
         v_head_dim=v_head_dim,
         kv_b_proj=kv_b_proj,
     )
-    impl.process_weights_after_loading(DTYPE)
+    impl.process_weights_after_loading(dtype)
     return impl, weight
 
 
 class _FakePrefillMetadata:
     def __init__(
-        self, block_table, cpu_seq_lens, query_start_loc, req_to_token, req_pool_indices
+        self,
+        block_table,
+        cpu_seq_lens,
+        query_start_loc,
+        req_to_token,
+        req_pool_indices,
+        use_per_head=None,
     ):
         self.block_table = block_table
         self.cpu_seq_lens = cpu_seq_lens
@@ -293,6 +401,9 @@ class _FakePrefillMetadata:
         self.extend_seq_lens = extend_seq_lens
         self.extend_start_loc = query_start_loc_i64[:-1]
         self.max_len_extend = int(extend_seq_lens.max().item())
+        if use_per_head is None:
+            use_per_head = _use_per_head_prefill(cpu_seq_lens, extend_seq_lens)
+        self.use_per_head = use_per_head
         self.req_to_token = req_to_token
         self.req_pool_indices = req_pool_indices
 
@@ -381,10 +492,16 @@ def test_amx_mla_impl_forward_mqa_matches_reference(default_vllm_config):
         torch.testing.assert_close(out_real[i], ref, atol=_IMPL_ATOL, rtol=_IMPL_RTOL)
 
 
-def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
+@pytest.mark.parametrize(
+    "prefix_lens,extend_lens,per_head",
+    [([0, 20], [13, 7], False), ([0, 4], [13, 7], True)],
+)
+def test_amx_mla_impl_forward_mha_matches_reference(
+    default_vllm_config, prefix_lens, extend_lens, per_head
+):
     """forward_mha receives raw unabsorbed Q and must attend correctly for a
     prefill batch with a mix of fresh and continued (cached-prefix)
-    sequences."""
+    sequences, in latent space and per head."""
     set_random_seed(2)
     num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank = 4, 32, 32, 64
     impl, kv_b_weight = _make_amx_mla_impl(
@@ -394,8 +511,6 @@ def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
         kv_lora_rank, num_heads, qk_nope_head_dim + v_head_dim
     ).split([qk_nope_head_dim, v_head_dim], dim=-1)
 
-    prefix_lens = [0, 20]
-    extend_lens = [13, 7]
     seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
     num_seqs = len(prefix_lens)
     block_size = 32
@@ -440,6 +555,7 @@ def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
             req_pool_indices=torch.arange(num_seqs, dtype=torch.int64),
         )
     )
+    assert attn_metadata.prefill.use_per_head is per_head
     output = torch.empty(total_new_tokens, num_heads * v_head_dim, dtype=DTYPE)
     impl.forward_mha(
         q, kv_c_normed, k_pe, kv_cache, attn_metadata, k_scale=None, output=output
@@ -469,3 +585,48 @@ def test_amx_mla_impl_forward_mha_matches_reference(default_vllm_config):
             torch.testing.assert_close(
                 out_view[start + t], ref, atol=_IMPL_ATOL, rtol=_IMPL_RTOL
             )
+
+
+def test_amx_mla_impl_forward_mha_per_head_step_of_fp16_model_stays_latent(
+    default_vllm_config,
+):
+    """mla_extend_attention_cpu takes bf16 only, so a per-head step of a float16
+    model must give the latent form's output."""
+    set_random_seed(2)
+    num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank = 4, 32, 32, 64
+    dtype = torch.float16
+    impl, _ = _make_amx_mla_impl(
+        num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank, dtype
+    )
+    # Prefixes [0, 4] and extends [13, 7], one 32-slot block per sequence.
+    block_table = torch.tensor([[0], [1]])
+    kv_cache = torch.randn(2, 32, kv_lora_rank + QK_ROPE_HEAD_DIM, dtype=dtype)
+    q = torch.randn(20, num_heads, qk_nope_head_dim + QK_ROPE_HEAD_DIM, dtype=dtype)
+    kv_c_normed = torch.randn(20, kv_lora_rank, dtype=dtype)
+    k_pe = torch.randn(20, 1, QK_ROPE_HEAD_DIM, dtype=dtype)
+
+    def forward_mha(use_per_head):
+        prefill = _FakePrefillMetadata(
+            block_table=block_table,
+            cpu_seq_lens=torch.tensor([13, 11]),
+            query_start_loc=torch.tensor([0, 13, 20]),
+            req_to_token=_expand_block_table(block_table, 32),
+            req_pool_indices=torch.arange(2),
+            use_per_head=use_per_head,
+        )
+        output = torch.empty(20, num_heads * v_head_dim, dtype=dtype)
+        impl.forward_mha(
+            q,
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            _FakeAttnMetadata(prefill=prefill),
+            k_scale=None,
+            output=output,
+        )
+        return prefill.use_per_head, output
+
+    per_head, out = forward_mha(None)  # the form chosen from the lengths
+    latent, out_latent = forward_mha(False)
+    assert per_head and not latent
+    assert torch.equal(out, out_latent)

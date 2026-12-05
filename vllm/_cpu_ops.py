@@ -1114,6 +1114,36 @@ def cpu_mla_extend(
     )
 
 
+def cpu_mla_extend_per_head(
+    q_extend: torch.Tensor,
+    o_extend: torch.Tensor,
+    kv_buffer: torch.Tensor,
+    w_kc: torch.Tensor,
+    w_vc: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    max_len_extend: int,
+    sm_scale: float,
+) -> None:
+    torch.ops._C.mla_extend_attention_cpu(
+        q_extend,
+        o_extend,
+        kv_buffer,
+        w_kc,
+        w_vc,
+        req_to_token,
+        req_pool_indices,
+        seq_lens,
+        extend_seq_lens,
+        extend_start_loc,
+        max_len_extend,
+        sm_scale,
+    )
+
+
 def bmm_cpu(
     out: torch.Tensor,
     mat1: torch.Tensor,
