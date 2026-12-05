@@ -375,7 +375,8 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     checkpoint: str, default_vllm_config, dist_init, monkeypatch
 ) -> None:
     """The FC2 input scale is 1.0, a quant config rebuild after loading changes
-    no tensor the kernel reads, and a reload keeps the scale's tensor (#67914)."""
+    no tensor the kernel reads, and the scale keeps its tensor when the experts
+    object is rebuilt (#67914)."""
     from tests.quantization.test_keep_param_objects import (
         CT_NVFP4,
         NVFP4,
@@ -409,7 +410,8 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     rebuilt = _kernel_tensors(layer, method)
     assert [n for n in read if not _same_bytes(rebuilt[n], read[n])] == []
 
-    (fc2_input_scale,) = (getattr(experts, n) for n in experts.kept_constants)
+    kept = {n: getattr(experts, n) for n in experts.kept_constants}
+    fc2_input_scale = kept["_fc2_input_scale"]
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
     begin_direct_reload(layer)
@@ -417,7 +419,9 @@ def test_flashinfer_b12x_fc2_input_scale_stays_one(
     finish_direct_reload(layer, default_vllm_config.model_config, torch.device("cuda"))
     reloaded = method.moe_kernel.fused_experts
     assert reloaded is not experts
-    assert [getattr(reloaded, n) for n in reloaded.kept_constants] == [fc2_input_scale]
+    for n, t in kept.items():
+        assert getattr(reloaded, n) is t, n
+        assert getattr(reloaded, n).data_ptr() == t.data_ptr(), n
     assert torch.equal(fc2_input_scale, torch.ones_like(fc2_input_scale))
 
 

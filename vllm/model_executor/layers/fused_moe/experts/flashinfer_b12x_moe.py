@@ -63,10 +63,10 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         self.out_dtype = moe_config.in_dtype
         self.num_local_experts = moe_config.num_local_experts
         self.ep_rank = moe_config.moe_parallel_config.ep_rank
-        # FC2 input scale: a uniform 1.0 per expert. The SM12x kernel quantizes
-        # the FC2 input (the SwiGLU output) per block itself, so it must not
-        # get the calibrated a2_gscale, which the quant config also refills in
-        # place (refill_derived) on every rebuild.
+        # FC2 input scale: 1.0 per expert. FlashInfer expects w2_alpha to undo
+        # fc2_input_scale; w2_alpha here is w2_weight_scale_2, which folds in no
+        # activation scale (process_weights_after_loading sets it to 1.0). Not
+        # the quant config's a2_gscale: calibrated, and refilled on rebuilds.
         self._fc2_input_scale = torch.ones(
             self.num_local_experts,
             device=moe_config.device,
