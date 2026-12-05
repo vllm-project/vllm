@@ -380,6 +380,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         run_gemm_rs: bool = False,
         mhc_stream: torch.cuda.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
+        owner_mhc_enabled: bool = False,
     ):
         super().__init__()
 
@@ -387,6 +388,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.mhc_stream = mhc_stream
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
+        self.owner_mhc_enabled = owner_mhc_enabled
         # SM80 runs every mHC boundary through its CuTe DSL kernels, SM90 the
         # small ones, with the coefficients on mhc_stream in FULL graphs of up
         # to this many tokens.
@@ -739,34 +741,61 @@ class DeepseekV4DecoderLayer(nn.Module):
         if self.use_sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
 
-        x = self.attn(positions, x, None)
-        # With GEMM-RS bound, the attention output is already this rank's
-        # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
-        if self.use_sequence_parallel and self.attn.gemm_rs is None:
-            x = sp_reduce_scatter(x)
+        use_owner_mhc = False
+        if (
+            self.owner_mhc_enabled
+            and mhc_stream is None
+            and self.hc_ffn_boundary_weight is None
+        ):
+            from .ops.owner_mhc import supports
 
-        if mhc_stream is not None:
-            torch.cuda.current_stream().wait_stream(mhc_stream)
-        residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
-            x,
-            residual,
-            post_mix,
-            res_mix,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            self.rms_norm_eps,
-            self.hc_eps,
-            self.hc_eps,
-            self.hc_post_alpha,
-            self.hc_sinkhorn_iters,
-            pre_mix=attn_pre,
-            norm_weight=self.ffn_norm.weight,
-            norm_eps=self.ffn_norm.variance_epsilon,
-            stream=mhc_stream,
-            reduce_results=self.fuse_mhc_all_reduce,
-            boundary_weight=self.hc_ffn_boundary_weight,
-        )
+            use_owner_mhc = supports(
+                x, residual, post_mix, res_mix, attn_pre, self.ffn_norm.weight, False
+            )
+
+        if use_owner_mhc:
+            from .ops.owner_mhc import owner_mhc
+
+            assert isinstance(self.attn, DeepseekV4FlashInferSM120Attention)
+            x = self.attn.forward_with_unreduced_wo(positions, x)
+            residual, post_mix, res_mix, x, ffn_pre, _ = owner_mhc(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.ffn_norm.weight,
+                attn_pre,
+            )
+        else:
+            x = self.attn(positions, x, None)
+            # GEMM-RS already returns the local sequence-parallel shard.
+            if self.use_sequence_parallel and self.attn.gemm_rs is None:
+                x = sp_reduce_scatter(x)
+            if mhc_stream is not None:
+                torch.cuda.current_stream().wait_stream(mhc_stream)
+            residual, post_mix, res_mix, x, ffn_pre, _ = mhc_shifted_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                pre_mix=attn_pre,
+                norm_weight=self.ffn_norm.weight,
+                norm_eps=self.ffn_norm.variance_epsilon,
+                stream=mhc_stream,
+                reduce_results=self.fuse_mhc_all_reduce,
+                boundary_weight=self.hc_ffn_boundary_weight,
+            )
         if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
@@ -936,6 +965,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # The row-sharded indexers' gathers need the same peer access.
                 init_ampere_all_gather(vllm_config)
 
+        owner_mhc_enabled = False
+        if (
+            envs.VLLM_ENABLE_DSV41_OWNER_MHC
+            and not self.use_sequence_parallel
+            and not self.fuse_mhc_all_reduce
+            and _select_dsv4_attn_cls(vllm_config) is DeepseekV4FlashInferSM120Attention
+        ):
+            from .ops.owner_mhc import initialize_owner
+
+            owner_mhc_enabled = initialize_owner(vllm_config)
+
         # Reserved topk indices buffer for all Indexer layers to reuse.
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -1015,6 +1055,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 run_gemm_rs=self.run_gemm_rs,
                 mhc_stream=mhc_stream,
                 fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
+                owner_mhc_enabled=owner_mhc_enabled,
             ),
             prefix=f"{prefix}.layers",
         )

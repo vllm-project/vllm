@@ -53,6 +53,25 @@ from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 DEVICE = current_platform.device_type
 
 
+def test_deepseek_v41_owner_mhc_prepares_only_supported_geometries():
+    from vllm.models.deepseek_v41.nvidia.ops.owner_mhc_policy import (
+        Geometry,
+        prepared_geometries,
+        select,
+    )
+
+    max_rows = 12288
+    prepared = set(prepared_geometries(max_rows))
+    assert select(4095, max_rows) is None
+    assert select(4096, max_rows) == Geometry(4096, 2)
+    assert select(6143, max_rows) == Geometry(5632, 2)
+    assert select(8192, max_rows) == Geometry(8192, 4)
+    assert select(12288, max_rows) == Geometry(12288, 4)
+    assert select(12289, max_rows) is None
+    assert prepared == {select(rows, max_rows) for rows in range(4096, max_rows + 1)}
+    assert all(g.tokens % (4 * g.parts * 64) == 0 for g in prepared)
+
+
 @pytest.mark.parametrize(
     "tp,ep,hidden,hc,multicast,expected",
     [
