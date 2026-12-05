@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -274,6 +275,11 @@ class DFlash2Speculator(DFlashSpeculator):
         anchor_token_ids = self.input_buffers.input_ids[
             : num_reqs * self.num_query_per_req : self.num_query_per_req
         ]
-        return self.model.model.candidate_selector(
+        scores = self.model.model.candidate_selector(
             candidate_ids, unary_logits, hidden_states, anchor_token_ids
         )
+        tp_group = get_tp_group()
+        # Rank-local rounding can break a near tie differently on each rank.
+        if tp_group.world_size > 1:
+            scores = tp_group.all_reduce(scores)
+        return scores

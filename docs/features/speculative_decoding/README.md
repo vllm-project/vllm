@@ -71,6 +71,11 @@ query predicts the first draft token, so `K` drafts take `K` queries. vLLM
 reads the layout from the checkpoint; no extra flag is needed.
 Draft sampling defaults to `greedy`; set `draft_sample_method` to
 `probabilistic` for probabilistic proposals.
+With tensor parallelism, DFlash2 sums the candidate scores across ranks before
+choosing a draft token. For probabilistic drafts, both sampling and rejection
+use the summed scores. When the ranks agree, this is equivalent to dividing
+the draft temperature by the tensor parallel size.
+Adaptive verification also estimates acceptance from the summed scores.
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
