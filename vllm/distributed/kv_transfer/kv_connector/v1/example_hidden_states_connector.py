@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import fcntl
+import hashlib
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -269,6 +270,17 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass  # Store-only connector — nothing to load
 
+    @staticmethod
+    def _open_lock_file(filename: str) -> int:
+        flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW
+        lock_fd = os.open(filename + ".lock", flags, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        return lock_fd
+
     def wait_for_save(self) -> None:
         """Pre-create lock files for newly arrived requests.
 
@@ -286,11 +298,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         for req_id, filename in metadata.new_req_filenames.items():
             if req_id in self._lock_fds:
                 continue
-            lock_path = filename + ".lock"
-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            self._lock_fds[req_id] = lock_fd
+            os.makedirs(os.path.dirname(filename), exist_ok=True)
+            self._lock_fds[req_id] = self._open_lock_file(filename)
 
     def _on_write_done(self, req_id: str, future: Future) -> None:
         """Surface any exception from the disk-write thread and drop the
@@ -432,9 +441,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         # but no pre-created fd exists (shouldn't happen in normal flow).
         lock_fd = self._lock_fds.pop(pending.req_id, None)
         if lock_fd is None and self.use_lock:
-            lock_path = pending.filename + ".lock"
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            lock_fd = self._open_lock_file(pending.filename)
 
         future = self._executor.submit(
             self._write_tensors, tensors, copy_done, pending.filename, lock_fd
@@ -498,9 +505,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         # Resolve save paths for new requests and tell the worker so it can
         # pre-create lock files before the client receives the output path.
         for new_req in scheduler_output.scheduled_new_reqs:
-            default_path = os.path.join(
-                self._storage_path, f"{new_req.req_id}.safetensors"
-            )
+            default_path = self._generate_default_hidden_states_path(new_req.req_id)
             kv_params = (
                 new_req.sampling_params.extra_args.get("kv_transfer_params")
                 if new_req.sampling_params and new_req.sampling_params.extra_args
@@ -520,6 +525,16 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             meta.new_req_filenames[new_req.req_id] = filename
 
         return meta
+
+    def _generate_default_hidden_states_path(self, req_id: str) -> str:
+        storage_root = os.path.realpath(self._storage_path)
+        file_id = hashlib.sha256(req_id.encode("utf-8", "surrogatepass")).hexdigest()
+        filename = os.path.realpath(
+            os.path.join(storage_root, f"{file_id}.safetensors")
+        )
+        if os.path.commonpath((storage_root, filename)) != storage_root:
+            raise ValueError("Generated hidden-state path escapes shared_storage_path")
+        return filename
 
     def request_finished(
         self,
