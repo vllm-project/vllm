@@ -58,7 +58,9 @@ with:
     weight[c] = rescale_factor / image_std[c]
     bias[c]   = -image_mean[c] / image_std[c]
 
-The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Compute is always done in fp32 inside the kernel.
+The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. Raw `uint8` pixels travel to the device unprocessed. The kernel folds rescaling into the normalization coefficients and computes in FP32.
+
+For processors that use torchvision's normalization implementation, the layer subtracts the mean and divides by the standard deviation in raw pixel units before casting to the vision dtype. Rescale-only configurations multiply by the rescale factor. Models with different configured image and video normalization use processor-side normalization when the encoder would otherwise share one set of device coefficients.
 
 #### Optimized Data Path
 
@@ -66,7 +68,7 @@ The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uin
             → cast to bf16 → PCIe (2 B/elem) → GPU
 
     After:  CPU decode → CPU resize → uint8 pixel_values
-            → PCIe (1 B/elem) → GPU fused affine (fp32 compute) → bf16
+            → PCIe (1 B/elem) → GPU fused normalization (fp32 compute) → bf16
 
 The transfer path **Entrypoint (API server / offline LLM) → Engine Core(scheduler + workers) → Device Memory** stays in `uint8`. On the device,`fused_mm_input_norm_triton` computes in fp32 internally and writes the requested `visual_dtype` (a per-call argument to `forward_*`, commonly `bf16`) directly, without materialising a global fp32 intermediate.
 

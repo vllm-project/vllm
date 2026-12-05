@@ -3,8 +3,10 @@
 
 import math
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
@@ -40,6 +42,71 @@ MAX_LOGPROB_GAP = 2.0
 
 def qwen3_vl_chat_template(*query: str) -> str:
     return f"<|im_start|>user\n{''.join(query)}<|im_end|>\n<|im_start|>assistant\n"
+
+
+@pytest.mark.core_model
+def test_qwen3_5_device_normalization_preserves_logprobs(vllm_runner):
+    """Score the same continuation with processor and device normalization."""
+    pixels = np.full((256, 256, 3), 127, dtype=np.uint8)
+    image = Image.fromarray(pixels)
+    video = (
+        np.stack([pixels] * 4),
+        {
+            "fps": 2.0,
+            "duration": 2.0,
+            "total_num_frames": 4,
+            "frames_indices": [0, 1, 2, 3],
+            "video_backend": "opencv",
+            "do_sample_frames": False,
+        },
+    )
+    continuation = "The scene contains a uniform gray color."
+    cases = [
+        ("image", "<|vision_start|><|image_pad|><|vision_end|>", image),
+        ("video", VIDEO_PLACEHOLDER, video),
+    ]
+    params = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
+    results = []
+    for on_device in (False, True):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=2048,
+            max_num_seqs=1,
+            limit_mm_per_prompt={"image": 1, "video": 1},
+            enable_prefix_caching=False,
+            mm_processor_cache_gb=0,
+            mm_device_do_normalize=on_device,
+        ) as model:
+            tokenizer = model.llm.get_tokenizer()
+            suffix = tokenizer.encode(continuation, add_special_tokens=False)
+            scores = {}
+            for modality, placeholder, media in cases:
+                text = qwen3_vl_chat_template(placeholder, "Describe the scene.")
+                prefix = tokenizer.encode(text, add_special_tokens=False)
+                (output,) = model.llm.generate(
+                    [
+                        {
+                            "prompt_token_ids": prefix + suffix,
+                            "multi_modal_data": {modality: media},
+                        }
+                    ],
+                    params,
+                    use_tqdm=False,
+                )
+                assert output.prompt_token_ids[-len(suffix) :] == suffix
+                scores[modality] = (
+                    output.prompt_token_ids,
+                    [
+                        step[token].logprob
+                        for token, step in zip(
+                            suffix, output.prompt_logprobs[-len(suffix) :], strict=True
+                        )
+                    ],
+                )
+            results.append(scores)
+    assert results[0] == results[1]
 
 
 def max_logprob_gap(miss: CompletionOutput, hit: CompletionOutput) -> float:

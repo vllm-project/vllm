@@ -49,6 +49,7 @@ from vllm.transformers_utils.config import (
     try_get_tokenizer_config,
     uses_mrope,
 )
+from vllm.transformers_utils.mm_input_norm import can_share_mm_input_norm
 from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     ModelArchConfigConvertorBase,
@@ -926,6 +927,17 @@ class ModelConfig:
             mm_processor_kwargs = MultiModalConfig.fold_mm_processor_device(
                 mm_processor_kwargs, mm_processor_device
             )
+            mm_device_do_normalize = self._resolve_mm_device_do_normalize(
+                mm_device_do_normalize
+            )
+            if mm_device_do_normalize and not can_share_mm_input_norm(
+                self, mm_processor_kwargs
+            ):
+                logger.warning_once(
+                    "Image and video processors require different input "
+                    "normalization. Using processor-side normalization."
+                )
+                mm_device_do_normalize = False
 
             mm_config_kwargs = dict(
                 language_model_only=language_model_only,
@@ -951,9 +963,7 @@ class ModelConfig:
                 video_pruning_method=video_pruning_method,
                 mm_tensor_ipc=mm_tensor_ipc,
                 mm_ipc_gpu_memory_gb=mm_ipc_gpu_memory_gb,
-                mm_device_do_normalize=self._resolve_mm_device_do_normalize(
-                    mm_device_do_normalize
-                ),
+                mm_device_do_normalize=mm_device_do_normalize,
             )
 
             mm_config_kwargs = {
