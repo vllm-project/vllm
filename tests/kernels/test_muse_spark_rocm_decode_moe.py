@@ -576,13 +576,16 @@ def test_compact_experts_with_replicas_compute_every_route_once(
 
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
 @pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
-@pytest.mark.parametrize("num_tokens,num_padding", [(8, 3), (64, 17), (192, 64)])
+@pytest.mark.parametrize(
+    "num_tokens,num_padding", [(8, 3), (64, 17), (192, 64), (24, 24)]
+)
 @torch.inference_mode()
 def test_compact_experts_with_replicas_ignore_padding_rows(
     ranks: int, replicas: int, num_tokens: int, num_padding: int
 ) -> None:
     """Padding rows with arbitrary routes leave the replica assignment (every
-    rank's step index) and the real rows' outputs unchanged."""
+    rank's step index) and the real rows' outputs unchanged, and are still
+    computed: every route once, with its owner's output."""
     from vllm.models.muse_spark.amd import expert_replicas as er
     from vllm.models.muse_spark.amd.ops import compact_moe as cm
 
@@ -602,11 +605,17 @@ def test_compact_experts_with_replicas_ignore_padding_rows(
     hot = torch.tensor([e for e, _, _ in plan[:TOP_K]], device=device)
     slots = torch.arange(TOP_K, device=device)
     garbage = [slots, hot[slots % len(hot)]]
+    owners = [_rank_replicas(experts, plan, r, ranks, replicas) for r in range(ranks)]
     results, indices = [], []
     for g in garbage:
         ids = topk_ids.clone()
         ids[real:] = g.to(torch.int32).expand(num_padding, TOP_K)
+        owners_out = [
+            cm.compact_moe_experts(x, ids, _owner_index(o, ranks, device), *own)
+            for o, (_, own) in enumerate(owners)
+        ]
         per_rank, step_indices = [], []
+        computed = torch.zeros(num_tokens, TOP_K, dtype=torch.int32, device=device)
         for r in range(ranks):
             layer, _ = _rank_replicas(experts, plan, r, ranks, replicas)
             out = cm.compact_moe_experts(
@@ -618,8 +627,14 @@ def test_compact_experts_with_replicas_ignore_padding_rows(
                 padding=padding,
             )
             step_indices.append(layer.step_index.cpu().numpy())
-            mine = layer.step_index[ids[:real].long()] >= 0
-            per_rank.append(torch.where(mine[..., None], out[:real], 0).float())
+            mine = layer.step_index[ids.long()] >= 0
+            computed += mine.int()
+            for o in range(ranks):
+                sel = mine & (ids // local == o)
+                if sel.any():
+                    torch.testing.assert_close(out[sel], owners_out[o][sel])
+            per_rank.append(torch.where(mine[:real, ..., None], out[:real], 0).float())
+        assert bool((computed == 1).all())
         _holders(step_indices, plan, local)
         results.append(torch.stack(per_rank))
         indices.append(np.stack(step_indices))
