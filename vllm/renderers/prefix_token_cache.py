@@ -190,8 +190,10 @@ class PrefixTokenCache:
             # it, so a conversation holds one entry instead of two until LRU
             # eviction; a later prompt sharing that tail re-encodes at most it.
             old_entry = self._entries.get(hit_id) if hit_id is not None else None
-            if old_entry is not None and hit_n >= SUPERSEDE_FRACTION * len(
-                old_entry[0]
+            if (
+                hit_id is not None
+                and old_entry is not None
+                and hit_n >= SUPERSEDE_FRACTION * len(old_entry[0])
             ):
                 for d in old_entry[1]:
                     if self._by_digest.get(d, (None,))[0] == hit_id:
