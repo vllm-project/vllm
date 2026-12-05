@@ -17,6 +17,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import cast
 
 import torch
 from torch import nn
@@ -45,7 +46,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    IsHybrid,
+    MambaStateShapes,
+    SupportsPP,
+    SupportsReplaySSM,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -56,7 +62,14 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
+from .gdp import (
+    NemotronShortcutGDPMixer,
+    gdp_replay_state_dtype,
+    gdp_replay_state_shape,
+    gdp_state_dtype,
+    gdp_state_shape,
+)
+from .gdp_replay import GdpReplayTrackers, validate_gdp_replay
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -299,6 +312,7 @@ class NemotronShortcutGDPLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
+        gdp_replay_trackers: GdpReplayTrackers | None = None,
     ) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -308,6 +322,7 @@ class NemotronShortcutGDPLayer(nn.Module):
             cache_config,
             quant_config,
             prefix=f"{prefix}.mixer",
+            gdp_replay_trackers=gdp_replay_trackers,
         )
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
 
@@ -551,6 +566,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
+        gdp_replay_trackers: GdpReplayTrackers | None = None,
     ) -> None:
         super().__init__(
             config,
@@ -562,7 +578,12 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
             prefix=prefix,
         )
         self.mixer = NemotronShortcutGDPMixer(
-            config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
+            config,
+            model_config,
+            cache_config,
+            quant_config,
+            prefix=f"{prefix}.mixer",
+            gdp_replay_trackers=gdp_replay_trackers,
         )
 
     def mixer_projections(
@@ -630,17 +651,9 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
-    reasons = []
+    """Refuse deployments the GDP mixers cannot serve."""
     if vllm_config.cache_config.use_replayssm:
-        reasons.append(
-            "ReplaySSM is not supported: the GDP verify kernel writes one state "
-            "slot per draft token"
-        )
-    if reasons:
-        raise ValueError(
-            "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
-        )
+        validate_gdp_replay(vllm_config)
 
 
 ALL_LAYER_TYPES = {
@@ -671,6 +684,11 @@ class NemotronShortcutTextModel(nn.Module):
         if config.index_topk is not None:
             self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, config.index_topk)
 
+        # The replay cursors that every GDP layer shares under --use-replayssm.
+        self.gdp_replay_trackers = (
+            GdpReplayTrackers() if vllm_config.cache_config.use_replayssm else None
+        )
+
         def get_layer(prefix: str):
             layer_idx = extract_layer_index(prefix)
             layer_type = config.layer_types[layer_idx]
@@ -686,10 +704,25 @@ class NemotronShortcutTextModel(nn.Module):
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
+            if layer_type in ("linear_attention", "shortcut_moe_gdp"):
+                return ALL_LAYER_TYPES[layer_type](
+                    *args, prefix=prefix, gdp_replay_trackers=self.gdp_replay_trackers
+                )
             return ALL_LAYER_TYPES[layer_type](*args, prefix=prefix)
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
+        )
+        # The first GDP layer on this rank plans each replay step for all of
+        # them, at the start of the forward.
+        self.gdp_replay_planner = next(
+            (
+                layer.mixer.prefix
+                for layer in islice(self.layers, self.start_layer, self.end_layer)
+                if isinstance(getattr(layer, "mixer", None), NemotronShortcutGDPMixer)
+                and layer.mixer.use_gdp_replayssm
+            ),
+            None,
         )
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -727,6 +760,10 @@ class NemotronShortcutTextModel(nn.Module):
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
 
+        if self.gdp_replay_planner is not None:
+            # The step's GDP replay bookkeeping, ahead of every in_proj, so
+            # each layer's in_proj GEMM is its replay op's PDL predecessor.
+            torch.ops.vllm.nemotron_shortcut_gdp_plan(streams, self.gdp_replay_planner)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             streams = layer(streams)
 
@@ -737,7 +774,9 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+class NemotronShortcutForCausalLM(
+    nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping, SupportsReplaySSM
+):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -806,7 +845,12 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[torch.dtype, ...]:
-        return gdp_state_dtype(
+        calculator = (
+            gdp_replay_state_dtype
+            if vllm_config.cache_config.use_replayssm
+            else gdp_state_dtype
+        )
+        return calculator(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
@@ -815,9 +859,14 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         config = vllm_config.model_config.hf_text_config
-        return gdp_state_shape(
+        calculator = (
+            gdp_replay_state_shape
+            if vllm_config.cache_config.use_replayssm
+            else gdp_state_shape
+        )
+        shapes = calculator(
             vllm_config.parallel_config.tensor_parallel_size,
             config.gdp_num_groups,
             config.gdp_num_heads,
@@ -827,6 +876,8 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
             config.gdp_num_householder,
             vllm_config.num_speculative_tokens,
         )
+        # The replay page has five states, more than the shared alias lists.
+        return cast(MambaStateShapes, shapes)
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:

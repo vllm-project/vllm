@@ -155,12 +155,18 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    use_gdp_replayssm: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
     )
+    if use_gdp_replayssm:
+        # --use-replayssm on a Gated DeltaProduct model.
+        vllm_config.cache_config.use_replayssm = True
+        vllm_config.model_config.hf_text_config.gdp_num_heads = 4
+    assert vllm_config.use_gdp_replayssm == use_gdp_replayssm
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -452,6 +458,37 @@ def test_one_token_first_chunk_excludes_padding():
     assert meta.num_prefills == 1
     assert meta.num_decode_tokens == 1
     assert meta.num_prefill_tokens == 1
+
+
+def test_gdp_replay_leaves_gated_deltanet_replayssm_off():
+    """`--use-replayssm` on a Gated DeltaProduct model selects GDP replay,
+    which keeps its own cursors, not Gated DeltaNet ReplaySSM's ring."""
+    builder = _create_gdn_builder(num_speculative_tokens=3, use_gdp_replayssm=True)
+    assert not builder.use_replayssm
+    assert builder.replayssm_buffer_len is None
+
+
+def test_each_step_and_group_gets_its_own_metadata_object():
+    """GDP replay commits once per KV-cache group per step by marking the
+    metadata object the group's layers share, so each build and each other
+    group's `update_block_table` must return a new object."""
+    builder, other_group = (
+        _create_gdn_builder(num_speculative_tokens=3, use_gdp_replayssm=True)
+        for _ in range(2)
+    )
+    # GDP replay runs without prefix caching.
+    for b in (builder, other_group):
+        b.vllm_config.cache_config.enable_prefix_caching = False
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    draft_tokens = [3, 3]
+    step = _build(builder, batch, draft_tokens)
+    next_step = _build(builder, batch, draft_tokens)
+    common = _common_attn_metadata(other_group, batch)
+    regathered = other_group.update_block_table(
+        step, common.block_table_tensor, common.slot_mapping
+    )
+
+    assert len({id(step), id(next_step), id(regathered)}) == 3
 
 
 def test_cudagraph_capture_batch_stays_decode_only():
