@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx1x
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
 
 if not has_triton_kernels():
@@ -30,6 +31,7 @@ from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
 from triton_kernels.tensor_details import layout
 from triton_kernels.testing import assert_close
 
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
     _TK38_SCATTER_COMBINE,
@@ -110,9 +112,9 @@ def init_compute_data(M, K, N, E, a_dtype: str, w_dtype: str, num_warps: int):
         # swizzle requires SCALE_K % 8 == 0 (K % 256) and
         # SCALE_N % 32 == 0 (2*N % 512), matching the production
         # alignment in mxfp4_round_up_hidden_size_and_intermediate_size.
-        # On CUDA (Hopper) the scale layout pads internally, so the
-        # original 64/128 alignment is sufficient.
-        if current_platform.is_rocm():
+        # On CUDA (Hopper) the scale layout pads internally and RDNA uses
+        # StridedLayout, so the original 64/128 alignment is sufficient.
+        if current_platform.is_rocm() and not on_gfx1x():
             k_align, n2_align = 256, 512
         else:
             k_align, n2_align = 64, 128
@@ -403,6 +405,27 @@ def test_gpt_oss_priority_triton_vs_marlin(
         Mxfp4MoeBackend.MARLIN
     )
     assert triton_first is not marlin_first
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only padding rule")
+@pytest.mark.parametrize(
+    ("rdna", "expected"), [(True, (2880, 2880)), (False, (3072, 3072))]
+)
+def test_rocm_triton_mxfp4_padding(
+    monkeypatch: pytest.MonkeyPatch, rdna: bool, expected: tuple[int, int]
+):
+    """RDNA runs the gpt-oss Triton MoE at its native 2880 dims; CDNA keeps the
+    256 alignment its MX scale swizzle needs."""
+    import vllm.platforms.rocm as rocm
+
+    monkeypatch.setattr(rocm, "on_gfx1x", lambda: rdna)
+    for backend in (Mxfp4MoeBackend.TRITON, Mxfp4MoeBackend.TRITON_UNFUSED):
+        assert (
+            mxfp4_oracle.mxfp4_round_up_hidden_size_and_intermediate_size(
+                backend, 2880, 2880, MoEActivation.SWIGLUOAI
+            )
+            == expected
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only constraints")

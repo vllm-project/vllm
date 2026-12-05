@@ -997,7 +997,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
     elif current_platform.is_rocm():
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1x
 
         is_situ_or_silu = activation in (
             MoEActivation.SITU,
@@ -1027,6 +1027,14 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         )
         # W4A4 stage 1 still requires a 256-aligned hidden dimension.
         hidden_alignment = 256 if aiter_w4a4 else intermediate_alignment
+
+        # RDNA keeps MXFP4 weights and scales in StridedLayout and triton_kernels
+        # masks the K/N tails itself, so round like CUDA (gpt-oss stays at 2880).
+        if on_gfx1x() and backend in (
+            Mxfp4MoeBackend.TRITON,
+            Mxfp4MoeBackend.TRITON_UNFUSED,
+        ):
+            intermediate_alignment, hidden_alignment = 64, 1
 
         intermediate_size = round_up(intermediate_size, intermediate_alignment)
         hidden_size = round_up(hidden_size, hidden_alignment)
