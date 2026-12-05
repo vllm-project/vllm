@@ -105,15 +105,21 @@ def _suffix_local_scan_kernel(
     pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
     match_len = tl.zeros([BLOCK], dtype=tl.int64)
-    for t in range(MAX_DEPTH):
-        # Request token t back from its end (newest first).
-        tail_pos = seq_len - 1 - t
-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
-        src_pos = pos - 1 - t
-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
-        tok = tl.load(row + src_pos, mask=ok, other=-1)
-        active = ok & (tok == tail_tok)
-        match_len += active.to(tl.int64)
+    t = 0
+    # Stop once no lane in the block still matches: most blocks mismatch
+    # within 1-2 tokens, far below MAX_DEPTH. Check every 4 tokens so dense
+    # matches do not pay a block reduction per token.
+    while (t < MAX_DEPTH) and (tl.max(active.to(tl.int32), axis=0) != 0):
+        for u in tl.static_range(4):
+            # Request token t + u back from its end (newest first).
+            tail_pos = seq_len - 1 - t - u
+            tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
+            src_pos = pos - 1 - t - u
+            ok = active & (src_pos >= 0) & (tail_pos >= 0) & (t + u < MAX_DEPTH)
+            tok = tl.load(row + src_pos, mask=ok, other=-1)
+            active = ok & (tok == tail_tok)
+            match_len += active.to(tl.int64)
+        t += 4
 
     score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
     tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
@@ -251,7 +257,7 @@ def _corpus_draft(
     return best_len, best_chain, best_n
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_blocks"])
 def _suffix_finalize_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -281,7 +287,7 @@ def _suffix_finalize_kernel(
     DEPTH_PO2: tl.constexpr,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
-    NB_PO2: tl.constexpr,
+    REDUCE_BLOCK: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
@@ -291,11 +297,15 @@ def _suffix_finalize_kernel(
     row = token_ids_ptr + req * token_ids_stride
 
     # Best match in the request's own history.
-    nb = tl.arange(0, NB_PO2).to(tl.int64)
-    l_score = tl.max(
-        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
-        axis=0,
-    )
+    nb = tl.arange(0, REDUCE_BLOCK).to(tl.int64)
+    l_score = tl.zeros((), tl.int64)
+    for off in range(0, num_blocks, REDUCE_BLOCK):
+        scores = tl.load(
+            scratch_ptr + b * scratch_stride + off + nb,
+            mask=off + nb < num_blocks,
+            other=0,
+        )
+        l_score = tl.maximum(l_score, tl.max(scores, axis=0))
     l_len = l_score // Lp1
     l_pos = l_score - l_len * Lp1
 
@@ -527,6 +537,7 @@ class SuffixSpeculator(BaseSpeculator):
         else:
             self.block_l = max(16, triton.next_power_of_2(max(L, 1)))
         self.n_blocks = triton.cdiv(L, self.block_l)
+        self.reduce_block = min(256, max(16, triton.next_power_of_2(self.n_blocks)))
         self.scratch = torch.zeros(
             (self.max_num_reqs, self.n_blocks), dtype=torch.int64, device=device
         )
@@ -729,7 +740,19 @@ class SuffixSpeculator(BaseSpeculator):
             if self.num_steps % _STATS_HALF_LIFE == 0:
                 self.accept_stats.bitwise_right_shift_(1)
 
-        _suffix_local_scan_kernel[(num_reqs, self.n_blocks)](
+        # Bound the scan to the batch's longest history from host-side upper
+        # bounds (no sync): a request's total_len is at most its seq_len + 1
+        # (bonus token) or its prefill_len, and occurrence ends lie below it.
+        num_blocks = self.n_blocks
+        seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if seq_lens_ub is not None and num_reqs > 0:
+            max_len = int(seq_lens_ub[:num_reqs].max()) + 1
+            prefill_len_np = getattr(input_batch, "prefill_len_np", None)
+            if prefill_len_np is not None:
+                max_len = max(max_len, int(prefill_len_np[:num_reqs].max()))
+            num_blocks = min(num_blocks, triton.cdiv(max_len, self.block_l))
+
+        _suffix_local_scan_kernel[(num_reqs, num_blocks)](
             token_ids,
             token_ids.stride(0),
             idx_mapping,
@@ -751,7 +774,7 @@ class SuffixSpeculator(BaseSpeculator):
             last_sampled.view(-1),
             self.scratch,
             self.scratch.stride(0),
-            self.n_blocks,
+            num_blocks,
             self.max_model_len + 1,
             self.corpus,
             self.corpus.shape[0],
@@ -771,7 +794,7 @@ class SuffixSpeculator(BaseSpeculator):
             DEPTH_PO2=triton.next_power_of_2(self.max_depth),
             K=self.num_speculative_steps,
             K_PO2=k_po2,
-            NB_PO2=max(1, triton.next_power_of_2(self.n_blocks)),
+            REDUCE_BLOCK=self.reduce_block,
             num_warps=4,
         )
         return self.drafts[:num_reqs]
