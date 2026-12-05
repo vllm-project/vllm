@@ -116,6 +116,74 @@ class BenchmarkConfig(TypedDict):
     num_stages: int
 
 
+_GLOBALTIMER_KERNEL_CACHE: dict[str, Any] = {}
+
+
+def _get_globaltimer_stamp_kernel():
+    """Lazily define @triton.jit kernel inside worker so Ray cloudpickle does
+    not attempt to serialize Triton JITFunction's internal _thread.RLock."""
+    k = _GLOBALTIMER_KERNEL_CACHE.get("kernel")
+    if k is None:
+        from vllm.triton_utils import tl
+
+        @triton.jit
+        def _globaltimer_stamp_kernel(out_ptr, idx):
+            # NVIDIA CUDA PTX only (guarded strictly by is_cuda()).
+            t = tl.inline_asm_elementwise(
+                "mov.u64 $0, %globaltimer;",
+                "=l",
+                [],
+                dtype=tl.int64,
+                is_pure=False,
+                pack=1,
+            )
+            tl.store(out_ptr + idx, t)
+
+        _GLOBALTIMER_KERNEL_CACHE["kernel"] = _globaltimer_stamp_kernel
+        k = _globaltimer_stamp_kernel
+    return k
+
+
+def resolve_l2_state(
+    l2_state: str,
+    num_tokens: int,
+    num_experts: int,
+    shard_intermediate_size: int,
+    hidden_size: int,
+    topk: int,
+    dtype: torch.dtype,
+    use_fp8_w8a8: bool,
+    use_int8_w8a16: bool,
+    use_int4_w4a16: bool,
+    device: torch.device,
+    auto_threshold: float = 1.5,
+) -> tuple[str, float]:
+    """Resolve effective L2 mode ('cold' or 'warm') and W_active / L2 ratio.
+
+    Cold L2 flush is currently implemented for NVIDIA CUDA only; non-CUDA
+    platforms fall back to 'warm' with a one-time warning during CLI parsing.
+    """
+    if not current_platform.is_cuda():
+        return "warm", float("inf")
+    if use_int4_w4a16:
+        elem_bytes = 0.5
+    elif use_fp8_w8a8 or use_int8_w8a16:
+        elem_bytes = 1.0
+    else:
+        elem_bytes = float(torch.tensor([], dtype=dtype).element_size())
+    expected_unique = num_experts * (
+        1.0 - ((num_experts - topk) / num_experts) ** num_tokens
+    )
+    active_weight_bytes = (
+        expected_unique * 1.5 * shard_intermediate_size * hidden_size * elem_bytes
+    )
+    l2_bytes = float(torch.cuda.get_device_properties(device).L2_cache_size)
+    ratio = active_weight_bytes / l2_bytes if l2_bytes > 0 else float("inf")
+    if l2_state == "auto":
+        return ("cold" if ratio < auto_threshold else "warm"), ratio
+    return l2_state, ratio
+
+
 def benchmark_config(
     config: BenchmarkConfig,
     num_tokens: int,
@@ -131,6 +199,8 @@ def benchmark_config(
     block_quant_shape: list[int] = None,
     use_deep_gemm: bool = False,
     per_act_token_quant: bool = False,
+    l2_state: str = "warm",
+    l2_auto_threshold: float = 1.5,
 ) -> float:
     init_dtype = torch.float16 if use_fp8_w8a8 else dtype
     x = torch.randn(num_tokens, hidden_size, dtype=dtype)
@@ -335,6 +405,56 @@ def benchmark_config(
     # JIT compilation & warmup
     run()
     torch.accelerator.synchronize()
+
+    effective_l2_state, _ = resolve_l2_state(
+        l2_state=l2_state,
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        shard_intermediate_size=shard_intermediate_size,
+        hidden_size=hidden_size,
+        topk=topk,
+        dtype=dtype,
+        use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a16=use_int4_w4a16,
+        device=x.device,
+        auto_threshold=l2_auto_threshold,
+    )
+
+    if effective_l2_state == "cold" and current_platform.is_cuda():
+        stamp_kernel = _get_globaltimer_stamp_kernel()
+        l2_bytes = torch.cuda.get_device_properties(x.device).L2_cache_size
+        flush_bytes = max(256 * 1024 * 1024, 4 * l2_bytes)
+        flush_buf = torch.ones(flush_bytes // 2, dtype=torch.bfloat16, device=x.device)
+        amax_out = torch.empty((), dtype=torch.bfloat16, device=x.device)
+        stamps = torch.zeros(20, dtype=torch.int64, device=x.device)
+        torch.amax(flush_buf, out=amax_out)
+        stamp_kernel[(1,)](stamps, 0, num_warps=1)
+        torch.accelerator.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with current_platform.graph(graph):
+            for r in range(10):
+                torch.amax(flush_buf, out=amax_out)
+                stamp_kernel[(1,)](stamps, 2 * r, num_warps=1)
+                run()
+                stamp_kernel[(1,)](stamps, 2 * r + 1, num_warps=1)
+        torch.accelerator.synchronize()
+
+        for _ in range(5):
+            graph.replay()
+        torch.accelerator.synchronize()
+
+        per_call_us: list[float] = []
+        for i in range(num_iters):
+            prepare(i)
+            torch.accelerator.synchronize()
+            graph.replay()
+            torch.accelerator.synchronize()
+            diffs_ns = (stamps[1::2] - stamps[0::2]).cpu().tolist()
+            per_call_us.extend(d / 1000.0 for d in diffs_ns)
+        graph.reset()
+        return sum(per_call_us) / len(per_call_us)
 
     # Capture 10 invocations via graph(); CUDA needs a side stream
     graph = (
@@ -624,6 +744,8 @@ class BenchmarkWorker:
         block_quant_shape: list[int] = None,
         use_deep_gemm: bool = False,
         per_act_token_quant: bool = False,
+        l2_state: str = "warm",
+        l2_auto_threshold: float = 1.5,
     ) -> tuple[dict[str, int], float]:
         # local import to allow serialization by ray
 
@@ -668,6 +790,8 @@ class BenchmarkWorker:
             block_quant_shape=block_quant_shape,
             use_deep_gemm=use_deep_gemm,
             per_act_token_quant=per_act_token_quant,
+            l2_state=l2_state,
+            l2_auto_threshold=l2_auto_threshold,
         )
         return config, kernel_time
 
@@ -686,6 +810,8 @@ class BenchmarkWorker:
         block_quant_shape: list[int],
         use_deep_gemm: bool,
         per_act_token_quant: bool = False,
+        l2_state: str = "auto",
+        l2_auto_threshold: float = 1.5,
     ) -> dict[str, int]:
         # local import to allow serialization by ray
         from vllm.platforms import current_platform
@@ -734,6 +860,8 @@ class BenchmarkWorker:
                         block_quant_shape=block_quant_shape,
                         use_deep_gemm=use_deep_gemm,
                         per_act_token_quant=per_act_token_quant,
+                        l2_state=l2_state,
+                        l2_auto_threshold=l2_auto_threshold,
                     )
                 except triton.runtime.autotuner.OutOfResources:
                     # Some configurations may be invalid and fail to compile.
@@ -1080,6 +1208,18 @@ def main(args: argparse.Namespace):
         batch_sizes = args.batch_size
 
     use_deep_gemm = bool(args.use_deep_gemm)
+    l2_state = (
+        args.l2_state
+        if args.l2_state is not None
+        else ("auto" if args.tune else "warm")
+    )
+    if l2_state != "warm" and not current_platform.is_cuda():
+        logger.warning(
+            "--l2-state=%s is currently implemented for CUDA only; "
+            "falling back to warm.",
+            l2_state,
+        )
+        l2_state = "warm"
 
     if current_platform.is_rocm() and "HIP_VISIBLE_DEVICES" in os.environ:
         # Importing vLLM copied HIP_VISIBLE_DEVICES into CUDA_VISIBLE_DEVICES.
@@ -1141,6 +1281,8 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    l2_state,
+                    args.l2_auto_threshold,
                 )
                 for batch_size in batch_sizes
             ],
@@ -1180,6 +1322,8 @@ def main(args: argparse.Namespace):
                     block_quant_shape,
                     use_deep_gemm,
                     per_act_token_quant,
+                    l2_state,
+                    args.l2_auto_threshold,
                 )
                 for batch_size in batch_sizes
             ],
@@ -1214,6 +1358,25 @@ if __name__ == "__main__":
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--model-prefix", type=str, required=False)
+    parser.add_argument(
+        "--l2-state",
+        type=str,
+        choices=["auto", "cold", "warm"],
+        default=None,
+        help=(
+            "L2 cache state during timing "
+            "(defaults to auto for --tune, warm for benchmark)."
+        ),
+    )
+    parser.add_argument(
+        "--l2-auto-threshold",
+        type=float,
+        default=1.5,
+        help=(
+            "Flush L2 in --l2-state auto mode when expected active "
+            "expert weights are below threshold * L2_size."
+        ),
+    )
     args = parser.parse_args()
 
     main(args)
