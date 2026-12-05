@@ -50,6 +50,12 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.kimi_k3.nvidia.kda_batch_invariant import (
+    KDA_BI_EXACT_POOL_SIDE_BYTES_PER_HEAD,
+    KDABatchInvariantRunner,
+    use_kda_batch_invariant_pool,
+    validate_kda_batch_invariant,
+)
 from vllm.models.kimi_k3.nvidia.kda_metadata import (
     KimiK3KDAAttentionBackend,
     KimiK3KDAMetadata,
@@ -579,22 +585,30 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     ) -> tuple[torch.dtype, ...]:
         if self.model_config is None or self.cache_config is None:
             raise ValueError("model_config and cache_config must be set")
-        return MambaStateDtypeCalculator.kda_state_dtype(
+        dtypes = MambaStateDtypeCalculator.kda_state_dtype(
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
+        if getattr(self, "batch_invariant", False):
+            # Recurrent state lives in `self.bi_recurrent_state`, a contiguous
+            # per-request pool required by FlashInfer's batch-invariant class.
+            return (dtypes[0],)
+        return dtypes
 
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
-        return MambaStateShapeCalculator.kda_state_shape(
+        shapes = MambaStateShapeCalculator.kda_state_shape(
             self.tp_size,
             self.num_heads,
             self.head_dim,
             conv_kernel_size=self.conv_size,
             num_spec=self.num_spec,
         )
+        if getattr(self, "batch_invariant", False):
+            return (shapes[0],)
+        return shapes
 
     def __init__(
         self,
@@ -631,9 +645,12 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         assert kda_config.get("use_full_rank_gate", False), (
             "KimiK3DeltaAttention requires a full-rank gate"
         )
-        self._projection_aux_stream = aux_stream
+        self.batch_invariant = use_kda_batch_invariant_pool(config)
+        self._projection_aux_stream = None if self.batch_invariant else aux_stream
         self._projection_events = (
-            (torch.cuda.Event(), torch.cuda.Event()) if aux_stream is not None else None
+            (torch.cuda.Event(), torch.cuda.Event())
+            if aux_stream is not None and not self.batch_invariant
+            else None
         )
         self._projection_overlap_max_tokens = 0
 
@@ -689,40 +706,69 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
         # Keep a width-major copy for fused decode without changing the layout
         # consumed by the prefill and fallback decode kernels.
-        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
+        conv_state_dtype, recurrent_state_dtype = (
+            MambaStateDtypeCalculator.kda_state_dtype(
+                self.model_config.dtype,
+                self.cache_config.mamba_cache_dtype,
+                self.cache_config.mamba_ssm_cache_dtype,
+            )[:2]
+        )
         additional_config = vllm_config.additional_config
         decode_backend = (
             additional_config.get("kda_decode_backend", "auto")
             if isinstance(additional_config, dict)
             else "auto"
         )
-        self.kda_decode_backend = resolve_kda_decode_backend(
-            decode_backend,
-            self.local_num_heads,
-            self.head_dim,
-            self.conv_size,
-            self.num_spec,
-            vllm_config.model_config.dtype,
-            conv_state_dtype,
-            recurrent_state_dtype,
-        )
-        spec_decode_backend = (
-            additional_config.get("kda_spec_decode_backend", "auto")
+        backend = (
+            additional_config.get("kda_prefill_backend", "auto")
             if isinstance(additional_config, dict)
             else "auto"
         )
-        self.kda_spec_decode_backend = resolve_kda_spec_decode_backend(
-            spec_decode_backend,
-            self.local_num_heads,
-            self.head_dim,
-            self.conv_size,
-            self.num_spec,
-            vllm_config.model_config.dtype,
-            conv_state_dtype,
-            recurrent_state_dtype,
-            self.gate_lower_bound,
-            self.use_recoverssm,
-        )
+        if self.batch_invariant:
+            validate_kda_batch_invariant(
+                enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
+                has_kv_transfer=vllm_config.kv_transfer_config is not None,
+                num_spec=self.num_spec,
+                use_recoverssm=self.use_recoverssm,
+                prefill_backend=backend,
+                decode_backend=decode_backend,
+                local_num_heads=self.local_num_heads,
+                head_dim=self.head_dim,
+                input_dtype=vllm_config.model_config.dtype,
+                conv_state_dtype=conv_state_dtype,
+                recurrent_state_dtype=recurrent_state_dtype,
+                gate_lower_bound=self.gate_lower_bound,
+            )
+            self.kda_decode_backend = "flashinfer"
+            self.kda_spec_decode_backend = "native"
+        else:
+            self.kda_decode_backend = resolve_kda_decode_backend(
+                decode_backend,
+                self.local_num_heads,
+                self.head_dim,
+                self.conv_size,
+                self.num_spec,
+                vllm_config.model_config.dtype,
+                conv_state_dtype,
+                recurrent_state_dtype,
+            )
+            spec_decode_backend = (
+                additional_config.get("kda_spec_decode_backend", "auto")
+                if isinstance(additional_config, dict)
+                else "auto"
+            )
+            self.kda_spec_decode_backend = resolve_kda_spec_decode_backend(
+                spec_decode_backend,
+                self.local_num_heads,
+                self.head_dim,
+                self.conv_size,
+                self.num_spec,
+                vllm_config.model_config.dtype,
+                conv_state_dtype,
+                recurrent_state_dtype,
+                self.gate_lower_bound,
+                self.use_recoverssm,
+            )
         # RecoverSSM: this layer's verify records of a speculative step, and its
         # verify and commit kernels: "cute" (SM10x, the short convolution fused
         # into the verify) where they can run, else "triton".
@@ -788,7 +834,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     align=self.cache_config.enable_prefix_caching,
                 )
         decode_conv1d_weight = None
-        if (
+        if not self.batch_invariant and (
             self.kda_decode_backend != "triton"
             or self.kda_spec_decode_backend == "flashinfer"
         ):
@@ -820,18 +866,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
         set_weight_attrs(self.A_log, {"weight_loader": a_log_weight_loader(0)})
 
-        backend = (
-            additional_config.get("kda_prefill_backend", "auto")
-            if isinstance(additional_config, dict)
-            else "auto"
-        )
-        self.kda_prefill_backend = resolve_kda_prefill_backend(
-            backend,
-            self.head_dim,
-            vllm_config.model_config.dtype,
-            recurrent_state_dtype,
-            self.gate_lower_bound,
-        )
         self._flashkda_buffer_specs: (
             tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
         ) = None
@@ -840,11 +874,70 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         ) = None
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
-        if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
+        self._batch_invariant_runner: KDABatchInvariantRunner | None = None
+        bi_recurrent_state: torch.Tensor | None = None
+
+        self.kda_prefill_backend = (
+            "flashinfer"
+            if self.batch_invariant
+            else resolve_kda_prefill_backend(
+                backend,
+                self.head_dim,
+                vllm_config.model_config.dtype,
+                recurrent_state_dtype,
+                self.gate_lower_bound,
+            )
+        )
+        if (
+            not self.batch_invariant
+            and kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None
+        ):
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
                 state_len=self.conv_size - 1
             )
-        if self.kda_prefill_backend == "flashkda":
+
+        if self.batch_invariant:
+            assert self.gate_lower_bound is not None
+            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+            bi_recurrent_state = torch.zeros(
+                (max_num_seqs, self.local_num_heads, self.head_dim, self.head_dim),
+                dtype=torch.float32,
+                device=self.conv1d.weight.device,
+            )
+            self._batch_invariant_runner = KDABatchInvariantRunner(
+                local_num_heads=self.local_num_heads,
+                head_dim=self.head_dim,
+                local_projection_size=self.local_projection_size,
+                gate_lower_bound=self.gate_lower_bound,
+                max_num_seqs=max_num_seqs,
+                device=bi_recurrent_state.device,
+            )
+            if bi_recurrent_state.is_cuda and not bi_recurrent_state.is_meta:
+                self._batch_invariant_runner.ensure_pool_initialized(bi_recurrent_state)
+            num_kda_layers = len(kda_config["kda_layers"])
+            pool_bytes = num_kda_layers * (
+                bi_recurrent_state.numel() * bi_recurrent_state.element_size()
+            )
+            side_bytes = (
+                num_kda_layers
+                * max_num_seqs
+                * self.local_num_heads
+                * KDA_BI_EXACT_POOL_SIDE_BYTES_PER_HEAD
+            )
+            total_bytes = pool_bytes + side_bytes
+            logger.info_once(
+                "Allocated KDA batch-invariant state across %d layers: "
+                "%.2f GiB total (%.2f GiB FP32 pool + %.2f GiB FlashInfer "
+                "side state) for %d requests (%.2f MiB per request); "
+                "lower --max-num-seqs if needed.",
+                num_kda_layers,
+                total_bytes / 2**30,
+                pool_bytes / 2**30,
+                side_bytes / 2**30,
+                max_num_seqs,
+                total_bytes / max_num_seqs / 2**20,
+            )
+        elif self.kda_prefill_backend == "flashkda":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
             H, D = self.local_num_heads, self.head_dim
@@ -883,6 +976,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 self.head_dim,
                 self.get_state_dtype()[1],
             )
+        self.register_buffer("bi_recurrent_state", bi_recurrent_state, persistent=False)
 
         # Profiling skips attention, so reserve its runtime layout before the
         # KV cache is sized. Layers share the manager's grow-only allocation.
@@ -922,7 +1016,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.o_proj",
         )
         self.gemm_rs_ar = None
-        if run_gemm_rs_ar:
+        if run_gemm_rs_ar and not self.batch_invariant:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
                 get_gemm_rs_ar,
             )
@@ -938,7 +1032,22 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         compilation_config.static_forward_context[prefix] = self
 
     def get_cache_checkpoint_alignment(self) -> int | None:
+        if getattr(self, "batch_invariant", False):
+            return None
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        if (
+            self.batch_invariant
+            and self._batch_invariant_runner is not None
+            and self.bi_recurrent_state is not None
+            and self.bi_recurrent_state.is_cuda
+            and not self.bi_recurrent_state.is_meta
+        ):
+            self._batch_invariant_runner.ensure_pool_initialized(
+                self.bi_recurrent_state
+            )
 
     def forward(
         self,
@@ -1135,10 +1244,33 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
-        conv_state, recurrent_state = self.kv_cache[:2]
+        conv_state = self.kv_cache[0]
         # The convolution kernels consume (..., dim, width - 1).
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
+
+        if getattr(self, "batch_invariant", False):
+            conv_weights = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
+            assert self.bi_recurrent_state is not None
+            assert self._batch_invariant_runner is not None
+            self._batch_invariant_runner.forward(
+                m=m,
+                mixed_qkv=mixed_qkv,
+                g1=g1,
+                beta=beta,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+                recurrent_state=self.bi_recurrent_state,
+                core_attn_out=core_attn_out,
+            )
+            core_attn_out.copy_(self.o_norm(core_attn_out, g2))
+            return
+
+        recurrent_state = self.kv_cache[1]
 
         if (
             self.kda_spec_decode_backend == "flashinfer"

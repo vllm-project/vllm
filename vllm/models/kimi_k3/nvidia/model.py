@@ -102,6 +102,7 @@ from vllm.models.kimi_k3.common.dsa_cache import packed_dsa_block_size
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
+from vllm.models.kimi_k3.nvidia.kda_batch_invariant import use_kda_batch_invariant_pool
 from vllm.models.kimi_k3.nvidia.latent_moe_runner import (
     LatentMoERunner,
 )
@@ -1674,11 +1675,14 @@ class KimiLinearForCausalLM(
         cls,
         vllm_config: "VllmConfig",
     ) -> tuple[torch.dtype, ...]:
-        return MambaStateDtypeCalculator.kda_state_dtype(
+        dtypes = MambaStateDtypeCalculator.kda_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
+        if use_kda_batch_invariant_pool(vllm_config.model_config.hf_config):
+            return (dtypes[0],)
+        return dtypes
 
     @classmethod
     def get_mamba_state_shape_from_config(
@@ -1692,13 +1696,16 @@ class KimiLinearForCausalLM(
             if vllm_config.speculative_config
             else 0
         )
-        return MambaStateShapeCalculator.kda_state_shape(
+        shapes = MambaStateShapeCalculator.kda_state_shape(
             tp_size,
             hf_config.linear_attn_config["num_heads"],
             hf_config.linear_attn_config["head_dim"],
             conv_kernel_size=hf_config.linear_attn_config["short_conv_kernel_size"],
             num_spec=num_spec,
         )
+        if use_kda_batch_invariant_pool(hf_config):
+            return (shapes[0],)
+        return shapes
 
     @classmethod
     def get_mamba_state_copy_func(

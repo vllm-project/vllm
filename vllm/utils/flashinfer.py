@@ -715,6 +715,29 @@ def has_flashinfer_fused_kda_decode() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_kda() -> bool:
+    """Return whether FlashInfer's batch-invariant KDA class (`kda.bf16.c16`)
+    is available on the current CUDA device (SM100, SM103, or SM107)."""
+    if not current_platform.is_cuda() or not has_flashinfer_recurrent_kda():
+        return False
+    capability = current_platform.get_device_capability()
+    if capability is None or capability.to_int() not in (100, 103, 107):
+        return False
+    api_mod = _get_submodule("flashinfer.batch_invariant.kda.api")
+    spec_mod = _get_submodule("flashinfer.batch_invariant.kda.spec")
+    cute_mod = _get_submodule("flashinfer.kda_prefill_cute")
+    if api_mod is None or spec_mod is None or cute_mod is None:
+        return False
+    is_cute_ready = getattr(cute_mod, "_is_cute_dsl_kda_runtime_available", None)
+    return (
+        callable(getattr(api_mod, "recurrent_kda_batch_invariant_reset", None))
+        and callable(getattr(spec_mod, "heads_supported", None))
+        and callable(is_cute_ready)
+        and bool(is_cute_ready())
+    )
+
+
+@functools.cache
 def has_flashinfer_trtllm_fused_moe() -> bool:
     """Return `True` if FlashInfer TRTLLM fused MoE is available."""
     if not has_flashinfer_moe():
@@ -1533,6 +1556,7 @@ __all__ = [
     "has_flashinfer_cutedsl_grouped_gemm_nt_masked",
     "has_flashinfer_recurrent_kda",
     "has_flashinfer_fused_kda_decode",
+    "has_flashinfer_batch_invariant_kda",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
     "has_flashinfer_bf16_fp4",
