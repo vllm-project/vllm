@@ -11,7 +11,7 @@ from tests.v1.core.utils import create_requests
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_hints.actions import SetPriority
 from vllm.v1.kv_hints.dispatch import KvHintDispatcher, KvHintResult
-from vllm.v1.kv_hints.fields import BlockHashes, Location, TokenRange
+from vllm.v1.kv_hints.fields import ApplyAt, BlockHashes, Location, TokenRange
 
 pytestmark = pytest.mark.cpu_test
 
@@ -167,6 +167,35 @@ def test_unusable_actions_never_run(action, protocol_version, status):
     assert [r.status for _, r in dispatcher.dispatch(request)] == [status]
     assert dispatcher.finish(request, successful=True) == []
     assert executor.calls == []
+
+
+class _Named(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    apply_at: ApplyAt
+    name: str
+
+
+def test_hints_run_in_envelope_order_across_action_types():
+    executor = _RecordingExecutor()
+    dispatcher = KvHintDispatcher()
+    dispatcher.register("vllm.first", "1.0", _Named, executor)
+    dispatcher.register("vllm.second", "1.0", _Named, executor)
+    payloads = [("vllm.first", "a"), ("vllm.second", "b"), ("vllm.first", "c")]
+    request = _request(
+        *(
+            KvHintAction(
+                name, action_type, "1.0", {"apply_at": "admission", "name": name}
+            )
+            for action_type, name in payloads
+        )
+    )
+
+    dispatcher.dispatch(request)
+
+    assert [[hint.name for hint in hints] for hints, _ in executor.calls] == [
+        ["a"],
+        ["b"],
+        ["c"],
+    ]
 
 
 class _Move(msgspec.Struct, frozen=True):  # type: ignore[call-arg]

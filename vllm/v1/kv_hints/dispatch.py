@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
@@ -31,8 +32,9 @@ class KvHintResult:
 
 
 class KvHintExecutor(Protocol[Payload_contra]):
-    """Runs one action type. The dispatcher calls `apply` once per hook with
-    every hint of that type, and expects one result per hint, in order."""
+    """Runs one action type. At each hook, the dispatcher calls `apply` once
+    for each run of consecutive hints of that type, in envelope order, and
+    expects one result per hint, in order."""
 
     @property
     def locations(self) -> frozenset[Location]:
@@ -173,12 +175,11 @@ class KvHintDispatcher:
     def _run(
         hints: list[_Hint], request: "Request | None"
     ) -> dict[int, tuple[KvHintAction, KvHintResult]]:
-        """Call each executor once with all of its hints."""
-        groups: dict[int, list[_Hint]] = {}
-        for hint in hints:
-            groups.setdefault(id(hint.registration), []).append(hint)
+        """Call each executor once per run of consecutive hints, in envelope
+        order."""
         results = {}
-        for group in groups.values():
+        for _, run in itertools.groupby(hints, key=lambda h: id(h.registration)):
+            group = list(run)
             executor = group[0].registration.executor
             outcomes = executor.apply([hint.payload for hint in group], request)
             if len(outcomes) != len(group):

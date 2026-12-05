@@ -20,7 +20,7 @@ A `KvHintsEnvelope` attaches to an inference request through the existing `kv_hi
 | `admission` | `Scheduler.add_request`, before the request is queued | The hint is already applied, and stays. |
 | `completion` | `Scheduler._free_request`, before blocks are freed, for `FINISHED_STOPPED` and `FINISHED_LENGTH_CAPPED` only | The hint is dropped. |
 
-A payload type with an `apply_at` field picks its hook for each hint. Any other payload type registers one fixed hook. At each hook, the dispatcher calls each executor once with all of its hints. The executor returns one `KvHintResult` for each hint. Results stay inside the engine. No new response channel is added.
+A payload type with an `apply_at` field picks its hook for each hint. Any other payload type registers one fixed hook. At each hook, hints run in envelope order. The dispatcher calls an executor once for each run of consecutive hints of its type. The executor returns one `KvHintResult` for each hint. Results stay inside the engine. No new response channel is added.
 
 ## SET_PRIORITY
 
