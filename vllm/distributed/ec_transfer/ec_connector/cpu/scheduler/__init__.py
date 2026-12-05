@@ -77,6 +77,31 @@ class ECCPUScheduler:
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
 
+        # P2P is an option of this connector, not engine-wide behavior, so it
+        # lives in extra config. `ec_enable_p2p` switches it on for every
+        # ec_transport; `ec_enable_nixl`, its original name, is still accepted
+        # and used when `ec_enable_p2p` is absent. Extra config is not type
+        # coerced, so a value that arrived as a JSON/CLI string is parsed, not
+        # truth-tested.
+        raw_p2p = ec_config.get_from_extra_config(
+            "ec_enable_p2p", ec_config.get_from_extra_config("ec_enable_nixl", False)
+        )
+        self._nixl_enabled = (
+            raw_p2p
+            if isinstance(raw_p2p, bool)
+            else str(raw_p2p).strip().lower() in ("true", "1", "yes")
+        )
+        mm_config = vllm_config.model_config.multimodal_config
+        if (
+            self._nixl_enabled
+            and mm_config is not None
+            and mm_config.use_metadata_only_cache
+        ):
+            raise ValueError(
+                "The metadata_only multimodal processor cache requires local "
+                "ECCPUConnector offload with ec_enable_p2p disabled."
+            )
+
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
         ec_events_config = vllm_config.ec_events_config
@@ -112,20 +137,6 @@ class ECCPUScheduler:
         )
 
         self._ec_config = ec_config
-        # P2P is an option of this connector, not engine-wide behavior, so it
-        # lives in extra config. `ec_enable_p2p` switches it on for every
-        # ec_transport; `ec_enable_nixl`, its original name, is still accepted
-        # and used when `ec_enable_p2p` is absent. Extra config is not type
-        # coerced, so a value that arrived as a JSON/CLI string is parsed, not
-        # truth-tested.
-        raw_p2p = ec_config.get_from_extra_config(
-            "ec_enable_p2p", ec_config.get_from_extra_config("ec_enable_nixl", False)
-        )
-        self._nixl_enabled = (
-            raw_p2p
-            if isinstance(raw_p2p, bool)
-            else str(raw_p2p).strip().lower() in ("true", "1", "yes")
-        )
         self._publication_reuse_enabled = (
             self._nixl_enabled
             and self._is_producer
