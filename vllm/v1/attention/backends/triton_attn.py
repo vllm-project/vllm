@@ -9,7 +9,11 @@ import torch
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import (
+    CUDAGraphMode,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -568,6 +572,17 @@ class TritonAttentionImpl(AttentionImpl):
             from vllm.platforms.rocm import on_gfx11, on_gfx90a
 
             self.supports_quant_query_input = not (on_gfx90a() or on_gfx11())
+
+        vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.attention_config.disable_triton_q_quantization
+        ):
+            # Opt out of FP8 query pre-quantization: with an fp8 KV cache the
+            # query would otherwise be quantized with the default q_scale of
+            # 1.0, which degrades accuracy when no calibrated query scale is
+            # available. The query stays in model dtype instead.
+            self.supports_quant_query_input = False
 
         self._kv_quant_mode = get_kv_quant_mode(kv_cache_dtype)
         self._is_per_token_head_quant = self._kv_quant_mode.is_per_token_head
