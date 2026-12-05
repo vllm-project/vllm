@@ -79,6 +79,12 @@ The `apply` method is where the implementations perform
 * Unpermute
 * Maybe TopK Weight Application + Reduction
 
+Triton and Marlin experts can combine LoRA with a `post_gemm2_hook`, such
+as per-expert output normalization. Both the base GEMM2 output and its LoRA
+delta remain unweighted until the hook runs. The hook must apply routing
+weights after normalization and perform the top-k reduction. Applying router
+weights to the input remains unsupported on this path.
+
 #### workspace_shapes()
 
 The core fused MoE implementation performs a series of operations. It would be inefficient to create output memory for each of these operations separately. To that effect, implementations are required to declare 2 workspace shapes, the workspace datatype and the fused MoE output shape as outputs of the workspace_shapes() method. This information is used to allocate the workspace tensors and the output tensor in `FusedMoEModularKernel::forward()` and passed on to the `FusedMoEExpertsModular::apply()` method. The workspaces could then be used as intermediate buffers in the fused MoE implementation.
