@@ -112,7 +112,9 @@ steps:
       tests/v1/spec_decode/test_dflash_causality.py \
       tests/v1/spec_decode/test_eagle_draft_attn_metadata.py \
       tests/v1/spec_decode/test_draft_attention_backend_override.py \
-      tests/v1/spec_decode/test_draft_moe_backend_override.py
+      tests/v1/spec_decode/test_draft_moe_backend_override.py \
+      tests/v1/spec_decode/test_dspark_topk.py \
+      tests/v1/worker/test_gpu_gumbel_sample.py::test_greedy_argmax_matches_torch
       unset VLLM_CPU_CI_ENV
       pytest -x -v -s tests/v1/e2e/test_cpu_spec_decode.py"
 

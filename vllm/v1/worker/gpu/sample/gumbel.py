@@ -238,8 +238,13 @@ def gumbel_block_argmax(
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
-    temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
-        tl.float32
+    # Guard scalar index before loading: triton-cpu ignores mask/other on
+    # scalar tl.load and reads temp_ptr[-1] / seeds_ptr[-1] out of bounds.
+    safe_req_state_idx = tl.where(is_valid_req, req_state_idx, 0)
+    temp = tl.where(
+        is_valid_req,
+        tl.load(temp_ptr + safe_req_state_idx).to(tl.float32),
+        0.0,
     )
     if logits_cache_ptr is not None:
         # Store the logits *before* temperature. Dividing first would produce a
@@ -269,7 +274,7 @@ def gumbel_block_argmax(
             mask=mask & (row >= 0),
         )
 
-    seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
+    seed = tl.where(is_valid_req, tl.load(seeds_ptr + safe_req_state_idx), 0)
     pos = tl.load(pos_ptr + token_idx)
     if logits_cache_ptr is not None:
         seed = spec_step_seed(seed, col)
