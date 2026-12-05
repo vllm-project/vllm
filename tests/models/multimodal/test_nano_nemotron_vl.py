@@ -1161,3 +1161,21 @@ def test_omni_mamba_ssm_cache_dtype(
         max_model_len=4096,
     ).create_engine_config()
     assert vllm_config.cache_config.mamba_ssm_cache_dtype == expected
+
+
+def test_omni_mapper_maps_quantized_embedding_prefix():
+    # ModelOpt quantized_layers keys go through the omni mapper only; the
+    # W4A16 embedding must resolve to the vLLM embed_tokens prefix.
+    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    layers = {
+        "language_model.backbone.embeddings": "emb",
+        "language_model.backbone.layers.0.mixer.in_proj": "mamba",
+        "language_model.lm_head": "head",
+        "vision_model.radio_model.model.blocks.0.attn.qkv": "vit",
+    }
+    assert mapper.apply_dict(layers) == {
+        "language_model.model.embed_tokens": "emb",
+        "language_model.model.layers.0.mixer.in_proj": "mamba",
+        "language_model.lm_head": "head",
+        "vision_model.radio_model.model.blocks.0.attn.qkv": "vit",
+    }
