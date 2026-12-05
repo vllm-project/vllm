@@ -7,7 +7,9 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
+import vllm.envs as envs
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -21,8 +23,32 @@ from vllm.v1.engine import PauseMode
 logger = init_logger(__name__)
 
 
+class LoRAAdapterUpdate(BaseModel):
+    """The LoRA adapter whose weights a `/start_weight_update` session sends."""
+
+    lora_name: str
+    peft_config: dict[str, Any]
+    is_3d_lora_weight: bool = False
+
+
 def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
+
+
+def _lora_summary(spec: dict[str, Any]) -> dict[str, Any]:
+    return {key: spec[key] for key in ("lora_name", "lora_int_id", "lora_path")}
+
+
+def _loaded_lora(results: list[Any] | None) -> dict[str, Any] | None:
+    """The LoRA adapter every worker loaded, or None for a base update."""
+    if not results:
+        return None
+    if any(result != results[0] for result in results):
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+            detail="Workers finished different LoRA updates; serving none of them.",
+        )
+    return results[0]
 
 
 router = APIRouter()
@@ -181,10 +207,40 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
 
 
 @router.post("/start_weight_update")
-async def start_weight_update(raw_request: Request):
+async def start_weight_update(
+    raw_request: Request,
+    lora_adapter: Annotated[LoRAAdapterUpdate | None, Body(embed=True)] = None,
+):
+    """Start a weight update of the base model, or of `lora_adapter` if given."""
+    client = engine_client(raw_request)
+    spec = None
+    if lora_adapter is not None:
+        if (
+            client.vllm_config.lora_config is None
+            or not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        ):
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="LoRA weight updates need --enable-lora and "
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
+            )
+        models = raw_request.app.state.openai_serving_models
+        try:
+            spec = await models.prepare_lora_weight_update(
+                lora_adapter.lora_name,
+                lora_adapter.peft_config,
+                lora_adapter.is_3d_lora_weight,
+            )
+        except ValueError as err:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value, detail=str(err)
+            ) from err
     with weight_operation_metrics().record("start"):
-        await engine_client(raw_request).start_weight_update()
-    return JSONResponse(content={"message": "Weight update started"})
+        await client.start_weight_update(lora_adapter=spec)
+    content: dict[str, Any] = {"message": "Weight update started"}
+    if spec is not None:
+        content["lora_adapter"] = _lora_summary(spec)
+    return JSONResponse(content=content)
 
 
 @router.post("/start_draft_weight_update")
@@ -215,8 +271,16 @@ async def finish_weight_update(
     """Finish the weight update; with a baseline, also compare the weights."""
     client = engine_client(raw_request)
     with weight_operation_metrics().record("finish"):
-        await client.finish_weight_update(weight_version)
+        results = await client.finish_weight_update()
     content: dict[str, Any] = {"message": "Weight update finished"}
+    # Served only once every worker loaded it; until then the old path stays.
+    if (spec := _loaded_lora(results)) is not None:
+        await raw_request.app.state.openai_serving_models.commit_lora_weight_update(
+            spec
+        )
+        content["lora_adapter"] = _lora_summary(spec)
+    if weight_version is not None:
+        await client.update_weight_version(weight_version)
     if baseline is not None:
         content |= _compare(await _weight_checksums(client), baseline)
     return JSONResponse(content=content)

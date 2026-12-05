@@ -1509,6 +1509,13 @@ class AsyncMPClient(MPClient):
         per_engine = await self.call_utility_all_async("compute_weight_checksums")
         return [worker for workers in per_engine for worker in workers]
 
+    async def finish_weight_update_async(self) -> list[Any]:
+        """Every worker's `finish_weight_update` result, across all engines."""
+        per_engine = await self.call_utility_all_async(
+            "collective_rpc", "finish_weight_update", None, (), None
+        )
+        return [worker for workers in per_engine for worker in workers]
+
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
