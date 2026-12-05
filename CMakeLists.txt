@@ -1337,7 +1337,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/q_gemm_rdna3_wmma.cu"
       "csrc/rocm/moe_q_gemm_rdna3.cu"
       "csrc/rocm/moe_q4_wmma_rdna3.cu"
-      "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu")
+      "csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu"
+      "csrc/rocm/qwen4_hc_rdna3.cu")
   endif()
 
   set(VLLM_ROCM_HAS_GFX115X OFF)
