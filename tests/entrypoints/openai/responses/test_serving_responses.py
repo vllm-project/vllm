@@ -2701,3 +2701,374 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+class _RepeatingToolHarmonyContext(HarmonyContext):
+    def __init__(self, *, max_safety_calls: int = 10, delay_s: float = 0.0):
+        self._messages = []
+        self.request = None
+        self.num_tool_calls = 0
+        self.max_safety_calls = max_safety_calls
+        self.delay_s = delay_s
+        self.init_delay_s = 0.0
+        self.called_tools = set()
+        self._tool_sessions = {}
+
+    def append_output(self, output) -> None:
+        pass
+
+    def need_builtin_tool_call(self) -> bool:
+        return True
+
+    async def call_tool(self):
+        assert self.num_tool_calls < self.max_safety_calls
+        if self.delay_s > 0:
+            await asyncio.sleep(self.delay_s)
+        self.num_tool_calls += 1
+        return []
+
+    def append_tool_output(self, output) -> None:
+        pass
+
+    async def init_tool_sessions(self, *args, **kwargs):
+        if self.init_delay_s > 0:
+            await asyncio.sleep(self.init_delay_s)
+
+
+def _set_responses_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    max_calls: int = 64,
+    call_timeout_s: float = 60.0,
+    total_timeout_s: float = 300.0,
+) -> None:
+    monkeypatch.setenv("VLLM_RESPONSES_MAX_TOOL_CALLS", str(max_calls))
+    monkeypatch.setenv("VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S", str(call_timeout_s))
+    monkeypatch.setenv("VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S", str(total_timeout_s))
+    if hasattr(envs.__getattr__, "cache_clear"):
+        envs.__getattr__.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_loop_enforces_server_default_max_tool_calls(monkeypatch):
+    _set_responses_budgets(monkeypatch, max_calls=3)
+    serving = _make_serving_instance()
+
+    async def generate_output(*args, **kwargs):
+        yield MagicMock()
+
+    serving.engine_client = MagicMock()
+    serving.engine_client.generate.side_effect = generate_output
+    serving.online_renderer = MagicMock()
+    serving.online_renderer.render_responses_harmony_messages = MagicMock(
+        return_value=tokens_input([1, 2, 3])
+    )
+    context = _RepeatingToolHarmonyContext(max_safety_calls=3)
+
+    async for _ in serving._generate_with_builtin_tools(
+        request_id="req",
+        engine_input=tokens_input([1]),
+        sampling_params=SamplingParams(max_tokens=10),
+        context=context,
+        max_tool_calls=None,
+    ):
+        pass
+
+    assert context.num_tool_calls == 3
+    assert serving.engine_client.generate.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_loop_clamps_request_max_tool_calls_to_server_max(
+    monkeypatch,
+):
+    _set_responses_budgets(monkeypatch, max_calls=2)
+    serving = _make_serving_instance()
+
+    async def generate_output(*args, **kwargs):
+        yield MagicMock()
+
+    serving.engine_client = MagicMock()
+    serving.engine_client.generate.side_effect = generate_output
+    serving.online_renderer = MagicMock()
+    serving.online_renderer.render_responses_harmony_messages = MagicMock(
+        return_value=tokens_input([1, 2, 3])
+    )
+    context = _RepeatingToolHarmonyContext(max_safety_calls=2)
+
+    async for _ in serving._generate_with_builtin_tools(
+        request_id="req",
+        engine_input=tokens_input([1]),
+        sampling_params=SamplingParams(max_tokens=10),
+        context=context,
+        max_tool_calls=10,
+    ):
+        pass
+
+    assert context.num_tool_calls == 2
+    assert serving.engine_client.generate.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_loop_enforces_per_call_timeout(monkeypatch):
+    _set_responses_budgets(monkeypatch, max_calls=5, call_timeout_s=0.05)
+    serving = _make_serving_instance()
+
+    async def generate_output(*args, **kwargs):
+        yield MagicMock()
+
+    serving.engine_client = MagicMock()
+    serving.engine_client.generate.side_effect = generate_output
+    context = _RepeatingToolHarmonyContext(max_safety_calls=5, delay_s=0.5)
+
+    async def _run():
+        async for _ in serving._generate_with_builtin_tools(
+            request_id="req",
+            engine_input=tokens_input([1]),
+            sampling_params=SamplingParams(max_tokens=10),
+            context=context,
+            max_tool_calls=5,
+        ):
+            pass
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        await asyncio.wait_for(_run(), timeout=0.3)
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_loop_enforces_total_timeout(monkeypatch):
+    _set_responses_budgets(
+        monkeypatch, max_calls=10, call_timeout_s=1.0, total_timeout_s=0.08
+    )
+    serving = _make_serving_instance()
+
+    async def generate_output(*args, **kwargs):
+        yield MagicMock()
+
+    serving.engine_client = MagicMock()
+    serving.engine_client.generate.side_effect = generate_output
+    serving.online_renderer = MagicMock()
+    serving.online_renderer.render_responses_harmony_messages = MagicMock(
+        return_value=tokens_input([1, 2, 3])
+    )
+    context = _RepeatingToolHarmonyContext(max_safety_calls=10, delay_s=0.05)
+
+    async def _run():
+        async for _ in serving._generate_with_builtin_tools(
+            request_id="req",
+            engine_input=tokens_input([1]),
+            sampling_params=SamplingParams(max_tokens=10),
+            context=context,
+            max_tool_calls=10,
+        ):
+            pass
+
+    with pytest.raises(TimeoutError, match="timed out|time budget"):
+        await asyncio.wait_for(_run(), timeout=0.4)
+
+
+@pytest.mark.asyncio
+async def test_initialize_tool_sessions_enforces_timeout(monkeypatch):
+    _set_responses_budgets(monkeypatch, call_timeout_s=0.05)
+    serving = _make_serving_instance()
+    context = _RepeatingToolHarmonyContext()
+    context.init_delay_s = 0.5
+    request = ResponsesRequest(
+        input="hi", tools=[{"type": "code_interpreter", "container": {"type": "auto"}}]
+    )
+
+    with pytest.raises(TimeoutError, match="initialization timed out"):
+        await asyncio.wait_for(
+            serving._initialize_tool_sessions(request, context, AsyncExitStack()),
+            timeout=0.3,
+        )
+
+
+@pytest.mark.asyncio
+async def test_responses_full_generator_returns_timeout_error_response(monkeypatch):
+    serving = _make_serving_instance()
+    context = SimpleContext()
+    request = ResponsesRequest(input="hi")
+
+    async def _timed_out_gen():
+        raise TimeoutError("Responses tool call timed out after 0.05s.")
+        yield  # pragma: no cover
+
+    res = await serving.responses_full_generator(
+        request=request,
+        sampling_params=SamplingParams(max_tokens=10),
+        result_generator=_timed_out_gen(),
+        context=context,
+        model_name="test-model",
+        tokenizer=MagicMock(),
+        request_metadata=RequestResponseMetadata(request_id="req"),
+    )
+    assert isinstance(res, ErrorResponse)
+    assert res.error.code == 504
+    assert res.error.type == "timeout_error"
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_generator_emits_incomplete_on_timeout():
+    serving = _make_serving_instance()
+    request = ResponsesRequest(input="hi", stream=True)
+    context = SimpleContext()
+    context.append_output(_make_request_output("partial", [1]))
+
+    async def _timed_out_gen():
+        yield context
+        raise TimeoutError("Responses tool call timed out after 0.05s.")
+
+    events = [
+        event
+        async for event in serving.responses_stream_generator(
+            request=request,
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=_timed_out_gen(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
+    ]
+
+    assert isinstance(events[-1], ResponseIncompleteEvent)
+    assert events[-1].response.status == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_generator_emits_incomplete_on_init_timeout(monkeypatch):
+    _set_responses_budgets(monkeypatch, call_timeout_s=0.05)
+    serving = _make_serving_instance()
+    serving.use_harmony = True
+    request = ResponsesRequest(
+        input="hi",
+        stream=True,
+        tools=[{"type": "code_interpreter", "container": {"type": "auto"}}],
+    )
+    context = _RepeatingToolHarmonyContext()
+    context.init_delay_s = 0.5
+
+    async def _empty_gen():
+        if False:
+            yield
+
+    events = await asyncio.wait_for(
+        _collect_async_gen(
+            serving.responses_stream_generator(
+                request=request,
+                sampling_params=SamplingParams(max_tokens=16),
+                result_generator=_empty_gen(),
+                context=context,
+                model_name="test-model",
+                tokenizer=MagicMock(),
+                request_metadata=RequestResponseMetadata(request_id="req"),
+            )
+        ),
+        timeout=0.4,
+    )
+
+    assert [e.type for e in events[:2]] == ["response.created", "response.in_progress"]
+    assert isinstance(events[-1], ResponseIncompleteEvent)
+    assert events[-1].response.status == "incomplete"
+
+
+async def _collect_async_gen(agen):
+    return [item async for item in agen]
+
+
+@pytest.mark.asyncio
+async def test_mcp_new_session_passes_timeouts_and_bounds_initialize(monkeypatch):
+    from vllm.entrypoints.mcp.tool_server import MCPToolServer
+
+    _set_responses_budgets(monkeypatch, call_timeout_s=0.05)
+    server = MCPToolServer()
+    server.urls = {"demo": "http://127.0.0.1:9999/sse"}
+
+    captured = {}
+
+    @asynccontextmanager
+    async def fake_sse_client(**kwargs):
+        captured["sse_kwargs"] = kwargs
+        yield ("r", "w")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            captured["session_kwargs"] = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def initialize(self):
+            await asyncio.sleep(0.5)
+
+    import mcp
+    import mcp.client.sse
+
+    monkeypatch.setattr(mcp.client.sse, "sse_client", fake_sse_client)
+    monkeypatch.setattr(mcp, "ClientSession", FakeSession)
+
+    with pytest.raises(TimeoutError):
+        async with server.new_session("demo", "req-1"):
+            pass
+
+    assert captured["sse_kwargs"]["timeout"] == pytest.approx(0.05)
+    assert captured["sse_kwargs"]["sse_read_timeout"] == pytest.approx(0.05)
+    assert captured["session_kwargs"]["read_timeout_seconds"] == pytest.approx(0.05)
+
+
+@pytest.mark.asyncio
+async def test_contexts_cleanup_session_enforces_timeout(monkeypatch):
+    _set_responses_budgets(monkeypatch, call_timeout_s=0.05)
+
+    class HungSession:
+        _client_info = "hung"
+
+        async def call_tool(self, name, args):
+            await asyncio.sleep(0.5)
+
+    harmony_ctx = HarmonyContext.__new__(HarmonyContext)
+    harmony_ctx._tool_sessions = {"python": HungSession()}
+    harmony_ctx.called_tools = {"python"}
+
+    parsable_ctx = ParsableContext.__new__(ParsableContext)
+    parsable_ctx._tool_sessions = {"python": HungSession()}
+    parsable_ctx.called_tools = {"python"}
+
+    await asyncio.wait_for(harmony_ctx.cleanup_session(), timeout=0.25)
+    await asyncio.wait_for(parsable_ctx.cleanup_session(), timeout=0.25)
+
+
+@pytest.mark.asyncio
+async def test_builtin_tool_loop_disabled_timeouts_propagate_tool_timeout_error(
+    monkeypatch,
+):
+    _set_responses_budgets(
+        monkeypatch, max_calls=5, call_timeout_s=0, total_timeout_s=0
+    )
+    serving = _make_serving_instance()
+
+    async def generate_output(*args, **kwargs):
+        yield MagicMock()
+
+    serving.engine_client = MagicMock()
+    serving.engine_client.generate.side_effect = generate_output
+    context = _RepeatingToolHarmonyContext(max_safety_calls=5)
+
+    async def _raise_timeout():
+        raise TimeoutError("backend timed out")
+
+    context.call_tool = _raise_timeout  # type: ignore[method-assign]
+
+    with pytest.raises(TimeoutError, match="backend timed out"):
+        async for _ in serving._generate_with_builtin_tools(
+            request_id="req",
+            engine_input=tokens_input([1]),
+            sampling_params=SamplingParams(max_tokens=10),
+            context=context,
+            max_tool_calls=5,
+        ):
+            pass

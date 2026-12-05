@@ -443,6 +443,18 @@ To disable the Python code interpreter specifically, omit `code_interpreter` fro
 
 **Consider a custom implementation**: The GPT-OSS Python tool is a reference implementation. For production deployments, consider implementing a custom code execution sandbox with stricter isolation guarantees. See the [GPT-OSS documentation](https://github.com/openai/gpt-oss?tab=readme-ov-file#python) for guidance.
 
+### Responses Tool Execution Budgets
+
+When built-in or MCP tool execution is enabled for `/v1/responses`, vLLM enforces server-side call and wall-clock time limits so a repeatedly invoked or slow tool cannot hold API tasks or engine capacity indefinitely:
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `VLLM_RESPONSES_MAX_TOOL_CALLS` | `64` | Maximum number of built-in or MCP tool calls allowed per `/v1/responses` request. Applied by default when `max_tool_calls` is omitted, and enforced as a server ceiling when `max_tool_calls` is supplied. |
+| `VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S` | `60` | Maximum wall-clock seconds for a single tool invocation, MCP SSE connection/initialization, or session cleanup call. Set to `0` to disable. |
+| `VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S` | `300` | Maximum cumulative wall-clock seconds spent executing tools across all continuation turns of a `/v1/responses` request. Set to `0` to disable. |
+
+- **Public-facing deployments:** Lower these limits to match the latency and turn depth your workload legitimately needs (for example, `VLLM_RESPONSES_MAX_TOOL_CALLS=8`, `VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S=15`, `VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S=60`).
+
 ## Dynamic LoRA Loading
 
 vLLM supports dynamically loading and unloading LoRA adapters at runtime via the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` API endpoints. This functionality is **not enabled by default** — it requires both `--enable-lora` and the environment variable `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` to be set.

@@ -636,6 +636,15 @@ class OpenAIServingResponses(GenerateBaseServing):
         orig_priority = priority
         sub_request = 0
         num_tool_calls = 0
+        server_max_tool_calls = max(0, envs.VLLM_RESPONSES_MAX_TOOL_CALLS)
+        effective_max_tool_calls = (
+            server_max_tool_calls
+            if max_tool_calls is None
+            else min(max(0, max_tool_calls), server_max_tool_calls)
+        )
+        per_call_timeout = envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S
+        total_tool_timeout = envs.VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S
+        tool_time_used = 0.0
         while True:
             # Ensure that each sub-request has a unique request id.
             sub_request_id = f"{request_id}_{sub_request}"
@@ -669,13 +678,41 @@ class OpenAIServingResponses(GenerateBaseServing):
             if not context.need_builtin_tool_call():
                 # The model did not ask for a tool call, so we're done.
                 break
-            if max_tool_calls is not None and num_tool_calls >= max_tool_calls:
+            if num_tool_calls >= effective_max_tool_calls:
                 # The built-in tool call budget is spent; ignore the call.
                 break
 
             # Call the tool and update the context with the result.
             context.request_metrics_cover_all_generation_turns = False
-            tool_output = await context.call_tool()
+            call_timeout: float | None = None
+            if per_call_timeout > 0:
+                call_timeout = per_call_timeout
+            if total_tool_timeout > 0:
+                remaining_timeout = total_tool_timeout - tool_time_used
+                if remaining_timeout <= 0:
+                    raise TimeoutError(
+                        "Responses tool execution exceeded the total time budget "
+                        f"of {total_tool_timeout:g}s."
+                    )
+                call_timeout = (
+                    remaining_timeout
+                    if call_timeout is None
+                    else min(call_timeout, remaining_timeout)
+                )
+
+            tool_start = time.monotonic()
+            if call_timeout is not None:
+                try:
+                    tool_output = await asyncio.wait_for(
+                        context.call_tool(), timeout=call_timeout
+                    )
+                except TimeoutError as e:
+                    raise TimeoutError(
+                        f"Responses tool call timed out after {call_timeout:g}s."
+                    ) from e
+            else:
+                tool_output = await context.call_tool()
+            tool_time_used += time.monotonic() - tool_start
             num_tool_calls += 1
             context.append_tool_output(tool_output)
 
@@ -737,9 +774,19 @@ class OpenAIServingResponses(GenerateBaseServing):
         mcp_tools = {
             tool.server_label: tool for tool in request.tools if tool.type == "mcp"
         }
-        await context.init_tool_sessions(
+        init_timeout = envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S
+        coro = context.init_tool_sessions(
             self.tool_server, exit_stack, request.request_id, mcp_tools
         )
+        if init_timeout > 0:
+            try:
+                await asyncio.wait_for(coro, timeout=init_timeout)
+            except TimeoutError as e:
+                raise TimeoutError(
+                    f"Tool session initialization timed out after {init_timeout:g}s."
+                ) from e
+        else:
+            await coro
 
     async def responses_full_generator(
         self,
@@ -751,6 +798,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         created_time: int | None = None,
+        force_incomplete: bool = False,
     ) -> ErrorResponse | ResponsesResponse:
         if created_time is None:
             created_time = int(time.time())
@@ -762,11 +810,17 @@ class OpenAIServingResponses(GenerateBaseServing):
                     pass
             except asyncio.CancelledError:
                 return self.create_error_response("Client disconnected")
+            except TimeoutError as e:
+                return self.create_error_response(
+                    str(e) or "Tool execution timed out.",
+                    err_type="timeout_error",
+                    status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                )
 
         # NOTE: Implementation of status is still WIP, but for now
         # we guarantee that if the status is not "completed", it is accurate.
         # "completed" is implemented as the "catch-all" for now.
-        status: ResponseStatus = "completed"
+        status: ResponseStatus = "incomplete" if force_incomplete else "completed"
 
         input_messages: ResponseInputOutputMessage | None = None
         output_messages: ResponseInputOutputMessage | None = None
@@ -1402,10 +1456,19 @@ class OpenAIServingResponses(GenerateBaseServing):
             return event
 
         async with AsyncExitStack() as exit_stack:
+            init_timed_out = False
             if self.use_harmony:
                 # TODO: in streaming, we noticed this bug:
                 # https://github.com/vllm-project/vllm/issues/25697
-                await self._initialize_tool_sessions(request, context, exit_stack)
+                try:
+                    await self._initialize_tool_sessions(request, context, exit_stack)
+                except TimeoutError as e:
+                    logger.warning(
+                        "Responses request %s timed out initializing tools: %s",
+                        request.request_id,
+                        e,
+                    )
+                    init_timed_out = True
                 processor = self._process_harmony_streaming_events
             else:
                 processor = self._process_simple_streaming_events
@@ -1435,6 +1498,38 @@ class OpenAIServingResponses(GenerateBaseServing):
                 )
             )
 
+            if init_timed_out:
+                incomplete_response = ResponsesResponse.from_request(
+                    request,
+                    sampling_params,
+                    model_name=model_name,
+                    created_time=created_time,
+                    output=[],
+                    status="incomplete",
+                    usage=None,
+                )
+                if request.store:
+                    async with self.response_store_lock:
+                        stored_response = self.response_store.get(
+                            incomplete_response.id
+                        )
+                        if (
+                            stored_response is None
+                            or stored_response.status != "cancelled"
+                        ):
+                            self.response_store[incomplete_response.id] = (
+                                incomplete_response
+                            )
+                yield _increment_sequence_number_and_return(
+                    ResponseIncompleteEvent(
+                        type="response.incomplete",
+                        sequence_number=-1,
+                        response=incomplete_response,
+                    )
+                )
+                return
+
+            timed_out = False
             try:
                 async for event_data in processor(
                     request,
@@ -1448,6 +1543,13 @@ class OpenAIServingResponses(GenerateBaseServing):
                     _increment_sequence_number_and_return,
                 ):
                     yield event_data
+            except TimeoutError as e:
+                logger.warning(
+                    "Responses request %s exceeded tool execution budget: %s",
+                    request.request_id,
+                    e,
+                )
+                timed_out = True
             except GenerationError as e:
                 error_json = self._convert_generation_error_to_streaming_response(e)
                 yield _increment_sequence_number_and_return(
@@ -1470,6 +1572,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 tokenizer,
                 request_metadata,
                 created_time=created_time,
+                force_incomplete=timed_out,
             )
             terminal_event: StreamingResponsesResponse
             if (

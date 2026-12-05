@@ -311,6 +311,9 @@ if TYPE_CHECKING:
     VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS: bool = False
     VLLM_SYSTEM_START_DATE: str | None = None
     VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY: bool = False
+    VLLM_RESPONSES_MAX_TOOL_CALLS: int = 64
+    VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S: float = 60.0
+    VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S: float = 300.0
     VLLM_CUSTOM_SCOPES_FOR_PROFILING: bool = False
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
@@ -2196,6 +2199,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If disabled (default), raises an exception and fails the request
     "VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY": lambda: bool(
         int(os.getenv("VLLM_TOOL_JSON_ERROR_AUTOMATIC_RETRY", "0"))
+    ),
+    # Maximum number of built-in or MCP tool calls allowed per /v1/responses
+    # request. Acts as both the default when max_tool_calls is omitted and
+    # the server ceiling when max_tool_calls is specified. Default: 64.
+    "VLLM_RESPONSES_MAX_TOOL_CALLS": lambda: int(
+        os.getenv("VLLM_RESPONSES_MAX_TOOL_CALLS", "64")
+    ),
+    # Maximum wall-clock seconds for a single built-in/MCP tool call,
+    # MCP tool session initialization, or session cleanup in /v1/responses.
+    # Set to 0 to disable. Default: 60.0.
+    "VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S", "60")
+    ),
+    # Maximum cumulative wall-clock seconds spent executing built-in/MCP
+    # tool calls across all continuation turns of a single /v1/responses
+    # request. Set to 0 to disable. Default: 300.0.
+    "VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_RESPONSES_TOOL_TOTAL_TIMEOUT_S", "300")
     ),
     # Add optional custom scopes for profiling, disable to avoid overheads
     "VLLM_CUSTOM_SCOPES_FOR_PROFILING": lambda: bool(
