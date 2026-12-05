@@ -1676,33 +1676,22 @@ throughput numbers correctly is also adjusted.
 
 ## Startup Benchmark
 
-By default, `vllm bench startup` times engine construction. To measure how
-long a new server takes to answer its first request, pass the full server
-command, including its engine arguments, to `--serve-cmd`.
+By default, `vllm bench startup` times engine construction. To measure how long a new server takes to answer its first request, pass the full server command, including its engine arguments, to `--serve-cmd`.
 
 ```bash
-vllm bench startup --serve-cmd 'vllm serve Qwen/Qwen3-0.6B --port 8100' \
-  --num-iters-cold 1 --num-iters-warmup 1 --num-iters-warm 3 \
-  --output-json startup.json
+vllm bench startup --serve-cmd 'vllm serve Qwen/Qwen3-0.6B --port 8100' --num-iters-cold 1 --num-iters-warmup 1 --num-iters-warm 3 --output-json startup.json
 ```
 
-Each iteration launches a fresh server on the specified address, which must
-be idle. Both clocks start at launch. One stops at the first successful
-`/health` poll, the other at the first non-empty text in a streamed completion.
-A start verifies when the completion finishes normally and its text and token
-IDs (when returned) match the first completed start. A healthy server can
-fail verification if it returns only empty text or EOS, lacks the
-`/v1/completions` endpoint, or tunes kernels differently across starts and
-flips a near-tie between tokens. The benchmark then exits with status 1.
-The per-iteration JSON retains the observed timings. Only verified starts
-contribute to the summaries.
+Each iteration launches a fresh server on the specified address, which must be idle. Both clocks start at launch. One stops at the first successful `/health` poll, the other at the first non-empty text in a streamed completion. The request ends at the first non-empty text. A failed launch or request stops the benchmark and reports the error. The benchmark cleans up the processes it started.
 
-Shutdown sends SIGTERM to the root process. If it fails to exit within 30
-seconds, the benchmark marks the iteration failed and skips later starts.
-It sends SIGKILL to the process group to clear any remaining workers.
+Cold starts use empty `VLLM_CACHE_ROOT`, TorchInductor and Triton caches. Other libraries' caches follow the environment. Warmup and warm starts reuse the caller's caches. The default readiness timeout is 1800 seconds. With `--output-json`, each iteration records the path to its server log. Otherwise the server writes to the terminal.
 
-Cold starts use empty `VLLM_CACHE_ROOT`, TorchInductor and Triton caches.
-Other libraries' caches follow the environment. Warmup and warm starts reuse
-the caller's caches. `--server-ready-timeout` defaults to 1800 seconds to
-allow for a large model's first start. With `--output-json`, each iteration
-records the path to its server log. Otherwise the server writes to the terminal.
+### Measuring preload warm starts
+
+Use `--preload-cmd` to start `vllm preload` once in the caller's environment, time its readiness (`preload_ready_times`), and keep it resident across `--num-iters-warm` server restarts (`warm_ready_times`, `warm_first_token_times`). Both `cold` and `warmup` server phases are skipped because `vllm preload` itself serves as warmup and uses the caller's caches (no `cold_startup()`), so pre-populated `torch.compile` caches are reused across warm starts:
+
+```bash
+vllm bench startup --preload-cmd 'vllm preload --model Qwen/Qwen3-0.6B' --serve-cmd 'vllm serve Qwen/Qwen3-0.6B --load-format ipc_cache' --num-iters-warm 2 --output-json startup.json
+```
+
+Use matching models, GPU placement, and parallelism between `--preload-cmd` and `--serve-cmd`. The example shows the loader explicitly; the benchmark also adds `--load-format ipc_cache` if omitted, configures a private IPC socket directory and a daemon health port, and disables disk fallback. The IPC wait defaults to `--server-ready-timeout` unless the serve command supplies `state_timeout_s`.
