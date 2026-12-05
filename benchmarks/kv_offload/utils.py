@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 VLLM_GRACEFUL_SHUTDOWN_TIMEOUT_S = 45.0
 VLLM_FORCE_SHUTDOWN_TIMEOUT_S = 45.0
 VLLM_PORT_RELEASE_TIMEOUT_S = 15.0
+GUIDELLM_TIMEOUT_BUFFER_S = 240
 
 
 class _SignalHandlers:
@@ -541,15 +542,20 @@ class GuideLLM(BenchDriver):
         ]
         with self.capture_metrics() as metrics, log_path.open("w") as log:
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+            timeout = self.max_seconds + GUIDELLM_TIMEOUT_BUFFER_S
             try:
-                return_code = proc.wait()
-            except BaseException:
+                return_code = proc.wait(timeout=timeout)
+            except BaseException as exc:
                 proc.terminate()
                 try:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise RuntimeError(
+                        f"GuideLLM timed out after {timeout}s. See {log_path}"
+                    ) from exc
                 raise
         if return_code != 0:
             raise subprocess.CalledProcessError(return_code, cmd)
