@@ -79,8 +79,10 @@ from vllm.outputs import (
     PoolingRequestOutput,
     RequestOutput,
 )
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
 TRACE_HEADERS = {
@@ -202,15 +204,11 @@ def test_decisions_state_initializes(qwen):
         model_config=model("Qwen3ForCausalLM"), renderer=None, input_processor=None
     )
     state = State()
-    state.online_renderer = SimpleNamespace(
-        renderer=SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    )
+    state.online_renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
     state.openai_serving_models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
-    args = Namespace(chat_template_content_format="auto")
-
-    strategy = init_decisions_state(engine, state, args, None, None, {}, ("generate",))
+    strategy = init_decisions_state(engine, state, None, ("generate",))
 
     assert isinstance(strategy, NextTokenStrategy)
     assert isinstance(state.openai_serving_decisions, OpenAIServingDecisions)
@@ -222,26 +220,24 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
     engine = SimpleNamespace(
         model_config=model("Qwen3_5ForConditionalGeneration", multimodal=multimodal)
     )
-    renderer = SimpleNamespace(
-        renderer=SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    )
-    strategy = NextTokenStrategy(ReadContext(engine, renderer, None, "auto", {}))
+    renderer = SimpleNamespace(renderer=_prompt_renderer(tokenizer))
+    strategy = NextTokenStrategy(ReadContext(engine, renderer))
     assert strategy.modalities == (frozenset({"image"}) if multimodal else frozenset())
+
+
+def _prompt_renderer(tokenizer):
+    renderer = SimpleNamespace(
+        chat_template_config=None, get_tokenizer=lambda: tokenizer
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    return renderer
 
 
 def test_unsupported_decisions_state_does_not_block_startup():
     engine = SimpleNamespace(model_config=model("Qwen3ForCausalLM", "raw_logits"))
     state = State()
 
-    strategy = init_decisions_state(
-        engine,
-        state,
-        Namespace(chat_template_content_format="auto"),
-        None,
-        None,
-        {},
-        ("generate",),
-    )
+    strategy = init_decisions_state(engine, state, None, ("generate",))
 
     assert strategy is None
     assert state.openai_serving_decisions is None
@@ -276,8 +272,8 @@ def test_gemma4_labels_start_the_reply(model_name, reply_start):
     engine = SimpleNamespace(
         model_config=SimpleNamespace(supports_multimodal_inputs=True)
     )
-    renderer = SimpleNamespace(get_tokenizer=lambda: tokenizer)
-    context = ReadContext(engine, SimpleNamespace(renderer=renderer), None, "auto", {})
+    renderer = _prompt_renderer(tokenizer)
+    context = ReadContext(engine, SimpleNamespace(renderer=renderer))
     # Construction fails unless every label is one token at the reply's start.
     strategy = NextTokenStrategy(context)
     assert tokenizer.decode(strategy._generation_prompt()).endswith(reply_start)
@@ -299,13 +295,13 @@ def engine_and_renderer(qwen, request):
     engine.model_config = model_config
     engine.renderer = renderer
     engine.input_processor = MagicMock()
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(trust_request_chat_template=getattr(request, "param", False))
+    )
     online_renderer = OnlineRenderer(
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-        trust_request_chat_template=getattr(request, "param", False),
     )
     yield engine, online_renderer
     renderer.shutdown()
@@ -342,7 +338,7 @@ def serving_and_engine(engine_and_renderer):
         )
 
     engine.generate.side_effect = generate
-    strategy = NextTokenStrategy(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = NextTokenStrategy(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine
 
 
@@ -611,7 +607,7 @@ def joint_schema(request, qwen, engine_and_renderer):
         yield PoolingRequestOutput(request_id, PoolingOutput(data), ids, 0, True)
 
     engine.encode.side_effect = encode
-    strategy = request.param(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = request.param(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine, tokenizer
 
 
@@ -876,7 +872,7 @@ def d3(engine_and_renderer):
         )
 
     engine.encode.side_effect = encode
-    strategy = D3Strategy(ReadContext(engine, online_renderer, None, "auto", {}))
+    strategy = D3Strategy(ReadContext(engine, online_renderer))
     return serving(engine, strategy), engine, tokenizer
 
 
@@ -1095,7 +1091,7 @@ def decision_server(engine_and_renderer):
             )
 
     engine = Engine()
-    strategy = NextTokenStrategy(ReadContext(engine, renderer, None, "auto", {}))
+    strategy = NextTokenStrategy(ReadContext(engine, renderer))
     models = OpenAIServingModels(
         engine, [BaseModelPath(name="test-model", model_path="test-model")]
     )
@@ -1156,7 +1152,7 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
     server = decision_server
     body = decision_body("systemone") | {"chat_template_kwargs": template_kwargs}
     untrusted = (
-        not server.renderer.trust_request_chat_template
+        not server.renderer.chat_template_config.trust_request_chat_template
         and (template_kwargs or {}).get("chat_template") is not None
     )
     # Retain the reply framing to exercise a usable template override.
@@ -1288,12 +1284,8 @@ def dgemma(dgemma_renderer):
         vllm_config.model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
-    strategy = DiffusionGemmaCanvasStrategy(
-        ReadContext(engine, online_renderer, None, "auto", {})
-    )
+    strategy = DiffusionGemmaCanvasStrategy(ReadContext(engine, online_renderer))
     assert strategy.joint_reads and strategy.served == 256
     return serving(engine, strategy), engine, strategy
 
