@@ -2604,3 +2604,68 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     # k1 is now older than k4, but the promotion restored its lease.
     out = mgr.prepare_store(to_keys([5]), evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
+
+
+def _make_hint_tiering(num_chunks: int):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
+    )
+    sec = MetricsSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        primary_kv_view=primary.get_kv_memoryview(),
+        tier_type="test_metrics",
+    )
+    return TieringOffloadingManager(primary_tier=primary, secondary_tiers=[sec]), sec
+
+
+def _invalidate_request_ctx(req_id: str) -> ReqContext:
+    from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+    action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+    return ReqContext(req_id, kv_hints=KvHintsEnvelope("0.1", req_id, [action]))
+
+
+def test_tiering_request_invalidate_keeps_promoted_keys():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    (k1,) = to_keys([1])
+    sec.lookup_result = LookupResult.HIT
+    req = _invalidate_request_ctx("r1")
+    req.set_offload_key_position(k1, 16)
+    mgr.on_new_request(req)
+    assert mgr.lookup(k1, req) is LookupResult.HIT_PENDING
+    mgr.on_schedule_end(step)
+    sec.finished_jobs.append(
+        JobResult(job_id=sec.submitted_loads.pop().job_id, success=True)
+    )
+    mgr.on_schedule_end(step)
+    assert mgr.lookup(k1, req) is LookupResult.HIT
+    mgr.prepare_load([k1], req)
+    mgr.complete_load([k1], req)
+    mgr.on_request_finished(req)
+
+    assert mgr.lookup(k1, ReqContext("r2")) is LookupResult.HIT
+
+
+def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+    trigger = StoreTrigger.ON_COMPUTE
+    (k1,) = to_keys([1])
+    req = _invalidate_request_ctx("r1")
+    req.set_offload_key_position(k1, 16)
+    mgr.on_new_request(req)
+    out = mgr.prepare_store([k1], req, trigger=trigger)
+    assert out is not None and out.keys_to_store == [k1]
+    # The request finishes while k1 is still being written.
+    mgr.on_request_finished(req)
+
+    sec.lookup_result = LookupResult.HIT
+    other = ReqContext("r2")
+    mgr.on_new_request(other)
+    assert mgr.lookup(k1, other) is LookupResult.MISS
+    mgr.on_schedule_end(step)
+    assert sec.submitted_loads == []
+
+    mgr.complete_store([k1], req, trigger=trigger)
+    assert sec.submitted_stores == []

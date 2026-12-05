@@ -886,7 +886,8 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to primary.prepare_write().
 
         Returns:
-            True if promotion was initiated, False if primary tier is full.
+            True if promotion was initiated, False if primary tier is full
+            or still holds an invalidated chunk of the key.
 
         """
         # Allocate space in primary tier for promoted chunk.
@@ -899,6 +900,8 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full; caller should treat the chunk as unavailable
             # rather than retrying indefinitely.
             self._metrics.on_promotion_allocation_failure()
+            return False
+        if not primary_write_result.keys_to_store:
             return False
 
         store_spec = primary_write_result.store_spec
@@ -1147,6 +1150,13 @@ class TieringOffloadingManager(OffloadingManager):
         req_id = req_context.req_id
         state = self._req_state[req_id]
         if success:
+            # Invalidated keys were dropped instead of stored.
+            keys = [
+                key
+                for key in keys
+                if self.primary_tier.lookup(key, req_context) is LookupResult.HIT
+            ]
+        if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             for tier_idx, tier in enumerate(self.secondary_tiers):
