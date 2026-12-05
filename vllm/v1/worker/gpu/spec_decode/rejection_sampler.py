@@ -15,7 +15,6 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     get_num_sampled_and_rejected,
 )
-from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
@@ -435,10 +434,6 @@ class RejectionSampler:
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
     ) -> SamplerOutput:
-        # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
-        # that num_nans is computed before applying penalties and temperature.
-        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
-
         draft_sampled, pos = gather_draft_sampled(
             input_batch.input_ids,
             input_batch.positions,
@@ -476,7 +471,7 @@ class RejectionSampler:
         return SamplerOutput(
             sampled_token_ids=sampled,
             logprobs_tensors=logprobs_tensors,
-            num_nans=num_nans,
+            num_nans=None,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,

@@ -30,6 +30,19 @@ In most cases, this should lead to higher quality responses, because the model c
 
 You can check if this is happening by trying the old defaults with `--generation-config vllm` for online and `generation_config="vllm"` for offline. If, after trying this, your generation quality improves we would recommend continuing to use the vLLM defaults and petition the model creator on <https://huggingface.co> to update their default `generation_config.json` so that it produces better quality generations.
 
+## NaNs in model logits
+
+Use `--enable-detect-nans-in-logits` to count requests that produce NaNs.
+For generation, `--enable-nan-fault-tolerance` also ends an affected request
+with an error and withholds its unchecked chunk from GPU prefix caching and
+the OffloadingConnector and SimpleCPUOffloadConnector stores. Earlier chunks
+that passed the logits check stay reusable on retry. This mode adds logit checks,
+zeros newly allocated KV blocks, and can repeat work for concurrent cold prefixes.
+
+The check observes the logits produced for each chunk. Corruption that leaves
+those logits finite can go undetected. Mamba-style models support detection only.
+External KV transfers such as NIXL have their own publication rules.
+
 ## Check which backends a model runs on
 
 After loading a model, vLLM logs a table of the attention backend and the linear and MoE kernels its layers selected, with the layers that run each. It is on by default and logged once per model:

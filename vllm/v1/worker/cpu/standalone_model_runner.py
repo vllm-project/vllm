@@ -77,6 +77,7 @@ from vllm.v1.worker.cpu.sampler import (
     CPUSampler,
     CPUWatermarkSampler,
     SamplerOutput,
+    get_num_nans,
 )
 from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
@@ -940,6 +941,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         logits = self.model.compute_logits(sample_hidden_states)
+        num_nans = (
+            get_num_nans(logits)
+            if self.vllm_config.observability_config.enable_detect_nans_in_logits
+            else None
+        )
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
@@ -955,6 +961,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         assert self.sampler is not None
         sampler_output = self.sampler(logits, input_batch)
+        sampler_output.num_nans = num_nans
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     def postprocess_sampled(
