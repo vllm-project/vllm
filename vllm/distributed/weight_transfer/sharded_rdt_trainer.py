@@ -927,6 +927,7 @@ class ShardedRDTTrainerWeightTransferEngine(
             is_sender=init_info.is_sender,
             init_info=init_info,
         )
+        engine._apply_pause_config(init_info)
         if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
             logger.warning(
                 "Sharded-RDT trainer: PYTORCH_CUDA_ALLOC_CONF enables "
@@ -1155,24 +1156,26 @@ class ShardedRDTTrainerWeightTransferEngine(
             ShardedRDTWeightTransferUpdateInfo,
         )
 
-        try:
-            self.client.start_weight_update()
-        except BaseException as e:
-            # the other ranks are gathering this sync: fail it on their producers
-            self._fail_producers(f"start_weight_update failed: {e!r}")
-            raise
-        update = asdict(ShardedRDTWeightTransferUpdateInfo(sync_idx=self._sync_idx))
-        executor = ThreadPoolExecutor(max_workers=1)
-        try:
-            # the workers pull inside update_weights, alongside the gathers
-            future = executor.submit(self.client.update_weights, update)
-            future.add_done_callback(self._fail_producers_on_error)
-            self._run_gather_loop(future, live)
-            future.result()
-        finally:
-            # never join the RPC thread: on a gather error workers may still block
-            executor.shutdown(wait=False, cancel_futures=True)
-        self.client.finish_weight_update()
+        with contextlib.ExitStack() as pause:
+            try:
+                pause.enter_context(self._pause_for_update())
+                self.client.start_weight_update()
+            except BaseException as e:
+                # the other ranks are gathering this sync: fail it on their producers
+                self._fail_producers(f"pause or start_weight_update failed: {e!r}")
+                raise
+            update = asdict(ShardedRDTWeightTransferUpdateInfo(sync_idx=self._sync_idx))
+            executor = ThreadPoolExecutor(max_workers=1)
+            try:
+                # the workers pull inside update_weights, alongside the gathers
+                future = executor.submit(self.client.update_weights, update)
+                future.add_done_callback(self._fail_producers_on_error)
+                self._run_gather_loop(future, live)
+                future.result()
+            finally:
+                # never join the RPC thread: on a gather error workers may block
+                executor.shutdown(wait=False, cancel_futures=True)
+            self.client.finish_weight_update()
 
     def _fail_producers_on_error(self, update_future) -> None:
         """A failed `update_weights` (a worker's pull failed) fails the sync

@@ -14,6 +14,7 @@ from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.engine.core_client import SyncMPClient
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -71,6 +72,12 @@ def test_end_to_end(model: str):
 
     # should just reallocate memory for weights (1B model, ~2GiB weights)
     assert used_bytes < 10 * GiB_bytes
+
+    # A resume between partial wakes (e.g. from send_weights) waits for wake_up.
+    engine_core = llm.llm_engine.engine_core
+    assert isinstance(engine_core, SyncMPClient)
+    engine_core.call_utility("resume_scheduler")
+    assert engine_core.call_utility("is_scheduler_paused")
 
     # now allocate kv cache memory
     llm.wake_up(tags=["kv_cache"])

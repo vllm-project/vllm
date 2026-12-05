@@ -5,7 +5,8 @@
 import math
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import (
@@ -16,6 +17,7 @@ from typing import (
     Protocol,
     Self,
     TypeVar,
+    get_args,
     runtime_checkable,
 )
 
@@ -23,9 +25,13 @@ import torch
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.engine import PauseMode
 
 from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 TInitInfo = TypeVar("TInitInfo", bound="WeightTransferInitInfo")
 TUpdateInfo = TypeVar("TUpdateInfo", bound="WeightTransferUpdateInfo")
@@ -365,6 +371,9 @@ class TrainerInitInfo:
     backend: ClassVar[str]
 
     rank: int = field(kw_only=True)
+    pause_mode: "PauseMode" = field(default="keep", kw_only=True)
+    """How `send_weights` pauses generation around the apply."""
+    pause_clear_cache: bool = field(default=True, kw_only=True)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -377,6 +386,19 @@ class TrainerInitInfo:
     @property
     def is_sender(self) -> bool:
         return self.rank == 0
+
+
+def staging_finished(statuses: Iterable[tuple[bool, str | None]]) -> bool:
+    """Whether every worker's `staging_status` is done; raise if any failed."""
+    statuses = list(statuses)
+    if not all(done for done, _ in statuses):
+        return False
+    if errors := [error for _, error in statuses if error is not None]:
+        raise RuntimeError(
+            f"stage_weights failed on {len(errors)} worker(s): {errors[0]}. Call "
+            "stage_weights again before the next update."
+        )
+    return True
 
 
 @dataclass
@@ -425,6 +447,9 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
     update_info_cls: type[TUpdateInfo]
 
     supports_draft_weight_update: bool = True
+
+    supports_staging: ClassVar[bool] = False
+    """Whether `stage_weights` does anything; see its docstring."""
 
     defers_processing: bool = False
     """Deprecated, always False: every engine applies its updates by the time
@@ -561,6 +586,14 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
         # next step uses the new weights.
         torch.accelerator.synchronize()
 
+    def stage_weights(self, update_info: TUpdateInfo) -> None:
+        """Fetch the next version without touching live weights. No-op by default.
+
+        Blocking: the worker runs it on a background thread while the engine
+        serves, so it must follow the staging rules in the weight transfer docs.
+        `start_weight_update` waits for it before the apply.
+        """
+
     @abstractmethod
     def receive_weights(self, update_info: TUpdateInfo) -> None:
         """Receive weights from the trainer and load them into the model.
@@ -591,19 +624,29 @@ class VLLMWeightSyncClient(Protocol):
     inference side already accepts). Concurrency that some backends need
     (e.g. NCCL must run `update_weights` concurrently with the trainer-side
     broadcast) is the engine's responsibility, not the client's, so the
-    protocol stays a flat four-method surface that any wrapper can implement.
+    protocol stays a flat surface that any wrapper can implement.
 
     The protocol is structural (PEP 544), so user implementations need only
-    define these four methods — no import or subclassing required.
+    define these methods — no import or subclassing required.
     """
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None: ...
+
+    def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None: ...
 
     def start_weight_update(self) -> None: ...
 
     def update_weights(self, update_info: WeightTransferUpdatePayload) -> None: ...
 
     def finish_weight_update(self, weight_version: str | None = None) -> None: ...
+
+    def pause_generation(
+        self, mode: "PauseMode" = "keep", clear_cache: bool = True
+    ) -> None: ...
+
+    def resume_generation(self) -> None: ...
+
+    def is_paused(self) -> bool: ...
 
 
 class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
@@ -633,6 +676,9 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
     RPCs and the transmit on `self.is_sender`, so only the sender touches the
     client.
 
+    Pausing: `send_weights` pauses generation only around start .. finish
+    (`_pause_for_update`), and collective inits pause too (`_pause_for_init`).
+
     Subclasses should define:
         init_info_cls: Type of backend-specific trainer init info
     """
@@ -654,6 +700,67 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         # `is_sender`, so non-sender ranks never touch the wire.
         self.client = client
         self.source = source
+        self.pause_mode: PauseMode = "keep"
+        self.pause_clear_cache = True
+
+    def _apply_pause_config(self, init_info: TrainerInitInfo) -> None:
+        """Validate and take the pause settings; call early in `trainer_init`."""
+        from vllm.v1.engine import PauseMode
+
+        if init_info.pause_mode not in get_args(PauseMode):
+            raise ValueError(
+                f"pause_mode must be one of {get_args(PauseMode)}, "
+                f"got {init_info.pause_mode!r}"
+            )
+        self.pause_mode = init_info.pause_mode
+        self.pause_clear_cache = init_info.pause_clear_cache
+
+    @contextmanager
+    def _pause_for_update(self) -> Iterator[None]:
+        """Pause generation on the sender around the apply; resume on success.
+
+        Stays paused on failure, so partial weights never serve.
+        """
+        if not self.is_sender:
+            yield
+            return
+        client = self.client
+        client.pause_generation(
+            mode=self.pause_mode, clear_cache=self.pause_clear_cache
+        )
+        try:
+            yield
+        except Exception:
+            logger.error(
+                "Weight update failed; generation may stay paused. Retry "
+                "send_weights (after stage_weights again if staging failed) or "
+                "call resume_generation on the client."
+            )
+            raise
+        try:
+            client.resume_generation()
+        except Exception as e:
+            raise RuntimeError(
+                "Weights were installed but resume_generation failed; "
+                "generation is still paused."
+            ) from e
+
+    @contextmanager
+    def _pause_for_init(self) -> Iterator[None]:
+        """Pause generation on the sender around an init RPC that runs a collective
+        on the workers, which could deadlock with live traffic; resume unless the
+        caller had already paused it.
+
+        Weights don't change, so in-flight requests are kept with their cache.
+        """
+        if not self.is_sender or self.client.is_paused():
+            yield
+            return
+        self.client.pause_generation(mode="keep", clear_cache=False)
+        try:
+            yield
+        finally:
+            self.client.resume_generation()
 
     @classmethod
     @abstractmethod
@@ -678,7 +785,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         """Push weights to inference workers and drive the full update round
         trip: `start_weight_update`, `update_weights` (run concurrently with the
         trainer-side broadcast when the backend requires it), then
-        `finish_weight_update`. Called on every trainer rank.
+        `finish_weight_update`, inside `_pause_for_update`. Called on every
+        trainer rank.
         """
         raise NotImplementedError
 

@@ -16,6 +16,7 @@ in every caller.
 import socket
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
@@ -201,6 +202,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             is_sender=init_info.is_sender,
             rank=init_info.rank,
         )
+        engine._apply_pause_config(init_info)
         engine._initialize(init_info, source)
         try:
             engine.send_weights()
@@ -236,17 +238,21 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
 
         executor: ThreadPoolExecutor | None = None
         init_future: Future[None] | None = None
-        if self.is_sender:
-            executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            init_future = executor.submit(
-                self.client.init_weight_transfer_engine,
-                self._worker_init_info(init_info),
-            )
+        # Resumed at the end of the `try` (so a failed resume still frees the
+        # communicator) or, on failure, in the `finally`.
+        pause = ExitStack()
         handle = None
         group = None
         try:
+            pause.enter_context(self._pause_for_init())
+            if self.is_sender:
+                executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="m2n-weight-sync"
+                )
+                init_future = executor.submit(
+                    self.client.init_weight_transfer_engine,
+                    self._worker_init_info(init_info),
+                )
             reservation = init_info.listen_socket
             try:
                 metadata_group = stateless_init_metadata_group(
@@ -297,6 +303,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
 
             if init_future is not None:
                 init_future.result()
+            pause.close()
 
             logger.info(
                 "nccl_m2n trainer ready: %d parameters, trainer ranks [0, %d), "
@@ -328,6 +335,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         finally:
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
+            pause.close()  # no-op if already resumed
 
         self._metadata_group = metadata_group
         self._handle = handle
@@ -398,24 +406,25 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             return
 
         try:
-            self.client.start_weight_update()
-            executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="m2n-weight-sync"
-            )
-            try:
-                update = executor.submit(
-                    self.client.update_weights,
-                    {"names": [m.name for m in self._metas]},
+            with self._pause_for_update():
+                self.client.start_weight_update()
+                executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="m2n-weight-sync"
                 )
-                # Surface an immediate worker-side rejection before trainers
-                # enter the collective sequence.
-                if update.done():
+                try:
+                    update = executor.submit(
+                        self.client.update_weights,
+                        {"names": [m.name for m in self._metas]},
+                    )
+                    # Surface an immediate worker-side rejection before trainers
+                    # enter the collective sequence.
+                    if update.done():
+                        update.result()
+                    self._send()
                     update.result()
-                self._send()
-                update.result()
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
-            self.client.finish_weight_update()
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                self.client.finish_weight_update()
         except BaseException as exc:
             try:
                 self._publish_round_outcome(exc)

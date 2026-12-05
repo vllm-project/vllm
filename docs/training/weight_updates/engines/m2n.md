@@ -20,7 +20,7 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 2. **First update:** workers plan destinations from the model's own loaders, and all ranks agree one placement per parameter on the declared mesh. Later updates reuse the plan.
 3. **Updates:** `trainer_init` performs the first full update before returning. Every update streams weights in declaration order between `start_reload` and `finish_reload`.
 
-**Pause generation during weight updates, including the initial sync in `trainer_init`.**
+The engine pauses generation around the NCCL rendezvous and around every update, including the initial sync in `trainer_init`.
 
 - A failed init leaves the current weights serving.
 - A failed update leaves the model incomplete until a full update succeeds; resend every parameter, since retrying finish alone is not supported.
