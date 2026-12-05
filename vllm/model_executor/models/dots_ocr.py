@@ -22,6 +22,10 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    IdentityInputNorm,
+    build_mm_input_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -461,12 +465,14 @@ class DotsVisionTransformer(nn.Module):
         *,
         num_hidden_layers_override: int | None = None,
         require_post_norm: bool | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
 
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.patch_embed = DotsViTPreprocessor(config)
 
         head_dim = config.embed_dim // config.num_attention_heads
@@ -631,7 +637,7 @@ class DotsVisionTransformer(nn.Module):
         rotary_pos_emb = encoder_metadata["rotary_pos_emb"]
         cu_seqlens = encoder_metadata["cu_seqlens"]
         max_seqlen = encoder_metadata["max_seqlen"]
-        hidden_states = hidden_states.to(self.dtype)
+        hidden_states = self.input_norm(hidden_states, self.dtype)
         hidden_states = self.patch_embed(hidden_states)
 
         for blk in self.blocks:
@@ -691,6 +697,7 @@ class DotsOCRForCausalLM(
     }
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -716,6 +723,7 @@ class DotsOCRForCausalLM(
             self.vision_tower = DotsVisionTransformer(
                 vision_config,
                 quant_config=self.quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
 
@@ -767,7 +775,7 @@ class DotsOCRForCausalLM(
         if image_input["type"] == "image_embeds":
             image_embeds = image_input["image_embeds"].type(self.vision_tower.dtype)
         else:
-            pixel_values = image_input["pixel_values"].type(self.vision_tower.dtype)
+            pixel_values = image_input["pixel_values"]
 
             if self.use_data_parallel:
                 return run_dp_sharded_mrope_vision_model(
@@ -833,7 +841,7 @@ class DotsOCRForCausalLM(
         axis_keys: tuple[Hashable, ...] | None = None,
     ) -> EncoderCudaGraphCaptureInputs:
         # Overridden because dots.ocr is image-only and its patch embedding is
-        # wrapped in `patchifier` without a fused input norm.
+        # wrapped in `patchifier`.
         m = self.vision_tower.spatial_merge_size
         # Ceil so one item using the full budget fits the captured buffers.
         per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
@@ -847,7 +855,7 @@ class DotsOCRForCausalLM(
             * patchifier.patch_size
             * patchifier.patch_size,
             device=device,
-            dtype=dtype,
+            dtype=self.vision_tower.input_norm.input_dtype or dtype,
         )
         # max_seqlen is baked into the graph at capture, so it must cover one
         # item consuming the full budget.
