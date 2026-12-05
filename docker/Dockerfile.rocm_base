@@ -319,8 +319,9 @@ LABEL ai.vllm.rocm.variant=rocm101
 # teardown, so disable it. TODO: drop once ROCm's stock rocprofiler carries the fix.
 ENV ROCPROFILER_QUEUE_INTERPOSITION=0
 ENV DEBUG_CLR_DEVICE_ORDERING_EDGE=2
-# Python's CFLAGS on Ubuntu 24.04 include -fcf-protection,
-# which hipcc rejects for GPU targets.
+# Python's CFLAGS on Ubuntu 24.04 include -fcf-protection, and setuptools builds that use hipcc
+# (LMCache, DeepEP) pass them on. hipcc rejects the flag for GPU targets, and none is clang's
+# default. Steps that set this variable must append to it, not replace it.
 ENV HIPCC_COMPILE_FLAGS_APPEND="-fcf-protection=none"
 
 COPY --from=build_rocm_runtime /staging/lib/ ${SDK_DEV}/lib/

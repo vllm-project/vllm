@@ -108,8 +108,8 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
 # so configure the ROCm wheel variant directly through Meson.
 # Exclude libcore and libpull from auditwheel: transitive dependencies
 # that are not shipped in the wheel and vary across base images.
-# Tag manylinux_2_39 to match the Ubuntu 24.04 base (glibc 2.39): the wheel
-# links versioned symbols that older manylinux tags do not allow.
+# Tag manylinux_2_39 to match the Ubuntu 24.04 base: NIXL links GLIBC_2.38 and
+# GLIBCXX_3.4.32 (gcc 13) symbols, which manylinux_2_35 does not allow.
 RUN cd /opt/nixl && \
     ./contrib/tomlutil.py --wheel-name nixl-rocm pyproject.toml && \
     CC="ccache gcc" CXX="ccache g++" \
@@ -265,7 +265,7 @@ ARG NIC_BACKEND=all
 # The default version has been tested with ionic-dkms=26.03.3.001
 # (libionic1=54.0-187-1), required for MoRI-EP/NIXL on Pollara/AINIC.
 ARG AINIC_VERSION=1.117.5-a-77
-ARG UBUNTU_CODENAME=jammy
+ARG UBUNTU_CODENAME=noble
 RUN --mount=type=cache,target=/root/.cache/pip /bin/bash -lc 'set -euo pipefail; \
  \
  install_ainic() { \
@@ -289,7 +289,7 @@ RUN --mount=type=cache,target=/root/.cache/pip /bin/bash -lc 'set -euo pipefail;
    curl -fsSL https://packages.broadcom.com/artifactory/api/security/keypair/PackagesKey/public \
      -o /etc/apt/keyrings/broadcom-nic.asc; \
    chmod a+r /etc/apt/keyrings/broadcom-nic.asc; \
-   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/broadcom-nic.asc] https://packages.broadcom.com/artifactory/ethernet-nic-debian-public jammy main" \
+   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/broadcom-nic.asc] https://packages.broadcom.com/artifactory/ethernet-nic-debian-public ${UBUNTU_CODENAME} main" \
      > /etc/apt/sources.list.d/broadcom-nic.list; \
    apt-get update && apt-get install -y --no-install-recommends \
      bnxt-rocelib=235.2.86.0 \
