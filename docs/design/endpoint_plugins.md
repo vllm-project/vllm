@@ -4,7 +4,9 @@ Endpoint plugins let out-of-tree packages add HTTP routes to the OpenAI compatib
 the **HTTP surface only** registering routes and optionally per app state used by those routes. A plugin reaches the engine the same way an in-tree serving handler does, through the `EngineClient` it is handed at startup (e.g. `engine_client.collective_rpc(...)`). No new engine access path is introduced.
 
 !!! warning "Security"
-    Endpoint plugins are **not loaded by default** and must be explicitly allowlisted. Read [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins) before enabling one, especially the route shadowing warning.
+    Out-of-tree endpoint plugins must be explicitly allowlisted. Read [Endpoint Plugins security posture](../usage/security.md#endpoint-plugins) before enabling one, especially the route shadowing warning.
+
+The Python frontend also ships the built-in `sagemaker` endpoint plugin. It is enabled by default and can be disabled with `--disable-endpoint-plugins sagemaker` or `--disable-endpoint-plugins all`.
 
 ## The `EndpointPlugin` protocol
 
@@ -37,6 +39,8 @@ Routes are registered before the engine exists. This means the interface has to 
 | B. State init | `init_app_state()` | Usually but `None` on the CPU only render server | `init_state(engine_client, state, args)` build a serving handler holding `engine_client` and store it on `state`. |
 
 Because `app.state` *is* the `state` object passed to `init_app_state()`, an object stored during phase A is visible in phase B and an object stored in phase B is visible to route handlers at request time via `request.app.state`. This is the same pattern in-tree endpoints already use.
+
+Plugins that need to configure middleware can define `configure_app(app) -> FastAPI`. The frontend calls this optional hook after installing its own middleware and before initializing plugin state.
 
 ### Engine less servers (the render server)
 
@@ -102,9 +106,9 @@ The entry point name (`my_admin_api` above) is independent of the plugin's `name
 
 ## Gating: `VLLM_PLUGINS` and `required_tasks`
 
-Endpoint plugins are discovered and gated by [`load_endpoint_plugins`][vllm.plugins.load_endpoint_plugins] which is stricter than the loader used for other plugin groups:
+Out-of-tree endpoint plugins are discovered and gated by [`load_endpoint_plugins`][vllm.plugins.load_endpoint_plugins]:
 
-- **Nothing loads unless `VLLM_PLUGINS` is set and names the plugin.** Other plugin groups load everything unless `VLLM_PLUGINS` narrows the set. Endpoint plugins invert that default because they add network exposed surface. See [Security](../usage/security.md#endpoint-plugins).
+- **An out-of-tree plugin loads only if `VLLM_PLUGINS` names it.** See [Security](../usage/security.md#endpoint-plugins).
 - **`required_tasks` must intersect the server's supported tasks** unless it is `None`. Use this to keep a plugin from attaching routes on a server that can't service them (e.g. a pooling only deployment).
 - A factory that raises an issue during instantiation is logged and skipped. It does not abort server startup.
 

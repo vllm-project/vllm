@@ -51,6 +51,21 @@ def test_cors_origins_require_explicit_opt_in(serve_parser):
     ).allowed_origins == ["http://trusted.example"]
 
 
+def test_disable_endpoint_plugins_cli(serve_parser):
+    assert serve_parser.parse_args([]).disable_endpoint_plugins == []
+    args = serve_parser.parse_args(
+        [
+            "--disable-endpoint-plugins",
+            "sagemaker",
+            "--disable-endpoint-plugins",
+            "other",
+            "Qwen/Qwen3-0.6B",
+        ]
+    )
+    assert args.disable_endpoint_plugins == ["sagemaker", "other"]
+    assert args.model_tag == "Qwen/Qwen3-0.6B"
+
+
 ### Test config parsing
 def test_config_arg_parsing(serve_parser, cli_config_file):
     args = serve_parser.parse_args([])
