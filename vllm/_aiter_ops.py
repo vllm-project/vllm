@@ -45,6 +45,8 @@ _FP8_E4M3_DTYPES = {
 }
 KB = 1024
 MB = 1024 * KB
+# MAX_HEADS of the FlyDSL sparse MLA kernel.
+_FLYDSL_SPARSE_MLA_MAX_HEADS = 16
 
 
 def _is_fp8_e4m3_tensor(t: torch.Tensor | None) -> bool:
@@ -4420,6 +4422,7 @@ class rocm_aiter_ops:
         qk_rope_head_dim: int,
         has_invalid: bool,
         return_lse: bool,
+        split_heads: bool = False,
         **support_kwargs: Any,
     ) -> tuple[bool, torch.Tensor | None]:
         """Run the call on the FlyDSL sparse MLA if it takes it.
@@ -4434,6 +4437,11 @@ class rocm_aiter_ops:
         capture it stays on the Triton kernel rather than JIT-compiling and
         loading a module mid-capture. A row with no unmasked
         key gives out 0 and lse -inf (the Triton kernel gives NaN).
+
+        The kernel takes at most 16 heads. With split_heads, a call with more
+        heads (DCP's gathered query) runs as one launch per slice of the
+        largest head count <= 16 that divides them, and the slices' lse are
+        concatenated.
         """
         if not cls._FLYDSL_SPARSE_MLA or not cls._AITER_ENABLED:
             return False, None
@@ -4443,18 +4451,26 @@ class rocm_aiter_ops:
         if flydsl_ops is None:
             return False, None
         supported, fwd = flydsl_ops
+        num_heads = q.shape[1]
+        group = num_heads
+        if split_heads and num_heads > _FLYDSL_SPARSE_MLA_MAX_HEADS:
+            group = max(
+                g
+                for g in range(1, _FLYDSL_SPARSE_MLA_MAX_HEADS + 1)
+                if num_heads % g == 0
+            )
         if not supported(
-            q,
+            q[:, :group],
             kv_buffer,
             kv_indptr,
             kv_indices,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
-            out=o,
+            out=o[:, :group],
             **support_kwargs,
         ):
             return False, None
-        key = (q.shape[1], has_invalid, return_lse)
+        key = (group, has_invalid, return_lse)
         if key not in cls._FLYDSL_SPARSE_MLA_COMPILED:
             if torch.cuda.is_current_stream_capturing():
                 return False, None
@@ -4465,19 +4481,65 @@ class rocm_aiter_ops:
                 *key,
                 q.shape[0],
             )
-        _, lse = fwd(
+        lses = []
+        for h in range(0, num_heads, group):
+            _, lse = fwd(
+                q[:, h : h + group],
+                kv_buffer,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                has_invalid=has_invalid,
+                out=o[:, h : h + group],
+                return_lse=return_lse,
+            )
+            lses.append(lse)
+        if not return_lse:
+            return True, None
+        return True, lses[0] if len(lses) == 1 else torch.cat(lses, dim=1)
+
+    @classmethod
+    def flydsl_sparse_mla_takes_tokens(cls, num_tokens: int) -> bool:
+        """Whether a num_tokens-row call is routed to the FlyDSL sparse MLA at
+        all (env, AITER, min-token threshold); its supports() may still decline."""
+        return (
+            cls._FLYDSL_SPARSE_MLA
+            and cls._AITER_ENABLED
+            and num_tokens >= cls._FLYDSL_SPARSE_MLA_MIN_TOKENS
+        )
+
+    @classmethod
+    def flydsl_sparse_mla_fwd(
+        cls,
+        q: torch.Tensor,
+        kv_buffer: torch.Tensor,
+        o: torch.Tensor,
+        sm_scale: float,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        kv_lora_rank: int = 512,
+        qk_rope_head_dim: int = 64,
+        has_invalid: bool = True,
+        return_lse: bool = False,
+        split_heads: bool = False,
+    ) -> tuple[bool, torch.Tensor | None]:
+        """The FlyDSL sparse MLA without the Triton fallback, for callers whose
+        fallback takes other inputs. Returns (handled, lse)."""
+        return cls._flydsl_sparse_mla_fwd(
             q,
             kv_buffer,
+            o,
+            sm_scale,
             kv_indptr,
             kv_indices,
-            sm_scale,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            has_invalid=has_invalid,
-            out=o,
-            return_lse=return_lse,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            has_invalid,
+            return_lse,
+            split_heads=split_heads,
         )
-        return True, lse
 
     @staticmethod
     def triton_sparse_mla_fwd(

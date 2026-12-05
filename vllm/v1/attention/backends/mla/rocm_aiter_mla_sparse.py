@@ -1745,6 +1745,30 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 dtype=attn_metadata.attn_out_dtype,
                 device=q.device,
             )
+            # A rank can hold none of a prefill row's keys. FlyDSL gives such a
+            # row out 0 and lse -inf, which the LSE combine drops; the Triton
+            # kernel gives NaN. So prefill rows are compacted only for FlyDSL.
+            if not compact and rocm_aiter_ops.flydsl_sparse_mla_takes_tokens(
+                num_actual_toks
+            ):
+                flydsl_indptr, flydsl_packed = _compact_dcp_indices(
+                    cast(torch.Tensor, indices)
+                )
+                handled, lse = rocm_aiter_ops.flydsl_sparse_mla_fwd(
+                    q,
+                    kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1),
+                    output,
+                    self.scale,
+                    flydsl_indptr,
+                    flydsl_packed,
+                    kv_lora_rank=self.kv_lora_rank,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                    has_invalid=False,
+                    return_lse=True,
+                    split_heads=True,
+                )
+                if handled:
+                    return output, lse
             lse = rocm_aiter_ops.triton_sparse_mla_fwd(
                 q,
                 kv_c_and_k_pe_cache.view(torch.uint8).unsqueeze(1),
