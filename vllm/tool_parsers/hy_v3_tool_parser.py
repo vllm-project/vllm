@@ -26,6 +26,7 @@ from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
+from vllm.tool_parsers.schema_types import ParameterTypesCache
 from vllm.tool_parsers.utils import safe_literal_eval
 
 logger = init_logger(__name__)
@@ -80,57 +81,30 @@ class HYV3ToolParser(ToolParser):
             return "number"
         return raw_type
 
+    # JSON types each tool's parameters admit, resolved through local `$ref`,
+    # `anyOf`/`oneOf` and `allOf`, keyed on the request's tools list.
+    _parameter_types = ParameterTypesCache()
+
     @staticmethod
-    def _get_arg_schema(
+    def _get_types(
         function_name: str,
         arg_key: str,
         tools: list[ChatCompletionToolsParam] | None,
-    ) -> dict:
-        """Look up a specific argument's property schema from the tools list."""
-        if tools is None:
-            return {}
-        for tool in tools:
-            if tool.function.name == function_name:
-                if tool.function.parameters is None:
-                    return {}
-                return tool.function.parameters.get("properties", {}).get(arg_key, {})
-        logger.warning("No tool named '%s'.", function_name)
-        return {}
+    ) -> set[str]:
+        """Normalized, non-null type set an argument's schema admits.
 
-    @staticmethod
-    def _get_schema_options(arg_schema: dict) -> list[dict]:
-        """Normalize any property schema into a list of sub-schemas.
-        - has type (single type) → return [arg_schema]
-        - anyOf  → return the anyOf list
-        - oneOf  → return the oneOf list
-        - fallback → [{"type": "string"}]
-
-        Note: single `type` has the highest priority.
+        An unknown tool or argument, or a schema without type information,
+        counts as a string.
         """
-        if "type" in arg_schema:
-            type_val = arg_schema["type"]
-            # JSON Schema allows "type" to be an array to represent union types,
-            # e.g. "type": ["string", "object"].
-            # Expand it into an anyOf-equivalent format:
-            #   [{"type": "string"}, {"type": "object"}]
-            # so that _get_types / _parse_value can handle it uniformly later.
-            if isinstance(type_val, list):
-                return [{"type": t} for t in type_val]
-            return [arg_schema]
-        if "anyOf" in arg_schema:
-            return arg_schema["anyOf"]
-        if "oneOf" in arg_schema:
-            return arg_schema["oneOf"]
-
-        return [{"type": "string"}]
-
-    @staticmethod
-    def _get_types(arg_schema: dict) -> set[str]:
-        """Extract normalized, non-null type set from a property schema."""
-        schemas = HYV3ToolParser._get_schema_options(arg_schema)
-        return {
-            HYV3ToolParser._normalize_type(s.get("type", "string")) for s in schemas
-        } - {"null"}
+        if tools is not None and all(
+            tool.function.name != function_name for tool in tools
+        ):
+            logger.warning("No tool named '%s'.", function_name)
+        tool_types = HYV3ToolParser._parameter_types.for_tools(tools).get(function_name)
+        types = tool_types[0].get(arg_key) if tool_types is not None else None
+        if types is None:
+            return {"string"}
+        return {HYV3ToolParser._normalize_type(t) for t in types} - {"null"}
 
     @staticmethod
     def _is_only_string_type(
@@ -144,8 +118,7 @@ class HYV3ToolParser(ToolParser):
         like anyOf(string | array) do not, since the partial value might
         end up being a JSON array or object.
         """
-        arg_schema = HYV3ToolParser._get_arg_schema(function_name, arg_key, tools)
-        types = HYV3ToolParser._get_types(arg_schema)
+        types = HYV3ToolParser._get_types(function_name, arg_key, tools)
         return types == {"string"}
 
     @staticmethod
@@ -210,15 +183,14 @@ class HYV3ToolParser(ToolParser):
         arg_key: str,
         tools: list[ChatCompletionToolsParam] | None,
     ) -> Any:
-        """Unified argument value parser with anyOf/oneOf support.
+        """Unified argument value parser typed by the argument's schema.
 
         Fallthrough chain:
             bool → int → number(wildcard_number)
             → json.loads for array/object
             → string → _deserialize
         """
-        arg_schema = HYV3ToolParser._get_arg_schema(function_name, arg_key, tools)
-        types = HYV3ToolParser._get_types(arg_schema)
+        types = HYV3ToolParser._get_types(function_name, arg_key, tools)
 
         # 1. Try bool
         if "boolean" in types:
