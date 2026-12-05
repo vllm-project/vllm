@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import bisect
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -171,6 +173,42 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+        # Release-batch tracking, off unless a connector enables it (lazy CPU
+        # offloading). Cached blocks that one `free_blocks` call (or one
+        # `release_batch()` scope) returns to the evict-last end of the free
+        # queue form a batch, kept in eviction order. A block leaves its batch
+        # when the pool hands it out again or when it is released into a newer
+        # batch; `touch` keeps the membership, so a block pinned for an offload
+        # can later be reinserted next to its surviving batch neighbors.
+        self._track_release_batches = False
+        self._next_release_batch = 0
+        self._open_release_batch: int | None = None
+        # block_id -> (batch id, position in the batch)
+        self._block_release_batch: dict[int, tuple[int, int]] = {}
+        # batch id -> members in eviction order (stale entries filtered lazily)
+        self._release_batch_blocks: dict[int, list[KVCacheBlock]] = {}
+        self._release_batch_live: dict[int, int] = {}
+        # Ids of batches with live members, ascending = release order.
+        self._live_release_batches: list[int] = []
+        # Outcome counters of `free_blocks_in_release_order`: where each
+        # reinserted block was anchored.
+        self.release_order_stats = {
+            "own_batch_after": 0,
+            "own_batch_before": 0,
+            "older_batch_after": 0,
+            "newer_batch_before": 0,
+            "fallback_head": 0,
+            "batch_walk_capped": 0,
+        }
+        # Called as fn(block, reason) for every cached block right before its
+        # hashes are removed. reason: "alloc" (allocator reuse), "invalidate"
+        # (`evict_blocks`) or "reset" (`reset_prefix_cache`).
+        self.eviction_observer: Callable[[KVCacheBlock, str], None] | None = None
+        # Called by KVCacheManager.allocate_slots as fn(required, deficit) when
+        # an allocation is refused: `required` blocks were needed (including
+        # the watermark) and `deficit` more free blocks would have let it fit.
+        self.allocation_failure_observer: Callable[[int, int], None] | None = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -689,6 +727,8 @@ class BlockPool:
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
+        if self._track_release_batches or self.eviction_observer is not None:
+            self._before_reuse(ret)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -712,6 +752,188 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def _before_reuse(self, blocks: list[KVCacheBlock]) -> None:
+        """Blocks are being handed out again: drop their release-batch
+        membership and report cached ones before their hashes go away."""
+        observer = self.eviction_observer
+        for block in blocks:
+            if self._track_release_batches:
+                self._drop_release_batch(block)
+            if observer is not None and block.block_hash is not None:
+                observer(block, "alloc")
+
+    # ------------------------------------------------------------------
+    # Release batches (lazy CPU offloading support)
+    # ------------------------------------------------------------------
+    def enable_release_batch_tracking(self) -> None:
+        self._track_release_batches = True
+
+    @contextmanager
+    def release_batch(self) -> Iterator[None]:
+        """Group every `free_blocks` call in the scope into one release batch,
+        e.g. the per-group frees of one finished request."""
+        if not self._track_release_batches or self._open_release_batch is not None:
+            yield
+            return
+        self._open_release_batch = self._next_release_batch
+        self._next_release_batch += 1
+        try:
+            yield
+        finally:
+            self._open_release_batch = None
+
+    def _assign_release_batch(self, blocks: list[KVCacheBlock]) -> None:
+        if self._open_release_batch is not None:
+            batch = self._open_release_batch
+        else:
+            batch = self._next_release_batch
+            self._next_release_batch += 1
+        for block in blocks:
+            # A re-released block leaves its older batch first.
+            self._drop_release_batch(block)
+            members = self._release_batch_blocks.get(batch)
+            if members is None:
+                members = self._release_batch_blocks[batch] = []
+                live = self._live_release_batches
+                if not live or live[-1] < batch:
+                    live.append(batch)
+                else:
+                    bisect.insort(live, batch)
+            self._block_release_batch[block.block_id] = (batch, len(members))
+            members.append(block)
+            self._release_batch_live[batch] = self._release_batch_live.get(batch, 0) + 1
+
+    def _drop_release_batch(self, block: KVCacheBlock) -> None:
+        entry = self._block_release_batch.pop(block.block_id, None)
+        if entry is None:
+            return
+        batch = entry[0]
+        live = self._release_batch_live[batch] - 1
+        if live:
+            self._release_batch_live[batch] = live
+        else:
+            del self._release_batch_live[batch]
+            del self._release_batch_blocks[batch]
+            live = self._live_release_batches
+            i = bisect.bisect_left(live, batch)
+            if i < len(live) and live[i] == batch:
+                del live[i]
+
+    def get_release_batch(self, block: KVCacheBlock) -> list[KVCacheBlock]:
+        """Current members of `block`'s release batch in eviction order
+        (empty if the block has none). Members may be free, pinned by a
+        transfer or touched by a request; callers check what they need."""
+        entry = self._block_release_batch.get(block.block_id)
+        if entry is None:
+            return []
+        batch = entry[0]
+        get = self._block_release_batch.get
+        return [
+            m
+            for pos, m in enumerate(self._release_batch_blocks[batch])
+            if get(m.block_id) == (batch, pos)
+        ]
+
+    def _in_free_queue(self, block: KVCacheBlock) -> bool:
+        return block.ref_cnt == 0 and block.prev_free_block is not None
+
+    # Max neighbouring batches inspected per reinserted block (each scan is
+    # bounded by that batch's size). Keeps completion cost independent of the
+    # free-queue length.
+    RELEASE_BATCH_WALK_LIMIT = 64
+
+    def _queued_member(self, batch: int, positions: range) -> KVCacheBlock | None:
+        """First member of `batch` at `positions` that is still a valid member
+        and is in the free queue now."""
+        members = self._release_batch_blocks[batch]
+        get = self._block_release_batch.get
+        for i in positions:
+            m = members[i]
+            if get(m.block_id) == (batch, i) and self._in_free_queue(m):
+                return m
+        return None
+
+    def _release_order_anchor(
+        self, block: KVCacheBlock
+    ) -> tuple[KVCacheBlock | None, KVCacheBlock | None, str]:
+        """Where to put `block` back: (insert after, insert before, kind).
+
+        Release batches are ordered by id (release order) and members by
+        position (eviction order), which together reproduce the order in which
+        the blocks entered the free queue. The anchor is the closest block in
+        that order that is in the free queue now: the nearest earlier member of
+        the block's own batch, else the nearest later one, else the last queued
+        member of the closest older batch, else the first queued member of the
+        closest newer batch. Batches are visited through the sorted list of
+        live batch ids, at most RELEASE_BATCH_WALK_LIMIT per direction.
+        """
+        entry = self._block_release_batch.get(block.block_id)
+        if entry is None:
+            return None, None, "fallback_head"
+        batch, pos = entry
+        n = len(self._release_batch_blocks[batch])
+        m = self._queued_member(batch, range(pos - 1, -1, -1))
+        if m is not None:
+            return m, None, "own_batch_after"
+        m = self._queued_member(batch, range(pos + 1, n))
+        if m is not None:
+            return None, m, "own_batch_before"
+        live = self._live_release_batches
+        idx = bisect.bisect_left(live, batch)
+        limit = self.RELEASE_BATCH_WALK_LIMIT
+        lo = max(0, idx - limit)
+        for j in range(idx - 1, lo - 1, -1):
+            b = live[j]
+            m = self._queued_member(
+                b, range(len(self._release_batch_blocks[b]) - 1, -1, -1)
+            )
+            if m is not None:
+                return m, None, "older_batch_after"
+        hi = min(len(live), idx + 1 + limit)
+        for j in range(idx + 1, hi):
+            b = live[j]
+            m = self._queued_member(b, range(len(self._release_batch_blocks[b])))
+            if m is not None:
+                return None, m, "newer_batch_before"
+        if lo > 0 or hi < len(live):
+            self.release_order_stats["batch_walk_capped"] += 1
+        return None, None, "fallback_head"
+
+    def free_blocks_in_release_order(
+        self, ordered_blocks: Iterable[KVCacheBlock]
+    ) -> None:
+        """Release blocks pinned by a transfer, keeping their eviction priority.
+
+        A block whose ref_cnt drops to 0 goes back at its place in release
+        order (see `_release_order_anchor`): next to the closest block, of its
+        own batch or of the neighbouring batches, that is in the free queue.
+        This keeps the order within a batch and between batches, whether they
+        completed in the same store event or in different ones. A block with
+        no queued anchor (nothing tracked in the queue, or no batch) is
+        prepended, as `free_blocks(evict_first=True)` does. Pass the blocks in
+        eviction order.
+        """
+        queue = self.free_block_queue
+        stats = self.release_order_stats
+        for block in ordered_blocks:
+            if block.is_null:
+                continue
+            assert block.pool is None or block.pool is self._weak_self
+            block.ref_cnt -= 1
+            if block.ref_cnt > 0:
+                continue
+            if self._track_release_batches:
+                after, before, kind = self._release_order_anchor(block)
+            else:
+                after, before, kind = None, None, "fallback_head"
+            if after is not None:
+                queue.insert_after(after, block)
+            elif before is not None:
+                queue.insert_before(before, block)
+            else:
+                queue.prepend_n([block])
+            stats[kind] += 1
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -841,6 +1063,8 @@ class BlockPool:
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if self._track_release_batches and blocks_to_evict_last:
+            self._assign_release_batch(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks, evict_first=evict_first)
 
@@ -862,6 +1086,8 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
+            if self.eviction_observer is not None and block.block_hash is not None:
+                self.eviction_observer(block, "invalidate")
             self._maybe_evict_cached_block(block)
 
     def reset_prefix_cache(self) -> bool:
@@ -882,6 +1108,15 @@ class BlockPool:
                 num_used_blocks - 1,
             )
             return False
+
+        if self.eviction_observer is not None:
+            for block in self.blocks:
+                if block.block_hash is not None:
+                    self.eviction_observer(block, "reset")
+        self._block_release_batch.clear()
+        self._release_batch_blocks.clear()
+        self._release_batch_live.clear()
+        self._live_release_batches.clear()
 
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.

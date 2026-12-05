@@ -425,6 +425,11 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def _report_allocation_failure(self, required: int, deficit: int) -> None:
+        observer = self.block_pool.allocation_failure_observer
+        if observer is not None:
+            observer(required, deficit)
+
     def allocate_slots(
         self,
         request: Request,
@@ -598,6 +603,9 @@ class KVCacheManager:
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                self._report_allocation_failure(
+                    required_blocks, full_sequence_shortfall
+                )
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -650,6 +658,7 @@ class KVCacheManager:
                 available_blocks - watermark_blocks,
             )
         ):
+            self._report_allocation_failure(required_blocks, deficit)
             return None
 
         if (

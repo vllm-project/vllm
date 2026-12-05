@@ -1353,10 +1353,13 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
     # The scan offloads the older request's blocks.
     meta = sched.build_connector_meta(make_scheduler_output({}))
     assert len(meta.store_gpu_blocks) == target
+    # Copies may be submitted in reverse; eviction order is kept separately.
+    release_order = sched._store_event_to_blocks[meta.store_event].release_order
+    assert sorted(release_order) == sorted(meta.store_gpu_blocks)
     simulate_store_completion(sched, meta.store_event)
 
     evicted = gpu_pool.get_new_blocks(target)
-    assert [b.block_id for b in evicted] == list(meta.store_gpu_blocks)
+    assert [b.block_id for b in evicted] == release_order
     gpu_pool.free_blocks(fillers + evicted)
 
 
