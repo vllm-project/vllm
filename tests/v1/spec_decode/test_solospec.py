@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     load_settings,
     unmet_requirements,
 )
+from vllm.v1.worker.gpu.spec_decode.solospec.speculator import DraftHeadSlot
 
 MASK = 3
 
@@ -154,3 +155,22 @@ def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused)
     config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
     unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
     assert ("the FlashInfer attention backend" in unmet) == refused
+
+
+def test_a_second_draft_head_is_refused():
+    """SoloSpec has one draft-head slot: it refuses a second draft head and
+    keeps the first."""
+
+    def first(hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """A draft head."""
+
+    def second(hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """Another draft head."""
+
+    slot = DraftHeadSlot()
+    slot.fill(first)
+    with pytest.raises(
+        ValueError, match="SoloSpec takes one draft head: a correlator or a tree head"
+    ):
+        slot.fill(second)
+    assert slot.head is first

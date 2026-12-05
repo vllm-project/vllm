@@ -14,7 +14,8 @@ token that the sampler produced; it has no KV yet. One decode step:
    verification predicted position `n + r` (see Carry), else a *mask row*,
    whose input is the embedding of `mask_token_id`. Attention is non-causal:
    each row sees the committed context and every row of its block.
-3. The sampler draws draft `r` from the output of row `r`.
+3. The sampler draws draft `r` from the output of row `r`, unless a draft
+   head picks the drafts of the block (`_draft_from_rows`).
 
 The draft pass leaves the *committed state*, the KV and recurrent state of
 the accepted tokens, as it was:
@@ -91,6 +92,26 @@ from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
+# A draft head writes the drafts of a block to `draft_tokens` from the hidden
+# states of its draft rows, `[num_reqs * num_speculative_steps, hidden_size]`,
+# and the number of requests, in place of sampling each row on its own.
+DraftHead = Callable[[torch.Tensor, int], None]
+
+
+class DraftHeadSlot:
+    """The draft head of SoloSpec, if it has one. There is one slot."""
+
+    def __init__(self) -> None:
+        self.head: DraftHead | None = None
+
+    def fill(self, head: DraftHead) -> None:
+        """Puts `head` in the slot. Refuses a second draft head."""
+        if self.head is not None:
+            raise ValueError(
+                "SoloSpec takes one draft head: a correlator or a tree head"
+            )
+        self.head = head
+
 
 @support_torch_compile(dynamic_arg_dims={"positions": -1, "inputs_embeds": 0})
 class DraftForward(nn.Module):
@@ -136,6 +157,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
         self.carry: SoloSpecCarry | None = None
+        self.draft_head_slot = DraftHeadSlot()
 
         # Each request's block is the pending token plus one row per draft.
         self.num_query_per_req = 1 + self.num_speculative_steps
@@ -223,6 +245,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         if isinstance(draft_forward, nn.Module):
             remove_bytecode_hooks(draft_forward)
         self.draft = None
+        # A draft head can refer back to the speculator.
+        self.draft_head_slot = DraftHeadSlot()
         super().shutdown()
 
     @property
@@ -345,7 +369,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         return logits
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        """True: every write of the draft logits goes through `sample_draft`."""
+        """True: every write of the draft logits goes through `sample_draft` or
+        the draft head, which map the rows (`DraftLogitsCache.row_mapping`)."""
         return True
 
     def _prepare_inputs_embeds(
@@ -433,8 +458,19 @@ class SoloSpecSpeculator(DraftModelSpeculator):
                 inputs_embeds=self.inputs_embeds[:num_tokens_padded],
             )
         num_sample = num_reqs * self.num_speculative_steps
+        self._draft_from_rows(hidden_states[self.sample_indices[:num_sample]], num_reqs)
+
+    def _draft_from_rows(self, hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """Writes the drafts of each request to `draft_tokens` from the hidden
+        states of its draft rows, `[num_reqs * num_speculative_steps,
+        hidden_size]`: the draft head's pick, or else the argmax or a sample of
+        each row's logits."""
+        if (head := self.draft_head_slot.head) is not None:
+            head(hidden_rows, num_reqs)
+            return
+        num_sample = num_reqs * self.num_speculative_steps
         draft_tokens = self.sample_draft(
-            hidden_states[self.sample_indices[:num_sample]],
+            hidden_rows,
             # A draw is keyed by the position before the sampled token.
             self.sample_pos[:num_sample] - 1,
             self.sample_idx_mapping[:num_sample],
