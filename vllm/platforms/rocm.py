@@ -1172,6 +1172,15 @@ class RocmPlatform(Platform):
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
 
+        # On RDNA4, a stream waiting on another stream from its own hardware
+        # queue adds a fixed delay to every kernel on the busy queue, and the
+        # async-output copy stream does this every step. Up to two queues avoid
+        # it (https://github.com/ROCm/TheRock/issues/9297). Only for one GPU:
+        # with pipeline parallelism the cap slowed end-to-end serving (#58639).
+        # Set before the engine processes start, which read it at HIP init.
+        if _ON_RDNA4 and parallel_config.world_size == 1:
+            os.environ.setdefault("GPU_MAX_HW_QUEUES", "2")
+
         model_config = vllm_config.model_config
         scheduler_config = vllm_config.scheduler_config
         # Note: model_config may be None during testing

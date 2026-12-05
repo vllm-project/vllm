@@ -336,6 +336,7 @@ def test_rocm_mm_prefix_lm_disables_chunked_mm_input(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,
+            world_size=1,
             worker_cls="test-worker",
             all2all_backend="naive",
         ),
@@ -355,6 +356,41 @@ def test_rocm_mm_prefix_lm_disables_chunked_mm_input(
     assert config.scheduler_config.disable_chunked_mm_input is expected
 
 
+@pytest.mark.parametrize(
+    ("world_size", "user_value", "expected"),
+    [
+        pytest.param(1, None, "2", id="one-gpu"),
+        pytest.param(2, None, None, id="multi-gpu"),
+        pytest.param(1, "4", "4", id="user-value-kept"),
+    ],
+)
+def test_rocm_rdna4_caps_hw_queues_only_for_one_gpu(
+    monkeypatch, world_size: int, user_value: str | None, expected: str | None
+) -> None:
+    import vllm.platforms.rocm as rocm
+
+    monkeypatch.setattr(rocm, "_ON_RDNA4", True)
+    environ = {} if user_value is None else {"GPU_MAX_HW_QUEUES": user_value}
+    monkeypatch.setattr(rocm.os, "environ", environ)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            world_size=world_size,
+            worker_cls="test-worker",
+            all2all_backend="naive",
+        ),
+        model_config=None,
+        scheduler_config=SimpleNamespace(
+            is_multimodal_model=False, disable_chunked_mm_input=False
+        ),
+    )
+
+    rocm.RocmPlatform.check_and_update_config(config)
+
+    assert environ.get("GPU_MAX_HW_QUEUES") == expected
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
 @pytest.mark.parametrize("backend", ["mori", "naive"])
 def test_rocm_resolves_the_mori_all2all_backend(monkeypatch, backend: str) -> None:
@@ -369,6 +405,7 @@ def test_rocm_resolves_the_mori_all2all_backend(monkeypatch, backend: str) -> No
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,
+            world_size=1,
             worker_cls="test-worker",
             all2all_backend=backend,
         ),
