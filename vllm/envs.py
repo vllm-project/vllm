@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY: int = 0
     VLLM_FLASHINFER_MOE_EP_AUTOTUNE: bool = False
+    VLLM_FLASHINFER_MOE_EP_SHARE_SCRATCH: bool = False
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
@@ -2011,6 +2012,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Tune the optional Rubin CuTeDSL MegaMoE workspaces at startup.
     "VLLM_FLASHINFER_MOE_EP_AUTOTUNE": lambda: (
         os.getenv("VLLM_FLASHINFER_MOE_EP_AUTOTUNE", "0") == "1"
+    ),
+    # Reuse scratch across the optional Rubin CuTeDSL MegaMoE workspaces.
+    "VLLM_FLASHINFER_MOE_EP_SHARE_SCRATCH": lambda: (
+        os.getenv("VLLM_FLASHINFER_MOE_EP_SHARE_SCRATCH", "0") == "1"
     ),
     # Transmit MoE all-to-all combine (expert-output) payloads in FP8 instead
     # of BF16, halving NVLink traffic on the combine leg. Only takes effect

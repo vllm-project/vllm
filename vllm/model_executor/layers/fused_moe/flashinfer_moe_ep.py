@@ -657,12 +657,15 @@ class FlashInferMoeEp:
                         profile.update(
                             kernel_variant=winner.kernel_variant, knobs=winner.knobs
                         )
-        small = layer.create_workspace(**profiles[0])
-        try:
-            self._full_workspace = layer.create_workspace(**profiles[1])
-        except Exception:
-            small.destroy()
-            raise
+        if envs.VLLM_FLASHINFER_MOE_EP_SHARE_SCRATCH:
+            small, self._full_workspace = layer.create_workspace_group(profiles)
+        else:
+            small = layer.create_workspace(**profiles[0])
+            try:
+                self._full_workspace = layer.create_workspace(**profiles[1])
+            except Exception:
+                small.destroy()
+                raise
         self._workspaces = [(self._small_capacity, small)]
 
     def _tuning_batch(self, rows: int, rank: int) -> Any:

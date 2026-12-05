@@ -183,6 +183,8 @@ Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and 
 
 By default, the small workspace uses GenPhase and the full workspace uses the inference variant. Set `VLLM_FLASHINFER_MOE_EP_AUTOTUNE=1` to ask FlashInfer to select the variant and tactics at startup. vLLM uses the largest configured capture size that maps to each workspace, or the workspace capacity if no capture size maps to it. FlashInfer reuses matching cached selections and tunes misses before capture. Disabling FlashInfer autotuning in vLLM overrides this setting.
 
+Set `VLLM_FLASHINFER_MOE_EP_SHARE_SCRATCH=1` to share temporary scratch between these two workspaces. Both workspaces retain their own communication buffers and CUDA graph bindings. This option also works with tuning disabled.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
