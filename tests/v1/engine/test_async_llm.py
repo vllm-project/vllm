@@ -1300,6 +1300,41 @@ async def test_pause_wait():
 
 
 @pytest.mark.asyncio
+async def test_pause_wait_drains_preempted_requests():
+    """mode='wait' finishes in-flight requests even when the drain preempts
+    them: together they need far more than the 64-block KV cache."""
+    engine_args = replace(
+        TEXT_ENGINE_ARGS, num_gpu_blocks_override=64, max_model_len=512
+    )
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AsyncLLM.from_engine_args(engine_args)
+        after.callback(engine.shutdown)
+
+        sampling_params = SamplingParams(max_tokens=400, ignore_eos=True)
+        started = [asyncio.Event() for _ in range(8)]
+
+        async def gen(i: int) -> RequestOutput:
+            async for out in engine.generate(  # noqa: B007
+                request_id=f"test-wait-preempt-{i}",
+                prompt=TEXT_PROMPT,
+                sampling_params=sampling_params,
+            ):
+                started[i].set()
+            return out
+
+        tasks = [asyncio.create_task(gen(i)) for i in range(len(started))]
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in started)), timeout=60.0
+        )
+        await engine.pause_generation(mode="wait")
+
+        # Without resuming, every request must already be finished.
+        outputs = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10.0)
+        assert all(out.outputs[0].finish_reason == "length" for out in outputs)
+
+
+@pytest.mark.asyncio
 async def test_pause_keep_single_request():
     """Test that mode='keep' freezes a single request and resumes with timing gap."""
     with ExitStack() as after:

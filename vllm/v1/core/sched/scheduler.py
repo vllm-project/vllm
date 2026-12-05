@@ -1123,11 +1123,15 @@ class Scheduler(SchedulerInterface):
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
                 if not loads_only:
-                    # Requests holding KV blocks are always drained first, and are
-                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    # Requests holding KV blocks are always drained first. Under
+                    # PAUSED_NEW, preempted requests in self.waiting drain next.
                     request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
-                        request_queue = self._next_waiting_queue(take_async_kv)
+                    if not request_queue:
+                        request_queue = (
+                            self._next_waiting_queue(take_async_kv)
+                            if self._pause_state == PauseState.UNPAUSED
+                            else self.waiting
+                        )
                 elif (
                     take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
@@ -1145,6 +1149,15 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if (
+                    request_queue is self.waiting
+                    and self._pause_state == PauseState.PAUSED_NEW
+                    and request.status != RequestStatus.PREEMPTED
+                ):
+                    # Never started, so not in flight: held until resume.
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -3567,8 +3580,11 @@ class Scheduler(SchedulerInterface):
             return 0
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
-            # Requests holding KV blocks still drain; queued ones stay queued.
-            num_waiting = len(self.kv_holding_waiting)
+            # Block holders and preempted requests still drain; requests that
+            # never started stay queued.
+            num_waiting = len(self.kv_holding_waiting) + sum(
+                request.status == RequestStatus.PREEMPTED for request in self.waiting
+            )
         num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
 

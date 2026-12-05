@@ -4103,6 +4103,49 @@ def test_pause_new_ignores_streaming_session_waiting_for_input():
     assert scheduler.get_num_unfinished_requests() == 0
 
 
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_pause_new_drains_preempted_requests(policy: str):
+    """A PAUSED_NEW drain finishes running requests even when it preempts them
+    for KV space; a never-started request stays queued, even when it sorts
+    first."""
+    block_size = 16
+    scheduler = create_scheduler(
+        num_blocks=7, block_size=block_size, scheduling_policy=policy
+    )
+    running = create_requests(
+        num_requests=2, num_tokens=block_size, max_tokens=40, block_size=block_size
+    )
+    (queued,) = create_requests(
+        num_requests=1, num_tokens=block_size, req_ids=["queued"]
+    )
+    queued.priority = -1  # sorts first under the priority policy
+
+    def step() -> None:
+        output = scheduler.schedule()
+        assert "queued" not in output.num_scheduled_tokens
+        scheduler.update_from_output(
+            output, _runner_output(list(output.num_scheduled_tokens))
+        )
+
+    for request in running:
+        scheduler.add_request(request)
+    for _ in range(20):
+        step()
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    scheduler.add_request(queued)
+
+    num_steps = 0
+    while scheduler.get_num_unfinished_requests():
+        num_steps += 1
+        assert num_steps <= 100, "pause drain did not finish"
+        step()
+
+    assert sum(r.num_preemptions for r in running) > 0
+    assert all(r.status == RequestStatus.FINISHED_LENGTH_CAPPED for r in running)
+    assert list(scheduler.waiting) == [queued]
+    assert queued.status == RequestStatus.WAITING
+
+
 @pytest.mark.parametrize(
     ("load_modes", "expected_has_sync_loads"),
     [
