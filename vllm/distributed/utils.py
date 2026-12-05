@@ -218,7 +218,11 @@ def get_default_pp_partition(num_hidden_layers: int, pp_size: int) -> list[int]:
 
 
 def get_pp_indices(
-    num_hidden_layers: int, pp_rank: int, pp_size: int
+    num_hidden_layers: int,
+    pp_rank: int,
+    pp_size: int,
+    *,
+    min_last_stage_layers: int = 0,
 ) -> tuple[int, int]:
     """Try to evenly distribute layers across partitions.
 
@@ -226,6 +230,10 @@ def get_pp_indices(
     the remaining layers are evenly distributed across all but the last
     partition. The last partition is excluded because it often contains an
     additional norm layer and we are attempting to balance compute.
+
+    If the default last stage is too small for `min_last_stage_layers`,
+    reserve those layers and balance the rest across the earlier stages.
+    An explicit `VLLM_PP_LAYER_PARTITION` takes precedence.
 
     If `pp_size > 2` and the number of remaining layers is
     `0 < x <= pp_size - 2` then the remaining layers are evenly distributed
@@ -250,8 +258,16 @@ def get_pp_indices(
         if any(p < 0 for p in partitions):
             raise ValueError(f"Negative layer count in {partition_list_str=}.")
     else:
-        partitions = get_default_pp_partition(num_hidden_layers, pp_size)
-        if num_hidden_layers % pp_size:
+        layers_to_balance, stages_to_balance = num_hidden_layers, pp_size
+        reserve_last_stage = min_last_stage_layers > num_hidden_layers // pp_size
+        if reserve_last_stage:
+            layers_to_balance -= min_last_stage_layers
+            stages_to_balance -= 1
+
+        partitions = get_default_pp_partition(layers_to_balance, stages_to_balance)
+        if reserve_last_stage:
+            partitions.append(min_last_stage_layers)
+        if num_hidden_layers % pp_size or reserve_last_stage:
             logger.info(
                 "Hidden layers were unevenly partitioned: [%s]. "
                 "This can be manually overridden using the "

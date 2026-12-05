@@ -1961,10 +1961,6 @@ class ModelConfig:
     def get_layers_start_end_indices(
         self, parallel_config: ParallelConfig
     ) -> tuple[int, int]:
-        from vllm.distributed.utils import get_pp_indices
-
-        total_num_hidden_layers = self.get_total_num_hidden_layers()
-
         # the layout order is: DP x PP x PCP x TP
         pp_rank = (
             parallel_config.rank
@@ -1973,9 +1969,25 @@ class ModelConfig:
                 * parallel_config.prefill_context_parallel_size
             )
         ) % parallel_config.pipeline_parallel_size
-        pp_size = parallel_config.pipeline_parallel_size
-        start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
-        return start, end
+        return self.get_pp_layer_range(pp_rank, parallel_config.pipeline_parallel_size)
+
+    def get_pp_layer_range(self, pp_rank: int, pp_size: int) -> tuple[int, int]:
+        from vllm.distributed.utils import get_pp_indices
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+        min_last_stage_layers = 0
+        if (
+            pp_size > 1
+            and envs.VLLM_PP_LAYER_PARTITION is None
+            and (config_cls := MODELS_CONFIG_MAP.get(self.architecture))
+        ):
+            min_last_stage_layers = config_cls.get_min_last_pp_stage_layers(self)
+        return get_pp_indices(
+            self.get_total_num_hidden_layers(),
+            pp_rank,
+            pp_size,
+            min_last_stage_layers=min_last_stage_layers,
+        )
 
     def get_num_layers(self, parallel_config: ParallelConfig) -> int:
         start, end = self.get_layers_start_end_indices(parallel_config)

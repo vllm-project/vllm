@@ -111,6 +111,9 @@ def _minimal_vllm_config(cache_block_size=16):
     cfg.model_config.use_mla = False
     cfg.model_config.get_num_layers.return_value = 2
     cfg.model_config.get_total_num_hidden_layers.return_value = 2
+    cfg.model_config.get_pp_layer_range.side_effect = lambda rank, size: get_pp_indices(
+        cfg.model_config.get_total_num_hidden_layers(), rank, size
+    )
     cfg.model_config.get_total_num_kv_heads.return_value = 8
     cfg.model_config.max_model_len = 4096
     cfg.scheduler_config.max_num_batched_tokens = 8192

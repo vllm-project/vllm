@@ -777,6 +777,12 @@ Some models are supported only via the [Transformers modeling backend](#transfor
       [Gemma 4 assistant model MTP example](../features/speculative_decoding/mtp.md#gemma-4-assistant-models).
 
 !!! note
+    Gemma 4 automatically keeps layers that share a KV cache on the same pipeline
+    stage. If you set `VLLM_PP_LAYER_PARTITION`, keep each KV-sharing layer on the
+    same stage as its source layer. For Gemma 4 E2B, the default two-stage split is
+    `13,22`.
+
+!!! note
     For `Gemma4UnifiedForConditionalGeneration`:
     - This is the encoder-free Gemma 4 variant (e.g. `gemma-4-12B-it`). Unlike the tower-based `Gemma4ForConditionalGeneration`, it has **no SigLIP vision encoder** and **no audio encoder**. Raw pixel patches are projected directly into LM space via a Dense+LayerNorm pipeline with factorized positional embeddings, and raw audio waveform frames are projected directly through a multimodal embedder.
     - All modalities (image, video, audio) are supported.
