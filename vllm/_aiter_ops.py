@@ -45,6 +45,15 @@ _FP8_E4M3_DTYPES = {
 }
 KB = 1024
 MB = 1024 * KB
+# The largest M (token count) at which the act+MXFP4 fusion saves nothing. At M <= this
+# value, with a tuned preshuffled config for the shape, the `activation` branch of
+# _rocm_aiter_mxfp4_gemm_dynamic_quant_impl splits the activation back out, whichever
+# GEMM then runs. A rewritten asm GEMM always has that config: use_asm_gemm needs both
+# is_asm_fp4_gemm_tuned and is_triton_gemm_afp4wfp4_presh_ws_tuned (the use_asm_gemm
+# assignment in vllm/model_executor/kernels/linear/mxfp4/aiter.py).
+# So the compile ranges split here when the pass is registered
+# (act_mxfp4_pass_registered).
+MXFP4_PRESHUFFLE_MAX_M = 64
 
 
 def _is_fp8_e4m3_tensor(t: torch.Tensor | None) -> bool:
@@ -1007,6 +1016,28 @@ def _rocm_aiter_triton_mxfp8_gemm_fake(
     )
 
 
+def _act_and_mul(x: torch.Tensor, activation: str) -> torch.Tensor:
+    # One fused vLLM kernel per call instead of an eager activation and multiply.
+    # The kernel reads x as dense [tokens, 2d]; contiguous() is a no-op when it is.
+    x = x.contiguous()
+    d = x.shape[-1] // 2
+    out = x.new_empty((*x.shape[:-1], d))
+    # The _C ops are registered by the vllm._C import in vllm/platforms/rocm.py, which
+    # this module runs by resolving current_platform at the top.
+    # Same activation-to-kernel mapping as apply_moe_activation in
+    # vllm/model_executor/layers/fused_moe/activation.py. The direct calls skip its
+    # per-call shape checks, which this hot path does not need.
+    if activation == "silu":
+        torch.ops._C.silu_and_mul(out, x)
+    elif activation == "gelu":
+        torch.ops._C.gelu_and_mul(out, x)
+    elif activation == "gelu_tanh":
+        torch.ops._C.gelu_tanh_and_mul(out, x)
+    else:
+        raise ValueError(f"unsupported activation {activation!r}")
+    return out
+
+
 def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1014,13 +1045,27 @@ def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
     rocm_use_aiter_fp4_asm_gemm: bool = False,
     out_dtype: torch.dtype | None = torch.bfloat16,
     x_scales: torch.Tensor | None = None,
+    activation: str | None = None,
     hadamard_rotate: bool = False,
 ) -> torch.Tensor:
-    """With `hadamard_rotate`, the HIP quant of the ASM path rotates each
+    """MXFP4 GEMM with dynamic activation quantization.
+
+    With `activation` set, `x` holds the concatenated gate and up
+    projections and the op computes `act(gate) * up` first. On the ASM
+    path that product is quantized by one fused aiter kernel instead of an
+    activation kernel plus a separate quant kernel.
+
+    With `hadamard_rotate`, the HIP quant of the ASM path rotates each
     32-element block of `x` by the orthonormal Sylvester Hadamard matrix
-    (`block_hadamard_rotate`); `weight` must be rotated the same way."""
+    (`block_hadamard_rotate`); `weight` must be rotated the same way. It cannot
+    be combined with `activation`, whose fused quant does not rotate.
+    """
     assert not (hadamard_rotate and x_scales is not None), (
         "hadamard_rotate needs an unquantized x"
+    )
+    assert not (hadamard_rotate and activation is not None), (
+        "activation and hadamard_rotate are exclusive: the fused act-mul quant "
+        "does not rotate the input"
     )
     # Only AITER releases with the fused rotation take the argument.
     quant_kwargs = {"hadamard_rotate": True} if hadamard_rotate else {}
@@ -1033,12 +1078,26 @@ def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
     M = x.shape[0]
     N = weight.shape[0]
     K = weight.shape[1]
+    if activation is not None:
+        assert x_scales is None, "activation and x_scales are exclusive"
+        if rocm_use_aiter_fp4_asm_gemm and not (
+            M <= MXFP4_PRESHUFFLE_MAX_M
+            and rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
+        ):
+            import aiter
+            from aiter.ops.triton.fusions.activation import act_mul_and_mxfp4_quant
+
+            x_q, x_s = act_mul_and_mxfp4_quant(x, activation, shuffle=True)
+            x = x_q.view(aiter.dtypes.fp4x2)
+            x_scales = x_s.view(aiter.dtypes.fp8_e8m0)
+        else:
+            x = _act_and_mul(x, activation)
     if rocm_use_aiter_fp4_asm_gemm:
         from aiter import gemm_a4w4, per_1x32_f4_quant_hip
 
         # The preshuffle kernel's tuned configs split K in some M buckets.
         if (
-            M <= 64
+            M <= MXFP4_PRESHUFFLE_MAX_M
             and not envs.VLLM_BATCH_INVARIANT
             and rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
         ):
@@ -1111,6 +1170,7 @@ def _rocm_aiter_mxfp4_gemm_dynamic_quant_fake(
     rocm_use_aiter_fp4_asm_gemm: bool = False,
     out_dtype: torch.dtype | None = torch.bfloat16,
     x_scales: torch.Tensor | None = None,
+    activation: str | None = None,
     hadamard_rotate: bool = False,
 ) -> torch.Tensor:
     return torch.empty(
@@ -4031,7 +4091,8 @@ class rocm_aiter_ops:
             rocm_use_aiter_fp4_asm_gemm,
             out_dtype,
             x_scales,
-            hadamard_rotate,
+            # By keyword: the op takes `activation` before `hadamard_rotate`.
+            hadamard_rotate=hadamard_rotate,
         )
 
     @staticmethod
@@ -6401,6 +6462,27 @@ class rocm_aiter_ops:
             state_indices=state_indices,
             has_initial_state=has_initial_state,
         )
+
+
+def act_mxfp4_pass_registered(fuse_act_quant: bool) -> bool:
+    """Whether the act+MXFP4 activation-quant fusion pass is registered.
+
+    This is the one rule for it: the pass manager registers the pass when it holds, and
+    VllmConfig splits the compile ranges at MXFP4_PRESHUFFLE_MAX_M exactly when it holds.
+    It needs AITER enabled, the pass config's `fuse_act_quant`, the opt-in env flag
+    VLLM_ROCM_USE_AITER_FP4_ACT_QUANT_FUSION, and a gfx950, the only architecture with the
+    asm MXFP4 GEMM the pass rewrites. The default optimization level sets
+    `fuse_act_quant`, so the env flag is what keeps a default start unchanged.
+    """
+    if not (
+        rocm_aiter_ops.is_enabled()
+        and fuse_act_quant
+        and envs.VLLM_ROCM_USE_AITER_FP4_ACT_QUANT_FUSION
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
 
 
 rocm_aiter_ops.register_ops_once()
