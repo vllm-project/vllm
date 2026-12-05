@@ -20,7 +20,6 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.platforms.rocm import get_cdna_version
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -1244,6 +1243,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
             sinks,
             self.logits_soft_cap,
         )
+        from vllm.platforms.rocm import get_cdna_version
+
         # Prefill over the paged FP8 cache as one FP8 x FP8 unified_attention
         # call instead of CK on the new tokens plus, for extends, the per-chunk
         # gather/dequantize -> CK -> merge loop. Sliding-window layers keep the
