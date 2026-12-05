@@ -219,6 +219,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 self.mm_processor = mm_registry.create_processor(
                     config.model_config,
                     tokenizer=self.tokenizer,
+                    lora_config=config.lora_config,
                 )
 
             self._mm_processor_cache = processor_cache_from_config(config)

@@ -17,7 +17,7 @@ from .processing import (
 )
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ObservabilityConfig
+    from vllm.config import LoRAConfig, ModelConfig, ObservabilityConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 logger = init_logger(__name__)
@@ -128,11 +128,12 @@ class MultiModalRegistry:
         self,
         model_config: "ModelConfig",
         tokenizer: TokenizerLike | None = None,
+        lora_config: "LoRAConfig | None" = None,
     ) -> InputProcessingContext:
         if tokenizer is None:
             tokenizer = cached_tokenizer_from_config(model_config)
 
-        return InputProcessingContext(model_config, tokenizer)
+        return InputProcessingContext(model_config, tokenizer, lora_config)
 
     def _create_processing_info(
         self,
@@ -152,6 +153,7 @@ class MultiModalRegistry:
         model_config: "ModelConfig",
         *,
         tokenizer: TokenizerLike | None = None,
+        lora_config: "LoRAConfig | None" = None,
     ) -> BaseMultiModalProcessor[BaseProcessingInfo]:
         """Create a multi-modal processor for a specific model and tokenizer."""
         if not model_config.is_multimodal_model:
@@ -161,7 +163,7 @@ class MultiModalRegistry:
         model_cls = self._get_model_cls(model_config)
         factories = model_cls._processor_factory
 
-        ctx = self._create_processing_ctx(model_config, tokenizer)
+        ctx = self._create_processing_ctx(model_config, tokenizer, lora_config)
 
         return factories.build_processor(ctx)
 

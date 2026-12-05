@@ -10,7 +10,7 @@ import torch
 from PIL import Image as PILImage
 from transformers.models.gemma4 import Gemma4AudioFeatureExtractor
 
-from vllm.config import ModelConfig
+from vllm.config import LoRAConfig, ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     FusedMMInputNorm,
@@ -428,6 +428,46 @@ def test_get_prompt_updates_respects_nested_max_soft_tokens(model_id: str):
     assert replacement == expected
 
 
+@pytest.mark.parametrize(("modality", "rejected"), [("image", True), ("video", False)])
+def test_tower_lora_limits_image_max_soft_tokens_to_server(
+    modality: str, rejected: bool
+):
+    """Tower/connector LoRA pads images to the server's `max_soft_tokens`, so a
+    larger per-request value is rejected. Video frames use a fixed budget."""
+    ctx = build_model_context(
+        GEMMA4_MODEL_ID,
+        mm_processor_kwargs={"max_soft_tokens": 280},
+        limit_mm_per_prompt={modality: 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(
+        ctx.model_config, lora_config=LoRAConfig(enable_tower_connector_lora=True)
+    )
+    image = PILImage.new("RGB", (64, 64))
+    mm_data = {
+        "image": image,
+        "video": [
+            (
+                np.stack([np.asarray(image)] * 2),
+                {"fps": 2.0, "frames_indices": [0, 1]},
+            )
+        ],
+    }
+    placeholder = get_model_cls(ctx.model_config).get_placeholder_str(modality, 1)
+
+    def process():
+        return processor(
+            f"{placeholder}\nDescribe this.",
+            mm_items=processor.info.parse_mm_data({modality: mm_data[modality]}),
+            hf_processor_mm_kwargs={"max_soft_tokens": 1120},
+        )
+
+    if rejected:
+        with pytest.raises(ValueError, match="tower/connector LoRA"):
+            process()
+    else:
+        assert len(process()["mm_placeholders"][modality]) == 1
+
+
 @pytest.mark.parametrize(
     ("model_id", "modality"),
     [
@@ -748,7 +788,12 @@ def test_encoder_cudagraph_mixed_width_images_pack_by_padded_width():
 
 @pytest.mark.parametrize(
     "mm_processor_kwargs",
-    [{"max_soft_tokens": 560}, {"images_kwargs": {"max_soft_tokens": 560}}],
+    [
+        {"max_soft_tokens": 560},
+        {"images_kwargs": {"max_soft_tokens": 560}},
+        # The processor drops the flat key when a scoped one is set.
+        {"max_soft_tokens": 280, "images_kwargs": {"max_soft_tokens": 560}},
+    ],
 )
 def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
     model = _gemma4_for_encoder_cudagraph()

@@ -71,6 +71,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import BaseDummyInputsBuilder
 from vllm.multimodal.processing.context import (
+    _resolve_mm_processor_kwargs,
     estimate_video_pixel_element_size,
     get_video_frame_dimensions,
     validate_video_preprocessing_budget,
@@ -190,6 +191,15 @@ def _get_max_soft_tokens(
         return images_kwargs.get("max_soft_tokens"), False
 
     return None, False
+
+
+def _get_server_max_soft_tokens(
+    mm_processor_kwargs: Mapping[str, object] | None, default: int
+) -> int:
+    """Return the server's image max_soft_tokens, resolved like the processor."""
+    resolved = _resolve_mm_processor_kwargs(mm_processor_kwargs or {})
+    val, _ = _get_max_soft_tokens(resolved)
+    return val if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS else default
 
 
 def _get_do_resize(merged_kwargs: Mapping[str, object], default: bool) -> bool:
@@ -352,11 +362,10 @@ class Gemma4ProcessingInfo(BaseProcessingInfo):
         return self.get_hf_config().vision_config.default_output_length
 
     def get_max_image_soft_tokens(self) -> int:
-        merged_kwargs = self.ctx.get_merged_mm_kwargs({})
-        val, _ = _get_max_soft_tokens(merged_kwargs)
-        if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS:
-            return val
-        return self.get_default_image_soft_tokens()
+        mm_config = self.ctx.model_config.get_multimodal_config()
+        return _get_server_max_soft_tokens(
+            mm_config.mm_processor_kwargs, self.get_default_image_soft_tokens()
+        )
 
     def get_dummy_size_for_soft_tokens(
         self,
@@ -758,6 +767,19 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
             )
 
         if "images" in hf_data:
+            # Tower/connector LoRA pads every image to the server's patch count.
+            lora_config = self.info.ctx.lora_config
+            if (
+                isinstance(val, int)
+                and lora_config is not None
+                and lora_config.enable_tower_connector_lora
+                and val > (server_max := self.info.get_max_image_soft_tokens())
+            ):
+                raise ValueError(
+                    f"max_soft_tokens={val} exceeds the server's {server_max}, "
+                    "which is the limit when tower/connector LoRA is enabled."
+                )
+
             image_processor = self.info.get_hf_processor(**hf_kwargs).image_processor
             if not _get_do_resize(merged_kwargs, image_processor.do_resize):
                 images = mm_items.get_items("image", ImageProcessorItems)
@@ -1607,17 +1629,15 @@ class Gemma4ForConditionalGeneration(
     # ------------------------------------------------------------------ #
 
     def _get_max_soft_tokens(self) -> int:
-        max_soft_tokens = int(self.config.vision_config.default_output_length)
         mm_processor_kwargs = getattr(
             getattr(self, "multimodal_config", None),
             "mm_processor_kwargs",
             None,
         )
-        if isinstance(mm_processor_kwargs, Mapping):
-            value, _ = _get_max_soft_tokens(mm_processor_kwargs)
-            if isinstance(value, int) and value in _SUPPORTED_SOFT_TOKENS:
-                max_soft_tokens = value
-        return max_soft_tokens
+        return _get_server_max_soft_tokens(
+            mm_processor_kwargs if isinstance(mm_processor_kwargs, Mapping) else None,
+            int(self.config.vision_config.default_output_length),
+        )
 
     def _process_image_input(
         self,
