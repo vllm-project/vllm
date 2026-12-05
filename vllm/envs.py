@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_ROCM_USE_HD512_MFMA_DECODE: bool = False
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1351,6 +1352,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Acts as a parent switch to enable the rest of the other operations.
     "VLLM_ROCM_USE_AITER": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER", "False").lower() in ("true", "1")
+    ),
+    # Use the split-KV MFMA decode kernel for head_size 512 GQA 8Q/2KV,
+    # block-size-16 full-attention layers on gfx942 pure-decode batches
+    # (default: false).
+    "VLLM_ROCM_USE_HD512_MFMA_DECODE": lambda: (
+        os.getenv("VLLM_ROCM_USE_HD512_MFMA_DECODE", "False").lower() in ("true", "1")
     ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
