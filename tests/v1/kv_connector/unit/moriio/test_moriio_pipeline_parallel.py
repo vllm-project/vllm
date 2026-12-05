@@ -149,12 +149,13 @@ def _prefill_scheduler(pp_size: int, tp_size: int, host: str, notify_port: int):
         handshake_port=HANDSHAKE_PORT,
         side_notify_port=notify_port,
         vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
             parallel_config=SimpleNamespace(
                 data_parallel_size=1,
                 data_parallel_size_local=1,
                 tensor_parallel_size=tp_size,
                 pipeline_parallel_size=pp_size,
-            )
+            ),
         ),
     )
     scheduler.get_exchange_clipped_blocks = (

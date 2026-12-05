@@ -55,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     WriteTransferState,
     fill_remote_pod_from_config,
     fold_local_rank,
+    get_moriio_dp_size_local,
     get_moriio_mode,
     get_peer_zmq_from_request_id,
     get_port_offset,
@@ -796,15 +797,12 @@ class MoRIIOConnectorScheduler:
         # handles the external-DP sentinel (dp_local==0) so the arithmetic
         # can't ZeroDivisionError at init.
         _pc = self.vllm_config.parallel_config
-        self.dp_rank = fold_local_rank(
-            _pc.data_parallel_rank, _pc.data_parallel_size_local
-        )
+        _dp_size_local = get_moriio_dp_size_local(self.vllm_config)
+        self.dp_rank = fold_local_rank(_pc.data_parallel_rank, _dp_size_local)
         # Only first-pod ranks originate notify to avoid duplicates. Guarding
         # via pod_index keeps _is_kv_master True for the external-DP sentinel
         # (single pod) instead of being silently stuck False.
-        self._is_kv_master = (
-            pod_index(_pc.data_parallel_rank, _pc.data_parallel_size_local) == 0
-        )
+        self._is_kv_master = pod_index(_pc.data_parallel_rank, _dp_size_local) == 0
         # Global DP rank for pinned request ownership check.
         self._global_dp_rank = self.vllm_config.parallel_config.data_parallel_rank
         self.is_producer = self.kv_transfer_config.kv_role == "kv_producer"
@@ -1949,9 +1947,7 @@ class MoRIIOConnectorScheduler:
             remote_dp_rank=self._global_dp_rank,
             remote_dp_rank_override=True,
             remote_dp_size=self.vllm_config.parallel_config.data_parallel_size,
-            remote_dp_size_local=(
-                self.vllm_config.parallel_config.data_parallel_size_local
-            ),
+            remote_dp_size_local=get_moriio_dp_size_local(self.vllm_config),
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
             transfer_id=params["transfer_id"],
         )

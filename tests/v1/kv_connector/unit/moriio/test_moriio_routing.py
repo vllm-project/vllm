@@ -23,7 +23,7 @@ _request_finished = MoRIIOConnectorScheduler.request_finished
 _clip_blocks = MoRIIOConnectorScheduler.get_exchange_clipped_blocks
 
 
-def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int):
+def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int, extra_config=None):
     """Minimal prefill-side (producer) scheduler stand-in for request_finished."""
     s = SimpleNamespace(
         is_producer=True,
@@ -37,12 +37,15 @@ def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int):
         handshake_port=6300,
         side_notify_port=7300,
         vllm_config=SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config=extra_config or {}
+            ),
             parallel_config=SimpleNamespace(
                 data_parallel_size=dp_size,
                 data_parallel_size_local=dp_size_local,
                 tensor_parallel_size=1,
                 pipeline_parallel_size=1,
-            )
+            ),
         ),
     )
     s.get_exchange_clipped_blocks = _clip_blocks.__get__(s)
@@ -88,6 +91,22 @@ def test_request_finished_rank_tracks_the_actual_rank():
 
     assert params is not None
     assert params["remote_dp_rank"] == 4
+    assert params["remote_dp_size_local"] == 8
+
+
+def test_per_rank_engine_advertises_its_pod_dp_size_local():
+    # A --data-parallel-multi-port-external-lb child is an engine of one rank.
+    s = _producer(
+        global_dp_rank=11,
+        dp_size=16,
+        dp_size_local=1,
+        extra_config={"dp_size_local": 8},
+    )
+    req = _req("r4", {"do_remote_decode": True, "transfer_id": "t4"})
+
+    _, params = _request_finished(s, req, block_ids=[])
+
+    assert params["remote_dp_rank"] == 11
     assert params["remote_dp_size_local"] == 8
 
 
