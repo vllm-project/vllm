@@ -380,6 +380,24 @@ steps:
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
       -m "not distributed"
       -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (1 GPU)"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m "not distributed"
+        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
 
 - label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
   device: h100
@@ -422,7 +440,7 @@ steps:
   mirror:
     amd:
       automatic_shard: true
-      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP"
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
       dind: false
       device: mi355_2
       num_devices: 2
@@ -435,6 +453,7 @@ steps:
       commands:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m distributed
         -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
 
 - label: ":nvidia: (L4) [Nightly] V1 E2E"
