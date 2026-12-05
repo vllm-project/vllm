@@ -3,6 +3,7 @@
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
 import contextlib
+from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
@@ -154,6 +155,7 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        decode_resume_cpu_fraction: float = 1.0,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -262,6 +264,12 @@ class SimpleCPUOffloadScheduler:
         self._store_event_to_reqs: dict[int, list[str]] = {}
         self._in_flight_store_gpu_blocks: set[int] = set()
         self._pending_finished_stores: dict[str, TransferMeta] = {}
+        self._decode_resume_limit = int(
+            decode_resume_cpu_fraction * self.num_cpu_blocks
+        )
+        self._pending_decode_resume: set[int] = set()
+        self._decode_resume_lru: OrderedDict[int, None] = OrderedDict()
+        self._deprioritized_decode_resume: set[int] = set()
         self._abandoned_reqs_to_load: dict[str, LoadRequestState] = {}
 
         # Event counters
@@ -427,6 +435,7 @@ class SimpleCPUOffloadScheduler:
                 blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
             ]
             self.cpu_block_pool.touch(pin_blocks)
+            self._forget_decode_resume(pin_blocks)
             self._pending_cpu_hits[request.request_id] = (
                 cpu_hit_blocks,
                 hit_length,
@@ -765,7 +774,7 @@ class SimpleCPUOffloadScheduler:
                         "the CPU block pool is full; this boundary will not be retried."
                     )
                     continue
-                cpu_block = cpu_block_pool.get_new_blocks(1)[0]
+                cpu_block = self._allocate_eager_store_blocks(1)[0]
                 merged_gpu_block_ids.append(gpu_block_id)
                 merged_cpu_block_ids.append(cpu_block.block_id)
                 if merged_block_meta is not None:
@@ -819,7 +828,7 @@ class SimpleCPUOffloadScheduler:
             # Batch allocate the CPU destinations.
             n_to_alloc = len(gpu_block_ids)
             if n_to_alloc > 0:
-                cpu_blocks_alloc = cpu_block_pool.get_new_blocks(n_to_alloc)
+                cpu_blocks_alloc = self._allocate_eager_store_blocks(n_to_alloc)
                 cpu_block_ids = [blk.block_id for blk in cpu_blocks_alloc]
             else:
                 cpu_block_ids = []
@@ -1129,6 +1138,35 @@ class SimpleCPUOffloadScheduler:
                 ):
                     self._requeue_cpu_prefix(state.request)
                     self._cleanup_store_request(req_id)
+            self._apply_decode_resume_budget(transfer.cpu_block_ids)
+
+    def _allocate_eager_store_blocks(self, count: int) -> list["KVCacheBlock"]:
+        blocks = self.cpu_block_pool.get_new_blocks(count)
+        # Reused slots may be populated by unrelated stores.
+        self._forget_decode_resume(blocks)
+        return blocks
+
+    def _forget_decode_resume(self, blocks: Iterable["KVCacheBlock"]) -> None:
+        if self._decode_resume_lru or self._deprioritized_decode_resume:
+            for block in blocks:
+                self._decode_resume_lru.pop(block.block_id, None)
+                self._deprioritized_decode_resume.discard(block.block_id)
+
+    def _apply_decode_resume_budget(self, cpu_ids: list[int]) -> None:
+        if not self._pending_decode_resume:
+            return
+        for block_id in cpu_ids:
+            if block_id not in self._pending_decode_resume:
+                continue
+            self._pending_decode_resume.remove(block_id)
+            if not self.cpu_block_pool.cached_block_hashes_by_block.get(block_id):
+                self._decode_resume_lru[block_id] = None
+        demoted = []
+        while len(self._decode_resume_lru) > self._decode_resume_limit:
+            block_id, _ = self._decode_resume_lru.popitem(last=False)
+            demoted.append(self.cpu_block_pool.blocks[block_id])
+            self._deprioritized_decode_resume.add(block_id)
+        self.cpu_block_pool.deprioritize_blocks(demoted)
 
     def _process_store_completion(
         self,
@@ -1308,6 +1346,7 @@ class SimpleCPUOffloadScheduler:
         if state is None or gpu_pool is None:
             return
         gpu_ids, _, block_meta = self._select_eager_blocks_to_store(state, block_ids)
+        decode_checkpoints: set[int] = set()
         # A fine-grained hit needs the prompt tail of every group that keys
         # one. There can be several: e.g. under DCP a replicated draft group
         # sits next to the sharded target group, each with its own block size.
@@ -1327,14 +1366,92 @@ class SimpleCPUOffloadScheduler:
                     # no capture is needed here; emit the event without a
                     # payload, as the size-mismatch fallback above already does.
                     block_meta.append({})
+        for gpu_block_id in self._find_cached_on_free_sources(block_ids):
+            if gpu_block_id in gpu_ids:
+                continue
+            if len(gpu_ids) >= self.cpu_block_pool.get_num_free_blocks():
+                break
+            gpu_ids.append(gpu_block_id)
+            if (
+                self._decode_resume_limit < self.num_cpu_blocks
+                and self._is_decode_resume_checkpoint(
+                    request, gpu_pool.blocks[gpu_block_id]
+                )
+            ):
+                decode_checkpoints.add(gpu_block_id)
+            if block_meta is not None:
+                block_meta.append({})
         if not gpu_ids:
             return
-        cpu_blocks = self.cpu_block_pool.get_new_blocks(len(gpu_ids))
+        cpu_blocks = self._allocate_eager_store_blocks(len(gpu_ids))
+        if decode_checkpoints:
+            self._pending_decode_resume.update(
+                block.block_id
+                for gpu_id, block in zip(gpu_ids, cpu_blocks)
+                if gpu_id in decode_checkpoints
+            )
         self._pending_finished_stores[request.request_id] = TransferMeta(
             gpu_ids, [b.block_id for b in cpu_blocks], block_meta
         )
         self._in_flight_store_gpu_blocks.update(gpu_ids)
         gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+
+    def _is_decode_resume_checkpoint(
+        self, request: "Request", block: "KVCacheBlock"
+    ) -> bool:
+        assert self._gpu_block_pool is not None and block.block_hash is not None
+        group_idx = get_group_id(block.block_hash)
+        group = self.cpu_kv_cache_config.kv_cache_groups[group_idx]
+        manager = self.cpu_coordinator.single_type_managers[group_idx]
+        tokens = block.block_hash_num_tokens
+        return (
+            is_mamba_group(group)
+            and manager.retention_interval is not None
+            and tokens is not None
+            and tokens > request.num_prompt_tokens
+            and tokens % self.block_size == 0
+            and not self._gpu_block_pool.cached_block_hashes_by_block.get(
+                block.block_id
+            )
+        )
+
+    def _find_cached_on_free_sources(
+        self, block_ids: tuple[list[int], ...]
+    ) -> list[int]:
+        """Find held blocks with published keys missing from the CPU cache.
+
+        Finished tails are immutable; later partial hits use CoW. A missing
+        alias needs a fresh copy even if the primary key is already on CPU.
+        """
+        assert self._gpu_block_pool is not None
+        sources: list[int] = []
+        for group_idx in self.prefix_cacheable_group_ids:
+            if self.cpu_kv_cache_config.kv_cache_groups[group_idx].host_resident:
+                continue
+            for gpu_block_id in block_ids[group_idx]:
+                gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
+                if (
+                    gpu_block.is_null
+                    or gpu_block.block_hash is None
+                    or gpu_block_id in self._in_flight_store_gpu_blocks
+                ):
+                    continue
+                keys = (
+                    gpu_block.block_hash,
+                    *self._gpu_block_pool.cached_block_hashes_by_block.get(
+                        gpu_block_id, ()
+                    ),
+                )
+                if any(
+                    get_group_id(key) == group_idx
+                    and self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+                        key
+                    )
+                    is None
+                    for key in keys
+                ):
+                    sources.append(gpu_block_id)
+        return sources
 
     def _find_partial_tail_source(
         self,
@@ -1468,12 +1585,22 @@ class SimpleCPUOffloadScheduler:
         the hit tail first, as the GPU KV cache manager frees blocks, so the
         eviction takes the end of a prefix before its start.
         """
+        gpu_hit = max_length is not None
         if max_length is None:
             max_length = len(request.block_hashes) * self.hash_block_size
         hit, _, _ = self.cpu_coordinator.find_longest_cache_hit(
             request.block_hashes, max_length
         )
         blocks = [blk for grp in hit for blk in grp if not blk.is_null]
+        if gpu_hit:
+            self._forget_decode_resume(blocks)
+        elif self._deprioritized_decode_resume:
+            # A finish requeue can run after the checkpoint's store completed.
+            blocks = [
+                block
+                for block in blocks
+                if block.block_id not in self._deprioritized_decode_resume
+            ]
         self.cpu_block_pool.touch(blocks)
         self.cpu_block_pool.free_blocks(reversed(blocks))
 
@@ -1514,6 +1641,9 @@ class SimpleCPUOffloadScheduler:
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
         self._pending_local_hits.clear()
+        self._pending_decode_resume.clear()
+        self._decode_resume_lru.clear()
+        self._deprioritized_decode_resume.clear()
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
         for transfer in self._pending_finished_stores.values():

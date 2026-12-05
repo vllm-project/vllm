@@ -624,6 +624,26 @@ selects disk slots and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
 
+## Finish-time checkpoints with `SimpleCPUOffloadConnector`
+
+In eager mode (`lazy_offload: false`), a normal request finish also stores
+retained checkpoint blocks and published partial-prefix keys that the ordinary
+eager scan missed. This includes Mamba/GDN states, keyed sliding-window blocks,
+and partial attention blocks. A continuation can reuse these checkpoints from
+CPU after GPU prefix-cache eviction, subject to available CPU cache capacity.
+
+This does not change the cache managers' checkpoint boundaries or add new
+decode checkpoint stores for aborted or failed requests. Lazy mode discovers
+cached blocks near GPU eviction and does not use this finish-time flush.
+
+For eager offload, set `decode_resume_cpu_fraction` in
+`kv_connector_extra_config` to give unused sparse Mamba decode checkpoints
+lower retention priority. For example, `0.05` keeps the newest unhit copies in
+normal LRU up to 5% of the pool's slots, rounded down. Older copies remain
+readable and are reused after unused slots and before ordinary cached blocks.
+A selected CPU hit or an admitted GPU-prefix hit that refreshes the CPU copy
+restores its normal priority. The default, `1.0`, disables this policy.
+
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 
 For chunked-local attention, CPU cache reuse requires the GPU-local prefix to

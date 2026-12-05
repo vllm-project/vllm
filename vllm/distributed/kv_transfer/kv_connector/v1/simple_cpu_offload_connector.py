@@ -117,6 +117,16 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        if lazy_offload and "decode_resume_cpu_fraction" in extra_config:
+            raise ValueError("decode_resume_cpu_fraction applies only to eager offload")
+        try:
+            decode_resume_cpu_fraction = float(
+                extra_config.get("decode_resume_cpu_fraction", 1.0)
+            )
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("decode_resume_cpu_fraction must be in [0, 1]") from error
+        if not 0.0 <= decode_resume_cpu_fraction <= 1.0:
+            raise ValueError("decode_resume_cpu_fraction must be in [0, 1]")
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -206,6 +216,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
+                decode_resume_cpu_fraction=decode_resume_cpu_fraction,
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(

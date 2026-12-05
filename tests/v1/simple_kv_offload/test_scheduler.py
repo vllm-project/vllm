@@ -61,7 +61,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -3001,7 +3001,10 @@ def _make_two_group_scheduler(
 
 
 def _make_dcp_hybrid_engine(
-    *, draft_sliding_window: bool, max_num_batched_tokens: int = 64
+    *,
+    draft_sliding_window: bool,
+    max_num_batched_tokens: int = 64,
+    decode_resume_cpu_fraction: float | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Real scheduler with SimpleCPU offload over a hybrid layout under DCP.
 
@@ -3017,6 +3020,10 @@ def _make_dcp_hybrid_engine(
     config.cache_config.prefix_match_unit = hash_block_size
     assert config.kv_transfer_config is not None
     config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": num_blocks}
+    if decode_resume_cpu_fraction is not None:
+        config.kv_transfer_config.kv_connector_extra_config[
+            "decode_resume_cpu_fraction"
+        ] = decode_resume_cpu_fraction
     attention_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
@@ -3077,7 +3084,9 @@ def _make_dcp_hybrid_engine(
     )
 
 
-def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -> int:
+def _run_engine_request(
+    engine: Scheduler | AsyncScheduler, prompt: list[int], max_tokens: int = 1
+) -> int:
     """Run a request to completion; return the prefix-cache hit it started with.
 
     Stores and loads complete one step after they are issued.
@@ -3088,7 +3097,7 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
     request = Request(
         f"req-engine-{len(prompt)}",
         prompt,
-        SamplingParams(max_tokens=1),
+        SamplingParams(max_tokens=max_tokens),
         None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
     )
@@ -3116,6 +3125,110 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
         loaded = {request.request_id} if meta.load_event >= 0 else set()
     assert hit_tokens is not None
     return hit_tokens
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("max_tokens, boundary", [(45, 96), (77, 128)])
+def test_finished_mamba_decode_checkpoint_reaches_cpu(max_tokens, boundary):
+    """A replay reloads the retained decode state after GPU cache eviction."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    assert _run_engine_request(engine, prompt, max_tokens=max_tokens) == 0
+    replay = prompt + [99] * max_tokens + list(range(1000, 1010))
+    request = Request(
+        "decode-replay",
+        replay,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    assert engine.kv_cache_manager.get_computed_blocks(request)[1] == boundary
+    assert engine.reset_prefix_cache(reset_connector=False)
+    assert _run_engine_request(engine, replay) == boundary
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "fraction, reuse_oldest", [(None, False), (0.05, False), (0.05, True)]
+)
+def test_eager_decode_budget_evicts_unused_checkpoint_before_normal_lru(
+    fraction, reuse_oldest
+):
+    """The fourth unused checkpoint exceeds the 5% budget of a 64-slot pool."""
+    engine = _make_dcp_hybrid_engine(
+        draft_sliding_window=False, decode_resume_cpu_fraction=fraction
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+    pool = sched.cpu_block_pool
+    hasher = get_request_block_hasher(BLOCK_SIZE // 4, sha256)
+    boundary = 96
+    checkpoints = []
+    for turn in range(4):
+        prompt = list(range(256 * turn, 256 * turn + 52))
+        assert _run_engine_request(engine, prompt, max_tokens=45) == 0
+        replay = Request(
+            f"replay-{turn}",
+            prompt + [99] * 45 + list(range(1000, 1010)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=hasher,
+        )
+        checkpoints.append(replay.block_hashes[boundary // (BLOCK_SIZE // 4) - 1])
+        if turn == 0 and reuse_oldest:
+            assert sched.get_num_new_matched_tokens(replay, 0) == (boundary, True)
+            sched.request_finished(replay, [])
+
+    # Unused slots are reused before any cached checkpoint is dropped.
+    unused = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+    assert unused > 0
+    pool.get_new_blocks(unused)
+    assert all(pool.get_cached_block(key, [0]) for key in checkpoints)
+
+    pool.get_new_blocks(1)
+    assert (pool.get_cached_block(checkpoints[0], [0]) is None) == (
+        fraction == 0.05 and not reuse_oldest
+    )
+    assert all(pool.get_cached_block(key, [0]) for key in checkpoints[1:])
+
+
+@pytest.mark.cpu_test
+def test_abort_during_cpu_load_does_not_publish_decode_checkpoint():
+    """An aborted load keeps its destination unkeyed until receiving finishes."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    _run_engine_request(engine, prompt, max_tokens=77)
+    assert engine.reset_prefix_cache(reset_connector=False)
+    request = Request(
+        "aborted-decode-replay",
+        prompt,
+        SamplingParams(max_tokens=78),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    request.append_output_token_ids([99] * 77)
+    request.status = RequestStatus.PREEMPTED
+    request.num_preemptions = 1
+    engine.add_request(request)
+    output = engine.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
+    pool = engine.kv_cache_manager.block_pool
+    engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert pool.get_cached_block(boundary_hash, [0]) is None
+    assert any(block.ref_cnt > 0 for block in pool.blocks if not block.is_null)
+    engine.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[],
+            sampled_token_ids=[],
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={request.request_id}
+            ),
+        ),
+    )
+    assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
@@ -3460,6 +3573,59 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert attention_blocks[0].block_id in stored
     assert len(stored) == len(set(stored))
     assert len(finish_meta.store_cpu_blocks) == len(stored)
+
+
+@pytest.mark.cpu_test
+def test_finished_store_recopies_block_for_missing_partial_alias() -> None:
+    """A new alias needs a data copy even when the primary key is on CPU."""
+    fix = _make_hybrid_attention_mamba_scheduler(
+        attention_block_size=64,
+        block_size=16,
+        scheduler_block_size=64,
+        hash_block_size=4,
+        dcp_world_size=1,
+    )
+    sched, pool = fix.scheduler, fix.gpu_block_pool
+    hasher = get_request_block_hasher(4, sha256)
+    first = Request(
+        "first",
+        list(range(65)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=hasher,
+    )
+    first.num_computed_tokens = 64
+    block = pool.get_new_blocks(1)[0]
+    pool.cache_full_blocks(first, [block], 0, 1, 64, 0)
+    blocks = KVCacheBlocks(([block], []))
+    sched.update_state_after_alloc(first, blocks, 0)
+    sched.request_finished_all_groups(first, blocks.get_block_ids())
+    old = sched.build_connector_meta(make_scheduler_output({}))
+    simulate_store_completion(sched, old.store_event)
+
+    second = Request(
+        "second",
+        list(range(28)),
+        SamplingParams(max_tokens=38),
+        None,
+        block_hasher=hasher,
+    )
+    second.append_output_token_ids(list(range(28, 65)))
+    second.num_computed_tokens = 64
+    alias = pool.cache_partial_block(second, block, 48, 0, 64)
+    assert alias is not None
+    assert block.block_hash != alias
+    assert sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is None
+    sched.update_state_after_alloc(second, blocks, 0)
+    sched.request_finished_all_groups(second, blocks.get_block_ids())
+    copied = sched.build_connector_meta(make_scheduler_output({}))
+    assert copied.store_gpu_blocks == [block.block_id]
+    assert copied.store_cpu_blocks != old.store_cpu_blocks
+    assert sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is None
+    simulate_store_completion(sched, copied.store_event)
+    assert (
+        sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is not None
+    )
 
 
 def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
