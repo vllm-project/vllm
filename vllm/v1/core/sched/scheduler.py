@@ -76,6 +76,8 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.kv_hints.actions import SetPriority
+from vllm.v1.kv_hints.dispatch import KvHintDispatcher, UnsupportedExecutor
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
@@ -411,6 +413,19 @@ class Scheduler(SchedulerInterface):
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager, MambaManager)
         )
+        self.kv_hint_dispatcher = KvHintDispatcher()
+        # Placeholder until a G1 priority executor exists; hints run through
+        # their hooks and report unsupported.
+        self.kv_hint_dispatcher.register(
+            "vllm.set_priority",
+            "1.0",
+            SetPriority,
+            UnsupportedExecutor(
+                frozenset({"GPU"}), reason="No G1 priority executor is configured"
+            ),
+        )
+        # TODO: Let KV connectors offer executors for vllm.* actions (for
+        # example Mooncake Store or CPU offload) and register them here.
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -3327,6 +3342,10 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if request.kv_hints is not None:
+                # Runs only vllm.* actions and leaves the envelope unchanged.
+                # Backend actions (kv.*, cpu.*) reach their tiers via the connector.
+                self.kv_hint_dispatcher.dispatch(request)
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:
@@ -3445,6 +3464,12 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+
+        self.kv_hint_dispatcher.finish(
+            request,
+            successful=request.status
+            in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED),
+        )
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

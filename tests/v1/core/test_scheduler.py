@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -88,6 +89,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_hints.dispatch import KvHintResult
+from vllm.v1.kv_hints.fields import ApplyAt, Location
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
@@ -772,6 +776,74 @@ def test_finish_request():
         assert request.request_id not in scheduler.requests
         assert len(scheduler.waiting) == 9 - i
         scheduler.aux_output_connector.request_finished.assert_called_with(request)
+
+
+class _NamedHint(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    apply_at: ApplyAt
+    name: str
+
+
+class _RecordingExecutor:
+    locations: frozenset[Location] = frozenset({"GPU"})
+
+    def __init__(self) -> None:
+        self.applied: list[str] = []
+
+    def apply(self, hints, request) -> list[KvHintResult]:
+        self.applied += [hint.name for hint in hints]
+        return [KvHintResult("applied")] * len(hints)
+
+
+@pytest.mark.parametrize(
+    ("final_status", "runs"),
+    [
+        (RequestStatus.FINISHED_LENGTH_CAPPED, True),
+        (RequestStatus.FINISHED_STOPPED, True),
+        (RequestStatus.FINISHED_ABORTED, False),
+    ],
+)
+def test_kv_hint_hooks_follow_apply_at(final_status, runs):
+    """An admission hint runs in add_request. A completion hint runs only on a
+    stop or length-capped finish, and every finish releases it."""
+    scheduler = create_scheduler(enable_prefix_caching=True, num_blocks=5)
+    executor = _RecordingExecutor()
+    scheduler.kv_hint_dispatcher.register("vllm.test_hint", "1.0", _NamedHint, executor)
+    length_capped = final_status == RequestStatus.FINISHED_LENGTH_CAPPED
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        max_tokens=1 if length_capped else 4,
+        stop_token_ids=[0] if final_status == RequestStatus.FINISHED_STOPPED else None,
+    )
+    request.kv_hints = KvHintsEnvelope(
+        protocol_version="0.1",
+        message_id="router/message",
+        actions=[
+            KvHintAction(
+                f"at-{apply_at}",
+                "vllm.test_hint",
+                "1.0",
+                {"apply_at": apply_at, "name": apply_at},
+            )
+            for apply_at in ("admission", "completion")
+        ],
+    )
+    scheduler.add_request(request)
+
+    assert executor.applied == ["admission"]
+
+    scheduled = scheduler.schedule()
+    if final_status == RequestStatus.FINISHED_ABORTED:
+        scheduler.finish_requests(request.request_id, final_status)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+
+    assert request.status == final_status
+    assert executor.applied == (["admission", "completion"] if runs else ["admission"])
+    # The finish released the completion hint, so it cannot run again.
+    assert scheduler.kv_hint_dispatcher.finish(request, successful=True) == []
 
 
 def test_get_num_unfinished_requests():
