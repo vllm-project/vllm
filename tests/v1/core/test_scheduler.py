@@ -843,6 +843,76 @@ def test_kv_hint_hooks_follow_apply_at(final_status, runs):
     assert scheduler.kv_hint_dispatcher.finish(request, successful=True) == []
 
 
+def _invalidate(blocks: dict, apply_at: ApplyAt = "completion") -> KvHintsEnvelope:
+    return KvHintsEnvelope(
+        protocol_version="0.1",
+        message_id="router/message",
+        actions=[
+            KvHintAction(
+                "invalidate",
+                "vllm.invalidate",
+                "1.0",
+                {"apply_at": apply_at, "blocks": blocks, "location": "GPU"},
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("final_status", "cache_hit_blocks"),
+    [
+        (RequestStatus.FINISHED_LENGTH_CAPPED, 1),
+        (RequestStatus.FINISHED_STOPPED, 1),
+        (RequestStatus.FINISHED_ABORTED, 3),
+    ],
+)
+def test_invalidate_ends_cache_hits_at_the_range_start(final_status, cache_hit_blocks):
+    """A completed request drops its blocks from token 16 on, so the next request
+    with the same tokens hits only the first block. An abort drops the hint."""
+    block_size = 16
+    scheduler = create_scheduler(enable_prefix_caching=True, block_size=block_size)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=3 * block_size,
+        max_tokens=1 if final_status == RequestStatus.FINISHED_LENGTH_CAPPED else 4,
+        stop_token_ids=[0] if final_status == RequestStatus.FINISHED_STOPPED else None,
+    )
+    request.kv_hints = _invalidate({"type": "token_range", "start": block_size})
+    scheduler.add_request(request)
+
+    scheduled = scheduler.schedule()
+    if final_status == RequestStatus.FINISHED_ABORTED:
+        scheduler.finish_requests(request.request_id, final_status)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+    assert request.status == final_status
+
+    # The same prompt and one more token, so a hit can cover the full prompt.
+    assert request.prompt_token_ids is not None
+    probe = Request(
+        request_id="next",
+        prompt_token_ids=[*request.prompt_token_ids, 1],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert cached_tokens == cache_hit_blocks * block_size
+
+
+def test_invalidate_by_block_hashes_is_unsupported():
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    (request,) = create_requests(num_requests=1)
+    request.kv_hints = _invalidate(
+        {"type": "block_hashes", "block_hashes": [7]}, apply_at="admission"
+    )
+
+    ((_, result),) = scheduler.kv_hint_dispatcher.dispatch(request)
+    assert result.status == "unsupported"
+
+
 def test_get_num_unfinished_requests():
     scheduler = create_scheduler()
     requests = create_requests(num_requests=10)

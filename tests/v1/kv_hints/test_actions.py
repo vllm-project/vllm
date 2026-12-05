@@ -4,7 +4,7 @@
 import msgspec
 import pytest
 
-from vllm.v1.kv_hints.actions import ClearPriority, SetPriority
+from vllm.v1.kv_hints.actions import ClearPriority, Invalidate, SetPriority
 from vllm.v1.kv_hints.fields import BlockHashes, OutputTokens, TokenRange
 
 pytestmark = pytest.mark.cpu_test
@@ -13,6 +13,7 @@ pytestmark = pytest.mark.cpu_test
 _ACTION_FIELDS: dict[type, dict] = {
     SetPriority: {"priority": 50, "ttl_unit": "sec", "ttl_value": 60},
     ClearPriority: {},
+    Invalidate: {},
 }
 
 
@@ -30,7 +31,7 @@ def _decode(payload: dict, action: type = SetPriority):
     return msgspec.convert(payload, type=action, strict=True)
 
 
-@pytest.mark.parametrize("action", [SetPriority, ClearPriority])
+@pytest.mark.parametrize("action", [SetPriority, ClearPriority, Invalidate])
 @pytest.mark.parametrize(
     ("apply_at", "blocks", "expected"),
     [
@@ -57,7 +58,7 @@ def test_each_blocks_type_decodes_at_its_allowed_hooks(
     assert decoded.blocks == expected
 
 
-@pytest.mark.parametrize("action", [SetPriority, ClearPriority])
+@pytest.mark.parametrize("action", [SetPriority, ClearPriority, Invalidate])
 @pytest.mark.parametrize(
     "blocks", [{"type": "token_range", "start": 0}, {"type": "output_tokens"}]
 )
