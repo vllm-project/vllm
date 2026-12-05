@@ -34,6 +34,8 @@ from vllm.config.utils import Range
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention import attention as attention_module
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _encode_layer_name
@@ -276,6 +278,32 @@ class QKRoPEStaticQKVCacheTestModel(QKRoPEKVCacheTestModel):
         return [torch.ops.vllm.fused_rope_and_unified_kv_cache_update.default]
 
 
+class QKRoPEQuantFP8KVCacheTestModel(QKRoPEStaticQKVCacheTestModel):
+    """Quantizes Q through QuantFP8 like Attention.query_quant, so the graph
+    carries whichever static per-tensor quant op the platform dispatches to."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.query_quant = QuantFP8(static=True, group_shape=GroupShape.PER_TENSOR)
+
+    def forward(
+        self, qkv: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Create copy so inplace ops do not modify the original tensors
+        qkv = qkv.clone()
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k = self.rotary_emb(positions, q, k)
+
+        q_fp8, _ = self.query_quant(q, self.q_scale)
+        q = q_fp8.view(-1, self.num_heads, self.head_size)
+        k = k.view(-1, self.num_kv_heads, self.head_size)
+        v = v.view(-1, self.num_kv_heads, self.head_size)
+        kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
+            k, v, _encode_layer_name(self.layer_name)
+        )
+        return q, k, v, kv_cache_dummy_dep
+
+
 @pytest.mark.parametrize(
     "attn_backend",
     [
@@ -455,6 +483,7 @@ def test_rope_kvcache_fusion(
 @pytest.mark.parametrize("is_neox", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("use_quant_fp8", [False, True])
 @pytest.mark.skipif(
     not is_aiter_found_and_supported(),
     reason="Only test on ROCm with AITER installed and supported",
@@ -474,6 +503,7 @@ def test_rope_static_qquant_kvcache_fusion(
     is_neox: bool,
     dtype: torch.dtype,
     kv_cache_dtype: CacheDType,
+    use_quant_fp8: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
     torch.set_default_device("cuda")
@@ -483,6 +513,8 @@ def test_rope_static_qquant_kvcache_fusion(
     custom_ops: list[str] = []
     if enable_rope_custom_op:
         custom_ops.append("+rotary_embedding")
+    if use_quant_fp8:
+        custom_ops.append("+quant_fp8")
 
     vllm_config = VllmConfig(
         model_config=ModelConfig(dtype=dtype),
@@ -514,7 +546,12 @@ def test_rope_static_qquant_kvcache_fusion(
         )
         rocm_aiter_ops.refresh_env_variables()
 
-        model = QKRoPEStaticQKVCacheTestModel(
+        model_cls = (
+            QKRoPEQuantFP8KVCacheTestModel
+            if use_quant_fp8
+            else QKRoPEStaticQKVCacheTestModel
+        )
+        model = model_cls(
             vllm_config=vllm_config,
             attn_backend=attn_backend,
             num_heads=num_heads,
@@ -572,12 +609,14 @@ def test_rope_static_qquant_kvcache_fusion(
         assert fusion_pass.matched_count == 1
         backend.check_before_ops(model.ops_in_model_before())
         backend.check_after_ops(model.ops_in_model_after())
-        static_quant_pre = backend.op_count(
-            torch.ops._C.static_scaled_fp8_quant.default, before=True
+        # QuantFP8 sends the contiguous Q from the functional RoPE op to AITER.
+        q_quant_op = (
+            rocm_aiter_ops.get_per_tensor_quant_op()
+            if use_quant_fp8
+            else torch.ops._C.static_scaled_fp8_quant.default
         )
-        static_quant_post = backend.op_count(
-            torch.ops._C.static_scaled_fp8_quant.default
-        )
+        static_quant_pre = backend.op_count(q_quant_op, before=True)
+        static_quant_post = backend.op_count(q_quant_op)
         assert static_quant_pre > 0
         # The replacement still emits static quant, so count is expected to
         # remain non-zero after fusion.
