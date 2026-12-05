@@ -1071,6 +1071,7 @@ def test_sync_kv_load_failure_recovery_inflight_stale():
     # In-flight state must be marked stale and placeholders reset.
     assert request.drop_stale_output is True
     assert request.num_output_placeholders == 0
+    assert request.num_output_placeholder_steps == 0
 
     # Process remaining in-flight step; its output executed over invalid KV
     # and must be dropped.
@@ -1082,3 +1083,5 @@ def test_sync_kv_load_failure_recovery_inflight_stale():
     # without underflowing num_output_placeholders.
     engine.run()
     assert request.is_finished()
+    assert request.num_output_placeholders == 0
+    assert request.num_output_placeholder_steps == 0
