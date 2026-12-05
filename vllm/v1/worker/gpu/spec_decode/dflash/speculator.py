@@ -26,7 +26,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
-from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    load_dflash_model,
+    resolve_dflash_kv_cache_dtype,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
@@ -129,12 +132,19 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
-        # The draft's attention differs from the target's in causality.
+        # The draft's attention differs from the target's in causality and
+        # (when the target uses NVFP4) KV cache dtype.
         config = super().attn_vllm_config
         config.attention_config = replace(
             config.attention_config,
             use_non_causal=self.requires_non_causal,
         )
+        draft_cache_dtype = resolve_dflash_kv_cache_dtype(self.vllm_config)
+        if draft_cache_dtype is not None and draft_cache_dtype != getattr(
+            config.cache_config, "cache_dtype", None
+        ):
+            config.cache_config = copy.copy(config.cache_config)
+            config.cache_config.cache_dtype = draft_cache_dtype
         return config
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
