@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import CLIPVisionConfig
 
+from vllm.model_executor.custom_op import op_registry
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
@@ -274,6 +275,7 @@ class TestAbsPosEmbedCache:
     def test_cold_cache_capture_does_not_populate_cache(self, monkeypatch):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_cache is not None
         expected = ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
 
         monkeypatch.setattr(
@@ -289,6 +291,7 @@ class TestAbsPosEmbedCache:
     def test_torch_compile_bypasses_cache(self):
         sam = _make_small_sam()
         assert sam.pos_embed is not None
+        assert sam._abs_pos_cache is not None
 
         compiled = torch.compile(sam.get_abs_pos, backend="eager")
         with torch.inference_mode():
@@ -296,3 +299,79 @@ class TestAbsPosEmbedCache:
 
         assert len(sam._abs_pos_cache._entries) == 0
         assert torch.equal(out, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6))
+
+    def test_sam_use_abs_pos_false_skips_cache_allocation(self):
+        sam = ImageEncoderViT(
+            img_size=64,
+            patch_size=8,
+            embed_dim=16,
+            depth=1,
+            num_heads=2,
+            out_chans=8,
+            use_abs_pos=False,
+        ).eval()
+        assert sam.pos_embed is None
+        assert sam._abs_pos_cache is None
+
+    def test_cache_refresh_inside_inference_mode(self):
+        sam = _make_small_sam()
+        assert sam.pos_embed is not None
+
+        with torch.inference_mode():
+            before = sam.get_abs_pos(sam.pos_embed, 6)
+            cached_ptr = before.data_ptr()
+
+            new_weight = torch.randn_like(sam.pos_embed) + 4.0
+            default_weight_loader(sam.pos_embed, new_weight)
+            finalize_model_weights(sam)
+            after = sam.get_abs_pos(sam.pos_embed, 6)
+
+        assert after.data_ptr() == cached_ptr
+        assert torch.equal(
+            after, ImageEncoderViT._interpolate_abs_pos(sam.pos_embed, 6)
+        )
+
+    def test_cache_reclaims_offset_on_dtype_and_shape_invalidation(self):
+        cache = InterpolatedPosEmbedCache(max_bytes=4096)
+        weight = torch.randn(1, 17, 16, dtype=torch.float32)
+
+        with torch.inference_mode():
+            _ = cache(weight, 3, interpolate_cls_abs_pos)
+        assert cache._offset > 0
+        assert len(cache._entries) == 1
+
+        # Casting weight dtype leaves the uint8 buffer untouched; refresh must
+        # drop stale dtype entries and reclaim the buffer offset.
+        weight_bf16 = weight.to(torch.bfloat16)
+        cache.refresh(weight_bf16, interpolate_cls_abs_pos)
+        assert len(cache._entries) == 0
+        assert cache._offset == 0
+
+        # Shape mismatch on the sole entry should also reclaim the offset before
+        # allocating the replacement slot.
+        with torch.inference_mode():
+            first = cache(weight_bf16, 3, interpolate_cls_abs_pos)
+        first_offset = cache._offset
+        wider_weight = torch.randn(1, 17, 32, dtype=torch.bfloat16)
+        with torch.inference_mode():
+            second = cache(wider_weight, 3, interpolate_cls_abs_pos)
+        assert second.shape == (1, 10, 32)
+        assert second.data_ptr() == first.data_ptr()
+        assert cache._offset == second.nbytes
+        assert cache._offset > first_offset
+
+    def test_custom_op_registration_and_dispatch(self):
+        assert op_registry["interpolated_pos_embed_cache"] is InterpolatedPosEmbedCache
+        cache = InterpolatedPosEmbedCache(max_bytes=4096, enforce_enable=True)
+        if current_platform.is_cuda():
+            assert cache._forward_method == cache.forward_cuda
+        elif current_platform.is_rocm():
+            assert cache._forward_method == cache.forward_hip
+        else:
+            assert cache._forward_method == cache.forward_native
+
+        weight = torch.randn(1, 17, 16, dtype=torch.float32)
+        with torch.inference_mode():
+            out_native = cache.forward_native(weight, 3, interpolate_cls_abs_pos)
+            out_cuda = cache.forward_cuda(weight, 3, interpolate_cls_abs_pos)
+        assert torch.equal(out_native, out_cuda)

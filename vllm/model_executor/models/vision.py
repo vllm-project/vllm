@@ -17,7 +17,9 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.kernels.triton.bicubic_pos_embed import triton_interpolate_abs_pos
 from vllm.logger import init_logger
+from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -633,7 +635,8 @@ def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tenso
     return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)
 
 
-class InterpolatedPosEmbedCache(torch.nn.Module):
+@CustomOp.register("interpolated_pos_embed_cache")
+class InterpolatedPosEmbedCache(CustomOp):
     """Pre-allocated per-module cache for interpolated positional embeddings.
 
     Allocates a fixed non-persistent byte buffer at module initialization so
@@ -645,9 +648,13 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
 
     _buffer: torch.Tensor
 
-    def __init__(self, max_bytes: int = _MAX_POS_EMBED_CACHE_BYTES) -> None:
-        super().__init__()
-        self._max_bytes = max_bytes
+    def __init__(
+        self,
+        max_bytes: int = _MAX_POS_EMBED_CACHE_BYTES,
+        *,
+        enforce_enable: bool = False,
+    ) -> None:
+        super().__init__(enforce_enable=enforce_enable)
         self._offset = 0
         self._buffer_ptr = 0
         self.register_buffer(
@@ -655,9 +662,9 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
             torch.empty(max_bytes, dtype=torch.uint8),
             persistent=False,
         )
-        # (tgt_size, dtype, device) -> (cached_tensor, weight_data_ptr, weight_version)
+        # (tgt_size, dtype) -> (cached_tensor, weight_data_ptr, weight_version)
         self._entries: dict[
-            tuple[int, torch.dtype, torch.device],
+            tuple[int, torch.dtype],
             tuple[torch.Tensor, int, int],
         ] = {}
 
@@ -673,10 +680,7 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
     def _alloc_slot(
         self, buf: torch.Tensor, tensor: torch.Tensor
     ) -> torch.Tensor | None:
-        aligned_offset = (
-            (self._offset + _POS_EMBED_CACHE_ALIGN_BYTES - 1)
-            // _POS_EMBED_CACHE_ALIGN_BYTES
-        ) * _POS_EMBED_CACHE_ALIGN_BYTES
+        aligned_offset = round_up(self._offset, _POS_EMBED_CACHE_ALIGN_BYTES)
         nbytes = tensor.nbytes
         if aligned_offset + nbytes > buf.numel():
             return None
@@ -689,22 +693,38 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
         self._offset = aligned_offset + nbytes
         return slot
 
-    def get_or_compute(
+    @staticmethod
+    def _compute(
+        weight: torch.Tensor,
+        tgt_size: int,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+        *,
+        use_triton: bool,
+    ) -> torch.Tensor:
+        if use_triton:
+            out = triton_interpolate_abs_pos(weight, tgt_size)
+            if out is not None:
+                return out
+        return compute_fn(weight, tgt_size)
+
+    def _get_or_compute(
         self,
         weight: torch.Tensor,
         tgt_size: int,
         compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+        *,
+        use_triton: bool,
     ) -> torch.Tensor:
         if torch.compiler.is_compiling() or (
             torch.is_grad_enabled() and weight.requires_grad
         ):
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
         buf = self._sync_buffer()
         if buf.device != weight.device:
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
-        key = (tgt_size, weight.dtype, weight.device)
+        key = (tgt_size, weight.dtype)
         ptr = weight.data_ptr()
         version = weight._version
         entry = self._entries.get(key)
@@ -714,19 +734,26 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
                 return cached
 
         if current_platform.is_current_stream_capturing():
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
         # Materialize slot views outside `inference_mode` so `refresh` can
         # update them in place after weight reloads, keeping graph addresses valid.
         with torch.inference_mode(False), torch.no_grad():
-            new_pos_embed = compute_fn(weight, tgt_size).contiguous()
+            new_pos_embed = self._compute(
+                weight, tgt_size, compute_fn, use_triton=use_triton
+            ).contiguous()
             if entry is not None:
                 cached = entry[0]
-                if cached.shape == new_pos_embed.shape:
+                if (
+                    cached.shape == new_pos_embed.shape
+                    and cached.dtype == new_pos_embed.dtype
+                ):
                     cached.copy_(new_pos_embed)
                     self._entries[key] = (cached, ptr, version)
                     return cached
                 del self._entries[key]
+                if not self._entries:
+                    self._offset = 0
 
             slot = self._alloc_slot(buf, new_pos_embed)
             if slot is not None:
@@ -743,6 +770,22 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
             )
         return new_pos_embed
 
+    def forward_native(
+        self,
+        weight: torch.Tensor,
+        tgt_size: int,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+    ) -> torch.Tensor:
+        return self._get_or_compute(weight, tgt_size, compute_fn, use_triton=False)
+
+    def forward_cuda(
+        self,
+        weight: torch.Tensor,
+        tgt_size: int,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+    ) -> torch.Tensor:
+        return self._get_or_compute(weight, tgt_size, compute_fn, use_triton=True)
+
     def refresh(
         self,
         weight: torch.Tensor,
@@ -756,17 +799,25 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
             self._entries.clear()
             self._offset = 0
             return
+        use_triton = self._forward_method in (self.forward_cuda, self.forward_hip)
         ptr = weight.data_ptr()
         version = weight._version
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             for key, (cached, _, _) in list(self._entries.items()):
-                tgt_size, dtype, device = key
-                if dtype != weight.dtype or device != weight.device:
+                tgt_size, dtype = key
+                if dtype != weight.dtype:
                     del self._entries[key]
                     continue
-                new_pos_embed = compute_fn(weight, tgt_size).contiguous()
-                if cached.shape == new_pos_embed.shape:
+                new_pos_embed = self._compute(
+                    weight, tgt_size, compute_fn, use_triton=use_triton
+                ).contiguous()
+                if (
+                    cached.shape == new_pos_embed.shape
+                    and cached.dtype == new_pos_embed.dtype
+                ):
                     cached.copy_(new_pos_embed)
                     self._entries[key] = (cached, ptr, version)
                 else:
                     del self._entries[key]
+        if not self._entries:
+            self._offset = 0
