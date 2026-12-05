@@ -7,7 +7,7 @@ with the target (backbone) model.  All assistant decoder layers are
 KV-shared: they only have Q projections (no K/V projections or norms),
 and read K/V from the target model's cache at runtime.
 
-Checkpoint layout (``gemma4_assistant``)::
+Checkpoint layout (`gemma4_assistant`)::
 
     model.embed_tokens.*          -- token embeddings
     model.layers.{i}.*            -- decoder layers (Q-only attention + MLP)
@@ -25,13 +25,14 @@ import torch
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.hierarchical_lm_head import HierarchicalLMHead
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -44,8 +45,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.gemma4 import gemma4_layer_config
+from vllm.v1.worker.gpu.spec_decode.gemma4.config import Gemma4MTPSpeculatorConfig
 
 from .gemma4 import Gemma4MLP, _get_text_config
 from .utils import (
@@ -59,100 +61,9 @@ from .utils import (
 logger = init_logger(__name__)
 
 
-class Gemma4MTPMaskedEmbedder(nn.Module):
-    """Sparse logit computation via centroid-based vocabulary masking.
-
-    Instead of computing logits against the full vocabulary, projects
-    hidden states to centroid scores, selects top-K centroids, and
-    computes logits only for the ~top_k * (vocab_size / num_centroids)
-    tokens belonging to those centroids.
-    """
-
-    token_ordering: torch.Tensor
-
-    def __init__(
-        self,
-        hidden_size: int,
-        vocab_size: int,
-        num_centroids: int,
-        centroid_intermediate_top_k: int,
-    ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.vocab_size = vocab_size
-        self.num_centroids = num_centroids
-        self.centroid_intermediate_top_k = centroid_intermediate_top_k
-        self.vocab_size_per_centroid = vocab_size // num_centroids
-        self.num_selected = centroid_intermediate_top_k * self.vocab_size_per_centroid
-
-        self.centroids = nn.Linear(hidden_size, num_centroids, bias=False)
-        self.register_buffer(
-            "token_ordering",
-            torch.empty(vocab_size, dtype=torch.long),
-        )
-
-    def _select_and_score(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Centroid selection + sparse dot product.
-
-        Returns:
-            logits: (num_tokens, num_selected) sparse logits.
-            indices: (num_tokens, num_selected) corresponding vocab indices.
-        """
-        num_tokens = hidden_states.shape[0]
-        _, top_k_indices = torch.topk(
-            self.centroids(hidden_states),
-            k=self.centroid_intermediate_top_k,
-            dim=-1,
-        )
-        clusters = self.token_ordering.view(
-            self.num_centroids,
-            self.vocab_size_per_centroid,
-        )
-        selected = clusters[top_k_indices]
-        embeddings = lm_head_weight[selected.reshape(-1)].view(
-            num_tokens,
-            self.num_selected,
-            self.hidden_size,
-        )
-        logits = torch.einsum("td,tsd->ts", hidden_states, embeddings)
-        return logits, selected.view(num_tokens, -1)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-    ) -> torch.Tensor:
-        """Full-vocab logits with non-selected positions masked to -inf."""
-        logits, indices = self._select_and_score(hidden_states, lm_head_weight)
-        output = torch.full(
-            (hidden_states.shape[0], self.vocab_size),
-            fill_value=torch.finfo(hidden_states.dtype).min,
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        return output.scatter_(-1, indices, logits)
-
-    def get_top_tokens(
-        self,
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-    ) -> torch.Tensor:
-        """Sparse argmax — returns vocab token IDs without full-vocab tensor."""
-        logits, indices = self._select_and_score(hidden_states, lm_head_weight)
-        return indices.gather(-1, logits.argmax(-1, keepdim=True)).squeeze(-1)
-
-
 class Gemma4MTPAttention(nn.Module):
-    """Q-only attention for Gemma4 MTP layers.
-
-    K/V come from the target model's KV cache via
-    ``kv_sharing_target_layer_name`` (set by the proposer after
-    model construction).
-    """
+    """Q-only attention for Gemma4 MTP layers, reading K/V from the target
+    layer `kv_sharing_target_layer_name`."""
 
     def __init__(
         self,
@@ -165,6 +76,7 @@ class Gemma4MTPAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
+        kv_sharing_target_layer_name: str | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -217,8 +129,6 @@ class Gemma4MTPAttention(nn.Module):
             is_neox_style=True,
         )
 
-        # kv_sharing_target_layer_name is set after model construction
-        # by Gemma4Proposer._setup_gemma4_kv_sharing().
         self.is_kv_shared_layer = True
         self.attn = Attention(
             self.num_heads,
@@ -229,6 +139,7 @@ class Gemma4MTPAttention(nn.Module):
             quant_config=quant_config,
             logits_soft_cap=attn_logits_soft_cap,
             per_layer_sliding_window=sliding_window,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             prefix=f"{prefix}.attn",
         )
 
@@ -246,16 +157,8 @@ class Gemma4MTPAttention(nn.Module):
 
         q, _ = self.rotary_emb(positions, q, None)
 
-        # Attention reads K/V from the target's cache via KV sharing;
-        # these dummy tensors are never consumed but required by the API.
-        num_tokens = q.shape[0]
-        kv_dummy = torch.empty(
-            num_tokens,
-            self.num_kv_heads * self.head_dim,
-            dtype=q.dtype,
-            device=q.device,
-        )
-        attn_output = self.attn(q, kv_dummy, kv_dummy)
+        # Attention reads K/V from the target's cache via KV sharing.
+        attn_output = self.attn(q, None, None)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -266,13 +169,14 @@ class Gemma4MTPDecoderLayer(nn.Module):
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
+        kv_sharing_target_layer_name: str | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
 
         layer_idx = extract_layer_index(prefix)
-        layer_config = gemma4_layer_config(config, layer_idx)
+        layer_config = config.per_layer_config[layer_idx]
         head_dim = layer_config.head_dim
         num_kv_heads = layer_config.num_key_value_heads
 
@@ -286,6 +190,7 @@ class Gemma4MTPDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             prefix=f"{prefix}.self_attn",
         )
 
@@ -328,10 +233,9 @@ class Gemma4MTPDecoderLayer(nn.Module):
         )
 
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = hidden_states + residual
-        residual = hidden_states
-
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states, residual = self.pre_feedforward_layernorm(
+            hidden_states, residual
+        )
         hidden_states = self.mlp(hidden_states)
 
         hidden_states = self.post_feedforward_layernorm(hidden_states)
@@ -339,6 +243,28 @@ class Gemma4MTPDecoderLayer(nn.Module):
 
         hidden_states = hidden_states * self.layer_scalar
         return hidden_states, None
+
+
+def _kv_sharing_target_layer_names(vllm_config: VllmConfig, config) -> list[str]:
+    """The target layer each MTP layer reads K/V from: the last target layer of
+    the same attention type that owns a KV cache. Runs before the MTP layers
+    register, so the registered attention layers are the target's."""
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    target_config = speculative_config.target_model_config.hf_text_config
+    num_layers = target_config.num_hidden_layers
+    num_kv_owners = num_layers - getattr(target_config, "num_kv_shared_layers", 0)
+    owner_layer_types = target_config.layer_types[:num_kv_owners]
+    target_layers = get_layers_from_vllm_config(vllm_config, Attention)
+    names = []
+    for layer_type in config.layer_types[: config.num_hidden_layers]:
+        if layer_type not in owner_layer_types:
+            raise ValueError(f"Gemma4 MTP: the target has no {layer_type} layer.")
+        idx = num_kv_owners - 1 - owner_layer_types[::-1].index(layer_type)
+        suffix = f".layers.{idx}.self_attn.attn"
+        (name,) = (name for name in target_layers if name.endswith(suffix))
+        names.append(name)
+    return names
 
 
 class Gemma4MultiTokenPredictor(nn.Module):
@@ -385,11 +311,13 @@ class Gemma4MultiTokenPredictor(nn.Module):
             prefix=f"{prefix}.post_projection",
         )
 
+        target_layer_names = _kv_sharing_target_layer_names(vllm_config, text_config)
         self.layers = nn.ModuleList(
             Gemma4MTPDecoderLayer(
                 text_config,
                 cache_config=vllm_config.cache_config,
                 quant_config=quant_config,
+                kv_sharing_target_layer_name=target_layer_names[idx],
                 prefix=f"{prefix}.layers.{idx}",
             )
             for idx in range(self.num_mtp_layers)
@@ -454,6 +382,9 @@ class Gemma4MTP(nn.Module):
     hidden-state feedback buffer.
     """
 
+    # The speculator this is a draft model of (see SpeculativeDraftModel).
+    speculator_config_class = Gemma4MTPSpeculatorConfig
+
     has_own_lm_head = True
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -500,16 +431,14 @@ class Gemma4MTP(nn.Module):
             soft_cap=getattr(text_config, "final_logit_softcapping", None),
         )
 
-        self.masked_embedding: Gemma4MTPMaskedEmbedder | None
-        if getattr(config, "use_ordered_embeddings", False):
-            num_centroids = getattr(config, "num_centroids", 2048)
-            top_k = getattr(config, "centroid_intermediate_top_k", 32)
-            self.masked_embedding = Gemma4MTPMaskedEmbedder(
-                hidden_size=text_config.hidden_size,
-                vocab_size=text_config.vocab_size,
-                num_centroids=num_centroids,
-                centroid_intermediate_top_k=top_k,
-            )
+        self.masked_embedding = HierarchicalLMHead.from_config(
+            config,
+            hidden_size=text_config.hidden_size,
+            vocab_size=text_config.vocab_size,
+        )
+        if self.masked_embedding is not None:
+            num_centroids = self.masked_embedding.num_centroids
+            top_k = self.masked_embedding.centroid_intermediate_top_k
             logger.info(
                 "Gemma4 MTP: centroids masking enabled "
                 "(num_centroids=%d, top_k=%d, active_tokens=%d/%d).",
@@ -518,13 +447,11 @@ class Gemma4MTP(nn.Module):
                 top_k * (text_config.vocab_size // num_centroids),
                 text_config.vocab_size,
             )
-        else:
-            self.masked_embedding = None
 
         draft_cfg = speculative_config.draft_model_config
         gen_cfg = draft_cfg.try_get_generation_config()
         self._suppress_token_ids = gen_cfg.get("suppress_tokens") if gen_cfg else None
-        # Materialized on-device in load_weights: compute_logits runs under CUDA
+        # Materialized on-device after loading: compute_logits runs under CUDA
         # graph capture in the V2 speculator, where indexing with a Python list
         # would issue an unpinned H2D copy (illegal during capture).
         self._suppress_idx: torch.Tensor | None = None
@@ -554,6 +481,9 @@ class Gemma4MTP(nn.Module):
     def _get_full_lm_head_weight(self) -> torch.Tensor:
         if self._stable_full_lm_head_weight is not None:
             return self._stable_full_lm_head_weight
+        return self._gather_full_lm_head_weight()
+
+    def _gather_full_lm_head_weight(self) -> torch.Tensor:
         assert self.masked_embedding is not None
         lm_head_weight = self.lm_head.weight
         tp_size = get_tensor_model_parallel_world_size()
@@ -565,7 +495,6 @@ class Gemma4MTP(nn.Module):
         lm_head_weight = lm_head_weight[: self.masked_embedding.vocab_size]
         if tp_size > 1:
             lm_head_weight = lm_head_weight.contiguous()
-            self._stable_full_lm_head_weight = lm_head_weight
         return lm_head_weight
 
     def compute_logits(
@@ -596,13 +525,23 @@ class Gemma4MTP(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        self._stable_full_lm_head_weight = None
         loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        if self._suppress_token_ids:
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    def process_weights_after_loading(self) -> None:
+        # Built here, outside inference mode, and refilled in place on reload.
+        if (
+            self.masked_embedding is not None
+            and get_tensor_model_parallel_world_size() > 1
+        ):
+            refill_derived(
+                self,
+                "_stable_full_lm_head_weight",
+                self._gather_full_lm_head_weight(),
+            )
+        if self._suppress_token_ids and self._suppress_idx is None:
             self._suppress_idx = torch.tensor(
                 self._suppress_token_ids,
                 dtype=torch.long,
                 device=next(self.parameters()).device,
             )
-        return loaded
