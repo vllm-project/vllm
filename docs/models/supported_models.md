@@ -798,6 +798,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
 
 !!! note
+    `MiniMaxM3SparseForConditionalGeneration` accepts `--mm-processor-kwargs '{"smart": true}'` (optionally with `min_pixels` / `max_pixels`) to use the checkpoint-compatible Qwen-VL area-based resize instead of the default aligned-size resize (e.g., for RL rollouts requiring exact visual token parity with the Hugging Face checkpoint processor).
+
+!!! note
     To use `allenai/MolmoWeb-4B` or `allenai/MolmoWeb-8B`, serve the checkpoint
     with the Molmo2 architecture and disable multimodal-prefix attention:
     `--hf-overrides '{"architectures": ["Molmo2ForConditionalGeneration"], "is_mm_prefix_lm": false}'`.
