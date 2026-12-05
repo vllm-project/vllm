@@ -128,6 +128,31 @@ def test_pooling_rejects_request_tokenizer_options(server: RemoteOpenAIServer):
     assert response.json()["error"]["param"] == "chat_template_kwargs"
 
 
+def test_pooling_preprocessing_times_out_for_text_input() -> None:
+    args = [
+        "--runner",
+        "pooling",
+        "--dtype",
+        DTYPE,
+        "--enforce-eager",
+        "--max-model-len",
+        "512",
+        *ROCM_DETERMINISM_ARGS,
+    ]
+    with RemoteOpenAIServer(
+        MODEL_NAME, args, env_dict={"VLLM_POOLING_PREPROCESSING_TIMEOUT_S": "1e-9"}
+    ) as deadline_server:
+        for endpoint in ("pooling", "v1/embeddings"):
+            response = requests.post(
+                deadline_server.url_for(endpoint),
+                json={"model": MODEL_NAME, "input": "Hello"},
+                timeout=10,
+            )
+            assert response.status_code == 500, response.text
+            error = response.json()["error"]
+            assert "Pooling preprocessing timed out" in error["message"]
+
+
 @pytest.fixture(scope="module")
 def server():
     args = [

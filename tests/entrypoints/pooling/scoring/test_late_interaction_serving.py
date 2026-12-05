@@ -2,19 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from contextlib import asynccontextmanager
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from transformers import BertConfig, BertTokenizerFast
 
+from vllm.config import DeviceConfig, ModelConfig, PoolerConfig, VllmConfig
+from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.scoring import serving as scoring_serving
+from vllm.entrypoints.pooling.scoring.protocol import (
+    ScoreQueriesDocumentsRequest,
+    ScoreResponse,
+)
 from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.types import PoolingEngineInput, PoolingServeContext
 from vllm.exceptions import GenerationError
 from vllm.inputs import tokens_input
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.pooling_params import LateInteractionParams, PoolingParams
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 from vllm.utils.async_utils import merge_async_iterators
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 
@@ -53,6 +68,153 @@ def _query_key(context: PoolingServeContext) -> str:
     query_key = late_interaction_params.query_key
     assert query_key is not None
     return query_key
+
+
+@asynccontextmanager
+async def _blocking_scoring_serving(tmp_path, *, flash: bool):
+    loop = asyncio.get_running_loop()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = Event()
+
+    class BlockingTokenizer(BertTokenizerFast):
+        def __call__(self, text, *args, **kwargs):
+            if text != "document":
+                return super().__call__(text, *args, **kwargs)
+            loop.call_soon_threadsafe(started.set)
+            try:
+                assert release.wait(timeout=15), "tokenization worker was not released"
+                return super().__call__(text, *args, **kwargs)
+            finally:
+                loop.call_soon_threadsafe(finished.set)
+
+    BertConfig(architectures=["BertModel"]).save_pretrained(tmp_path)
+    model_path = str(tmp_path)
+    model_config = ModelConfig(
+        model=model_path,
+        runner="pooling",
+        dtype="float32",
+        max_model_len=32,
+        pooler_config=PoolerConfig(task="token_embed"),
+        renderer_num_workers=1,
+    )
+    config = VllmConfig(
+        model_config=model_config, device_config=DeviceConfig(device="cpu")
+    )
+    tokenizer = get_cached_tokenizer(BlockingTokenizer(vocab={"[UNK]": 0}))
+    renderer = HfRenderer(config, tokenizer)
+    try:
+        engine = Mock(
+            spec=EngineClient,
+            model_config=model_config,
+            vllm_config=config,
+            renderer=renderer,
+            input_processor=InputProcessor(config, renderer),
+        )
+        serving = ServingScores(
+            engine,
+            OpenAIServingModels(engine, [BaseModelPath("model", model_path)]),
+            supported_tasks=("token_embed",),
+            enable_flash_late_interaction=flash,
+            request_logger=None,
+            chat_template_config=ChatTemplateConfig(),
+        )
+        yield serving, engine, started, finished
+    finally:
+        release.set()
+        try:
+            if started.is_set():
+                await asyncio.wait_for(finished.wait(), timeout=5)
+        finally:
+            renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flash", [False, True], ids=["standard", "flash"])
+async def test_scoring_deadline_expires_during_preprocessing(
+    flash: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+    async with _blocking_scoring_serving(tmp_path, flash=flash) as (
+        serving,
+        engine,
+        started,
+        finished,
+    ):
+        assert serving.enable_flash_late_interaction is flash
+        request = ScoreQueriesDocumentsRequest(
+            model="model", queries="query", documents="document"
+        )
+        handler = asyncio.create_task(serving(request))
+        try:
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+            except TimeoutError:
+                if handler.done():
+                    handler.result()
+                raise
+            assert not handler.done()
+            with pytest.raises(
+                GenerationError, match="Pooling preprocessing timed out"
+            ):
+                await asyncio.wait_for(handler, timeout=5)
+            assert not finished.is_set()
+            engine.encode.assert_not_called()
+        finally:
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+    inference_started, inference_complete = asyncio.Event(), asyncio.Event()
+
+    async def encode(*, request_id, **_):
+        inference_started.set()
+        await inference_complete.wait()
+        yield PoolingRequestOutput(
+            request_id=request_id,
+            outputs=PoolingOutput(torch.ones((1, 1))),
+            prompt_token_ids=[0],
+            num_cached_tokens=0,
+            finished=True,
+        )
+
+    async with _blocking_scoring_serving(tmp_path, flash=False) as (
+        serving,
+        engine,
+        started,
+        finished,
+    ):
+        engine.encode.side_effect = encode
+        regular = ScoreQueriesDocumentsRequest(
+            model="model", queries="query", documents="regular"
+        )
+        blocked = ScoreQueriesDocumentsRequest(
+            model="model", queries="query", documents="document"
+        )
+        regular_task = asyncio.create_task(serving(regular))
+        tasks = [regular_task]
+        try:
+            await asyncio.wait_for(inference_started.wait(), timeout=5)
+            blocked_task = asyncio.create_task(serving(blocked))
+            tasks.append(blocked_task)
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(
+                GenerationError, match="Pooling preprocessing timed out"
+            ):
+                await asyncio.wait_for(blocked_task, timeout=5)
+            inference_complete.set()
+            response = await asyncio.wait_for(regular_task, timeout=5)
+            assert response.status_code == 200
+            assert ScoreResponse.model_validate_json(response.body).data[0].score == 1
+            assert not finished.is_set()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

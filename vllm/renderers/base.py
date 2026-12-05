@@ -488,6 +488,15 @@ class BaseRenderer(ABC, Generic[_T]):
         self._join_mm_warmup()
         self._resources.close()
 
+    @cached_property
+    def pooling_postprocessing_executor(self) -> Executor:
+        # Preprocessing can keep using its workers after the caller times out.
+        pool_workers = self.model_config.renderer_num_workers
+        assert pool_workers is not None
+        executor = ThreadPoolExecutor(max_workers=pool_workers)
+        self._resources.callback(executor.shutdown, wait=False)
+        return executor
+
     def get_bos_token_id(self) -> int | None:
         if self.tokenizer is None:
             logger.warning_once(
