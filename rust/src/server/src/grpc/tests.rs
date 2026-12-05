@@ -47,7 +47,7 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
@@ -83,6 +83,8 @@ use crate::render::RenderState;
 use crate::state::AppState;
 use crate::tls;
 use crate::tls_tests::{TestCerts, server_tls};
+
+mod remote_llm;
 
 // ========================================================================================
 // Helpers (mirrors the patterns in routes/tests.rs)
@@ -143,6 +145,8 @@ fn request_output(
     EngineCoreOutput {
         request_id: request_id.to_string(),
         new_token_ids,
+        stop_reason: (finish_reason == Some(EngineCoreFinishReason::Repetition))
+            .then(|| StopReason::Text("repetition_detected".into())),
         finish_reason,
         ..Default::default()
     }
@@ -168,6 +172,17 @@ fn default_stream_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason
         (vec![b'i' as u32], None),
         (vec![b'!' as u32], Some(EngineCoreFinishReason::Stop)),
     ]
+}
+
+/// Chat template kwargs a render response forwards to generation, which are
+/// always sent as JSON text.
+fn gate_chat_template_kwargs(gate: pb::EngineReasoningGate) -> serde_json::Value {
+    match gate.chat_template_kwargs_encoding {
+        Some(pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+            json,
+        )) => serde_json::from_str(&json).unwrap(),
+        other => panic!("expected chat_template_kwargs_json, got {other:?}"),
+    }
 }
 
 fn ec_proto_struct(mm_hashes: &[&str]) -> prost_types::Struct {
@@ -876,6 +891,47 @@ fn render_duration_count() -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn unary_generate_validates_repetition_detection_and_returns_repetition() {
+    let (mut client, server_task, engine_task) = grpc_test_server(
+        b"engine-grpc-repetition",
+        vec![(vec![65, 65, 65], Some(EngineCoreFinishReason::Repetition))],
+    )
+    .await;
+    let request = |min_count| pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        decoding: Some(pb::DecodingParameters {
+            repetition_detection: Some(pb::RepetitionDetectionParams {
+                max_pattern_size: 1,
+                min_count,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let status = client.generate(request(1)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert!(status.message().contains("min_count"));
+
+    let reply = client.generate(request(3)).await.unwrap().into_inner();
+    let finish = reply.outputs.unwrap().finish_info.unwrap();
+    assert_eq!(
+        finish.finish_reason(),
+        pb::finish_info::FinishReason::Repetition
+    );
+    assert_eq!(
+        finish.stop_reason,
+        Some(pb::finish_info::StopReason::StopString(
+            "repetition_detected".into()
+        ))
+    );
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
     for streaming in [false, true] {
         for prefix in [vec![], vec![b'h' as u32]] {
@@ -1139,8 +1195,16 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
                 })
                 .collect(),
             kv: Some(pb::KvCacheParameters {
-                kv_transfer_params: Some(decode_kv_proto_struct()),
-                ec_transfer_params: Some(ec_proto_struct(&["uuid:image-2", "uuid:image-1"])),
+                kv_transfer_params_encoding: Some(
+                    pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                        decode_kv_proto_struct(),
+                    ),
+                ),
+                ec_transfer_params_encoding: Some(
+                    pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
+                        ec_proto_struct(&["uuid:image-2", "uuid:image-1"]),
+                    ),
+                ),
                 ..Default::default()
             }),
             stopping: Some(pb::StoppingCriteria {
@@ -3399,7 +3463,11 @@ fn weather_chat_request() -> pb::ChatRequest {
                 .to_string(),
             ..Default::default()
         }],
-        chat_template_kwargs: json_to_proto_struct(&serde_json::json!({"enable_thinking": true})),
+        chat_template_kwargs_encoding: Some(
+            pb::chat_request::ChatTemplateKwargsEncoding::ChatTemplateKwargsJson(
+                serde_json::json!({"enable_thinking": true}).to_string(),
+            ),
+        ),
         ..Default::default()
     }
 }
@@ -3461,8 +3529,8 @@ async fn render_chat_returns_rendered_prompt_and_reasoning_gate() {
     // The engine's reasoning parser sees the same thinking mode as the template.
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
-        gate.chat_template_kwargs,
-        json_to_proto_struct(&serde_json::json!({"enable_thinking": true}))
+        gate_chat_template_kwargs(gate),
+        serde_json::json!({"enable_thinking": true})
     );
 }
 
@@ -3954,8 +4022,8 @@ async fn render_raw_chat_returns_rendered_prompt_token_ids_and_reasoning_gate() 
     assert_eq!(rendered.structured_output, None);
     let gate = rendered.engine_reasoning_gate.expect("engine_reasoning_gate");
     assert_eq!(
-        gate.chat_template_kwargs,
-        json_to_proto_struct(&serde_json::json!({"enable_thinking": true}))
+        gate_chat_template_kwargs(gate),
+        serde_json::json!({"enable_thinking": true})
     );
 }
 
@@ -4018,7 +4086,7 @@ async fn render_raw_chat_parity_with_http_render_route() {
         let gate = raw.engine_reasoning_gate.expect("reasoning gate");
         assert_eq!(gate.reasoning_ended, http["reasoning_ended"].as_bool());
         let kwargs = &http["reasoning_parser_kwargs"]["chat_template_kwargs"];
-        assert_eq!(gate.chat_template_kwargs, json_to_proto_struct(kwargs));
+        assert_eq!(&gate_chat_template_kwargs(gate), kwargs);
         assert!(raw.media.is_empty());
         assert!(http.get("features").is_none());
     }
