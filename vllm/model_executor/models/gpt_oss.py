@@ -52,9 +52,14 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.ubatching import (
+    dbo_yield_and_switch_from_comm_to_compute,
+    dbo_yield_and_switch_from_compute_to_comm,
+)
 
 from .interfaces import (
     EagleModelMixin,
+    MixtureOfExperts,
     SupportsEagle,
     SupportsEagle3,
     SupportsLoRA,
@@ -166,6 +171,11 @@ class OAIAttention(nn.Module):
             quant_config=quant_config,
             prefix=prefix,
         )
+        # Under attention-feed-forward-overlap only full attention runs on the
+        # attention pool (the compute stream).
+        self.overlap_attention = (
+            config.sliding_window is None or self.layer_idx % 2 != 0
+        )
 
     def _build_attention(
         self,
@@ -197,7 +207,11 @@ class OAIAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
+        if self.overlap_attention:
+            dbo_yield_and_switch_from_comm_to_compute("attention-feed-forward-overlap")
         attn_output = self.attn(q, k, v)
+        if self.overlap_attention:
+            dbo_yield_and_switch_from_compute_to_comm("attention-feed-forward-overlap")
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -386,7 +400,25 @@ class MLPBlock(torch.nn.Module):
             activation="swigluoai",
             is_sequence_parallel=self.is_sequence_parallel,
             routed_experts_cls=GptOssRoutedExperts,
+            enable_eplb=parallel_config.enable_eplb,
+            num_redundant_experts=(
+                parallel_config.eplb_config.num_redundant_experts
+            ),
         )
+        self.n_logical_experts = config.num_local_experts
+        self.n_routed_experts = config.num_local_experts
+        self.n_redundant_experts = (
+            parallel_config.eplb_config.num_redundant_experts
+        )
+        self.n_physical_experts = (
+            self.n_logical_experts + self.n_redundant_experts
+        )
+        ep_size = (
+            get_ep_group().world_size
+            if parallel_config.enable_expert_parallel
+            else 1
+        )
+        self.n_local_physical_experts = self.n_physical_experts // ep_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         num_tokens = x.shape[0]
@@ -568,6 +600,18 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
         use_ep = self.parallel_config.enable_expert_parallel
         num_experts = self.config.num_local_experts
+        ep_sel: slice | list[int] = slice(ep_rank_start, ep_rank_end)
+        if use_ep and self.parallel_config.enable_eplb:
+            from vllm.distributed.eplb.eplb_state import EplbState
+
+            n_red = self.parallel_config.eplb_config.num_redundant_experts
+            p2l = EplbState.build_initial_global_physical_to_logical_map(
+                num_experts, n_red
+            )
+            ep_size = get_ep_group().world_size
+            ep_rank = get_ep_group().rank_in_group
+            local_phys = len(p2l) // ep_size
+            ep_sel = list(p2l[ep_rank * local_phys : (ep_rank + 1) * local_phys])
 
         # In MoE, we need to flatten the tensor parallel size across the data
         # parallel size when EP is disabled.
@@ -602,7 +646,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             if ".w13_weight_scale" in name:
                 # Handle MLP gate and up projection weights scale
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = weight[ep_sel, ...]
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end, ...]
 
@@ -620,7 +664,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
             elif ".w2_weight_scale" in name:
                 # Handle MLP down projection weights
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = weight[ep_sel, ...]
                 else:
                     narrow_weight = weight[
                         ...,
@@ -650,7 +694,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Extract gate and up projection parts
                 # since the weight is shuffled, we can slice directly
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = weight[ep_sel, ...]
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end, ...]
 
@@ -673,7 +717,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                     num_experts, -1, intermediate_size // 2
                 ).contiguous()
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = weight[ep_sel, ...]
                 else:
                     narrow_weight = weight[..., tp_rank_start // 2 : tp_rank_end // 2]
 
@@ -692,7 +736,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 # Handle MLP gate and up projection biases
                 # Extract gate and up projection bias parts
                 if use_ep:
-                    narrow_weight = weight[ep_rank_start:ep_rank_end, ...]
+                    narrow_weight = weight[ep_sel, ...]
                 else:
                     narrow_weight = weight[:, 2 * tp_rank_start : 2 * tp_rank_end]
 
@@ -712,7 +756,7 @@ class GptOssModel(nn.Module, EagleModelMixin):
                 param = params_dict[name]
                 weight_loader = _get_weight_loader(param)
                 if use_ep:
-                    weight = weight[ep_rank_start:ep_rank_end, ...]
+                    weight = weight[ep_sel, ...]
                 else:
                     # (only load on rank 0 to avoid duplication)
                     if tp_rank != 0:
@@ -1372,7 +1416,12 @@ class GptOssModel(nn.Module, EagleModelMixin):
 
 
 class GptOssForCausalLM(
-    nn.Module, SupportsPP, SupportsEagle, SupportsEagle3, SupportsLoRA
+    nn.Module,
+    SupportsPP,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsLoRA,
+    MixtureOfExperts,
 ):
     is_3d_moe_weight: typing.ClassVar[bool] = True
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -1431,6 +1480,39 @@ class GptOssForCausalLM(
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        self.expert_weights = []
+        self.moe_layers = [
+            layer.mlp.experts
+            for layer in self.model.layers
+            if hasattr(layer, "mlp") and hasattr(layer.mlp, "experts")
+        ]
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = 1
+        self.num_shared_experts = 0
+        if self.moe_layers:
+            mlp = next(
+                layer.mlp for layer in self.model.layers if hasattr(layer, "mlp")
+            )
+            self.num_logical_experts = mlp.n_logical_experts
+            self.num_routed_experts = mlp.n_routed_experts
+            self.num_redundant_experts = mlp.n_redundant_experts
+            self.num_physical_experts = mlp.n_physical_experts
+            self.num_local_physical_experts = mlp.n_local_physical_experts
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts: int, num_local_physical_experts: int
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = (
+            num_physical_experts - self.num_logical_experts
+        )
+        for layer in self.model.layers:
+            if hasattr(layer, "mlp") and hasattr(layer.mlp, "experts"):
+                layer.mlp.n_local_physical_experts = num_local_physical_experts
+                layer.mlp.n_physical_experts = num_physical_experts
+                layer.mlp.n_redundant_experts = self.num_redundant_experts
+                layer.mlp.experts.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
