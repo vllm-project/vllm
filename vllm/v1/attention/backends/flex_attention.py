@@ -1023,6 +1023,35 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             metadata.encoder_masks_by_window = {}
         return metadata
 
+    @staticmethod
+    def _mm_prefix_covers_scheduled_tokens(
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> bool:
+        """Whether a scheduled query token falls inside an mm_prefix span.
+
+        Spans hold prompt positions, so decode queries never match one and keep
+        the direct block mask path.
+        """
+        mm_prefix_range = common_attn_metadata.mm_req_doc_ranges
+        if not mm_prefix_range or not any(mm_prefix_range.values()):
+            return False
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        if seq_lens_cpu is None:
+            # Without a CPU copy, assume a multi-token step may be prefilling.
+            return common_attn_metadata.max_query_len > 1
+        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+        for req, ranges in mm_prefix_range.items():
+            if not ranges:
+                continue
+            query_end = int(seq_lens_cpu[req]) - 1
+            query_len = int(query_start_loc_cpu[req + 1] - query_start_loc_cpu[req])
+            query_start = query_end - query_len + 1
+            if query_len > 0 and any(
+                start <= query_end and end >= query_start for start, end in ranges
+            ):
+                return True
+        return False
+
     def build(
         self,
         common_prefix_len: int,
@@ -1116,6 +1145,15 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 logical_mask_mod = self.custom_logical_mask_mod
             sliding_window = self.sliding_window
 
+        mm_prefix_range = common_attn_metadata.mm_req_doc_ranges
+        direct_build = self.direct_build and uses_paged_kv
+        if direct_build and self._mm_prefix_covers_scheduled_tokens(
+            common_attn_metadata
+        ):
+            # A prefix-LM span needs KV blocks past its query token, and the
+            # mask_mod cannot re-admit a page the pruning dropped. #71047
+            direct_build = False
+
         out = self._make_metadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
@@ -1141,13 +1179,13 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             # FIXME(Isotr0py): direct build has issue to build bidirectional
             # attention block mask for encoder-only models, disable it temporarily.
             # see: https://github.com/vllm-project/vllm/pull/27329#issuecomment-3431484053
-            direct_build=self.direct_build and uses_paged_kv,
+            direct_build=direct_build,
             q_block_size=q_block_size,
             kv_block_size=self.kv_block_size,
             persistent_kv_indices=persistent_kv_indices,
             persistent_kv_num_blocks=persistent_kv_num_blocks,
             persistent_doc_ids=self.persistent_doc_ids,
-            mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
+            mm_prefix_range=mm_prefix_range,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
         )

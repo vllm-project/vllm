@@ -501,6 +501,67 @@ def test_block_mask_direct_vs_slow_path():
     not torch.cuda.is_available(),
     reason="CUDA not available",
 )
+def test_mm_prefix_span_uses_unpruned_block_mask():
+    """A prefix-LM span must keep the KV blocks its queries still need.
+
+    The direct build drops KV blocks past each query token's own position and
+    the prefix-LM mask_mod cannot re-admit a page that never reaches
+    `kv_indices`, so a step whose queries touch a span has to use the slower
+    unpruned path. Regression test for #71047.
+    """
+    device = torch.device("cuda")
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen2.5-1.5B-Instruct", block_size=16, max_model_len=1024
+    )
+    kv_cache_spec = create_standard_kv_cache_spec(vllm_config)
+
+    batch_spec = BatchSpec(seq_lens=[264], query_lens=[264], name="test_mm_prefix")
+    common_attn_metadata = create_common_attn_metadata(
+        batch_spec,
+        vllm_config.cache_config.block_size,
+        device,
+        arange_block_indices=True,
+    )
+    common_attn_metadata.mm_req_doc_ranges = {0: [(4, 259)]}
+
+    with registered_attention_layers(vllm_config, ["layer"]):
+        builder = FlexAttentionMetadataBuilder(
+            kv_cache_spec, ["layer"], vllm_config, device
+        )
+    metadata = builder.build(
+        common_prefix_len=0, common_attn_metadata=common_attn_metadata
+    )
+
+    assert metadata.direct_build is False
+    assert metadata.block_mask is not None
+
+    # The span ends inside the last prompt block, so every query block holds a
+    # span token and must see all 17 prompt blocks instead of a causal prefix.
+    num_prompt_blocks = 264 // 16 + 1
+    kv_num_blocks = metadata.block_mask.kv_num_blocks[0, 0]
+    assert kv_num_blocks.shape[0] == num_prompt_blocks
+    assert (kv_num_blocks == num_prompt_blocks).all(), kv_num_blocks.tolist()
+
+    # Decode queries sit past the span, so they keep the direct path and its
+    # persistent buffers instead of allocating a new block mask every step.
+    decode_spec = BatchSpec(seq_lens=[265], query_lens=[1], name="test_mm_prefix_dec")
+    decode_metadata = create_common_attn_metadata(
+        decode_spec,
+        vllm_config.cache_config.block_size,
+        device,
+        arange_block_indices=True,
+    )
+    decode_metadata.mm_req_doc_ranges = {0: [(4, 259)]}
+    decode_out = builder.build(
+        common_prefix_len=0, common_attn_metadata=decode_metadata
+    )
+    assert decode_out.direct_build is True
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA not available",
+)
 @pytest.mark.parametrize("direct_build", [True, False])
 @torch.inference_mode()
 def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build):
