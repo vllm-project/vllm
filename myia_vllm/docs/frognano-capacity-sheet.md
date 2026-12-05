@@ -1,5 +1,10 @@
 # Fiche de capacité servie — FrogNano-4B (po-2025:5003)
 
+> **PÉRIMÉE depuis le 03/12/2026** : FrogNano-4B n'est plus servi. Le tier mini sert
+> SenseNova-Loop-9B-AWQ (65 536 de contexte, thinking ON) ; chiffres à jour dans
+> [`sensenova-capacity-sheet.md`](sensenova-capacity-sheet.md). Cette fiche est conservée
+> comme référence du modèle précédent.
+
 **Mesuré le 02/11/2026** sur le siège `myia-po-2025:vllm`, moteur en service depuis le
 31/10 05:35:57Z (`RestartCount=0`, aucune interruption). Toutes les valeurs de cette fiche sont
 **mesurées**, pas estimées : la commande de reproduction est en §8. Ce qui n'est pas mesuré est

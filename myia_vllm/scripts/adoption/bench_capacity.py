@@ -1,15 +1,20 @@
-"""Fiche de capacite servie - FrogNano-4B (po-2025:5003).
+"""Fiche de capacite servie - modele du tier mini (po-2025:5003).
 
 Mesure le debit et la latence sur une delegation REALISTE (extraction verbatim
 de lignes WARN dans un journal), pas sur un prompt synthetique. Ecrit
 bench_capacity_out.json dans le repertoire courant.
 
-La sortie de chaque niveau est comparée au corpus attendu (voir
-verify_quality.py, ou recompter a la main : le prompt demande les lignes
-contenant WARN, le corpus en contient un nombre connu).
+Modele servi depuis le 03/12 : SenseNova-Loop-9B-AWQ (thinking ON par defaut).
+Le raisonnement sort dans `reasoning_content` AVANT la reponse : un budget trop
+court (1024) ne laisse aucun `content` (mesure 05/12 : 0/13). Utiliser
+--max-tokens 4096, sinon on mesure la reflexion du modele, pas sa capacite.
+
+La sortie de chaque niveau est comparee au corpus attendu (4 lignes WARN) et le
+compte `content=N/ok` dit combien d'appels ont rendu une reponse exploitable.
 
 Usage:
-    python bench_capacity.py [--concurrency 1,8,16] [--base URL] [--model NAME]
+    python bench_capacity.py [--concurrency 1,4,8] [--model sensenova-9b]
+                             [--max-tokens 4096] [--base URL]
 
 La cle est lue dans myia_vllm/.env (VLLM_API_KEY_MINI), jamais en argument.
 """
@@ -69,6 +74,7 @@ def one_call(key, prompt, idx, results, base, model, max_tokens=192):
     t0 = time.time()
     ttft = None
     completion = ""
+    reasoning_chars = 0
     usage = {}
     try:
         r = requests.post(
@@ -102,11 +108,13 @@ def one_call(key, prompt, idx, results, base, model, max_tokens=192):
             if obj.get("usage"):
                 usage = obj["usage"]
             for ch in obj.get("choices") or []:
-                piece = (ch.get("delta") or {}).get("content") or ""
-                if piece:
-                    if ttft is None:
-                        ttft = time.time() - t0
-                    completion += piece
+                delta = ch.get("delta") or {}
+                piece = delta.get("content") or ""
+                thought = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if (piece or thought) and ttft is None:
+                    ttft = time.time() - t0
+                completion += piece
+                reasoning_chars += len(thought)
     except Exception as exc:  # noqa: BLE001
         results[idx] = {"error": str(exc)[:120]}
         return
@@ -115,14 +123,17 @@ def one_call(key, prompt, idx, results, base, model, max_tokens=192):
         "total": time.time() - t0,
         "ptok": usage.get("prompt_tokens"),
         "ctok": usage.get("completion_tokens"),
+        "rchars": reasoning_chars,
         "text": completion,
     }
 
 
-def run_level(key, prompt, n, base, model):
+def run_level(key, prompt, n, base, model, max_tokens=192):
     results = [None] * n
     threads = [
-        threading.Thread(target=one_call, args=(key, prompt, i, results, base, model))
+        threading.Thread(
+            target=one_call, args=(key, prompt, i, results, base, model, max_tokens)
+        )
         for i in range(n)
     ]
     t0 = time.time()
@@ -137,6 +148,7 @@ def run_level(key, prompt, n, base, model):
         return {"n": n, "wall": wall, "errors": len(errs), "detail": errs[:1]}
     ctoks = sum(r["ctok"] or 0 for r in ok)
     ptoks = sum(r["ptok"] or 0 for r in ok)
+    ttfts = [r["ttft"] for r in ok if r["ttft"]]
     return {
         "n": n,
         "wall": wall,
@@ -144,9 +156,11 @@ def run_level(key, prompt, n, base, model):
         "errors": len(errs),
         "ptok": ptoks,
         "ctok": ctoks,
+        "rchars": sum(r["rchars"] for r in ok),
+        "with_content": sum(1 for r in ok if (r["text"] or "").strip()),
         "agg_tps": ctoks / wall if wall else 0,
-        "ttft_med": statistics.median(r["ttft"] for r in ok if r["ttft"]),
-        "ttft_max": max((r["ttft"] for r in ok if r["ttft"]), default=0),
+        "ttft_med": statistics.median(ttfts) if ttfts else None,
+        "ttft_max": max(ttfts, default=0),
         "lat_med": statistics.median(r["total"] for r in ok),
         "lat_max": max(r["total"] for r in ok),
         "per_req_tps": statistics.median(
@@ -165,6 +179,7 @@ def main():
     levels = [int(x) for x in arg("--concurrency", "1,8,16").split(",")]
     base = arg("--base", DEFAULT_BASE)
     model = arg("--model", DEFAULT_MODEL)
+    max_tokens = int(arg("--max-tokens", "192"))
     key = read_key()
     prompt, corpus_lines = build_prompt()
     warn_expected = sum(1 for ln in corpus_lines if "WARN" in ln)
@@ -179,17 +194,19 @@ def main():
 
     rows = []
     for n in levels:
-        res = run_level(key, prompt, n, base, model)
+        res = run_level(key, prompt, n, base, model, max_tokens)
         res["warn_expected"] = warn_expected
         rows.append(res)
         if res.get("ok"):
+            ttft_txt = "n/a" if res["ttft_med"] is None else f"{res['ttft_med']:.2f}s"
             print(
                 f"N={n:<3} wall={res['wall']:6.2f}s  agg={res['agg_tps']:7.1f} tok/s  "
                 f"per-req={res['per_req_tps']:6.1f} tok/s  "
-                f"TTFT med={res['ttft_med']:.2f}s max={res['ttft_max']:.2f}s  "
+                f"TTFT med={ttft_txt} max={res['ttft_max']:.2f}s  "
                 f"lat med={res['lat_med']:5.2f}s max={res['lat_max']:5.2f}s  "
                 f"ok={res['ok']}/{n} err={res['errors']}  "
-                f"ptok={res['ptok']} ctok={res['ctok']}  "
+                f"ptok={res['ptok']} ctok={res['ctok']} rchars={res['rchars']} "
+                f"content={res['with_content']}/{res['ok']}  "
                 f"verbatim={'OUI' if res['sample'].count('WARN') == warn_expected else 'NON'}"
             )
         else:
