@@ -32,6 +32,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         long_factor: list[float],
         short_mscale: float | None = None,
         long_mscale: float | None = None,
+        scale_to_max_model_len: bool = False,
     ):
         super().__init__()
 
@@ -53,12 +54,33 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         # sequences cross this threshold during generation
         max_model_len = get_current_vllm_config().model_config.max_model_len
         self.use_long_rope = max_model_len > original_max_position_embeddings
-        if self.use_long_rope:
+        self.long_factor_blend = 1.0
+        if self.use_long_rope and scale_to_max_model_len:
+            # LongRoPE's dynamic rescaling, fixed once from max_model_len so
+            # the KV cache stays consistent: f = 1 + a * (long_factor - 1).
+            self.long_factor_blend = min(
+                1.0,
+                (max_model_len / original_max_position_embeddings - 1.0)
+                / (max_position_embeddings / original_max_position_embeddings - 1.0),
+            )
+            self.long_factor = [
+                1.0 + self.long_factor_blend * (f - 1.0) for f in long_factor
+            ]
+            logger.info_once(
+                "LongRoPE long factors scaled to max_model_len %d "
+                "(blend %.4f of the %d-token factor set).",
+                max_model_len,
+                self.long_factor_blend,
+                max_position_embeddings,
+            )
+        elif self.use_long_rope:
             logger.warning_once(
                 "Using LongRoPE scaling factors. This enables longer "
                 "contexts (%d tokens vs original %d tokens) at the cost of "
                 "some performance degradation for shorter sequences. If "
-                "this is not desired, set `max_model_len` to be at most %d.",
+                "this is not desired, set `max_model_len` to be at most %d, "
+                "or set `longrope_scale_to_max_model_len` in rope_parameters "
+                "to scale the long factors to `max_model_len`.",
                 max_position_embeddings,
                 original_max_position_embeddings,
                 original_max_position_embeddings,
@@ -85,7 +107,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         short_cache = short_cache.to(dtype)
 
         long_cache = self._compute_cos_sin_cache(
-            max_position_embeddings, long_factor, long_mscale
+            max_position_embeddings, self.long_factor, long_mscale
         )
         long_cache = long_cache.to(dtype)
 
