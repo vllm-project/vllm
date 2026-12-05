@@ -404,12 +404,16 @@ class _DrainingEngineClient:
 class _RealtimeServing:
     def __init__(self, engine_client):
         self.engine_client = engine_client
-        self.model_cls = SimpleNamespace(realtime_max_tokens=1)
+        self.model_cls = SimpleNamespace(
+            realtime_max_tokens=1, validate_language=lambda language: language
+        )
 
     def _is_model_supported(self, model):
         return model == MODEL_NAME
 
-    async def transcribe_realtime(self, audio_stream, input_stream):
+    async def transcribe_realtime(
+        self, audio_stream, input_stream, language=None, request_prompt=""
+    ):
         async for chunk in audio_stream:
             yield chunk
 
