@@ -5,6 +5,10 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    sliding_window_layer,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -14,8 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
+    AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -36,10 +39,10 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> FullAttentionSpec:
+def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
     # block_size=4, head_dim=64, int8
     return TritonAttentionBackend.customize_spec(
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=4,
             num_kv_heads=num_kv_heads,
             head_size=64,
@@ -337,6 +340,88 @@ def test_cross_tp_store_load(form):
         assert _store_all(mappings, pages, canonical_size) == reference
 
 
+def _sliding_window_mappings(
+    tp: int, rank: int, total_heads: int, hybrid: bool
+) -> dict[str, CanonicalPageMapping]:
+    local_heads = total_heads // tp
+    swa_layer = sliding_window_layer(
+        block_size=4,
+        num_kv_heads=local_heads,
+        head_size=64,
+        dtype=torch.int8,
+        sliding_window=16,
+    )
+    groups = [make_kv_cache_group(["swa_layer"], swa_layer)]
+    if hybrid:
+        groups.append(
+            make_kv_cache_group(["full_layer"], _full_spec(num_kv_heads=local_heads))
+        )
+    config = _vllm_config(tp=tp, total_kv_heads=total_heads)
+    config.parallel_config.rank = rank
+    caches = {
+        name: _split_nhd_cache(spec)
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    mappings = derive_canonical_mappings(config, _kv_cache_config(groups), caches)
+    assert mappings.keys() == caches.keys()
+    assert all(mapping.parallelism_agnostic for mapping in mappings.values())
+    return mappings
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "writer_tp,reader_tp", [(1, 2), (2, 1)], ids=["tp1-to-tp2", "tp2-to-tp1"]
+)
+@pytest.mark.parametrize("hybrid", [False, True], ids=["swa-only", "full+swa"])
+def test_sliding_window_cross_tp_store_load(
+    writer_tp: int, reader_tp: int, hybrid: bool
+) -> None:
+    """Reconstruct SWA KV across TP sizes against independent head slices."""
+    total_heads = 8
+    layer_names = ["full_layer", "swa_layer"] if hybrid else ["swa_layer"]
+    generator = torch.Generator().manual_seed(0)
+    references = {
+        name: torch.randint(
+            -128,
+            128,
+            (2, 4, total_heads, 64),
+            dtype=torch.int8,
+            device="cpu",
+            generator=generator,
+        )
+        for name in layer_names
+    }
+    writer_mappings = [
+        _sliding_window_mappings(writer_tp, rank, total_heads, hybrid)
+        for rank in range(writer_tp)
+    ]
+    reader_mappings = [
+        _sliding_window_mappings(reader_tp, rank, total_heads, hybrid)
+        for rank in range(reader_tp)
+    ]
+    for layer_name, reference in references.items():
+        expected_full = reference.numpy().tobytes()
+        pages = [page.numpy().tobytes() for page in reference.chunk(writer_tp, dim=2)]
+        stored = _store_all(
+            mappings=[m[layer_name] for m in writer_mappings],
+            pages=pages,
+            size=len(expected_full),
+        )
+        assert stored == expected_full, (
+            f"Store mismatch: layer={layer_name}, TP{writer_tp}->TP{reader_tp}"
+        )
+
+        expected_pages = reference.chunk(reader_tp, dim=2)
+        for rank, mappings in enumerate(reader_mappings):
+            loaded = _load_one(mappings[layer_name], stored)
+            expected = expected_pages[rank].numpy().tobytes()
+            assert loaded == expected, (
+                f"Load mismatch: layer={layer_name}, "
+                f"rank={rank}, TP{writer_tp}->TP{reader_tp}"
+            )
+
+
 def _reference_page(form, tokens, heads, head_size) -> bytes:
     """Serialize logical K/V, token, head, and dimension coordinates."""
     if form.endswith("nhd"):
@@ -499,9 +584,9 @@ def test_derive_mixed_model_with_dcp():
     )
     kv_cache_config = _kv_cache_config(
         [
-            KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attn_spec),
-            KVCacheGroupSpec(layer_names=["mla"], kv_cache_spec=mla_spec),
-            KVCacheGroupSpec(layer_names=["quant"], kv_cache_spec=quant_spec),
+            make_kv_cache_group(["attn"], attn_spec),
+            make_kv_cache_group(["mla"], mla_spec),
+            make_kv_cache_group(["quant"], quant_spec),
         ]
     )
     kv_caches = {
@@ -524,9 +609,7 @@ def test_derive_mixed_model_with_dcp():
 
 def test_derive_refuses_foreign_worker_groups():
     attn_spec = _full_spec()
-    kv_cache_config = _kv_cache_config(
-        [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attn_spec)]
-    )
+    kv_cache_config = _kv_cache_config([make_kv_cache_group(["attn"], attn_spec)])
     kv_caches = {"attn": _split_nhd_cache(attn_spec)}
     assert (
         derive_canonical_mappings(

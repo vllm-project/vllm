@@ -695,18 +695,14 @@ class PositionalEncoding(torch.nn.Module):
 
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
 
     """
 
-    def __init__(
-        self, d_model: int, max_len: int = 5000, xscale: float | None = None
-    ) -> None:
+    def __init__(self, d_model: int, xscale: float | None = None) -> None:
         super().__init__()
         self.d_model = d_model
         self.xscale = xscale
-        self.max_len = max_len
 
     def create_pe(self, positions: torch.Tensor, dtype: torch.dtype) -> None:
         pos_length = positions.size(0)
@@ -751,7 +747,6 @@ class RelPositionalEncoding(PositionalEncoding):
     See : Appendix B in https://arxiv.org/abs/1901.02860
     Args:
         d_model (int): embedding dim
-        max_len (int): maximum input length
         xscale (bool): whether to scale the input by sqrt(d_model)
     """
 
@@ -1465,7 +1460,6 @@ class ConformerEncoder(nn.Module):
         assert self_attention_model == "rel_pos"
         self.pos_enc = RelPositionalEncoding(
             d_model=d_model,
-            max_len=pos_emb_max_len,
             xscale=self.xscale,
         )
 
@@ -1951,10 +1945,6 @@ class CohereASRDummyInputsBuilder(BaseDummyInputsBuilder[CohereASRProcessingInfo
 class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessingInfo]):
     skip_decoder_start_token: bool = True
 
-    @property
-    def pad_dummy_encoder_prompt(self) -> bool:
-        return True
-
     def create_encoder_prompt(
         self,
         prompt: list[int],
@@ -2076,6 +2066,10 @@ class CohereAsrForConditionalGeneration(
 
     @classmethod
     def get_generation_prompt(cls, stt_params: SpeechToTextParams) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Cohere ASR only supports "transcribe", got {stt_params.task_type}'
+            )
         audio = stt_params.audio
         stt_config = stt_params.stt_config
         language = stt_params.language

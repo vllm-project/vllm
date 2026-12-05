@@ -36,7 +36,7 @@ class _RequestMetricsState:
     )
 
 
-@dataclass
+@dataclass(slots=True)
 class _TierState:
     active_promotion_count: int = 0
     active_cascade_count: int = 0
@@ -87,6 +87,17 @@ class TieringMetricsTracker:
         result: LookupResult,
         lookup_duration: float,
     ) -> None:
+        # Every sync lookup call counts, whatever its result.
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+            lookup_duration,
+            labelvalues=tier_label,
+        )
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+            labelvalues=tier_label,
+        )
+
         state = self._request_states.get(req_context.req_id)
         if state is None:
             state = _RequestMetricsState()
@@ -250,6 +261,8 @@ class TieringMetricsTracker:
             else TieringOffloadingMetrics.WRITE_TIME
         )
         transfer_size = completed_key_count * self._primary_chunk_size
+        if completed_job.success and completed_job.transfer_bytes is not None:
+            transfer_size = completed_job.transfer_bytes
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)
         if completed_job.transfer_time is not None:
             self._stats.increase_counter(

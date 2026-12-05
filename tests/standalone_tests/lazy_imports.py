@@ -36,9 +36,7 @@ import vllm  # noqa
 # silently swallows the poisoned-module error (this is how #42129 undid
 # #40056 unnoticed). Use `python -X importtime -c "import vllm"` to find
 # the offending import chain when this fails.
-# vllm.env_override still carries version-gated backports that import
-# Dynamo/Inductor eagerly on torch < 2.12, so the guarantee applies to the
-# torch versions vLLM pins today (>= 2.12).
+# The guarantee applies to the torch versions vLLM pins today (>= 2.12).
 from packaging.version import Version  # noqa: E402
 
 import torch  # noqa: E402
@@ -58,3 +56,15 @@ if Version(torch.__version__) >= Version("2.12.0.dev"):
 # Inductor through vllm/compilation/passes/inductor_pass.py.
 import vllm.config  # noqa
 import vllm.v1.structured_output  # noqa
+
+# Resolving config defaults must not import the allreduce fusion pass module:
+# it eagerly imports `flashinfer.comm`, whose import initializes CUDA in the
+# API server process and makes vLLM force the `spawn` multiprocessing method.
+from vllm.config.compilation import PassConfig  # noqa
+
+PassConfig().flashinfer_max_size(2)
+_FUSION_PASS = "vllm.compilation.passes.fusion.allreduce_rms_fusion"
+assert _FUSION_PASS not in sys.modules, (
+    "PassConfig.flashinfer_max_size() imported the allreduce fusion pass "
+    "module, which initializes CUDA as an import side effect"
+)

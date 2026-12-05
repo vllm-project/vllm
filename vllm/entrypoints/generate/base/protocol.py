@@ -17,14 +17,19 @@ import vllm.envs as envs
 from vllm.config.utils import replace
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
 
-logger = init_logger(__name__)
-
 StopParam: TypeAlias = (
     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
+)
+
+StopTokenIdsParam: TypeAlias = (
+    Annotated[list[int], Field(max_length=envs.VLLM_MAX_STOP_TOKEN_IDS)] | None
+)
+
+BadWordsParam: TypeAlias = (
+    Annotated[list[str], Field(max_length=envs.VLLM_MAX_NUM_BAD_WORDS)] | None
 )
 
 # `top_logprobs` is nullable in the OpenAI spec; null means the same as omitted.
@@ -33,7 +38,12 @@ TopLogprobsParam: TypeAlias = Annotated[
     BeforeValidator(lambda v: 0 if v is None else v, json_schema_input_type=int | None),
 ]
 
-MMPayload: TypeAlias = Literal["tensors", "none"]
+MMPayload: TypeAlias = Literal["tensors", "metadata", "none"]
+
+# Range of a request priority, in the body or the `X-Vllm-Priority` header:
+# int32, the type of `priority` in the Rust frontend.
+PRIORITY_MIN = -(2**31)
+PRIORITY_MAX = 2**31 - 1
 
 _CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
 _MAX_CACHE_SALT_LENGTH = 128
@@ -69,34 +79,6 @@ def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     return data
 
 
-def validate_request_mm_kwargs(
-    *,
-    mm_processor_kwargs: dict[str, Any] | None,
-    media_io_kwargs: dict[str, dict[str, Any]] | None,
-    trust_request_mm_kwargs: bool,
-) -> None:
-    """Reject untrusted per-request multimodal kwarg overrides."""
-    if trust_request_mm_kwargs:
-        return
-
-    if mm_processor_kwargs:
-        raise VLLMValidationError(
-            "Per-request mm_processor_kwargs are disabled by default because "
-            "they can change multimodal preprocessing resource usage. Start "
-            "the server with --trust-request-mm-kwargs only when clients "
-            "are trusted.",
-            parameter="mm_processor_kwargs",
-        )
-    if media_io_kwargs:
-        raise VLLMValidationError(
-            "Per-request media_io_kwargs are disabled by default because "
-            "they can change multimodal media loading resource usage. Start "
-            "the server with --trust-request-mm-kwargs only when clients "
-            "are trusted.",
-            parameter="media_io_kwargs",
-        )
-
-
 class SpeculativeDecodingMetrics(OpenAIBaseModel):
     """Per-request speculative-decoding acceptance metrics.
 
@@ -114,13 +96,16 @@ class SpeculativeDecodingMetrics(OpenAIBaseModel):
     num_accepted_draft_tokens: int
     num_draft_tokens: int
     num_spec_tokens: int
+    num_verified_draft_tokens: int
     # Ordered per-verify-step arrays; populated only at the `detailed` level.
     per_step_accepted: list[int] | None = None
     per_step_drafted: list[int] | None = None
+    per_step_verified: list[int] | None = None
 
 
 class PerRequestMetrics(OpenAIBaseModel):
     time_to_first_token_ms: float | None = None
+    time_to_first_content_token_ms: float | None = None
     generation_time_ms: float | None = None
     queue_time_ms: float | None = None
     mean_itl_ms: float | None = None

@@ -6,12 +6,14 @@ Run `pytest tests/kernels/quantization/test_scaled_mm_kernel_selection.py`.
 """
 
 import inspect
+import sys
 from abc import ABC
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
@@ -25,6 +27,10 @@ from vllm.model_executor.kernels.linear import (
     Int8ScaledMMLinearLayerConfig,
     ScaledMMLinearKernel,
     TritonInt8ScaledMMLinearKernel,
+    XPUFp8BlockScaledMMKernel,
+    XPUFp8W8A16BlockScaledMMKernel,
+    XPUW8A8FP8LinearKernel,
+    XPUW8A16FP8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
@@ -37,7 +43,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
 )
-from vllm.platforms import PlatformEnum
+from vllm.platforms import PlatformEnum, current_platform
+from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
 
@@ -81,9 +88,13 @@ def test_linear_backend_override_is_quantization_specific():
         assert _get_linear_backend(quantization="fp8_w8a8") == "cutlass"
 
 
+@pytest.mark.parametrize("strict", [False, True])
 @patch.object(HummingFP8ScaledMMLinearKernel, "is_supported", return_value=(True, None))
 @patch("vllm.model_executor.kernels.linear.current_platform")
-def test_fp8_linear_backend_override(platform_mock, _):
+def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
+    """Humming FP8 linear is weight-only, so it runs W8A8 layers as W8A16
+    unless VLLM_STRICT_QUANT_SCHEME forbids that."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     platform_mock._enum = PlatformEnum.CUDA
     config = VllmConfig(
         kernel_config=KernelConfig(
@@ -92,8 +103,8 @@ def test_fp8_linear_backend_override(platform_mock, _):
         )
     )
 
-    with set_current_vllm_config(config):
-        kernel = init_fp8_linear_kernel(
+    def init_kernel():
+        return init_fp8_linear_kernel(
             activation_quant_key=kFp8StaticTensorSym,
             weight_quant_key=kFp8StaticTensorSym,
             input_dtype=torch.bfloat16,
@@ -101,7 +112,12 @@ def test_fp8_linear_backend_override(platform_mock, _):
             weight_shape=(128, 128),
         )
 
-    assert type(kernel) is HummingFP8ScaledMMLinearKernel
+    with set_current_vllm_config(config):
+        if strict:
+            with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME"):
+                init_kernel()
+        else:
+            assert type(init_kernel()) is HummingFP8ScaledMMLinearKernel
 
 
 def test_is_supported_is_abstract():
@@ -269,6 +285,237 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     assert torch.equal(layer.weight_scale.flatten(), expected)
 
 
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm CDNA3+ with aiter",
+)
+@pytest.mark.parametrize(
+    "scheme_kind",
+    ["fbgemm_fp8", "modelopt_pc_pt", "online_reload"],
+    ids=["fbgemm", "modelopt", "online_reload"],
+)
+@pytest.mark.parametrize(
+    "target_kernel_name",
+    [
+        "AiterHipbMMPerTokenFp8ScaledMMLinearKernel",
+        "AiterPreshuffledPerTokenFp8ScaledMMLinearKernel",
+        "AiterPerTokenFp8ScaledMMLinearKernel",
+    ],
+    ids=["hipb_mm", "preshuffled", "per_token"],
+)
+def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scales(
+    scheme_kind: str,
+    target_kernel_name: str,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FBGEMMFp8, ModelOpt PcPt, and Online fp8_per_channel direct reload must
+    emit kFp8StaticChannelSym so all three AITER PTPC kernels select cleanly,
+    canonicalize 1-D (N,) and 2-D scales, preserve 3-D activation shapes, and
+    keep addresses across direct reloads.
+    """
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import ModelConfig
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.kernels.linear.scaled_mm import aiter as aiter_mod
+    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization import fbgemm_fp8 as fbgemm_mod
+    from vllm.model_executor.layers.quantization import modelopt as modelopt_mod
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+        kFp8StaticChannelSym,
+    )
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+        record_checkpoint_layout,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    target_kernel = getattr(aiter_mod, target_kernel_name)
+    is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8ScaledMMLinearKernel
+    device = torch.device("cuda")
+    n_out, k_in = 128, 128
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR_HIPBMM", "1" if is_hipb_mm else "0")
+    rocm_aiter_ops.refresh_env_variables()
+    try:
+        if not is_hipb_mm:
+            monkeypatch.setattr(
+                rocm_aiter_ops,
+                "is_shuffled_per_token_w8a8_gemm_tuned",
+                lambda n, k, dt: (
+                    target_kernel
+                    is aiter_mod.AiterPreshuffledPerTokenFp8ScaledMMLinearKernel
+                ),
+            )
+            monkeypatch.setattr(
+                rocm_aiter_ops,
+                "is_per_token_w8a8_gemm_tuned",
+                lambda n, k, dt: (
+                    target_kernel is aiter_mod.AiterPerTokenFp8ScaledMMLinearKernel
+                ),
+            )
+
+        default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+        if scheme_kind == "fbgemm_fp8":
+            quant_config = fbgemm_mod.FBGEMMFp8Config(
+                ignore_list=[], input_scale_ub=1200.0
+            )
+        elif scheme_kind == "modelopt_pc_pt":
+            quant_config = modelopt_mod.ModelOptFp8Config(
+                quant_method="FP8_PER_CHANNEL_PER_TOKEN",
+                is_checkpoint_fp8_serialized=True,
+                kv_cache_quant_method=None,
+                exclude_modules=[],
+            )
+        else:
+            assert scheme_kind == "online_reload"
+            monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+            quant_config = OnlineQuantizationConfig(
+                QuantizationConfigArgs(linear="fp8_per_channel")
+            )
+
+        def _build_and_load(seed: int):
+            with (
+                override_parallel_groups(SingleRankGroup()),
+                set_default_torch_dtype(torch.bfloat16),
+                device,
+            ):
+                layer = ReplicatedLinear(
+                    k_in,
+                    n_out,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=quant_config,
+                    prefix="proj",
+                )
+            method = layer.quant_method
+            if scheme_kind == "fbgemm_fp8":
+                assert isinstance(method, fbgemm_mod.FBGEMMFp8LinearMethod)
+                selected = method.fp8_linear
+                assert selected.config.weight_quant_key == kFp8StaticChannelSym
+                assert layer.input_scale_ub.item() == 1200.0
+                assert get_input_quant_key(layer) is None
+                scale_shape = (n_out, 1)
+            else:
+                assert isinstance(method, modelopt_mod.ModelOptLinearMethod)
+                assert method.spec.weight == kFp8StaticChannelSym
+                selected = method.kernel
+                assert get_input_quant_key(layer) == kFp8DynamicTokenSym
+                scale_shape = (n_out,)
+                if scheme_kind == "online_reload":
+                    assert getattr(layer, "quantizes_on_load", False) is True
+            assert type(selected) is target_kernel
+
+            record_checkpoint_layout(layer)
+            torch.manual_seed(seed)
+            if scheme_kind == "online_reload":
+                w_bf16 = torch.randn(
+                    n_out, k_in, dtype=torch.bfloat16, device=device
+                ) * 0.5 + (seed * 0.25)
+                layer.weight.weight_loader(layer.weight, w_bf16)
+                assert layer.weight_scale.shape == (n_out,)
+                w_ckpt = layer.weight.detach().clone()
+                ws_ckpt = layer.weight_scale.detach().clone()
+            else:
+                w_ckpt = (torch.randn(n_out, k_in, device=device) * 0.5).to(
+                    torch.float8_e4m3fn
+                )
+                ws_ckpt = torch.linspace(
+                    0.1, 1.0, n_out, dtype=torch.float32, device=device
+                ).reshape(scale_shape) + (seed * 0.25)
+                layer.weight.weight_loader(layer.weight, w_ckpt)
+                layer.weight_scale.weight_loader(layer.weight_scale, ws_ckpt)
+            process_weights_after_loading(
+                layer, default_vllm_config.model_config, device
+            )
+            return layer, w_ckpt, ws_ckpt
+
+        layer, _, ws_cold = _build_and_load(seed=0)
+        expected_scale_shape = (1, n_out) if is_hipb_mm else (n_out, 1)
+        assert layer.weight_scale.shape == expected_scale_shape
+        assert layer.weight_scale.is_contiguous()
+        scale_multiplier = 2.0 if current_platform.is_fp8_fnuz() else 1.0
+        torch.testing.assert_close(
+            layer.weight_scale.flatten(),
+            ws_cold.flatten() * scale_multiplier,
+            rtol=0,
+            atol=0,
+        )
+        if is_hipb_mm:
+            assert layer.weight.shape == (k_in, n_out)
+            assert not layer.weight.is_contiguous()
+
+        seen_bs_shapes: list[tuple[int, ...]] = []
+
+        def _make_fake_gemm(n_dim: int):
+            def _gemm(a, b, _as, bs, _bias, dt):
+                seen_bs_shapes.append(tuple(bs.shape))
+                return torch.zeros(
+                    (a.shape[0], b.shape[n_dim]), dtype=dt, device=a.device
+                )
+
+            return _gemm
+
+        monkeypatch.setattr(rocm_aiter_ops, "hipb_mm_fp8", _make_fake_gemm(1))
+        for op_name in ("preshuffled_per_token_w8a8_gemm", "w8a8_gemm"):
+            monkeypatch.setattr(rocm_aiter_ops, op_name, _make_fake_gemm(0))
+        x_3d = torch.ones((2, 4, k_in), dtype=torch.bfloat16, device=device)
+        out_3d, _ = layer(x_3d)
+        out_apply_3d = layer.quant_method.apply(layer, x_3d)
+        assert out_3d.shape == (2, 4, n_out)
+        assert out_apply_3d.shape == (2, 4, n_out)
+        assert seen_bs_shapes == [expected_scale_shape, expected_scale_shape]
+
+        cold_w_ptr = layer.weight.data_ptr()
+        cold_ws_ptr = layer.weight_scale.data_ptr()
+
+        begin_direct_reload(layer)
+        torch.manual_seed(1)
+        if scheme_kind == "online_reload":
+            w_bf16_new = (
+                torch.randn(n_out, k_in, dtype=torch.bfloat16, device=device) * 0.5
+                + 0.25
+            )
+            layer.weight.weight_loader(layer.weight, w_bf16_new)
+        else:
+            w_new = (torch.randn(n_out, k_in, device=device) * 0.5).to(
+                torch.float8_e4m3fn
+            )
+            ws_new = (
+                torch.linspace(
+                    0.1, 1.0, n_out, dtype=torch.float32, device=device
+                ).reshape(ws_cold.shape)
+                + 0.25
+            )
+            layer.weight.weight_loader(layer.weight, w_new)
+            layer.weight_scale.weight_loader(layer.weight_scale, ws_new)
+        finish_direct_reload(layer, default_vllm_config.model_config, device)
+
+        fresh_layer, _, _ = _build_and_load(seed=1)
+        assert layer.weight.data_ptr() == cold_w_ptr
+        assert layer.weight_scale.data_ptr() == cold_ws_ptr
+        assert layer.weight_scale.shape == expected_scale_shape
+        assert layer.weight_scale.is_contiguous()
+        assert torch.equal(
+            layer.weight.contiguous().view(torch.uint8),
+            fresh_layer.weight.contiguous().view(torch.uint8),
+        )
+        assert torch.equal(layer.weight_scale, fresh_layer.weight_scale)
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+
+
 def test_cpu_kernel_accepts_all_configs():
     """Test that CPUInt8ScaledMMLinearKernel accepts all config combinations."""
     configs = [
@@ -422,3 +669,136 @@ def test_humming_priority_only_reorders_humming_and_marlin(possible_kernels):
     del names[humming]
     assert names == [k.__name__ for k in original if "Humming" not in k.__name__]
     assert kernels == original
+
+
+def _stub_xpu_ops(monkeypatch, native_fp8: bool) -> None:
+    # vllm._xpu_ops needs vllm_xpu_kernels, so stub only that module entry
+    # (avoid patch.dict(sys.modules), which would evict unrelated lazy imports).
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm._xpu_ops",
+        MagicMock(
+            xpu_ops=MagicMock(supports_fp8_compute=MagicMock(return_value=native_fp8))
+        ),
+    )
+
+
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
+@pytest.mark.parametrize("backend", ["auto", "xpu", "xpu_woq"])
+@pytest.mark.parametrize("native_fp8", [False, True])
+@pytest.mark.parametrize("block", [False, True])
+@patch("vllm.model_executor.kernels.linear.scaled_mm.xpu.current_platform")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_xpu_fp8_kernel_preference(
+    platform_mock, xpu_platform_mock, monkeypatch, block, native_fp8, backend
+):
+    """Xe3p (native FP8) uses W8A8; other XPUs use weight-only W8A16 by default
+    and allow --linear-backend=xpu to select W8A8.
+    """
+    for mock_p in (platform_mock, xpu_platform_mock):
+        mock_p._enum = PlatformEnum.XPU
+        mock_p.is_xpu.return_value = True
+
+    act_key, w_key = (
+        (kFp8Dynamic128Sym, kFp8Static128BlockSym)
+        if block
+        else (kFp8StaticTensorSym, kFp8StaticTensorSym)
+    )
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+    _stub_xpu_ops(monkeypatch, native_fp8)
+
+    def init_kernel():
+        return init_fp8_linear_kernel(
+            activation_quant_key=act_key,
+            weight_quant_key=w_key,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(128, 128),
+        )
+
+    with set_current_vllm_config(config):
+        if native_fp8 and backend == "xpu_woq":
+            with pytest.raises(ValueError, match="without native FP8"):
+                init_kernel()
+            return
+        kernel = init_kernel()
+
+    use_w8a8 = native_fp8 or backend == "xpu"
+    if block:
+        expected = (
+            XPUFp8BlockScaledMMKernel if use_w8a8 else XPUFp8W8A16BlockScaledMMKernel
+        )
+    else:
+        expected = XPUW8A8FP8LinearKernel if use_w8a8 else XPUW8A16FP8LinearKernel
+    assert type(kernel) is expected
+
+
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
+@pytest.mark.parametrize("block", [False, True])
+@patch("vllm.model_executor.kernels.linear.scaled_mm.xpu.current_platform")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_xpu_fp8_fallback_to_w8a8(platform_mock, xpu_platform_mock, monkeypatch, block):
+    """Non-Xe3p falls back to W8A8 when W8A16 cannot run (strict mode or fp32)."""
+    for mock_p in (platform_mock, xpu_platform_mock):
+        mock_p._enum = PlatformEnum.XPU
+        mock_p.is_xpu.return_value = True
+    act_key, w_key = (
+        (kFp8Dynamic128Sym, kFp8Static128BlockSym)
+        if block
+        else (kFp8StaticTensorSym, kFp8StaticTensorSym)
+    )
+    expected = XPUFp8BlockScaledMMKernel if block else XPUW8A8FP8LinearKernel
+
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+    _stub_xpu_ops(monkeypatch, False)
+    with set_current_vllm_config(config):
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=act_key,
+            weight_quant_key=w_key,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(128, 128),
+        )
+        assert type(kernel) is expected
+
+        if block:
+            monkeypatch.delenv("VLLM_STRICT_QUANT_SCHEME", raising=False)
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=act_key,
+                weight_quant_key=w_key,
+                input_dtype=torch.float32,
+                out_dtype=torch.float32,
+                weight_shape=(128, 128),
+            )
+            assert type(kernel) is XPUFp8BlockScaledMMKernel
+
+
+@pytest.mark.parametrize(
+    "kernel_config,requested",
+    [
+        (KernelConfig(), False),
+        (KernelConfig(linear_backend="cutlass"), False),
+        (KernelConfig(linear_backend="deep_gemm"), True),
+        (
+            KernelConfig(linear_backend_per_quant={"fp8_block_w8a8": "deep_gemm"}),
+            True,
+        ),
+        (KernelConfig(linear_backend_per_quant={"fp8_w8a8": "deep_gemm"}), False),
+        (
+            KernelConfig(
+                linear_backend="deep_gemm",
+                linear_backend_per_quant={"fp8_block_w8a8": "cutlass"},
+            ),
+            False,
+        ),
+    ],
+)
+def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
+    assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
