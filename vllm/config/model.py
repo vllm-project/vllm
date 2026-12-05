@@ -607,6 +607,23 @@ class ModelConfig:
                 cls._update_nested(attr, value)
             else:
                 # It's a dict-valued parameter - set it directly
+                text_config = getattr(config, "text_config", None)
+                if (
+                    attr is None
+                    and isinstance(text_config, PreTrainedConfig)
+                    and text_config is not config
+                    and getattr(text_config, key, None) is not None
+                ):
+                    logger.warning(
+                        "hf_overrides sets %r on the top-level %s, which has no "
+                        "such field, but its text_config does. The override will "
+                        "most likely be ignored by the model; to change the "
+                        "language model, use hf_overrides={'text_config': "
+                        "{%r: ...}} instead.",
+                        key,
+                        type(config).__name__,
+                        key,
+                    )
                 setattr(config, key, value)
 
     def __post_init__(

@@ -4065,6 +4065,29 @@ def test_nested_hf_overrides():
     assert model_config.hf_config.vision_config.hidden_size == 512
 
 
+_TOP_LEVEL_ROPE_WARNING = "hf_overrides sets 'rope_parameters' on the top-level"
+_ROPE = {"rope_type": "default", "rope_theta": 2_000_000.0}
+
+
+@pytest.mark.parametrize(
+    ("model", "hf_overrides", "warns"),
+    [
+        # Composite config: the LM reads rope_parameters from text_config.
+        ("Qwen/Qwen2-VL-2B-Instruct", {"rope_parameters": _ROPE}, True),
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            {"text_config": {"rope_parameters": _ROPE}},
+            False,
+        ),
+        ("Qwen/Qwen3-0.6B", {"rope_parameters": _ROPE}, False),
+    ],
+)
+def test_hf_override_only_on_text_config_warns(caplog_vllm, model, hf_overrides, warns):
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        ModelConfig(model, hf_overrides=hf_overrides)
+    assert (_TOP_LEVEL_ROPE_WARNING in caplog_vllm.text) == warns
+
+
 def test_model_class_overrides_registers_target():
     """`model_class_overrides` redirects an architecture to a custom class."""
     from vllm.model_executor.models import ModelRegistry
