@@ -330,7 +330,18 @@ class Platform:
         ):
             device_ids = os.environ[cls.device_control_env_var].split(",")
             physical_device_id = device_ids[device_id]
-            return cls.device_control_id_to_physical_device_id(physical_device_id)
+            try:
+                return cls.device_control_id_to_physical_device_id(physical_device_id)
+            except ValueError:
+                # The device-control env var (e.g. CUDA_VISIBLE_DEVICES)
+                # accepts device UUIDs as well as integer indices -- a
+                # full-GPU UUID ("GPU-...") or a MIG instance UUID
+                # ("MIG-..."). These are valid, documented CUDA device
+                # specifiers but cannot be parsed as ints. The runtime
+                # remaps the listed visible devices to logical ids in
+                # order, so the caller's logical ``device_id`` is already
+                # the correct index into the visible set.
+                return device_id
         else:
             return device_id
 
@@ -348,10 +359,17 @@ class Platform:
         if not device_control_env:
             return physical_device_id
 
-        visible_physical_device_ids = [
-            cls.device_control_id_to_physical_device_id(physical_id)
-            for physical_id in device_control_env.split(",")
-        ]
+        try:
+            visible_physical_device_ids = [
+                cls.device_control_id_to_physical_device_id(physical_id)
+                for physical_id in device_control_env.split(",")
+            ]
+        except ValueError:
+            # The visible set is given as GPU/MIG UUIDs that this platform
+            # cannot resolve to indices (see device_id_to_physical_device_id).
+            # The runtime exposes the listed devices as ordinals in order,
+            # so the logical ID is the visible ordinal.
+            return device_id
         if physical_device_id not in visible_physical_device_ids:
             raise RuntimeError(
                 f"Physical device {physical_device_id} for logical device "
@@ -378,9 +396,15 @@ class Platform:
                 f"visible device ordinal {device_id} is out of range for "
                 f"{cls.device_control_env_var}={device_control_env}"
             )
-        return cls.device_control_id_to_physical_device_id(
-            visible_device_ids[device_id]
-        )
+        try:
+            return cls.device_control_id_to_physical_device_id(
+                visible_device_ids[device_id]
+            )
+        except ValueError:
+            # A GPU/MIG UUID entry that this platform cannot resolve to an
+            # index: fall back to the ordinal, as device_id_to_physical_device_id
+            # does, instead of failing the caller.
+            return device_id
 
     @classmethod
     def import_kernels(cls) -> None:
