@@ -188,6 +188,7 @@ def test_model_tensor_schema(model_id: str):
         "zai-org/GLM-5.3-Flash",
         "tencent/Hy4-preview",
         "tencent/Hy4",
+        "Qwen/Qwen4-35B-A3B",
     }
     if current_platform.is_xpu() and model_id in xpu_unsupported_models:
         pytest.skip(f"{model_id} is not supported on XPU")
