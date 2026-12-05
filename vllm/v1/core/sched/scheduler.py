@@ -4112,14 +4112,15 @@ class Scheduler(SchedulerInterface):
 
         # Async scheduling: mark all in-flight output for rescheduled sync
         # requests as stale so batches computed over invalid KV memory are
-        # dropped upon return. Reset output placeholders so prefill
-        # recomputation starts with clean accounting.
+        # dropped upon return. Reset output placeholders and step counters so
+        # prefill recomputation starts with clean accounting.
         for req_id in sync_failed_req_ids:
             request = self.requests.get(req_id)
             if request is not None:
                 request.drop_stale_output = True
                 request.num_stale_output_tokens = request.num_in_flight_tokens
                 request.num_output_placeholders = 0
+                request.num_output_placeholder_steps = 0
                 if request.spec_token_ids:
                     request.spec_token_ids = []
 
