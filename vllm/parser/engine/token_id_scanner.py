@@ -95,10 +95,25 @@ class TokenIDScanner:
                 return None
         return i, j
 
+    def _decode_batch_text(
+        self, token_ids: Sequence[int], token_texts: tuple[str, ...]
+    ) -> str:
+        joined = "".join(token_texts)
+        if "\ufffd" in joined and self.tokenizer is not None and len(token_ids) > 1:
+            batch_text = self.tokenizer.decode(list(token_ids))
+            if isinstance(batch_text, str):
+                return batch_text
+        return joined
+
     def _update_held_back_text(
-        self, delta_text: str, token_texts: tuple[str, ...]
+        self,
+        delta_text: str,
+        token_texts: tuple[str, ...],
+        token_ids: Sequence[int] = (),
     ) -> None:
-        expected = self._held_back_text + "".join(token_texts)
+        expected = self._held_back_text + self._decode_batch_text(
+            token_ids, token_texts
+        )
         if expected.startswith(delta_text):
             self._held_back_text = expected[len(delta_text) :]
             return
@@ -119,7 +134,9 @@ class TokenIDScanner:
             not self._held_back_text and not delta_token_ids
         ):
             return
-        self._update_held_back_text(delta_text, self._decode_tokens(delta_token_ids))
+        self._update_held_back_text(
+            delta_text, self._decode_tokens(delta_token_ids), delta_token_ids
+        )
 
     _EMPTY: tuple[LexerInput, ...] = ()
 
@@ -159,7 +176,9 @@ class TokenIDScanner:
         if not has_special:
             if effective_text:
                 token_texts = self._decode_tokens(delta_token_ids)
-                self._update_held_back_text(effective_text, token_texts)
+                self._update_held_back_text(
+                    effective_text, token_texts, delta_token_ids
+                )
                 if not prefix_items:
                     return [TextChunk(effective_text, token_texts, len(token_texts))]
                 prefix_items.append(
@@ -170,7 +189,10 @@ class TokenIDScanner:
                     )
                 )
             elif delta_token_ids:
-                self._held_back_text += "".join(self._decode_tokens(delta_token_ids))
+                token_texts = self._decode_tokens(delta_token_ids)
+                self._held_back_text += self._decode_batch_text(
+                    delta_token_ids, token_texts
+                )
             return prefix_items or self._EMPTY
 
         decoded_token_texts = [self._decode_token(tid) for tid in delta_token_ids]

@@ -714,6 +714,92 @@ class TestEndToEndReasoningHoldback:
         assert single_batch == ("thought\n Prefix<channel|>X", " Answer:")
         assert split_batches == single_batch
 
+    def test_partial_buffer_release_with_byte_fallback_tokens(self):
+        """Multi-token UTF-8 byte fallback decodes cleanly for holdback."""
+        byte1_id = 206
+        byte2_id = 207
+        chan_tok_id = 208
+        nel_tok_id = 209
+        x_tok_id = 210
+        space_tok_id = 211
+        answer_tok_id = 212
+        config = gemma4_config()
+
+        def decode_ids(ids):
+            raw = bytearray()
+            pieces = {
+                CHANNEL_START_ID: CHANNEL_START,
+                CHANNEL_END_ID: CHANNEL_END,
+                chan_tok_id: "<chan",
+                nel_tok_id: "nel|>",
+                x_tok_id: "X",
+                space_tok_id: "",
+                answer_tok_id: "Answer:",
+            }
+            out = []
+            for tid in ids:
+                if tid == byte1_id:
+                    raw.append(0xC3)
+                elif tid == byte2_id:
+                    raw.append(0xA9)
+                else:
+                    if raw:
+                        out.append(raw.decode("utf-8", errors="replace"))
+                        raw.clear()
+                    out.append(pieces.get(tid, f"tok{tid}"))
+            if raw:
+                out.append(raw.decode("utf-8", errors="replace"))
+            return "".join(out)
+
+        def make_tok():
+            tok = MagicMock()
+            tok.all_special_tokens = []
+            tok.get_vocab.return_value = {
+                CHANNEL_START: CHANNEL_START_ID,
+                CHANNEL_END: CHANNEL_END_ID,
+            }
+            tok.decode.side_effect = decode_ids
+            return tok
+
+        def run_batches(batches):
+            engine = StreamingParserEngine(config, make_tok())
+            events = []
+            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
+            events.extend(engine.feed("thought\n", [10]))
+            for text, tids in batches:
+                events.extend(engine.feed(text, tids))
+            events.extend(engine.finish())
+            reasoning = "".join(
+                e.value for e in events if e.type == EventType.REASONING_CHUNK
+            )
+            content = "".join(
+                e.value for e in events if e.type == EventType.TEXT_CHUNK
+            )
+            return reasoning, content
+
+        stream_ids = [
+            byte1_id,
+            byte2_id,
+            chan_tok_id,
+            nel_tok_id,
+            x_tok_id,
+            CHANNEL_END_ID,
+            space_tok_id,
+            answer_tok_id,
+        ]
+        single_batch = run_batches(
+            [("é<channel|>X<channel|> Answer:", stream_ids)]
+        )
+        split_batches = run_batches(
+            [
+                ("é", stream_ids[:5]),
+                ("<channel|>X", stream_ids[5:7]),
+                ("<channel|> Answer:", stream_ids[7:]),
+            ]
+        )
+        assert single_batch == ("thought\né<channel|>X", " Answer:")
+        assert split_batches == single_batch
+
 
 _CHANNEL_START_TAG = "<|channel>"
 _CHANNEL_END_TAG = "<channel|>"
