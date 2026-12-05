@@ -1024,8 +1024,7 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     monkeypatch, tp_first, pcp_first, object_delivery
 ):
-    """Only PCP rank 0 / TP rank 0 owns storage; every rank captures and joins
-    the PCP restore collective without publishing rows."""
+    """Non-output ranks capture, and every PCP rank on TP0 joins restoration."""
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     capturer = Mock()
@@ -1069,7 +1068,10 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
     bind.assert_called_once_with(model, capturer)
     pcp_manager = Mock()
     connector.restore_pcp_rows(pcp_manager)
-    capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
+    if tp_first:
+        capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
+    else:
+        capturer.restore_pcp_rows.assert_not_called()
     connector.begin_step(Mock())
     assert connector.prepare_output(Mock()) is None
     capturer.snapshot_routing_data.assert_not_called()

@@ -298,8 +298,11 @@ class AuxOutputWorkerConnector(ABC):
             self._apply_metadata(metadata)
 
     def restore_pcp_rows(self, pcp_manager: PCPManager) -> None:
-        """Restore the step's PCP-sharded rows to global batch order. Every
-        PCP rank must call this after the forward, before `prepare_output`."""
+        """Restore the step's PCP-sharded rows on the output TP rank's group."""
+        # Each PCP group has a fixed TP rank. Only the TP0 group has an output
+        # owner, and all PCP ranks in that group must contribute their rows.
+        if not get_tp_group().is_first_rank:
+            return
         self._capturer.restore_pcp_rows(pcp_manager, write=self._owns_output())
 
     def close(self) -> None:

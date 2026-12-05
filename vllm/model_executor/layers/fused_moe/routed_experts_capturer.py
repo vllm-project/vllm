@@ -184,8 +184,8 @@ class RoutedExpertsCapturer:
         """Map the step's PCP rank rows to global batch order, written to
         `device_buffer` if `write`.
 
-        Every rank of the PCP group must call this after the forward, outside
-        CUDA graphs: one all-gather covers every layer.
+        Every rank of the output PCP group calls this after the forward,
+        outside CUDA graphs. One all-gather covers every layer.
         """
         num_local_tokens = pcp_manager.num_gathered_tokens // self.pcp_size
         gathered = get_pcp_group().all_gather(
