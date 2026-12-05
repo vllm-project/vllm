@@ -62,7 +62,7 @@ arrives, and an update that delivers only one of them fails at finish.
   overrides, `hadamard_size`, re-quantization of checkpoint-quantized layers,
   gpt-oss models, and `fp8_per_block` linear layers whose tensor-parallel
   shards are not multiples of 128.
-- Layers using Humming kernels.
+- The `humming` quantization method (Humming as a kernel backend reloads).
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.
 

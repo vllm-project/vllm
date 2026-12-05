@@ -22,7 +22,7 @@ from vllm.model_executor.utils import (
     set_kernel_parameter,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
+from vllm.utils.humming import keep_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
@@ -96,7 +96,7 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
             allow_input_schema_fallback=self.allow_input_schema_fallback,
         )
         self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        keep_humming_locks(self, layer.weight.device)
 
     def apply_weights(
         self,

@@ -4,8 +4,9 @@
 
 Cold start records each tensor's checkpoint layout before post-load processing
 (PWAL). `begin` views re-laid-out tensors back to that layout on their
-storage, the loaders write the checkpoint in place, and `finish` reruns PWAL,
-which must keep addresses (captured CUDA graphs) and refill derived tensors.
+storage and undoes the renames PWAL made, the loaders write the checkpoint in
+place, and `finish` reruns PWAL, which must keep addresses (captured CUDA
+graphs) and refill derived tensors.
 Between `begin` and a successful `finish` the model must not run; there is
 no rollback, the next full update repairs it.
 
@@ -300,6 +301,25 @@ def _owned(model: torch.nn.Module, t: torch.Tensor) -> bool:
     return ckpt is not None and ckpt[0] is model._ckpt_owner
 
 
+def _undo_renames(model: torch.nn.Module) -> None:
+    """Clear the retired flags cold-start post-load processing set, and the
+    aliases and runtime names it gave checkpoint tensors."""
+    # cold-start modules: LoRA wraps them afterwards, which renames their params
+    for prefix, module in model._ckpt_modules:
+        for name, p in list(module._parameters.items()):
+            if p is None or (hasattr(p, "_ckpt") and not _owned(model, p)):
+                continue
+            p.__dict__.pop("retired", None)
+            if not hasattr(p, "_ckpt"):
+                # created by processing: its aliases stay, and so must its runtime
+                # name, since a rerun may skip `move_parameter` for an existing alias
+                continue
+            p.__dict__.pop("runtime_name", None)
+            full = f"{prefix}.{name}" if prefix else name
+            if full not in model._ckpt_param_names:
+                del module._parameters[name]
+
+
 def _checkpoint_views(
     model: torch.nn.Module,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
@@ -362,6 +382,7 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
             # Reset padding: loaders skip it or fill it, and a load plan skips
             # loader fills. Erases the checkpoint region too.
             t.data.zero_()
+    _undo_renames(model)
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )

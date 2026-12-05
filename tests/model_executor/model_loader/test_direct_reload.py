@@ -13,7 +13,10 @@ post-load processing has the hazards found on real models:
 (f) post-load processing grows a weight (padding): a reload writes it into
     the existing storage to keep its address;
 (g) online quantization: the kernel dtype cannot hold the checkpoint tensor,
-    which its loader quantizes as it arrives.
+    which its loader quantizes as it arrives;
+(h) post-load processing registers a checkpoint tensor and a tensor it created
+    under runtime names and retires a tensor it created, then looks them up by
+    name (Humming).
 
 Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
@@ -42,7 +45,13 @@ from vllm.model_executor.model_loader.reload.direct import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import replace_parameter, retire_parameter
+from vllm.model_executor.utils import (
+    kernel_parameters,
+    move_parameter,
+    replace_parameter,
+    retire_parameter,
+    set_kernel_parameter,
+)
 
 _MODEL_CONFIG = SimpleNamespace(
     word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16
@@ -143,6 +152,22 @@ def _pad(layer):  # (f): kernel layout larger than the checkpoint's
     replace_parameter(layer, "weight", torch.nn.functional.pad(layer.weight, (0, 4)))
 
 
+def _rename_scale(layer):  # (h): Humming-like renames, by name
+    params = kernel_parameters(layer)
+    inv = params["weight_scale_inv"]  # its checkpoint name
+    replace_parameter(layer, "amax", layer.weight.float().abs().amax().reshape(1))
+    amax = kernel_parameters(layer)["amax"]  # created here, live while processing
+    replace_parameter(layer, "weight", (layer.weight * inv / amax).to(torch.bfloat16))
+    if "weight_scale" not in layer._parameters:  # guarded, as Humming kernels
+        move_parameter(layer, "weight_scale_inv", "weight_scale")
+    set_kernel_parameter(layer, "weight_scale", 1.0 / inv)
+    replace_parameter(layer, "act_scale", amax / 448)  # created here
+    if "input_scale" not in layer._parameters:
+        move_parameter(layer, "act_scale", "input_scale")
+    assert {"weight_scale", "input_scale"} <= kernel_parameters(layer).keys()
+    retire_parameter(layer, "amax")
+
+
 def _quantize_int8(weight):  # (g): bf16 checkpoint tensor, int8 kernel tensor
     scale = weight.float().abs().amax() / 127
     return (weight / scale).round().to(torch.int8), scale
@@ -157,6 +182,8 @@ _SHAPES = {
     "engram.weight": ((3, 5), torch.bfloat16),
     "pad.weight": ((4, 4), torch.bfloat16),
     "online.weight": ((4, 6), torch.bfloat16),
+    "rename.weight": ((4, 4), torch.bfloat16),
+    "rename.weight_scale_inv": ((1,), torch.float32),
 }
 _PWAL = {
     "attn.kv_b": None,
@@ -166,6 +193,7 @@ _PWAL = {
     "engram": _pack,
     "pad": _pad,
     "online": _transpose,
+    "rename": _rename_scale,
 }
 
 
@@ -196,7 +224,8 @@ class _ToyModel(torch.nn.Module):
         quantize_on_load(self.online, "weight", _quantize_int8, "weight_scale")
 
     def load_weights(self, weights):
-        params = dict(self.named_parameters())
+        # as LoRA's mapping does, for modules wrapped after cold start
+        params = {n.replace("base_layer.", ""): p for n, p in self.named_parameters()}
         loaded = set()
         for name, weight in weights:
             param = params[name]
@@ -466,6 +495,17 @@ def test_retry_after_aborted_update_matches_cold_start():
     _reload(model, _checkpoint(1.01))
     assert "_direct_reload_begun" not in model.__dict__
     _assert_same(_state(model), _state(_cold_start(_checkpoint(1.01))))
+
+
+def test_reload_of_module_wrapped_after_cold_start():
+    # LoRA wraps layers after cold start, which renames their parameters
+    model = _cold_start(_checkpoint())
+    wrapper = torch.nn.Module()
+    wrapper.base_layer = model.rename
+    model.rename = wrapper
+    _reload(model, _checkpoint(1.01))
+    expected = _state(_cold_start(_checkpoint(1.01)).rename)
+    _assert_same(_state(model.rename.base_layer), expected)
 
 
 def test_start_and_finish_reload_run_direct_reload():
