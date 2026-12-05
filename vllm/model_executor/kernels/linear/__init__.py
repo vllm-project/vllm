@@ -112,8 +112,9 @@ from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     B12xMxfp8LinearKernel,
@@ -250,6 +251,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
     XPUFp8BlockScaledMMKernel,
+    XPUFp8W8A16BlockScaledMMKernel,
     XPUW8A8FP8LinearKernel,
     XPUW8A16FP8LinearKernel,
 )
@@ -295,7 +297,7 @@ def _get_linear_backend(*, quantization: str) -> str:
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
     if not can_implement:
-        raise ValueError(f"Batch invariance on ROCm: {reason}")
+        raise ValueError(f"Batch-invariant FP8: {reason}")
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend not in ("auto", "triton"):
         logger.warning_once(
@@ -385,6 +387,8 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterPerTokenFp8ScaledMMLinearKernel,
         AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
         AiterTritonPerTensorFp8ScaledMMLinearKernel,
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
     "machete": {
@@ -411,6 +415,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     },
     "xpu_woq": {
         XPUW8A16FP8LinearKernel,
+        XPUFp8W8A16BlockScaledMMKernel,
     },
 }
 
@@ -539,6 +544,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         CPUFp8BlockScaledMMKernel,
     ],
     PlatformEnum.XPU: [
+        XPUFp8W8A16BlockScaledMMKernel,
         XPUFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
         BlockWiseTorchFP8ScaledMMLinearKernel,
@@ -603,11 +609,9 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         TorchMxFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # AITER's FlyDSL GEMM; can_implement() claims only the (N, K) shapes
-        # AITER has tuned, the rest fall through to the next kernel. Kept out
-        # of the "aiter" --linear-backend set, which would leave those shapes
-        # without a kernel.
+        # AITER FlyDSL, then AITER Triton: each claims only its tuned (N, K).
         AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and
         # falls through to BF16 emulation (hipBLASLt) elsewhere / on regression.
         RocmDotScaledMxfp8LinearKernel,
@@ -870,7 +874,9 @@ def init_fp8_linear_kernel(
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
-        if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm():
+        if envs.VLLM_BATCH_INVARIANT and (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ):
             force_kernel = _batch_invariant_fp8_kernel(
                 TritonFp8BlockScaledMMKernel,
                 scaled_mm_linear_kernel_config,
@@ -1045,6 +1051,12 @@ def choose_mp_linear_kernel(
         compute_capability=compute_capability,
     )
 
+    prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
+    if prefer_batch_invariant:
+        platform_kernels = sorted(
+            platform_kernels, key=lambda k: not k.supports_batch_invariance()
+        )
+
     failure_reasons = []
     for kernel in platform_kernels:
         if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
@@ -1195,7 +1207,10 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+    if envs.VLLM_BATCH_INVARIANT and platform in (
+        PlatformEnum.CUDA,
+        PlatformEnum.ROCM,
+    ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.

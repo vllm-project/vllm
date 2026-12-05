@@ -304,10 +304,23 @@ def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:
     )
 
 
-def get_hisparse_host_leader_rank(vllm_config: VllmConfig) -> int:
-    """TP rank that creates and writes this node's shared host pool."""
+def get_hisparse_host_leader_rank(
+    vllm_config: VllmConfig, tp_rank: int | None = None
+) -> int:
+    """TP rank that creates and writes this node's shared host pool.
+
+    Args:
+        vllm_config: Engine config; its `local_world_size` sets the node size.
+        tp_rank: TP rank to resolve; defaults to this process's TP rank.
+
+    Returns:
+        The first TP rank on `tp_rank`'s node.
+
+    """
+    if tp_rank is None:
+        tp_rank = get_tensor_model_parallel_rank()
     local_world_size = vllm_config.parallel_config.local_world_size
-    return get_tensor_model_parallel_rank() // local_world_size * local_world_size
+    return tp_rank // local_world_size * local_world_size
 
 
 def get_hisparse_host_block_stride(
@@ -1123,17 +1136,15 @@ def update_hisparse_residency(
             block_ids, update.block_ids, strict=True
         ):
             group_block_ids.extend(update_block_ids)
-    host_values = np.empty((len(pages), 2 + num_groups), dtype=np.int32)
-    host_values[:, 0] = np.repeat(
-        rows, [len(update.pages) for update in updates.values()]
-    )
-    host_values[:, 1] = pages
-    host_values[:, 2:] = np.asarray(block_ids, dtype=np.int32).T
+    host_values = np.empty((2 + num_groups, len(pages)), dtype=np.int32)
+    host_values[0] = np.repeat(rows, [len(update.pages) for update in updates.values()])
+    host_values[1] = pages
+    host_values[2:] = block_ids
     values = async_tensor_h2d(
         host_values, device=request_state_indices.device, dtype=torch.int32
     )
-    state_rows = request_state_indices[values[:, 0]]
-    residency[:, state_rows, values[:, 1]] = values[:, 2:].T
+    state_rows = request_state_indices[values[0]]
+    residency[:, state_rows, values[1]] = values[2:]
 
 
 class HiSparseCacheHandle:
