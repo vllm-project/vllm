@@ -19,6 +19,7 @@ mod output_log;
 mod pause;
 mod profile;
 pub(super) mod render;
+mod sagemaker;
 mod server_info;
 mod sleep;
 mod tokenize;
@@ -137,6 +138,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/metrics", get(metrics::scrape))
         .route("/load", get(load::load))
         .route("/version", get(version::version))
+        // SageMaker
+        .route("/ping", get(health::health).post(health::health))
+        .route("/invocations", post(sagemaker::invocations))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
         .route("/v1/completions", post(openai::completions))
