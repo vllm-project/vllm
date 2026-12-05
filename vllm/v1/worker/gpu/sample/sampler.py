@@ -86,6 +86,9 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Whether a logits processor or thinking-budget forcing modifies a
+        # request's logits before temperature is applied.
+        self.runs_logits_processors = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -98,12 +101,15 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        runs_processors = self.thinking_budget_state.add_request(
+            req_idx, sampling_params
+        )
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            runs_processors |= processor.add_request(req_idx, sampling_params)
+        may_mask = self.sampling_states.masks_logits(req_idx) or runs_processors
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
+        self.runs_logits_processors[req_idx] = runs_processors
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -235,31 +241,38 @@ class Sampler:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        fp32_logits = torch.empty_like(logits, dtype=torch.float32)
+        if not np.any(self.runs_logits_processors[idx_mapping_np]):
+            # Nothing modifies the logits before temperature: apply it while
+            # copying them to FP32, saving a full read and write of the logits.
+            self.sampling_states.apply_temperature(
+                fp32_logits, expanded_idx_mapping, idx_mapping_np, src=logits
+            )
+            logits = fp32_logits
+        else:
+            logits = fp32_logits.copy_(logits)
+            ctx = LogitsContext(
+                expanded_idx_mapping=expanded_idx_mapping,
+                idx_mapping=idx_mapping,
+                idx_mapping_np=idx_mapping_np,
+                expanded_local_pos=expanded_local_pos,
+                input_ids=input_ids,
+                pos=pos,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+            )
 
-        ctx = LogitsContext(
-            expanded_idx_mapping=expanded_idx_mapping,
-            idx_mapping=idx_mapping,
-            idx_mapping_np=idx_mapping_np,
-            expanded_local_pos=expanded_local_pos,
-            input_ids=input_ids,
-            pos=pos,
-            seq_lens_upper_bound_np=seq_lens_upper_bound_np,
-        )
+            # Apply logits processors (native + any custom).
+            for processor in self.logits_processors:
+                logits = processor.apply(logits, ctx)
 
-        # Apply logits processors (native + any custom).
-        for processor in self.logits_processors:
-            logits = processor.apply(logits, ctx)
+            # Forcing runs last so no stage can overwrite the forced end marker
+            # or weaken it by scaling.
+            self.thinking_budget_state.apply(logits, ctx)
 
-        # Forcing runs last so no stage can overwrite the forced end marker
-        # or weaken it by scaling.
-        self.thinking_budget_state.apply(logits, ctx)
-
-        # Apply temperature in place.
-        self.sampling_states.apply_temperature(
-            logits, expanded_idx_mapping, idx_mapping_np
-        )
+            # Apply temperature in place.
+            self.sampling_states.apply_temperature(
+                logits, expanded_idx_mapping, idx_mapping_np
+            )
 
         # Apply min_p in place.
         self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
