@@ -204,6 +204,7 @@ def test_uuid_only_image_survives_gpu_embedding_eviction(
         "Qwen/Qwen3-VL-2B-Instruct",
         enforce_eager=True,
         gpu_memory_utilization=0.5,
+        enable_chunked_prefill=True,
         enable_prefix_caching=True,
         enable_mm_processor_stats=True,
         max_num_batched_tokens=1024,
@@ -217,7 +218,7 @@ def test_uuid_only_image_survives_gpu_embedding_eviction(
         mm_processor_cache_gb=0.01,
         ec_transfer_config=ec_config,
     ) as runner:
-        llm = runner.model
+        llm = runner.get_llm()
         (fresh,) = llm.generate(prompt, params, use_tqdm=False)
         assert fresh.outputs[0].token_ids
         assert _count_encoder_calls(llm) == 1
