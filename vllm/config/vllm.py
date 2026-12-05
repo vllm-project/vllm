@@ -890,8 +890,11 @@ class VllmConfig:
         gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
         bf16. Plain "mxfp4" is excluded: as an online shorthand it also
         quantizes Linear layers. An online quantization_config that quantizes
-        Linear layers (linear or targets) is excluded; a moe-only one is not."""
+        Linear layers (linear or targets) is excluded; a moe-only one is not.
+        FlashInfer's batch-invariant GEMM has no such lookup: it picks its
+        configuration inside its op at run time."""
         from vllm.model_executor.determinism import batch_invariant_configs as bi
+        from vllm.utils.flashinfer import has_flashinfer_batch_invariant_gemm
 
         model = self.model_config
         if (
@@ -901,6 +904,7 @@ class VllmConfig:
             or model.dtype != torch.bfloat16
             or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
+            or has_flashinfer_batch_invariant_gemm()
         ):
             return False
         quant_cfg = getattr(model, "quantization_config", None)
