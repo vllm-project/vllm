@@ -1126,6 +1126,7 @@ def test_gdn_logprobs_bitwise_batch_invariance_bs1_vs_bsN(backend, enforce_eager
         dtype="auto",
         gpu_memory_utilization=0.9,
         enforce_eager=enforce_eager,
+        enable_prefix_caching=False,
         attention_config={"backend": backend},
     )
 
