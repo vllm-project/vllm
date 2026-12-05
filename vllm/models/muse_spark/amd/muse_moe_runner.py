@@ -22,6 +22,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -75,7 +76,19 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.muse_spark.amd.ops.column_sharded_finalize import (
+    column_sharded_finalize,
+    route_sum_squares,
+)
 from vllm.models.muse_spark.amd.ops.fused_norm_expand import take_expanded
+from vllm.models.muse_spark.amd.staged_moe import (
+    ColumnShardedDownWeights,
+    ColumnShardedRoutes,
+    all_gather_columns,
+    column_sharded_down_supported,
+    staged_fused_moe,
+    staged_moe_supported,
+)
 from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
 from vllm.models.muse_spark.common.moe import (
     MuseSparkConsolidatedRoutedExperts,
@@ -83,9 +96,17 @@ from vllm.models.muse_spark.common.moe import (
     needs_pre_norm_all_reduce,
 )
 
+logger = init_logger(__name__)
+
 _FINALIZE_CHUNK_ELEMS = 32 * 1024 * 1024
 # Below this, one custom all-reduce beats the two-RCCL-kernel RS + AG pair.
 _TOKEN_SHARDED_MIN_TOKENS = 256
+# Under TP, batches up to this size keep the repeated input: with 256 experts
+# the extra sorting and quantization cost more than the smaller input saves.
+_STAGED_TP_MIN_TOKENS = 65
+# Below this, the column-sharded down projection's gathers and narrower GEMM
+# cost more than the per-route reduce-scatter they replace.
+_COLUMN_SHARDED_MIN_TOKENS = 1024
 # Set while the model's residual stream is token-sharded across the TP ranks.
 _token_sharded_output = False
 
@@ -176,6 +197,17 @@ class MuseSparkQuarkOCPMXMoEQuantConfig(FusedMoEQuantConfig):
     post_expert_norm_fn: Callable[..., torch.Tensor] | None = None
 
 
+def _fused_post_expert_norm(
+    post_expert_norm_fn: Callable[..., torch.Tensor],
+) -> MuseSparkRMSNorm | None:
+    """The norm behind `post_expert_norm_fn` when the fused finalize kernels
+    can apply it, else None."""
+    norm = getattr(post_expert_norm_fn, "__self__", None)
+    if isinstance(norm, MuseSparkRMSNorm) and norm.variance_size_override is None:
+        return norm
+    return None
+
+
 class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
     """Apply MuseSpark's per-route norm before router weighting and reduction."""
 
@@ -184,7 +216,8 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
         post_expert_norm_fn: Callable[..., torch.Tensor],
         *,
         pre_norm_all_reduce: bool,
-        take_route_output: Callable[[], torch.Tensor | None] | None = None,
+        take_route_output: Callable[[], torch.Tensor | ColumnShardedRoutes | None]
+        | None = None,
         take_route_expert_map: Callable[[], torch.Tensor | None] | None = None,
     ) -> None:
         self.post_expert_norm_fn = post_expert_norm_fn
@@ -197,13 +230,7 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             else torch.float32
         )
         self.rs_min_tokens = _TOKEN_SHARDED_MIN_TOKENS
-        norm = getattr(post_expert_norm_fn, "__self__", None)
-        self.fused_norm = (
-            norm
-            if isinstance(norm, MuseSparkRMSNorm)
-            and norm.variance_size_override is None
-            else None
-        )
+        self.fused_norm = _fused_post_expert_norm(post_expert_norm_fn)
 
     @staticmethod
     def _chunk_size(top_k: int, hidden_dim: int) -> int:
@@ -223,15 +250,19 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
                 "Muse Spark requires router weights after the post-expert norm."
             )
 
-        if self.take_route_output is not None:
-            route_output = self.take_route_output()
-            if route_output is not None:
-                fused_expert_output = route_output
         expert_map = (
             self.take_route_expert_map()
             if self.take_route_expert_map is not None
             else None
         )
+        if self.take_route_output is not None:
+            route_output = self.take_route_output()
+            if isinstance(route_output, ColumnShardedRoutes):
+                return self._column_sharded_finalize(
+                    route_output.routes, topk_weights, output
+                )
+            if route_output is not None:
+                fused_expert_output = route_output
         num_tokens, top_k = topk_ids.shape
         hidden_dim = fused_expert_output.shape[-1]
         routed = fused_expert_output.view(num_tokens, top_k, hidden_dim)
@@ -319,6 +350,45 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
 
         return output
 
+    def _column_sharded_finalize(
+        self,
+        routes: torch.Tensor,
+        topk_weights: torch.Tensor,
+        output: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Finalize routes held as column shards `[T, top_k, H / tp]` (see
+        `staged_moe`): all-reduce each route's sum of squares,
+        normalize and weight-sum the local columns, then all-gather them."""
+        norm = self.fused_norm
+        assert norm is not None
+        num_tokens, _, cols = routes.shape
+        tp_size = get_tensor_model_parallel_world_size()
+        rank = get_tensor_model_parallel_rank()
+        weight = (
+            norm.weight[rank * cols : (rank + 1) * cols] if norm.has_weight else None
+        )
+        sum_squares = route_sum_squares(
+            routes, weight, norm.fused_gain_center, norm.applies_weight_before_norm
+        )
+        sum_squares = tensor_model_parallel_all_reduce(sum_squares)
+        if output is None:
+            output = routes.new_empty((num_tokens, cols * tp_size))
+        local = routes.new_empty((num_tokens, cols), dtype=output.dtype)
+        column_sharded_finalize(
+            routes,
+            weight,
+            topk_weights,
+            sum_squares,
+            cols * tp_size,
+            norm.variance_epsilon,
+            norm.fused_gain_center,
+            norm.applies_weight_before_norm,
+            local,
+        )
+        if output.is_contiguous():
+            return all_gather_columns(local, out=output)
+        return output.copy_(all_gather_columns(local))
+
     def _token_sharded_finalize(
         self,
         rows: torch.Tensor,
@@ -376,16 +446,18 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
 class _RouteOutputHandoff:
     """Hand the experts' per-route buffer to the finalize instead of copying it."""
 
-    _route_output: torch.Tensor | None = None
+    _route_output: torch.Tensor | ColumnShardedRoutes | None = None
     _route_expert_map: torch.Tensor | None = None
 
     def _park_route_output(
-        self, route_output: torch.Tensor, expert_map: torch.Tensor | None = None
+        self,
+        route_output: torch.Tensor | ColumnShardedRoutes,
+        expert_map: torch.Tensor | None = None,
     ) -> None:
         self._route_output = route_output
         self._route_expert_map = expert_map
 
-    def _take_route_output(self) -> torch.Tensor | None:
+    def _take_route_output(self) -> torch.Tensor | ColumnShardedRoutes | None:
         route_output, self._route_output = self._route_output, None
         return route_output
 
@@ -518,6 +590,23 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
         if quant_config.post_expert_norm_fn is None:
             raise ValueError("Muse Spark post-expert norm is not configured.")
 
+    def uses_staged_moe(self, num_tokens: int) -> bool:
+        """Whether a batch of `num_tokens` takes one input row per token
+        instead of one per route. Only `MuseSparkAiterMxfp4Experts` does."""
+        return False
+
+    def _apply_staged(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        """Run a batch for which `uses_staged_moe` holds and park its routes."""
+        raise NotImplementedError
+
     def _unit_weights(
         self, num_routes: int, width: int, device: torch.device
     ) -> torch.Tensor:
@@ -595,6 +684,15 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
 
         # One pre-quantized row per token (Ulysses FP4 gather), or None.
         prequant = take_prequant(hidden_states)
+        if (
+            prequant is None
+            and a1q_scale is None
+            and expert_tokens_meta is None
+            and self.uses_staged_moe(num_tokens)
+        ):
+            self._apply_staged(output, hidden_states, w1, w2, topk_ids, expert_map)
+            return
+
         if prequant is not None:
             a1, a1_scale = prequant
             if expert_map is not None:
@@ -671,9 +769,109 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
 
 
 class MuseSparkAiterMxfp4Experts(MuseSparkAiterRouteExperts, AiterMxfp4Experts):
-    """AITER MXFP4 experts that return one unweighted output per route."""
+    """AITER MXFP4 experts that return one unweighted output per route.
+
+    Batch sizes for which `uses_staged_moe` holds take one input row
+    per token and run on the native `[T, top_k]` routes; the others take the
+    input repeated `top_k` times, with one top-1 route per row.
+    """
 
     _MUSE_QUANT_CONFIG = MuseSparkQuarkOCPMXMoEQuantConfig
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ) -> None:
+        super().__init__(moe_config, quant_config)
+        self._column_sharded_down: ColumnShardedDownWeights | None = None
+        self._weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._expert_map: torch.Tensor | None = None
+        self._staged_cache: dict[int, bool] = {}
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        column_shard = getattr(layer, "w2_column_shard", None)
+        if column_shard is not None:
+            del layer.w2_column_shard
+        moe = self.moe_config
+        padded = (
+            moe.hidden_dim != moe.hidden_dim_unpadded
+            or moe.intermediate_size_per_partition
+            != moe.intermediate_size_per_partition_unpadded
+            or bool(moe.intermediate_pad)
+        )
+        if (
+            padded
+            or moe.activation != MoEActivation.SILU
+            or moe.in_dtype != torch.bfloat16
+        ):
+            return
+        self._weights = (layer.w13_weight, layer.w2_weight)
+        if moe.moe_parallel_config.use_ep:
+            # The canonical -1/local-slot map; apply() receives AITER's mask.
+            self._expert_map = layer._expert_map
+        quant_config = self.quant_config
+        assert isinstance(quant_config, MuseSparkQuarkOCPMXMoEQuantConfig)
+        assert quant_config.post_expert_norm_fn is not None
+        # The column-sharded finalize has only the fused norm kernels.
+        if _fused_post_expert_norm(quant_config.post_expert_norm_fn) is not None:
+            self._column_sharded_down = column_shard
+
+    def uses_staged_moe(self, num_tokens: int) -> bool:
+        """Whether a batch of `num_tokens` runs on the native routes through
+        AITER's two-stage API, so the pre-expert norm writes one row per token
+        instead of one per route."""
+        if self._weights is None or num_tokens == 0:
+            return False
+        cached = self._staged_cache.get(num_tokens)
+        if cached is None:
+            use_ep = self._expert_map is not None
+            cached = (
+                use_ep or num_tokens >= _STAGED_TP_MIN_TOKENS
+            ) and staged_moe_supported(
+                num_tokens,
+                self.moe_config.experts_per_token,
+                *self._weights,
+                is_ep=use_ep,
+            )
+            self._staged_cache[num_tokens] = cached
+        return cached
+
+    def _apply_staged(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+    ) -> None:
+        num_tokens, top_k = topk_ids.shape
+        quant_config = self.quant_config
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        column_weights = self._column_sharded_down
+        if (
+            num_tokens < _COLUMN_SHARDED_MIN_TOKENS
+            or torch.cuda.is_current_stream_capturing()
+            or not output.is_contiguous()
+        ):
+            column_weights = None
+        route_output = staged_fused_moe(
+            hidden_states.contiguous(),
+            w1,
+            w2,
+            topk_ids.to(torch.int32),
+            self._unit_weights(num_tokens, top_k, topk_ids.device),
+            quant_config.w1_scale,
+            quant_config.w2_scale,
+            output,
+            expert_mask=expert_map,
+            moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
+            column_weights=column_weights,
+        )
+        self._park_route_output(route_output, self._expert_map)
 
 
 class MuseSparkAiterFp8Experts(MuseSparkAiterRouteExperts, AiterFp8ChannelExperts):
@@ -870,6 +1068,13 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
                 f"{self.mxfp4_backend.value}."
             )
 
+    def uses_staged_moe(self, num_tokens: int) -> bool:
+        """See `MuseSparkAiterMxfp4Experts.uses_staged_moe`."""
+        experts = getattr(self.moe_kernel, "fused_experts", None)
+        return isinstance(experts, MuseSparkAiterMxfp4Experts) and (
+            experts.uses_staged_moe(num_tokens)
+        )
+
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
     ) -> MuseSparkQuarkOCPMXMoEQuantConfig:
@@ -887,6 +1092,23 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
             },
             post_expert_norm_fn=post_expert_norm_fn,
         )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if column_sharded_down_supported(layer.moe_config):
+            # From the checkpoint layout, before the AITER shuffle below; the
+            # experts take it over when the kernel is built.
+            weights = ColumnShardedDownWeights.from_checkpoint(
+                layer.w2_weight.data, layer.w2_weight_scale.data
+            )
+            layer.w2_column_shard = weights
+            logger.info_once(
+                "MuseSpark column-sharded MoE down projection: %.2f GiB of "
+                "extra w2 per MXFP4 layer on each rank, used for batches of "
+                ">= %d tokens.",
+                (weights.w2.nbytes + weights.w2_scale.nbytes) / 2**30,
+                _COLUMN_SHARDED_MIN_TOKENS,
+            )
+        super().process_weights_after_loading(layer)
 
 
 def _quantize_experts_to_mxfp4(
