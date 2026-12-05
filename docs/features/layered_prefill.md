@@ -38,7 +38,9 @@ batches finish on downstream ranks.
   This covers most models that support pipeline parallelism. Hybrid models are
   supported. A multimodal model is supported when the layers that must run in
   the first group, such as deepstack injections, still fall inside it: the same
-  constraint pipeline parallelism applies to `start_layer`.
+  constraint pipeline parallelism applies to `start_layer`. Hybrid prefix
+  caching splits prefill at Mamba checkpoint boundaries and lets a chunk
+  finish before its state is reused.
 - TP, PP and EP are supported. Speculative decoding, data and context
   parallelism, DBO, EPLB and KV/encoder transfer connectors are not yet
   supported.

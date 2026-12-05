@@ -11,6 +11,7 @@ Requests resuming from it then restore a truncated state (#43559).
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -38,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -838,13 +839,12 @@ def _mock_runner_output(
     )
 
 
-@pytest.mark.parametrize("spec", PREFILL_SPLIT_SPECS, ids=lambda s: s.id)
-def test_mamba_prefill_split_declarative_matrix(
+def _make_prefill_split_scheduler(
     spec: PrefillSplitSpec,
-    _opt_model_config: ModelConfig,
-) -> None:
-    """Declarative end-to-end matrix of real Scheduler prefill chunking,
-    detached checkpoint export, and resulting Mamba prefix-cache positions."""
+    model_config: ModelConfig,
+    *,
+    layered: bool = False,
+) -> Scheduler:
     max_model_len = max(2048, spec.prompt_len + spec.resumed_output_len + 64)
     num_blocks = max(256, cdiv(max_model_len, spec.hash_block_size) + 64)
     scheduler_config = SchedulerConfig(
@@ -853,7 +853,9 @@ def test_mamba_prefill_split_declarative_matrix(
         max_model_len=max_model_len,
         long_prefill_token_threshold=spec.long_prefill_threshold,
         enable_chunked_prefill=True,
-        is_encoder_decoder=_opt_model_config.is_encoder_decoder,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        num_layer_groups=2 if layered else 1,
+        async_scheduling=True if layered else None,
         watermark=0.0,
         scheduler_reserve_full_isl=False,
     )
@@ -880,9 +882,11 @@ def test_mamba_prefill_split_declarative_matrix(
     )
     vllm_config = VllmConfig(
         scheduler_config=scheduler_config,
-        model_config=_opt_model_config,
+        model_config=model_config,
         cache_config=cache_config,
-        parallel_config=ParallelConfig(),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="mp" if layered else None,
+        ),
         kv_transfer_config=kv_transfer_config,
     )
     vllm_config.num_hash_lookahead_tokens = spec.lookahead
@@ -916,7 +920,12 @@ def test_mamba_prefill_split_declarative_matrix(
         ],
         prefix_cache_retention_interval=spec.retention_interval,
     )
-    scheduler = Scheduler(
+    scheduler_cls = (
+        cast(type[Scheduler], scheduler_config.get_scheduler_cls())
+        if layered
+        else Scheduler
+    )
+    return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=spec.block_size,
@@ -924,6 +933,69 @@ def test_mamba_prefill_split_declarative_matrix(
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
+
+def test_layered_mamba_prefill_uses_chunk_boundary_for_checkpoint(
+    _opt_model_config: ModelConfig,
+) -> None:
+    scheduler = _make_prefill_split_scheduler(
+        PrefillSplitSpec(id="layered", prompt_len=97), _opt_model_config, layered=True
+    )
+    producer, follower = create_requests(2, num_tokens=97, same_prompt=True)
+    scheduler.add_request(producer)
+    first_group = scheduler.schedule()
+    assert first_group.num_scheduled_tokens == {producer.request_id: 64}
+    assert scheduler.kv_cache_manager.get_computed_blocks(follower)[1] == 0
+    scheduler.update_from_output(first_group, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    last_group = scheduler.schedule()
+    assert last_group.layered_completion_output is not None
+    scheduler.update_from_output(
+        last_group, _mock_runner_output(last_group, scheduler.requests)
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(follower)[1] == 64
+
+
+def test_layered_mamba_waits_for_partial_checkpoint_before_continuing(
+    _opt_model_config: ModelConfig,
+) -> None:
+    scheduler = _make_prefill_split_scheduler(
+        PrefillSplitSpec(id="layered", prompt_len=97, checkpoint_blocks=0),
+        _opt_model_config,
+        layered=True,
+    )
+    producer, follower = create_requests(2, num_tokens=97, same_prompt=True)
+    scheduler.add_request(producer)
+    for _ in range(3):
+        group = scheduler.schedule()
+        scheduler.update_from_output(
+            group, _mock_runner_output(group, scheduler.requests)
+        )
+    partial = scheduler.schedule()
+    assert partial.layered_completion_output is not None
+    assert partial.layered_completion_output.num_scheduled_tokens == {
+        producer.request_id: 32
+    }
+    assert scheduler.kv_cache_manager.get_computed_blocks(follower)[1] == 64
+
+    # A later group must wait for this chunk to publish its partial Mamba state.
+    blocked = scheduler.schedule()
+    assert not blocked.num_scheduled_tokens
+    scheduler.update_from_output(
+        partial, _mock_runner_output(partial, scheduler.requests)
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(follower)[1] == 96
+    scheduler.update_from_output(blocked, EMPTY_MODEL_RUNNER_OUTPUT)
+    assert scheduler.schedule().num_scheduled_tokens == {producer.request_id: 1}
+
+
+@pytest.mark.parametrize("spec", PREFILL_SPLIT_SPECS, ids=lambda s: s.id)
+def test_mamba_prefill_split_declarative_matrix(
+    spec: PrefillSplitSpec,
+    _opt_model_config: ModelConfig,
+) -> None:
+    """Declarative end-to-end matrix of real Scheduler prefill chunking,
+    detached checkpoint export, and resulting Mamba prefix-cache positions."""
+    scheduler = _make_prefill_split_scheduler(spec, _opt_model_config)
     init_none_hash(sha256)
     hasher = get_request_block_hasher(spec.hash_block_size, sha256, spec.lookahead)
     base_tokens = [100 + i for i in range(spec.prompt_len + spec.resumed_output_len)]

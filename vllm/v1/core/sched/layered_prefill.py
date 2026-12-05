@@ -35,6 +35,9 @@ class LayeredPrefillScheduler(Scheduler):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        # Detached checkpoints publish during allocation. Layered prefill
+        # caches Mamba state at completed chunk boundaries instead.
+        self.mamba_has_prefill_checkpoint_blocks = False
         self._num_groups = self.scheduler_config.num_layer_groups
         self._pending: deque[_PrefillBatch] = deque()
         self._stages: list[_PrefillBatch | None] = [
@@ -268,6 +271,14 @@ class LayeredPrefillScheduler(Scheduler):
             for req in running
             if req.request_id not in pinned
             and (admit_prefills or not self._is_prefilling(req))
+            # Let the last prefill chunk publish its Mamba state before decode
+            # can reuse that state slot or prepare a copy-on-write.
+            and not (
+                self.need_mamba_block_aligned_split
+                and req.num_in_flight_tokens
+                and req.num_computed_tokens - req.num_in_flight_tokens
+                < max(req.num_prompt_tokens, req.num_tokens - 1)
+            )
         ]
         self.running.sort(key=self._is_prefilling)
         hidden_running = len(running) - len(self.running)
@@ -289,7 +300,8 @@ class LayeredPrefillScheduler(Scheduler):
                 req.num_in_flight_tokens > 0
                 and not self._is_prefilling(req)
                 and req.num_output_tokens + 1 < req.max_tokens
-                for req in self.running
+                for req in running
+                if req.request_id not in pinned
             )
         else:
             self.waiting = create_request_queue(self.policy)
@@ -373,13 +385,19 @@ class LayeredPrefillScheduler(Scheduler):
         # the super() call below), so add back this tick's tokens and leave out
         # tokens from newer ticks whose KV is not written yet.
         for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
-            if (request := self.requests.get(req_id)) is not None:
-                settled = (
-                    request.num_computed_tokens
-                    - request.num_in_flight_tokens
-                    + num_scheduled
-                )
-                self.kv_cache_manager.cache_blocks(request, settled)
+            request = self.requests.get(req_id)
+            if (
+                request is None
+                or request.status != RequestStatus.RUNNING
+                or request.num_stale_output_tokens
+            ):
+                continue
+            settled = (
+                request.num_computed_tokens
+                - request.num_in_flight_tokens
+                + num_scheduled
+            )
+            self.kv_cache_manager.cache_blocks(request, settled)
         return super().update_from_output(scheduler_output, model_runner_output)
 
 
