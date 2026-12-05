@@ -15,11 +15,16 @@ from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
 
 
-def _metrics(pairs, num_spec_tokens=3, detailed=False):
+def _metrics(pairs, num_spec_tokens=3, detailed=False, anchors=None, rejected=None):
     s = RequestSpecDecodeMetrics.new(num_spec_tokens)
-    for k, j in pairs:
+    for i, (k, j) in enumerate(pairs):
         s.observe(
-            num_draft_tokens=k, num_accepted=j, num_verified_tokens=k, detailed=detailed
+            num_draft_tokens=k,
+            num_accepted=j,
+            num_verified_tokens=k,
+            detailed=detailed,
+            anchor_position=None if anchors is None else anchors[i],
+            num_rejected=None if rejected is None else rejected[i],
         )
     return s
 
@@ -71,9 +76,45 @@ def test_to_dict_detailed_appends_per_step_arrays():
     assert d["per_step_accepted"] == [3, 2, 0]
     assert d["per_step_drafted"] == [3, 3, 3]
     assert d["per_step_verified"] == [3, 3, 3]
+    # Anchor/rejected arrays are only emitted when a producer records them.
+    assert "per_step_anchor_positions" not in d
+    assert "per_step_rejected" not in d
     # summary fields still present in detailed mode
     assert d["num_spec_steps"] == 3
     assert d["num_accepted_draft_tokens"] == 5
+
+
+def test_observe_detailed_records_anchor_positions_and_rejected():
+    # Anchors are the absolute context positions each draft block was proposed
+    # from; rejected counts the scheduled draft slots rolled back at verify.
+    s = _metrics(
+        [(3, 3), (3, 2), (3, 0)],
+        detailed=True,
+        anchors=[1, 5, 7],
+        rejected=[0, 2, 3],
+    )
+    assert s.per_step_anchor_positions == [1, 5, 7]
+    assert s.per_step_rejected == [0, 2, 3]
+    d = s.to_dict()
+    assert d["per_step_anchor_positions"] == [1, 5, 7]
+    assert d["per_step_rejected"] == [0, 2, 3]
+    # The other per-step arrays stay aligned with the anchors.
+    assert d["per_step_accepted"] == [3, 2, 0]
+
+
+def test_observe_summary_omits_anchor_positions_and_rejected():
+    s = _metrics([(3, 1)], anchors=[7], rejected=[2])
+    assert s.per_step_anchor_positions == []
+    assert s.per_step_rejected == []
+    d = s.to_dict()
+    assert "per_step_anchor_positions" not in d
+    assert "per_step_rejected" not in d
+
+
+def test_anchor_position_stale_sentinel_survives():
+    # -1 marks a step whose position was lost to a preemption reset.
+    s = _metrics([(2, 1)], detailed=True, anchors=[-1], rejected=[1])
+    assert s.to_dict()["per_step_anchor_positions"] == [-1]
 
 
 def test_to_dict_histogram_is_dense_list_indexed_by_j():
@@ -119,7 +160,12 @@ def test_engine_core_output_round_trips_spec_decode_metrics():
     # when absent. ``new_token_ids`` is EngineCoreOutput's required "tokens
     # generated this step" field -- a dummy value here since we only exercise
     # spec_decode_metrics.
-    metrics = _metrics([(3, 0), (3, 3), (3, 2)], detailed=True)
+    metrics = _metrics(
+        [(3, 0), (3, 3), (3, 2)],
+        detailed=True,
+        anchors=[1, 2, 6],
+        rejected=[3, 0, 1],
+    )
     out = EngineCoreOutput(
         request_id="r1", new_token_ids=[1, 2], spec_decode_metrics=metrics
     )
@@ -128,6 +174,8 @@ def test_engine_core_output_round_trips_spec_decode_metrics():
     assert decoded.spec_decode_metrics.histogram == [1, 0, 1, 1]
     assert decoded.spec_decode_metrics.num_draft_tokens == 9
     assert decoded.spec_decode_metrics.per_step_accepted == [0, 3, 2]
+    assert decoded.spec_decode_metrics.per_step_anchor_positions == [1, 2, 6]
+    assert decoded.spec_decode_metrics.per_step_rejected == [3, 0, 1]
 
     without = EngineCoreOutput(request_id="r2", new_token_ids=[1])
     decoded_without = decoder.decode(msgspec.msgpack.encode(without))

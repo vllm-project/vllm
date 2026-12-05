@@ -2617,6 +2617,24 @@ class Scheduler(SchedulerInterface):
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
+
+                detailed = self.spec_decode_metrics_level == "detailed"
+                # Absolute position of the token this step's draft block was
+                # proposed from: the computed prefix at the start of the step.
+                # Later in-flight steps have already advanced num_computed_tokens
+                # optimistically, so subtract them and this step's own scheduled
+                # tokens. Read before the rollback below. A stale output lost its
+                # positions to the preemption reset, so it has no anchor.
+                anchor_position: int | None = None
+                if detailed:
+                    anchor_position = (
+                        -1
+                        if output_is_stale
+                        else request.num_computed_tokens
+                        - request.num_in_flight_tokens
+                        - num_tokens_scheduled
+                    )
+
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
                 # tokens). A stale rejection count predates the preemption
@@ -2637,8 +2655,10 @@ class Scheduler(SchedulerInterface):
                     request.spec_decode_metrics.observe(
                         num_draft_tokens=num_draft_tokens,
                         num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
+                        detailed=detailed,
                         num_verified_tokens=num_verified,
+                        anchor_position=anchor_position,
+                        num_rejected=num_rejected,
                     )
 
             # Frees inputs held back by pending output placeholders.

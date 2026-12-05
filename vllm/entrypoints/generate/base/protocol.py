@@ -101,6 +101,11 @@ class SpeculativeDecodingMetrics(OpenAIBaseModel):
     per_step_accepted: list[int] | None = None
     per_step_drafted: list[int] | None = None
     per_step_verified: list[int] | None = None
+    # Absolute context position each step's draft block was proposed from
+    # (0-based, -1 when unknown after preemption), and the number of scheduled
+    # draft slots rejected at verification (the KV-rollback count when applied).
+    per_step_anchor_positions: list[int] | None = None
+    per_step_rejected: list[int] | None = None
 
 
 class PerRequestMetrics(OpenAIBaseModel):

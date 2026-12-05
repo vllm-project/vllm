@@ -3382,6 +3382,8 @@ def test_schedule_spec_decoding_stats(
         assert payload["acceptance_histogram"] == expected_per_req[i]
         assert payload["num_draft_tokens"] == len(spec_tokens[i])
         assert "per_step_accepted" not in payload  # summary level
+        assert "per_step_anchor_positions" not in payload
+        assert "per_step_rejected" not in payload
 
 
 def _run_spec_verify_steps(
@@ -3454,7 +3456,94 @@ def test_per_request_spec_decode_detailed_records_per_step(
     assert payload["per_step_accepted"] == [3, 1, 0]
     assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
     assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
+    # Prompts are one token: the prefill sample anchors the first block at
+    # position 1; each following anchor advances by accepted + bonus token.
+    assert payload["per_step_anchor_positions"] == [1, 5, 7]
+    assert payload["per_step_rejected"] == [0, 2, 3]
     assert payload["num_spec_steps"] == 3
+
+
+def test_detailed_anchor_positions_under_async_scheduling():
+    # Two verify steps in flight at once: scheduling the later step advances
+    # num_computed_tokens optimistically, so the earlier step's anchor must
+    # subtract the later step's scheduled tokens.
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        num_speculative_tokens=3,
+        per_request_spec_decode_metrics="detailed",
+    )
+    [req] = create_requests(num_requests=1, num_tokens=1)
+    scheduler.add_request(req)
+    rid = req.request_id
+
+    def _output(token_ids):
+        return ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[token_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
+
+    prefill = scheduler.schedule()
+    verify1 = scheduler.schedule()
+    scheduler.update_from_output(prefill, _output([0]))
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds([rid], [[1, 2, 3]]), verify1
+    )
+    verify2 = scheduler.schedule()
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds([rid], [[5, 6, 7]]), verify2
+    )
+
+    # verify1 accepts all three drafts, verify2 accepts one.
+    scheduler.update_from_output(verify1, _output([1, 2, 3, 4]))
+    scheduler.update_from_output(verify2, _output([5, 8]))
+
+    spec_decode_metrics = scheduler.requests[rid].spec_decode_metrics
+    assert spec_decode_metrics is not None
+    payload = spec_decode_metrics.to_dict()
+    assert payload["per_step_anchor_positions"] == [1, 5]
+    assert payload["per_step_rejected"] == [0, 2]
+
+
+def test_detailed_anchor_position_stale_after_preemption():
+    # A request preempted while its verify step is in flight delivers that
+    # step's tokens stale, so its absolute anchor position is no longer known.
+    scheduler = create_scheduler(
+        num_speculative_tokens=3,
+        per_request_spec_decode_metrics="detailed",
+    )
+    [victim] = create_requests(num_requests=1, num_tokens=1)
+    rid = victim.request_id
+    scheduler.add_request(victim)
+
+    def _output(token_ids):
+        return ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[token_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
+
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, _output([0]))
+    scheduler.update_draft_token_ids(DraftTokenIds([rid], [[1, 2, 3]]))
+    verify = scheduler.schedule()
+    assert verify.num_scheduled_tokens[rid] == 4
+
+    scheduler._preempt_request(victim, 0.0)
+    assert victim.status == RequestStatus.PREEMPTED
+    assert victim.num_stale_output_tokens == 4
+
+    scheduler.update_from_output(verify, _output([1, 2, 3, 4]))
+
+    spec_decode_metrics = scheduler.requests[rid].spec_decode_metrics
+    assert spec_decode_metrics is not None
+    payload = spec_decode_metrics.to_dict()
+    assert payload["per_step_anchor_positions"] == [-1]
+    assert payload["per_step_rejected"] == [0]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():

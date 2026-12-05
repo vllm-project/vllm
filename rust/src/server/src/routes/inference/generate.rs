@@ -1167,11 +1167,15 @@ mod tests {
             per_step_drafted: vec![2, 2],
             num_verified_tokens: 3,
             per_step_verified: vec![2, 1],
+            per_step_anchor_positions: vec![1, 4],
+            per_step_rejected: vec![1, 0],
         });
         assert_eq!(detailed.per_step_accepted, Some(vec![1, 2]));
         assert_eq!(detailed.per_step_drafted, Some(vec![2, 2]));
         assert_eq!(detailed.num_verified_draft_tokens, 3);
         assert_eq!(detailed.per_step_verified, Some(vec![2, 1]));
+        assert_eq!(detailed.per_step_anchor_positions, Some(vec![1, 4]));
+        assert_eq!(detailed.per_step_rejected, Some(vec![1, 0]));
     }
 
     #[test]
@@ -1262,10 +1266,12 @@ mod tests {
         );
         let json = serde_json::to_value(&response).expect("serialize response");
         let stats = &json["metrics"]["speculative_decoding"];
-        assert_eq!(stats.as_object().expect("metrics object").len(), 11);
+        assert_eq!(stats.as_object().expect("metrics object").len(), 13);
         assert!(stats["per_step_accepted"].is_null());
         assert!(stats["per_step_drafted"].is_null());
         assert!(stats["per_step_verified"].is_null());
+        assert!(stats["per_step_anchor_positions"].is_null());
+        assert!(stats["per_step_rejected"].is_null());
     }
 
     #[test]

@@ -78,6 +78,18 @@ With `detailed`, ordered arrays are added, one entry per verification step:
 | `per_step_accepted` | Accepted draft count at each step. |
 | `per_step_drafted` | Proposed draft count at each step. Records the effective proposal length per step, so variable-length drafting (e.g. adaptive speculation) is represented without a schema change. |
 | `per_step_verified` | Verified draft count at each step. |
+| `per_step_anchor_positions` | Absolute context position (0-based, prompt and generated tokens included) of the token each step's draft block was proposed from: the last accepted token before the block. The next block would anchor at this position plus `per_step_accepted + 1`. `-1` marks a step delivered stale after preemption, whose position is no longer recoverable. |
+| `per_step_rejected` | Scheduled draft slots rejected at verification for each step (scheduled drafts minus accepted). For an applied step this is the KV-rollback count; stale steps report it without rolling back. |
+
+The anchor positions let a training client replay the exact draft-block starts
+the rollout served (the "Rollout Anchor Replay" pattern for online draft-model
+co-training) instead of sampling training anchors uniformly over the sequence.
+`per_step_anchor_positions` and `per_step_rejected` are only populated at the
+`detailed` level; they stay unset when no step recorded them.
+`per_step_rejected` counts the scheduled draft slots that the target rejected
+(scheduled drafts minus accepted); for an applied step it equals the KV-rollback
+count. It can differ from `drafted - accepted` when draft slots are trimmed
+before scheduling, e.g. by synchronous structured-output trimming.
 
 `metrics.speculative_decoding` is present whenever `--per-request-spec-decode-metrics`
 is `summary`/`detailed`, speculative decoding is enabled, and `n == 1` (with an

@@ -122,6 +122,8 @@ pub struct SpeculativeDecodingMetrics {
     pub per_step_accepted: Option<Vec<u64>>,
     pub per_step_drafted: Option<Vec<u64>>,
     pub per_step_verified: Option<Vec<u64>>,
+    pub per_step_anchor_positions: Option<Vec<i64>>,
+    pub per_step_rejected: Option<Vec<u64>>,
 }
 
 impl From<RequestSpecDecodeMetrics> for SpeculativeDecodingMetrics {
@@ -153,6 +155,9 @@ impl From<RequestSpecDecodeMetrics> for SpeculativeDecodingMetrics {
             per_step_accepted: detailed.then_some(raw.per_step_accepted),
             per_step_drafted: detailed.then_some(raw.per_step_drafted),
             per_step_verified: detailed.then_some(raw.per_step_verified),
+            per_step_anchor_positions: (!raw.per_step_anchor_positions.is_empty())
+                .then_some(raw.per_step_anchor_positions),
+            per_step_rejected: (!raw.per_step_rejected.is_empty()).then_some(raw.per_step_rejected),
         }
     }
 }
@@ -172,6 +177,8 @@ pub struct StreamingSpeculativeDecodingMetrics {
     pub per_step_accepted: Option<Vec<u64>>,
     pub per_step_drafted: Option<Vec<u64>>,
     pub per_step_verified: Option<Vec<u64>>,
+    pub per_step_anchor_positions: Option<Vec<i64>>,
+    pub per_step_rejected: Option<Vec<u64>>,
 }
 
 impl From<SpeculativeDecodingMetrics> for StreamingSpeculativeDecodingMetrics {
@@ -188,6 +195,8 @@ impl From<SpeculativeDecodingMetrics> for StreamingSpeculativeDecodingMetrics {
             per_step_accepted: metrics.per_step_accepted,
             per_step_drafted: metrics.per_step_drafted,
             per_step_verified: metrics.per_step_verified,
+            per_step_anchor_positions: metrics.per_step_anchor_positions,
+            per_step_rejected: metrics.per_step_rejected,
         }
     }
 }
