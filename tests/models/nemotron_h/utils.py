@@ -22,13 +22,19 @@ from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
 
-# The tree kernels are CuTe DSL kernels for compute capability 10.x.
+# The tree kernels are CuTe DSL kernels for compute capability 10.x and 12.x.
 HAS_TREE_KERNELS = (
     current_platform.is_cuda()
-    and current_platform.is_device_capability_family(100)
+    and (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    )
     and has_cutedsl()
 )
-SKIP_REASON = "requires CUDA compute capability 10.x and CuTe DSL"
+SKIP_REASON = "requires CUDA compute capability 10.x or 12.x and CuTe DSL"
+# Tree attention on compute capability 12.x: FlashInfer's XQA decode kernel
+# with the tree as its row mask, not trtllm-gen decode and the window kernel.
+XQA_DECODE = HAS_TREE_KERNELS and current_platform.is_device_capability_family(120)
 requires_tree_kernels = pytest.mark.skipif(not HAS_TREE_KERNELS, reason=SKIP_REASON)
 requires_cuda = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Triton kernels require CUDA"

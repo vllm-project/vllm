@@ -11,7 +11,8 @@ more tokens are accepted per step from the same number of target rows.
 LiteTree is used when the LiLiCorr drafter checkpoint ships a tree head; a
 drafter checkpoint without one serves the chain. It is implemented for one
 model family and platform, Nemotron-H on NVIDIA GPUs with compute capability
-10.x: see [Requirements](#requirements) and [Limitations](#limitations).
+10.x or 12.x: see [Requirements](#requirements) and
+[Limitations](#limitations).
 
 ## Usage
 
@@ -122,7 +123,10 @@ unchanged.
   out for a row lies within 2N - 1 keys: the last N - 1 context tokens and the
   N tree tokens (15 keys for the 8 rows of LiteTree). One small kernel adds
   the context tokens the call left out and the nodes on the row's root path,
-  and merges the two parts by their log-sum-exp.
+  and merges the two parts by their log-sum-exp. On compute capability 12.x
+  FlashInfer decodes with the XQA kernel, which takes a mask of the rows of a
+  request: the tree's root paths are that mask, and the stock call is the
+  whole tree step (on a chain, the stock causal mask).
 
 **Cost and context length.** Nothing a tree step adds to a chain step depends
 on the context length: attention reads the committed context with the one stock
@@ -180,13 +184,14 @@ reveal the next.
   `prefill_context_kv_only`, and a drafter checkpoint without
   `sample_from_anchor: true` (the tree head reads the fill-in query layout).
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
-  capability 10.x, and `--max-num-seqs 1`.
+  capability 10.x or 12.x, and `--max-num-seqs 1`.
 - The FlashInfer attention backend with an fp8 KV cache on every attention
   layer (`--kv-cache-dtype fp8`, or `auto` where it resolves to fp8, as it does
-  for Nemotron 3.5 Super NVFP4) and quantized queries, which select the
-  trtllm-gen decode kernel (the default on compute capability 10.x), not the
-  CAKE kernels (`--attention-backend CAKE`); no sliding-window attention and
-  no fused attention output quantization.
+  for Nemotron 3.5 Super NVFP4), and on compute capability 10.x quantized
+  queries, which select the trtllm-gen decode kernel (the default there), not
+  the CAKE kernels (`--attention-backend CAKE`); on compute capability 12.x the
+  XQA decode kernel (the default there). No sliding-window attention and no
+  fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
   a bfloat16 Mamba conv state (the default for a bfloat16 model), a bfloat16
   or float32 Mamba SSM state (`--mamba-ssm-cache-dtype`; a float32 state is

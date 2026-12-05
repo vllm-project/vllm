@@ -11,6 +11,7 @@ from vllm.config import get_current_vllm_config
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (
     _TREE_ATTENTION_WINDOW_KERNEL,
 )
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.flashinfer import (
     FlashInferBackend,
     FlashInferDecodeKernel,
@@ -30,8 +31,15 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
 
     A tree step verifies `N` rows of one request behind `P` committed tokens;
     row `j` is tree node `j` and must attend to the committed context and to
-    the nodes on its own root path only. The trtllm-gen decode kernel offers a
-    causal mask only, so the attention of a row is taken in two parts:
+    the nodes on its own root path only.
+
+    The XQA decode kernel (compute capability 12.x) takes a packed mask of the
+    rows of a request: bit `n` of row `j` lets row `j` see row `n`. A tree
+    step passes the tree's `ancestors` as that mask, so the stock call reads
+    each row's root path. On a chain it is the stock causal mask.
+
+    The trtllm-gen decode kernel (compute capability 10.x) offers a causal
+    mask only, so there the attention of a row is taken in two parts:
 
     1. The stock decode call with the tree's `prefix_lens` (`max(P, N)`) as
        `seq_lens` and an LSE buffer: row `j` sees the positions
@@ -52,6 +60,11 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
         selected_backend = attention_config.backend_per_kind.get(
             KVCacheSpecKind.FULL_ATTENTION.value, attention_config.backend
         )
+        # FlashInfer's decode kernel on 12.x, which takes a row mask.
+        self.use_xqa = (
+            current_platform.is_device_capability_family(120)
+            and self.supports_xqa_or_trtllm_gen_decode
+        )
         requirements = {
             "the FlashInfer attention backend (--attention-backend)": (
                 selected_backend in (None, AttentionBackendEnum.FLASHINFER)
@@ -59,8 +72,9 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
             "an fp8 KV cache on every attention layer (--kv-cache-dtype fp8)": (
                 self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             ),
-            "fp8 queries, i.e. trtllm-gen decode on compute capability 10.x": (
-                self.supports_quant_query_input
+            "trtllm-gen decode with fp8 queries (compute capability 10.x) or "
+            "XQA decode (compute capability 12.x)": (
+                self.supports_quant_query_input or self.use_xqa
             ),
             # The merge reads and writes the output rows as bf16.
             "no fused attention output quantization (pass_config.fuse_attn_quant)": (
@@ -78,6 +92,8 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
             raise ValueError(f"tree verification requires {'; '.join(unmet)}")
         # The rows of a tree step: the root and one per speculative token.
         self.num_nodes = vllm_config.num_speculative_tokens + 1
+        if self.use_xqa:
+            return
         _TREE_ATTENTION_WINDOW_KERNEL.register_warmup(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -86,8 +102,8 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
         )
 
     def bind_tree(self, tree: "TreeState") -> None:
-        """Attach the tree whose `active`, `ancestors` (int32 `[1, N]`) and
-        `prefix_lens` (int32 `[1]`) tree steps read."""
+        """Attach the tree whose `active`, `ancestors` (int32 `[1, N]`) and,
+        with trtllm-gen, `prefix_lens` (int32 `[1]`) tree steps read."""
         num_reqs = tree.ancestors.shape[0]
         if tree.num_nodes != self.num_nodes or num_reqs != 1:
             raise ValueError(
@@ -96,6 +112,14 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
                 f"tree kernel, got {tree.num_nodes} nodes of {num_reqs} requests"
             )
         self.tree = tree
+        if self.use_xqa:
+            # XQA's mask, uint16 `[1, N, 2]`: one little-endian 32-bit word of
+            # bits per row (N <= 31). A view keeps the address that a CUDA
+            # graph reads.
+            self.tree_mask = tree.ancestors.view(torch.uint16).view(
+                1, tree.num_nodes, 2
+            )
+            return
         # Base-2 log-sum-exp of the prefix call, per row and query head.
         self.prefix_lse = torch.zeros(
             (tree.num_nodes, self.num_heads),
@@ -130,17 +154,34 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
             )
 
         decode = attn_metadata.decode
-        num_rows = self.prefix_lse.shape[0]
+        num_rows = self.num_nodes
+        kernel = (
+            FlashInferDecodeKernel.XQA
+            if self.use_xqa
+            else FlashInferDecodeKernel.TRTLLM_GEN
+        )
         assert (
-            isinstance(decode, FlashInferTrtllmAPIDecode)
-            and decode.kernel == FlashInferDecodeKernel.TRTLLM_GEN
-        ), "A tree step requires the trtllm-gen decode kernel"
+            isinstance(decode, FlashInferTrtllmAPIDecode) and decode.kernel == kernel
+        ), f"A tree step requires the {kernel.value} decode kernel"
         assert (
             decode.q_cu_seq_lens is None
             and attn_metadata.num_decodes == 1
             and attn_metadata.num_decode_tokens == num_rows
             and attn_metadata.num_prefill_tokens == 0
         ), f"A tree step is a uniform decode of {num_rows} rows of one request"
+        if self.use_xqa:
+            assert decode.mask is not None and decode.mask.shape == (1, num_rows, 2)
+            return super().forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                replace(attn_metadata, decode=replace(decode, mask=self.tree_mask)),
+                output,
+                output_scale,
+                output_block_scale,
+            )
         assert (
             query.dtype == torch.float8_e4m3fn
             and output.dtype == torch.bfloat16

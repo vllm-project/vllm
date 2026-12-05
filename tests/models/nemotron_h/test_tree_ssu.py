@@ -37,6 +37,8 @@ from tests.models.nemotron_h.utils import (
 if not HAS_TREE_KERNELS:
     pytest.skip(SKIP_REASON, allow_module_level=True)
 
+import cutlass  # noqa: E402
+
 from vllm.config.mamba import MambaBackendEnum, MambaConfig  # noqa: E402
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (  # noqa: E402
     FlashInferSSUBackend,
@@ -55,6 +57,12 @@ HEAD_DIM = HF_CONFIG.mamba_head_dim
 STATE_SIZE = HF_CONFIG.ssm_state_size
 NUM_GROUPS = HF_CONFIG.n_groups
 OUTPUT_MAX_DIFFERING = 2e-3
+# Shared memory per block of the largest tree's state update (31 nodes, 15
+# carry slots), and what a block of this GPU can have: the kernel refuses a
+# tree that does not fit (e.g. on compute capability 12.x, 101,376 bytes).
+LARGEST_TREE_SMEM_BYTES = 143_360
+SMEM_BYTES_PER_BLOCK = cutlass.memory.get_smem_capacity_in_bytes()
+LARGEST_TREE_FITS = SMEM_BYTES_PER_BLOCK >= LARGEST_TREE_SMEM_BYTES
 STATE_MAX_DIFFERING = 1e-3
 # Bounds of an fp32 state against the stock kernel's: of the value, and of the
 # rms of the state.
@@ -255,7 +263,16 @@ def _assert_state_matches(actual: torch.Tensor, expected: torch.Tensor) -> None:
         # once, as many as a tree of 31 nodes has carry slots: a block of
         # the kernel holds 143,360 bytes of shared memory, of the 232,448 that
         # compute capability 10.x has. The kernel's own check admits 49 nodes.
-        pytest.param(full_carry_tree(MAX_NUM_NODES), 3, id="31_nodes-largest"),
+        pytest.param(
+            full_carry_tree(MAX_NUM_NODES),
+            3,
+            id="31_nodes-largest",
+            marks=pytest.mark.skipif(
+                not LARGEST_TREE_FITS,
+                reason=f"needs {LARGEST_TREE_SMEM_BYTES} bytes of shared memory "
+                f"per block, this GPU has {SMEM_BYTES_PER_BLOCK}",
+            ),
+        ),
     ],
 )
 def test_tree_matches_chain_on_every_root_path(
@@ -284,6 +301,21 @@ def test_fp32_state_matches_chain_on_every_root_path(parent: tuple[int, ...]):
     step.load([parent], [3], [state_slots(len(parent))], seed=3)
     step.run()
     _assert_matches_chain(step, [parent])
+
+
+@pytest.mark.skipif(LARGEST_TREE_FITS, reason="the largest tree fits this GPU")
+def test_tree_beyond_the_shared_memory_is_refused():
+    """A tree whose saved states do not fit the shared memory of a block is
+    refused when its kernel is built, with both sizes in the error."""
+    tree = full_carry_tree(MAX_NUM_NODES)
+    step = TreeStep(len(tree))
+    step.load([tree], [3], [state_slots(len(tree))], seed=3)
+    with pytest.raises(
+        ValueError,
+        match=f"requires {LARGEST_TREE_SMEM_BYTES} bytes of shared memory per "
+        f"block .* this GPU has {SMEM_BYTES_PER_BLOCK}",
+    ):
+        step.run()
 
 
 def test_state_slots_beyond_32_bit_offsets():

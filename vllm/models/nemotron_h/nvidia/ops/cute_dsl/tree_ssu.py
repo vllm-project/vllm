@@ -54,7 +54,7 @@ class TreeSelectiveStateUpdateKernel(
     The nodes are visited in node order with the running state in fp32
     registers. A state reaches a child in fp32 and, in a bf16 pool, is
     rounded to bf16, to nearest even, only where it is stored; an fp32 pool
-    stores it unrounded. Compute capability 10.x.
+    stores it unrounded. Compute capability 10.x or 12.x.
     """
 
     @dataclass(frozen=True)

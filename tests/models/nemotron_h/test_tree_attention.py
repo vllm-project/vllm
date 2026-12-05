@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""LiteTree attention: the stock call over the prefix plus the window kernel.
+"""LiteTree attention: on trtllm-gen decode (compute capability 10.x) the
+stock call over the prefix plus the window kernel, on XQA decode (12.x) the
+stock call with the tree as its row mask.
 
 A tree row is not bit-identical to a chain row: the kernel is compared with a
 float32 torch form of its formula, tree rows with chain rows and with exact
@@ -18,6 +20,7 @@ from tests.models.nemotron_h.utils import (
     BMM2,
     BUSHY,
     CHAIN,
+    CONV_HISTORY,
     DEVICE,
     FP8,
     HAS_TREE_KERNELS,
@@ -31,13 +34,17 @@ from tests.models.nemotron_h.utils import (
     SKIP_REASON,
     SPLIT,
     STAR,
+    XQA_DECODE,
     VerifyStep,
     assert_within_bf16_rounding,
     differing,
+    make_impl,
+    prepare_step,
     prepared_tree,
     random_fp8,
     rel_rms,
     root_path,
+    tree_server_config,
 )
 
 if not HAS_TREE_KERNELS:
@@ -45,6 +52,15 @@ if not HAS_TREE_KERNELS:
 
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (  # noqa: E402
     _TREE_ATTENTION_WINDOW_KERNEL,
+)
+from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
+    _make_xqa_draft_block_mask,
+    _pack_draft_block_bool_mask,
+)
+from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
+
+trtllm_gen_only = pytest.mark.skipif(
+    XQA_DECODE, reason="the window kernel serves trtllm-gen decode (10.x) only"
 )
 
 # (tree, committed tokens), each with what it is there for.
@@ -185,6 +201,7 @@ def _assert_kernel_matches_torch_form(
     assert_within_bf16_rounding(output, expected.to(torch.bfloat16), 1e-3)
 
 
+@trtllm_gen_only
 @torch.inference_mode()
 def test_window_kernel_other_geometry() -> None:
     """The kernel takes its head counts, head size, page size and number of
@@ -203,6 +220,7 @@ def test_window_kernel_other_geometry() -> None:
     )
 
 
+@trtllm_gen_only
 @pytest.mark.parametrize(
     "parent",
     [
@@ -230,6 +248,7 @@ def test_window_kernel_other_tree_sizes(parent: tuple[int, ...]) -> None:
     )
 
 
+@trtllm_gen_only
 @torch.inference_mode()
 def test_window_kernel_reads_pages_beyond_32_bit_offsets() -> None:
     """A cache larger than 2^31 bytes with the request's pages at its end: the
@@ -252,6 +271,7 @@ def test_window_kernel_reads_pages_beyond_32_bit_offsets() -> None:
     )
 
 
+@trtllm_gen_only
 @pytest.mark.parametrize(("parent", "prefix_len"), CASES)
 @torch.inference_mode()
 def test_tree_rows_are_as_exact_as_chain_rows(
@@ -288,6 +308,7 @@ def fp8_bytes(values: torch.Tensor) -> torch.Tensor:
     return values.to(DEVICE).to(FP8).view(torch.uint8)
 
 
+@trtllm_gen_only
 @pytest.mark.parametrize("prefix_len", SEAM_PREFIX_LENS)
 @pytest.mark.parametrize("parent", list(SEAM_TREES.values()), ids=list(SEAM_TREES))
 @torch.inference_mode()
@@ -332,6 +353,7 @@ def test_every_visible_key_is_counted_once(
         assert ((weights.sum(-1) - 1).abs() <= 0.15).all()
 
 
+@trtllm_gen_only
 @torch.inference_mode()
 def test_step_without_usable_keys_stores_zeros() -> None:
     """A capture or dummy run has no request behind it: zero lengths and page
@@ -344,6 +366,7 @@ def test_step_without_usable_keys_stores_zeros() -> None:
     assert not step.tree_rows().any()
 
 
+@trtllm_gen_only
 @torch.inference_mode()
 def test_cuda_graph_replay_equals_eager() -> None:
     """One graph of a tree step serves every later step: a replay reads the
@@ -363,3 +386,25 @@ def test_cuda_graph_replay_equals_eager() -> None:
         graph.replay()
         replayed = step.output.clone()
         assert differing(replayed, step.tree_rows()) == 0
+
+
+@pytest.mark.skipif(not XQA_DECODE, reason="XQA decode (12.x) only")
+@pytest.mark.parametrize("parent", [CHAIN, BUSHY, *OTHER_SIZE_TREES.values()])
+@torch.inference_mode()
+def test_xqa_mask_is_the_packing_of_the_root_paths(parent: tuple[int, ...]) -> None:
+    """On XQA decode a tree step passes the tree as the row mask: row `j` sets
+    bit `n` iff node `n` is on the root path of node `j`, in the packing of the
+    stock builder. A chain gives the bytes of the stock causal mask."""
+    num_nodes = len(parent)
+    impl = make_impl(tree_server_config(num_nodes))
+    tree = TreeState(1, DEVICE, num_nodes, CONV_HISTORY)
+    impl.bind_tree(tree)
+    prepare_step(tree, [parent])
+
+    visible = torch.zeros((num_nodes, 32), dtype=torch.bool, device=DEVICE)
+    for node in range(num_nodes):
+        visible[node, root_path(parent, node)] = True
+    assert torch.equal(impl.tree_mask[0], _pack_draft_block_bool_mask(visible, 1))
+    if parent == CHAIN:
+        stock_mask = _make_xqa_draft_block_mask(num_nodes, True, DEVICE)
+        assert torch.equal(impl.tree_mask[0], stock_mask)

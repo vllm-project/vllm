@@ -25,6 +25,7 @@ from tests.models.nemotron_h.utils import (
     OTHER_SIZE_TREES,
     SKIP_REASON,
     STAR,
+    XQA_DECODE,
     VerifyStep,
     assert_within_bf16_rounding,
     root_path,
@@ -34,6 +35,11 @@ from tests.models.nemotron_h.utils import (
 
 if not HAS_TREE_KERNELS:
     pytest.skip(SKIP_REASON, allow_module_level=True)
+if XQA_DECODE:
+    pytest.skip(
+        "the step's attention is the trtllm-gen route of compute capability 10.x",
+        allow_module_level=True,
+    )
 
 from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
 from vllm.config.compilation import CUDAGraphMode  # noqa: E402
