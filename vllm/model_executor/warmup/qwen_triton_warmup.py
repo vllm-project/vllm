@@ -51,6 +51,8 @@ class _QwenGDNWarmupConfig:
     fused_spec_decode: bool = False
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
+    # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
+    replayssm_cache: tuple[torch.Tensor, ...] | None = None
 
     @property
     def conv_dim(self) -> int:
@@ -124,6 +126,10 @@ def _qwen_gdn_warmup_config(
         h = int(layer.num_k_heads) // tp_size
         hv = int(layer.num_v_heads) // tp_size
         norm = layer.norm
+        replayssm_cache = None
+        if getattr(layer, "use_replayssm", False):
+            _, _, d_cache, k_cache, g_cache, _ = layer.kv_cache
+            replayssm_cache = (ssm_state, d_cache, k_cache, g_cache)
 
         return _QwenGDNWarmupConfig(
             h=h,
@@ -144,6 +150,7 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
+            replayssm_cache=replayssm_cache,
         )
 
     if found_layer:
@@ -359,6 +366,71 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
         )
 
 
+def _warm_replayssm_decode_kernel(
+    device: torch.device,
+    config: _QwenGDNWarmupConfig,
+    x_dtype: torch.dtype,
+    max_num_reqs: int,
+) -> None:
+    """Compile the ReplaySSM decode kernel for every launch config the request
+    count can select, with both `mixed_qkv` layouts serving passes: the packed
+    QKVZ view (pure decode) and the contiguous slice (mixed batches)."""
+    from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+        get_replayssm_config,
+    )
+    from vllm.third_party.flash_linear_attention.ops import (
+        fused_recurrent_gated_delta_rule_replayssm,
+    )
+
+    assert config.replayssm_cache is not None
+    ssm_state, d_cache, k_cache, g_cache = config.replayssm_cache
+    ring_len = d_cache.shape[2]
+    # The largest request count per launch config: with one row,
+    # `.contiguous()` keeps the packed stride and misses the mixed-batch layout.
+    request_counts: dict[tuple, int] = {}
+    for num_reqs in range(1, max_num_reqs + 1):
+        launch = get_replayssm_config(
+            "gdn_decode",
+            L=ring_len,
+            fp32_rings=d_cache.dtype == torch.float32,
+            num_state_heads=num_reqs * config.hv,
+        )
+        request_counts[launch] = num_reqs
+
+    for num_reqs in request_counts.values():
+        mixed_qkvz = torch.zeros(
+            (num_reqs, config.conv_dim + config.hv * config.v),
+            dtype=x_dtype,
+            device=device,
+        )
+        packed_qkv = mixed_qkvz[:, : config.conv_dim]
+        ba = torch.zeros((num_reqs, 2 * config.hv), dtype=x_dtype, device=device)
+        b, a = ba.chunk(2, dim=-1)
+        for mixed_qkv in (packed_qkv, packed_qkv.contiguous()):
+            # Null state slots: the kernel compiles, then skips every row.
+            fused_recurrent_gated_delta_rule_replayssm(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=config.a_log,
+                dt_bias=config.dt_bias,
+                scale=config.k**-0.5,
+                initial_state=ssm_state,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                out=torch.empty(
+                    (num_reqs, 1, config.hv, config.v), dtype=x_dtype, device=device
+                ),
+                ssm_state_indices=torch.zeros(
+                    num_reqs, dtype=torch.int32, device=device
+                ),
+                write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
+                is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
+                use_qk_l2norm_in_kernel=True,
+            )
+
+
 def _warm_state_gather_scatter_kernels(
     device: torch.device, config: "_QwenGDNWarmupConfig"
 ) -> None:
@@ -428,6 +500,10 @@ def qwen_triton_warmup(
     # Pooling only runs full prefills; the decode update kernel is unused.
     if not runner.is_pooling_model:
         _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
+        if gdn_config.replayssm_cache is not None:
+            _warm_replayssm_decode_kernel(
+                device, gdn_config, model_config.dtype, runner.max_num_reqs
+            )
     _warm_state_gather_scatter_kernels(device, gdn_config)
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
