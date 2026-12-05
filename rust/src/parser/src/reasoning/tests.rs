@@ -24,6 +24,8 @@ pub(crate) const MM_THINK_START_ID: u32 = 263;
 pub(crate) const MM_THINK_END_ID: u32 = 264;
 pub(crate) const SEED_THINK_START_ID: u32 = 265;
 pub(crate) const SEED_THINK_END_ID: u32 = 266;
+pub(crate) const MISTRAL_THINK_START_ID: u32 = 267;
+pub(crate) const MISTRAL_THINK_END_ID: u32 = 268;
 
 pub(crate) fn fake_tokenizer() -> TestTokenizer {
     TestTokenizer::new()
@@ -38,6 +40,8 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
         .with_regular_token("</mm:think>", MM_THINK_END_ID)
         .with_regular_token("<seed:think>", SEED_THINK_START_ID)
         .with_regular_token("</seed:think>", SEED_THINK_END_ID)
+        .with_regular_token("[THINK]", MISTRAL_THINK_START_ID)
+        .with_regular_token("[/THINK]", MISTRAL_THINK_END_ID)
 }
 
 /// Decode `chunks` with [`fake_tokenizer`] as the frontend streams them:
@@ -245,6 +249,18 @@ fn delimited_families() -> Vec<FamilyCase> {
             "</think>",
         ),
     ]
+}
+
+#[test]
+fn deepseek_v3_preserves_special_tokens_only_for_special_delimiters() {
+    let create =
+        |tokenizer: TestTokenizer| DeepSeekV3ReasoningParser::create(Arc::new(tokenizer)).unwrap();
+    let special = TestTokenizer::new()
+        .with_regular_token("<think>", 300)
+        .with_special_token("</think>", 301);
+
+    assert!(!create(fake_tokenizer()).preserve_special_tokens());
+    assert!(create(special).preserve_special_tokens());
 }
 
 #[test]
