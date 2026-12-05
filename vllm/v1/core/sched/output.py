@@ -122,13 +122,18 @@ class NewRequestData:
         prompt_embeds_shape = (
             self.prompt_embeds.shape if self.prompt_embeds is not None else None
         )
+        sampling_params_repr = (
+            self.sampling_params.anon_repr()
+            if self.sampling_params is not None
+            else None
+        )
         return (
             f"NewRequestData("
             f"req_id={self.req_id},"
             f"prompt_token_ids_len={prompt_token_ids_len},"
             f"prefill_token_ids_len={len(self.prefill_token_ids)},"
             f"mm_features={self.mm_features},"
-            f"sampling_params={self.sampling_params},"
+            f"sampling_params={sampling_params_repr},"
             f"block_ids={self.block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
             f"lora_request={self.lora_request},"

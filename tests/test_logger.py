@@ -18,7 +18,7 @@ from uuid import uuid4
 import pytest
 
 import vllm.logger as vllm_logger
-from vllm.config import LoggingConfig
+from vllm.config import LoggingConfig, ModelConfig, VllmConfig
 from vllm.logger import (
     _DATE_FORMAT,
     _FORMAT,
@@ -30,8 +30,18 @@ from vllm.logger import (
     init_logger,
 )
 from vllm.logging_utils import NewLineFormatter
-from vllm.logging_utils.dump_input import prepare_object_to_dump
+from vllm.logging_utils.dump_input import (
+    dump_engine_exception,
+    prepare_object_to_dump,
+)
+from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.system_utils import decorate_logs
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
 
 
 def f1(x):
@@ -470,6 +480,139 @@ def test_prepare_object_to_dump():
     assert prepare_object_to_dump(SlottedClass(1, ("x",))) == (
         "SlottedClass(a=1, b=['x'])"
     )
+
+
+@pytest.mark.parametrize(
+    "so_kwargs, secret",
+    [
+        (
+            {
+                "json": {
+                    "type": "object",
+                    "properties": {"secretBuyerAddress": {"type": "string"}},
+                }
+            },
+            "secretBuyerAddress",
+        ),
+        (
+            {"json": '{"properties": {"secretInvoiceKey": {"type": "string"}}}'},
+            "secretInvoiceKey",
+        ),
+        ({"regex": r"SECRET-TOKEN-[0-9]{4}"}, "SECRET-TOKEN"),
+        ({"choice": ["secret_alpha_option", "secret_beta_option"]}, "secret_alpha"),
+        ({"grammar": 'start: "secret_grammar_rule"'}, "secret_grammar_rule"),
+        (
+            {"json_object": True, "whitespace_pattern": r"[ \t]+SECRET_WS"},
+            "SECRET_WS",
+        ),
+        (
+            {"structural_tag": '{"type": "structural_tag", "secret_tag": 1}'},
+            "secret_tag",
+        ),
+    ],
+)
+def test_prepare_object_to_dump_redacts_structured_outputs(
+    so_kwargs: dict[str, Any], secret: str
+) -> None:
+    structured_outputs = StructuredOutputsParams(**so_kwargs)
+    structured_outputs._backend = "xgrammar"
+    sampling_params = SamplingParams(
+        temperature=0.5, structured_outputs=structured_outputs
+    )
+    new_req = NewRequestData(
+        req_id="req-secret",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_ids=([0],),
+        num_computed_tokens=0,
+        lora_request=None,
+        prefill_token_ids=[1, 2, 3],
+    )
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[new_req],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={"req-secret": 3},
+        total_num_scheduled_tokens=3,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+    for dumped in (
+        prepare_object_to_dump(structured_outputs),
+        prepare_object_to_dump(sampling_params),
+        prepare_object_to_dump(scheduler_output),
+    ):
+        assert secret not in dumped
+        assert "<redacted " in dumped
+        assert "_backend='xgrammar'" in dumped
+
+    assert "temperature=0.5" in prepare_object_to_dump(scheduler_output)
+
+
+def test_dump_engine_exception_redacts_structured_outputs(
+    caplog_vllm, monkeypatch, tmp_path
+) -> None:
+    # Avoid platform kernel/Triton checks when constructing VllmConfig on CPU.
+    monkeypatch.setattr(
+        type(current_platform), "check_and_update_config", classmethod(lambda *_: None)
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 32,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 1,
+                "vocab_size": 128,
+            }
+        )
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+    )
+    structured_outputs = StructuredOutputsParams(
+        json={"properties": {"buyerCompanyName": {"type": "string"}}},
+        whitespace_pattern=r"[ \t]+INTERNAL_WS",
+    )
+    structured_outputs._backend = "guidance"
+    sampling_params = SamplingParams(
+        temperature=0.2, structured_outputs=structured_outputs
+    )
+    new_req = NewRequestData(
+        req_id="req-crash",
+        prompt_token_ids=[10, 20],
+        mm_features=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_ids=([1],),
+        num_computed_tokens=0,
+        lora_request=None,
+        prefill_token_ids=[10, 20],
+    )
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[new_req],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={"req-crash": 2},
+        total_num_scheduled_tokens=2,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+
+    with caplog_vllm.at_level(logging.ERROR, logger="vllm.logging_utils.dump_input"):
+        dump_engine_exception(vllm_config, scheduler_output, None)
+
+    assert "Dumping scheduler output for model execution:" in caplog_vllm.text
+    assert "buyerCompanyName" not in caplog_vllm.text
+    assert "INTERNAL_WS" not in caplog_vllm.text
+    assert "<redacted " in caplog_vllm.text
+    assert "_backend='guidance'" in caplog_vllm.text
 
 
 # Add vllm prefix to make sure logs go through the vllm logger
