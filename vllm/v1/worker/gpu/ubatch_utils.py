@@ -520,6 +520,7 @@ class UBatchRunner:
             ready_barrier=self.ready_barrier,
             schedule=self.parallel_config.dbo_schedule,
             token_offsets=[s.token_slice.start for s in ubatch_slices],
+            request_offsets=[s.request_slice.start for s in ubatch_slices],
         )
 
         outputs: dict[int, Any] = {}

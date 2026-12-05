@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -153,6 +154,30 @@ def _select_written_row_mirrors(
             num_rows=int(end - start),
         )
         for start, end in zip(run_starts, run_ends, strict=True)
+    )
+
+
+def _merge_ubatch_metadata(parts: list[Any]) -> SimpleNamespace:
+    """One layer's metadata for a whole step, from its DBO microbatches.
+
+    Only uniform decode steps are microbatched, so every request of the step
+    holds the same number of rows. The microbatches' request counts cannot be
+    summed: one that falls inside the DP padding is clamped onto real requests.
+    """
+    num_tokens = sum(part.num_actual_tokens for part in parts)
+    query_len = max(part.max_query_len for part in parts)
+    req_ids = parts[0].req_id_per_token
+    req_id_per_token = torch.arange(
+        num_tokens, dtype=req_ids.dtype, device=req_ids.device
+    )
+    if query_len > 1:
+        req_id_per_token //= query_len
+    return SimpleNamespace(
+        num_actual_tokens=num_tokens,
+        num_decode_tokens=sum(part.num_decode_tokens for part in parts),
+        max_query_len=query_len,
+        num_reqs=num_tokens // max(query_len, 1),
+        req_id_per_token=req_id_per_token,
     )
 
 
@@ -475,11 +500,23 @@ class HiSparseConnectorWorker:
             handle.num_decode_tokens = 0
             handle.req_id_per_token = None
 
-    def prepare_forward(self, attn_metadata: Mapping[str, Any] | None) -> None:
+    def prepare_forward(
+        self, attn_metadata: Mapping[str, Any] | list[Mapping[str, Any]] | None
+    ) -> None:
         if attn_metadata is None:
             return
+        merged: dict[int, Any] = {}
         for layer_name, handle in self._group_leaders:
-            metadata = attn_metadata.get(layer_name)
+            if isinstance(attn_metadata, list):
+                # A microbatched step: mirroring needs the whole step's view.
+                parts = [ubatch.get(layer_name) for ubatch in attn_metadata]
+                if None in parts:
+                    continue
+                metadata = merged.get(id(parts[0]))
+                if metadata is None:
+                    metadata = merged[id(parts[0])] = _merge_ubatch_metadata(parts)
+            else:
+                metadata = attn_metadata.get(layer_name)
             if metadata is not None:
                 handle.prepare_group_for_batch(metadata)
 
