@@ -1202,6 +1202,13 @@ class AsyncLLM(EngineClient):
         await asyncio.wait(tasks.values(), timeout=timeout_s)
         self._raise_if_unhealthy(tasks, timeout_s)
 
+    async def check_health_gpu(self) -> bool:
+        try:
+            return await super().check_health_gpu()
+        except NotImplementedError:
+            logger.warning("GPU health check failed", exc_info=True)
+            return False
+
     def _health_probe_task(self, engine_rank: int) -> asyncio.Task[EngineHealthState]:
         """Concurrent `/health_generate` callers share one in-flight probe per
         engine."""
