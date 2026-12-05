@@ -55,6 +55,12 @@ op. 40-128 rows keep vLLM's op.
   `[32 r, 32 r + 32)`), `pooler` / `unpooler` row slices, the experts after
   `shuffle_weight(layout=(16, 16))` and the scales after `e8m0_shuffle`. The
   norm multipliers are small bf16 copies (`weight + gain_center`).
+- FP8 dense: with the online `fp8_per_channel` QKV + O-gate, `pooler` and
+  `unpooler` (all three, every layer) the K3 and HA / HB builds (`fp8=True`)
+  read their e4m3 `[N, K]` weights and fp32 row scales in place, widen the
+  weights to bf16 exactly and scale each tile's partial sums by its rows'
+  scales (W8A16; the activations stay bf16). Only the builds up to 32 rows are
+  made; 40+ rows run the stock FP8 layers.
 - KV: layer i+1's `kv_cache` `[block][kv head][16 tokens][K 64 | V 64]` bf16
   and its group's `slot_mapping` (`slot < 0` = graph padding, skipped); the
   block stride is a launch argument.
@@ -71,7 +77,8 @@ op. 40-128 rows keep vLLM's op.
   vLLM's FULL graphs.
 - Health: a wait on a peer rank times out instead of hanging and leaves a
   record in the build's health words; `compute_logits` copies them back
-  asynchronously every 64 steps and raises on a timeout.
+  asynchronously every step and raises on a timeout (the first time, and the
+  first time after a graph capture, it waits for the copy).
 
 ## Numerics
 
