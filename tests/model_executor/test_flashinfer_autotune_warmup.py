@@ -24,6 +24,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
 )
 from vllm.model_executor.warmup.kernel_warmup import (
     _flashinfer_autotune_token_counts,
+    _flashinfer_dp_gathered_moe_buckets,
     _flashinfer_mm_encoder_autotune_num_items,
     _run_flashinfer_autotune_dummy_runs,
     flashinfer_autotune,
@@ -553,6 +554,77 @@ def test_flashinfer_autotune_buckets_cover_drafter_tokens():
     assert [c.kwargs["num_tokens"] for c in runner._dummy_run.call_args_list] == [
         8192,
         128,
+    ]
+
+
+def _make_dp_moe(*, max_num_tokens: int, dp_size: int, launch_limit: int = -1):
+    """Create a fake MoE layer whose calls gather tokens from DP ranks."""
+    moe = _FakeMoERunner()
+    moe.moe_config = SimpleNamespace(
+        max_num_tokens=max_num_tokens,
+        dp_size=dp_size,
+        elastic_ep_max_dp_size=None,
+        defer_moe_finalize_max_num_tokens=launch_limit,
+    )
+    return moe
+
+
+@pytest.mark.parametrize(
+    "dp_size,launch_limit,expected",
+    [
+        (1, -1, ()),
+        (8, -1, (131072, 262144, 524288)),
+        # Serving clamps calls to the single-launch limit; nothing above it.
+        (8, 300000, (131072, 262144, 300000)),
+        (8, 65536, ()),
+    ],
+)
+def test_dp_gathered_moe_buckets_cover_gathered_prefill(
+    dp_size, launch_limit, expected
+):
+    runner = _make_runner(
+        [
+            object(),
+            _make_dp_moe(
+                max_num_tokens=65536, dp_size=dp_size, launch_limit=launch_limit
+            ),
+        ],
+        max_tokens=65536,
+    )
+
+    with patch("vllm.model_executor.layers.fused_moe.MoERunner", _FakeMoERunner):
+        assert _flashinfer_dp_gathered_moe_buckets(runner) == expected
+
+
+def test_dp_gathered_moe_pass_tunes_only_moe_ops():
+    runner = _make_runner([], max_tokens=65536)
+    gathered = (131072, 262144, 300000)
+
+    with (
+        patch(
+            "vllm.model_executor.warmup.kernel_warmup."
+            "_flashinfer_autotune_token_counts",
+            return_value=(65536,),
+        ),
+        patch(
+            "vllm.model_executor.warmup.kernel_warmup."
+            "_flashinfer_dp_gathered_moe_buckets",
+            return_value=gathered,
+        ),
+        patch("vllm.utils.flashinfer.flashinfer_get_hybrid_num_tokens_buckets"),
+        patch("vllm.utils.flashinfer.autotune") as autotune,
+    ):
+        _run_flashinfer_autotune_dummy_runs(runner)
+
+    gathered_call = autotune.call_args_list[-1]
+    assert gathered_call.kwargs["tuning_buckets"] == gathered
+    assert gathered_call.kwargs["round_up"] is True
+    assert {"mxfp8_gemm", "fp4_gemm"} <= gathered_call.kwargs["skip_ops"]
+    # The gathered pass reruns the max-token dummy run: every DP rank sends its
+    # full batch, so each MoE call sees the gathered token count.
+    assert [c.kwargs["num_tokens"] for c in runner._dummy_run.call_args_list] == [
+        65536,
+        65536,
     ]
 
 
