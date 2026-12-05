@@ -292,6 +292,16 @@ def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     mc._connectors[1 - chosen].get_loaded_kv_cache_group_ids.assert_not_called()
 
 
+@pytest.mark.parametrize("retained", [(0, 0), (1, 0), (0, 2)])
+def test_finished_retention_covers_every_connector(mc, retained):
+    """The scheduler keeps the widest trailing window any child still reads."""
+    request = MagicMock(request_id="request")
+    for connector, num_tokens in zip(mc._connectors, retained, strict=True):
+        connector.get_num_finished_retained_tokens.return_value = num_tokens
+
+    assert mc.get_num_finished_retained_tokens(request) == max(retained)
+
+
 def test_multi_connector_mem_pool_context_none(mc: MultiConnector):
     assert mc.get_mem_pool_context() is None
 

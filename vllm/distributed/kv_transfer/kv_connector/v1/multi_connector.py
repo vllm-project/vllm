@@ -688,6 +688,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             lambda c: c.request_finished(request, blocks),
         )
 
+    def get_num_finished_retained_tokens(self, request: "Request") -> int:
+        return max(
+            (c.get_num_finished_retained_tokens(request) for c in self._connectors),
+            default=0,
+        )
+
     def register_finished_partial_tail(
         self,
         request: "Request",

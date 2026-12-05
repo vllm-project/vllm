@@ -84,6 +84,7 @@ def create_mock_connector() -> Mock:
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
+    connector.get_num_finished_retained_tokens.return_value = 0
     return connector
 
 

@@ -3820,7 +3820,10 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
             processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
+                0,
+                request.num_computed_tokens
+                - request.num_in_flight_tokens
+                - self.connector.get_num_finished_retained_tokens(request),
             ),
             num_prompt_tokens=request.num_prompt_tokens,
         )
