@@ -42,6 +42,19 @@ class PendingRecv:
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
 
 
+@dataclass(slots=True)
+class DeferredRecv:
+    """Sampled-token receive posted when its outputs are consumed."""
+
+    num_reqs: int
+    sample_len: int
+    recv_drafts: bool
+    idx_mapping: torch.Tensor  # [num_reqs]
+    idx_mapping_np: np.ndarray  # [num_reqs]
+    need_sampled_mask: np.ndarray  # [num_reqs]
+    gen_at_receive_np: np.ndarray  # [num_reqs]
+
+
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
     """Return a bool array of shape `[input_batch.num_reqs]` marking requests
     with outputs that might be needed in a subsequent (decode) step.
@@ -68,6 +81,15 @@ class PPHandler:
     them, and otherwise a dedicated NCCL communicator (sibling of the PP
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
+
+    Non-last ranks post step T's receive only when step T+pp_size consumes it,
+    after the main stream's queued work. Posted right after step T's forward,
+    the receive kernel would occupy a CU until the last rank has sampled step
+    T, i.e. through the whole forward of the next step, and GEMMs sized to fill
+    the GPU would lose a wave to it. The last rank does not wait for the late
+    receive: a small broadcast completes at the root ahead of the receiver, and
+    at most pp_size steps of broadcasts are outstanding. Every recorded receive
+    is posted, in step order, so the collectives keep matching the last rank's.
     """
 
     def __init__(
@@ -80,6 +102,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
+        self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -89,7 +112,7 @@ class PPHandler:
         ring_depth = get_pp_group().world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
-        self.queue: deque[PendingRecv | None] = (
+        self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * ring_depth)
         )
 
@@ -266,6 +289,10 @@ class PPHandler:
         self.queue.append(None)
         if slot is None:
             return None
+        if isinstance(slot, DeferredRecv):
+            # Posted even if every row is excluded below, to keep the
+            # collectives in step with the last rank's broadcasts.
+            slot = self._post_recv(slot)
 
         # Skip requests which did not need sampled output and/or those already
         # finished. The post_update kernel skips the -1 entries.
@@ -312,18 +339,39 @@ class PPHandler:
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
-        num_reqs = input_batch.num_reqs
+        recv = DeferredRecv(
+            input_batch.num_reqs,
+            self._sample_len(input_batch),
+            recv_drafts,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            need_sampled_mask,
+            gen_at_receive_np,
+        )
+        if not self._broadcast_ready:
+            # Initialize pp_broadcast now; a deferred first receive can block
+            # an activation send behind a peer that has not joined it.
+            self._broadcast_ready = True
+            self.queue[-1] = self._post_recv(recv)
+        else:
+            self.queue[-1] = recv
+        return bool(need_sampled_mask.all())
+
+    def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
+        """Post a recorded receive on the broadcast stream, after the main
+        stream's queued work."""
+        num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             received = self.broadcasts["sampled"].recv(
                 {
-                    "tokens": (num_reqs, self._sample_len(input_batch)),
+                    "tokens": (num_reqs, recv.sample_len),
                     "counts": (2, num_reqs),
                 }
             )
             sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
-            if recv_drafts:
+            if recv.recv_drafts:
                 draft_tokens = self.broadcasts["drafts"].recv(
                     {"drafts": (num_reqs, self.num_speculative_steps)}
                 )["drafts"]
@@ -335,18 +383,17 @@ class PPHandler:
             combined.record_stream(self.main_stream)
             if draft_tokens is not None:
                 draft_tokens.record_stream(self.main_stream)
-        self.queue[-1] = PendingRecv(
+        return PendingRecv(
             event,
             sampled_tokens,
             num_sampled,
             num_rejected,
-            input_batch.idx_mapping,
-            input_batch.idx_mapping_np,
-            need_sampled_mask,
-            gen_at_receive_np,
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
             draft_tokens,
         )
-        return bool(need_sampled_mask.all())
 
     def broadcast(
         self,

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which rows the PP sampled-token broadcast must carry."""
+"""Which rows the PP sampled-token broadcast must carry, and when non-last
+ranks post its receive."""
 
+from collections import deque
 from unittest.mock import Mock
 
 import numpy as np
@@ -169,6 +171,115 @@ def test_finishing_prefill_row_does_not_drop_a_sibling_row():
 
     assert mask is not None
     assert mask.tolist() == [False, True]
+
+
+def _decode_batch(num_reqs):
+    batch = _batch(
+        num_computed=[100] * num_reqs,
+        prefill_len=[50] * num_reqs,
+        num_scheduled=[1] * num_reqs,
+    )
+    batch.idx_mapping_np = np.arange(num_reqs, dtype=np.int32)
+    return batch
+
+
+def _handler(posted, pp_size=2):
+    """A non-last rank's PPHandler whose `_post_recv` records the posts."""
+    handler = Mock(
+        is_last_rank=False,
+        _broadcast_ready=True,
+        queue=deque([None] * pp_size),
+        req_idx_gen_np=np.zeros(16, dtype=np.int32),
+    )
+    handler._sample_len.return_value = 1
+
+    def post(recv):
+        posted.append(recv.num_reqs)
+        return pp_utils.PendingRecv(
+            Mock(),
+            Mock(),
+            Mock(),
+            Mock(),
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
+        )
+
+    handler._post_recv.side_effect = post
+    return handler
+
+
+def _step(handler, batch):
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.receive(handler, batch, recv_drafts=False)
+    return outputs
+
+
+def test_first_receive_initializes_broadcast_immediately():
+    """Only the first receive is posted before its outputs are consumed."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    handler._broadcast_ready = False
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+    _step(handler, _decode_batch(4))
+    assert posted == [3]
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+
+
+def test_receive_is_posted_when_consumed():
+    """Step T's receive is posted by step T+pp_size, not by step T."""
+    posted: list[int] = []
+    handler = _handler(posted)
+
+    _step(handler, _decode_batch(3))
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+    assert posted == []
+
+    _step(handler, _decode_batch(4))
+    assert posted == []
+
+    outputs = _step(handler, _decode_batch(5))
+    assert posted == [3]
+    assert outputs is not None
+    handler.main_stream.wait_event.assert_called_once()
+
+
+def test_receives_are_posted_in_step_order():
+    """Every recorded receive is posted, in step order, so the collectives
+    match the last rank's broadcasts; a step without one posts nothing."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    all_prefill = _batch(
+        num_computed=[0, 512],
+        prefill_len=[4096, 4096],
+        num_scheduled=[448, 448],
+    )
+
+    for batch in (_decode_batch(5), _decode_batch(3), all_prefill, _decode_batch(4)):
+        _step(handler, batch)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+
+    assert posted == [5, 3, 4]
+
+
+def test_receive_of_freed_requests_is_still_posted():
+    """A step whose requests all finished still posts its receive."""
+    posted: list[int] = []
+    handler = _handler(posted)
+
+    _step(handler, _decode_batch(2))
+    handler.req_idx_gen_np[:2] += 1
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+
+    assert posted == [2]
+    assert outputs is None
 
 
 @pytest.mark.parametrize(
