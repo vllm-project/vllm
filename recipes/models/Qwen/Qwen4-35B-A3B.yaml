@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-05
+  date_updated: 2026-12-04
   tasks:
     - multimodal
     - text
@@ -145,6 +145,9 @@ strategy_overrides:
           - "--enable-expert-parallel"
       dgx_spark_gb10:
         extra_args:
+          # NVFP4 K/V cache is not supported on SM121.
+          - "--kv-cache-dtype"
+          - "fp8"
           # Unified memory; leave room for the host.
           - "--gpu-memory-utilization"
           - "0.75"

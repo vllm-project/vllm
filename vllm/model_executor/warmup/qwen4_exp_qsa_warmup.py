@@ -104,10 +104,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     assert kv_cache.numel()
     if owner.impl.triton_nvfp4:
         from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
-            warmup_qsa_nvfp4_triton_attention,
+            warmup_qsa_nvfp4_triton,
         )
 
-        nvfp4_profiles = warmup_qsa_nvfp4_triton_attention(
+        nvfp4_profiles = warmup_qsa_nvfp4_triton(
             kv_cache,
             block_table_for(owner.layer_name),
             num_query_heads=owner.num_heads,

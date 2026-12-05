@@ -83,7 +83,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton_attention
+from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -445,8 +445,8 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
-        # SM12x reads NVFP4 with the Triton split-K kernel: FlashInfer's release
-        # wheels have no NVFP4 QSA reader there.
+        # SM12x uses the Triton split-K kernel for NVFP4 KV: FlashInfer's
+        # release wheels have no NVFP4 QSA kernel there.
         self.triton_nvfp4 = False
         if self.is_nvfp4:
             if head_size != 256:
@@ -528,7 +528,7 @@ class Qwen4ExpQSAImpl(
                 self.cache_head_size, dim=-1
             )
             if self.triton_nvfp4:
-                qsa_nvfp4_triton_attention(
+                qsa_nvfp4_triton(
                     query,
                     key_cache,
                     value_cache,

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton NVFP4 QSA reader for SM12x, where FlashInfer's release wheels have
-none. Reads the cache rows `qsa_nvfp4._store_qat_row` writes: packed E2M1,
-then one E4M3 scale per 16 values."""
+"""Triton QSA attention over the NVFP4 KV cache for SM12x, where FlashInfer's
+release wheels have none. Reads the cache rows `qsa_nvfp4._store_qat_row`
+writes: packed E2M1, then one E4M3 scale per 16 values."""
 
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _is_sm120, _qsa_merge_splitk_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -249,52 +249,23 @@ def _qsa_nvfp4_splitk_kernel(
             tl.extra.cuda.gdc_launch_dependents()
 
 
-def _select_triton_config(base_programs: int) -> tuple[int, int, int]:
-    """(block_n, target_splits, num_warps), tuned with cold L2. SM120 (RTX PRO
-    6000, 188 SMs) wants many more CTAs in flight than GB10 (48 SMs)."""
-    if _is_sm120():
-        if base_programs <= 2:
-            return 32, 64, 4
-        if base_programs <= 8:
-            return 32, 48, 8
-        if base_programs <= 16:
-            return 16, 32, 4
-        if base_programs <= 32:
-            return 16, 16, 4
-        if base_programs <= 64:
-            return 16, 8, 4
-        if base_programs <= 128:
-            return 16, 16, 2
-        if base_programs <= 256:
-            return 16, 8, 2
-        if base_programs <= 512:
-            return 16, 4, 2
-        if base_programs <= 1024:
-            return 16, 2, 2
-        return 16, 1, 4
-    if base_programs <= 4:
-        return 16, 48, 2
-    if base_programs <= 8:
-        return 32, 12, 8
-    if base_programs <= 16:
-        return 16, 8, 4
-    if base_programs <= 48:
-        return 16, 4, 4
-    if base_programs <= 64:
-        return 16, 2, 4
-    return 16, 1, 4
+# 136 registers per thread at 4 warps: 3 CTAs per SM on SM12x.
+_BLOCK_N = 16
+_NUM_WARPS = 4
+_CTAS_PER_SM = 3
 
 
-def _triton_launch_config(
-    num_rows: int, num_kv_heads: int, selection_width: int
-) -> tuple[int, int, int, int]:
-    """(block_n, num_warps, num_tiles, num_splits) for a batch."""
-    block_n, target_splits, num_warps = _select_triton_config(num_rows * num_kv_heads)
-    num_tiles = cdiv(selection_width, block_n)
-    return block_n, num_warps, num_tiles, min(target_splits, num_tiles)
+def _launch_config(
+    num_rows: int, num_kv_heads: int, selection_width: int, num_sms: int
+) -> tuple[int, int]:
+    """(num_tiles, num_splits): split the selection until the grid fills one
+    wave; powers of two bound the JIT variants."""
+    num_tiles = cdiv(selection_width, _BLOCK_N)
+    target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
+    return num_tiles, min(1 << (target.bit_length() - 1), 64, num_tiles)
 
 
-def qsa_nvfp4_triton_attention(
+def qsa_nvfp4_triton(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -306,8 +277,7 @@ def qsa_nvfp4_triton_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention with the Triton split-K kernel (SM100+; the
-    reader for SM12x, where FlashInfer's release wheels have none)."""
+    """NVFP4 QSA paged attention with the Triton split-K kernel (used on SM12x)."""
     num_rows, num_heads, head_dim = q.shape
     num_kv_heads = k.shape[2]
     assert k.stride() == v.stride() and k.stride(3) == 1
@@ -316,8 +286,11 @@ def qsa_nvfp4_triton_attention(
     if not num_rows:
         return
     block_topk = block_ids.shape[1]
-    block_n, num_warps, num_tiles, num_splits = _triton_launch_config(
-        num_rows, num_kv_heads, qsa_selection_width(block_topk, compress_ratio)
+    num_tiles, num_splits = _launch_config(
+        num_rows,
+        num_kv_heads,
+        qsa_selection_width(block_topk, compress_ratio),
+        current_platform.num_compute_units(q.device.index),
     )
     if num_splits == 1:
         partial_output = partial_lse = out
@@ -365,8 +338,8 @@ def qsa_nvfp4_triton_attention(
         NUM_SPLITS=num_splits,
         NUM_TILES=num_tiles,
         BLOCK_M=triton.next_power_of_2(group_size),
-        BLOCK_N=block_n,
-        num_warps=num_warps,
+        BLOCK_N=_BLOCK_N,
+        num_warps=_NUM_WARPS,
         num_stages=2,
         launch_pdl=use_pdl,
     )
@@ -391,23 +364,24 @@ def qsa_nvfp4_triton_attention(
         )
 
 
-def warmup_qsa_nvfp4_triton_attention(
+def warmup_qsa_nvfp4_triton(
     kv_cache: torch.Tensor,
     block_table: torch.Tensor,
     *,
     num_query_heads: int,
     block_topk: int,
     compress_ratio: int,
-) -> tuple[tuple[int, ...], ...]:
-    """Warm every split-K/merge config qsa_nvfp4_triton_attention can pick."""
+) -> tuple[int, ...]:
+    """Warm every split count qsa_nvfp4_triton can pick."""
     cache_head_size = kv_cache.shape[-1] // 2
     head_dim = cache_head_size * 16 // 9  # inverts nvfp4_kv_cache_full_dim
     key_cache = kv_cache.transpose(1, 2)[..., :cache_head_size]
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     selection_width = qsa_selection_width(block_topk, compress_ratio)
+    num_sms = current_platform.num_compute_units(kv_cache.device.index)
     profiles = {
-        _triton_launch_config(num_rows, num_kv_heads, selection_width)
+        _launch_config(num_rows, num_kv_heads, selection_width, num_sms)
         for num_rows in range(1, 8193)
     }
     # Batch and pool sizes are runtime bounds (do_not_specialize); strides and
@@ -427,7 +401,7 @@ def warmup_qsa_nvfp4_triton_attention(
     gate = TritonWarmupTensor(torch.bfloat16, shape=q_shape)
     row_stride = num_query_heads * head_dim
     warmed = []
-    for block_n, num_warps, num_tiles, num_splits in sorted(profiles):
+    for num_tiles, num_splits in sorted(profiles):
         if num_splits == 1:
             partial_output = partial_lse = out
         else:
@@ -473,8 +447,8 @@ def warmup_qsa_nvfp4_triton_attention(
             NUM_SPLITS=num_splits,
             NUM_TILES=num_tiles,
             BLOCK_M=triton.next_power_of_2(group_size),
-            BLOCK_N=block_n,
-            num_warps=num_warps,
+            BLOCK_N=_BLOCK_N,
+            num_warps=_NUM_WARPS,
             num_stages=2,
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
@@ -499,11 +473,11 @@ def warmup_qsa_nvfp4_triton_attention(
                 launch_pdl=use_pdl,
                 grid=(num_rows, num_query_heads),
             )
-        warmed.append((block_n, num_splits, num_warps))
+        warmed.append(num_splits)
     return tuple(warmed)
 
 
 __all__ = [
-    "qsa_nvfp4_triton_attention",
-    "warmup_qsa_nvfp4_triton_attention",
+    "qsa_nvfp4_triton",
+    "warmup_qsa_nvfp4_triton",
 ]

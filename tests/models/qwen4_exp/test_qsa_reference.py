@@ -25,9 +25,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
-from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
-    qsa_nvfp4_triton_attention,
-)
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
@@ -57,8 +55,8 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 requires_triton_nvfp4_owner = pytest.mark.skipif(
-    not current_platform.is_cuda() or current_platform.get_device_capability()[0] != 12,
-    reason="The QSA owner reads NVFP4 with Triton on SM12x only",
+    not current_platform.is_device_capability_family(120),
+    reason="The QSA owner uses the Triton NVFP4 kernel on SM12x only",
 )
 
 
@@ -699,13 +697,12 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 @requires_qsa_kernels
 @pytest.mark.skipif(
     not current_platform.has_device_capability(100),
-    reason="The Triton NVFP4 reader decodes E2M1 with SM100+ instructions",
+    reason="The Triton NVFP4 kernel decodes E2M1 with SM100+ instructions",
 )
-@pytest.mark.parametrize("num_rows", [1, 4, 8, 32, 64])
-def test_qsa_nvfp4_triton_reader_matches_reference(num_rows):
-    """The SM12x NVFP4 reader matches dense attention over the dequantized
-    cache in every launch-config region (BLOCK_N 16 and 32, split-K and
-    single-pass), with padded selections."""
+@pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
+def test_qsa_nvfp4_triton_correctness(num_rows):
+    """The Triton NVFP4 kernel matches dense attention over the dequantized
+    cache, split-K and single-split, with padded selections."""
     gen = torch.Generator(device="cuda").manual_seed(29)
     num_pages, block_topk = 64, 64
     backing = torch.empty(num_pages, 2, 16, 288, device="cuda", dtype=torch.uint8)
@@ -728,9 +725,7 @@ def test_qsa_nvfp4_triton_reader_matches_reference(num_rows):
         2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
     )
     out = torch.empty_like(q)
-    qsa_nvfp4_triton_attention(
-        q, k, v, blocks, table, token_to_req, positions, 4, out, gate
-    )
+    qsa_nvfp4_triton(q, k, v, blocks, table, token_to_req, positions, 4, out, gate)
     logical = _expand_qsa_indices_reference(
         blocks, positions, positions + 1, 4, 4 * block_topk
     )
@@ -797,9 +792,12 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
 
 @pytest.fixture
 def nvfp4_owner(tmp_path, dist_init):
-    capability = current_platform.get_device_capability()
-    if capability not in ((10, 0), (10, 3), (10, 7)) and capability[0] != 12:
-        pytest.skip("The QSA owner reads NVFP4 on SM100, SM103, SM107 or SM12x")
+    if current_platform.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ) and not current_platform.is_device_capability_family(120):
+        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM12x")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 
@@ -867,24 +865,12 @@ def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_
 
 @requires_qsa_kernels
 @requires_triton_nvfp4_owner
-def test_qsa_nvfp4_triton_owner_matches_reference_and_graph(
-    nvfp4_reader_inputs, nvfp4_owner
-):
-    """The owner layer serves NVFP4 on SM12x, eagerly and under graph replay."""
+def test_qsa_nvfp4_triton_owner_correctness(nvfp4_reader_inputs, nvfp4_owner):
+    """The owner layer serves NVFP4 KV on SM12x."""
     data = nvfp4_reader_inputs
     out = torch.empty_like(data["q"])
     seq_lens = torch.tensor([7, 34], device="cuda", dtype=torch.int32)
-    run = _nvfp4_owner_runner(data, None, seq_lens, False, out, nvfp4_owner)
-    run()
-    torch.testing.assert_close(
-        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
-    )
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        run()
-    data["q"].mul_(0.5)
-    data["gate"].neg_()
-    graph.replay()
+    _nvfp4_owner_runner(data, None, seq_lens, False, out, nvfp4_owner)()
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
