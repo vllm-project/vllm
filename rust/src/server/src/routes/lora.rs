@@ -37,7 +37,7 @@ fn load_lora_api_error(error: LoadLoraError) -> ApiError {
         LoadLoraError::Disabled(_) => ApiError::invalid_request(message, None),
         LoadLoraError::InvalidAdapter { .. } => ApiError::invalid_request(message, None),
         LoadLoraError::PathAccess(LoraPathAccessError::NotFound { .. }) => {
-            ApiError::not_found(message)
+            ApiError::not_found(message, None)
         }
         LoadLoraError::PathAccess(LoraPathAccessError::InvalidPath { .. }) => {
             ApiError::invalid_request(message, Some("lora_path"))
@@ -64,7 +64,7 @@ fn unload_lora_api_error(error: UnloadLoraError) -> ApiError {
     let message = error.to_report_string();
     match error {
         UnloadLoraError::Disabled(_) => ApiError::invalid_request(message, None),
-        UnloadLoraError::NotFound { .. } => ApiError::not_found(message),
+        UnloadLoraError::NotFound { .. } => ApiError::not_found(message, None),
         UnloadLoraError::IntIdMismatch { .. } => {
             ApiError::invalid_request(message, Some("lora_int_id"))
         }

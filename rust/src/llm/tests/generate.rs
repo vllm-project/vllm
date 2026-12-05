@@ -34,7 +34,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, WeightVersionSpan, WeightVersions,
+    GeneratePromptInfo, GenerateRequest, LoraSelection, WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -1603,14 +1603,14 @@ async fn generate_without_engine_stats_exports_only_frontend_observed_metrics() 
     let llm = EngineCoreLlm::new(client);
     let mut request = sample_generate_request("req-no-log-stats", 8);
     request.arrival_time = None;
-    request.lora_request = Some(LoraRequest {
+    request.lora_request = Some(LoraSelection::Resolved(LoraRequest {
         lora_name: lora_name.clone(),
         lora_int_id: 1,
         lora_path: "/unused".to_string(),
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
-    });
+    }));
     let mut stream = llm.generate(request).await.unwrap();
 
     assert_eq!(stream.next().await.unwrap().unwrap().token_ids, vec![1]);

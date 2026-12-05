@@ -209,6 +209,7 @@ async fn build_state(
     };
 
     let mut state = AppState::new(served_model_names, chat)
+        .with_remote_lora_model_prefix(config.remote_lora_model_prefix.clone())?
         .with_model_path(config.model.clone())
         .with_api_server_options(config.api_server_options)
         .with_api_keys(config.api_keys.clone())

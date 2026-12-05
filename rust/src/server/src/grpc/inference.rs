@@ -20,6 +20,7 @@ use vllm_text::{
 
 use super::convert::{self, ResponseOpts};
 use super::{InferenceServer, pb};
+use crate::error::truncate_echoed_model;
 use crate::state::AppState;
 
 pub(crate) type InferenceGrpcService = InferenceServer<InferenceServiceImpl>;
@@ -148,7 +149,10 @@ impl InferenceServiceImpl {
                 }
                 let resolution = self.state.resolve_model_with_loras(Some(&lora_name)).await;
                 text_request.lora_request = Some(resolution.lora_request.ok_or_else(|| {
-                    Status::not_found(format!("LoRA adapter `{lora_name}` is not loaded"))
+                    Status::not_found(format!(
+                        "LoRA adapter `{}` is not loaded",
+                        truncate_echoed_model(&lora_name)
+                    ))
                 })?);
             }
 
@@ -404,6 +408,7 @@ fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
         vllm_text::ErrorKind::InvalidRequest { .. } | vllm_text::ErrorKind::Unprocessable => {
             Status::invalid_argument(message)
         }
+        vllm_text::ErrorKind::NotFound { .. } => Status::not_found(message),
         vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
         vllm_text::ErrorKind::Internal => Status::internal(message),
     }

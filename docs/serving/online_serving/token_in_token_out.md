@@ -282,3 +282,7 @@ Set `--remote-generation-url` to the worker’s gRPC address. This requires `--m
 ```bash
 vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
 ```
+
+Set `--remote-lora-model-prefix lora/` on the remote frontend to let clients select adapters loaded on the worker. For example, `"model": "lora/sql"` selects the worker's `sql` adapter. Responses use the public model ID `lora/sql`. The prefix must be non-empty, and base model names must fall outside it. A missing adapter returns HTTP 404 with `param` set to `model` in the OpenAI-compatible error response.
+
+`VLLM_SKIP_MODEL_NAME_VALIDATION=1` lets gateway model names outside the adapter prefix select the base model.

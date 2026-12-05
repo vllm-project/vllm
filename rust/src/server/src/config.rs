@@ -97,8 +97,7 @@ pub struct ApiServerOptions {
     pub log_error_stack: bool,
     /// When `true`, register the scale-out `/inference/v1/generate` route.
     pub enable_scale_out: bool,
-    /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter (`VLLM_SKIP_MODEL_NAME_VALIDATION`).
+    /// Accept any requested model name (`VLLM_SKIP_MODEL_NAME_VALIDATION`).
     pub skip_model_name_validation: bool,
     /// When `true`, register the development routes (`VLLM_SERVER_DEV_MODE`).
     pub server_dev_mode: bool,
@@ -383,6 +382,9 @@ pub struct ServerConfig {
     /// the first entry is used as the primary ID in responses and all entries
     /// are accepted in requests. When empty, falls back to `model`.
     pub served_model_name: Vec<String>,
+    /// Prefix reserving public model IDs for adapters on a remote worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_lora_model_prefix: Option<String>,
     /// HTTP listener setup.
     pub listener_mode: HttpListenerMode,
     /// gRPC listener setup. When `None`, no gRPC server is started.

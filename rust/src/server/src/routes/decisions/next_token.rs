@@ -14,7 +14,7 @@ use futures::future;
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use vllm_chat::{ChatLlm, ChatMessage, ChatOptions, ChatRequest, ChatRole, ResolvedToolContext};
-use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_llm::LoraSelection;
 use vllm_text::tokenizer::Tokenizer;
 use vllm_text::{FinishReason, Prompt, TextDecodeOptions, TextOutputStreamExt as _};
 
@@ -57,7 +57,7 @@ pub(super) struct QuestionRead {
 pub(super) struct ReadOptions {
     pub request_id: String,
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
     pub priority: i32,
     pub cache_salt: Option<String>,
 }

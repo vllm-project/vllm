@@ -8,11 +8,11 @@ use enum_as_inner::EnumAsInner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
-use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_llm::LoraSelection;
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -308,7 +308,7 @@ pub struct TextRequest {
     pub reasoning_ended: Option<bool>,
     /// LoRA adapter selected for this request.
     #[serde(default)]
-    pub lora_request: Option<LoraRequest>,
+    pub lora_request: Option<LoraSelection>,
     /// Wall-clock unix timestamp (seconds) when this request arrived at the
     /// frontend, stamped before render/tokenize to match Python's
     /// renderer-entry arrival_time. When unset, it is stamped before

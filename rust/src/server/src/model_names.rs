@@ -10,6 +10,8 @@ pub(crate) struct ServedModelNames {
     base_names: Vec<String>,
     /// Loaded LoRA adapter names, selectable like the base names.
     adapter_names: Vec<String>,
+    /// The public ID of the remote adapter selected by this request.
+    remote_adapter: Option<String>,
     /// Accept any other name too, served by the base model, like Python with
     /// `VLLM_SKIP_MODEL_NAME_VALIDATION` (for proxies and gateways that
     /// rewrite or ignore model names).
@@ -26,6 +28,7 @@ impl ServedModelNames {
         Self {
             base_names,
             adapter_names: Vec::new(),
+            remote_adapter: None,
             accept_any: false,
         }
     }
@@ -41,6 +44,15 @@ impl ServedModelNames {
     pub fn with_adapter_names(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.adapter_names.extend(names);
         self
+    }
+
+    pub fn with_remote_adapter(mut self, name: String) -> Self {
+        self.remote_adapter = Some(name);
+        self
+    }
+
+    pub fn remote_adapter(&self) -> Option<&str> {
+        self.remote_adapter.as_deref()
     }
 
     /// The name reported as `model` in responses that select no LoRA adapter.
@@ -60,6 +72,7 @@ impl ServedModelNames {
             None | Some("") => true,
             Some(model) => {
                 self.accept_any
+                    || self.remote_adapter() == Some(model)
                     || self.base_names.iter().chain(&self.adapter_names).any(|name| name == model)
             }
         }
