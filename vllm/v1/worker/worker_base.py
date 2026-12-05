@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     )
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.worker.gpu_fault import GpuFault
 else:
     AuxOutputConnectorMetadata = object
     SchedulerOutput = object
@@ -186,6 +187,10 @@ class WorkerBase:
         if has_kv_transfer_group():
             self.synchronize_device()
             get_kv_transfer_group().on_kv_cache_ready()
+
+    def classify_fault(self, exc: BaseException) -> "GpuFault | None":
+        """Classify an exception raised by this worker as a device fault."""
+        return None
 
     def synchronize_device(self) -> None:
         """Block until in-flight device work completes; backends outside

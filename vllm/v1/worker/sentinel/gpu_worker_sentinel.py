@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.serial_utils import run_method
+from vllm.v1.worker.gpu_fault import GpuFault, classify_gpu_fault
 from vllm.v1.worker.sentinel.eplb_redistribute import (
     compute_dead_ep_ranks,
     mark_dead_expert_slots_inplace,
@@ -105,6 +106,15 @@ class WorkerSentinel:
             raise ValueError("Fault tolerance does not support MoE draft models yet.")
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
+
+    def classify_fault(self, exc: BaseException) -> "GpuFault | None":
+        """Classify a worker exception as a device fault.
+
+        Accelerator backends override this (or register a
+        ``GpuFaultClassifier``) to supply their own error codes and device
+        health; the engine sentinel only passes the result through.
+        """
+        return classify_gpu_fault(exc, self.worker.local_rank)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""

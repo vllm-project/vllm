@@ -38,6 +38,7 @@ from vllm.v1.fault_tolerance.utils import (
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.serial_utils import UtilityResult, run_method
+from vllm.v1.worker.gpu_fault import GpuFault
 
 if TYPE_CHECKING:
     from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
@@ -66,6 +67,7 @@ class EngineCoreSentinel:
         self.resumed.set()
         self.status_type = EngineStatusType.HEALTHY
         self.fault_info: str | None = None
+        self.gpu_fault: GpuFault | None = None
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
         self._recovery_store: TCPStore | None = None
@@ -166,7 +168,18 @@ class EngineCoreSentinel:
             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
             engine._send_abort_outputs(aborted)
 
-        if (
+        gpu_faults = engine.model_executor.classify_fault(exc)
+        restart = [f for f in gpu_faults if f.restart_required]
+        self.gpu_fault = (restart or gpu_faults or [None])[0]
+        self.fault_info = type(exc).__name__
+        if self.gpu_fault is not None:
+            self.fault_info += f": {self.gpu_fault}"
+        if restart:
+            # A sticky CUDA error or a non-NONE recovery action cannot be
+            # recovered in place; retry would fail in synchronize().
+            self.fault_info += "; restart required"
+
+        if restart or (
             hasattr(engine.model_executor, "is_failed")
             and engine.model_executor.is_failed
         ):
@@ -184,7 +197,6 @@ class EngineCoreSentinel:
             # on_executor_failed may have set DEAD concurrently.
             if self.status_type == EngineStatusType.DIAGNOSING:
                 self.status_type = EngineStatusType.UNHEALTHY
-        self.fault_info = f"{type(exc).__name__}"
         logger.info(
             "[FT] Engine %d status -> %s:",
             self.engine_index,
@@ -280,10 +292,12 @@ class EngineCoreSentinel:
     def _push_status(self, mask: list[int] | None = None):
         """Push current health to the client so it can refresh its cache."""
         payload = {"id": self.engine_index, "status": self.status_type.name.lower()}
-        if self.status_type == EngineStatusType.UNHEALTHY:
+        if self.status_type in (EngineStatusType.UNHEALTHY, EngineStatusType.DEAD):
             payload["fault_info"] = self.fault_info
-            if mask is not None:
-                payload["mask"] = mask
+            if self.gpu_fault is not None:
+                payload["gpu_fault"] = self.gpu_fault.to_dict()
+        if self.status_type == EngineStatusType.UNHEALTHY and mask is not None:
+            payload["mask"] = mask
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(
                 call_id=FT_STATUS_CALL_ID,

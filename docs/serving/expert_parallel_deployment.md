@@ -518,6 +518,14 @@ report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
 
+Some GPU faults cannot be retried in place: a sticky device error (for
+example, an illegal memory access) or a device that needs a reset. An engine hit
+by one reports `dead`, and its status includes a `gpu_fault` object with
+`cuda_error`, `sticky`, `gpu_uuid`, `recovery_action` and `restart_required`.
+Remove that rank with `scale_down` and restart its process; do not send `retry`.
+On a fatal engine error, the same classification is written to
+`/dev/termination-log` when that file exists.
+
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
