@@ -16,7 +16,11 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.step_cost_model import StepCostModel, median
+from vllm.v1.core.sched.step_cost_model import (
+    StepCostModel,
+    best_prefill_rate,
+    median,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -221,6 +225,7 @@ class _StepPlan:
     scheduled_time: float
     num_decodes: int
     prefill_tokens: int
+    num_prefills: int
     reserved_ms: float
     context: float | None
     graphed: bool
@@ -230,8 +235,8 @@ class _StepPlan:
 
 class SLOScheduler(AsyncScheduler):
     """Runs at most N requests, N the largest batch whose decode step fits
-    S = k x tpot_ms x tokens per step; prefills once unspent S covers the chunk
-    or a projected TTFT passes theta. k and theta follow TPOT and TTFT misses."""
+    S = k x tpot_ms x tokens per step; prefills the requests and tokens unspent S
+    covers, borrowing once a projected TTFT passes theta. k, theta follow misses."""
 
     # The engine passes the step costs the workers timed at startup.
     needs_step_costs = True
@@ -303,6 +308,7 @@ class SLOScheduler(AsyncScheduler):
         self.log_steps = 0
         self.log_prefill_steps = 0
         self.log_prefill_tokens = 0
+        self.log_prefill_reqs = 0
         self.log_decodes = 0
         logger.info(
             "SLO scheduler: TPOT p%g <= %.2f ms, TTFT %s, admission limit %d "
@@ -380,19 +386,20 @@ class SLOScheduler(AsyncScheduler):
             2.0 * self._chunk_ms(num_decodes, self.token_ceiling), self.step_budget_ms
         )
 
-    def _pending_prefill(self, free_slots: int) -> tuple[int, int]:
-        """Prompt tokens the next step could prefill, and their request count:
-        running requests mid-prefill plus the first `free_slots` queued ones."""
-        pending = 0
-        count = 0
-        for request in self.running:
-            if request.is_prefill_chunk:
-                pending += request.num_tokens - request.num_computed_tokens
-                count += 1
-        for request in itertools.islice(self._queued(), max(free_slots, 0)):
-            pending += self._uncached(request)
-            count += 1
-        return pending, count
+    def _pending_prefill(self, free_slots: int) -> list[int]:
+        """Prompt tokens of each request the next step could prefill, in the
+        order it fills them: running requests mid-prefill, then the first
+        `free_slots` queued ones."""
+        pending = [
+            r.num_tokens - r.num_computed_tokens
+            for r in self.running
+            if r.is_prefill_chunk
+        ]
+        pending += [
+            self._uncached(r)
+            for r in itertools.islice(self._queued(), max(free_slots, 0))
+        ]
+        return pending
 
     def _remaining_prefill_s(self, request: Request) -> float:
         """Seconds to prefill the request's uncached tokens alone on an idle
@@ -435,22 +442,59 @@ class SLOScheduler(AsyncScheduler):
         return forced
 
     def _choose_prefill(
-        self, num_decodes: int, pending: int, num_prefills: int, forced: bool
-    ) -> tuple[int, float]:
-        """(tokens, reserved ms): all pending up to the token budget, if the credit
-        covers its cost, or stays above -credit cap when forced; with no decodes,
-        at once and unreserved. Otherwise (0, 0)."""
+        self, num_decodes: int, pending: Sequence[int], forced: bool
+    ) -> tuple[int, int, float]:
+        """(requests, tokens, reserved ms): all pending up to the token budget if
+        the credit covers it, else the most it covers, down to -credit cap when
+        forced; with no decodes, all at once and unreserved. Else (0, 0, 0)."""
         max_tokens = self.token_ceiling - num_decodes * self.decode_tokens_per_req
-        if pending <= 0 or max_tokens <= 0:
-            return 0, 0.0
-        chunk = min(pending, max_tokens)
+        ends = list(itertools.accumulate(pending))
+        if not ends or ends[-1] <= 0 or max_tokens <= 0:
+            return 0, 0, 0.0
+        full = min(ends[-1], max_tokens)
+
+        def requests(tokens: int) -> int:
+            return bisect.bisect_left(ends, tokens) + 1
+
+        def cost(tokens: int) -> float:
+            return self._chunk_ms(num_decodes, tokens, requests(tokens))
+
         if num_decodes == 0:
-            return chunk, 0.0
-        cost = self._chunk_ms(num_decodes, chunk, num_prefills)
-        floor = -self._credit_cap(num_decodes) if forced else 0.0
-        if self.credit_ms - cost >= floor:
-            return chunk, cost
-        return 0, 0.0
+            return requests(full), full, 0.0
+        spend = self.credit_ms + (self._credit_cap(num_decodes) if forced else 0.0)
+        tokens = full
+        if cost(full) > spend:
+            # Largest affordable prefix: the cost rises with tokens and requests.
+            lo, hi = 0, full
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                lo, hi = (mid, hi) if cost(mid) <= spend else (lo, mid)
+            tokens = lo
+            if not forced and tokens < self._worth_saving_for(
+                num_decodes, full, ends, cost
+            ):
+                tokens = 0
+        if tokens <= 0:
+            return 0, 0, 0.0
+        return requests(tokens), tokens, cost(tokens)
+
+    def _worth_saving_for(
+        self,
+        num_decodes: int,
+        full: int,
+        ends: Sequence[int],
+        cost: Callable[[int], float],
+    ) -> int:
+        """Prefill tokens with the best `best_prefill_rate` when the credit saves
+        for them from the step's headroom: profiled sizes, the graph fit, request
+        ends and `full`. A smaller prefill pays the step's fixed cost too often."""
+        sizes = {*self.cost_model.chunk_candidates(num_decodes, full), full}
+        sizes.update(e for e in ends if e < full)
+        decode_ms = self._decode_ms(num_decodes, self.decode_context)
+        _, best, _ = best_prefill_rate(
+            decode_ms, self.step_budget_ms, cost, sorted(sizes)
+        )
+        return best or full
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         now = time.monotonic()
@@ -474,11 +518,11 @@ class SLOScheduler(AsyncScheduler):
         free_slots = self.admit_limit - len(self.running)
         held_back = free_slots <= 0 and next(self._queued(), None) is not None
 
-        pending, num_prefills = self._pending_prefill(free_slots)
-        chunk, reserved_ms = self._choose_prefill(
-            num_decodes, pending, num_prefills, forced
+        pending = self._pending_prefill(free_slots)
+        num_prefills, chunk, reserved_ms = self._choose_prefill(
+            num_decodes, pending, forced
         )
-        deferred = num_decodes > 0 and pending > 0 and chunk == 0
+        deferred = num_decodes > 0 and sum(pending) > 0 and chunk == 0
         limited = held_back or deferred
         for request in decoding:
             account = self.accounts.get(request.request_id)
@@ -493,11 +537,17 @@ class SLOScheduler(AsyncScheduler):
                 self.token_ceiling,
                 num_decodes * self.decode_tokens_per_req + chunk,
             )
+            # Admit only the chosen requests the running ones do not cover.
+            mid_prefill = len(self.running) - num_decodes
+            self.max_num_active_reqs = len(self.running) + max(
+                num_prefills - mid_prefill, 0
+            )
             output = super().schedule(False)
         else:
             self.prefill_capacity_bound = False
             output = super().schedule(True)
         self.max_num_scheduled_tokens = self.token_ceiling
+        self.max_num_active_reqs = self.admit_limit
         if output.preempted_req_ids:
             # The KV cache holds fewer requests than the limit admitted.
             self.kv_limit = max(min(self.kv_limit, len(self.running)), 1)
@@ -521,6 +571,7 @@ class SLOScheduler(AsyncScheduler):
                 now,
                 decodes,
                 prefill_tokens,
+                prefills if prefill_tokens else 0,
                 reserved_ms,
                 context,
                 self.cost_model.graphed(decodes, prefill_tokens),
@@ -572,6 +623,7 @@ class SLOScheduler(AsyncScheduler):
         self.log_steps += 1
         self.log_prefill_steps += plan.prefill_tokens > 0
         self.log_prefill_tokens += plan.prefill_tokens
+        self.log_prefill_reqs += plan.num_prefills
         self.log_decodes += plan.num_decodes
 
     def _observe_requests(
@@ -685,14 +737,15 @@ class SLOScheduler(AsyncScheduler):
         log_fn = logger.info if self.log_steps else logger.debug
         log_fn(
             "SLO scheduler: %s, %s, Avg decode batch: %.1f reqs, Admission limit: "
-            "%d reqs (set by %s), Avg prefill batch: %.0f tokens, Prefill steps: "
-            "%.1f%%",
+            "%d reqs (set by %s), Avg prefill batch: %.0f tokens in %.1f reqs, "
+            "Prefill steps: %.1f%%",
             recent("TPOT", self.finished_tpots, "ms", self.tpot_ms),
             recent("TTFT", self.ttfts, "s", self.slo.ttft_s),
             self.log_decodes / steps,
             self.admit_limit,
             self.limit_reason,
             self.log_prefill_tokens / prefill_steps,
+            self.log_prefill_reqs / prefill_steps,
             100.0 * self.log_prefill_steps / steps,
         )
         window_full = len(self.window) >= self.min_window
@@ -710,4 +763,4 @@ class SLOScheduler(AsyncScheduler):
             )
         self.log_time = now
         self.log_steps = self.log_prefill_steps = self.log_decodes = 0
-        self.log_prefill_tokens = 0
+        self.log_prefill_tokens = self.log_prefill_reqs = 0
