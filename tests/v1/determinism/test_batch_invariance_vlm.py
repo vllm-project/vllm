@@ -45,7 +45,8 @@ def _make_inputs(input_type: str, num_reqs: int) -> list[TextPrompt]:
             prompt = IMAGE_PROMPT
             mm_data = {"image": _make_image(1000 + i, size=256)}
         else:
-            frames = [_make_image(1000 + i + f, size=128) for f in range(4)]
+            num_frames, size = (4, 128) if i % 2 == 0 else (8, 192)
+            frames = [_make_image(1000 + i + f, size) for f in range(num_frames)]
             prompt = VIDEO_PROMPT
             mm_data = {
                 "video": (
@@ -62,38 +63,49 @@ def _make_inputs(input_type: str, num_reqs: int) -> list[TextPrompt]:
     return inputs
 
 
-def _assert_batch_invariant(llm: LLM, inputs: list[TextPrompt], sampling) -> None:
+def _assert_batch_invariant(
+    llm: LLM,
+    inputs: list[TextPrompt],
+    sampling: SamplingParams,
+    *,
+    check_reverse_order: bool = False,
+) -> None:
     bs1 = [
         _extract_step_logprobs(llm.generate([inp], sampling, use_tqdm=False)[0])
         for inp in inputs
     ]
-    bsN_outputs = llm.generate(inputs, sampling, use_tqdm=False)
-    assert len(bs1) == len(inputs)
-    assert len(bsN_outputs) == len(inputs)
-    bsN = [_extract_step_logprobs(out) for out in bsN_outputs]
+    orders = (False, True) if check_reverse_order else (False,)
+    for reverse in orders:
+        batch_inputs = inputs[::-1] if reverse else inputs
+        batch_outputs = llm.generate(batch_inputs, sampling, use_tqdm=False)
+        assert len(batch_outputs) == len(inputs)
+        if reverse:
+            batch_outputs = batch_outputs[::-1]
+        bsN = [_extract_step_logprobs(out) for out in batch_outputs]
 
-    failures = []
-    for i, ((lp1, t1), (lpN, tN)) in enumerate(zip(bs1, bsN)):
-        if lp1 is None or lpN is None:
-            failures.append(f"req {i}: selected-token logprobs are unavailable")
-            continue
-        if len(t1) != sampling.max_tokens or len(tN) != sampling.max_tokens:
-            failures.append(
-                f"req {i}: expected {sampling.max_tokens} tokens, "
-                f"got bs1={len(t1)} bsN={len(tN)}"
+        failures = []
+        for i, ((lp1, t1), (lpN, tN)) in enumerate(zip(bs1, bsN, strict=True)):
+            if lp1 is None or lpN is None:
+                failures.append(f"req {i}: selected-token logprobs are unavailable")
+                continue
+            if len(t1) != sampling.max_tokens or len(tN) != sampling.max_tokens:
+                failures.append(
+                    f"req {i}: expected {sampling.max_tokens} tokens, "
+                    f"got bs1={len(t1)} bsN={len(tN)}"
+                )
+                continue
+            if t1 != tN:
+                failures.append(f"req {i}: token mismatch bs1={t1} bsN={tN}")
+            elif not torch.equal(lp1, lpN):
+                d = (lp1 - lpN).abs().max().item()
+                failures.append(f"req {i}: logprob mismatch max_diff={d:.3e}")
+
+        if failures:
+            order = "reversed" if reverse else "original"
+            pytest.fail(
+                f"Batch invariance violated for {len(failures)}/{len(inputs)} "
+                f"requests in {order} order:\n" + "\n".join(failures)
             )
-            continue
-        if t1 != tN:
-            failures.append(f"req {i}: token mismatch bs1={t1} bsN={tN}")
-        elif not torch.equal(lp1, lpN):
-            d = (lp1 - lpN).abs().max().item()
-            failures.append(f"req {i}: logprob mismatch max_diff={d:.3e}")
-
-    if failures:
-        pytest.fail(
-            f"Batch invariance violated for {len(failures)}/{len(inputs)} "
-            f"requests:\n" + "\n".join(failures)
-        )
 
 
 @skip_if_not_vision_fa3
@@ -149,12 +161,20 @@ def test_vlm_batch_invariance_bs1_vs_bsN(
     input_type: str,
     mm_encoder_attn_backend: str,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ):
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    if input_type == "video":
+        from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
+
+        # Queue all clips before the engine can schedule the first prefill.
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        request.addfinalizer(cleanup_dist_env_and_memory)
     _run_vlm_batch_invariance(
         _make_inputs(input_type, num_reqs=4),
         mm_encoder_attn_backend,
         enforce_eager=True,
+        check_reverse_order=input_type == "video",
     )
 
 
@@ -167,7 +187,11 @@ def test_vlm_batch_invariance_default_execution(monkeypatch: pytest.MonkeyPatch)
 
 
 def _run_vlm_batch_invariance(
-    inputs: list[TextPrompt], mm_encoder_attn_backend: str, enforce_eager: bool
+    inputs: list[TextPrompt],
+    mm_encoder_attn_backend: str,
+    enforce_eager: bool,
+    *,
+    check_reverse_order: bool = False,
 ) -> None:
     sampling = SamplingParams(
         temperature=0.0,
@@ -189,7 +213,9 @@ def _run_vlm_batch_invariance(
         mm_encoder_attn_backend=mm_encoder_attn_backend,
     )
     try:
-        _assert_batch_invariant(llm, inputs, sampling)
+        _assert_batch_invariant(
+            llm, inputs, sampling, check_reverse_order=check_reverse_order
+        )
     finally:
         with contextlib.suppress(Exception):
             llm.llm_engine.engine_core.shutdown()
