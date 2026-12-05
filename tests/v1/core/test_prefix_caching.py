@@ -6935,6 +6935,69 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
     assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
 
 
+@pytest.mark.parametrize(
+    ("status", "expected_hit"),
+    [
+        (RequestStatus.FINISHED_LENGTH_CAPPED, 96),
+        (RequestStatus.FINISHED_ABORTED, 48),
+    ],
+)
+def test_dflash_tail_reuses_mamba_decode_checkpoint(status, expected_hit):
+    """A DFlash window must make the target's saved decode state reachable."""
+    block_size = 16
+    lookahead = 1
+    config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
+    _replace_group(config, 1, num_speculative_blocks=lookahead)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["draft"],
+            _dflash_layer(
+                sliding_window=64,
+                num_speculative_tokens=lookahead,
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+        )
+    )
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=256,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead,
+    )
+
+    request = make_request(
+        "first",
+        list(range(52)),
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    for end in (16, 32, 48, 52):
+        assert manager.allocate_slots(request, end - request.num_computed_tokens)
+        request.num_computed_tokens = end
+    for token in range(100, 156):
+        request.append_output_token_ids(token)
+        assert manager.allocate_slots(request, 1, num_lookahead_tokens=lookahead)
+        request.num_computed_tokens += 1
+
+    request.status = status
+    manager.free(request)
+    continuation = make_request(
+        "second",
+        list(request.all_token_ids) + [200] * 20,
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    _, hit, _ = manager.get_computed_blocks(continuation)
+    assert hit == expected_hit
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
     """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under

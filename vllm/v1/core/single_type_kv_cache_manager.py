@@ -1515,6 +1515,50 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             del computed[num_blocks:]
         return computed_blocks, num_blocks * block_size
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Publish the live drafter tail for a continuation of this request."""
+        if (
+            not self.enable_caching
+            or self.retention_interval is None
+            or request.status
+            not in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_REPETITION,
+            )
+        ):
+            return
+
+        request_id = request.request_id
+        blocks = self.req_to_blocks.get(request_id, [])
+        # The cache cursor also excludes delayed loads and unavailable hashes.
+        processed = min(
+            request.num_computed_tokens - request.num_in_flight_tokens,
+            self.num_cached_block.get(request_id, 0) * self.block_size,
+            len(blocks) * self.block_size,
+        )
+        boundary = round_down(processed, self.cache_hit_alignment_tokens)
+        if boundary <= request.num_prompt_tokens:
+            return
+
+        # A continuation can only move the drafter's first read forward.
+        first_block = self.get_num_skipped_tokens(request.num_tokens) // self.block_size
+        end_block = boundary // self.block_size
+        mask = [
+            not block.is_null and block.block_hash is None
+            for block in blocks[first_block:end_block]
+        ]
+        if any(mask):
+            self.block_pool.cache_full_blocks(
+                request,
+                blocks,
+                first_block,
+                end_block,
+                self.block_size,
+                self.kv_cache_group_id,
+                block_mask=mask,
+            )
+
     @classmethod
     def reachable_block_mask(
         cls,
