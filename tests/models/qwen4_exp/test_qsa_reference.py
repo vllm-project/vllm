@@ -26,6 +26,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -49,8 +50,13 @@ requires_sm89 = pytest.mark.skipif(
     not current_platform.has_device_capability(89),
     reason="NVFP4 scales need SM89+",
 )
+HAS_PRIMTS_NVFP4 = current_platform.get_device_capability() in (
+    (10, 0),
+    (10, 3),
+    (10, 7),
+)
 requires_primts_nvfp4 = pytest.mark.skipif(
-    current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    not HAS_PRIMTS_NVFP4,
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 
@@ -493,6 +499,251 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
+@pytest.mark.parametrize(
+    ("capability", "flashinfer_writer"),
+    [
+        ((8, 0), True),
+        ((8, 9), True),
+        ((9, 0), True),
+        ((10, 0), False),
+        ((12, 0), False),
+    ],
+)
+def test_qsa_nvfp4_flashinfer_writer_scope(
+    monkeypatch, capability, flashinfer_writer
+) -> None:
+    """FlashInfer writes the cache on SM80-90, where its default kernel reads it."""
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(*capability),
+    )
+    assert qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer() is flashinfer_writer
+
+
+def _nvfp4_layer(checkpoint_scale: float = 1.0) -> SimpleNamespace:
+    """A layer with the scale buffers a QSA layer holds, as float32 CUDA scalars.
+
+    `_k_scale`/`_v_scale` are what a checkpoint's serialized cache scales load
+    into; `_nvfp4_unit_scale` is the cache write's own 1.0.
+    """
+
+    def scalar(value: float) -> torch.Tensor:
+        return torch.full((), value, dtype=torch.float32, device="cuda")
+
+    return SimpleNamespace(
+        _k_scale=scalar(checkpoint_scale),
+        _v_scale=scalar(checkpoint_scale),
+        _nvfp4_unit_scale=scalar(1.0),
+    )
+
+
+def _flashinfer_write(layer, cache_k, cache_v, slots, key, value) -> None:
+    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
+        cache_k, cache_v, slots, key, value, layer._nvfp4_unit_scale
+    )
+
+
+def _dequantize_nvfp4_rows(cache: torch.Tensor) -> torch.Tensor:
+    """Decode `[data | E4M3 scale]` rows of a 256-wide head to bf16."""
+    data, scales = cache.split([128, 16], dim=-1)
+    codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=cache.device)
+    values = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
+    scales = scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
+    return (values * scales).to(torch.bfloat16)
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_flashinfer_writer_confines_special_values() -> None:
+    """NaN, Inf and tiny blocks touch only their own 16 elements and stay finite.
+
+    Support contract of the FlashInfer writer: unlike the QAT Triton writer it
+    keeps no NaN/Inf poison scale. A block with a NaN or Inf element is written
+    as finite values (an Inf saturates that block's scale), and a block whose
+    amax / 6 is below half the smallest E4M3 subnormal flushes to zero. Every
+    other block keeps the bytes it gets from clean input.
+    """
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(41)
+    rows, num_heads, blocks = 6, 2, 16
+    clean = torch.randn(
+        2, rows, num_heads, blocks, 16, device=device, generator=gen
+    ).to(torch.bfloat16)
+    scale = torch.exp2(
+        torch.randint(-1, 5, clean.shape[:-1], device=device, generator=gen)
+    )
+    clean = (clean.float() * scale[..., None]).to(torch.bfloat16)
+    special = clean.clone()
+    special[:, 0, 0, 0, 3] = torch.nan
+    special[:, 1, 0, 3, 5] = torch.inf
+    special[:, 2, 1, 5, 2] = -torch.inf
+    tiny = 2**-12
+    special[:, 3, 0, 7] = clean[:, 3, 0, 7].sign() * tiny
+    offending = torch.zeros(rows, num_heads, blocks, dtype=torch.bool, device=device)
+    for row, head, block in ((0, 0, 0), (1, 0, 3), (2, 1, 5), (3, 0, 7)):
+        offending[row, head, block] = True
+
+    layer = _nvfp4_layer()
+
+    def write(src):
+        backing = torch.full(
+            (1, num_heads, 16, 2 * 144), 0xFF, dtype=torch.uint8, device=device
+        )
+        cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
+        key, value = src.flatten(-2).unbind()
+        slots = torch.arange(rows, device=device)
+        _flashinfer_write(layer, cache_k, cache_v, slots, key, value)
+        return cache_k[0, :rows], cache_v[0, :rows]
+
+    clean_rows = write(clean)
+    special_rows = write(special)
+    for (want, got), src in zip(zip(clean_rows, special_rows), special.unbind()):
+        data_same = (
+            want[..., :128].unflatten(-1, (blocks, 8))
+            == got[..., :128].unflatten(-1, (blocks, 8))
+        ).all(-1)
+        same = data_same & (want[..., 128:] == got[..., 128:])
+        assert same[~offending].all()
+        decoded = _dequantize_nvfp4_rows(got).float().unflatten(-1, (blocks, 16))
+        assert decoded.isfinite().all()
+        # The tiny block flushes to zero: its error is bounded by its own size.
+        error = (decoded[3, 0, 7] - src.float()[3, 0, 7]).abs()
+        assert error.max() <= tiny * 1.01
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_flashinfer_writer_matches_reference() -> None:
+    """FlashInfer's CUDA writer fills the `[data | scale]` rows within E2M1 error."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(13)
+    page_size, head_dim, num_heads = 16, 256, 2
+    row_width = head_dim // 2 + head_dim // 16
+    # Match the backend's view, including interleaved K/V within each head slot.
+    backing = torch.full(
+        (2, num_heads, page_size, 2 * row_width), 0xFF, dtype=torch.uint8, device=device
+    )
+    cache_k, cache_v = backing.transpose(1, 2).split(row_width, dim=-1)
+    slots = torch.tensor([17, 0, 5, 30, -1], device=device)
+    src = torch.randn(
+        2, 6, num_heads, head_dim, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    # Blocks span several binades; one block is all zeros.
+    blocks = torch.randint(
+        -1, 5, (2, 6, num_heads, head_dim // 16, 1), device=device, generator=gen
+    )
+    src = (src.unflatten(-1, (-1, 16)) * torch.exp2(blocks.float())).to(src.dtype)
+    src[:, 1, 1, 3] = 0
+    key, value = src.flatten(-2).unbind()
+
+    _flashinfer_write(_nvfp4_layer(), cache_k, cache_v, slots, key, value)
+
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    for x, cache in ((key, cache_k), (value, cache_v)):
+        selected = cache[slots[:4] // page_size, slots[:4] % page_size]
+        data, scale = selected.split([head_dim // 2, head_dim // 16], dim=-1)
+        values = x[:4].float().unflatten(-1, (-1, 16))
+        amax = values.abs().amax(-1)
+        scale = scale.view(torch.float8_e4m3fn).float()
+        # The scale is amax / 6 rounded to E4M3 (a 1/16 relative step).
+        assert (scale - amax / 6).abs().le(amax / 6 / 16 * 1.01 + 2**-10).all()
+        assert (scale[amax == 0] == 0).all()
+        codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
+        decoded = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
+        decoded = decoded.unflatten(-1, (-1, 16)) * scale[..., None]
+        # Nearest E2M1 grid point is at most one scale step away.
+        assert (decoded - values).abs().le(scale[..., None] * 1.001).all()
+        written = torch.zeros((2, page_size), dtype=torch.bool, device=device)
+        written[slots[:4] // page_size, slots[:4] % page_size] = True
+        assert (cache[~written] == 0xFF).all()
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_impl_writes_without_triton(monkeypatch) -> None:
+    """Where FlashInfer reads the NVFP4 cache, it writes it: no Triton launch."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    class NoTriton:
+        def __getitem__(self, grid):
+            raise AssertionError("NVFP4 write launched a Triton kernel")
+
+    monkeypatch.setattr(qsa_nvfp4_ops, "_store_nvfp4_kernel", NoTriton())
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4")
+    assert impl.flashinfer_writer
+    kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+    slots = torch.tensor([3, 20], device="cuda")
+    key, value = torch.randn(2, 2, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
+    impl.do_kv_cache_update(_nvfp4_layer(), key, value, kv_cache, slots)
+    rows = kv_cache.transpose(1, 2).reshape(32, 2, 288)
+    written = torch.zeros(32, dtype=torch.bool, device="cuda")
+    written[slots] = True
+    assert (rows[written] != 0xFF).any(-1).all()
+    assert (rows[~written] == 0xFF).all()
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes and reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_impl_write_ignores_serialized_cache_scale() -> None:
+    """A checkpoint's cache scales load into `_k_scale`/`_v_scale`; the reader
+    ignores them, so the write must too."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4")
+    assert impl.flashinfer_writer
+    slots = torch.tensor([3, 20], device="cuda")
+    key, value = torch.randn(2, 2, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
+
+    def write(layer):
+        kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+        impl.do_kv_cache_update(layer, key, value, kv_cache, slots)
+        return kv_cache
+
+    unit = write(_nvfp4_layer())
+    assert (unit != 0xFF).any()
+    assert torch.equal(write(_nvfp4_layer(checkpoint_scale=2.0)), unit)
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph() -> None:
+    """A captured FlashInfer write replays to the bytes of the eager write."""
+    gen = torch.Generator(device="cuda").manual_seed(5)
+    key, value = torch.randn(
+        2, 4, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    ).unbind()
+    slots = torch.tensor([3, 20, -1, 17], device="cuda")
+
+    # The scales exist before capture, as the layer's buffers do.
+    layer = _nvfp4_layer()
+
+    def write(backing):
+        cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
+        _flashinfer_write(layer, cache_k, cache_v, slots, key, value)
+
+    def new_backing():
+        return torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+
+    expected = new_backing()
+    write(expected)  # also loads the kernel before capture
+    replayed = new_backing()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        write(replayed)
+    replayed.fill_(0xFF)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(replayed, expected)
+    assert (expected != 0xFF).any()
+
+
 @pytest.fixture
 def nvfp4_reader_inputs():
     """Strided K/V pages and selections with empty, full, and partial blocks."""
@@ -500,22 +751,16 @@ def nvfp4_reader_inputs():
     backing = torch.empty(6, 2, 16, 288, device="cuda", dtype=torch.uint8)
     k, v = backing.transpose(1, 2).split(144, dim=-1)
     slots = torch.arange(96, device="cuda")
-    for cache in (k, v):
-        rows = torch.randn(
-            96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
-        )
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
-
-    def dequantize(cache):
-        data, scales = cache.split([128, 16], dim=-1)
-        codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
-        grid = torch.tensor(
-            [0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda", dtype=torch.float32
-        )
-        values = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
-        return (
-            values * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
-        ).to(torch.bfloat16)
+    key, value = (
+        torch.randn(96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+        for _ in range(2)
+    )
+    # Fill the cache with the writer the backend pairs with the reader here.
+    if qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer():
+        _flashinfer_write(_nvfp4_layer(), k, v, slots, key, value)
+    else:
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(k, slots, key)
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(v, slots, value)
 
     positions = torch.tensor([2, 3, 4, 5, 6, 31, 32, 33], device="cuda")
     # The indexer fills min(visible blocks, top-k) distinct IDs before padding.
@@ -526,24 +771,27 @@ def nvfp4_reader_inputs():
     )
     logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
     packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
-    workspace = torch.zeros(
-        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
-            max_num_batched_tokens=8,
-            max_num_seqs=2,
-            max_decode_query_len=5,
-            capture_sizes=[8],
-            num_heads=4,
-            num_kv_heads=2,
-            head_dim=256,
-            page_size=16,
-            max_seq_len=48,
-            block_topk=4,
-            compress_ratio=4,
+    # Only PrimTS plans take a workspace; its sizing queries cluster launch.
+    workspace = None
+    if HAS_PRIMTS_NVFP4:
+        workspace = torch.zeros(
+            qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+                max_num_batched_tokens=8,
+                max_num_seqs=2,
+                max_decode_query_len=5,
+                capture_sizes=[8],
+                num_heads=4,
+                num_kv_heads=2,
+                head_dim=256,
+                page_size=16,
+                max_seq_len=48,
+                block_topk=4,
+                compress_ratio=4,
+                device=k.device,
+            ),
+            dtype=torch.uint8,
             device=k.device,
-        ),
-        dtype=torch.uint8,
-        device=k.device,
-    )
+        )
     return dict(
         workspace=workspace,
         q=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
@@ -551,8 +799,11 @@ def nvfp4_reader_inputs():
         cache=backing,
         k=k,
         v=v,
-        decoded_k=dequantize(k),
-        decoded_v=dequantize(v),
+        key=key,
+        value=value,
+        slots=slots,
+        decoded_k=_dequantize_nvfp4_rows(k),
+        decoded_v=_dequantize_nvfp4_rows(v),
         table=torch.tensor([[3, 0, 5], [2, 4, 1]], device="cuda", dtype=torch.int32),
         token_to_req=torch.tensor([0] * 5 + [1] * 3, device="cuda", dtype=torch.int32),
         positions=positions,
@@ -2998,9 +3249,8 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
     or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+    reason="Requires SM80-SM90 FlashInfer default backend",
 )
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
@@ -3019,6 +3269,121 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
         out,
         data["gate"],
     )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes and reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(nvfp4_reader_inputs) -> None:
+    """The real cache update, captured once, replays new K/V and slots exactly."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    data = nvfp4_reader_inputs
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4")
+    assert impl.flashinfer_writer
+    key, value = data["key"].clone(), data["value"].clone()
+    slots = data["slots"].clone()
+    cache = torch.full_like(data["cache"], 0xFF)
+    layer = _nvfp4_layer()
+
+    def update(target):
+        impl.do_kv_cache_update(layer, key, value, target, slots)
+
+    update(cache)  # eager: loads the kernel before capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        update(cache)
+    cache.fill_(0xFF)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(cache, data["cache"])
+    out = torch.empty_like(data["q"])
+    k, v = cache.transpose(1, 2).split(144, dim=-1)
+    # The replayed bytes decode to the source within one E2M1 step per block.
+    for source, rows in ((key, k), (value, v)):
+        source = source.float().unflatten(-1, (-1, 16))
+        decoded = _dequantize_nvfp4_rows(rows.reshape(96, 2, 144)).float()
+        bound = source.abs().amax(-1) / 6 * 1.07 + 2**-10
+        assert (
+            (decoded.unflatten(-1, (-1, 16)) - source).abs().le(bound[..., None]).all()
+        )
+    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+        data["q"],
+        k,
+        v,
+        data["blocks"],
+        data["table"],
+        data["token_to_req"],
+        data["positions"],
+        4,
+        False,
+        out,
+        data["gate"],
+    )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+    # New K/V and a shuffled slot mapping with padding, through the same graph.
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    key.copy_(torch.randn(key.shape, device="cuda", generator=gen))
+    value.copy_(torch.randn(value.shape, device="cuda", generator=gen))
+    shuffled = torch.randperm(96, device="cuda", generator=gen)
+    shuffled[::5] = -1
+    slots.copy_(shuffled)
+    expected = torch.full_like(cache, 0xFF)
+    update(expected)
+    cache.fill_(0xFF)
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(cache, expected)
+    rows = cache.transpose(1, 2).reshape(96, 2, 288)
+    # 20 padded entries leave 20 slots untouched in both heads.
+    assert (rows == 0xFF).all(-1).sum() == 20 * 2
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes and reads the NVFP4 cache",
+)
+def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) -> None:
+    """The default reader matches the decoded cache of NaN, Inf and tiny blocks."""
+    data = dict(nvfp4_reader_inputs)
+    key, value = data["key"].clone(), data["value"].clone()
+    residue = torch.arange(key.shape[0], device="cuda") % 4
+    # One kind of special block per slot residue, spread over all selected rows.
+    key[residue == 0, 0, 3] = torch.nan
+    key[residue == 1, 1, 20] = torch.inf
+    value[residue == 2, 0, 40] = -torch.inf
+    key[residue == 3, 1, 64:80] = 2**-12
+    _flashinfer_write(_nvfp4_layer(), data["k"], data["v"], data["slots"], key, value)
+    data["decoded_k"] = _dequantize_nvfp4_rows(data["k"])
+    data["decoded_v"] = _dequantize_nvfp4_rows(data["v"])
+    assert data["decoded_k"].isfinite().all()
+    assert data["decoded_v"].isfinite().all()
+    out = torch.empty_like(data["q"])
+    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+        data["q"],
+        data["k"],
+        data["v"],
+        data["blocks"],
+        data["table"],
+        data["token_to_req"],
+        data["positions"],
+        4,
+        False,
+        out,
+        data["gate"],
+    )
+    assert out.isfinite().all()
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )

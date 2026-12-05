@@ -103,6 +103,57 @@ def qsa_store_nvfp4_cache(
     )
 
 
+def qsa_nvfp4_uses_flashinfer_writer() -> bool:
+    """Whether NVFP4 rows are written by FlashInfer's CUDA kernel, not Triton.
+
+    The writer follows the reader: FlashInfer's default paged kernel reads the
+    cache on SM80-90, so FlashInfer writes it there. The SM100 family runs
+    PrimTS and keeps the Triton writer.
+    """
+    cap = current_platform.get_device_capability()
+    return cap is not None and cap.major in (8, 9)
+
+
+def qsa_store_nvfp4_cache_flashinfer(
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    unit_scale: torch.Tensor,
+) -> None:
+    """Write post-RoPE K and V rows with FlashInfer's CUDA NVFP4 append kernel.
+
+    Fills the same `[data | scale]` rows as `qsa_store_nvfp4_cache` through views
+    of the data and E4M3 scale columns. Block scales are `amax / 6`, rounded to
+    E4M3 by the hardware convert, and values are rounded to E2M1.
+
+    `unit_scale` is a scalar float32 CUDA tensor holding 1.0, used as both
+    global scales: the reader passes 1.0, so the write must too. A tensor keeps
+    the write capturable in a CUDA graph. It must not be the layer's
+    `_k_scale`/`_v_scale`, which a checkpoint's serialized cache scales can
+    overwrite.
+    """
+    if not slot_mapping.numel():
+        return
+    from flashinfer.page import nvfp4_quantize_append_paged_kv_cache_with_slot_mapping
+
+    data_dim = key.shape[2] // 2
+    nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+        key,
+        value,
+        slot_mapping,
+        (key_cache[..., :data_dim], value_cache[..., :data_dim]),
+        (
+            key_cache[..., data_dim:].view(torch.float8_e4m3fn),
+            value_cache[..., data_dim:].view(torch.float8_e4m3fn),
+        ),
+        unit_scale,
+        unit_scale,
+        kv_layout="NHD",
+    )
+
+
 @dataclass
 class QSAPrimTSMetadata:
     group: int
@@ -369,7 +420,7 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices
@@ -556,6 +607,8 @@ __all__ = [
     "qsa_nvfp4_max_workspace_size",
     "qsa_nvfp4_paged_attention",
     "qsa_nvfp4_primts_attention",
+    "qsa_nvfp4_uses_flashinfer_writer",
     "qsa_nvfp4_workspace_size",
     "qsa_store_nvfp4_cache",
+    "qsa_store_nvfp4_cache_flashinfer",
 ]

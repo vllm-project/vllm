@@ -81,7 +81,9 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
+    qsa_nvfp4_uses_flashinfer_writer,
     qsa_store_nvfp4_cache,
+    qsa_store_nvfp4_cache_flashinfer,
 )
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
@@ -298,7 +300,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel.
+            # SM100 runs PrimTS; SM80-90 use FlashInfer's default paged kernel.
             if not current_platform.is_device_capability_family(100):
                 return metadata
             metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
@@ -443,11 +445,12 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.flashinfer_writer = self.is_nvfp4 and qsa_nvfp4_uses_flashinfer_writer()
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if cap is None or cap.major not in (8, 9, 10):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
@@ -473,6 +476,16 @@ class Qwen4ExpQSAImpl(
         """Scatter K/V using the same layout and scales as the fused writer."""
         cache_head_size = self.cache_head_size
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+        if self.flashinfer_writer:
+            qsa_store_nvfp4_cache_flashinfer(
+                key_cache,
+                value_cache,
+                slot_mapping,
+                key,
+                value,
+                layer._nvfp4_unit_scale,
+            )
+            return
         if self.is_nvfp4:
             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
@@ -852,6 +865,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        if self.kv_cache_dtype == "nvfp4":
+            # The FlashInfer cache write and read both use unit global scales.
+            # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
+            # from a checkpoint's serialized cache scales (see
+            # `_remap_qsa_cache_scale_name`), and the reader ignores them.
+            self.register_buffer(
+                "_nvfp4_unit_scale",
+                torch.ones((), dtype=torch.float32),
+                persistent=False,
+            )
 
         index_group = build_qsa_hisparse_index_group(
             vllm_config,
@@ -904,14 +927,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. The fused writer receives an fp8
-        # pointer, which Triton cannot lower below sm_89.
-        self.use_fused_qsa_prepare = (
-            self.use_fused_qk_norm_rope_gate
-            and self.indexer.use_fused_pre_indexer
-            and (
+        # pointer, which Triton cannot lower below sm_89. Where FlashInfer
+        # reads an NVFP4 cache it also writes it (CUDA, no Triton), so the
+        # write cannot be fused.
+        if self.impl.is_nvfp4:
+            fused_main_write = not self.impl.flashinfer_writer
+        else:
+            fused_main_write = (
                 self.kv_cache_torch_dtype != torch.uint8
                 or current_platform.has_device_capability(89)
             )
+        self.use_fused_qsa_prepare = (
+            self.use_fused_qk_norm_rope_gate
+            and self.indexer.use_fused_pre_indexer
+            and fused_main_write
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the
