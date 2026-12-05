@@ -872,6 +872,18 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+        if not self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache applies the platform's floor after warmup.
+            floor = current_platform.kv_cache_transient_reserve_bytes(self.vllm_config)
+            shortfall = floor - profile_result.transient_peak_headroom
+            if shortfall > 0:
+                self.available_kv_cache_memory_bytes -= shortfall
+                logger.info_once(
+                    "KV cache sizing keeps %s GiB free for serving transients "
+                    "(platform floor; the profile run peaked at %s GiB)",
+                    format_gib(floor),
+                    format_gib(profile_result.transient_peak_headroom),
+                )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -1171,6 +1183,10 @@ class Worker(WorkerBase):
             self.model_runner.block_tables.clear_input_block_tables()
             run_kv_cache_sizing_warmup(
                 self.model_runner, self.execute_model, self.sample_tokens
+            )
+            kv_cache.torch_reserve_growth_bytes = max(
+                kv_cache.torch_reserve_growth_bytes,
+                current_platform.kv_cache_transient_reserve_bytes(self.vllm_config),
             )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
