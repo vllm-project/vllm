@@ -434,6 +434,10 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
                 }
             }
 
+            // cp.async.wait_group only makes this lane's own copies visible;
+            // the gather below reads the other lanes' 16-byte slots.
+            __syncwarp();
+
             if (l == 0) {
                 // loading for the first iteration
 
