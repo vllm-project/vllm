@@ -45,12 +45,17 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
+requires_pre_sm89 = pytest.mark.skipif(
+    not current_platform.is_cuda() or current_platform.has_device_capability(89),
+    reason="Software E4M3 scale rounding runs only below SM89",
+)
+HAS_PRIMTS_NVFP4 = current_platform.get_device_capability() in (
+    (10, 0),
+    (10, 3),
+    (10, 7),
 )
 requires_primts_nvfp4 = pytest.mark.skipif(
-    current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    not HAS_PRIMTS_NVFP4,
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 
@@ -442,7 +447,6 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
-@requires_sm89
 def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     """Compare written cache bytes with independent QAT quantization."""
     device = torch.device("cuda")
@@ -493,6 +497,42 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
+@requires_qsa_kernels
+@requires_pre_sm89
+def test_qsa_nvfp4_scale_rounding_matches_e4m3_cast() -> None:
+    """Below SM89 the written scale bytes equal a round-to-nearest-even E4M3 cast."""
+    device = torch.device("cuda")
+    page_size, head_dim = 16, 64
+    codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    grid = torch.sort(codes[codes.isfinite() & (codes > 0)]).values
+    ties = (grid[1:] + grid[:-1]) / 2
+    inf = torch.tensor(torch.inf)
+    around = torch.cat([ties, torch.nextafter(ties, inf), torch.nextafter(ties, -inf)])
+    gen = torch.Generator().manual_seed(7)
+    sweep = torch.exp2(torch.rand(1 << 14, generator=gen) * 20 - 11)
+    edges = torch.tensor([0.0, 1e-30, 2.0**-10, 2.0**-9, 448.0, 449.0, 1e4, 1e30])
+    amax = torch.cat([around, sweep, edges]) * 6
+    # Pad the last page; truncating it would drop the edge values.
+    amax = torch.cat([amax, amax.new_ones(-amax.numel() % page_size)]).to(device)
+    rows = torch.zeros(amax.numel(), 1, head_dim, device=device)
+    rows[:, 0, ::16] = amax[:, None]
+
+    row_width = head_dim // 2 + head_dim // 16
+    num_pages = amax.numel() // page_size
+    backing = torch.zeros(
+        num_pages, 1, page_size, 2 * row_width, dtype=torch.uint8, device=device
+    )
+    packed, _ = backing.transpose(1, 2).split(row_width, dim=-1)
+    slots = torch.arange(amax.numel(), device=device)
+    qsa_nvfp4_ops.qsa_store_nvfp4_cache(packed, slots, rows)
+
+    expected = (
+        (amax * (1 / 6)).clamp(2**-9, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    written = packed[slots // page_size, slots % page_size][:, 0, head_dim // 2 :]
+    assert torch.equal(written, expected[:, None].expand(-1, head_dim // 16))
+
+
 @pytest.fixture
 def nvfp4_reader_inputs():
     """Strided K/V pages and selections with empty, full, and partial blocks."""
@@ -526,24 +566,27 @@ def nvfp4_reader_inputs():
     )
     logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
     packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
-    workspace = torch.zeros(
-        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
-            max_num_batched_tokens=8,
-            max_num_seqs=2,
-            max_decode_query_len=5,
-            capture_sizes=[8],
-            num_heads=4,
-            num_kv_heads=2,
-            head_dim=256,
-            page_size=16,
-            max_seq_len=48,
-            block_topk=4,
-            compress_ratio=4,
+    # Only PrimTS plans take a workspace; its sizing queries cluster launch.
+    workspace = None
+    if HAS_PRIMTS_NVFP4:
+        workspace = torch.zeros(
+            qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+                max_num_batched_tokens=8,
+                max_num_seqs=2,
+                max_decode_query_len=5,
+                capture_sizes=[8],
+                num_heads=4,
+                num_kv_heads=2,
+                head_dim=256,
+                page_size=16,
+                max_seq_len=48,
+                block_topk=4,
+                compress_ratio=4,
+                device=k.device,
+            ),
+            dtype=torch.uint8,
             device=k.device,
-        ),
-        dtype=torch.uint8,
-        device=k.device,
-    )
+        )
     return dict(
         workspace=workspace,
         q=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
@@ -2998,9 +3041,8 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
     or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+    reason="Requires SM80-SM90 FlashInfer default backend",
 )
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""

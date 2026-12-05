@@ -298,7 +298,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel.
+            # SM100 runs PrimTS; SM80-90 use FlashInfer's default paged kernel.
             if not current_platform.is_device_capability_family(100):
                 return metadata
             metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
@@ -447,7 +447,7 @@ class Qwen4ExpQSAImpl(
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            if cap is None or cap.major not in (8, 9, 10):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
@@ -904,7 +904,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. The fused writer receives an fp8
-        # pointer, which Triton cannot lower below sm_89.
+        # pointer (or rounds NVFP4 scales to fp8e4nv), which Triton cannot
+        # lower below sm_89.
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
