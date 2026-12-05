@@ -523,6 +523,17 @@ class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
         """`markov_logits(...).argmax(-1)`, NaN as -inf."""
         return greedy_argmax(self.markov_logits(base_logits, bias))
 
+    def markov_step_argmax(
+        self,
+        state: torch.Tensor,
+        prev_tokens: torch.Tensor,
+        context: torch.Tensor,
+        base_logits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance the recurrent head and return `(state, greedy_argmax)`."""
+        state, bias = self.markov_step(state, prev_tokens, context)
+        return state, self.markov_argmax(base_logits, bias)
+
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
 

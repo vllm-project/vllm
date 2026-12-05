@@ -68,10 +68,12 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
         state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
         for i in range(n_spec):
-            state, bias = self.model.markov_step(state, prev, context[i])
             if self.draft_logits is None:
-                prev = self.model.markov_argmax(base_logits[:, i], bias)
+                state, prev = self.model.markov_step_argmax(
+                    state, prev, context[i], base_logits[:, i]
+                )
             else:
+                state, bias = self.model.markov_step(state, prev, context[i])
                 logits = self.model.markov_logits(base_logits[:, i], bias)
                 prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
             self.draft_tokens[:num_reqs, i] = prev
