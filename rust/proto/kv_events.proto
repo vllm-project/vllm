@@ -23,6 +23,63 @@ service KvEvents {
   // UNAVAILABLE: the engine's publisher did not answer, or the server is
   //   shutting down.
   rpc SubscribeKvEvents (SubscribeKvEventsRequest) returns (stream KvEventBatch) {}
+
+  // Streams the blocks that one data-parallel rank's full-attention device
+  // cache (medium `GPU`, `kv_cache_spec_kind` unset or `full_attention`,
+  // `mla_attention`, or `sink_full_attention`) holds, as the stores that
+  // recreate them: applied in order to an empty state, they give the state
+  // after every batch numbered below `end.next_sequence_number`. A block
+  // follows its parent, and a block held more than once is stored once per
+  // copy. Left out: non-full-attention groups (such as `mamba` and
+  // `sliding_window`), other media, a block whose parent is not held (with its
+  // copies), and the blocks of a store whose tokens do not divide evenly among
+  // its blocks. A client that loaded the snapshot can therefore drop such a
+  // block while the cache still holds a copy. The last response is `end`; a
+  // stream that ends without it is not a snapshot.
+  //
+  // To follow the cache from a snapshot: subscribe, wait for the response
+  // headers, take the snapshot, discard batches numbered below
+  // `end.next_sequence_number`, then apply batches in order starting at
+  // `end.next_sequence_number`. The snapshot holds every batch the server
+  // observed and forwarded to a subscriber before the call arrived; if the
+  // first batch at or above `end.next_sequence_number` jumps ahead of it,
+  // treat that jump as a sequence gap.
+  //
+  // INVALID_ARGUMENT: the rank is not connected to this server.
+  // FAILED_PRECONDITION: the engine does not publish KV cache events, or
+  //   `grpc_snapshot` is off (the default) in its KV events config.
+  // UNAVAILABLE: the server has not connected to the engine's publisher yet,
+  //   or is shutting down.
+  // DEADLINE_EXCEEDED: the client stopped reading responses for too long.
+  // INTERNAL: the snapshot producer ended before sending `end`.
+  rpc GetKvSnapshot (GetKvSnapshotRequest) returns (stream GetKvSnapshotResponse) {}
+}
+
+message GetKvSnapshotRequest {
+  uint32 data_parallel_rank = 1;
+}
+
+message GetKvSnapshotResponse {
+  oneof item {
+    KvSnapshotBlocks blocks = 1;
+    // Always last.
+    KvSnapshotEnd end = 2;
+  }
+}
+
+message KvSnapshotBlocks {
+  // `session_id` is never set: it describes a store event, not a block.
+  repeated BlockStored stored = 1;
+}
+
+message KvSnapshotEnd {
+  // The first batch the snapshot does not include.
+  uint64 next_sequence_number = 1;
+  // False when the server missed batches, among them any the engine published
+  // before the server connected, so the snapshot may lack blocks the cache
+  // holds or hold blocks the cache dropped. True again once the engine clears
+  // its cache.
+  bool complete = 2;
 }
 
 message SubscribeKvEventsRequest {
@@ -78,6 +135,9 @@ message BlockStored {
   optional string session_id = 14;
   // One entry per block; empty when lookahead hashing is off.
   repeated TokenIds lookahead_token_ids = 15;
+  // The event reports blocks that a request reused (`kv_cache_report_mode`
+  // "full"): they were already stored, and no copy was added.
+  bool reuse_report = 16;
 }
 
 message BlockRemoved {
@@ -88,7 +148,9 @@ message BlockRemoved {
   optional string ownership = 5;
 }
 
-message AllBlocksCleared {}
+message AllBlocksCleared {
+  optional string medium = 1;
+}
 
 // The untagged keys of one block, as published: the LoRA name,
 // `(mm_identifier, offset)` pairs, the cache salt and prompt embedding digests.

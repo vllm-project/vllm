@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
     KVCacheEvent,
@@ -1500,6 +1501,8 @@ class SimpleCPUOffloadScheduler:
             if isinstance(event, BlockRemoved):
                 event.medium = self.kv_event_medium
                 event.locality = "LOCAL"
+            elif isinstance(event, AllBlocksCleared):
+                event.medium = self.kv_event_medium
         return events
 
     def reset(self) -> bool:

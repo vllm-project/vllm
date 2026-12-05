@@ -605,12 +605,14 @@ def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
         publisher="zmq",
         endpoint=f"tcp://*:{random_port}",
         topic="kv",
+        grpc_snapshot=True,
     )
     config._frontend_endpoint = frontend_endpoint
     publisher = EventPublisherFactory.create(config, DP_RANK)
     resolved = publisher.get_publisher_config()
     assert isinstance(resolved, KVEventsConfig)
     assert resolved._frontend_endpoint == frontend_endpoint
+    assert resolved.grpc_snapshot
 
     user = MockSubscriber(f"tcp://127.0.0.1:{random_port}", topic="kv")
     frontend = MockSubscriber(frontend_endpoint, topic="kv")

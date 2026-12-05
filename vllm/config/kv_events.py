@@ -72,6 +72,13 @@ class _KVEventsToggle:
 class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """Configuration for KV event publishing."""
 
+    grpc_snapshot: bool = False
+    """Whether the Rust frontend keeps the blocks the GPU cache holds, so that
+    its gRPC `KvEvents.GetKvSnapshot` can return them. Off by default: it costs
+    frontend memory for every block held. Only the Rust frontend with a gRPC
+    port uses it.
+    """
+
     _frontend_endpoint: str | None = None
     """Private address the Rust frontend reads events from, bound in addition
     to `endpoint`. Set from the engine's startup handshake, not by users."""

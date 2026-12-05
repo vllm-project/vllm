@@ -4246,6 +4246,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     events = manager.take_events()
 
     assert isinstance(events[-1], AllBlocksCleared)
+    assert events[-1].medium == "GPU"
     assert len(manager.block_pool.cached_block_hash_to_block) == 0
 
 
@@ -4727,6 +4728,8 @@ def test_emit_cached_block_events():
     assert event.lora_id is None
     assert event.lora_name is None
     assert event.session_id == "agent-session-reuse"
+    # Consumers that count copies must be able to tell it from a store.
+    assert event.reuse_report
 
 
 def test_emit_cached_block_events_disabled():

@@ -18,7 +18,7 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
-use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
+use crate::kv_events::{KvEventObserver, KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
@@ -601,6 +601,28 @@ impl EngineCoreClient {
         (self.kv_event_relays)
             .subscribe(data_parallel_rank, self.runtime.handle())
             .await
+    }
+
+    /// Validates that `data_parallel_rank` is connected and publishes KV events.
+    pub fn check_kv_events_rank(&self, data_parallel_rank: u32) -> Result<()> {
+        self.kv_event_relays.check_rank(data_parallel_rank)
+    }
+
+    /// Registers an observer called on a blocking thread with each decoded
+    /// batch of `data_parallel_rank` before it is forwarded to subscribers,
+    /// and starts connecting the relay in the background.
+    pub fn start_kv_events_observer(
+        &self,
+        data_parallel_rank: u32,
+        observer: KvEventObserver,
+    ) -> Result<()> {
+        self.kv_event_relays
+            .start_observer(data_parallel_rank, observer, self.runtime.handle())
+    }
+
+    /// Whether the KV event relay of `data_parallel_rank` has connected.
+    pub fn kv_events_connected(&self, data_parallel_rank: u32) -> bool {
+        self.kv_event_relays.is_connected(data_parallel_rank)
     }
 
     /// Return the first engine's ready response.
