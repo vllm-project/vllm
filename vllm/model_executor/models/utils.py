@@ -972,6 +972,24 @@ def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
     return pp.world_size > 1 and pp.is_last_rank
 
 
+def _nested_compile_region_forward(
+    forward: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Clone the outputs, since `invoke_subgraph` rejects outputs that alias
+    inputs."""
+
+    @torch.compiler.nested_compile_region
+    def wrapped(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        output = forward(self, *args, **kwargs)
+        if isinstance(output, tuple):
+            return tuple(
+                o.clone() if isinstance(o, torch.Tensor) else o for o in output
+            )
+        return output.clone() if isinstance(output, torch.Tensor) else output
+
+    return wrapped
+
+
 def make_layers(
     num_hidden_layers: int,
     layer_fn: LayerFn,
@@ -1004,6 +1022,22 @@ def make_layers(
         )
         + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
     )
+
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and vllm_config.compilation_config.use_nested_compile_regions
+    ):
+        subclasses: dict[type[nn.Module], type[nn.Module]] = {}
+        for layer in modules[start_layer:end_layer]:
+            cls = type(layer)
+            if cls not in subclasses:
+                subclasses[cls] = type(
+                    cls.__name__,
+                    (cls,),
+                    {"forward": _nested_compile_region_forward(cls.forward)},
+                )
+            layer.__class__ = subclasses[cls]
 
     return start_layer, end_layer, modules
 

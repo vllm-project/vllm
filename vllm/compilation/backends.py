@@ -17,6 +17,7 @@ from typing import Any
 import torch
 import torch.fx as fx
 from torch._dynamo.utils import dynamo_timed
+from torch._higher_order_ops.passes.inline_invoke_subgraph import inline_invoke_subgraph
 from torch._logging._internal import trace_structured
 from torch.fx._lazy_graph_module import _use_lazy_graph_module
 
@@ -1136,6 +1137,8 @@ class VllmBackend:
         assert not self._called, "VllmBackend can only be called once"
 
         self.graph = graph
+        if self.compilation_config.use_nested_compile_regions:
+            self.graph = inline_invoke_subgraph(graph)
         self.configure_post_pass()
 
         if self.compilation_config.use_inductor_graph_partition:
