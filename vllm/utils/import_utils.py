@@ -644,6 +644,15 @@ def has_mori() -> bool:
     return _has_module("mori")
 
 
+def has_mori_fault_tolerance() -> bool:
+    """Whether the installed MoRI bounds its peer waits (ROCm/mori#1134)."""
+    if not has_mori():
+        return False
+    import mori  # type: ignore[import-not-found]
+
+    return hasattr(mori.ops.EpDispatchCombineOp, "set_peer_wait_timeout")
+
+
 # First release with single-node CCO windows (ROCm/mori#704).
 MORI_EPV2_MIN_VERSION = "1.2.4"
 

@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end tests for the elastic fault-tolerance framework.
 
-Requires nixl_ep FT hardware; gated behind `has_nixl_ep()`.
+Requires an FT-capable all2all backend: nixl_ep, or MoRI with a peer-wait
+timeout on ROCm.
 """
 
 import contextlib
@@ -18,14 +19,21 @@ import pytest
 import requests
 
 from tests.utils import RemoteOpenAIServer, multi_gpu_test
-from vllm.utils.import_utils import has_nixl_ep
+from vllm.utils.import_utils import has_mori_fault_tolerance, has_nixl_ep
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
 
+ALL2ALL_BACKEND = "nixl_ep" if has_nixl_ep() else "mori"
+requires_ft_backend = pytest.mark.skipif(
+    not (has_nixl_ep() or has_mori_fault_tolerance()),
+    reason="Requires the nixl_ep all2all backend, or MoRI with a peer-wait timeout",
+)
+
 # Fault-detection timeout budget:
 # - CPU: Gloo DP allreduce timeout (30s) detects the dead peer.
 # - nixl_ep: kernel masks the dead rank after Buffer's default timeout_ms=30000 (30s).
+# - mori: kernel masks the dead rank after the CPU timeout (30s).
 # - Eager FP8 quantization can wait for the GPU timeout before the next CPU sync.
 # - Deadline (75s): both 30s waits + margin.
 CPU_DISTRIBUTED_TIMEOUT_S = 30
@@ -137,7 +145,7 @@ def _ft_server_args(extra_args: list[str] | None = None) -> list[str]:
         "128",
         "--enable-expert-parallel",
         "--all2all-backend",
-        "nixl_ep",
+        ALL2ALL_BACKEND,
         "--enable-fault-tolerance",
         "--cpu-distributed-timeout-seconds",
         str(CPU_DISTRIBUTED_TIMEOUT_S),
@@ -374,7 +382,7 @@ def _drive_to_faulted(
     return faulted
 
 
-@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@requires_ft_backend
 @multi_gpu_test(num_gpus=2)
 def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
     """Resume a faulted stream and preserve accuracy after retry recovery.
@@ -483,7 +491,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
         )
 
 
-@pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
+@requires_ft_backend
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize("quantization", [None, "fp8_per_block"])
 def test_scale_down_removes_dead_rank_and_recovers(quantization):

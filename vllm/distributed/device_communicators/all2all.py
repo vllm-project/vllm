@@ -27,6 +27,7 @@ from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
     has_mori,
+    has_mori_fault_tolerance,
 )
 from vllm.utils.math_utils import round_up
 
@@ -965,7 +966,79 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
                 communication.alltoall.checkpoint_restore(communicator)
 
 
-class MoriAll2AllManager(All2AllManagerBase):
+class _MoriFaultToleranceMixin:
+    """Fault tolerance hooks shared by the MoRI EPv1 and EPv2 managers.
+
+    MoRI bounds the waits of its intranode kernels on a peer rank. A wait that
+    runs out sets the peer in a mask kept by each op: the peer is not waited on
+    again and gets no more tokens until the op is recovered.
+    """
+
+    world_size: int
+    internode: bool
+    handle_cache: Cache
+    _last_mask: torch.Tensor | None = None
+
+    def _init_fault_tolerance(self) -> None:
+        parallel_config = get_current_vllm_config().parallel_config
+        self.support_fault_tolerance = parallel_config.enable_fault_tolerance
+        if not self.support_fault_tolerance:
+            return
+        if not has_mori_fault_tolerance():
+            raise ValueError(
+                "Fault tolerance with the MoRI all2all backend requires a MoRI "
+                "build with a peer-wait timeout (ROCm/mori#1134)."
+            )
+        if self.internode:
+            raise ValueError(
+                "Fault tolerance with the MoRI all2all backend requires all "
+                "expert-parallel ranks on one node."
+            )
+        # The GPU kernels give up on a peer when the CPU groups do.
+        timeout_s = parallel_config.cpu_distributed_timeout_seconds or 30
+        self._peer_wait_timeout_ms = timeout_s * 1000
+        self._mask_buf = self._zero_mask()
+
+    def _zero_mask(self) -> torch.Tensor:
+        # A regular tensor: masks are written both in and out of inference mode.
+        with torch.inference_mode(False):
+            return torch.zeros(self.world_size, device="cuda", dtype=torch.int32)
+
+    def _ft_ops(self) -> list[Any]:
+        with self.handle_cache._lock:
+            return list(self.handle_cache._cache.values())
+
+    def query_active_mask(self) -> torch.Tensor:
+        # Each op keeps its own mask; a rank is masked if any op masked it.
+        mask = torch.zeros_like(self._mask_buf)
+        for op in self._ft_ops():
+            op.query_mask_buffer(self._mask_buf)
+            mask = torch.maximum(mask, self._mask_buf)
+        return mask
+
+    def query_fault(self) -> torch.Tensor:
+        current = self.query_active_mask()
+        if self._last_mask is None:
+            self._last_mask = self._zero_mask()
+        return (current != self._last_mask).any()
+
+    def clean_buffers(self) -> None:
+        for op in self._ft_ops():
+            op.recover()
+            op.clean_mask_buffer()
+        torch.accelerator.synchronize()
+        self._last_mask = None
+
+    def update_mask(self, rank: int, masked: bool = True) -> None:
+        for op in self._ft_ops():
+            op.update_mask_buffer(rank, masked)
+        torch.accelerator.synchronize()
+        if self._last_mask is None:
+            self._last_mask = self._zero_mask()
+        self._last_mask[rank] = int(masked)
+
+
+class MoriAll2AllManager(_MoriFaultToleranceMixin, All2AllManagerBase):
     def __init__(self, cpu_group, all2all_backend: str):
         assert has_mori(), (
             "MoRI kernels not found. Please follow https://github.com/ROCm/mori/blob/main/README.md"
@@ -981,6 +1054,7 @@ class MoriAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group)
         self._all2all_backend = all2all_backend
         self.handle_cache = Cache()
+        self._init_fault_tolerance()
 
         torch._C._distributed_c10d._register_process_group("mori", cpu_group)
         vllm_config = get_current_vllm_config()
@@ -1078,6 +1152,8 @@ class MoriAll2AllManager(All2AllManagerBase):
 
         mori_config = mori.ops.EpDispatchCombineConfig(**kwargs)
         handle = mori.ops.EpDispatchCombineOp(mori_config)
+        if self.support_fault_tolerance:
+            handle.set_peer_wait_timeout(self._peer_wait_timeout_ms)
         return handle
 
     def get_handle(self, kwargs):
@@ -1096,8 +1172,9 @@ def _mori_epv2_arena_bytes(cfg) -> int:
 
     Mirrors the intranode regions of MORI's hip_backend: per received row
     disp_out, out_tok, out_scales, out_idx + out_wts (topk * 4 each) and
-    recv_to_src_token (4); per rank recv_num (8 since MORI 1.2.4) and
-    cross_device_barrier (8); and tok_off (4). MORI allocates the arena inside
+    recv_to_src_token (4); per rank recv_num (8 since MORI 1.2.4),
+    cross_device_barrier (8) and, with a peer-wait timeout, fault_mask (4); and
+    tok_off (4). MORI allocates the arena inside
     the window itself, so an underestimate fails there rather than overlapping.
     """
     # The hip backend pads scale rows to 128 B; FlyDSL uses the unpadded row.
@@ -1105,9 +1182,9 @@ def _mori_epv2_arena_bytes(cfg) -> int:
     topk = cfg.num_experts_per_token
     per_recv_row = cfg.token_nbytes + cfg.combine_token_nbytes + scale_row
     per_recv_row += topk * 8 + 4
-    per_rank = cfg.world_size * 16
-    # The arena aligns each of its (at most 12) regions to 256 B.
-    return cfg.effective_max_recv * per_recv_row + per_rank + 4 + 12 * 256
+    per_rank = cfg.world_size * 20
+    # The arena aligns each of its (at most 13) regions to 256 B.
+    return cfg.effective_max_recv * per_recv_row + per_rank + 4 + 13 * 256
 
 
 # cco reserves each rank's window in 4 GiB steps.
@@ -1120,7 +1197,7 @@ class _MoriEPv2Window:
     free_bytes: int
 
 
-class MoriEPv2All2AllManager(All2AllManagerBase):
+class MoriEPv2All2AllManager(_MoriFaultToleranceMixin, All2AllManagerBase):
     def __init__(self, cpu_group):
         super().__init__(cpu_group)
         from mori.cco import GDA_CONNECTION_NONE, CCODevCommRequirements
@@ -1130,6 +1207,7 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
         # arenas were charged to, so a dropped op is never charged twice.
         self._ops: list[Any] = []
         self.handle_cache = Cache()
+        self._init_fault_tolerance()
         # Open the first window now so a wrong topology fails before the
         # weights load; ops that need more get their own window later.
         comm = self._open_window(_MORI_EPV2_WINDOW_ALIGN).comm
@@ -1174,6 +1252,8 @@ class MoriEPv2All2AllManager(All2AllManagerBase):
             EpDispatchCombineOp,
         )
 
+        if self.support_fault_tolerance:
+            kwargs["peer_wait_timeout_ms"] = self._peer_wait_timeout_ms
         config = EpDispatchCombineConfig(
             rank=self.rank,
             world_size=self.world_size,
