@@ -20,6 +20,7 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
+    update_eplb_load_window,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
@@ -704,3 +705,98 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_update_eplb_load_window_cpu_fallback_and_strided_view():
+    """CPU fallback preserves copy + zero + device-step wrap-around on sliced views."""
+    window_size, num_layers, num_experts, backing_experts = 3, 5, 7, 12
+    backing = torch.full((num_layers, backing_experts), -1, dtype=torch.int64)
+    load_pass = backing[:, :num_experts]
+    load_window = torch.zeros(
+        (window_size, num_layers, num_experts), dtype=torch.int64
+    )
+    step_tensor = torch.zeros(1, dtype=torch.int64)
+
+    for step in range(5):
+        expected = torch.arange(
+            step * 100, step * 100 + num_layers * num_experts, dtype=torch.int64
+        ).view(num_layers, num_experts)
+        load_pass.copy_(expected)
+        update_eplb_load_window(
+            load_pass, load_window, step_tensor, advance_step=True
+        )
+        assert torch.equal(load_window[step % window_size], expected)
+        assert torch.all(load_pass == 0)
+        # Unused trailing columns of backing buffer must remain untouched.
+        assert torch.all(backing[:, num_experts:] == -1)
+        assert int(step_tensor.item()) == (step + 1) % window_size
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "num_layers,num_experts,backing_experts,dtype",
+    [
+        (48, 288, 320, torch.int64),
+        (61, 130, 160, torch.int32),
+        (94, 384, 384, torch.int64),
+    ],
+)
+def test_update_eplb_load_window_fused_kernel_cuda(
+    num_layers: int, num_experts: int, backing_experts: int, dtype: torch.dtype
+):
+    """Single-CTA fused kernel matches copy + zero across wrap-around & views."""
+    device = torch.device("cuda")
+    window_size = 4
+    backing = torch.full(
+        (num_layers, backing_experts), -7, dtype=dtype, device=device
+    )
+    load_pass = backing[:, :num_experts]
+    load_window = torch.zeros(
+        (window_size, num_layers, num_experts), dtype=dtype, device=device
+    )
+
+    # Host-integer step mode (as called by EplbState.step).
+    for step in range(window_size + 2):
+        expected = torch.randint(
+            0, 1000, (num_layers, num_experts), dtype=dtype, device=device
+        )
+        load_pass.copy_(expected)
+        update_eplb_load_window(load_pass, load_window, step % window_size)
+        assert torch.equal(load_window[step % window_size], expected)
+        assert torch.all(load_pass == 0)
+        if backing_experts > num_experts:
+            assert torch.all(backing[:, num_experts:] == -7)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_update_eplb_load_window_device_step_cudagraph_cuda():
+    """Single-CTA kernel with device window_step captures and replays in CUDA graph."""
+    device = torch.device("cuda")
+    window_size, num_layers, num_experts = 3, 24, 128
+    load_pass = torch.zeros((num_layers, num_experts), dtype=torch.int64, device=device)
+    load_window = torch.zeros(
+        (window_size, num_layers, num_experts), dtype=torch.int64, device=device
+    )
+    step_gpu = torch.zeros(1, dtype=torch.int64, device=device)
+
+    # Warmup JIT before graph capture, then reset state.
+    update_eplb_load_window(load_pass, load_window, step_gpu, advance_step=True)
+    load_window.zero_()
+    step_gpu.zero_()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        update_eplb_load_window(load_pass, load_window, step_gpu, advance_step=True)
+
+    snapshots = []
+    for step in range(5):
+        snap = torch.randint(
+            1, 500, (num_layers, num_experts), dtype=torch.int64, device=device
+        )
+        load_pass.copy_(snap)
+        snapshots.append(snap)
+        graph.replay()
+        assert torch.all(load_pass == 0)
+        assert int(step_gpu.item()) == (step + 1) % window_size
+        assert torch.equal(load_window[step % window_size], snap)
+
