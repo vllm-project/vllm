@@ -222,11 +222,7 @@ def test_offline_scoring_uses_default_template_unless_overridden(
     llm_reranker_processor, default_template, request_template, expected
 ):
     processor = llm_reranker_processor
-    processor.chat_template = default_template
-    processor.renderer = SimpleNamespace(
-        default_cmpl_tok_params=TokenizeParams(max_total_tokens=32),
-        default_chat_tok_params=TokenizeParams(max_total_tokens=32),
-    )
+    processor.chat_template_config.chat_template = default_template
     ctx = OfflineScoringInputsContext(
         pooling_task="classify",
         tokenization_kwargs=None,
@@ -259,7 +255,7 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     """`--default-chat-template-kwargs` reaches `/score` and `/rerank` templates,
     and request-level `chat_template_kwargs` still take precedence."""
     processor = llm_reranker_processor
-    processor.template_kwargs = {"instruction": "a"}
+    processor.chat_template_config.default_chat_template_kwargs = {"instruction": "a"}
     text, _ = processor.get_score_prompt(
         "a",
         "bc",
@@ -286,7 +282,6 @@ def test_truncation_keeps_jinavl_score_token(
     processor = llm_reranker_processor
     processor.supports_score_template = True
     processor.model = JinaVLForSequenceClassification
-    processor.renderer = SimpleNamespace(process_for_engine=lambda prompt, _: prompt)
 
     engine_input = processor.render(
         ScoringRenderParams(
@@ -715,14 +710,10 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
     def test_render_attaches_mm_processor_kwargs_and_cache_salt(
         self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
     ):
-        from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
-
-        target_prompt: dict[str, object] = {}
         monkeypatch.setattr(
-            score_io_mod, "extract_target_prompt", lambda mc, ep: target_prompt
-        )
-        llm_reranker_processor.renderer = SimpleNamespace(
-            process_for_engine=lambda prompt, arrival_time: prompt
+            llm_reranker_processor.renderer,
+            "process_for_engine",
+            lambda prompt, arrival_time: prompt,
         )
 
         render_params = _make_render_params_with_extras(
@@ -731,10 +722,12 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
                 "cache_salt": "tenant-salt-01",
             }
         )
-        llm_reranker_processor.render(render_params)
+        target_prompt = llm_reranker_processor.render(render_params)["prompts"]
 
-        assert target_prompt["mm_processor_kwargs"] == {"do_rescale": False}
-        assert target_prompt["cache_salt"] == "tenant-salt-01"
+        assert target_prompt["mm_processor_kwargs"] == {  # type: ignore[typeddict-item]
+            "do_rescale": False,
+        }
+        assert target_prompt["cache_salt"] == "tenant-salt-01"  # type: ignore[typeddict-item]
 
 
 class TestOfflineScoreContextForwarding:
