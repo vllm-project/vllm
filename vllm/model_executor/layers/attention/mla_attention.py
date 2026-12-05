@@ -198,6 +198,7 @@ for chunk_idx in range(cdiv(C, W)):
 return curr_o @ W_O
 """
 
+import ctypes
 import functools
 import itertools
 import math
@@ -339,6 +340,25 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FP8_DTYPE = current_platform.fp8_dtype()
+
+
+@functools.cache
+def _cublaslt_overreads_strided_bmm() -> bool:
+    """Whether the loaded cuBLASLt can over-read strided-batched operands.
+
+    From cuBLAS 13.1.0 through 13.6.0, nvjet_sm120 kernels can read past the
+    end of an operand whose batch stride is smaller than one batch matrix;
+    13.6.1 fixes it (vllm-project/vllm#70328). Assume affected if the version
+    can't be read.
+    """
+    assert torch.version.cuda is not None
+    try:
+        lib = ctypes.CDLL(f"libcublasLt.so.{torch.version.cuda.split('.')[0]}")
+        lib.cublasLtGetVersion.restype = ctypes.c_size_t
+        version = lib.cublasLtGetVersion()
+    except (OSError, AttributeError):
+        return True
+    return 130100 <= version < 130601
 
 
 def _detect_output_quant_key(
@@ -680,6 +700,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
         self.is_amx_bmm_enabled = getattr(self.impl, "uses_amx_bmm", False)
+        self.bmm_needs_contiguous_input = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and _cublaslt_overreads_strided_bmm()
+        )
         # AMX reads kv_b_proj's weight directly and never calls it live; the
         # reference CPU MLA backend calls it but isn't perf-critical. Skip
         # the packed-kernel dispatch either way.
@@ -1523,6 +1548,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             W_UK_T = self.W_UK_T_dcp_qrep if qrep_decode else self.W_UK_T
             assert W_UK_T is not None
             _, _, L = W_UK_T.shape
+            if self.bmm_needs_contiguous_input:
+                mqa_q_nope = mqa_q_nope.contiguous()
 
             if self.q_pad_num_heads is not None:
                 mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
@@ -1824,6 +1851,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
+            if self.bmm_needs_contiguous_input:
+                x = x.contiguous()
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
 
         self._apply_lora_projection(lora_input, out, is_query=False)
