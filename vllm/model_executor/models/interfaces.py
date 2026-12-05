@@ -1001,6 +1001,29 @@ def supports_hc_sp(
 
 
 @runtime_checkable
+class SupportsExpertReplicas(Protocol):
+    """Support `ParallelConfig.expert_replica_config` (hot-expert replicas)."""
+
+    supports_expert_replicas: ClassVar[Literal[True]] = True
+
+
+@overload
+def supports_expert_replicas(
+    model: type[object],
+) -> TypeIs[type[SupportsExpertReplicas]]: ...
+
+
+@overload
+def supports_expert_replicas(model: object) -> TypeIs[SupportsExpertReplicas]: ...
+
+
+def supports_expert_replicas(
+    model: type[object] | object,
+) -> TypeIs[type[SupportsExpertReplicas]] | TypeIs[SupportsExpertReplicas]:
+    return getattr(model, "supports_expert_replicas", False)
+
+
+@runtime_checkable
 class HasInnerState(Protocol):
     """The interface required for all models that has inner state."""
 

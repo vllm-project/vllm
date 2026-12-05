@@ -1649,6 +1649,18 @@ class VllmConfig:
                 )
         logger.info_once("Resolved Engram configuration: %s", str(self.engram_config))
 
+    def _verify_expert_replicas(self) -> None:
+        """Expert replicas are copied once at load, so weights replaced later
+        (sleep mode, weight transfer) would leave them stale. Models refuse
+        weight reloads themselves."""
+        if self.parallel_config.expert_replica_config.num_replicas and (
+            self.model_config.enable_sleep_mode or self.weight_transfer_config
+        ):
+            raise ValueError(
+                "expert_replica_config cannot be combined with sleep mode or "
+                "weight transfer."
+            )
+
     def _reject_mismatched_float_kv_cache(self) -> None:
         """Reject an explicit float16/bfloat16 KV dtype that differs from the model."""
         cache_dtype = self.cache_config.cache_dtype
@@ -1731,6 +1743,7 @@ class VllmConfig:
             )
 
             self.model_config.verify_with_parallel_config(self.parallel_config)
+            self._verify_expert_replicas()
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
