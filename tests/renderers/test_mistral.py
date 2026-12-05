@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import copy
 import io
 import time
 from dataclasses import dataclass
@@ -201,6 +202,56 @@ def test_apply_mistral_chat_template_thinking_chunk():
     )
 
     assert string_tokens == expected_tokens
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    ['{"city":"SF"}', "{not valid json", "[1, 2]"],
+    ids=["object", "malformed", "array"],
+)
+def test_mistral_renderer_preserves_raw_tool_call_arguments(raw_args: str) -> None:
+    """MistralRenderer passes original messages to mistral-common without
+    parse_chat_messages mutating caller tool_calls in place; mistral-common
+    preserves raw string arguments (including malformed JSON and arrays)."""
+    mistral_tokenizer = MistralTokenizer.from_pretrained(
+        "mistralai/Magistral-Small-2509"
+    )
+    config = VllmConfig(model_config=ModelConfig("HuggingFaceTB/SmolLM2-135M-Instruct"))
+    renderer = MistralRenderer(config, tokenizer=mistral_tokenizer)
+
+    tool_fn: dict[str, Any] = {"name": "get_weather", "arguments": raw_args}
+    messages: list[Any] = [
+        {"role": "user", "content": "weather?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call12345", "type": "function", "function": tool_fn}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call12345", "content": "sunny"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    expected_tokens = safe_apply_chat_template(
+        mistral_tokenizer, copy.deepcopy(messages), chat_template=None, tools=tools
+    )
+
+    _, prompt = renderer.render_messages(
+        messages, ChatParams(chat_template_kwargs={"tools": tools})
+    )
+
+    assert tool_fn["arguments"] == raw_args
+    assert isinstance(tool_fn["arguments"], str)
+    prompt_token_ids = prompt.get("prompt_token_ids")
+    assert prompt_token_ids == expected_tokens
 
 
 @pytest.mark.parametrize(

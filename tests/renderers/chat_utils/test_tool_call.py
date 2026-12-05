@@ -3,8 +3,16 @@
 
 import pytest
 
-from vllm.renderers.chat_utils import ConversationMessage
+from vllm.config import ModelConfig
+from vllm.renderers.chat_utils import ConversationMessage, parse_chat_messages
 from vllm.renderers.chat_utils.chat_message import _postprocess_messages
+
+MODEL_NAME = "HuggingFaceTB/SmolLM2-135M-Instruct"
+
+
+@pytest.fixture(scope="module")
+def model_config():
+    return ModelConfig(MODEL_NAME)
 
 
 def _assistant_tool_call(arguments, name="write"):
@@ -146,3 +154,55 @@ def test_postprocess_messages_null_arguments_string():
     tool_calls = messages[0]["tool_calls"]
     assert tool_calls is not None
     assert tool_calls[0]["function"]["arguments"] == {}
+
+
+def test_parse_chat_messages_does_not_mutate_caller_tool_calls(model_config):
+    """parse_chat_messages must decode tool_calls into the returned
+    conversation without mutating the caller's original message dicts."""
+    raw_compact = '{"command":"echo hello","timeout":10}'
+    raw_malformed = "{not valid json"
+    raw_non_object = "[1, 2]"
+    original_messages = _assistant_tool_calls(
+        [
+            {
+                "id": "call_0",
+                "type": "function",
+                "function": {"name": "bash", "arguments": raw_compact},
+            },
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "broken", "arguments": raw_malformed},
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "non_obj", "arguments": raw_non_object},
+            },
+        ]
+    )
+
+    conversation, _, _ = parse_chat_messages(
+        original_messages,
+        model_config,
+        content_format="string",
+    )
+
+    # Returned conversation receives decoded dict arguments (and {} fallback).
+    parsed_calls = conversation[0]["tool_calls"]
+    assert parsed_calls is not None
+    assert parsed_calls[0]["function"]["arguments"] == {
+        "command": "echo hello",
+        "timeout": 10,
+    }
+    assert parsed_calls[1]["function"]["arguments"] == {}
+    assert parsed_calls[2]["function"]["arguments"] == {}
+
+    # Caller's original messages must retain their exact JSON strings untouched.
+    caller_calls = original_messages[0]["tool_calls"]
+    assert caller_calls[0]["function"]["arguments"] == raw_compact
+    assert isinstance(caller_calls[0]["function"]["arguments"], str)
+    assert caller_calls[1]["function"]["arguments"] == raw_malformed
+    assert isinstance(caller_calls[1]["function"]["arguments"], str)
+    assert caller_calls[2]["function"]["arguments"] == raw_non_object
+    assert isinstance(caller_calls[2]["function"]["arguments"], str)

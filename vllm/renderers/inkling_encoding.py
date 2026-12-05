@@ -420,11 +420,19 @@ def _tool_call_name_and_args(tool_call_value: Any) -> tuple[str, Mapping[str, An
 
     raw_args = function.get("arguments") or {}
     if isinstance(raw_args, str):
-        args = json.loads(raw_args) if raw_args.strip() else {}
+        if not raw_args.strip():
+            args: Any = {}
+        else:
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                # Match the shared chat-utils fallback so malformed tool-call
+                # history does not make subsequent turns unrecoverable.
+                args = {}
     else:
         args = raw_args
     if not isinstance(args, Mapping):
-        raise TypeError("tool call function arguments must decode to an object")
+        args = {}
     return name, args
 
 
