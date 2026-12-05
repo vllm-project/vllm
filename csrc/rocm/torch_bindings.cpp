@@ -101,6 +101,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int output_topk, int block_size_m) -> ()");
   rocm_ops.impl("moe_octw3_wmma_gemm_rdna3", torch::kCUDA,
                 &moe_octw3_wmma_gemm_rdna3);
+  rocm_ops.def(
+      "moe_q4_wmma_gemm_rdna3(Tensor a, Tensor! c, Tensor w, Tensor scales, "
+      "Tensor qzeros, Tensor topk_weights, Tensor sorted_token_ids, "
+      "Tensor expert_ids, Tensor num_tokens_post_padded, int a_div, "
+      "int output_topk, int block_size_m, bool use_v2_format) -> ()");
+  rocm_ops.impl("moe_q4_wmma_gemm_rdna3", torch::kCUDA,
+                &moe_q4_wmma_gemm_rdna3);
 
   // qwen4_exp QSA indexer scores (prefill-sized row counts).
   rocm_ops.def(
