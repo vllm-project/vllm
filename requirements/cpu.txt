@@ -16,7 +16,7 @@ torchaudio; platform_machine != "s390x" and platform_machine != "riscv64"
 torchvision; platform_machine != "riscv64"
 
 # required for the torchcodec video and image decoding backends
-torchcodec >= 0.16; platform_machine != "riscv64" and platform_machine != "ppc64le"
+torchcodec >= 0.17; platform_machine != "riscv64" and platform_machine != "ppc64le"
 
 # Intel Extension for PyTorch, only for x86_64 CPUs
 intel-openmp==2024.2.1; platform_machine == "x86_64"
