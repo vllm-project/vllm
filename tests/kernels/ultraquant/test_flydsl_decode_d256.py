@@ -219,6 +219,113 @@ def test_flydsl_verify_ragged_and_padded_matches_reference():
         assert row == real_rows
 
 
+def _require_verify_kernel():
+    if not ultraquant_flydsl_decode_eligible(
+        head_size=256,
+        num_kv_groups=6,
+        has_sinks=False,
+        sliding_window=None,
+        flydsl_loaded=is_ultraquant_flydsl_available(),
+    ):
+        pytest.skip("UltraQuant D=256 FlyDSL kernel is unavailable")
+
+
+@pytest.mark.parametrize("query_lens", [[2, 4], [1, 3, 6], [5, 5, 2, 6]])
+def test_flydsl_verify_wider_width_is_bit_identical(query_lens):
+    """A batch narrower than the configured width gives the same bits.
+
+    The serve path always launches the configured width and relies on the kernel
+    masking each request with query_start_loc.
+    """
+    _require_verify_kernel()
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    Hk, Hq, D = 1, 6, 256
+    block_size, seq_len = 64, 256
+    scale = D**-0.5
+    hadamard = hadamard_matrix(D, device)
+    set_random_seed(0x5EED)
+    num_reqs = len(query_lens)
+    key = torch.randn(num_reqs, seq_len, Hk, D, dtype=dtype, device=device)
+    kv_cache, block_table = _build_paged_cache(key, torch.randn_like(key), block_size)
+    seq_lens = torch.full((num_reqs,), seq_len, dtype=torch.int32, device=device)
+    rows = sum(query_lens)
+    query = torch.randn(rows, Hq, D, dtype=dtype, device=device)
+    qsl = torch.tensor(
+        [0, *torch.tensor(query_lens).cumsum(0).tolist()],
+        dtype=torch.int32,
+        device=device,
+    )
+
+    def run(width):
+        return flydsl_ultraquant_decode_attention(
+            query=query,
+            kv_cache=kv_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            scale=scale,
+            PiT=hadamard,
+            max_seq_len=seq_len,
+            query_start_loc=qsl,
+            num_verify_tokens=width,
+        )[:rows].clone()
+
+    exact = run(max(query_lens))
+    for width in range(max(max(query_lens), 2), 9):
+        assert torch.equal(run(width), exact), width
+
+
+def test_flydsl_verify_warmup_builds_every_kernel_a_serve_can_launch():
+    _require_verify_kernel()
+    from vllm.v1.attention.ops import flydsl_ultraquant_decode as ops
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    Hk, Hq, D, block_size, width = 4, 24, 256, 128, 6
+    blocks_per_seq = 2064  # the block table of a 262144-token model
+    hadamard = hadamard_matrix(D, device)
+    key = torch.randn(1, block_size, Hk, D, dtype=dtype, device=device)
+    kv_cache, _ = _build_paged_cache(key, torch.randn_like(key), block_size)
+    block_table = torch.zeros(1, blocks_per_seq, dtype=torch.int32, device=device)
+    # A strided query, as a fused qkv projection hands over.
+    qkv = torch.randn(64 * width, (Hq + 2 * Hk) * D, dtype=dtype, device=device)
+    query = qkv[:, : Hq * D].view(-1, Hq, D)
+
+    assert ops.warmup_ultraquant_verify_kernels(
+        query=query[:width],
+        kv_cache=kv_cache,
+        block_table=block_table,
+        scale=D**-0.5,
+        PiT=hadamard,
+        buf_holder=None,
+        max_num_kv_splits=4,
+        num_verify_tokens=width,
+        max_reqs=256,
+        pool_rows=512,
+    )
+    keys = set(ops._KERN_CACHE)
+    caps = {k[1] for k in keys if k[-1] == width}
+    assert {64, 128, 256} <= caps
+
+    for reqs in (1, 2, 3, 4, 5, 8, 9, 16, 33, 64):
+        rows = reqs * width
+        flydsl_ultraquant_decode_attention(
+            query=query[:rows],
+            kv_cache=kv_cache,
+            block_table=block_table.expand(reqs, -1).contiguous(),
+            seq_lens=torch.full((reqs,), width, dtype=torch.int32, device=device),
+            scale=D**-0.5,
+            PiT=hadamard,
+            max_seq_len=0,
+            query_start_loc=torch.arange(
+                0, rows + 1, width, dtype=torch.int32, device=device
+            ),
+            num_verify_tokens=width,
+            pool_rows=512,
+        )
+    assert set(ops._KERN_CACHE) == keys, "a launch built a kernel after warmup"
+
+
 @pytest.mark.parametrize("query_group_size", [6, 8, 16])
 @pytest.mark.parametrize("width", [2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize(("num_reqs", "seq_len"), [(1, 1024), (4, 8192), (12, 4096)])

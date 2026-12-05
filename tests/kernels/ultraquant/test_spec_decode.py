@@ -109,12 +109,22 @@ def test_ragged_verify_batch_matches_causal_reference():
     assert torch.isfinite(actual[row:]).all()
 
 
-def _verify_builder(monkeypatch) -> UltraQuantMetadataBuilder:
-    from vllm.v1.attention.backends import turboquant_attn
+def _verify_builder(
+    monkeypatch,
+    *,
+    head_size=256,
+    num_heads=6,
+    num_spec_tokens=5,
+    flydsl=True,
+) -> UltraQuantMetadataBuilder:
+    from vllm.v1.attention.backends import turboquant_attn, ultraquant_attn
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     monkeypatch.setattr(
         turboquant_attn, "is_workspace_manager_initialized", lambda: False
+    )
+    monkeypatch.setattr(
+        ultraquant_attn, "is_ultraquant_flydsl_available", lambda: flydsl
     )
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
@@ -125,7 +135,7 @@ def _verify_builder(monkeypatch) -> UltraQuantMetadataBuilder:
         model_config=SimpleNamespace(
             max_model_len=8192,
             dtype=torch.bfloat16,
-            get_num_attention_heads=lambda parallel_config: 6,
+            get_num_attention_heads=lambda parallel_config: num_heads,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
@@ -133,15 +143,15 @@ def _verify_builder(monkeypatch) -> UltraQuantMetadataBuilder:
         ),
         attention_config=SimpleNamespace(tq_max_kv_splits_for_cuda_graph=4),
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=5,
+            num_speculative_tokens=num_spec_tokens,
             max_num_new_slots_for_drafting=0,
         ),
     )
     spec = AttentionSpec(
         block_size=64,
         num_kv_heads=1,
-        head_size=256,
-        head_size_v=256,
+        head_size=head_size,
+        head_size_v=head_size,
         dtype=torch.uint8,
         state_content_bytes=272,
     )
@@ -171,6 +181,31 @@ def _cam(query_lens, seq_lens):
         slot_mapping=torch.zeros(qsl[-1], dtype=torch.int64),
         seq_lens_cpu_upper_bound=seq.clone(),
     )
+
+
+def test_spec_as_decode_follows_static_flydsl_eligibility(monkeypatch):
+    # Eligible: head 256, group 6. The threshold is the verify width.
+    assert _verify_builder(monkeypatch).reorder_batch_threshold == 6
+    # k=8 is width 9, wider than the kernel. The impl splits it per token, so
+    # the builder still opts in.
+    builder = _verify_builder(monkeypatch, num_spec_tokens=8)
+    assert builder.reorder_batch_threshold == 9
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"head_size": 128},
+        {"num_heads": 4},  # group 4 is not compiled
+        {"flydsl": False},
+    ],
+)
+def test_spec_as_decode_off_when_flydsl_cannot_serve(monkeypatch, kwargs):
+    builder = _verify_builder(monkeypatch, **kwargs)
+    assert builder.reorder_batch_threshold == 1
+    # A k-token verify is then a continuation, as it was before spec-as-decode.
+    meta = builder.build(0, _cam([6, 4], [128, 96]))
+    assert meta.num_decodes == 0
 
 
 def test_pure_verify_batch_routes_as_decode(monkeypatch):

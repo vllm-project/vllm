@@ -4463,6 +4463,7 @@ steps:
       tests/kernels/test_muse_spark_router_bf16x3.py
       tests/kernels/test_onednn.py
       tests/kernels/test_relu2_fp8_quant.py
+      tests/kernels/ultraquant
       --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
   - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 

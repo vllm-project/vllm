@@ -177,6 +177,154 @@ def _emit_kv_tile_loads(
     return (_kpl, _vpl, _ksw, _vsw)
 
 
+def _kernel_strides(
+    *,
+    num_kv_heads,
+    QG,
+    num_partitions,
+    padded_slot,
+    kv_block_size,
+    max_blocks_per_seq,
+    stride_q_seq,
+    stride_q_head,
+):
+    """Compile-time strides shared by the width-1 and verify kernels.
+
+    Returns, in order: q_seq, q_head, bt_seq, cache_head, cache_pos,
+    cache_block, out_part, out_head, out_seq, es_seq, ml_seq.
+    """
+    # Defaults describe the pooled [B, Hq, D] q_rot buffer. When the rotation is
+    # fused in (STEP B'), Q is read straight from the model's query tensor,
+    # which is a SPLIT OF THE FUSED QKV PROJECTION -- so its row stride is
+    # (Hq + 2*Hk)*D, not Hq*D. Those strides are constant for a given model and
+    # TP rank, so the caller passes them in and they bake in like any other
+    # compile-time constant (they are part of the kernel cache key).
+    hq = num_kv_heads * QG
+    q_seq = int(stride_q_seq) if stride_q_seq is not None else hq * HEAD_SIZE
+    q_head = int(stride_q_head) if stride_q_head is not None else HEAD_SIZE
+    # ultraquant AoS cache: [num_blocks, block_size, num_kv_heads, padded_slot].
+    cache_head = padded_slot
+    cache_pos = num_kv_heads * cache_head
+    cache_block = kv_block_size * cache_pos
+    out_part = QG * HEAD_SIZE
+    out_head = num_partitions * QG * HEAD_SIZE
+    out_seq = num_kv_heads * num_partitions * QG * HEAD_SIZE
+    es_seq = num_kv_heads * num_partitions * QG
+    return (
+        q_seq,
+        q_head,
+        max_blocks_per_seq,
+        cache_head,
+        cache_pos,
+        cache_block,
+        out_part,
+        out_head,
+        out_seq,
+        es_seq,
+        es_seq,
+    )
+
+
+def _emit_q_lane_map(lane):
+    """Row, 32-dim chunk and store base of this lane in the fused Q rotation.
+
+    Lane L owns row r = L>>3 and the 32 CONSECUTIVE head-dims
+    d = (L&7)*32 + t. That puts butterfly stages 0..4 (strides 1..16)
+    entirely inside one lane's registers, and leaves only stages 5..7
+    (strides 32/64/128 == chunk XOR 1/2/4) needing a cross-lane exchange.
+
+    inv(qperm) is a pure bit permutation of the head-dim index:
+      dest = (d & 0x8F) | ((d>>2)&0x10) | ((d<<1)&0x60)
+    which splits additively into a compile-time part in t and a per-lane part
+    in the chunk index (verified exhaustively):
+      ct(t) = (t & 0x0F) | ((t & 0x10) << 1)
+      rt(c) = ((c&2)<<3) | ((c&1)<<6) | ((c&4)<<5)
+    """
+    wrow = lane >> 3  # 0..7  row within the group
+    wchk = lane & 7  # 0..7  32-dim chunk
+    perm_base = ((wchk & 2) << 3) | ((wchk & 1) << 6) | ((wchk & 4) << 5)
+    inv_sqrt_d = fx.Float32(1.0 / math.sqrt(HEAD_SIZE))
+    return wrow, wchk, perm_base, inv_sqrt_d
+
+
+def _emit_q_wht_haircut(q_buf, q_base, wchk, inv_sqrt_d):
+    """Rotate this lane's 32 head-dims of one Q row; return 32 haircut bf16.
+
+    PiT is the orthonormal Sylvester Hadamard with a column permutation folded
+    in on the host, so q_rot = Q @ PiT is a Walsh-Hadamard transform: 8
+    butterfly stages instead of a 256x256 matmul, cheap enough to redo in every
+    partition instead of a separate kernel. After the E4M3 haircut it matches
+    the matmul bit-for-bit.
+    """
+    # ---- load this lane's 32 raw-Q head-dims (4 x dwordx4) ----
+    v = []
+    for j in range_constexpr(4):
+        raw = load_vec(q_buf, (q_base + j * 8) // 2, 4)
+        rb = raw.bitcast(fx.BFloat16)
+        for e in range_constexpr(8):
+            v.append(rb[e].to(fx.Float32))
+    # ---- stages 0..4: in-register, no LDS, no cross-lane ----
+    for s in range_constexpr(5):
+        st = 1 << s
+        nx = list(v)
+        for g in range_constexpr(32 // (2 * st)):
+            for k in range_constexpr(st):
+                i0 = g * 2 * st + k
+                i1 = i0 + st
+                a, b = v[i0], v[i1]
+                nx[i0] = a + b
+                nx[i1] = a - b
+        v = nx
+    # ---- stages 5..7: chunk XOR 1/2/4 via ds_swizzle ----
+    # ds_swizzle_b32 offset (bit15=0, 32-lane groups):
+    #   [4:0]=and_mask [9:5]=or_mask [14:10]=xor_mask
+    # pure XOR k -> and_mask=0x1F, or_mask=0, xor_mask=k. The
+    # partner is always within the same 32-lane group (k<=4).
+    for s in range_constexpr(3):
+        k = 1 << s
+        swz = fx.Int32((k << 10) | 0x1F).ir_value()
+        # High half of the pair computes (partner - mine), the low
+        # half (mine + partner). Fold that into a single sign
+        # computed ONCE per stage, so each element costs one
+        # multiply-add rather than a branch or a per-element select.
+        sf = ((wchk & k) != 0).select(fx.Float32(-1.0), fx.Float32(1.0))
+        nx = []
+        for t in range_constexpr(32):
+            mi = v[t].bitcast(fx.Int32).ir_value()
+            pt = fx.Int32(rocdl.ds_swizzle(T.i32, mi, swz)).bitcast(fx.Float32)
+            nx.append(v[t] * sf + pt)
+        v = nx
+    # ---- 1/sqrt(D) normalization + E4M3 haircut -> bf16 ----
+    # cvt_pk_fp8_f32 is the SAME instruction the QK operand build
+    # uses, so this reproduces the host haircut exactly. E4M3 is a
+    # subset of bf16, so the bf16 store is lossless and every
+    # downstream consumer stays byte-identical.
+    hc = []
+    for p in range_constexpr(16):
+        w = rocdl.cvt_pk_fp8_f32(
+            T.i32, v[2 * p] * inv_sqrt_d, v[2 * p + 1] * inv_sqrt_d, 0, 0
+        )
+        u = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), w, 0))
+        hc.append(u[0].to(fx.BFloat16))
+        hc.append(u[1].to(fx.BFloat16))
+    return hc
+
+
+def _emit_q_rot_store(q_lds_i32, hc, row_elem, perm_base):
+    """Store one rotated Q row into the Q LDS with the head-dim permutation.
+
+    ct(t) maps t=0..15 -> 0..15 and t=16..31 -> 32..47, i.e. TWO contiguous
+    16-element runs, so the scatter is still 4 aligned 16-byte vector stores
+    rather than 32 scalar writes.
+    """
+    for half in range_constexpr(2):
+        for q4 in range_constexpr(2):
+            elems = [hc[half * 16 + q4 * 8 + e] for e in range(8)]
+            vec = fx.Vector.from_elements(elems, dtype=fx.BFloat16)
+            dst = row_elem + perm_base + (half * 32 + q4 * 8)
+            (q_lds_i32 + dst // 2).store(vec.bitcast(fx.Int32))
+
+
 def build_ultraquant_decode_hd256_module(
     num_seqs: int,
     num_kv_heads: int,
@@ -272,27 +420,28 @@ def build_ultraquant_decode_hd256_module(
     _qk_scale = float(softmax_scale)
 
     # --- Strides ---
-    _Hq = num_kv_heads * QG
-    # Defaults describe the pooled [B, Hq, D] q_rot buffer. When the rotation is
-    # fused in (STEP B'), Q is read straight from the model's query tensor,
-    # which is a SPLIT OF THE FUSED QKV PROJECTION -- so its row stride is
-    # (Hq + 2*Hk)*D, not Hq*D. Those strides are constant for a given model and
-    # TP rank, so the caller passes them in and they bake in like any other
-    # compile-time constant (they are part of the kernel cache key).
-    _stride_q_seq = int(stride_q_seq) if stride_q_seq is not None else _Hq * HEAD_SIZE
-    _stride_q_head = int(stride_q_head) if stride_q_head is not None else HEAD_SIZE
-    _stride_bt_seq = max_blocks_per_seq
-
-    # ultraquant AoS cache: [num_blocks, block_size, num_kv_heads, padded_slot].
-    _stride_cache_head = _PADDED_SLOT
-    _stride_cache_pos = num_kv_heads * _PADDED_SLOT
-    _stride_cache_block = _BS * _stride_cache_pos
-
-    _stride_out_part = QG * HEAD_SIZE
-    _stride_out_head = num_partitions * QG * HEAD_SIZE
-    _stride_out_seq = num_kv_heads * num_partitions * QG * HEAD_SIZE
-    _stride_es_seq = num_kv_heads * num_partitions * QG
-    _stride_ml_seq = _stride_es_seq
+    (
+        _stride_q_seq,
+        _stride_q_head,
+        _stride_bt_seq,
+        _stride_cache_head,
+        _stride_cache_pos,
+        _stride_cache_block,
+        _stride_out_part,
+        _stride_out_head,
+        _stride_out_seq,
+        _stride_es_seq,
+        _stride_ml_seq,
+    ) = _kernel_strides(
+        num_kv_heads=num_kv_heads,
+        QG=QG,
+        num_partitions=num_partitions,
+        padded_slot=_PADDED_SLOT,
+        kv_block_size=_BS,
+        max_blocks_per_seq=max_blocks_per_seq,
+        stride_q_seq=stride_q_seq,
+        stride_q_head=stride_q_head,
+    )
 
     # --- LDS layout ---
     # Q and the KV tile share one allocation: for QG < 16 the Q reads of MFMA
@@ -370,16 +519,7 @@ def build_ultraquant_decode_hd256_module(
         # entirely inside one lane's registers, and leaves only stages 5..7
         # (strides 32/64/128 == chunk XOR 1/2/4) needing a cross-lane exchange.
         if const_expr(_FUSE_QROT):
-            _wrow = lane >> 3  # 0..7  row within the group
-            _wchk = lane & 7  # 0..7  32-dim chunk
-            # inv(qperm) is a pure bit permutation of the head-dim index:
-            #   dest = (d & 0x8F) | ((d>>2)&0x10) | ((d<<1)&0x60)
-            # which splits additively into a compile-time part in t and a
-            # per-lane part in the chunk index (verified exhaustively):
-            #   ct(t) = (t & 0x0F) | ((t & 0x10) << 1)
-            #   rt(c) = ((c&2)<<3) | ((c&1)<<6) | ((c&4)<<5)
-            _perm_base = ((_wchk & 2) << 3) | ((_wchk & 1) << 6) | ((_wchk & 4) << 5)
-            _inv_sqrtD = fx.Float32(1.0 / math.sqrt(HEAD_SIZE))
+            _wrow, _wchk, _perm_base, _inv_sqrtD = _emit_q_lane_map(lane)
             for _qit in range_constexpr((QG + 7) // 8):
                 _qrow = _wrow + _qit * 8
                 if _qrow < QG:
@@ -388,76 +528,8 @@ def build_ultraquant_decode_hd256_module(
                         + (kv_h * QG + _qrow) * _stride_q_head
                         + _wchk * 32
                     )
-                    # ---- load this lane's 32 raw-Q head-dims (4 x dwordx4) ----
-                    _v = []
-                    for _j in range_constexpr(4):
-                        _raw = load_vec(q_buf, (_qb + _j * 8) // 2, 4)
-                        _rb = _raw.bitcast(fx.BFloat16)
-                        for _e in range_constexpr(8):
-                            _v.append(_rb[_e].to(fx.Float32))
-                    # ---- stages 0..4: in-register, no LDS, no cross-lane ----
-                    for _s in range_constexpr(5):
-                        _st = 1 << _s
-                        _nx = list(_v)
-                        for _g in range_constexpr(32 // (2 * _st)):
-                            for _k in range_constexpr(_st):
-                                _i0 = _g * 2 * _st + _k
-                                _i1 = _i0 + _st
-                                _a, _b = _v[_i0], _v[_i1]
-                                _nx[_i0] = _a + _b
-                                _nx[_i1] = _a - _b
-                        _v = _nx
-                    # ---- stages 5..7: chunk XOR 1/2/4 via ds_swizzle ----
-                    # ds_swizzle_b32 offset (bit15=0, 32-lane groups):
-                    #   [4:0]=and_mask [9:5]=or_mask [14:10]=xor_mask
-                    # pure XOR k -> and_mask=0x1F, or_mask=0, xor_mask=k. The
-                    # partner is always within the same 32-lane group (k<=4).
-                    for _s in range_constexpr(3):
-                        _k = 1 << _s
-                        _swz = fx.Int32((_k << 10) | 0x1F).ir_value()
-                        # High half of the pair computes (partner - mine), the low
-                        # half (mine + partner). Fold that into a single sign
-                        # computed ONCE per stage, so each element costs one
-                        # multiply-add rather than a branch or a per-element select.
-                        _sf = ((_wchk & _k) != 0).select(
-                            fx.Float32(-1.0), fx.Float32(1.0)
-                        )
-                        _nx = []
-                        for _t in range_constexpr(32):
-                            _mi = _v[_t].bitcast(fx.Int32).ir_value()
-                            _pt = fx.Int32(rocdl.ds_swizzle(T.i32, _mi, _swz)).bitcast(
-                                fx.Float32
-                            )
-                            _nx.append(_v[_t] * _sf + _pt)
-                        _v = _nx
-                    # ---- 1/sqrt(D) normalization + E4M3 haircut -> bf16 ----
-                    # cvt_pk_fp8_f32 is the SAME instruction the QK operand build
-                    # uses, so this reproduces the host haircut exactly. E4M3 is a
-                    # subset of bf16, so the bf16 store below is lossless and every
-                    # downstream consumer stays byte-identical.
-                    _hc = []
-                    for _p in range_constexpr(16):
-                        _w = rocdl.cvt_pk_fp8_f32(
-                            T.i32,
-                            _v[2 * _p] * _inv_sqrtD,
-                            _v[2 * _p + 1] * _inv_sqrtD,
-                            0,
-                            0,
-                        )
-                        _u = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), _w, 0))
-                        _hc.append(_u[0].to(fx.BFloat16))
-                        _hc.append(_u[1].to(fx.BFloat16))
-                    # ---- permuted store ----
-                    # ct(t) maps t=0..15 -> 0..15 and t=16..31 -> 32..47, i.e. TWO
-                    # contiguous 16-element runs, so the scatter is still 4 aligned
-                    # 16-byte vector stores rather than 32 scalar writes.
-                    _qrow_elem = _qrow * HEAD_SIZE
-                    for _half in range_constexpr(2):
-                        for _q4 in range_constexpr(2):
-                            _elems = [_hc[_half * 16 + _q4 * 8 + _e] for _e in range(8)]
-                            _vec = fx.Vector.from_elements(_elems, dtype=fx.BFloat16)
-                            _dst = _qrow_elem + _perm_base + (_half * 32 + _q4 * 8)
-                            (q_lds_i32 + _dst // 2).store(_vec.bitcast(fx.Int32))
+                    _hc = _emit_q_wht_haircut(q_buf, _qb, _wchk, _inv_sqrtD)
+                    _emit_q_rot_store(q_lds_i32, _hc, _qrow * HEAD_SIZE, _perm_base)
             gpu.barrier()
 
         # ===== STEP B: Load pre-rotated q_rot → row-major Q LDS ==========
@@ -815,27 +887,28 @@ def _build_verify_decode(
     _qk_scale = float(softmax_scale)
 
     # --- Strides ---
-    _Hq = num_kv_heads * QG
-    # Defaults describe the pooled [B, Hq, D] q_rot buffer. When the rotation is
-    # fused in (STEP B'), Q is read straight from the model's query tensor,
-    # which is a SPLIT OF THE FUSED QKV PROJECTION -- so its row stride is
-    # (Hq + 2*Hk)*D, not Hq*D. Those strides are constant for a given model and
-    # TP rank, so the caller passes them in and they bake in like any other
-    # compile-time constant (they are part of the kernel cache key).
-    _stride_q_seq = int(stride_q_seq) if stride_q_seq is not None else _Hq * HEAD_SIZE
-    _stride_q_head = int(stride_q_head) if stride_q_head is not None else HEAD_SIZE
-    _stride_bt_seq = max_blocks_per_seq
-
-    # ultraquant AoS cache: [num_blocks, block_size, num_kv_heads, padded_slot].
-    _stride_cache_head = _PADDED_SLOT
-    _stride_cache_pos = num_kv_heads * _PADDED_SLOT
-    _stride_cache_block = _BS * _stride_cache_pos
-
-    _stride_out_part = QG * HEAD_SIZE
-    _stride_out_head = num_partitions * QG * HEAD_SIZE
-    _stride_out_seq = num_kv_heads * num_partitions * QG * HEAD_SIZE
-    _stride_es_seq = num_kv_heads * num_partitions * QG
-    _stride_ml_seq = _stride_es_seq
+    (
+        _stride_q_seq,
+        _stride_q_head,
+        _stride_bt_seq,
+        _stride_cache_head,
+        _stride_cache_pos,
+        _stride_cache_block,
+        _stride_out_part,
+        _stride_out_head,
+        _stride_out_seq,
+        _stride_es_seq,
+        _stride_ml_seq,
+    ) = _kernel_strides(
+        num_kv_heads=num_kv_heads,
+        QG=QG,
+        num_partitions=num_partitions,
+        padded_slot=_PADDED_SLOT,
+        kv_block_size=_BS,
+        max_blocks_per_seq=max_blocks_per_seq,
+        stride_q_seq=stride_q_seq,
+        stride_q_head=stride_q_head,
+    )
 
     # --- LDS layout ---
     # Q is padded to 16-row MFMA blocks, then K slot 0..3, then V slot 0..3.
@@ -938,16 +1011,7 @@ def _build_verify_decode(
         # entirely inside one lane's registers, and leaves only stages 5..7
         # (strides 32/64/128 == chunk XOR 1/2/4) needing a cross-lane exchange.
         if const_expr(_FUSE_QROT):
-            _wrow = lane >> 3  # 0..7  row within the group
-            _wchk = lane & 7  # 0..7  32-dim chunk
-            # inv(qperm) is a pure bit permutation of the head-dim index:
-            #   dest = (d & 0x8F) | ((d>>2)&0x10) | ((d<<1)&0x60)
-            # which splits additively into a compile-time part in t and a
-            # per-lane part in the chunk index (verified exhaustively):
-            #   ct(t) = (t & 0x0F) | ((t & 0x10) << 1)
-            #   rt(c) = ((c&2)<<3) | ((c&1)<<6) | ((c&4)<<5)
-            _perm_base = ((_wchk & 2) << 3) | ((_wchk & 1) << 6) | ((_wchk & 4) << 5)
-            _inv_sqrtD = fx.Float32(1.0 / math.sqrt(HEAD_SIZE))
+            _wrow, _wchk, _perm_base, _inv_sqrtD = _emit_q_lane_map(lane)
             for _qi in range_constexpr(NUM_Q):
                 # Bind before the runtime `if`. The FlyDSL rewriter does not
                 # close a branch over a Python list.
@@ -961,80 +1025,13 @@ def _build_verify_decode(
                             + (kv_h * QG + _qrow) * _stride_q_head
                             + _wchk * 32
                         )
-                        # ---- load this lane's 32 raw-Q head-dims (4 x dwordx4) ----
-                        _v = []
-                        for _j in range_constexpr(4):
-                            _raw = load_vec(q_buf, (_qb + _j * 8) // 2, 4)
-                            _rb = _raw.bitcast(fx.BFloat16)
-                            for _e in range_constexpr(8):
-                                _v.append(_rb[_e].to(fx.Float32))
-                        # ---- stages 0..4: in-register, no LDS, no cross-lane ----
-                        for _s in range_constexpr(5):
-                            _st = 1 << _s
-                            _nx = list(_v)
-                            for _g in range_constexpr(32 // (2 * _st)):
-                                for _k in range_constexpr(_st):
-                                    _i0 = _g * 2 * _st + _k
-                                    _i1 = _i0 + _st
-                                    _a, _b = _v[_i0], _v[_i1]
-                                    _nx[_i0] = _a + _b
-                                    _nx[_i1] = _a - _b
-                            _v = _nx
-                        # ---- stages 5..7: chunk XOR 1/2/4 via ds_swizzle ----
-                        # ds_swizzle_b32 offset (bit15=0, 32-lane groups):
-                        #   [4:0]=and_mask [9:5]=or_mask [14:10]=xor_mask
-                        # pure XOR k -> and_mask=0x1F, or_mask=0, xor_mask=k. The
-                        # partner is always within the same 32-lane group (k<=4).
-                        for _s in range_constexpr(3):
-                            _k = 1 << _s
-                            _swz = fx.Int32((_k << 10) | 0x1F).ir_value()
-                            # High half of the pair computes (partner - mine), the low
-                            # half (mine + partner). Fold that into a single sign
-                            # computed ONCE per stage, so each element costs one
-                            # multiply-add rather than a branch or a per-element select.
-                            _sf = ((_wchk & _k) != 0).select(
-                                fx.Float32(-1.0), fx.Float32(1.0)
-                            )
-                            _nx = []
-                            for _t in range_constexpr(32):
-                                _mi = _v[_t].bitcast(fx.Int32).ir_value()
-                                _pt = fx.Int32(
-                                    rocdl.ds_swizzle(T.i32, _mi, _swz)
-                                ).bitcast(fx.Float32)
-                                _nx.append(_v[_t] * _sf + _pt)
-                            _v = _nx
-                        # ---- 1/sqrt(D) normalization + E4M3 haircut -> bf16 ----
-                        # cvt_pk_fp8_f32 is the SAME instruction the QK operand build
-                        # uses, so this reproduces the host haircut exactly. E4M3 is a
-                        # subset of bf16, so the bf16 store below is lossless and every
-                        # downstream consumer stays byte-identical.
-                        _hc = []
-                        for _p in range_constexpr(16):
-                            _w = rocdl.cvt_pk_fp8_f32(
-                                T.i32,
-                                _v[2 * _p] * _inv_sqrtD,
-                                _v[2 * _p + 1] * _inv_sqrtD,
-                                0,
-                                0,
-                            )
-                            _u = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), _w, 0))
-                            _hc.append(_u[0].to(fx.BFloat16))
-                            _hc.append(_u[1].to(fx.BFloat16))
-                        # ---- permuted store ----
-                        # ct(t) maps t=0..15 -> 0..15 and t=16..31 -> 32..47, i.e. TWO
-                        # contiguous 16-element runs, so the scatter is still 4 aligned
-                        # 16-byte vector stores rather than 32 scalar writes.
-                        _qrow_elem = (_row_base + _qrow) * HEAD_SIZE
-                        for _half in range_constexpr(2):
-                            for _q4 in range_constexpr(2):
-                                _elems = [
-                                    _hc[_half * 16 + _q4 * 8 + _e] for _e in range(8)
-                                ]
-                                _vec = fx.Vector.from_elements(
-                                    _elems, dtype=fx.BFloat16
-                                )
-                                _dst = _qrow_elem + _perm_base + (_half * 32 + _q4 * 8)
-                                (q_lds_i32 + _dst // 2).store(_vec.bitcast(fx.Int32))
+                        _hc = _emit_q_wht_haircut(q_buf, _qb, _wchk, _inv_sqrtD)
+                        _emit_q_rot_store(
+                            q_lds_i32,
+                            _hc,
+                            (_row_base + _qrow) * HEAD_SIZE,
+                            _perm_base,
+                        )
             gpu.barrier()
 
         # ===== STEP B: Load pre-rotated q_rot → row-major Q LDS ==========
