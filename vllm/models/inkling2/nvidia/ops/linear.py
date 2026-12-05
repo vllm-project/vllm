@@ -3,8 +3,14 @@
 """bf16 linears: small batches on FlashInfer's CuTe DSL low-M kernels, and the
 reference `linear` with fp32 accumulation in ordered 1024-wide K groups."""
 
+from typing import Any
+
 import torch
 
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import is_flashinfer_autotuning
@@ -118,7 +124,43 @@ def _prefetch_k_group_tile(
     )
 
 
-@triton.jit
+def _k_group_options(tokens: int, hidden: int) -> dict[str, Any]:
+    """Tile sizes and launch options of `_k_group_kernel` for `tokens` rows."""
+    block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
+    split = hidden > 1024 and tokens < 4096
+    num_stages = 4 if not split else 3 if block_n <= 64 else 2
+    if get_max_shared_memory_bytes() < 128 * 1024:
+        num_stages = min(num_stages, 2)
+    return dict(
+        BM=16 if tokens <= 128 else 64,
+        BN=block_n,
+        SPLIT=split,
+        num_warps=4 if block_n <= 64 else 8,
+        num_stages=num_stages,
+        enable_fp_fusion=False,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+    )
+
+
+def _k_group_warmup_inputs(*, n: int, k: int) -> list[dict[str, Any]]:
+    # One case per tile configuration below TMA_MIN_TOKENS rows.
+    return [
+        dict(
+            grid=(1, 1, 1),
+            X=TritonWarmupTensor(torch.bfloat16),
+            W=TritonWarmupTensor(torch.bfloat16),
+            Y=TritonWarmupTensor(torch.float32),
+            M=tokens,
+            N=n,
+            K=k,
+            **_k_group_options(tokens, k),
+        )
+        for tokens in (16, 128, 256, TMA_MIN_TOKENS - 1)
+    ]
+
+
+@triton_kernel_dispatcher_with_warmup(warmup_inputs=_k_group_warmup_inputs)
+@triton.jit(do_not_specialize=["M"])
 def _k_group_kernel(
     X,
     W,
@@ -151,6 +193,20 @@ def _k_group_kernel(
     )
 
 
+def _k_group_sum_warmup_inputs(*, groups: int) -> dict[str, Any]:
+    return dict(
+        grid=(1,),
+        Partials=TritonWarmupTensor(torch.float32),
+        Y=TritonWarmupTensor(torch.float32),
+        # Layer widths are multiples of 16, so M * N always is too.
+        MN=16,
+        GROUPS=groups,
+        BLOCK=1024,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(warmup_inputs=_k_group_sum_warmup_inputs)
 @triton.jit
 def _k_group_sum_kernel(
     Partials, Y, MN, GROUPS: tl.constexpr, BLOCK: tl.constexpr, launch_pdl: tl.constexpr
@@ -165,7 +221,7 @@ def _k_group_sum_kernel(
     tl.store(Y + offs, total, mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _k_group_tma_kernel(
     XDesc,
     WDesc,
@@ -245,40 +301,28 @@ def k_group_partials(
             launch_pdl=True,
         )
         return out
-    block_m = 16 if tokens <= 128 else 64
-    block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
-    groups = triton.cdiv(hidden, 1024)
-    split = groups > 1 and tokens < 4096
-    num_warps = 4 if block_n <= 64 else 8
-    num_stages = 4 if not split else 3 if block_n <= 64 else 2
-    if small_smem:
-        num_stages = min(num_stages, 2)
+    options = _k_group_options(tokens, hidden)
+    groups = triton.cdiv(hidden, 1024) if options["SPLIT"] else 1
     out = torch.empty(
-        (groups if split else 1, tokens, n),
-        dtype=torch.float32 if split else out_dtype,
+        (groups, tokens, n),
+        dtype=torch.float32 if options["SPLIT"] else out_dtype,
         device=x.device,
     )
     grid = (
-        triton.cdiv(n, block_n),
-        triton.cdiv(tokens, block_m),
-        groups if split else 1,
+        triton.cdiv(n, options["BN"]),
+        triton.cdiv(tokens, options["BM"]),
+        groups,
     )
-    _k_group_kernel[grid](
-        x,
-        weight,
-        out,
-        tokens,
-        n,
-        hidden,
-        block_m,
-        block_n,
-        split,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        enable_fp_fusion=False,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-    )
+    _k_group_kernel[grid](x, weight, out, tokens, n, hidden, **options)
     return out
+
+
+def warm_linear_k_groups(n: int, k: int) -> None:
+    """Registers the kernels `linear_k_groups` runs for an `[n, k]` weight
+    with fp32 output below `TMA_MIN_TOKENS` rows for JIT warmup."""
+    _k_group_kernel.register_warmup(n=n, k=k)
+    if k > 1024:
+        _k_group_sum_kernel.register_warmup(groups=triton.cdiv(k, 1024))
 
 
 def linear_k_groups(

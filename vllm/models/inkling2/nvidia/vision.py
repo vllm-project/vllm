@@ -18,7 +18,10 @@ from torch import nn
 
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
-from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
+from vllm.models.inkling2.nvidia.ops.linear import (
+    linear_k_groups,
+    warm_linear_k_groups,
+)
 from vllm.models.inkling2.nvidia.ops.vision import (
     apply_rotary_qk_,
     embed_tokens,
@@ -44,9 +47,11 @@ class _SM120Linear(nn.Linear):
 
 
 def _linear(in_features: int, out_features: int, bias: bool = True) -> nn.Linear:
-    cls = (
-        _SM120Linear if current_platform.is_device_capability_family(120) else nn.Linear
-    )
+    cls = nn.Linear
+    if current_platform.is_device_capability_family(120):
+        cls = _SM120Linear
+        # The start-up profile only runs the TMA kernel (maximum-size images).
+        warm_linear_k_groups(out_features, in_features)
     return cls(in_features, out_features, bias=bias, dtype=torch.bfloat16)
 
 
