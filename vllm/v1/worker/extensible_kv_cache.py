@@ -25,7 +25,11 @@ from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.math_utils import round_up
-from vllm.utils.mem_utils import device_memory_info, format_gib
+from vllm.utils.mem_utils import (
+    active_peak_tracker,
+    device_memory_info,
+    format_gib,
+)
 from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -271,10 +275,13 @@ class ExtensibleKVCache:
         into reserved_headroom_bytes; returns the allocator stats."""
         torch.accelerator.synchronize()
         stats = torch.accelerator.memory_stats(self.buffer.device)
+        peak = stats.get("allocated_bytes.all.peak", 0)
+        if (tracker := active_peak_tracker.get()) is not None:
+            # A compile excluded from the window reset the allocator peak.
+            peak = max(peak, tracker.take_excluded_floor())
         self.reserved_headroom_bytes = max(
             self.reserved_headroom_bytes,
-            stats.get("allocated_bytes.all.peak", 0)
-            - stats.get("allocated_bytes.all.current", 0),
+            peak - stats.get("allocated_bytes.all.current", 0),
         )
         return stats
 
