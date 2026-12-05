@@ -202,3 +202,55 @@ steps:
     tests/models/kimi_k3/amd_specialized_decode/test_numerics.py
     tests/models/kimi_k3/amd_specialized_decode/test_runtime.py
     tests/models/kimi_k3/amd_specialized_decode/test_engine_fault.py
+
+- label: ':amd: (MI355) Qwen3.8-2.4T Specialized Decode'
+  key: qwen38-2p4t-specialized-decode-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/qwen3_5/amd/
+  - vllm/models/qwen3_5/__init__.py
+  - vllm/model_executor/models/qwen3_next.py
+  - vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/quantization/quark/
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - tests/models/qwen3_5/amd/specialized_decode/
+  - tests/models/common/specialized_decode/reference.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/qwen3_5/amd/specialized_decode/test_config.py
+    tests/models/qwen3_5/amd/specialized_decode/test_quant.py
+
+- label: ':amd: (MI355) Qwen3.8-2.4T Specialized Decode TP8'
+  key: qwen38-2p4t-specialized-decode-tp8-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_8
+  num_devices: 8
+  timeout_in_minutes: 75
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/qwen3_5/amd/
+  - vllm/models/qwen3_5/__init__.py
+  - vllm/model_executor/models/qwen3_next.py
+  - vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/quantization/quark/
+  - vllm/model_executor/layers/quantization/online/mxfp4.py
+  - tests/models/qwen3_5/amd/specialized_decode/
+  - tests/models/common/specialized_decode/reference.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/qwen3_5/amd/specialized_decode/test_layer.py
+    tests/models/qwen3_5/amd/specialized_decode/test_split.py
