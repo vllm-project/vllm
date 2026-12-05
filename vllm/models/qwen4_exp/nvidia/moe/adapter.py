@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.distributed import get_ep_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.fused_moe.self_dispatching import (
+    max_num_tokens_across_dp,
+    warmup_inputs,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
@@ -136,22 +139,13 @@ class Qwen4MegaMoELayer:
         self._weights = weights
         self._sp_size = moe.moe_parallel_config.sp_size
 
-    @property
-    def workspace(self) -> Qwen4MegaMoEWorkspace:
-        return self._workspace
-
     def num_tokens_hint(self, num_tokens: int) -> int:
-        """Token count that selects the kernel variants.
-
-        Dispatch and combine are collective, so every EP rank must pick the
-        same variants: take the largest step over the DP ranks.
-        """
-        if is_forward_context_available():
-            dp_metadata = get_forward_context().dp_metadata
-            if dp_metadata is not None:
-                max_dp_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
-                return cdiv(max_dp_tokens, self._sp_size)
-        return num_tokens
+        """Token count that selects the kernel variants: the largest step over
+        the DP ranks, which every EP rank agrees on."""
+        max_dp_tokens = max_num_tokens_across_dp()
+        if max_dp_tokens is None:
+            return num_tokens
+        return cdiv(max_dp_tokens, self._sp_size)
 
     def __call__(
         self,
@@ -182,15 +176,8 @@ class Qwen4MegaMoELayer:
         workspace = self._workspace
         if workspace in _warmed_up:
             return
-        device = self._weights.w13.device
-        hidden_states = torch.zeros(1, HIDDEN, dtype=torch.bfloat16, device=device)
-        topk_ids = (
-            torch.arange(TOPK, dtype=torch.int32, device=device)
-            .mul_(NUM_EXPERTS // TOPK)
-            .view(1, TOPK)
-        )
-        topk_weights = torch.full(
-            (1, TOPK), 1.0 / TOPK, dtype=torch.float32, device=device
+        hidden_states, topk_ids, topk_weights = warmup_inputs(
+            HIDDEN, NUM_EXPERTS, TOPK, self._weights.w13.device
         )
         output = torch.empty_like(hidden_states)
         for hint in workspace.warmup_hints():

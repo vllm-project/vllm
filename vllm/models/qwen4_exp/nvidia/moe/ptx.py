@@ -3,12 +3,17 @@
 """Inline-PTX helpers on raw 64-bit global and 32-bit shared addresses.
 
 The communication kernels address the symmetric buffers of all EP ranks
-through raw peer pointers, so they use explicit PTX instead of CuTe tensors.
+through raw peer pointers, so they use explicit PTX instead of CuTe tensors
+where `cute.arch` and `vllm.cute_utils` have no equivalent; `gptr` / `sptr`
+turn a raw address into the pointer `cute.arch` takes.
 """
 
+import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from vllm.cute_utils import EVICT_FIRST
 
 
 def _i32(x, loc, ip):
@@ -35,27 +40,23 @@ def _unpack(res, n, loc, ip):
     ]
 
 
+def gptr(addr, dtype=Int32, align=4):
+    return cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align)
+
+
+def sptr(addr, dtype=Int32, align=4):
+    return cute.make_ptr(dtype, addr, cute.AddressSpace.smem, assumed_align=align)
+
+
 # ----------------------------------------------------------------------------
 # Global memory
 # ----------------------------------------------------------------------------
 
 
 @dsl_user_op
-def ld_v4(addr, *, loc=None, ip=None):
-    res = _asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [_i64(addr, loc, ip)],
-        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        loc,
-        ip,
-    )
-    return _unpack(res, 4, loc, ip)
-
-
-@dsl_user_op
 def ld_v4_pred(addr, pred, *, loc=None, ip=None):
-    """`ld_v4` if `pred` != 0, else zeros without a memory access."""
+    """`ptx_mem.ld_global_v4` if `pred` != 0, else zeros without a memory
+    access."""
     res = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [_i64(addr, loc, ip), _i32(pred, loc, ip)],
@@ -130,18 +131,6 @@ def st_b64(addr, v, *, loc=None, ip=None):
         [_i64(addr, loc, ip), _i64(v, loc, ip)],
         "st.global.b64 [$0], $1;",
         "l,l,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def st_v4(addr, a, b, c, d, *, loc=None, ip=None):
-    _asm(
-        None,
-        [_i64(addr, loc, ip)] + [_i32(x, loc, ip) for x in (a, b, c, d)],
-        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r,~{memory}",
         loc,
         ip,
     )
@@ -270,59 +259,6 @@ def _ld_landed(addr, mask, nw, *, text, loc=None, ip=None):
 
 
 @dsl_user_op
-def atom_add_gpu(addr, v, *, loc=None, ip=None):
-    """Relaxed gpu-scope atomic add, returns the old value."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i64(addr, loc, ip), _i32(v, loc, ip)],
-            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def atom_add_acq_rel_gpu(addr, v, *, loc=None, ip=None):
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i64(addr, loc, ip), _i32(v, loc, ip)],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def red_relaxed_gpu_add(addr, v, *, loc=None, ip=None):
-    _asm(
-        None,
-        [_i64(addr, loc, ip), _i32(v, loc, ip)],
-        "red.relaxed.gpu.global.add.u32 [$0], $1;",
-        "l,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def red_relaxed_sys_add(addr, v, *, loc=None, ip=None):
-    _asm(
-        None,
-        [_i64(addr, loc, ip), _i32(v, loc, ip)],
-        "red.relaxed.sys.global.add.u32 [$0], $1;",
-        "l,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
 def st_relaxed_sys(addr, v, *, loc=None, ip=None):
     _asm(
         None,
@@ -374,26 +310,6 @@ def ld_relaxed_sys(addr, *, loc=None, ip=None):
             ip,
         )
     )
-
-
-@dsl_user_op
-def fence_acq_rel_sys(*, loc=None, ip=None):
-    _asm(None, [], "fence.acq_rel.sys;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def fence_acq_rel_gpu(*, loc=None, ip=None):
-    _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def fence_proxy_async(*, loc=None, ip=None):
-    _asm(None, [], "fence.proxy.async;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def fence_proxy_async_shared(*, loc=None, ip=None):
-    _asm(None, [], "fence.proxy.async.shared::cta;", "~{memory}", loc, ip)
 
 
 # ----------------------------------------------------------------------------
@@ -508,25 +424,6 @@ def bulk_s2g(dst, src_smem, nbytes, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def bulk_commit(*, loc=None, ip=None):
-    _asm(None, [], "cp.async.bulk.commit_group;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def bulk_wait_read(n: int, *, loc=None, ip=None):
-    _asm(None, [], f"cp.async.bulk.wait_group.read {n};", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def bulk_wait(n: int, *, loc=None, ip=None):
-    _asm(None, [], f"cp.async.bulk.wait_group {n};", "~{memory}", loc, ip)
-
-
-# createpolicy encoding of an L2 evict-first access (CUTLASS CacheHintSm90).
-L2_EVICT_FIRST = 0x12F0000000000000
-
-
-@dsl_user_op
 def bulk_g2s(
     dst_smem, src, nbytes, mbar, evict_first: bool = False, *, loc=None, ip=None
 ):
@@ -535,7 +432,7 @@ def bulk_g2s(
     args.append(_i32(mbar, loc, ip))
     hint, cons = "", "r,l,r,r"
     if evict_first:
-        args.append(_i64(Int64(L2_EVICT_FIRST), loc, ip))
+        args.append(_i64(EVICT_FIRST, loc, ip))
         hint, cons = ".L2::cache_hint", cons + ",l"
     _asm(
         None,
@@ -561,84 +458,9 @@ def bulk_prefetch_l2(addr, nbytes, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def mbar_init(addr, count, *, loc=None, ip=None):
-    _asm(
-        None,
-        [_i32(addr, loc, ip), _i32(count, loc, ip)],
-        "mbarrier.init.shared::cta.b64 [$0], $1;",
-        "r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def mbar_fence_init(*, loc=None, ip=None):
-    _asm(None, [], "fence.mbarrier_init.release.cluster;", "~{memory}", loc, ip)
-
-
-@dsl_user_op
-def mbar_expect_tx(addr, nbytes, *, loc=None, ip=None):
-    """Arrive once on `addr` and expect `nbytes` of transactions."""
-    _asm(
-        None,
-        [_i32(addr, loc, ip), _i32(nbytes, loc, ip)],
-        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
-        "r,r,~{memory}",
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def mbar_try_wait(addr, parity, *, loc=None, ip=None):
-    """1 once the phase with `parity` of `addr` has completed."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i32(addr, loc, ip), _i32(parity, loc, ip)],
-            "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [$1], $2; "
-            "selp.b32 $0, 1, 0, p; }",
-            "=r,r,r,~{memory}",
-            loc,
-            ip,
-        )
-    )
-
-
 # ----------------------------------------------------------------------------
 # Conversions
 # ----------------------------------------------------------------------------
-
-
-@dsl_user_op
-def as_f32(x, *, loc=None, ip=None):
-    return Float32(
-        _asm(T.f32(), [_i32(x, loc, ip)], "mov.b32 $0, $1;", "=f,r", loc, ip)
-    )
-
-
-def bf16x2_lo(x):
-    return as_f32(x << 16)
-
-
-def bf16x2_hi(x):
-    return as_f32(x & Int32(-65536))
-
-
-@dsl_user_op
-def pack_bf16x2(lo, hi, *, loc=None, ip=None):
-    return Int32(
-        _asm(
-            T.i32(),
-            [_f32(hi, loc, ip), _f32(lo, loc, ip)],
-            "cvt.rn.bf16x2.f32 $0, $1, $2;",
-            "=r,f,f",
-            loc,
-            ip,
-        )
-    )
 
 
 @dsl_user_op
@@ -653,13 +475,6 @@ def absmax(a, b, *, loc=None, ip=None):
             loc,
             ip,
         )
-    )
-
-
-@dsl_user_op
-def rcp(x, *, loc=None, ip=None):
-    return Float32(
-        _asm(T.f32(), [_f32(x, loc, ip)], "rcp.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
     )
 
 
@@ -689,26 +504,6 @@ def e4m3_to_f32(b, *, loc=None, ip=None):
             " cvt.u16.u32 h, $1; cvt.rn.f16x2.e4m3x2 r, h; mov.b32 {lo, hi}, r;"
             " cvt.f32.f16 $0, lo; }",
             "=f,r",
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def f32x8_to_e2m1x8(v0, v1, v2, v3, v4, v5, v6, v7, *, loc=None, ip=None):
-    """Pack 8 floats into 8 E2M1 nibbles; element 0 in the lowest nibble."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [_f32(v, loc, ip) for v in (v0, v1, v2, v3, v4, v5, v6, v7)],
-            "{ .reg .b8 b0; .reg .b8 b1; .reg .b8 b2; .reg .b8 b3;"
-            " cvt.rn.satfinite.e2m1x2.f32 b0, $2, $1;"
-            " cvt.rn.satfinite.e2m1x2.f32 b1, $4, $3;"
-            " cvt.rn.satfinite.e2m1x2.f32 b2, $6, $5;"
-            " cvt.rn.satfinite.e2m1x2.f32 b3, $8, $7;"
-            " mov.b32 $0, {b0, b1, b2, b3}; }",
-            "=r,f,f,f,f,f,f,f,f",
             loc,
             ip,
         )

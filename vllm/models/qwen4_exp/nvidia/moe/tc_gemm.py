@@ -34,6 +34,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils import cvt, recast_val
 from vllm.utils.math_utils import round_up
 
 from . import ptx, umma
@@ -104,8 +105,6 @@ _M_CBASE = 5
 _M_STAGED = 6
 
 _EPI_BAR = 2
-_SMEM = cute.AddressSpace.smem
-_GMEM = cute.AddressSpace.gmem
 
 
 def max_vexperts(geo: EpGeometry, max_recv: int, nb: int, own_hint: int = 0) -> int:
@@ -166,7 +165,7 @@ class _Layout:
         self.gsz = max(64 * nb * 4, nb * ROWS * 2)
         self.own_hint = own_hint
         self.acc_col = 0
-        # scales of ring slot ``i`` at ``sfa_col + i * SF_COLS`` (SFA, then
+        # scales of ring slot `i` at `sfa_col + i * SF_COLS` (SFA, then
         # SFB): a slot's copies must not wait for the previous stage's UMMAs
         self.sfa_col = NACC * nb
         cap = umma.smem_capacity()
@@ -213,8 +212,8 @@ def _stage_ptx(nb: int, sfb_off: int, sfb_pitch: int) -> str:
     address, accumulator, SFA and SFB TMEM addresses, first-UMMA accumulate
     flag, instruction descriptor, slot-free mbarrier, accumulator-full
     mbarrier (committed if nonzero). Descriptors are offsets from one base:
-    smem addresses stay below 2^18. CuTe's `cute.gemm` / `cute.copy` elect
-    a thread per instruction, which costs 3-11% here."""
+    smem addresses stay below 2^18. CuTe's `cute.gemm` / `cute.copy` would
+    elect a thread per instruction."""
     cpb = umma.desc_bits(0, 128, umma.SW_NONE)
     ab = umma.desc_bits(16, 512, umma.SW_64B)
     bb = umma.desc_bits(16 * nb, 128, umma.SW_NONE)
@@ -285,30 +284,22 @@ def _fence_after(*, loc=None, ip=None):
     nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.AFTER_THREAD_SYNC, loc=loc, ip=ip)
 
 
-def _sptr(addr, dtype=Int32, align=4):
-    return cute.make_ptr(dtype, addr, _SMEM, assumed_align=align)
-
-
-def _gptr(addr, dtype=Int32, align=4):
-    return cute.make_ptr(dtype, addr, _GMEM, assumed_align=align)
-
-
 def _smem(addr, n, dtype=Int32, align=4):
     """The `n` values at smem byte address `addr`."""
-    return cute.make_tensor(_sptr(addr, dtype, align), cute.make_layout(n))
+    return cute.make_tensor(ptx.sptr(addr, dtype, align), cute.make_layout(n))
 
 
 def _gmem(addr, shape, dtype=Int32, align=4):
-    return cute.make_tensor(_gptr(addr, dtype, align), cute.make_layout(shape))
+    return cute.make_tensor(ptx.gptr(addr, dtype, align), cute.make_layout(shape))
 
 
 def _ldg(addr, dtype=Int32, **kw):
-    return cute.arch.load(_gptr(addr, dtype), dtype, **kw)
+    return cute.arch.load(ptx.gptr(addr, dtype), dtype, **kw)
 
 
 def _atom_inc(addr):
     """Relaxed gpu-scope fetch-and-increment of the global word at `addr`."""
-    return cute.arch.atomic_add(_gptr(addr), Int32(1), sem="relaxed", scope="gpu")
+    return cute.arch.atomic_add(ptx.gptr(addr), Int32(1), sem="relaxed", scope="gpu")
 
 
 def _landed(addr, n=1, stride=4, vec=1, mask=None):
@@ -421,7 +412,7 @@ class TcGemm:
 
     @cute.jit
     def _bar(self, base, i):
-        return _sptr(base + self.L.bar + i * 8, Int64, 8)
+        return ptx.sptr(base + self.L.bar + i * 8, Int64, 8)
 
     @cute.jit
     def _info(self, base, v):
@@ -568,7 +559,7 @@ class TcGemm:
         tidx, _, _ = cute.arch.thread_idx()
         if tidx < self.geo.num_ranks:
             target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
-            cnt = _gptr(local + self.sl.disp_cnt + tidx * 4)
+            cnt = ptx.gptr(local + self.sl.disp_cnt + tidx * 4)
             while cute.arch.load(cnt, Int32, sem="relaxed", scope="sys") - target < 0:
                 pass
             cute.arch.load(cnt, Int32, sem="acquire", scope="sys")
@@ -1000,12 +991,12 @@ class TcGemm:
         d, sf = b
         if c < cnt:
             dst = cute.make_tensor(
-                _sptr(st + B_OFF + c * 16, align=16),
+                ptx.sptr(st + B_OFF + c * 16, align=16),
                 cute.make_layout((4, SLICE // 16), stride=(1, 4 * self.nb)),
             )
             cute.autovec_copy(d, dst)
             sfd = cute.make_tensor(
-                _sptr(st + self.L.sfb_off + c * 16),
+                ptx.sptr(st + self.L.sfb_off + c * 16),
                 cute.make_layout(SLICE_SF // 4, stride=self.L.sfb_pitch // 4),
             )
             cute.autovec_copy(sf, sfd)
@@ -1018,7 +1009,7 @@ class TcGemm:
         ns = self.L.nstages
         v = g // FC2_JOBS
         _, start, cnt = self._info(base, v)
-        fl = _gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
+        fl = ptx.gptr(wfl + (v * JOB_FLAGS + lane % JOB_FLAGS) * 4)
         ok = Int32(0)
         while ok == Int32(0):
             got = cute.arch.load(fl, Int32, sem="acquire", scope="gpu")
@@ -1038,12 +1029,12 @@ class TcGemm:
             # the call's last FC2 job to read its intermediates advances the
             # tag and the job numbers (every CTA claims once past the last job)
             if _atom_inc(flags + _F_USED * 4) + 1 == nu * FC2_JOBS:
-                cute.arch.store(_gptr(flags + _F_USED * 4), Int32(0))
+                cute.arch.store(ptx.gptr(flags + _F_USED * 4), Int32(0))
                 cute.arch.store(
-                    _gptr(flags + _F_BASE * 4),
+                    ptx.gptr(flags + _F_BASE * 4),
                     self._misc(base)[_M_CBASE] + nu * (FC1_JOBS + FC2_JOBS) + self.G,
                 )
-                cute.arch.store(_gptr(flags), tag)
+                cute.arch.store(ptx.gptr(flags), tag)
 
     @cute.jit
     def _epilogue(self, local, land, lws, gs2_ptr, acc, rq, rs, wfl, base, nu):
@@ -1093,7 +1084,7 @@ class TcGemm:
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
                 if tidx == 0:
                     cute.arch.store(
-                        _gptr(wfl + (v * JOB_FLAGS + jb) * 4),
+                        ptx.gptr(wfl + (v * JOB_FLAGS + jb) * 4),
                         tag,
                         sem="release",
                         scope="gpu",
@@ -1106,7 +1097,9 @@ class TcGemm:
                 al = alpha[self.geo.local_experts + e]
                 n, p = self._pair(lws, base, start + cutlass.min(lane, cnt - 1))
                 if cutlass.const_expr(self.lamport):
-                    twl = ptx.as_f32(_landed(land + self.sl.lw + Int64(p) * 4)[0])
+                    twl = recast_val(
+                        _landed(land + self.sl.lw + Int64(p) * 4)[0], Float32
+                    )
                 else:
                     twl = _ldg(local + self.sl.w + Int64(p) * 4, Float32)
                 cute.arch.barrier(barrier_id=_EPI_BAR, number_of_threads=128)
@@ -1167,7 +1160,7 @@ class TcGemm:
         other = _smem(gbuf, self.L.gsz // 4, Float32)
         hv = []
         for i in cutlass.range_constexpr(4):
-            own = ptx.as_f32(v[i]) * a1
+            own = recast_val(v[i], Float32) * a1
             oth = other[(4 * g + i) * 64 + f] * a1
             up = own
             gate = oth
@@ -1209,7 +1202,7 @@ class TcGemm:
                     ),
                 )
                 cute.arch.store(
-                    _gptr(rs + Int64(pos) * IS_ROW + jb * 4 + f // 16, Uint8, 1),
+                    ptx.gptr(rs + Int64(pos) * IS_ROW + jb * 4 + f // 16, Uint8, 1),
                     Uint8(sfb),
                 )
 
@@ -1229,11 +1222,13 @@ class TcGemm:
             vals = []
             for i in cutlass.range_constexpr(8):
                 wc = cute.arch.shuffle_sync(twl, 8 * g + i)
-                vals.append(ptx.as_f32(v[i]) * (a2 * wc))
+                vals.append(recast_val(v[i], Float32) * (a2 * wc))
             vns = [cute.arch.shuffle_sync_down(x, 1) for x in vals]
             if lane % 2 == 0:
                 for i in cutlass.range_constexpr(8):
-                    bw[(8 * g + i) * 16 + lane // 2] = ptx.pack_bf16x2(vals[i], vns[i])
+                    bw[(8 * g + i) * 16 + lane // 2] = Int32(
+                        cvt.fp32x2_to_bf16x2(vals[i], vns[i])
+                    )
             g += 1
         cute.arch.sync_warp()
         self._acc_free(base, ka)
@@ -1243,9 +1238,9 @@ class TcGemm:
             it = lane + 32 * r
             nc = cute.arch.shuffle_sync(n, it // 4)
             if it < 4 * cnt:
-                x = cute.arch.load(_sptr(buf + it * 16, align=16), v4)
+                x = cute.arch.load(ptx.sptr(buf + it * 16, align=16), v4)
                 cute.arch.red(
-                    _gptr(
+                    ptx.gptr(
                         acc
                         + (Int64(nc) * HIDDEN + jo * ROWS + warp * 32 + (it % 4) * 8)
                         * 2,

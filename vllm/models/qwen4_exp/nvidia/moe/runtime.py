@@ -9,12 +9,9 @@ buffer and compiled kernel and is shared by all MoE layers; each layer only
 brings its weights. Launches never synchronize with the host and are
 CUDA-graph capturable.
 
-Which kernels a call runs is decided in `variants.py`. Tests and benchmarks
-tune a workspace through its `overrides` at creation or its `tuning`, never
-through the environment.
+Which kernels a call runs is decided in `variants.py`.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -47,17 +44,7 @@ from .layout import (
 from .tc_gemm import FLAG_WORDS as TC_FLAG_WORDS
 from .tc_gemm import TcGemm, job_flag_words, tensor_maps
 from .tc_gemm import max_tokens as tc_limit
-from .variants import (
-    TC_OWN_HINTS,
-    Tuning,
-    Variants,
-    check_landing_rows,
-    default_tuning,
-    select_variants,
-)
-
-# Above TcGemm the N-tile 256 wins on every EP: FC1 reads A half as often.
-_TILE_N = 256
+from .variants import TC_OWN_HINTS, Variants, default_tuning, select_variants
 
 # Streaming dispatch: DispatchSort only exchanges the routing and sends the
 # rows of the first _STREAM_EARLY local experts; FC1's first _PUSH_CTAS CTAs
@@ -105,20 +92,11 @@ class Qwen4MegaMoEWorkspace:
     """Symmetric buffer, scratch and compiled kernels of one EP group; the
     group's size is the EP size the kernels are compiled for.
 
-    `overrides` replace switch points of `SWITCH_POINTS` by name. Every call
-    picks its kernel variants (compiled on first use) from `tuning`, which
-    tests and benchmarks may replace between calls; an assigned `Tuning` is
-    checked against what the workspace was sized for (TcGemm's tables for
-    TC_MAX at creation, the Lamport landing rows).
+    Every call picks its kernel variants (compiled on first use) from
+    `tuning`, the switch points of the EP size.
     """
 
-    def __init__(
-        self,
-        group: dist.ProcessGroup,
-        cap: int,
-        device: torch.device,
-        overrides: Mapping[str, int] | None = None,
-    ):
+    def __init__(self, group: dist.ProcessGroup, cap: int, device: torch.device):
         self.geo = geo = EpGeometry(group.size())
         self.group = group
         self.rank = group.rank()
@@ -175,11 +153,10 @@ class Qwen4MegaMoEWorkspace:
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
 
-        self.overrides = dict(overrides or {})
         # Up to LAMPORT_ROWS (at most cap) tokens the flat combine stores the
         # rows into the home ranks' armed landing rows without completion
         # signals.
-        tuning = default_tuning(geo.num_ranks, self.overrides, sl.lrows)
+        tuning = default_tuning(geo.num_ranks, sl.lrows)
         if tuning.tc_max > tc_limit(geo):
             raise ValueError(
                 f"qwen4_mega_moe: TC_MAX={tuning.tc_max} is above "
@@ -189,6 +166,7 @@ class Qwen4MegaMoEWorkspace:
             )
         self._tc_tokens = min(self.cap, tuning.tc_max)
         self.tuning = tuning
+        self._variants: dict[int, Variants] = {}
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
             job_flag_words(geo, geo.num_ranks * self._tc_tokens, TC_OWN_HINTS[-1]),
@@ -209,36 +187,11 @@ class Qwen4MegaMoEWorkspace:
         self._tc_fns: dict = {}
         self._tc_tmaps: dict = {}
 
-    def destroy(self) -> None:
-        self.handle = None
-        self.buf = None
-
-    @property
-    def tuning(self) -> Tuning:
-        return self._tuning
-
-    @tuning.setter
-    def tuning(self, tuning: Tuning) -> None:
-        if min(tuning.tc_max, self.cap) > self._tc_tokens:
-            raise ValueError(
-                f"qwen4_mega_moe: TcGemm's tables hold {self._tc_tokens} tokens "
-                f"per rank (TC_MAX at workspace creation), got tc_max "
-                f"{tuning.tc_max}"
-            )
-        if tuning.lamport_max > self.sl.lrows:
-            raise ValueError(
-                f"qwen4_mega_moe: the Lamport combine has {self.sl.lrows} landing "
-                f"rows per source, got lamport_max {tuning.lamport_max}"
-            )
-        check_landing_rows(tuning, self.geo.num_ranks)
-        self._tuning = tuning
-        self._variants: dict[int, Variants] = {}
-
     def variants(self, hint: int) -> Variants:
         """`select_variants` of the workspace's tuning, cached per hint."""
         v = self._variants.get(hint)
         if v is None:
-            v = self._variants[hint] = select_variants(self._tuning, hint)
+            v = self._variants[hint] = select_variants(self.tuning, hint)
         return v
 
     def warmup_hints(self) -> list[int]:
@@ -253,7 +206,7 @@ class Qwen4MegaMoEWorkspace:
         """CTAs of DispatchSort or Combine: one per SM unless `small`."""
         if not small:
             return self._num_sms
-        return self._tuning.few_ctas if few else self._tuning.small_ctas
+        return self.tuning.few_ctas if few else self.tuning.small_ctas
 
     def _dispatch_kernel(self, num_ctas: int, **variant):
         key = (num_ctas, *sorted(variant.items()))
@@ -315,8 +268,6 @@ class Qwen4MegaMoEWorkspace:
             out_scale=self.inter_sf,
             global_scale=w.a2_gscale,
             topk=SLOTS,
-            mma_tiler_mn=(TILE_M, _TILE_N),
-            cluster_shape_mn=(2, 1) if pair else (1, 1),
             stream_group=_STREAM_GROUP if stream else 0,
             stream_sources=self.geo.num_ranks,
             stream_wait=wait,
@@ -344,8 +295,6 @@ class Qwen4MegaMoEWorkspace:
             permuted_idx_to_expanded_idx=self.perm,
             token_final_scales=self.recv_w,
             out=self.acc,
-            mma_tiler_mn=(TILE_M, _TILE_N),
-            cluster_shape_mn=(1, 2),
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
                 if direct
@@ -353,22 +302,6 @@ class Qwen4MegaMoEWorkspace:
             ),
             evict_first_b=evict_first,
         )
-
-    @property
-    def num_layers(self) -> int:
-        """Layers bound to the workspace."""
-        return len(self._tc_tmaps)
-
-    def compiled_kernels(self) -> dict[str, frozenset]:
-        """Keys of the kernels compiled so far: the workspace's DispatchSort,
-        Combine and TcGemm variants and the process's FC1 and FC2 GEMMs."""
-        return {
-            "DispatchSort": frozenset(self._dispatch_fns),
-            "Combine": frozenset(self._combine_fns),
-            "TcGemm": frozenset(self._tc_fns),
-            "FC1": frozenset(gemm_api._fc1_cache),
-            "FC2": frozenset(gemm_api._fc2_cache),
-        }
 
     def bind(self, w: Qwen4MegaMoEWeights) -> None:
         """Register a layer's weights before it runs: builds their TMA
@@ -464,8 +397,8 @@ class Qwen4MegaMoEWorkspace:
             dyn=v.dyn,
             direct_write_home_rank=v.direct,
             chunked=v.chunked,
-            num_chunks=self._tuning.num_chunks,
-            reduce_warps=self._tuning.reduce_warps,
+            num_chunks=self.tuning.num_chunks,
+            reduce_warps=self.tuning.reduce_warps,
             reduce_split=v.reduce_split,
             lamport=v.lamport,
             lamport_rows=v.lamport_rows,
@@ -486,9 +419,6 @@ class Qwen4MegaMoEWorkspace:
         else:
             self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
             self._fc2(w, v.direct, v.evict_first)
-        return self._combine_into(comb, output, topk_ids, m)
-
-    def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
         comb(
             Int64(output.data_ptr()),
             Int64(topk_ids.data_ptr()),
@@ -506,34 +436,17 @@ _WORKSPACES: dict[tuple[str, int], Qwen4MegaMoEWorkspace] = {}
 
 
 def get_workspace(
-    group: dist.ProcessGroup,
-    cap: int,
-    device: torch.device,
-    overrides: Mapping[str, int] | None = None,
+    group: dist.ProcessGroup, cap: int, device: torch.device
 ) -> Qwen4MegaMoEWorkspace:
-    """The EP group's shared workspace for at least `cap` tokens per rank.
-
-    A workspace that no layer is bound to yet is replaced when it is too
-    small (keeping its overrides) or when `overrides` differ from its own;
-    tests and benchmarks create it with their overrides before the layers ask
-    for it. Bound layers keep their workspace, so then this raises instead.
-    """
+    """The EP group's shared workspace for at least `cap` tokens per rank,
+    created by the first layer; the layers bound to it keep it."""
     key = (str(group.group_name), device.index or 0)
     ws = _WORKSPACES.get(key)
-    if ws is not None and overrides is None:
-        overrides = ws.overrides
-    overrides = dict(overrides or {})
-    if ws is not None and (ws.cap < cap or ws.overrides != overrides):
-        if ws.num_layers:
-            raise RuntimeError(
-                f"qwen4_mega_moe: {ws.num_layers} layers are bound to the EP "
-                f"group's workspace (capacity {ws.cap}, overrides "
-                f"{ws.overrides}); it cannot be replaced for capacity {cap}, "
-                f"overrides {overrides}"
-            )
-        ws.destroy()
-        ws = None
     if ws is None:
-        ws = Qwen4MegaMoEWorkspace(group, cap, device, overrides)
-        _WORKSPACES[key] = ws
+        ws = _WORKSPACES[key] = Qwen4MegaMoEWorkspace(group, cap, device)
+    elif ws.cap < cap:
+        raise RuntimeError(
+            f"qwen4_mega_moe: the EP group's workspace holds {ws.cap} tokens "
+            f"per rank, fewer than the {cap} asked for"
+        )
     return ws

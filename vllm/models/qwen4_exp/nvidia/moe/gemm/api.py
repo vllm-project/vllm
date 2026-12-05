@@ -5,10 +5,11 @@
 `fc1` / `fc2` replace FlashInfer's
 `blockscaled_contiguous_gather_grouped_gemm_act_fusion` and
 `blockscaled_contiguous_grouped_gemm_finalize_fusion` on the path used by
-qwen4_mega_moe: NVFP4 A/B with E4M3 block scales (vector 16), SwiGLU and NVFP4
-output for FC1, fused router-scale + bf16 scatter-reduce for FC2. Outputs are
-caller-allocated. Kernels compile on first use of a variant and launch on the
-current torch stream with PDL, so calls are CUDA-graph capturable after warmup.
+qwen4_mega_moe: NVFP4 A/B with E4M3 block scales (vector 16), 128 x 256 MMA
+tiles, SwiGLU and NVFP4 output for FC1, fused router-scale + bf16
+scatter-reduce for FC2. Outputs are caller-allocated. Kernels compile on first
+use of a variant and launch on the current torch stream with PDL, so calls are
+CUDA-graph capturable after warmup.
 """
 
 import functools
@@ -18,23 +19,25 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from cutlass.cute.runtime import make_ptr
 
 from vllm.logger import init_logger
 
 from .fc1_kernel import BlockScaledContiguousGatherGroupedGemmKernel
 from .fc2_kernel import Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel
-from .utils import make_ptr
 
 logger = init_logger(__name__)
 
 SF_VEC_SIZE = 16
+_MMA_TILER_MN = (128, 256)
+_FC2_CLUSTER_MN = (1, 2)
 _AB_DTYPE = cutlass.Float4E2M1FN
 _SF_DTYPE = cutlass.Float8E4M3FN
 _GMEM = cute.AddressSpace.gmem
 
-# Values are (compiled kernel, set of validated (m, n, k, l) problem shapes).
-_fc1_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
-_fc2_cache: dict[tuple, tuple[Any, set[tuple[int, ...]]]] = {}
+# Compiled kernel per variant.
+_fc1_cache: dict[tuple, Any] = {}
+_fc2_cache: dict[tuple, Any] = {}
 
 
 @functools.cache
@@ -87,8 +90,6 @@ def fc1(
     global_scale: torch.Tensor,
     *,
     topk: int,
-    mma_tiler_mn: tuple[int, int],
-    cluster_shape_mn: tuple[int, int],
     stream_group: int = 0,
     stream_sources: int = 0,
     stream_wait: tuple[int, int, int] = (0, 0, 0),
@@ -99,7 +100,7 @@ def fc1(
     sfa_warp: bool = False,
     mcast_tiles: int = 0,
     prefetch_tables: tuple[int, int] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> None:
     """FC1: gather A rows, grouped NVFP4 GEMM, SwiGLU, NVFP4 output quant.
 
     Row `r` of the permuted output reads A row `token_id_mapping[r] // topk`.
@@ -123,8 +124,6 @@ def fc1(
             block scales (MMA layout).
         global_scale: (1,) float32 output quantization global scale.
         topk: Experts per token in `token_id_mapping`.
-        mma_tiler_mn: MMA tile (M, N).
-        cluster_shape_mn: Cluster shape (M, N).
         stream_group: A rows arrive while FC1 runs: a tile of expert `e`
             waits for groups `<= e // stream_group` (0 = rows are ready).
         stream_sources: Ranks that send A rows with `stream_group` (the EP
@@ -140,22 +139,15 @@ def fc1(
         prefetch_first_tiles: L2-prefetch the B rows and scales of each CTA's
             first this many persistent tiles before the grid dependency wait,
             taking M-tile `m` as expert `m` (the tile lists are not read).
-        sfa_warp: One warp loads the A scales (16 B per row and K-tile)
-            instead of 4 B LDGSTS per row and scale atom; K must be a multiple
-            of 256.
-        mcast_tiles: 2 (0: off): 128-row tiles on
-            `cluster_shape_mn=(mcast_tiles, 1)` clusters that take
-            consecutive tiles; CTAs whose tiles belong to one expert share
-            each B stage by TMA multicast. The tiles past the last one of a
-            cluster write rows that no one reads (`permuted_m` a multiple
-            of `128 * mcast_tiles`).
+        sfa_warp: One warp loads the A scales; K must be a multiple of 256.
+        mcast_tiles: 2 (0: off): `(mcast_tiles, 1)` clusters take consecutive
+            tiles; CTAs whose tiles belong to one expert share each B stage by
+            TMA multicast. The tiles past the last one of a cluster write rows
+            that no one reads (`permuted_m` a multiple of `128 * mcast_tiles`).
         prefetch_tables: `(flag, epoch)` addresses: `prefetch_first_tiles`
             first waits until the int32 flag reaches the epoch word + 1 (the
             preceding kernel stores it once the tile lists are complete) and
             then prefetches the listed experts' tiles.
-
-    Returns:
-        `(out, out_scale)`.
 
     """
     orig_m = a.shape[0]
@@ -164,51 +156,27 @@ def fc1(
     permuted_m = token_id_mapping.shape[0]
     if b_k * 2 != k:
         raise ValueError(f"A and B logical K dimensions must match: {k} vs {b_k * 2}")
-    if n % 128 != 0:
-        raise ValueError(f"FC1 output dim n={n} must be a multiple of 128")
-    if permuted_m % 128 != 0:
-        raise ValueError(f"permuted_m={permuted_m} must be a multiple of 128")
-    inter_size = n // 2
-    sf_cols = -(-inter_size // (SF_VEC_SIZE * 4))
-    out_scale_shape = (32, 4, permuted_m // 128, 4, sf_cols, 1)
-    if tuple(out.shape) != (permuted_m, inter_size // 2):
+    # The SFC store has no column predicate: no partial N tile.
+    if n % _MMA_TILER_MN[1] or k % 32:
         raise ValueError(
-            f"out shape {tuple(out.shape)} != {(permuted_m, inter_size // 2)}"
+            f"FC1 needs n % {_MMA_TILER_MN[1]} == 0 and k % 32 == 0, got n={n}, k={k}"
         )
-    if tuple(out_scale.shape) != out_scale_shape:
+    if permuted_m % (128 * max(mcast_tiles, 1)):
         raise ValueError(
-            f"out_scale shape {tuple(out_scale.shape)} != {out_scale_shape}"
-        )
-
-    mma_tiler_mn = (mma_tiler_mn[0], mma_tiler_mn[1])
-    cluster_shape_mn = (cluster_shape_mn[0], cluster_shape_mn[1])
-    mac = _max_active_clusters(cluster_shape_mn, a.device)
-    key = (
-        mma_tiler_mn,
-        cluster_shape_mn,
-        topk,
-        mac,
-        stream_group,
-        stream_sources,
-        None if pusher is None else pusher.key(),
-        evict_first_b,
-        prefetch_first_tiles,
-        sfa_warp,
-        mcast_tiles,
-        prefetch_tables is not None,
-    )
-    if mcast_tiles and (
-        permuted_m % (128 * mcast_tiles)
-        or tuple(cluster_shape_mn) != (mcast_tiles, 1)
-        or mma_tiler_mn[0] != 128
-    ):
-        raise ValueError(
-            f"mcast_tiles={mcast_tiles} needs 128-row tiles, cluster "
-            f"({mcast_tiles}, 1) and permuted_m % {128 * mcast_tiles} == 0"
+            f"permuted_m={permuted_m} must be a multiple of {128 * max(mcast_tiles, 1)}"
         )
     if sfa_warp and k % 256:
         raise ValueError(f"sfa_warp needs K divisible by 256, got {k}")
+    inter_size = n // 2
+    sf_cols = -(-inter_size // (SF_VEC_SIZE * 4))
+    out_scale_shape = (32, 4, permuted_m // 128, 4, sf_cols, 1)
+    if out.shape != (permuted_m, inter_size // 2):
+        raise ValueError(f"out shape {out.shape} != {(permuted_m, inter_size // 2)}")
+    if out_scale.shape != out_scale_shape:
+        raise ValueError(f"out_scale shape {out_scale.shape} != {out_scale_shape}")
 
+    cluster_shape_mn = (mcast_tiles, 1) if mcast_tiles else (1, 1)
+    mac = _max_active_clusters(cluster_shape_mn, a.device)
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
         make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
@@ -239,45 +207,45 @@ def fc1(
     )
     stream = _stream()
 
-    shape = (permuted_m, n, k, num_experts)
-    entry = _fc1_cache.get(key)
-    if entry is None or shape not in entry[1]:
-        if not BlockScaledContiguousGatherGroupedGemmKernel.can_implement(
-            mma_tiler_mn, cluster_shape_mn, *shape, mcast_tiles=mcast_tiles
-        ):
-            raise ValueError(
-                f"Unsupported FC1 config: mma_tiler_mn={mma_tiler_mn}, "
-                f"cluster_shape_mn={cluster_shape_mn}, (m, n, k, l)={shape}"
-            )
-        if entry is None:
-            _check_sm100(a.device)
-            gemm = BlockScaledContiguousGatherGroupedGemmKernel(
-                sf_vec_size=SF_VEC_SIZE,
-                mma_tiler_mn=mma_tiler_mn,
-                cluster_shape_mn=cluster_shape_mn,
-                topk=topk,
-                stream_group=stream_group,
-                stream_sources=stream_sources,
-                pusher=pusher,
-                evict_first_b=evict_first_b,
-                prefetch_first_tiles=prefetch_first_tiles,
-                sfa_warp_k=k if sfa_warp else 0,
-                mcast_tiles=mcast_tiles,
-                prefetch_tables=prefetch_tables is not None,
-            )
-            compiled = cute.compile(
-                gemm.wrapper,
-                *ptrs,
-                *dims,
-                tile_size=mma_tiler_mn[0],
-                scaling_vector_size=SF_VEC_SIZE,
-                max_active_clusters=mac,
-                stream=stream,
-            )
-            entry = _fc1_cache[key] = (compiled, set())
-        entry[1].add(shape)
-    entry[0](*ptrs, *dims, stream=stream)
-    return out, out_scale
+    key = (
+        topk,
+        mac,
+        stream_group,
+        stream_sources,
+        None if pusher is None else pusher.key(),
+        evict_first_b,
+        prefetch_first_tiles,
+        sfa_warp,
+        mcast_tiles,
+        prefetch_tables is not None,
+    )
+    compiled = _fc1_cache.get(key)
+    if compiled is None:
+        _check_sm100(a.device)
+        gemm = BlockScaledContiguousGatherGroupedGemmKernel(
+            sf_vec_size=SF_VEC_SIZE,
+            mma_tiler_mn=_MMA_TILER_MN,
+            cluster_shape_mn=cluster_shape_mn,
+            topk=topk,
+            stream_group=stream_group,
+            stream_sources=stream_sources,
+            pusher=pusher,
+            evict_first_b=evict_first_b,
+            prefetch_first_tiles=prefetch_first_tiles,
+            sfa_warp_k=k if sfa_warp else 0,
+            mcast_tiles=mcast_tiles,
+            prefetch_tables=prefetch_tables is not None,
+        )
+        compiled = _fc1_cache[key] = cute.compile(
+            gemm.wrapper,
+            *ptrs,
+            *dims,
+            tile_size=_MMA_TILER_MN[0],
+            scaling_vector_size=SF_VEC_SIZE,
+            max_active_clusters=mac,
+            stream=stream,
+        )
+    compiled(*ptrs, *dims, stream=stream)
 
 
 def fc2(
@@ -293,11 +261,9 @@ def fc2(
     token_final_scales: torch.Tensor,
     out: torch.Tensor,
     *,
-    mma_tiler_mn: tuple[int, int],
-    cluster_shape_mn: tuple[int, int],
     direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
     evict_first_b: bool = False,
-) -> torch.Tensor:
+) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
     Each valid permuted row `r` with `e = permuted_idx_to_expanded_idx[r]`
@@ -305,9 +271,9 @@ def fc2(
     into `out[e // topk]` with bulk bf16 reduce-add (order is not fixed).
     Same semantics as FlashInfer's
     `blockscaled_contiguous_grouped_gemm_finalize_fusion` with NVFP4 A/B.
-    K-tiles of 128 (two MMAs each); each CTA L2-prefetches the B rows and
-    scales of its first tile before its grid dependency wait, so the tile
-    lists must be complete when FC2 launches.
+    K-tiles of 128 (two MMAs each) on `(1, 2)` clusters; each CTA
+    L2-prefetches the B rows and scales of its first tile before its grid
+    dependency wait, so the tile lists must be complete when FC2 launches.
 
     Args:
         a: (permuted_m, k // 2) packed NVFP4 activations (FC1 output).
@@ -322,17 +288,12 @@ def fc2(
         token_final_scales: (num_tokens, topk) float32 router weights.
         out: (num_tokens, n) bf16, accumulated into (must hold the running
             sum, e.g. zeros).
-        mma_tiler_mn: MMA tile (M, N).
-        cluster_shape_mn: Cluster shape (M, N).
         direct_write_home_rank: `(rlocal, dst_bases, rows_per_src)`: token
             rows `r` with int32 `rlocal[r] == 1` (a single contribution,
             so no reduction) are bulk-copied to `dst_bases[r // rows_per_src]
             + (r % rows_per_src) * n * 2` (e.g. a peer's combine slot)
             instead of being reduced into `out`; 8 bases.
         evict_first_b: Load B and its scales with an L2 evict-first hint.
-
-    Returns:
-        `out`.
 
     """
     permuted_m = a.shape[0]
@@ -341,24 +302,17 @@ def fc2(
     num_tokens, topk = token_final_scales.shape
     if b_k * 2 != k:
         raise ValueError(f"A and B logical K dimensions must match: {k} vs {b_k * 2}")
+    # Whole 128 x 4 B-scale atoms over N and K.
+    if n % 128 or k % 128:
+        raise ValueError(f"FC2 needs n and k divisible by 128, got n={n}, k={k}")
     if token_final_scales.dtype != torch.float32:
         raise TypeError("token_final_scales must be float32")
-    if tuple(out.shape) != (num_tokens, n):
-        raise ValueError(f"out shape {tuple(out.shape)} != {(num_tokens, n)}")
+    if out.shape != (num_tokens, n):
+        raise ValueError(f"out shape {out.shape} != {(num_tokens, n)}")
     if out.dtype != torch.bfloat16 or not out.is_contiguous():
         raise ValueError("out must be a contiguous bfloat16 tensor")
 
-    mma_tiler_mn = (mma_tiler_mn[0], mma_tiler_mn[1])
-    cluster_shape_mn = (cluster_shape_mn[0], cluster_shape_mn[1])
-    mac = _max_active_clusters(cluster_shape_mn, a.device)
-    key = (
-        mma_tiler_mn,
-        cluster_shape_mn,
-        topk,
-        mac,
-        direct_write_home_rank is not None,
-        evict_first_b,
-    )
+    mac = _max_active_clusters(_FC2_CLUSTER_MN, a.device)
     rlocal, bases, rows_per_src = direct_write_home_rank or (0, (0,) * 8, 1)
     direct_args = (
         cutlass.Int64(rlocal),
@@ -367,7 +321,6 @@ def fc2(
         cutlass.Int64(b.data_ptr()),
         cutlass.Int64(b_scale.data_ptr()),
     )
-
     ptrs = (
         make_ptr(_AB_DTYPE, a.data_ptr(), _GMEM, assumed_align=32),
         make_ptr(_AB_DTYPE, b.data_ptr(), _GMEM, assumed_align=32),
@@ -386,35 +339,24 @@ def fc2(
     dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
     stream = _stream()
 
-    shape = (permuted_m, n, k, num_experts)
-    entry = _fc2_cache.get(key)
-    if entry is None or shape not in entry[1]:
-        if not Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel.can_implement(
-            mma_tiler_mn, cluster_shape_mn, *shape
-        ):
-            raise ValueError(
-                f"Unsupported FC2 config: mma_tiler_mn={mma_tiler_mn}, "
-                f"cluster_shape_mn={cluster_shape_mn}, (m, n, k, l)={shape}"
-            )
-        if entry is None:
-            _check_sm100(a.device)
-            gemm = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel(
-                sf_vec_size=SF_VEC_SIZE,
-                mma_tiler_mn=mma_tiler_mn,
-                cluster_shape_mn=cluster_shape_mn,
-                direct_write_home_rank=direct_write_home_rank is not None,
-                evict_first_b=evict_first_b,
-            )
-            compiled = cute.compile(
-                gemm.wrapper,
-                *ptrs,
-                *dims,
-                tile_size=mma_tiler_mn[0],
-                scaling_vector_size=SF_VEC_SIZE,
-                max_active_clusters=mac,
-                stream=stream,
-            )
-            entry = _fc2_cache[key] = (compiled, set())
-        entry[1].add(shape)
-    entry[0](*ptrs, *dims, stream=stream)
-    return out
+    key = (topk, mac, direct_write_home_rank is not None, evict_first_b)
+    compiled = _fc2_cache.get(key)
+    if compiled is None:
+        _check_sm100(a.device)
+        gemm = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel(
+            sf_vec_size=SF_VEC_SIZE,
+            mma_tiler_mn=_MMA_TILER_MN,
+            cluster_shape_mn=_FC2_CLUSTER_MN,
+            direct_write_home_rank=direct_write_home_rank is not None,
+            evict_first_b=evict_first_b,
+        )
+        compiled = _fc2_cache[key] = cute.compile(
+            gemm.wrapper,
+            *ptrs,
+            *dims,
+            tile_size=_MMA_TILER_MN[0],
+            scaling_vector_size=SF_VEC_SIZE,
+            max_active_clusters=mac,
+            stream=stream,
+        )
+    compiled(*ptrs, *dims, stream=stream)

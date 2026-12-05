@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Persistent warp-specialized grouped NVFP4 GEMM with fused MoE finalize for SM100
+(CuTe DSL).
+
+A (permuted_m x K) holds the rows of each expert in 128-row tiles, B is
+(N x K x num_experts); both are K-major NVFP4 with E4M3 block scales (vector 16)
+in the MMA layout. Each valid permuted row r with e =
+permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
+token_final_scales[e // topK, e % topK] * acc) into token row e // topK of the
+output with a bulk bf16 reduce-add.
+
+Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
+(tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
+and its scales multicast across the cluster's N CTAs), 6 tile scheduler, 7
+per-row finalize metadata loader. Tiles from num_non_exiting_tiles on are not
+scheduled and rows past a tile's mn_limit are not written.
+"""
 
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
@@ -35,7 +51,6 @@
 # Trimmed to the NVFP4 x NVFP4 fused-finalize path: 1-CTA 128x256 MMA tiles,
 # bf16 output.
 
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -45,27 +60,10 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from vllm.cute_utils import EVICT_FIRST
+
 from .. import ptx, umma
-from .utils import blk_reduce_bf16, is_power_of_2, prefetch_b_tile
-
-"""
-Persistent warp-specialized grouped NVFP4 GEMM with fused MoE finalize for SM100
-(CuTe DSL).
-
-A (permuted_m x K) holds the rows of each expert in 128-row tiles, B is
-(N x K x num_experts); both are K-major NVFP4 with E4M3 block scales (vector 16)
-in the MMA layout. Each valid permuted row r with e =
-permuted_idx_to_expanded_idx[r] adds bf16(alpha[expert] *
-token_final_scales[e // topK, e % topK] * acc) into token row e // topK of the
-output with a bulk bf16 reduce-add.
-
-Warps: 0-3 epilogue (TMEM -> registers -> smem -> bulk reduce), 4 MMA
-(tcgen05.mma block-scaled, scale factors copied smem -> TMEM), 5 TMA loads (A
-and its scales multicast across the cluster's N CTAs), 6 tile scheduler, 7
-per-row finalize metadata loader. Tiles from num_non_exiting_tiles on are not
-scheduled and rows past a tile's mn_limit are not written.
-"""
-
+from .utils import blk_reduce_bf16, prefetch_b_tile
 
 # FlashInfer monkey-patches the tile scheduler here for nvidia-cutlass-dsl < 4.4
 # (no cutlass.__version__); the vendored copy requires a newer DSL instead.
@@ -1236,9 +1234,7 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         mcast_mask=a_full_mcast_mask,
                     )
                     b_policy = (
-                        cutlass.Int64(ptx.L2_EVICT_FIRST)
-                        if cutlass.const_expr(self.evict_first_b)
-                        else None
+                        EVICT_FIRST if cutlass.const_expr(self.evict_first_b) else None
                     )
                     cute.copy(
                         tma_atom_b,
@@ -1744,8 +1740,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         valid_copy_size = cutlass.Int32(
                             valid_columns * (self.out_dtype.width // 8)
                         )
-                        # can_implement requires each output row to end on a
-                        # 16-byte boundary, matching the bulk-copy
+                        # `fc2` requires N % 128 == 0, so each output row ends
+                        # on a 16-byte boundary, matching the bulk-copy
                         # instruction's size and address requirements.
                         if direct != 0:
                             src_rank = reduce_token_idx // rows_per_src
@@ -2050,33 +2046,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         )
 
         return tile_sched_params, grid
-
-    @staticmethod
-    def can_implement(
-        mma_tiler_mn: tuple[int, int],
-        cluster_shape_mn: tuple[int, int],
-        m: int,
-        n: int,
-        k: int,
-        l: int,  # noqa: E741
-    ) -> bool:
-        if mma_tiler_mn[0] != 128 or mma_tiler_mn[1] != 256:
-            return False
-        # Due to limited size of scale factors, we can't multicast among more
-        # than 4 CTAs.
-        if (
-            cluster_shape_mn[0] != 1
-            or not is_power_of_2(cluster_shape_mn[1])
-            or cluster_shape_mn[1] > 4
-        ):
-            return False
-        # The wrapper tiles the B scale factors over the N extent in complete
-        # 128x4 layout atoms, so an N that leaves a partial group would silently
-        # under-describe the weight scales. This is separate from the N tail
-        # within a tile, which the epilogue predicates via valid_columns.
-        if n % 128 != 0:
-            return False
-        return k % 128 == 0
 
     @cute.jit
     def wrapper(

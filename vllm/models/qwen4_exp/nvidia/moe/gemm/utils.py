@@ -45,139 +45,16 @@
 # This file is copied and modified from cutlass https://github.com/NVIDIA/cutlass/blob/main/python/CuTeDSL/cutlass/cute/core.py
 
 # Vendored from FlashInfer 0.7.2.post1:
-# flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_reduce_bf16),
-# flashinfer/fused_moe/cute_dsl/common/kernel_utils.py (pointer helpers, fmin,
-# is_power_of_2). Only the symbols used by fc1_kernel/fc2_kernel/api.
+# flashinfer/fused_moe/cute_dsl/blackwell/utils.py (blk_reduce_bf16).
 
 """CuTeDSL kernel utilities for the vendored Blackwell (SM100) MoE GEMM kernels."""
 
-import ctypes
-import functools
-
 import cutlass
-import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass.cute as cute
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, nvvm
-from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 from .. import ptx
-
-
-class _Pointer(Pointer):
-    """Runtime pointer that interoperates with numpy arrays and device memory.
-
-    WAR for CuTeDSL make_ptr implementation.
-    """
-
-    def __init__(
-        self,
-        pointer,
-        dtype,
-        mem_space: _cute_ir.AddressSpace = _cute_ir.AddressSpace.generic,
-        assumed_align=None,
-    ):
-        self._pointer = pointer
-        self._dtype = dtype
-        self._addr_space = mem_space
-
-        if assumed_align is None:
-            self._assumed_align = dtype.width // 8
-        else:
-            self._assumed_align = assumed_align
-
-        self._desc: ctypes.c_void_p | None = None
-        self._c_pointer: int | None = None
-        assert int(self._pointer) % self._assumed_align == 0, (
-            f"pointer must be {self._assumed_align} bytes aligned"
-        )
-
-    def size_in_bytes(self) -> int:
-        return ctypes.sizeof(ctypes.c_void_p(int(self._pointer)))
-
-    def __get_mlir_types__(self):
-        return [self.mlir_type]
-
-    def __c_pointers__(self):
-        if self._c_pointer is None:
-            self._desc = ctypes.c_void_p(int(self._pointer))
-            self._c_pointer = ctypes.addressof(self._desc)
-        return [self._c_pointer]
-
-    def __new_from_mlir_values__(self, values):
-        assert len(values) == 1
-        return values[0]
-
-    @property
-    def mlir_type(self) -> ir.Type:
-        return _cute_ir.PtrType.get(
-            self._dtype.mlir_type, self._addr_space, self._assumed_align
-        )
-
-    @property
-    def dtype(self) -> Type[Numeric]:
-        return self._dtype
-
-    @property
-    def memspace(self):
-        return self._addr_space
-
-    def align(self, min_align: int, *, loc=None, ip=None) -> Pointer:
-        raise NotImplementedError("align is not supported in runtime")
-
-    def verify(self, expected_py_type):
-        return expected_py_type is Pointer or (
-            isinstance(expected_py_type, ir.Value) and expected_py_type.ty is Pointer
-        )
-
-    def __str__(self) -> str:
-        return f"Ptr<0x{int(self._pointer):016x}@{self._addr_space}>"
-
-    def __repr__(self):
-        return self.__str__()
-
-
-def make_ptr(
-    dtype: Type[Numeric],
-    value: int,
-    mem_space: AddressSpace = AddressSpace.generic,
-    assumed_align=None,
-) -> Pointer:
-    """Creates a pointer from a memory address."""
-    return _Pointer(value, dtype, mem_space, assumed_align=assumed_align)
-
-
-def is_power_of_2(x: int) -> bool:
-    return x > 0 and (x & (x - 1)) == 0
-
-
-@functools.cache
-def _nvvm_fmin_needs_res():
-    import inspect
-
-    return "res" in inspect.signature(nvvm.fmin).parameters
-
-
-@dsl_user_op
-def fmin(
-    a: float | cutlass.Float32,
-    b: float | cutlass.Float32,
-    *,
-    nan=False,
-    loc=None,
-    ip=None,
-) -> cutlass.Float32:
-    a_val = cutlass.Float32(a).ir_value(loc=loc, ip=ip)
-    b_val = cutlass.Float32(b).ir_value(loc=loc, ip=ip)
-    if _nvvm_fmin_needs_res():
-        # CUDA 12: nvvm.fmin(res, a, b, ...)
-        result = nvvm.fmin(T.f32(), a_val, b_val, nan=nan, loc=loc, ip=ip)
-    else:
-        # CUDA 13: nvvm.fmin(a, b, ...)
-        result = nvvm.fmin(a_val, b_val, nan=nan, loc=loc, ip=ip)
-    return cutlass.Float32(result)
-
 
 # ============================================================================
 # Blackwell-specific functions

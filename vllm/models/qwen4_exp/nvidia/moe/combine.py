@@ -14,10 +14,20 @@ dispatch the Lamport combine also re-arms that dispatch's landing rows.
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, Uint32
+
+from vllm.cute_utils import cvt, ptx_mem
 
 from . import ptx
-from .comm import NO_EXPERT, local_of, pick, signal_peers_once, src_of, wait_flags
+from .comm import (
+    NO_EXPERT,
+    local_of,
+    pick,
+    signal_peers_once,
+    src_of,
+    wait_flag,
+    wait_flags,
+)
 from .layout import (
     DISPATCH_SENTINEL,
     LINE,
@@ -82,7 +92,7 @@ class Combine:
         # warps (one round of loads instead of two).
         self.reduce_split = reduce_split
         # Rows/tokens are claimed in chunks from an atomic cursor instead of a
-        # fixed stride, so CTAs that push faster take more of them.
+        # fixed stride.
         self.dyn = dyn
         self.chunk = 4 if dyn else 1
         # Rows with a single local expert: DispatchSort counts each row's local
@@ -120,15 +130,16 @@ class Combine:
         """Stage one acc row in smem, clear it, bulk-copy it to its home rank."""
         nchunk = self.CHUNKS // 32
         if lane == 0:
-            ptx.bulk_wait_read(self.STAGES - 1)
+            cute.arch.cp_async_bulk_wait_group(self.STAGES - 1, read=True)
         cute.arch.sync_warp()
         s_row = s_slots + (warp * self.STAGES + slot) * ROW_BYTES
         for c in cutlass.range_constexpr(nchunk):
             v = vals[c]
             ptx.sts_v4(s_row + (lane + 32 * c) * 16, v[0], v[1], v[2], v[3])
+        z = Int32(0)
         for c in cutlass.range_constexpr(nchunk):
-            ptx.st_v4(src + (lane + 32 * c) * 16, 0, 0, 0, 0)
-        ptx.fence_proxy_async_shared()
+            ptx_mem.st_global_v4(src + (lane + 32 * c) * 16, z, z, z, z)
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_warp()
         if lane == 0:
             dst = Int64(rank * self.cap + t) * ROW_BYTES + self.sl.comb
@@ -137,7 +148,7 @@ class Combine:
                 if s == d:
                     base = pb[d]
             ptx.bulk_s2g(base + dst, s_row, ROW_BYTES)
-            ptx.bulk_commit()
+            cute.arch.cp_async_bulk_commit_group()
         return (slot + 1) % self.STAGES
 
     @cute.jit
@@ -255,15 +266,17 @@ class Combine:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.barrier()
         if tidx == 0:
-            ptx.fence_acq_rel_gpu()
-            old = ptx.atom_add_gpu(lws + ll.done, 1)
+            cute.arch.fence_acq_rel_gpu()
+            old = cute.arch.atomic_add(
+                ptx.gptr(lws + ll.done), 1, sem="relaxed", scope="gpu"
+            )
             if old == G - 1:
                 ptx.st_b32(lws + ll.done, 0)
                 if cutlass.const_expr(self.dyn):
                     ptx.st_b32(lws + ll.push_head, 0)
                 if cutlass.const_expr(self.chunked):
                     ptx.st_b32(lws + ll.reduce_head, 0)
-                ptx.fence_acq_rel_gpu()
+                cute.arch.fence_acq_rel_gpu()
                 ptx.st_b32(lws + ll.epoch, ep + 1)
 
     @cute.jit
@@ -308,7 +321,10 @@ class Combine:
                 if lane < SLOTS:
                     raw = ptx.ld_b32(lids + (tok * SLOTS + lane) * 4)
                 src = acc + tok * ROW_BYTES
-                vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+                vals = [
+                    ptx_mem.ld_global_v4(src + (lane + 32 * c) * 16)
+                    for c in range(nchunk)
+                ]
                 hit = local_of(raw, lo_e, self.geo.local_experts) >= 0
                 push = cute.arch.vote_any_sync(hit)
                 if cutlass.const_expr(self.direct_write_home_rank):
@@ -325,8 +341,8 @@ class Combine:
             base = self._next(lws + ll.push_head, lane, base, G)
 
         if lane == 0:
-            ptx.bulk_wait(0)
-            ptx.fence_proxy_async()
+            cute.arch.cp_async_bulk_wait_group(0)
+            cute.arch.fence_proxy("async")
         cute.arch.barrier()
         signal_peers_once(lws + ll.arrive1, G, pb, sl.comb_cnt, rank)
         wait_flags(local + sl.comb_cnt, ep + 1, self.geo.num_ranks)
@@ -372,9 +388,13 @@ class Combine:
             hit = local_of(raw, lo_e, self.geo.local_experts) >= 0
             if cute.arch.vote_any_sync(hit):
                 src = acc + tok * ROW_BYTES
-                vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+                vals = [
+                    ptx_mem.ld_global_v4(src + (lane + 32 * c) * 16)
+                    for c in range(nchunk)
+                ]
+                z = Int32(0)
                 for c in cutlass.range_constexpr(nchunk):
-                    ptx.st_v4(src + (lane + 32 * c) * 16, 0, 0, 0, 0)
+                    ptx_mem.st_global_v4(src + (lane + 32 * c) * 16, z, z, z, z)
                 base = pb[0]
                 for d in cutlass.range_constexpr(1, self.geo.num_ranks):
                     if s == d:
@@ -399,7 +419,14 @@ class Combine:
         if bidx == 0:
             for d in cutlass.range_constexpr(self.geo.num_ranks):
                 if tidx == d:
-                    ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
+                    cute.arch.red(
+                        ptx.gptr(pb[d] + sl.comb_cnt + rank * 4),
+                        1,
+                        op="add",
+                        dtype="u32",
+                        sem="relaxed",
+                        scope="sys",
+                    )
         t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.reduce_split):
             while t < 2 * m:
@@ -473,15 +500,10 @@ class Combine:
                 for q in cutlass.range_constexpr(self.geo.num_ranks):
                     v = loaded[q][ci]
                     for h in cutlass.range_constexpr(4):
-                        acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
-                        acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
-                ptx.st_v4(
-                    out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
-                    ptx.pack_bf16x2(acc8[0], acc8[1]),
-                    ptx.pack_bf16x2(acc8[2], acc8[3]),
-                    ptx.pack_bf16x2(acc8[4], acc8[5]),
-                    ptx.pack_bf16x2(acc8[6], acc8[7]),
-                )
+                        lo, hi = cvt.bf16x2_to_fp32x2(Uint32(v[h]))
+                        acc8[2 * h] = acc8[2 * h] + lo
+                        acc8[2 * h + 1] = acc8[2 * h + 1] + hi
+                _store_bf16x8(out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16, acc8)
 
     @cute.jit
     def _reduce_token(self, out, ids, local, t, lane, hh0=0, npass: int = 2):
@@ -506,22 +528,19 @@ class Combine:
             loaded = []
             for q in cutlass.range_constexpr(self.geo.num_ranks):
                 row = local + sl.comb + Int64(q * cap + t) * ROW_BYTES
-                loaded.append([ptx.ld_v4(row + (lane + 32 * c) * 16) for c in cs])
+                loaded.append(
+                    [ptx_mem.ld_global_v4(row + (lane + 32 * c) * 16) for c in cs]
+                )
             keep = [Int32(0) - ((mask >> q) & 1) for q in range(self.geo.num_ranks)]
             for ci, c in enumerate(cs):
                 acc8 = [Float32(0.0)] * 8
                 for q in cutlass.range_constexpr(self.geo.num_ranks):
                     v = [x & keep[q] for x in loaded[q][ci]]
                     for h in cutlass.range_constexpr(4):
-                        acc8[2 * h] = acc8[2 * h] + ptx.bf16x2_lo(v[h])
-                        acc8[2 * h + 1] = acc8[2 * h + 1] + ptx.bf16x2_hi(v[h])
-                ptx.st_v4(
-                    out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16,
-                    ptx.pack_bf16x2(acc8[0], acc8[1]),
-                    ptx.pack_bf16x2(acc8[2], acc8[3]),
-                    ptx.pack_bf16x2(acc8[4], acc8[5]),
-                    ptx.pack_bf16x2(acc8[6], acc8[7]),
-                )
+                        lo, hi = cvt.bf16x2_to_fp32x2(Uint32(v[h]))
+                        acc8[2 * h] = acc8[2 * h] + lo
+                        acc8[2 * h + 1] = acc8[2 * h + 1] + hi
+                _store_bf16x8(out + Int64(t) * ROW_BYTES + (lane + 32 * c) * 16, acc8)
 
     @cute.jit
     def _push_one(
@@ -545,7 +564,9 @@ class Combine:
         res = slot
         if push:
             src = acc + tok * ROW_BYTES
-            vals = [ptx.ld_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)]
+            vals = [
+                ptx_mem.ld_global_v4(src + (lane + 32 * c) * 16) for c in range(nchunk)
+            ]
             res = self._push_row(vals, src, s, t, slot, s_slots, warp, lane, rank, pb)
         return res
 
@@ -559,24 +580,33 @@ class Combine:
         """
         sl, ll = self.sl, self.ll
         if lane == 0:
-            ptx.bulk_wait(lag)
-            ptx.fence_proxy_async()
+            cute.arch.cp_async_bulk_wait_group(lag)
+            cute.arch.fence_proxy("async")
             ctr = lws + ll.chunk_cnt + cw * LINE
-            old = ptx.atom_add_acq_rel_gpu(ctr, nu)
+            old = cute.arch.atomic_add(ptx.gptr(ctr), nu, sem="acq_rel", scope="gpu")
             if old + nu == units:
                 ptx.st_b32(ctr, 0)
-                ptx.fence_acq_rel_sys()
+                cute.arch.fence_acq_rel_sys()
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_relaxed_sys(
                         pb[d] + sl.chunk_flag + (cw * self.geo.num_ranks + rank) * 4,
                         ep + 1,
                     )
-                old = ptx.atom_add_acq_rel_gpu(lws + ll.chunks_done, 1)
+                old = cute.arch.atomic_add(
+                    ptx.gptr(lws + ll.chunks_done), 1, sem="acq_rel", scope="gpu"
+                )
                 if old == self.num_chunks - 1:
                     ptx.st_b32(lws + ll.chunks_done, 0)
-                    ptx.fence_acq_rel_sys()
+                    cute.arch.fence_acq_rel_sys()
                     for d in cutlass.range_constexpr(self.geo.num_ranks):
-                        ptx.red_relaxed_sys_add(pb[d] + sl.comb_cnt + rank * 4, 1)
+                        cute.arch.red(
+                            ptx.gptr(pb[d] + sl.comb_cnt + rank * 4),
+                            1,
+                            op="add",
+                            dtype="u32",
+                            sem="relaxed",
+                            scope="sys",
+                        )
         cute.arch.sync_warp()
 
     @cute.jit
@@ -587,15 +617,11 @@ class Combine:
         its rows, which also releases every chunk.
         """
         if lane < self.geo.num_ranks:
-            flag = local + self.sl.chunk_flag + (c * self.geo.num_ranks + lane) * 4
-            cnt = local + self.sl.comb_cnt + lane * 4
-            pend = Int32(1)
-            while pend != 0:
-                pend = Int32(ptx.ld_relaxed_sys(flag) - target < 0) * Int32(
-                    ptx.ld_relaxed_sys(cnt) - target < 0
-                )
-            ptx.ld_acquire_sys(flag)
-            ptx.ld_acquire_sys(cnt)
+            wait_flag(
+                local + self.sl.chunk_flag + (c * self.geo.num_ranks + lane) * 4,
+                target,
+                local + self.sl.comb_cnt + lane * 4,
+            )
         cute.arch.sync_warp()
 
     @cute.jit
@@ -698,5 +724,13 @@ def _claim(cursor, n, lane):
     """Lane 0 takes `n` items from an atomic cursor; broadcast the start."""
     v = Int32(0)
     if lane == 0:
-        v = ptx.atom_add_gpu(cursor, n)
+        v = cute.arch.atomic_add(ptx.gptr(cursor), n, sem="relaxed", scope="gpu")
     return cute.arch.shuffle_sync(v, 0)
+
+
+@cute.jit
+def _store_bf16x8(addr, vals):
+    """The eight floats `vals` as bf16 into the 16 B at `addr`."""
+    ptx_mem.st_global_v4(
+        addr, *[cvt.fp32x2_to_bf16x2(vals[2 * i], vals[2 * i + 1]) for i in range(4)]
+    )

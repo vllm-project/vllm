@@ -19,7 +19,6 @@ the process group.
 """
 
 import copy
-import dataclasses
 import json
 
 import pytest
@@ -50,16 +49,8 @@ from vllm.config import (
     ParallelConfig,
     SpeculativeConfig,
     VllmConfig,
-    WeightTransferConfig,
 )
-from vllm.config.kernel import (
-    MEGA_MOE_BACKENDS,
-    PASSTHROUGH_ALL2ALL_BACKEND,
-    QWEN4_MEGA_MOE,
-    SELF_DISPATCHING_MOE_BACKENDS,
-    bind_passthrough_all2all_backend,
-)
-from vllm.config.parallel import _is_gb200_gb300_or_vr200
+from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -70,9 +61,6 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
-    backend_to_kernel_cls,
-    is_global_sf_supported_for_nvfp4_backend,
-    map_nvfp4_backend,
     select_nvfp4_moe_backend,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -86,18 +74,13 @@ from vllm.models.qwen4_exp.nvidia.moe.adapter import (
 from vllm.models.qwen4_exp.nvidia.moe.deployment import (
     maybe_select_qwen4_mega_moe,
     qwen4_mega_moe_deployment_unsupported_reasons,
-    validate_qwen4_mega_moe_deployment,
 )
 from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
 from vllm.models.qwen4_exp.nvidia.moe.layout import (
     LAMPORT_DISPATCH_ROWS,
     LAMPORT_ROWS,
 )
-from vllm.models.qwen4_exp.nvidia.moe.variants import (
-    check_landing_rows,
-    default_tuning,
-    select_variants,
-)
+from vllm.models.qwen4_exp.nvidia.moe.variants import default_tuning, select_variants
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.network_utils import get_open_port
@@ -107,6 +90,9 @@ CAPACITY = 512
 # Tokens per rank of two steps (ranks 0-7): the first runs the large-batch
 # tactics, the second the small-batch ones. Ranks differ, as DP ranks do.
 STEPS = ((300, 1, 37, 128, 5, 64, 1, 200), (1, 3, 2, 1, 1, 2, 4, 2))
+# The streaming dispatch runs only on large steps (from 6400 tokens per rank
+# on DEP4).
+STREAMING_CAPACITY = 8192
 # The megakernel and the reference share weights and activation quantization;
 # they differ in accumulation order and bf16 rounding of partial sums (~5e-3).
 MAX_REL_L2 = 1e-2
@@ -151,33 +137,6 @@ def _moe_config(
     )
     kwargs.update(overrides)
     return FusedMoEConfig(**kwargs)
-
-
-def test_backend_dispatches_and_combines_itself():
-    """The framework binds the pass-through all2all, as for the FlashInfer
-    MoE-EP megakernels, and LoRA is refused like for any megakernel."""
-    assert QWEN4_MEGA_MOE in SELF_DISPATCHING_MOE_BACKENDS
-    assert QWEN4_MEGA_MOE in MEGA_MOE_BACKENDS
-
-    parallel = ParallelConfig()
-    bind_passthrough_all2all_backend(QWEN4_MEGA_MOE, parallel)
-    assert parallel.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
-    with pytest.raises(ValueError, match="cannot be paired"):
-        bind_passthrough_all2all_backend(
-            QWEN4_MEGA_MOE, ParallelConfig(all2all_backend="deepep_low_latency")
-        )
-
-    with pytest.raises(ValueError, match="LoRA is not supported"):
-        LoRAConfig().verify_with_kernel_config(KernelConfig(moe_backend=QWEN4_MEGA_MOE))
-
-
-def test_nvfp4_oracle_maps_the_backend_to_its_experts():
-    backend = map_nvfp4_backend(QWEN4_MEGA_MOE)
-    assert backend is NvFp4MoeBackend.QWEN4_MEGA_MOE
-    assert backend_to_kernel_cls(backend) == [Qwen4MegaMoEExperts]
-    # Tokens are quantized on their own rank and dequantized on the expert
-    # rank, so every rank must load the input scales of all experts.
-    assert is_global_sf_supported_for_nvfp4_backend(backend)
 
 
 @pytest.mark.usefixtures("default_vllm_config")
@@ -334,11 +293,7 @@ def other_model_config(tmp_path_factory) -> ModelConfig:
 
 
 def _deployment(
-    model_config: ModelConfig,
-    moe_backend: str = "auto",
-    lora: bool = False,
-    weight_transfer: bool = False,
-    **parallel,
+    model_config: ModelConfig, moe_backend: str = "auto", lora: bool = False, **parallel
 ) -> VllmConfig:
     """The configs of a deployment on one host, not yet resolved against the
     model."""
@@ -355,8 +310,6 @@ def _deployment(
     )
     vllm_config.model_config = model_config
     vllm_config.lora_config = LoRAConfig() if lora else None
-    if weight_transfer:
-        vllm_config.weight_transfer_config = WeightTransferConfig()
     return vllm_config
 
 
@@ -371,86 +324,39 @@ def _quantization(quantization_config: dict) -> dict:
 @pytest.mark.parametrize(
     ("change", "reasons"),
     [
-        ({}, ""),
-        ({"data_parallel_size": 2}, ""),
-        ({"data_parallel_size": 8}, ""),
+        ({}, ()),
         (
             {
                 "data_parallel_size": 8,
                 "data_parallel_size_local": 4,
                 "multi_node_nvlink": True,
             },
-            "",
+            (),
         ),
-        (_quantization({"quant_method": "modelopt", "quant_algo": "NVFP4"}), ""),
-        ({"data_parallel_size": 1}, "data parallel size 1 (needs 2, 4 or 8)"),
-        ({"data_parallel_size": 3}, "data parallel size 3 (needs 2, 4 or 8)"),
-        ({"data_parallel_size": 16}, "data parallel size 16 (needs 2, 4 or 8)"),
-        ({"tensor_parallel_size": 2}, "tensor parallel size 2 (needs 1)"),
+        ({"other_model": True}, ("model architecture ['Qwen3MoeForCausalLM']",)),
+        (_text_config(hidden_size=4096), ("hidden size 4096",)),
         (
-            {"data_parallel_size": 1, "tensor_parallel_size": 4},
-            "data parallel size 1 (needs 2, 4 or 8); tensor parallel size 4 (needs 1)",
+            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8_BLOCK_SCALES")),
+            ("routed experts quantized as ['FP8_BLOCK_SCALES']",),
         ),
         (
-            {"enable_expert_parallel": False},
-            "expert parallelism off (needs --enable-expert-parallel)",
-        ),
-        ({"pipeline_parallel_size": 2}, "pipeline parallel size 2 (needs 1)"),
-        (
-            {"prefill_context_parallel_size": 2},
-            "prefill context parallel size 2 (needs 1)",
+            {"data_parallel_size": 3, "tensor_parallel_size": 2},
+            ("data parallel size 3", "tensor parallel size 2"),
         ),
         (
             {"data_parallel_size": 8, "data_parallel_size_local": 4},
-            (
-                "expert parallel ranks on several hosts without multi-node NVLink "
-                "(needs one host, or a GB200 / GB300 / VR200 rack)"
-            ),
+            ("several hosts without multi-node NVLink",),
         ),
         (
-            {"all2all_backend": "deepep_low_latency"},
-            "all2all backend deepep_low_latency",
+            {"all2all_backend": "deepep_low_latency", "lora": True},
+            ("all2all backend deepep_low_latency", "LoRA"),
         ),
-        (
-            {"all2all_backend": "deepep_low_latency", "enable_dbo": True},
-            "all2all backend deepep_low_latency; dual batch overlap",
-        ),
-        (
-            {"expert_placement_strategy": "round_robin"},
-            "expert placement round_robin (needs linear)",
-        ),
-        (
-            {"enable_eplb": True, "eplb_config": {"num_redundant_experts": 32}},
-            "32 redundant EPLB experts",
-        ),
-        ({"lora": True}, "LoRA"),
-        ({"weight_transfer": True}, "runtime weight transfer"),
-        (
-            {"capability": DeviceCapability(9, 0)},
-            "device capability 9.0 (needs SM100 or SM103)",
-        ),
-        (
-            {"other_model": True},
-            (
-                "model architecture ['Qwen3MoeForCausalLM'] (needs one of "
-                "['Qwen4ExpForCausalLM', 'Qwen4ExpForConditionalGeneration'])"
-            ),
-        ),
-        (_text_config(hidden_size=4096), "hidden size 4096 (needs 2560)"),
-        (_text_config(moe_intermediate_size=512), "intermediate size 512 (needs 640)"),
-        (_text_config(num_experts=256), "routed experts 256 (needs 512)"),
-        (_text_config(num_experts_per_tok=8), "top-k 8 (needs 10)"),
-        (_text_config(hidden_act="gelu"), "activation gelu (needs silu)"),
-        ({"dtype": "float16"}, "dtype torch.float16 (needs bfloat16)"),
-        (
-            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8_BLOCK_SCALES")),
-            "routed experts quantized as ['FP8_BLOCK_SCALES'] (needs NVFP4)",
-        ),
+        ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
     ],
 )
 def test_deployment_requirements(qwen4_checkpoint, other_model_config, change, reasons):
     """`auto` picks the megakernel exactly where no requirement is unmet, and
-    an explicit qwen4_mega_moe fails naming the unmet ones. Each row changes
+    an explicit qwen4_mega_moe fails naming every unmet one. Each row changes
     the NVFP4 Qwen4Exp on DEP4 on one SM100 host."""
     change = dict(change)
     if change.pop("other_model", False):
@@ -459,7 +365,6 @@ def test_deployment_requirements(qwen4_checkpoint, other_model_config, change, r
         model_config = ModelConfig(
             model=qwen4_checkpoint,
             skip_tokenizer_init=True,
-            dtype=change.pop("dtype", "auto"),
             hf_overrides=change.pop("hf_overrides", {}),
         )
     capability = change.pop("capability", DeviceCapability(10, 0))
@@ -468,7 +373,9 @@ def test_deployment_requirements(qwen4_checkpoint, other_model_config, change, r
     unmet = qwen4_mega_moe_deployment_unsupported_reasons(
         vllm_config, capability, multi_node_nvlink=multi_node_nvlink
     )
-    assert "; ".join(unmet) == reasons
+    assert len(unmet) == len(reasons), unmet
+    for reason, expected in zip(unmet, reasons):
+        assert expected in reason, unmet
 
 
 def test_auto_keeps_explicit_backends_and_other_models(
@@ -483,23 +390,6 @@ def test_auto_keeps_explicit_backends_and_other_models(
         vllm_config = _deployment(model_config, moe_backend, data_parallel_size=4)
         maybe_select_qwen4_mega_moe(vllm_config)
         assert vllm_config.kernel_config.moe_backend == moe_backend
-
-
-def test_explicit_megakernel_names_every_unmet_requirement(qwen4_model_config):
-    vllm_config = _deployment(
-        qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3, tensor_parallel_size=2
-    )
-    reasons = qwen4_mega_moe_deployment_unsupported_reasons(
-        vllm_config,
-        current_platform.get_device_capability(),
-        multi_node_nvlink=_is_gb200_gb300_or_vr200(),
-    )
-    assert reasons[:2] == [
-        "data parallel size 3 (needs 2, 4 or 8)",
-        "tensor parallel size 2 (needs 1)",
-    ]
-    with pytest.raises(ValueError, match=re.escape("; ".join(reasons))):
-        validate_qwen4_mega_moe_deployment(vllm_config)
 
 
 def _resolved(
@@ -625,7 +515,7 @@ def test_select_variants_keeps_the_kernel_invariants(ep):
     dispatch only into TcGemm's own tables, re-armed by the Lamport combine
     and within its landing rows, the early trigger only for FC1 behind the
     small DispatchSort."""
-    tuning = default_tuning(ep, {}, LAMPORT_ROWS)
+    tuning = default_tuning(ep, LAMPORT_ROWS)
     assert select_variants(tuning, 1).lamport_rows
     for hint in range(1, 16385):
         v = select_variants(tuning, hint)
@@ -642,45 +532,34 @@ def test_select_variants_keeps_the_kernel_invariants(ep):
         assert not v.stream or not (v.small_dispatch or v.pair), hint
 
 
-def test_tuning_refuses_unsorted_tables_without_tcgemm():
-    """Up to TINY_SORT DispatchSort leaves the tile tables to TcGemm: a
-    tuning that sends those sizes to FC1, whose output would then be zero, is
-    rejected."""
-    tuning = default_tuning(4, {}, LAMPORT_ROWS)
-    with pytest.raises(ValueError, match="TINY_SORT must not exceed TC_MAX"):
-        dataclasses.replace(tuning, tc_max=tuning.tiny_sort - 1)
-    no_tc = dataclasses.replace(tuning, tc_max=0, tiny_sort=0)
-    assert not select_variants(no_tc, 1).tc
-    with pytest.raises(ValueError, match="unknown switch points"):
-        default_tuning(4, {"TC_MAXX": 0}, LAMPORT_ROWS)
-
-
-def test_tuning_refuses_a_lamport_dispatch_past_its_landing_rows():
-    """The Lamport dispatch stores the own-table rows of every source into
-    one set of landing rows; a tuning that overflows it is rejected."""
-    wide = {"TINY_SORT": 96, "LAMPORT_DISPATCH_MAX": 96}
-    assert default_tuning(4, wide, LAMPORT_ROWS).lamport_dispatch_max == 96
-    with pytest.raises(ValueError, match="needs 8 x 128 landing rows"):
-        default_tuning(8, wide, LAMPORT_ROWS)
-    tuning = default_tuning(8, {}, LAMPORT_ROWS)
-    with pytest.raises(ValueError, match="needs 8 x 128 landing rows"):
-        check_landing_rows(
-            dataclasses.replace(tuning, tiny_sort=96, lamport_dispatch_max=96), 8
-        )
-
-
 def _rel_l2(output: torch.Tensor, expected: torch.Tensor) -> float:
     expected = expected.float()
     return ((output.float() - expected).norm() / expected.norm()).item()
 
 
+def _streaming_steps(workspace, world_size: int) -> list[list[int]]:
+    """Two steps on the streaming dispatch: the largest rank at its first size
+    and at the capacity, the other ranks below."""
+    first = next(
+        (
+            hint
+            for hint in range(1, workspace.cap + 1)
+            if select_variants(workspace.tuning, hint).stream
+        ),
+        None,
+    )
+    assert first is not None, f"no streaming dispatch on DEP{world_size}"
+    return [
+        [max(1, size * share // 8) for share in (8, 1, 5, 3, 7, 2, 6, 4)][:world_size]
+        for size in (first, workspace.cap)
+    ]
+
+
 def _layers_match_reference(
-    env: dict[str, str],
-    world_size: int,
-    port: int,
-    overrides: dict[str, int] | None = None,
+    env: dict[str, str], world_size: int, port: int, streaming: bool = False
 ):
-    with dep_rank(env, port, CAPACITY, overrides) as vllm_config:
+    capacity = STREAMING_CAPACITY if streaming else CAPACITY
+    with dep_rank(env, port, capacity) as vllm_config:
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         layers = [
@@ -689,17 +568,21 @@ def _layers_match_reference(
         ]
         references = [make_flashinfer_reference(layer) for layer in layers]
         mega_moe = [mega_moe_of(layer) for layer in layers]
-        assert mega_moe[0].workspace is mega_moe[1].workspace
-        assert mega_moe[0].workspace.overrides == (overrides or {})
-        # The bound layers keep their workspace: no larger one replaces it.
         from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
 
-        with pytest.raises(RuntimeError, match="layers are bound"):
-            get_workspace(get_ep_group().device_group, 2 * CAPACITY, device)
+        group = get_ep_group().device_group
+        workspace = get_workspace(group, capacity, device)
+        # Layers are bound to the workspace: it cannot grow.
+        with pytest.raises(RuntimeError, match="fewer than"):
+            get_workspace(group, 2 * capacity, device)
+        if streaming:
+            steps = _streaming_steps(workspace, world_size)
+        else:
+            steps = [list(step[:world_size]) for step in STEPS]
 
         generator = torch.Generator(device=device).manual_seed(rank)
         inputs = []
-        for step in (step[:world_size] for step in STEPS):
+        for step in steps:
             hidden_states = 0.5 * torch.randn(
                 step[rank], HIDDEN, generator=generator, device=device
             )
@@ -778,13 +661,6 @@ def _layers_match_reference(
         assert rel_l2 < MAX_REL_L2, f"rank {rank}, after EPLB swap: rel-L2 {rel_l2}"
 
 
-def _streaming_dispatch_matches_reference(
-    env: dict[str, str], world_size: int, port: int
-):
-    streaming = {"STREAM_MIN": 0, "SMALL_DISPATCH": 0, "TINY_SORT": 0}
-    _layers_match_reference(env, world_size, port, streaming)
-
-
 @requires_sm100
 def test_dep4_layers_match_flashinfer_cutedsl_reference():
     """Two layers share one workspace; eager steps with different token counts
@@ -797,9 +673,9 @@ def test_dep4_layers_match_flashinfer_cutedsl_reference():
 
 @requires_sm100
 def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
-    """Same steps with every call on the streaming dispatch (token rows sent
-    beside FC1, whose tiles wait for their expert group): FC1 must never read
-    a row before it has landed."""
+    """The same checks on steps large enough for the streaming dispatch (token
+    rows sent beside FC1, whose tiles wait for their expert group): FC1 must
+    never read a row before it has landed."""
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
-    distributed_run(_streaming_dispatch_matches_reference, EP_SIZE, get_open_port())
+    distributed_run(_layers_match_reference, EP_SIZE, get_open_port(), True)

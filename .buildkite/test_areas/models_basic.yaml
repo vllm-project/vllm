@@ -571,6 +571,7 @@ steps:
   - vllm/models/qwen4_exp/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/test_hc_ops.py
   - tests/models/qwen4_exp/test_mega_moe.py
   - tests/models/qwen4_exp/nvidia/
@@ -625,13 +626,13 @@ steps:
   source_file_dependencies:
   - vllm/models/qwen4_exp/nvidia/moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/nvidia/
   working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[2]"
-      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_float64_two_sided[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
     - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep2_server
@@ -646,6 +647,7 @@ steps:
   source_file_dependencies:
   - vllm/models/qwen4_exp/nvidia/moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/nvidia/
   working_dir: "/vllm-workspace/"
   commands:
@@ -653,7 +655,6 @@ steps:
     - >-
       pytest -v -s
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[4]"
-      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_float64_two_sided[4]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[4]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[4]"
 

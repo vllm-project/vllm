@@ -8,7 +8,6 @@ a `Tuning` the values of one workspace and `select_variants` turns a tuning
 and a hint into the call's `Variants`. Pure Python: no CUDA needed.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .layout import EP_SIZES, LAMPORT_DISPATCH_ROWS
@@ -16,60 +15,56 @@ from .layout import EP_SIZES, LAMPORT_DISPATCH_ROWS
 OFF = 1 << 30
 
 # Kernel variant switch points in tokens per rank, per EP size where they
-# differ. A workspace's `overrides` replace them by name; a `*_MIN` of `OFF`
-# or a `*_MAX`, `SMALL_*` or TINY_SORT of 0 turns its variant off.
+# differ. A `*_MIN` of `OFF` or a `*_MAX`, `SMALL_*` or TINY_SORT of 0 turns its
+# variant off.
 SWITCH_POINTS: dict[str, int | dict[int, int]] = {
-    # Up to 256 received tokens DispatchSort does not sort and TcGemm builds
-    # its expert tables from the received routing; on DEP8 up to 512, which
-    # pays only with the Lamport dispatch.
+    # DispatchSort does not sort and launches TcGemm at its start; TcGemm
+    # builds its expert tables from the received routing.
     "TINY_SORT": {2: 128, 4: 64, 8: 64},
-    # Up to these sizes (and TINY_SORT, with the Lamport combine) the Lamport
-    # dispatch: every token slot of TcGemm's own tables goes into the
-    # receivers' landing rows without exchange signals; TcGemm polls them.
+    # Lamport dispatch (with TINY_SORT and the Lamport combine): every token
+    # slot of TcGemm's own tables goes into the receivers' armed landing rows
+    # without exchange signals; TcGemm polls them.
     "LAMPORT_DISPATCH_MAX": {2: 112, 4: 64, 8: 64},
-    # DispatchSort / Combine on small_ctas CTAs up to these, then one per SM
+    # DispatchSort / Combine on `small_ctas` CTAs up to these, then one per
+    # SM: fewer CTA arrivals to count, more SMs left to the GEMMs.
     "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664},
     "SMALL_COMBINE": 112,
-    # Combine claims rows from an atomic cursor instead of a fixed stride (the
-    # chunked combine always does); DEP8: with the direct writes.
+    # Combine claims rows from an atomic cursor instead of a fixed stride
+    # (the chunked combine always does), so CTAs that push faster take more.
     "COMBINE_DYN_MIN": {2: 1280, 4: 1024, 8: 192},
-    # Rows with a single local expert go from the FC2 epilogue straight to the
-    # home rank's combine slot (skip acc and the Combine push). Without them
-    # the flat combine up to LAMPORT_ROWS is Lamport, which wins below these
-    # sizes; on DEP2 the direct writes never pay.
+    # FC2 writes rows with a single local expert straight into the home
+    # rank's combine slot (no acc row, no Combine push); this rules out the
+    # Lamport combine.
     "DIRECT_MIN": {2: OFF, 4: 513, 8: 192},
     # Combine reduces token chunks while later chunks are still being pushed.
     "CHUNKED_MIN": {2: 3584, 4: 3456, 8: 3072},
-    # The streaming dispatch does not pay off with a single peer; below these
-    # sizes the non-streaming path (tile pairs, exact FC1 prefetch) wins, also
-    # with skewed routing.
+    # Streaming dispatch: FC1's first CTAs push the token rows while the tiles
+    # of the expert groups that arrived run; it gives up FC1's tile pairs and
+    # exact weight prefetch.
     "STREAM_MIN": {2: OFF, 4: 6400, 8: 5120},
     # The GEMMs load their weights L2 evict-first so the weight stream does
-    # not push FC1's output out of L2.
+    # not push FC1's output out of L2 before FC2 reads it.
     "EVICT_FIRST_MAX": 6144,
     # DispatchSort (with PDL) launches FC1 right after its own grid dependency
-    # wait instead of after the exchange; only above TcGemm, with the small
-    # DispatchSort.
+    # wait instead of after the exchange, so FC1's guessed weight prefetch
+    # overlaps the exchange (TcGemm has none); with the small DispatchSort.
     "EARLY_TRIGGER_MAX": {2: 768, 4: 1920, 8: 768},
-    # Without the streaming dispatch, FC1 runs on (2, 1) clusters that take
-    # tile pairs (2i, 2i + 1) and share the weight stages of same-expert pairs
-    # by TMA multicast; DispatchSort lists the experts with an even tile count
-    # first.
+    # FC1 on (2, 1) clusters that take tile pairs (2i, 2i + 1) and share the
+    # weight stages of same-expert pairs by TMA multicast; DispatchSort lists
+    # the experts with an even tile count first. Not when streaming.
     "FC1_PAIR_MIN": {2: 385, 4: 1536, 8: 736},
-    # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) replaces FC1
-    # and FC2 up to this many tokens per rank: past about 20 rows per local
-    # expert its jobs of up to 32 tokens start reading the weights twice, hot
-    # experts much earlier. The bounds must hold with skewed routing (max /
-    # mean expert load 19); uniform routing alone would allow DEP2 448 and
-    # DEP4 192. TcGemm's tables are sized for this value at creation.
+    # One TcGemm launch (FC1 + FC2 with the weights as the UMMA M) instead of
+    # FC1 and FC2 while its jobs of up to 32 tokens of one expert read each
+    # expert's weights about once, also with skewed routing. TcGemm's tables
+    # are sized for this value at creation.
     "TC_MAX": {2: 432, 4: 176, 8: 104},
     # The flat combine reduces each token on two warps (column halves): one
-    # round of loads instead of two; DEP8: the whole flat combine.
+    # round of loads instead of two.
     "REDUCE_SPLIT_MAX": {2: 640, 4: 512, 8: 3071},
+    # The small DispatchSort / Combine on `few_ctas` CTAs up to this.
     "FEW_CTAS_MAX": 16,
     # One FC1 warp loads the A scales with 16 B loads instead of 4 B LDGSTS
-    # per scale atom; it pays once the experts get about 140 rows each (7168
-    # received tokens).
+    # per scale atom, for experts with many rows.
     "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
 }
 
@@ -96,8 +91,7 @@ class Tuning:
     """What picks a call's kernels: the switch points of `SWITCH_POINTS`
     (token counts per rank, by lower-case name), the Lamport combine's bound
     (at most its landing rows per source) and the CTA counts and chunking of
-    DispatchSort and Combine. Tests and benchmarks assign a
-    `dataclasses.replace` of a workspace's `tuning`."""
+    DispatchSort and Combine."""
 
     tiny_sort: int
     lamport_dispatch_max: int
@@ -115,8 +109,7 @@ class Tuning:
     few_ctas_max: int
     fc1_sfa_warp_min: int
     lamport_max: int
-    # CTAs of the small DispatchSort and Combine; up to few_ctas_max they run
-    # on few_ctas CTAs: fewer arrivals to count, more SMs free for TcGemm.
+    # CTAs of the small DispatchSort and Combine (few_ctas up to few_ctas_max)
     small_ctas: int = 48
     few_ctas: int = 8
     # token chunks and reduce warps per CTA of the chunked combine
@@ -128,22 +121,13 @@ class Tuning:
             raise ValueError(_NO_TINY_SORT)
 
 
-def default_tuning(
-    num_ranks: int, overrides: Mapping[str, int], lamport_max: int
-) -> Tuning:
-    """`SWITCH_POINTS` of the EP size with `overrides` (by upper-case name)
-    applied."""
-    unknown = overrides.keys() - SWITCH_POINTS.keys()
-    if unknown:
-        raise ValueError(
-            f"qwen4_mega_moe: unknown switch points {sorted(unknown)}; "
-            f"known: {sorted(SWITCH_POINTS)}"
-        )
+def default_tuning(num_ranks: int, lamport_max: int) -> Tuning:
+    """`SWITCH_POINTS` of the EP size."""
     points = {}
     for name, default in SWITCH_POINTS.items():
         if isinstance(default, dict):
             default = default[num_ranks]
-        points[name.lower()] = int(overrides.get(name, default))
+        points[name.lower()] = default
     tuning = Tuning(**points, lamport_max=lamport_max)
     check_landing_rows(tuning, num_ranks)
     return tuning
@@ -164,29 +148,25 @@ def check_landing_rows(tuning: Tuning, num_ranks: int) -> None:
 
 @dataclass(frozen=True)
 class Variants:
-    """The kernels of one call; `select_variants` derives them."""
+    """The kernels of one call (the variants of `SWITCH_POINTS`; `tc`:
+    TC_MAX, `dyn`: COMBINE_DYN_MIN, `pair`: FC1_PAIR_MIN, `own_tables`:
+    TINY_SORT, `lamport`: the Lamport combine up to `lamport_max`);
+    `select_variants` derives them."""
 
-    # DispatchSort does not sort and TcGemm builds its expert tables from the
-    # received routing, for up to tc_own_hint tokens per source
     own_tables: bool
+    # rows per source of TcGemm's own tables
     tc_own_hint: int
-    # DispatchSort / Combine on small_ctas (few_ctas) CTAs, not one per SM
     small_dispatch: bool
     small_combine: bool
     few_ctas: bool
     stream: bool
-    # one TcGemm launch instead of FC1 and FC2
     tc: bool
-    # FC2 copies rows with one local expert straight to the home rank
     direct: bool
-    # FC1 tile pairs (and DispatchSort's even-first tile order)
     pair: bool
-    # DispatchSort launches FC1 before the exchange
     early_trigger: bool
     evict_first: bool
     sfa_warp: bool
     chunked: bool
-    # Combine claims rows from an atomic cursor
     dyn: bool
     reduce_split: bool
     lamport: bool
@@ -220,9 +200,6 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         tc=tc,
         direct=direct,
         pair=not stream and not tc and hint >= t.fc1_pair_min,
-        # The early trigger pays only for FC1: launched before the exchange,
-        # its guessed prefetch overlaps it (waiting for the tile tables would
-        # not). TcGemm has no guessed prefetch.
         early_trigger=not tc and small_dispatch and hint <= t.early_trigger_max,
         evict_first=hint <= t.evict_first_max,
         sfa_warp=not tc and hint >= t.fc1_sfa_warp_min,

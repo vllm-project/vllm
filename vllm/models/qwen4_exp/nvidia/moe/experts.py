@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4 MoE megakernel as a modular-kernel experts implementation.
-
-The megakernel routes on vLLM's top-k output and then dispatches, computes and
-combines itself, so it is paired with a pass-through prepare/finalize.
-"""
+"""Qwen4 MoE megakernel as a modular-kernel experts implementation."""
 
 import torch
 
@@ -12,11 +8,10 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
-    FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
-from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
-    TopKWeightAndReduceNoOP,
+from vllm.model_executor.layers.fused_moe.self_dispatching import (
+    SelfDispatchingExperts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -33,7 +28,7 @@ from .adapter import (
 )
 
 
-class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
+class Qwen4MegaMoEExperts(SelfDispatchingExperts):
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -43,34 +38,16 @@ class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
         self.mega_moe: Qwen4MegaMoELayer | None = None
 
     @staticmethod
-    def is_supported_config(
-        cls: type[mk.FusedMoEExperts],
+    def _unsupported_reasons(
         moe_config: FusedMoEConfig,
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
-        activation_format: mk.FusedMoEActivationFormat,
-    ) -> tuple[bool, str | None]:
-        supported, reason = mk.FusedMoEExperts.is_supported_config(
-            cls, moe_config, weight_key, activation_key, activation_format
-        )
-        if not supported:
-            return False, reason
-        reasons = qwen4_mega_moe_unsupported_reasons(moe_config)
-        if reasons:
-            return False, f"kernel does not support {', '.join(reasons)}"
-        return True, None
-
-    @staticmethod
-    def activation_format() -> mk.FusedMoEActivationFormat:
-        return mk.FusedMoEActivationFormat.Standard
+    ) -> tuple[str, ...]:
+        return qwen4_mega_moe_unsupported_reasons(moe_config)
 
     @staticmethod
     def _supports_current_device() -> bool:
         return supports_current_device()
-
-    @staticmethod
-    def _supports_no_act_and_mul() -> bool:
-        return False
 
     @staticmethod
     def _supports_quant_scheme(
@@ -82,30 +59,6 @@ class Qwen4MegaMoEExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation == MoEActivation.SILU
-
-    @staticmethod
-    def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return moe_parallel_config.use_ep
-
-    @property
-    def expects_unquantized_inputs(self) -> bool:
-        return True
-
-    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
-        return TopKWeightAndReduceNoOP()
-
-    def workspace_shapes(
-        self,
-        M: int,
-        N: int,
-        K: int,
-        topk: int,
-        global_num_experts: int,
-        local_num_experts: int,
-        expert_tokens_meta: mk.ExpertTokensMetadata | None,
-        activation: MoEActivation,
-    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        return (0,), (0,), (M, K)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Bind the layer's kernel-format weights to the shared workspace.

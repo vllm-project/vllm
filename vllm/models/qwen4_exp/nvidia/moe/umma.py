@@ -9,9 +9,10 @@ import functools
 import cuda.bindings.driver as cuda
 import cutlass.memory
 import torch
-from cutlass import Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from vllm.cute_utils import EVICT_FIRST
 
 from . import ptx
 
@@ -62,7 +63,7 @@ def tma_3d(dst, tmap, x, y, z, mbar, evict_first: bool, *, loc=None, ip=None):
     args += [ptx._i32(v, loc, ip) for v in (x, y, z, mbar)]
     hint, cons = "", "r,l,r,r,r,r"
     if evict_first:
-        args.append(ptx._i64(Int64(ptx.L2_EVICT_FIRST), loc, ip))
+        args.append(ptx._i64(EVICT_FIRST, loc, ip))
         hint, cons = ".L2::cache_hint", cons + ",l"
     ptx._asm(
         None,

@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Persistent FC1 GEMM for SM100 with A-row gather and SwiGLU fusion:
+acc = alpha[expert] * (SFA * A[token_ids]) @ (SFB * B[expert]), then
+C = NVFP4(SwiGLU(up, gate)) with generated block scales SFC. A and SFA are
+gathered with LDGSTS, B and SFB loaded with TMA, and 1-CTA tcgen05 block-scaled
+MMAs accumulate 128x256 tiles in TMEM. The scheduler warp ends the tile stream
+at `num_non_exiting_tiles`; A rows at or past a tile's mn_limit are not read.
+"""
 
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
@@ -34,7 +41,6 @@
 #   blockscaled_contiguous_gather_grouped_gemm_act_fusion.py
 # Trimmed to the SM100 1-CTA 128x256 NVFP4 SwiGLU path with NVFP4 output.
 
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -45,19 +51,11 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from vllm.cute_utils import EVICT_FIRST, ptx_mem
+
 from .. import ptx, umma
 from .custom_pipeline import PipelineCpAsyncUmma
-from .utils import fmin, prefetch_b_tile
-
-"""
-Persistent FC1 GEMM for SM100 with A-row gather and SwiGLU fusion:
-acc = alpha[expert] * (SFA * A[token_ids]) @ (SFB * B[expert]), then
-C = NVFP4(SwiGLU(up, gate)) with generated block scales SFC. A and SFA are
-gathered with LDGSTS, B and SFB loaded with TMA, and 1-CTA tcgen05 block-scaled
-MMAs accumulate 128x256 tiles in TMEM. The scheduler warp ends the tile stream
-at ``num_non_exiting_tiles``; A rows at or past a tile's mn_limit are not read.
-"""
-
+from .utils import prefetch_b_tile
 
 # FlashInfer monkey-patches the tile scheduler here for nvidia-cutlass-dsl < 4.4
 # (no cutlass.__version__); the vendored copy requires a newer DSL instead.
@@ -109,9 +107,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # source's whole-dispatch counter reached epoch + 1). 0 = off.
         self.stream_group = stream_group
         self.stream_sources = stream_sources
-        # qwen4_mega_moe: object with ``num_ctas``, ``RING``, ``fit(smem,
-        # warps)`` (a copy sized to the B stages, with ``warps``) and ``run(peers,
-        # rank, lws, cta, smem, mbars)``. Its first ``num_ctas`` CTAs run it
+        # qwen4_mega_moe: object with `num_ctas`, `RING`, `fit(smem, warps)`
+        # (a copy sized to the B stages, with `warps`) and `run(peers, rank,
+        # lws, cta, smem, mbars)`. Its first `num_ctas` CTAs run it
         # (staging in the B stages) before their roles; tiles are then claimed
         # from a counter, so these CTAs join the GEMM once done.
         self.pusher = pusher
@@ -128,7 +126,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # it once the tile lists are complete), then prefetch the listed
         # experts.
         self.prefetch_tables = prefetch_tables
-        # qwen4_mega_moe: with ``sfa_warp_k`` (the static K) warp 11 loads the
+        # qwen4_mega_moe: with `sfa_warp_k` (the static K) warp 11 loads the
         # A scales, 16 B per row and K-tile and SFA_AHEAD K-tiles ahead,
         # instead of 4 B LDGSTS per row and scale atom in the A warps.
         self.sfa_warp = sfa_warp_k > 0
@@ -663,7 +661,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         """Next linear tile from a global counter (same order as static)."""
         idx = cutlass.Int32(0)
         if cute.arch.lane_idx() == 0:
-            idx = ptx.atom_add_gpu(tile_ctr, 1)
+            idx = cute.arch.atomic_add(
+                ptx.gptr(tile_ctr), 1, sem="relaxed", scope="gpu"
+            )
         idx = cute.arch.shuffle_sync(idx, 0)
         return tile_sched._get_current_work_for_linear_idx(idx)
 
@@ -749,7 +749,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         ]
                     else:
                         w[k_tile] = [
-                            ptx.ld_v4(srcs[j] + k_tile * sf_ktile_bytes)
+                            ptx_mem.ld_global_v4(srcs[j] + k_tile * sf_ktile_bytes)
                             for j in range(4)
                         ]
                 kt = k_tile - SFA_AHEAD
@@ -764,7 +764,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             w[kt][2][b],
                             w[kt][3][b],
                         )
-                    ptx.fence_proxy_async_shared()
+                    cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.sync_warp()
                     if lane == 0:
                         cute.arch.mbarrier_arrive(a_pipeline.producer_get_barrier(st))
@@ -1177,7 +1177,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     wait_epoch,
                     bidz,
                     storage.sB.data_ptr().toint(),
-                    storage.push_mbar.data_ptr().toint(),
+                    storage.push_mbar.data_ptr(),
                 )
 
         #
@@ -1735,9 +1735,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                     tma_bar = b_pipeline.producer_get_barrier(b_producer_state)
                     b_policy = (
-                        cutlass.Int64(ptx.L2_EVICT_FIRST)
-                        if cutlass.const_expr(self.evict_first_b)
-                        else None
+                        EVICT_FIRST if cutlass.const_expr(self.evict_first_b) else None
                     )
 
                     if cutlass.const_expr(self.mcast_tiles):
@@ -2372,8 +2370,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             ),
                             (norm_const, norm_const),
                         )
-                        acc_scale_min0 = fmin(acc_scale[0], fp32_max, nan=True)
-                        acc_scale_min1 = fmin(acc_scale[1], fp32_max, nan=True)
+                        acc_scale_min0 = cute.arch.fmin(
+                            acc_scale[0], fp32_max, nan=True
+                        )
+                        acc_scale_min1 = cute.arch.fmin(
+                            acc_scale[1], fp32_max, nan=True
+                        )
 
                         vec0 = tTR_rAcc_frg[None, vi]
                         vec1 = tTR_rAcc_frg[None, vi + 1]
@@ -2744,29 +2746,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         )
 
         return tile_sched_params, grid
-
-    @staticmethod
-    def can_implement(
-        mma_tiler_mn: tuple[int, int],
-        cluster_shape_mn: tuple[int, int],
-        m: int,
-        n: int,
-        k: int,
-        l: int,  # noqa: E741
-        mcast_tiles: int = 0,
-    ) -> bool:
-        """Whether the kernel supports this tile, cluster and (m, n, k, l)."""
-        if tuple(mma_tiler_mn) != (128, 256) or mcast_tiles not in (0, 2):
-            return False
-        cluster_m = mcast_tiles if mcast_tiles else 1
-        if tuple(cluster_shape_mn) != (cluster_m, 1):
-            return False
-        # 16 B aligned K-major FP4 rows of A and B
-        if k % 32:
-            return False
-        # The SFC store has no column predicate, so a partial N tile would
-        # write past the end of the output row.
-        return n % mma_tiler_mn[1] == 0
 
     @cute.jit
     def wrapper(

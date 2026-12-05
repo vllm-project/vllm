@@ -37,16 +37,10 @@ HIDDEN, INTER, NUM_EXPERTS, TOP_K = 2560, 640, 512, 10
 
 
 @contextmanager
-def dep_rank(
-    env: dict[str, str],
-    port: int | None,
-    capacity: int,
-    overrides: dict[str, int] | None = None,
-) -> Iterator:
+def dep_rank(env: dict[str, str], port: int | None, capacity: int) -> Iterator:
     """One rank of a DEP deployment with `--moe-backend qwen4_mega_moe` and up
     to `capacity` tokens per rank; yields the VllmConfig. `env` / `port`
-    complete the torch.distributed environment (empty under torchrun);
-    `overrides` replace switch points of the layers' shared workspace."""
+    complete the torch.distributed environment (empty under torchrun)."""
     if port is not None:
         env = {**env, "MASTER_PORT": str(port)}
     set_env_vars_and_device(env)
@@ -63,10 +57,6 @@ def dep_rank(
         vllm_config.parallel_config.data_parallel_rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         init_workspace_manager(device)
-        if overrides:
-            from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
-
-            get_workspace(get_ep_group().device_group, capacity, device, overrides)
         yield vllm_config
 
 

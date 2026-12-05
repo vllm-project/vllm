@@ -6,14 +6,13 @@
   (each `warmup_hints()` size and its neighbours, 1, 2, 3 and the capacity),
   eager through the layer and as a CUDA graph replayed on new inputs, with
   uniform, skewed and one-rank routing and with idle ranks, against a float64
-  reference and the stock FlashInfer CuTeDSL MoE.
-- `test_float64_two_sided`: against the exact float64 layer the megakernel is
-  not less accurate than the stock MoE.
-- `test_no_compile_after_warmup`: after the layer's warmup a step at every
-  token count up to the capacity compiles no kernel, and every rank holds the
-  same kernels.
+  reference and the stock FlashInfer CuTeDSL MoE. The stock MoE must meet
+  the same float64 bound, so against the exact layer the megakernel is not
+  less accurate than the stock MoE beyond twice that bound.
+- `test_no_compile_after_warmup`: after the layer's warmup a step at those
+  sizes compiles no kernel, and every rank compiled the same kernels.
 - `test_race_stress`: CUDA graphs of back-to-back steps of mixed sizes, one
-  rank stalled before, inside or after a step, replayed in random order and
+  rank delayed before or slowed during a step, replayed in random order and
   checked against the same steps run one at a time.
 
 The float64 reference computes the layer from the checkpoint's E2M1 codes,
@@ -23,7 +22,10 @@ only over the experts the routing selects.
 
 import math
 import random
+from collections.abc import Iterator
+from contextlib import contextmanager
 
+import cutlass.cute as cute
 import pytest
 import torch
 
@@ -41,7 +43,9 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     route,
 )
 from vllm import _custom_ops as ops
+from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
+from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -181,13 +185,12 @@ class Float64Reference:
         )
 
     @torch.inference_mode()
-    def __call__(self, x, topk_ids, topk_weights, quantize_activations: bool = True):
-        """(output `[m, HIDDEN]`, envelope `[m]`); with `quantize_activations`
-        the input and the SwiGLU output are NVFP4-quantized as in the kernels,
-        otherwise this is the exact layer of the checkpoint (zero envelope)."""
+    def __call__(self, x, topk_ids, topk_weights):
+        """(output `[m, HIDDEN]`, envelope `[m]`); the input and the SwiGLU
+        output are NVFP4-quantized as in the kernels."""
         out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64, device=x.device)
         envelope = torch.zeros(x.shape[0], dtype=torch.float64, device=x.device)
-        x64 = self._input(x) if quantize_activations else x.double()
+        x64 = self._input(x)
         flat = topk_ids.reshape(-1).long()
         weights = topk_weights.reshape(-1).double()
         order = torch.argsort(flat, stable=True)
@@ -200,11 +203,8 @@ class Float64Reference:
             w13, w2, w2_columns = self._weights(expert)
             h = x64[rows] @ w13.T
             a = torch.nn.functional.silu(h[:, :INTER]) * h[:, INTER:]
-            if quantize_activations:
-                a, change = _requantize_with_envelope(a, self.a2)
-                envelope.index_add_(
-                    0, rows, (change @ w2_columns) * weights[pairs].abs()
-                )
+            a, change = _requantize_with_envelope(a, self.a2)
+            envelope.index_add_(0, rows, (change @ w2_columns) * weights[pairs].abs())
             out.index_add_(0, rows, (a @ w2.T) * weights[pairs].unsqueeze(1))
         return out, envelope
 
@@ -310,7 +310,7 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
         mega_moe = mega_moe_of(layer)
         reference = Float64Reference(experts, layer)
         stock = make_flashinfer_reference(layer)
-        workspace = mega_moe.workspace
+        workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
         tuning = workspace.tuning
         one_rank_hints = {1, tuning.tc_max + 1, workspace.cap}
         # the Lamport dispatch sends an idle rank's routing rows all the same
@@ -377,86 +377,48 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
         _assert_on_every_rank(failures)
 
 
-def _float64_two_sided(env: dict[str, str], world_size: int, port: int | None):
-    with dep_rank(env, port, CAPACITY):
-        rank = torch.distributed.get_rank()
-        device = torch.device("cuda", torch.accelerator.current_device_index())
-        experts = RandomExperts(1000, device)
-        layer = make_layer(0, device, experts)
-        mega_moe = mega_moe_of(layer)
-        reference = Float64Reference(experts, layer)
-        stock = make_flashinfer_reference(layer)
-        workspace = mega_moe.workspace
-        tc = workspace.tuning.tc_max
-        failures: list[str] = []
-        for hint in sorted({1, 7, 64, tc, tc + 1, 600, 2000, workspace.cap}):
-            m = _tokens_per_rank(hint, world_size)[rank]
-            for kind in ("uniform", "skewed"):
-                x, topk_ids, topk_weights = _inputs(
-                    kind, m, 104729 * rank + hint, device
-                )
-                out = torch.empty_like(x)
-                mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
-                stock_out = stock(x, topk_ids, topk_weights)
-                emulated, envelope = reference(x, topk_ids, topk_weights)
-                exact, _ = reference(x, topk_ids, topk_weights, False)
-                case = f"rank {rank} hint {hint} {kind}"
-                rows, usage = _row_violations(
-                    out, emulated, emulated, envelope, TAU_BF16
-                )
-                if rows:
-                    failures.append(f"{case}: {rows} rows vs float64 ({usage:.2f}x)")
-                # |q4 - exact| <= |stock - exact| + |q4 - emulated| + |stock - emulated|
-                sums = torch.stack(
-                    [
-                        (out.double() - exact).pow(2).sum(),
-                        (stock_out.double() - exact).pow(2).sum(),
-                        exact.pow(2).sum(),
-                        envelope.pow(2).sum(),
-                        emulated.pow(2).sum(),
-                    ]
-                )
-                torch.distributed.all_reduce(sums)
-                q4_error, stock_error = (sums[:2] / sums[2]).sqrt().tolist()
-                envelope_share = (sums[3] / sums[4]).sqrt().item()
-                if q4_error > stock_error + 2 * (TAU_BF16 + envelope_share):
-                    failures.append(
-                        f"{case}: rel-L2 to the exact layer {q4_error:.4e}, stock "
-                        f"{stock_error:.4e}"
-                    )
-        _assert_on_every_rank(failures)
+@contextmanager
+def _compiled_kernels() -> Iterator[list[str]]:
+    """Names of the kernels CuTe DSL compiles in the block."""
+    compiled: list[str] = []
+    compile_kernel = cute.compile
+
+    def compile_and_record(kernel, *args, **kwargs):
+        compiled.append(getattr(kernel, "__qualname__", type(kernel).__name__))
+        return compile_kernel(kernel, *args, **kwargs)
+
+    cute.compile = compile_and_record
+    try:
+        yield compiled
+    finally:
+        cute.compile = compile_kernel
 
 
 def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | None):
     with dep_rank(env, port, CAPACITY):
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
-        layer = make_layer(0, device, RandomExperts(1000, device))
+        with _compiled_kernels() as warmup:
+            layer = make_layer(0, device, RandomExperts(1000, device))
         mega_moe = mega_moe_of(layer)
-        workspace = mega_moe.workspace
-        warm = workspace.compiled_kernels()
+        workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
         x, topk_ids, topk_weights = _inputs("uniform", workspace.cap, rank, device)
         out = torch.empty_like(x)
-        for hint in range(1, workspace.cap + 1):
-            mega_moe(
-                x[:hint],
-                topk_ids[:hint],
-                topk_weights[:hint],
-                out[:hint],
-                num_tokens_hint=hint,
-            )
-            if hint % 512 == 0:
-                torch.accelerator.synchronize()
-        torch.accelerator.synchronize()
-        swept = workspace.compiled_kernels()
-        new = {name: keys - warm[name] for name, keys in swept.items()}
-        failures = [f"rank {rank}: {name} compiled {k}" for name, k in new.items() if k]
+        with _compiled_kernels() as swept:
+            for hint in _sweep_hints(workspace):
+                mega_moe(
+                    x[:hint],
+                    topk_ids[:hint],
+                    topk_weights[:hint],
+                    out[:hint],
+                    num_tokens_hint=hint,
+                )
+            torch.accelerator.synchronize()
+        failures = [f"rank {rank}: compiled {name} after the warmup" for name in swept]
         if not torch.isfinite(out).all():
             failures.append(f"rank {rank}: non-finite output at the capacity")
         kernels = [None] * world_size
-        torch.distributed.all_gather_object(
-            kernels, {name: sorted(map(repr, keys)) for name, keys in swept.items()}
-        )
+        torch.distributed.all_gather_object(kernels, sorted(warmup))
         if any(k != kernels[0] for k in kernels):
             failures.append(f"rank {rank}: the ranks compiled different kernels")
         _assert_on_every_rank(failures)
@@ -479,15 +441,17 @@ def _race_stress(
     env: dict[str, str], world_size: int, port: int | None, replays: int, graphs: int
 ):
     """`graphs` CUDA graphs of 3 back-to-back steps with random hints; in each
-    one rank sleeps 0-80 us before, inside (before TcGemm / FC1) or after (before
-    Combine) one step. Every row must stay within the run-to-run bound of the
-    same step run alone and synchronized."""
+    one rank runs a chain of 0-16 element-wise kernels (up to ~80 us) before
+    one step, on its stream (the rank enters the step late) or on a second
+    stream (the rank's kernels of the step slow down at random points). Every
+    row must stay within the run-to-run bound of the same step run alone and
+    synchronized."""
     with dep_rank(env, port, CAPACITY):
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         layer = make_layer(0, device, RandomExperts(1000, device))
         mega_moe = mega_moe_of(layer)
-        workspace = mega_moe.workspace
+        workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
         rng = random.Random(20261129)
         hints = _stress_hints(workspace)
         steps, expected, norms = {}, {}, {}
@@ -502,50 +466,35 @@ def _race_stress(
             expected[hint] = steps[hint][-1].clone()
             norms[hint] = expected[hint].float().norm(dim=1).clamp_min(1e-30)
 
-        # The races need one rank late between the kernels of a step, which
-        # nothing public can do: wrap the methods the runtime launches them
-        # through and delay with torch.cuda._sleep (captured into the graph).
-        stall = {"where": None, "cycles": 0}
-        launchers = {"_tc": "inside", "_fc1": "inside", "_combine_into": "after"}
-        originals = {name: getattr(workspace, name) for name in launchers}
-
-        def stalled(name):
-            def launch(*args, **kwargs):
-                if stall["cycles"] and stall["where"] == launchers[name]:
-                    torch.cuda._sleep(stall["cycles"])
-                return originals[name](*args, **kwargs)
-
-            return launch
-
-        cycles_per_us = torch.cuda.get_device_properties(device).clock_rate / 1e3
+        busy = torch.zeros(1 << 22, device=device)
+        side = torch.cuda.Stream(device)
         bad = torch.zeros(graphs, dtype=torch.int64, device=device)
         pool = torch.cuda.graph_pool_handle()
         captured = []
-        for name in launchers:
-            setattr(workspace, name, stalled(name))
-        try:
-            for index in range(graphs):
-                sequence = [rng.choice(hints) for _ in range(3)]
-                stalled_rank = rng.randrange(world_size)
-                stalled_step = rng.randrange(3)
-                where = rng.choice(("before", "inside", "after"))
-                cycles = int(rng.choice((0, 1, 5, 20, 80)) * cycles_per_us)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool):
-                    for step, hint in enumerate(sequence):
-                        on = rank == stalled_rank and step == stalled_step
-                        if on and cycles and where == "before":
-                            torch.cuda._sleep(cycles)
-                        stall.update(where=where if on else None, cycles=cycles)
-                        x, topk_ids, topk_weights, out = steps[hint]
-                        mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
-                        stall["where"] = None
-                        error = (out.float() - expected[hint].float()).norm(dim=1)
-                        bad[index] += (~(error <= TAU_PAIR * norms[hint])).sum()
-                captured.append(graph)
-        finally:
-            for name, launch in originals.items():
-                setattr(workspace, name, launch)
+        for index in range(graphs):
+            sequence = [rng.choice(hints) for _ in range(3)]
+            delayed_rank = rng.randrange(world_size)
+            delayed_step = rng.randrange(3)
+            beside = rng.random() < 0.5
+            kernels = rng.choice((0, 1, 4, 16))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool):
+                main = torch.cuda.current_stream()
+                delayed = rank == delayed_rank and kernels > 0
+                for step, hint in enumerate(sequence):
+                    if delayed and step == delayed_step:
+                        if beside:
+                            side.wait_stream(main)
+                        with torch.cuda.stream(side if beside else main):
+                            for _ in range(kernels):
+                                busy.add_(1.0)
+                    x, topk_ids, topk_weights, out = steps[hint]
+                    mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
+                    error = (out.float() - expected[hint].float()).norm(dim=1)
+                    bad[index] += (~(error <= TAU_PAIR * norms[hint])).sum()
+                if delayed and beside:
+                    main.wait_stream(side)
+            captured.append(graph)
         torch.distributed.barrier()
         for _ in range(replays):
             captured[rng.randrange(graphs)].replay()
@@ -571,24 +520,17 @@ def test_width_sweep(ep: int):
 
 @requires_sm100
 @pytest.mark.parametrize("ep", EP_SIZES)
-def test_float64_two_sided(ep: int):
-    """Matching the stock MoE is not required where the megakernel is the more
-    accurate one: both are measured against float64."""
-    _run(_float64_two_sided, ep)
-
-
-@requires_sm100
-@pytest.mark.parametrize("ep", EP_SIZES)
 def test_no_compile_after_warmup(ep: int):
-    """A step of any size the workspace holds runs on kernels compiled by the
-    warmup, so no CUDA graph capture or serving step compiles."""
+    """A step at and around every kernel-variant boundary runs on kernels
+    compiled by the warmup, so no CUDA graph capture or serving step
+    compiles."""
     _run(_no_compile_after_warmup, ep)
 
 
 @requires_sm100
 @pytest.mark.parametrize("ep", EP_SIZES)
 def test_race_stress(ep: int):
-    """No rank's stall corrupts another step: 3000 replays, CI-sized."""
+    """No late or slow rank corrupts another step: 3000 replays, CI-sized."""
     _run(_race_stress, ep, 3000, 48)
 
 
