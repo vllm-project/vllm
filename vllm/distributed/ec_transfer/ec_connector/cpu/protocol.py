@@ -16,7 +16,7 @@ import msgspec
 
 # Bump when the wire format or tensor/block layout changes in a
 # backward-incompatible way. Peers reject mismatched versions.
-EC_CONNECTOR_VERSION: int = 3
+EC_CONNECTOR_VERSION: int = 4
 
 
 class XferStatus(enum.IntEnum):
@@ -46,10 +46,12 @@ class XferReq(  # type: ignore[call-arg]
 
     mm_hash: str
     compatibility_hash: str
-    # Consumer's session identity. Together with mm_hash it uniquely identifies
-    # this transfer on both sides: the producer keys its active xfers by
-    # (session_id, mm_hash), and the NIXL notif_msg carries the same pair.
+    # Consumer's session identity. Together with request_id and mm_hash it
+    # uniquely identifies this transfer attempt on both sides: the producer
+    # keys its active grants by (session_id, request_id, mm_hash), and the
+    # NIXL notif_msg carries the same tuple.
     session_id: str = ""
+    request_id: int = 0
     connector_version: int = EC_CONNECTOR_VERSION
 
 
@@ -67,9 +69,11 @@ class XferAck(  # type: ignore[call-arg]
 
     mm_hash: str
     status: XferStatus
-    # Consumer's session_id echoed back from XferReq. Together with mm_hash it
-    # identifies the exact transfer; the consumer uses both to build notif_msg.
+    # Consumer's session_id and request_id echoed back from XferReq on every
+    # response (OK and NACK) so the consumer can drop stale replies from timed-
+    # out attempts and build a per-grant completion notif_msg.
     session_id: str = ""
+    request_id: int = 0
     src_block_indices: list[int] = []
     agent_metadata: bytes = b""
     mem_descriptor: bytes = b""

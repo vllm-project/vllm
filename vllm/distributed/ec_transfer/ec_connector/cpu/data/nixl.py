@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NIXL-backed data-plane transport for ECCPUConnector."""
 
+import time
 from typing import Any
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
@@ -18,6 +19,10 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 _NIXL_DRAM = "DRAM"
 _NIXL_DRAM_DEVICE_ID = 0
+# Transports whose unreleased READs did not settle before deregister(). Kept
+# alive until process exit so the underlying NIXL agent and registered memory
+# outlive any in-flight RDMA writes.
+_UNSETTLED: list["NixlDataTransport"] = []
 
 
 class NixlDataTransport(DataTransport):
@@ -41,17 +46,29 @@ class NixlDataTransport(DataTransport):
         block_size_bytes: int,
         total_size_bytes: int,
         num_threads: int = 1,
+        region: Any = None,
     ) -> None:
         if NixlWrapper is None or nixl_agent_config is None:
             raise RuntimeError(
                 "ECCPUConnector requires NIXL; "
                 "install the `nixl` package or set ec_transport to another transport."
             )
+        # Optional reference to the registered memory view (e.g. ECSharedRegion
+        # blocks tensor). Held so that if this transport is retained in
+        # _UNSETTLED at shutdown, the backing mmap stays alive until exit.
+        self._region = region
         # agent_name → remote dlist handle (from add_remote_peer, used by post_read)
         self._peer_handles: dict[str, int] = {}
+        # Transfer handles that could not be safely released while still in
+        # flight (or whose state could not be verified terminal). Kept so
+        # xfer_in_flight() / region_in_use() hold their target blocks and
+        # registered memory until each transfer reaches a confirmed terminal
+        # state.
+        self._parked: list[Any] = []
         # None until the local region is registered, so deregister() is safe on
         # a transport whose registration failed part-way.
         self._reg_descs: Any = None
+        self._deregister_deferred: bool = False
 
         self._nixl = NixlWrapper(
             agent_name,
@@ -128,6 +145,7 @@ class NixlDataTransport(DataTransport):
         agent_name: str,
         remote_indices: list[int],
         notif_msg: bytes,
+        deadline: float | None = None,
     ) -> Any:
         if len(local_indices) != len(remote_indices):
             raise ValueError(
@@ -143,6 +161,17 @@ class NixlDataTransport(DataTransport):
             remote_indices,
             notif_msg=notif_msg,
         )
+        if deadline is not None and time.monotonic() >= deadline:
+            # The producer pin lease may have expired during descriptor prep;
+            # release the unsubmitted handle instead of issuing the READ.
+            try:
+                self._nixl.release_xfer_handle(handle)
+            except Exception:
+                logger.warning(
+                    "EC: release_xfer_handle failed for unsubmitted expired handle",
+                    exc_info=True,
+                )
+            return None
         self._nixl.transfer(handle)
         return handle
 
@@ -152,17 +181,123 @@ class NixlDataTransport(DataTransport):
     def check_xfer_state(self, handle: Any) -> str:
         return self._nixl.check_xfer_state(handle)
 
+    def _park_handle(self, handle: Any) -> None:
+        if handle not in self._parked:
+            self._parked.append(handle)
+
+    def _unpark_handle(self, handle: Any) -> None:
+        if handle in self._parked:
+            self._parked.remove(handle)
+
     def release_xfer_handle(self, handle: Any) -> None:
+        try:
+            state = self._nixl.check_xfer_state(handle)
+        except Exception:
+            logger.warning(
+                "EC: check_xfer_state failed before release_xfer_handle; "
+                "keeping transfer quarantined",
+                exc_info=True,
+            )
+            self._park_handle(handle)
+            return
+        if state == "PROC":
+            # Do not call NIXL's release_xfer_handle() while the READ is still
+            # in progress: NIXL/UCX <= 1.5.2 (before ai-dynamo/nixl#2540) can
+            # return success while RDMA writes continue, and newer releases
+            # refuse releasing an in-flight handle anyway. Park the handle and
+            # defer release until it reaches a confirmed terminal state.
+            logger.warning(
+                "EC: deferring release_xfer_handle while NIXL READ is still in flight"
+            )
+            self._park_handle(handle)
+            return
         try:
             self._nixl.release_xfer_handle(handle)
         except Exception:
             logger.warning("EC: release_xfer_handle failed", exc_info=True)
+            try:
+                retry_state = self._nixl.check_xfer_state(handle)
+            except Exception:
+                logger.warning(
+                    "EC: check_xfer_state failed after release_xfer_handle error; "
+                    "keeping transfer quarantined",
+                    exc_info=True,
+                )
+                self._park_handle(handle)
+                return
+            if retry_state == "PROC":
+                self._park_handle(handle)
+            else:
+                self._unpark_handle(handle)
+            return
+        self._unpark_handle(handle)
+
+    def _poll_parked_handle(self, handle: Any) -> bool:
+        """Return True while *handle* may still write into local memory.
+
+        Fails closed on check_xfer_state() errors: only once NIXL reports a
+        confirmed terminal state (anything other than 'PROC') does this retry
+        release_xfer_handle() and remove *handle* from _parked.
+        """
+        try:
+            state = self._nixl.check_xfer_state(handle)
+        except Exception:
+            logger.warning(
+                "EC: check_xfer_state failed for quarantined handle; "
+                "keeping transfer quarantined",
+                exc_info=True,
+            )
+            return True
+        if state == "PROC":
+            return True
+        try:
+            self._nixl.release_xfer_handle(handle)
+        except Exception:
+            logger.warning(
+                "EC: deferred release_xfer_handle failed after transfer settled",
+                exc_info=True,
+            )
+        self._unpark_handle(handle)
+        return False
+
+    def xfer_in_flight(self, handle: Any) -> bool:
+        if handle not in self._parked:
+            return False
+        return self._poll_parked_handle(handle)
+
+    def _reap_parked(self) -> None:
+        for handle in list(self._parked):
+            self._poll_parked_handle(handle)
+
+    def region_in_use(self) -> bool:
+        self._reap_parked()
+        # If deregister() previously deferred deregister_memory() because reads
+        # were in flight, and those reads have since settled, finish
+        # deregistering before telling the caller it is safe to unmap.
+        if not self._parked and self._deregister_deferred:
+            self.deregister()
+        return bool(self._parked) or self._deregister_deferred
 
     def deregister(self) -> None:
         if self._reg_descs is None:
+            self._deregister_deferred = False
+            return
+        self._reap_parked()
+        if self._parked:
+            self._deregister_deferred = True
+            logger.warning(
+                "EC: %d NIXL READ(s) still in flight at deregister; keeping "
+                "memory registered and mapped until the process exits",
+                len(self._parked),
+            )
+            if self not in _UNSETTLED:
+                _UNSETTLED.append(self)
             return
         try:
             self._nixl.deregister_memory(self._reg_descs)
         except Exception:
             logger.warning("EC: deregister failed", exc_info=True)
         self._reg_descs = None
+        self._deregister_deferred = False
+        if self in _UNSETTLED:
+            _UNSETTLED.remove(self)
