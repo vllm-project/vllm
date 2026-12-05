@@ -47,6 +47,8 @@ from pathlib import Path
 
 from utils import GuideLLM, KVCacheCalibration, VLLMServer
 
+FS_SCRATCH = "bench-scratch"
+
 """
 Parts of the benchmark are built for the gpt-oss-120b model.
  1. gpt-oss-120b has 2 attention groups FA and SWA.
@@ -422,6 +424,8 @@ class BenchmarkRun:
     def _cleanup(self) -> None:
         if self.mode == "fs":
             assert self.fs_options is not None
+            assert self.fs_options.root_dir.is_dir()
+            assert self.fs_options.root_dir.name == FS_SCRATCH
             root_dir = self.fs_options.root_dir
             root_dir.mkdir(parents=True, exist_ok=True)
             for entry in root_dir.iterdir():
@@ -587,6 +591,9 @@ def parse_fs_options(
         return None
     if args.fs_dir is None:
         parser.error("--mode fs requires --fs-dir")
+    # Create a scratch benchmark folder in --fs-dir so the benchmark
+    # can confidently clean it up after each run.
+    args.fs_dir = args.fs_dir / FS_SCRATCH
     return FsOptions(args.fs_dir, args.fs_read_threads, args.fs_write_threads)
 
 
