@@ -206,6 +206,14 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @property
+    def supports_mrope_kv_cache_isolation(self) -> bool:
+        """Whether the connector honors a request's shared KV cache opt-out.
+
+        A connector may still transfer request-owned KV to its peer.
+        """
+        return False
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"

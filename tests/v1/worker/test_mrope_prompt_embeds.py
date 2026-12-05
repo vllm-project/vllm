@@ -12,6 +12,7 @@ import torch
 from transformers import Qwen2VLConfig
 
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+from vllm.inputs import TokensPrompt
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
@@ -33,7 +34,10 @@ class FakeMRoPEModel(torch.nn.Module, SupportsMRoPE):
 
 
 def _add_request(
-    tmp_path, prompt_token_ids: list[int] | None, prompt_embeds: torch.Tensor | None
+    tmp_path,
+    prompt_token_ids: list[int] | None,
+    prompt_embeds: torch.Tensor | None,
+    transferred_position_delta: int | None = None,
 ) -> RopeState:
     """Schedule a new request the way the scheduler does and add it to a
     model state with M-RoPE; return the initialized RoPE state."""
@@ -43,6 +47,7 @@ def _add_request(
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
         prompt_embeds=prompt_embeds,
+        transferred_mrope_position_delta=transferred_position_delta,
     )
     new_req_data = NewRequestData.from_request(
         request, ([0],), request.prefill_token_ids, uses_mrope=True
@@ -96,3 +101,44 @@ def test_mrope_positions_initialized(
     expected = torch.arange(num_tokens, dtype=torch.int32).expand(NUM_DIMS, -1)
     torch.testing.assert_close(positions, expected)
     assert rope_state.get_prefill_delta(0) == 0
+
+
+def test_worker_applies_resolved_mrope_positions(tmp_path):
+    transferred_position_delta = 2
+    prompt_token_ids = [1, 2, 3, 4]
+    num_tokens = len(prompt_token_ids)
+    rope_state = _add_request(
+        tmp_path, prompt_token_ids, None, transferred_position_delta
+    )
+    expected = torch.arange(num_tokens, dtype=torch.int32) + transferred_position_delta
+    torch.testing.assert_close(
+        rope_state.read_prefill_positions(0, num_tokens).cpu(),
+        expected.expand(NUM_DIMS, -1),
+    )
+    assert rope_state.get_prefill_delta(0) == transferred_position_delta
+
+
+def test_transferred_mrope_positions_skip_existing_cache(vllm_runner):
+    with vllm_runner(
+        "Qwen/Qwen3-VL-2B-Instruct",
+        enforce_eager=True,
+        max_model_len=128,
+        block_size=16,
+        enable_prefix_caching=True,
+        kv_offloading_size=1,
+    ) as runner:
+        llm = runner.get_llm()
+        prompt = TokensPrompt(prompt_token_ids=list(range(100, 133)))
+        params = SamplingParams(temperature=0, max_tokens=1)
+        llm.generate(prompt, params, use_tqdm=False)
+        warm = llm.generate(prompt, params, use_tqdm=False)[0]
+        assert warm.num_cached_tokens == 32
+
+        transferred = SamplingParams(
+            temperature=0,
+            max_tokens=1,
+            extra_args={"kv_transfer_params": {"mrope_position_delta": 2}},
+        )
+        output = llm.generate(prompt, transferred, use_tqdm=False)[0]
+        assert output.num_cached_tokens == 0
+        assert len(output.outputs[0].token_ids) == 1

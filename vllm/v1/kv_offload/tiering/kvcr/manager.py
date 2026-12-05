@@ -284,6 +284,8 @@ _RETAINED_NATIVE_BUFFERS: list[object] = []
 class KVCRSecondaryTierManager(SecondaryTierManager):
     """Secondary tier wrapper around the KVCR KV P2P API."""
 
+    supports_request_cache_bypass: ClassVar[bool] = True
+
     # Serves framework pin requests from serve_external_requests(), but only
     # once per step for now: opting in would also poll the KVCR library from
     # the tiering manager's polling thread, which it is not yet verified to

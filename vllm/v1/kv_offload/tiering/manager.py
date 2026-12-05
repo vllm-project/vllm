@@ -379,6 +379,13 @@ class TieringOffloadingManager(OffloadingManager):
 
     @property
     @override
+    def supports_request_cache_bypass(self) -> bool:
+        return self.primary_tier.supports_request_cache_bypass and all(
+            tier.supports_request_cache_bypass for tier in self.secondary_tiers
+        )
+
+    @property
+    @override
     def lock(self) -> threading.Lock:
         return self._lock
 

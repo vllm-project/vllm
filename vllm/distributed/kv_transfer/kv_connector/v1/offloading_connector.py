@@ -80,6 +80,13 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @property
+    def supports_mrope_kv_cache_isolation(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.manager.supports_request_cache_bypass
+        )
+
+    @property
     def supports_transfer_polling(self) -> bool:
         return True
 
@@ -169,6 +176,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
+        if request.skip_shared_kv_cache:
+            return 0, False
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
             num_computed_tokens,

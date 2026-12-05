@@ -259,7 +259,11 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and request.prefix_cache_hit_limit != 0
+        return (
+            self.enable_caching
+            and not request.skip_shared_kv_cache
+            and request.prefix_cache_hit_limit != 0
+        )
 
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.
@@ -1009,6 +1013,8 @@ class KVCacheManager:
         block before request cleanup, then releases the pin when every worker
         reports the store job complete.
         """
+        if request.skip_shared_kv_cache:
+            return []
         offloads: list[tuple[int, int, int]] = []
         for mgr in self.coordinator.single_type_managers:
             finalized = mgr.finalize_partial_tail_offload(

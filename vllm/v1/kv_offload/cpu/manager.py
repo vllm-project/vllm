@@ -68,6 +68,11 @@ class CPUOffloadingManager(OffloadingManager):
     to the CachePolicy implementation.
     """
 
+    @property
+    @override
+    def supports_request_cache_bypass(self) -> bool:
+        return True
+
     def __init__(
         self,
         num_chunks: int,

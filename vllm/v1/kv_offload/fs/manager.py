@@ -41,6 +41,11 @@ class FSOffloadingManager(OffloadingManager):
     file on disk.
     """
 
+    @property
+    @override
+    def supports_request_cache_bypass(self) -> bool:
+        return True
+
     def __init__(
         self,
         file_mapper: FileMapper,

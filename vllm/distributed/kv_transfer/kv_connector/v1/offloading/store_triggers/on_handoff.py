@@ -147,7 +147,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             if not entries:
                 continue
             req_status = req_states.get(req_id)
-            assert req_status is not None
+            if req_status is None:
+                continue
             req = req_status.req
             cache_hit_alignment = self._config.cache_hit_alignment_tokens
             assert cache_hit_alignment is not None

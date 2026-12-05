@@ -950,6 +950,8 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        if request.skip_shared_kv_cache:
+            return
         req_context = _create_req_context(request, self)
         req_status = RequestOffloadState(
             config=self.config,
@@ -1234,6 +1236,10 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
+        if request.skip_shared_kv_cache:
+            assert num_external_tokens == 0
+            self._track_block_writes(blocks.get_block_ids())
+            return
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
@@ -1382,6 +1388,17 @@ class OffloadingConnectorScheduler:
             self._chunks_being_loaded.update(keys_to_load)
         req_status.partial_tail_boundary = None
 
+    def _track_block_writes(
+        self, block_id_groups: tuple[list[int], ...], local_prefix_tokens: int = 0
+    ) -> None:
+        for group_idx, group_blocks in enumerate(block_id_groups):
+            if group_idx not in self._groups_sharing_offload_pool:
+                continue
+            num_prefix_blocks = self._num_prefix_blocks(group_idx, local_prefix_tokens)
+            self._current_batch_write_candidate_block_ids.update(
+                bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
+            )
+
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """Update request states from the Scheduler's output."""
         # new_block_ids_end[req_id][i] = end of pre-existing block_ids for
@@ -1390,7 +1407,12 @@ class OffloadingConnectorScheduler:
         new_block_ids_end: dict[str, tuple[int, ...]] = {}
 
         for req_id, block_id_groups, is_full_table in yield_req_data(scheduler_output):
-            req_status = self._req_status[req_id]
+            req_status = self._req_status.get(req_id)
+            if req_status is None:
+                if block_id_groups:
+                    # Isolated requests can still reuse a pending store's pages.
+                    self._track_block_writes(block_id_groups)
+                continue
             req_status.update_offload_keys()
 
             if is_full_table:
@@ -1413,15 +1435,7 @@ class OffloadingConnectorScheduler:
                         local_prefix_tokens = min(
                             local_prefix_tokens, req_status.req.num_computed_tokens
                         )
-                for group_idx, group_blocks in enumerate(block_id_groups):
-                    if group_idx not in self._groups_sharing_offload_pool:
-                        continue
-                    num_prefix_blocks = self._num_prefix_blocks(
-                        group_idx, local_prefix_tokens
-                    )
-                    self._current_batch_write_candidate_block_ids.update(
-                        bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
-                    )
+                self._track_block_writes(block_id_groups, local_prefix_tokens)
 
         self._current_batch_write_candidate_block_ids.update(
             bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
@@ -1546,8 +1560,16 @@ class OffloadingConnectorScheduler:
             )
         self._update_req_states(scheduler_output)
         schedule_end_context = ScheduleEndContext(
-            new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
-            preempted_req_ids=scheduler_output.preempted_req_ids or (),
+            new_req_ids=[
+                req.req_id
+                for req in scheduler_output.scheduled_new_reqs
+                if req.req_id in self._req_status
+            ],
+            preempted_req_ids=(
+                scheduler_output.preempted_req_ids & self._req_status.keys()
+                if scheduler_output.preempted_req_ids
+                else ()
+            ),
         )
 
         # Flush jobs for preempted requests.
@@ -1834,6 +1856,8 @@ class OffloadingConnectorScheduler:
             returned by the engine.
 
         """
+        if request.skip_shared_kv_cache:
+            return False, None
         req_status = self._req_status.get(request.request_id)
         req_context = (
             req_status.req_context
