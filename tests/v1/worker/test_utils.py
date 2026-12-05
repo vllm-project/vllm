@@ -46,6 +46,7 @@ from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    _block_copy_runs,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -634,6 +635,29 @@ def test_copy_kv_cache_blocks_inplace_cuda_skips_gather_temporary():
 
     assert torch.accelerator.max_memory_allocated() - allocated < cache[0].nbytes
     torch.testing.assert_close(cache, expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_block_copy_runs_merge_views_permuted_against_memory(device):
+    """An LBNHC attention page viewed as [H, N, C] is contiguous in memory, so
+    each block copy must be one run, not one run per C slice."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    num_blocks, page = 8, 2 * 4 * 16
+    storage = torch.randint(0, 256, (num_blocks * page,), dtype=torch.uint8)
+    storage = storage.to(device)
+    # [num_blocks, H=2, N=4, C=16] over a page stored as [N, H, C].
+    cache = storage.as_strided((num_blocks, 2, 4, 16), (page, 16, 32, 1))
+    copies = [KVCacheBlockCopy(1, 5), KVCacheBlockCopy(2, 6)]
+
+    runs = _block_copy_runs(cache, np.array(copies, dtype=np.int64).T)
+    assert runs.shape[1] == len(copies)
+    assert (runs[2] == page).all()
+
+    expected = storage.view(num_blocks, page).clone()
+    expected[[5, 6]] = expected[[1, 2]]
+    copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+    torch.testing.assert_close(storage.view(num_blocks, page), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
