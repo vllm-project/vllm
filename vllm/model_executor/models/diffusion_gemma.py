@@ -84,6 +84,7 @@ from vllm.v1.worker.gpu.sample.penalties import use_penalty
 from vllm.v1.worker.gpu.states import RequestState
 
 from .interfaces import (
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsQuant,
 )
@@ -144,6 +145,7 @@ class DiffusionGemmaForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     SupportsQuant,
+    SupportsEncoderCudaGraph,
 ):
     """DiffusionGemma for vLLM.
 
@@ -313,6 +315,28 @@ class DiffusionGemmaForConditionalGeneration(
         Gemma4ForConditionalGeneration._process_video_input_local
     )
     embed_multimodal = Gemma4ForConditionalGeneration.embed_multimodal
+    get_encoder_cudagraph_config = (
+        Gemma4ForConditionalGeneration.get_encoder_cudagraph_config
+    )
+    get_encoder_cudagraph_budget_range = (
+        Gemma4ForConditionalGeneration.get_encoder_cudagraph_budget_range
+    )
+    get_input_modality = Gemma4ForConditionalGeneration.get_input_modality
+    get_max_frames_per_video = Gemma4ForConditionalGeneration.get_max_frames_per_video
+    get_encoder_cudagraph_item_specs = (
+        Gemma4ForConditionalGeneration.get_encoder_cudagraph_item_specs
+    )
+    select_encoder_cudagraph_items = (
+        Gemma4ForConditionalGeneration.select_encoder_cudagraph_items
+    )
+    prepare_encoder_cudagraph_capture_inputs = (
+        Gemma4ForConditionalGeneration.prepare_encoder_cudagraph_capture_inputs
+    )
+    prepare_encoder_cudagraph_replay_buffers = (
+        Gemma4ForConditionalGeneration.prepare_encoder_cudagraph_replay_buffers
+    )
+    encoder_cudagraph_forward = Gemma4ForConditionalGeneration.encoder_cudagraph_forward
+    encoder_eager_forward = Gemma4ForConditionalGeneration.encoder_eager_forward
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix mapping for multimodal models."""
