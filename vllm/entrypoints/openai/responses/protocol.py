@@ -66,6 +66,15 @@ from pydantic import (
 )
 from typing_extensions import TypeAliasType
 
+# pydantic's FailFast is a plain (non-frozen) dataclass, so it defines
+# __eq__ without __hash__ and instances are unhashable. typing.Union has to
+# hash every member while deduplicating, so `str | Annotated[..., FailFast()]`
+# below dies with "TypeError: unhashable type: 'FailFast'" on CPython 3.11.
+# Restore the default identity hash; the metadata is a marker, nothing relies
+# on it being unhashable.
+if getattr(FailFast, "__hash__", None) is None:
+    FailFast.__hash__ = object.__hash__  # type: ignore[method-assign]
+
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
