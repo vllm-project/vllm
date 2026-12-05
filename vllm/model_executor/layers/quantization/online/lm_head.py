@@ -485,8 +485,7 @@ def _build_head_from_shard(
             quant_method=spec.build() if spec is not None else None,
         )
     head.weight = Parameter(weight.detach(), requires_grad=False)
-    if spec is None:
-        set_weight_attrs(head.weight, {"input_dim": 1, "output_dim": 0})
+    set_weight_attrs(head.weight, {"input_dim": 1, "output_dim": 0})
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.

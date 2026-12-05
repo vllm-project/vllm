@@ -298,6 +298,8 @@ Supported base model lm-head recipes:
 | `fp8_per_channel` | Per-channel FP8 weights with per-token FP8 activations. |
 | `{"weight":"fp8_per_channel_static","activation":null}` | Weight-only FP8, requires a CUDA or XPU FP8 W8A16 backend. Use `fp8_per_channel` on ROCm. |
 | `{"weight":"int4_per_group_32_asym"}` | Weight-only INT4. Requires a compatible W4A16 kernel. |
+| `{"weight":"int8_per_channel_static"}` | Weight-only INT8, one scale per output channel. Requires a compatible W8A16 kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `int8_per_group_32` | Weight-only INT8, one scale per 32 input channels. Same kernels. |
 
 Supported draft lm-head recipes:
 
@@ -306,6 +308,8 @@ Supported draft lm-head recipes:
 | `fp8_per_channel` | Per-channel FP8 weights with per-token FP8 activations. Requires an FP8 GEMM backend; on CUDA, SM89 or newer. |
 | `nvfp4_weight_only` | Weight-only NVFP4. Requires a compatible W4A16 kernel. |
 | `{"weight":"int4_per_group_32_asym"}` | Weight-only INT4. Requires a compatible W4A16 kernel. |
+| `{"weight":"int8_per_channel_static"}` | Weight-only INT8, one scale per output channel. Requires a compatible W8A16 kernel, e.g. `RDNAW8A16LinearKernel` on gfx11/gfx12. |
+| `int8_per_group_32` | Weight-only INT8, one scale per 32 input channels. Same kernels. |
 
 **The `linear` and `moe` fields do not select either head.**
 

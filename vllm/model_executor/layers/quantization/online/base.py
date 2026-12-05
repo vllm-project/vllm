@@ -15,6 +15,7 @@ from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     QuantizationConfigArgs,
     QuantSpec,
+    quant_key_name,
 )
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
@@ -151,6 +152,24 @@ _ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
 
 # Online linear methods validated with `QuantSpec.hadamard_size`.
 _ONLINE_HADAMARD_LINEAR_METHODS: frozenset[type] = frozenset({Mxfp4OnlineLinearMethod})
+
+
+def _lm_head_recipe_names(flag: str) -> str:
+    """User-facing names of the lm_head recipes whose method sets `flag`."""
+    names = []
+    for key, method_cls in _ONLINE_LINEAR_METHODS.items():
+        if getattr(method_cls, flag, False):
+            name = next(
+                (
+                    shorthand
+                    for shorthand, spec in _ONLINE_SHORTHANDS.items()
+                    if spec.linear is not None and spec.linear.weight == key
+                ),
+                None,
+            )
+            names.append(f"`{name or quant_key_name(key)}`")
+    return ", ".join(names)
+
 
 _ONLINE_MOE_METHODS: dict[QuantKey, type] = {
     kFp8StaticTensorSym: Fp8PerTensorOnlineMoEMethod,
@@ -475,13 +494,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
             # 128-aligned shards, neither validated on a padded, sharded vocab.
             raise NotImplementedError(
                 f"{prefix}: {quant_method_cls.__name__} cannot quantize a drafter "
-                "lm_head copy; use `fp8_per_channel`, `nvfp4_weight_only` or "
-                "`int4_per_group_32_asym`."
+                f"lm_head copy; use {_lm_head_recipe_names('supports_lm_head_copy')}."
                 if lm_head_copy
                 else f"{prefix}: {quant_method_cls.__name__} does not support the "
-                "lm_head, use `fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`), `int4_per_group_32_asym`, "
-                "`int8_per_channel_static` or `int8_per_group_32`."
+                f"lm_head, use {_lm_head_recipe_names('supports_lm_head')} (or "
+                "`fp8_per_channel_static` with `activation: null`)."
             )
         explicit = "activation" in quant_spec.fields_set
         quant_spec = QuantSpec(

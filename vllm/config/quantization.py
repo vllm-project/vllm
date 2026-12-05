@@ -245,7 +245,7 @@ class QuantizationConfigArgs:
                     f"online shorthand {v!r} does not define a {field_name} spec"
                 )
             return spec
-        return QuantSpec(weight=_coerce_quant_key(v))
+        return QuantSpec(weight=v)
 
     @field_validator("lm_head", "draft_lm_head")
     @classmethod
