@@ -521,6 +521,7 @@ def test_external_connector_kv_cache_access(connector, access, multi):
 
 
 _NIXL_ACCESS = KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
+_NIXL_FD_ACCESS = KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FD_OPTIONAL
 _LEGACY_IPC = KVCacheAccess.LEGACY_IPC
 
 # vLLM's LMCacheMPConnector imports the optional lmcache package, which is
@@ -676,6 +677,51 @@ def test_extensible_kv_cache_with_nixl_needs_an_imex_channel_by_default(
     VllmConfig._resolve_extensible_kv_cache(config)
     assert config.cache_config.enable_extensible_kv_cache is enabled
     assert ("--enable-extensible-kv-cache" in caplog_vllm.text) is (not enabled)
+
+
+@pytest.mark.parametrize(
+    "imex_channel, env, access",
+    [
+        (False, "UCX", _NIXL_FD_ACCESS),
+        (False, "NIXL_UCX", _NIXL_FD_ACCESS),
+        (False, None, _NIXL_ACCESS),
+        (True, "UCX", _NIXL_ACCESS),
+    ],
+)
+def test_nixl_kv_cache_access_with_ucx_fd_exchange(
+    monkeypatch, imex_channel, env, access
+):
+    """Without an IMEX channel, NIXL takes POSIX file descriptors when UCX can
+    pass them between processes; FABRIC handles stay preferred."""
+    for name in ("UCX", "NIXL_UCX"):
+        monkeypatch.delenv(f"{name}_CUDA_IPC_FD_EXCHANGE_DIR", raising=False)
+    if env is not None:
+        monkeypatch.setenv(f"{env}_CUDA_IPC_FD_EXCHANGE_DIR", "/run/ucx-fd")
+    monkeypatch.setattr(
+        "vllm.utils.vmm_driver.imex_channel_available", lambda: imex_channel
+    )
+    transfer = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both", kv_buffer_device="cuda"
+    )
+    assert transfer.kv_cache_access() == access
+    assert transfer.registers_kv_cache_memory()
+
+
+def test_extensible_kv_cache_with_nixl_ucx_fd_exchange(monkeypatch):
+    """With the UCX FD exchange, NIXL keeps NVLink within a host without an
+    IMEX channel, so the extensible KV cache stays on and exports POSIX file
+    descriptors."""
+    from vllm.config.vllm import VllmConfig
+    from vllm.utils.vmm_driver import MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    from vllm.v1.worker.extensible_kv_cache import kv_cache_export_handle_types
+
+    monkeypatch.setenv("UCX_CUDA_IPC_FD_EXCHANGE_DIR", "/run/ucx-fd")
+    config = _nixl_config_for_extensible_kv_cache(
+        monkeypatch, rocm=False, requested=None, imex_channel=False
+    )
+    VllmConfig._resolve_extensible_kv_cache(config)
+    assert config.cache_config.enable_extensible_kv_cache
+    assert kv_cache_export_handle_types(config) == MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
 
 
 @requires_lmcache
