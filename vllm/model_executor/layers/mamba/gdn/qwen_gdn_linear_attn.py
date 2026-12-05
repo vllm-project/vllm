@@ -929,14 +929,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
         self._ba_stream = None
         ba_method = getattr(self.in_proj_ba, "quant_method", None)
-        if (
+        overlap_ba = (
             overlap_ba_proj
             and current_platform.is_cuda()
             and isinstance(ba_method, UnquantizedLinearMethod)
-            and ba_method._gemm_impl is cuda_unquantized_gemm
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.lora_config is None
-        ):
+        )
+        # linear_backend=auto runs BF16 GEMMs with M <= 32 on FlashInfer
+        # CuTe-DSL; keep ba on cuda_unquantized_gemm (F.linear on SM100/SM103)
+        # so that the overlap stays on.
+        if overlap_ba:
+            assert isinstance(ba_method, UnquantizedLinearMethod)
+            if ba_method._auto_cutedsl:
+                ba_method._gemm_impl = cuda_unquantized_gemm
+            overlap_ba = ba_method._gemm_impl is cuda_unquantized_gemm
+        if overlap_ba:
             self._ba_stream = aux_stream()
             self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
 
