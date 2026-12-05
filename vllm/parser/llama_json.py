@@ -128,6 +128,12 @@ class LlamaJsonParser(ParserEngine):
         super()._reset(initial_state)
         self._at_output_start = True
 
+    def _take_trailing_content(self) -> str:
+        trailing_content = super()._take_trailing_content()
+        if trailing_content.strip() in LLAMA_OUTPUT_END_TOKENS:
+            return ""
+        return trailing_content
+
     def _preprocess_feed(
         self,
         delta_text: str,
