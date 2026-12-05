@@ -341,7 +341,9 @@ class CacheConfig:
 
     # Will be set after profiling.
     num_gpu_blocks: int | None = field(default=None, init=False)
-    """The number of blocks to allocate for GPU memory."""
+    """The number of blocks to allocate for GPU memory. With data parallelism,
+    the API server's value, also reported in `vllm:cache_config_info`, is the
+    sum over its engines."""
     num_cpu_blocks: int | None = field(default=None, init=False)
     """The number of blocks to allocate for CPU memory."""
 

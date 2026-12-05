@@ -3538,19 +3538,18 @@ async fn sleep_and_wake_calls_record_engine_sleep_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cache_config_info_exports_each_engine_cache_config() {
+async fn cache_config_info_sums_gpu_blocks_across_engines_like_python() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let mut engines = Vec::new();
     for engine_index in 0..2_u16 {
+        let num_gpu_blocks = 1000 + u64::from(engine_index);
         let ready_response = EngineCoreReadyResponse {
+            num_gpu_blocks,
             cache_config_info: Some(BTreeMap::from([
                 ("block_size".to_string(), "16".to_string()),
-                (
-                    "num_gpu_blocks".to_string(),
-                    (1000 + engine_index).to_string(),
-                ),
+                ("num_gpu_blocks".to_string(), num_gpu_blocks.to_string()),
                 // Keeps other tests' engines off these series.
                 ("test".to_string(), "cache-config-info".to_string()),
             ])),
@@ -3586,10 +3585,12 @@ async fn cache_config_info_exports_each_engine_cache_config() {
         .collect::<Vec<_>>();
     // Family series render in hash order.
     series.sort();
+    // Like the Python frontend, each engine's series carries the sum over the
+    // engines, which consumers read as the API server's total KV blocks.
     expect_test::expect![[r#"
         [
-            "vllm:cache_config_info{block_size=\"16\",engine=\"0\",num_gpu_blocks=\"1000\",test=\"cache-config-info\"} 1.0",
-            "vllm:cache_config_info{block_size=\"16\",engine=\"1\",num_gpu_blocks=\"1001\",test=\"cache-config-info\"} 1.0",
+            "vllm:cache_config_info{block_size=\"16\",engine=\"0\",num_gpu_blocks=\"2001\",test=\"cache-config-info\"} 1.0",
+            "vllm:cache_config_info{block_size=\"16\",engine=\"1\",num_gpu_blocks=\"2001\",test=\"cache-config-info\"} 1.0",
         ]
     "#]].assert_debug_eq(&series);
 

@@ -386,6 +386,11 @@ We use this concept for the `vllm:cache_config_info` metric:
 vllm:cache_config_info{block_size="16",cache_dtype="auto",cpu_offload_gb="0",enable_prefix_caching="False",gpu_memory_utilization="0.9",...} 1.0
 ```
 
+With data parallelism, every engine's series carries the API server's
+`num_gpu_blocks`, the sum over its engines, while `kv_cache_size_tokens` and
+`kv_cache_max_concurrency` stay per engine. The Python and Rust frontends
+report the same values.
+
 However, `prometheus_client` has
 [never supported Info metrics in multiprocessing mode](https://github.com/prometheus/client_python/pull/300) -
 for [unclear reasons](gh-pr:7279#discussion_r1710417152). We
