@@ -325,6 +325,18 @@ async def test_basic_audio(mary_had_lamb, model_name):
             expected_seconds=16,
             extra_body=extra_body,
         )
+        if model_name == "Qwen/Qwen3-ASR-0.6B":
+            mary_had_lamb.seek(0)
+            verbose = await client.audio.transcriptions.create(
+                model=model_name,
+                file=mary_had_lamb,
+                response_format="verbose_json",
+                temperature=0.0,
+            )
+            assert verbose.language == "en"
+            assert "mary had a little lamb" in verbose.text.lower()
+            assert verbose.duration > 0
+            assert verbose.segments is None
 
 
 @pytest.mark.asyncio
