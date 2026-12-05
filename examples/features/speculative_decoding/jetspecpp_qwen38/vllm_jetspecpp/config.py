@@ -28,7 +28,7 @@ TAP_LAYERS = (6, 20, 34, 48, 62)
 class DraftOptions:
     reference_root: str
     release_root: str
-    device: str = "cuda:2"
+    device: str | None = None
     overlap: bool = True
     schedule: str = "J1-R1"
     dataset: str = "math500"
@@ -58,7 +58,7 @@ class DraftOptions:
         if path is not None and (not isinstance(path, str) or not path):
             raise ValueError("JetSpec++ draft_decoder_root must be a local path")
         if (
-            result.device != "cuda:2"
+            result.device not in (None, "cuda:1", "cuda:2")
             or type(result.overlap) is not bool
             or result.schedule not in ("J0-R0", "J1-R1", "J3-R3")
             or not isinstance(result.dataset, str)

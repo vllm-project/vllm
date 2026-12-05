@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Asynchronous draft worker for a local two-rank verifier and a third GPU."""
+"""Asynchronous draft worker with a local verifier and a dedicated draft GPU."""
 
 from __future__ import annotations
 
@@ -98,12 +98,14 @@ class JetSpecPPSpeculator(BaseSpeculator):
         parallel = vllm_config.parallel_config
         model = vllm_config.model_config
         scheduler = vllm_config.scheduler_config
+        tp_size = parallel.tensor_parallel_size
+        fp8 = model.quantization == "fp8"
         if (
             device.type != "cuda"
             or parallel.distributed_executor_backend != "mp"
             or parallel.nnodes != 1
             or scheduler.async_scheduling
-            or parallel.tensor_parallel_size != 2
+            or tp_size not in ((1, 2) if fp8 else (2,))
             or parallel.data_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
@@ -113,7 +115,8 @@ class JetSpecPPSpeculator(BaseSpeculator):
             or vllm_config.lora_config is not None
         ):
             raise ValueError(
-                "JetSpec++ requires single-node multiprocessing with CUDA TP2, "
+                "JetSpec++ requires single-node multiprocessing with CUDA "
+                "TP2 (or FP8 TP1), "
                 "synchronous scheduling, DP1, PP1, context parallel sizes of 1, "
                 "max_num_seqs=1, disabled prefix caching and no LoRA"
             )
@@ -128,13 +131,11 @@ class JetSpecPPSpeculator(BaseSpeculator):
             )
         self.hidden_size = model.hf_text_config.hidden_size
         self.options = DraftOptions.parse(spec.speculator_options)
-        self.decoder_root = self.options.resolve_decoder_root(
-            model.model, fp8=model.quantization == "fp8"
-        )
+        self.decoder_root = self.options.resolve_decoder_root(model.model, fp8=fp8)
         self.req_states = req_states
         self.tp = get_tp_group()
         self.device = device
-        self.draft_device = torch.device(self.options.device)
+        self.draft_device = torch.device(self.options.device or f"cuda:{tp_size}")
         self.requests: dict[int, DraftRequest] = {}
         self.request_serial = 0
         self.runtime: DraftRuntime | None = None
@@ -144,8 +145,12 @@ class JetSpecPPSpeculator(BaseSpeculator):
         self.pending: PendingForecast | None = None
         self.deferred_step: DeferredStep | None = None
         self.draft_control: ThreadPoolExecutor | None = None
-        if torch.accelerator.device_count() < 3 or self.device == self.draft_device:
-            raise ValueError("JetSpec++ requires dedicated visible cuda:2")
+        if (
+            self.draft_device.index != tp_size
+            or torch.accelerator.device_count() <= tp_size
+            or self.device == self.draft_device
+        ):
+            raise ValueError(f"JetSpec++ requires dedicated visible cuda:{tp_size}")
         if self.tp.rank_in_group == 0:
             if not torch.cuda.can_device_access_peer(
                 self.device.index, self.draft_device.index

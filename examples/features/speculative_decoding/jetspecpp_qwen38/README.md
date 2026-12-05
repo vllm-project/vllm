@@ -118,6 +118,10 @@ The target retains its FP8 quantization. JetSpec++ uses the pinned BF16
 checkpoint for its frozen decoder, including its embedding and output head.
 The two checkpoints must have matching text configurations and tokenizers.
 
+For FP8 TP1, expose two GPUs, set `--tensor-parallel-size 1` and keep
+`--distributed-executor-backend mp`. Logical GPU 0 runs the verifier and
+logical GPU 1 runs the drafter. The verifier and the context must fit on GPU 0.
+
 For an A/B run, use the same tokenized prompts and output budget in both arms.
 Set `"overlap": false` and omit `batch_rows` and `publish_first` for a serial
 JetSpec++ run on the same GPUs.
