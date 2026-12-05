@@ -7611,3 +7611,216 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+def test_block_pool_watch_block_reuse_free_blocks():
+    """watch_block_reuse observes free blocks without pinning them, skips
+    prefix-cache touch(), fires once on get_new_blocks(), and honors unwatch."""
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=9,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    req = make_request("watch_req", list(range(4 * block_size)), block_size, sha256)
+    blocks = pool.get_new_blocks(4)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=blocks,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+    pool.free_blocks(reversed(blocks))
+    free_before = pool.get_num_free_blocks()
+    watched_ids = [b.block_id for b in blocks]
+    assert all(b.ref_cnt == 0 for b in blocks)
+
+    reused: list[int] = []
+    pool.watch_block_reuse(watched_ids, lambda blk: reused.append(blk.block_id))
+
+    # Watching already-free blocks must not change ref_cnt or free count.
+    assert pool.get_num_free_blocks() == free_before
+    assert all(b.ref_cnt == 0 for b in blocks)
+
+    # Prefix-cache touch() reuses cached content without overwriting it.
+    pool.touch((blocks[0],))
+    assert reused == []
+
+    # Unwatching block[1] cancels its notification; block[0] is still pinned.
+    pool.unwatch_block_reuse([blocks[1].block_id])
+    pool.free_blocks([blocks[0]])
+
+    # Drain all remaining free blocks so watched free blocks are handed out.
+    allocated = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert len(allocated) == free_before
+    assert set(reused) == {blocks[0].block_id, blocks[2].block_id, blocks[3].block_id}
+
+    # Watcher is one-shot: subsequent free + realloc does not fire again.
+    reused.clear()
+    pool.free_blocks(reversed(allocated))
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert reused == []
+
+
+def test_block_pool_watch_block_reuse_coexists_with_unpin_and_reset():
+    """watch_block_reuse coexists with unpin_blocks, fires on reset_prefix_cache,
+    and rejects null or out-of-range block IDs."""
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=4)
+    with pytest.raises(ValueError, match="null_block"):
+        pool.watch_block_reuse([pool.null_block.block_id], lambda _: None)
+    with pytest.raises(ValueError, match="out of range"):
+        pool.watch_block_reuse([99], lambda _: None)
+
+    b0, b1 = pool.get_new_blocks(2)
+    req = make_request("coexist", list(range(4)), 4, sha256)
+    pool.cache_full_blocks(
+        request=req,
+        blocks=[b1],
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=4,
+        kv_cache_group_id=0,
+    )
+    unpin_events: list[int] = []
+    watch_events: list[int] = []
+
+    # unpin_blocks appends b0 and cached free_blocks appends b1, both after [3, 4, 5].
+    pool.unpin_blocks([b0], lambda blk: unpin_events.append(blk.block_id))
+    pool.watch_block_reuse(
+        [b0.block_id, b1.block_id], lambda blk: watch_events.append(blk.block_id)
+    )
+    pool.free_blocks([b1])
+
+    fresh = pool.get_new_blocks(3)
+    assert [b.block_id for b in fresh] == [3, 4, 5]
+    assert unpin_events == []
+    assert watch_events == []
+
+    # Next allocation pops b0 (appended before b1).
+    got = pool.get_new_blocks(1)
+    assert got == [b0]
+    assert unpin_events == [b0.block_id]
+    assert watch_events == [b0.block_id]
+
+    # Free b0 and fresh blocks so reset_prefix_cache fires remaining watcher on b1.
+    pool.free_blocks([b0, *fresh])
+    assert pool.reset_prefix_cache()
+    assert watch_events == [b0.block_id, b1.block_id]
+    assert not pool._reuse_watchers
+
+
+def test_block_pool_contiguous_alloc_prefers_runs_under_churn():
+    """Opt-in contiguous allocation scans k * num_blocks and selects longest
+    consecutive block-ID runs while preserving FreeKVCacheBlockQueue invariants."""
+    # Blocks: 0 is null; 1..12 are usable.
+    pool_default = BlockPool(num_gpu_blocks=13, enable_caching=False, hash_block_size=4)
+    pool_contig = BlockPool(num_gpu_blocks=13, enable_caching=False, hash_block_size=4)
+    pool_contig.set_contiguous_alloc_window(2)
+
+    with pytest.raises(ValueError, match="window_factor"):
+        pool_contig.set_contiguous_alloc_window(-1)
+
+    for pool in (pool_default, pool_contig):
+        all_blks = pool.get_new_blocks(12)  # ids 1..12
+        # With caching disabled, free_blocks prepends (LIFO), so free tail first:
+        # queue order becomes [1, 3, 5, 7], then [9, 10, 11, 12], then [2, 4, 6, 8].
+        # Window=2*4=8 inspects [1, 3, 5, 7, 9, 10, 11, 12], leaving [2, 4, 6, 8] out.
+        scattered = [all_blks[0], all_blks[2], all_blks[4], all_blks[6]]  # 1, 3, 5, 7
+        contig_run = all_blks[8:12]  # ids 9, 10, 11, 12
+        rest = [all_blks[1], all_blks[3], all_blks[5], all_blks[7]]  # 2, 4, 6, 8
+        pool.free_blocks(rest)
+        pool.free_blocks(contig_run)
+        pool.free_blocks(scattered)
+
+    default_alloc = pool_default.get_new_blocks(4)
+    assert [b.block_id for b in default_alloc] == [1, 3, 5, 7]
+
+    contig_alloc = pool_contig.get_new_blocks(4)
+    assert [b.block_id for b in contig_alloc] == [9, 10, 11, 12]
+    assert pool_contig.get_num_free_blocks() == 8
+
+    # Drain remaining 8 blocks and return all 12 to verify queue integrity.
+    rest_alloc = pool_contig.get_new_blocks(8)
+    assert pool_contig.get_num_free_blocks() == 0
+    assert len({b.block_id for b in contig_alloc + rest_alloc}) == 12
+    pool_contig.free_blocks(contig_alloc + rest_alloc)
+    assert pool_contig.get_num_free_blocks() == 12
+
+
+@pytest.mark.parametrize("baseline_cached", [0, 2, 4])
+def test_block_pool_contiguous_alloc_respects_cache_eviction_bound(
+    baseline_cached: int,
+):
+    """Contiguous allocation must never evict more cached blocks than
+    popleft_n(num_blocks) would, across 0, partial, and all-cached heads."""
+    block_size = 4
+    num_alloc = 4
+    # 1 null + 15 usable blocks (ids 1..15); keep id 11 pinned as a gap so
+    # [1, 2, 4, 5, 7, 8, 10] stays fragmented (max run 2) and [12, 13, 14, 15]
+    # is the unique length-4 contiguous run.
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    pool.set_contiguous_alloc_window(4)
+
+    all_blks = pool.get_new_blocks(15)
+    # Keep index 10 (block_id 11) pinned out of the free queue.
+    fragmented = [all_blks[i] for i in (0, 1, 3, 4, 6, 7, 9)]  # 1,2,4,5,7,8,10
+    cached_contig = all_blks[11:15]  # 12, 13, 14, 15
+
+    req_contig = make_request(
+        "evict_contig", list(range(4 * block_size)), block_size, sha256
+    )
+    pool.cache_full_blocks(
+        request=req_contig,
+        blocks=cached_contig,
+        num_cached_blocks=0,
+        num_full_blocks=4,
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+
+    # Free queue places uncached blocks at the front and cached blocks in FIFO
+    # order at the back. Leave `num_alloc - baseline_cached` uncached blocks.
+    num_uncached = num_alloc - baseline_cached
+    uncached_blks = fragmented[:num_uncached]
+    cached_frag_blks = fragmented[num_uncached:]
+    req_frag = make_request(
+        "evict_frag",
+        list(range(len(cached_frag_blks) * block_size)),
+        block_size,
+        sha256,
+    )
+    pool.cache_full_blocks(
+        request=req_frag,
+        blocks=cached_frag_blks,
+        num_cached_blocks=0,
+        num_full_blocks=len(cached_frag_blks),
+        block_size=block_size,
+        kv_cache_group_id=0,
+    )
+
+    # Free cached_frag_blks first (FIFO oldest), then cached_contig, then uncached.
+    pool.free_blocks(cached_frag_blks)
+    pool.free_blocks(cached_contig)
+    pool.free_blocks(uncached_blks)
+
+    cached_before = len(pool.cached_block_hash_to_block)
+    allocated = pool.get_new_blocks(num_alloc)
+    cached_after = len(pool.cached_block_hash_to_block)
+
+    assert len(allocated) == num_alloc
+    evicted = cached_before - cached_after
+    assert evicted <= baseline_cached
+    if baseline_cached == 0:
+        # Uncached blocks exist elsewhere in window; cached_contig stays cached!
+        assert evicted == 0
+        for h in req_contig.block_hashes[:4]:
+            assert pool.get_cached_block(h, [0]) is not None
+    elif baseline_cached == 4:
+        # All 4 head blocks were cached anyway, so the contiguous run is chosen.
+        assert [b.block_id for b in allocated] == [12, 13, 14, 15]
