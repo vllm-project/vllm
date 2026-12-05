@@ -4806,6 +4806,7 @@ def create_scheduler_with_priority(
     num_speculative_tokens: int | None = None,
     use_ec_connector: bool = False,
     ec_role: str | None = None,
+    priority_aging_time: float | None = None,
 ) -> Scheduler:
     """Create scheduler with priority policy enabled.
 
@@ -4833,6 +4834,7 @@ def create_scheduler_with_priority(
         enable_chunked_prefill=True,
         is_encoder_decoder=model_config.is_encoder_decoder,
         policy="priority",  # Enable priority scheduling
+        priority_aging_time=priority_aging_time,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
     )
@@ -5480,6 +5482,266 @@ def test_priority_scheduling_heap_property():
     # Verify requests were scheduled in priority order (lowest value first)
     expected_priorities = sorted(priorities)
     assert scheduled_priorities == expected_priorities
+
+
+def test_priority_request_queue_operations_and_aging():
+    """Test PriorityRequestQueue C-tuple heap operations, edge cases, and
+    config validation."""
+    from pydantic import ValidationError
+
+    from vllm.v1.core.sched.request_queue import (
+        PriorityRequestQueue,
+        SchedulingPolicy,
+        create_request_queue,
+    )
+    from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
+
+    for bad_val in (0.0, -1.5, float("inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            SchedulerConfig.default_factory(
+                policy="priority", priority_aging_time=bad_val
+            )
+    with pytest.raises(ValueError, match="aging_time must be > 0"):
+        PriorityRequestQueue(aging_time=0.0)
+
+    cfg_no_aging = SchedulerConfig.default_factory(policy="priority")
+    cfg_aging = SchedulerConfig.default_factory(
+        policy="priority", priority_aging_time=2.0
+    )
+    assert cfg_no_aging.compile_factors() == cfg_aging.compile_factors()
+
+    tally = QueuedWorkloadTally()
+    queue = create_request_queue(
+        SchedulingPolicy.PRIORITY, tally=tally, priority_aging_time=2.0
+    )
+    reqs = create_requests_with_priority(
+        num_requests=5,
+        priorities=[2**31 - 1, -(2**31), 2, 0, 1],
+        arrival_times=[1.0, 100.0, 0.0, 5.0, 2.0],
+        req_ids=["max_p", "min_p", "aged_p2", "fresh_p0", "tie_p1"],
+    )
+    for req in reqs:
+        queue.add_request(req)
+
+    # Virtual deadlines (arrival + 2.0 * priority):
+    # min_p: 100 + 2*(-2**31) -> first
+    # aged_p2: 0.0 + 4.0 = 4.0, tie_p1: 2.0 + 2.0 = 4.0 (aged_p2 wins by arrival 0 < 2)
+    # fresh_p0: 5.0 + 0.0 = 5.0
+    # max_p: 1.0 + 2*(2**31 - 1) -> last
+    expected_ids = ["min_p", "aged_p2", "tie_p1", "fresh_p0", "max_p"]
+    assert [r.request_id for r in queue] == expected_ids
+    assert reqs[2] in queue
+    assert queue.peek_request().request_id == "min_p"
+
+    # Test remove_request on head, middle, tail, and missing item
+    queue.remove_request(reqs[1])  # head (min_p)
+    queue.remove_request(reqs[4])  # middle (tie_p1)
+    queue.remove_request(reqs[0])  # tail (max_p)
+    assert reqs[4] not in queue
+    with pytest.raises(ValueError, match="not in queue"):
+        queue.remove_request(reqs[4])
+    assert [r.request_id for r in queue] == ["aged_p2", "fresh_p0"]
+
+    # Test prepend_requests bulk heapify fast path (empty + non-empty heap)
+    popped = [queue.pop_request(), queue.pop_request()]
+    assert not queue
+    queue.prepend_requests(reqs)
+    assert [r.request_id for r in queue] == expected_ids
+    queue.remove_requests([reqs[0], reqs[1]])
+    assert [r.request_id for r in queue] == ["aged_p2", "tie_p1", "fresh_p0"]
+    assert len(popped) == 2
+
+
+@pytest.mark.parametrize(
+    ("aging_time", "expected_lo_rank"),
+    [
+        # Without aging, lo (priority=3) is starved behind all 8 priority-0 requests.
+        (None, 8),
+        # With aging_time=2.0, lo (arrival=0.0, priority=3 -> deadline=6.0)
+        # lets hi_1..hi_5 (arrival 1..5 < 6.0) go first, wins the tie against
+        # hi_6 (arrival 6.0) via earlier arrival_time, and beats hi_7..hi_8.
+        (2.0, 5),
+    ],
+)
+def test_priority_scheduling_anti_starvation_aging(
+    aging_time: float | None, expected_lo_rank: int
+):
+    """Test that priority_aging_time bounds wait time and prevents starvation
+    of low-priority requests under continuous high-priority arrivals."""
+    scheduler = create_scheduler_with_priority(
+        max_num_seqs=1,
+        priority_aging_time=aging_time,
+    )
+
+    blocker = create_requests_with_priority(
+        num_requests=1,
+        priorities=[0],
+        arrival_times=[0.0],
+        req_ids=["blocker"],
+    )[0]
+    lo_req = create_requests_with_priority(
+        num_requests=1,
+        priorities=[3],
+        arrival_times=[0.0],
+        req_ids=["lo"],
+    )[0]
+    hi_reqs = create_requests_with_priority(
+        num_requests=8,
+        priorities=[0] * 8,
+        arrival_times=[float(t) for t in range(1, 9)],
+        req_ids=[f"hi_{t}" for t in range(1, 9)],
+    )
+
+    scheduler.add_request(blocker)
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["blocker"]
+
+    # While blocker occupies the sole slot, lo arrives followed by 8 hi requests.
+    scheduler.add_request(lo_req)
+    for hi_req in hi_reqs:
+        scheduler.add_request(hi_req)
+
+    scheduler.finish_requests("blocker", RequestStatus.FINISHED_STOPPED)
+
+    admitted_order: list[str] = []
+    while scheduler.waiting:
+        step_out = scheduler.schedule()
+        assert len(step_out.scheduled_new_reqs) == 1
+        req_id = step_out.scheduled_new_reqs[0].req_id
+        admitted_order.append(req_id)
+        scheduler.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
+
+    assert admitted_order.index("lo") == expected_lo_rank
+
+
+@pytest.mark.parametrize("aging_time", [None, 2.0])
+def test_priority_scheduling_resumed_sessions_use_new_arrival_time(
+    aging_time: float | None,
+):
+    scheduler = create_scheduler_with_priority(
+        max_num_seqs=2,
+        max_num_batched_tokens=2,
+        max_model_len=16,
+        priority_aging_time=aging_time,
+    )
+
+    def add_input(request_id: str, arrival_time: float) -> None:
+        scheduler.add_request(
+            Request(
+                request_id=request_id,
+                prompt_token_ids=[1, 2],
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+                arrival_time=arrival_time,
+                priority=1,
+                resumable=True,
+            )
+        )
+
+    for request_id, arrival_time in [("a", 1.0), ("b", 5.0)]:
+        add_input(request_id, arrival_time)
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request_id], sampled_token_ids=[[3]]),
+        )
+    assert scheduler.num_waiting_for_streaming_input == 2
+
+    add_input("b", 20.0)
+    add_input("a", 28.0)
+    assert scheduler.schedule().num_scheduled_tokens == {"b": 2}
+
+
+def test_priority_scheduling_aging_protects_against_preemption():
+    """Test that a low-priority request whose effective priority has aged past
+    a newer high-priority request is protected from preemption on KV pressure."""
+    block_size = 16
+    num_blocks = 6  # 1 null block -> 5 usable blocks
+    num_tokens = block_size * 2  # 32 tokens = 2 blocks
+
+    scheduler = create_scheduler_with_priority(
+        max_num_seqs=3,
+        max_num_batched_tokens=200,
+        num_blocks=num_blocks,
+        block_size=block_size,
+        priority_aging_time=2.0,
+    )
+
+    # lo1: priority=2, arrival=0.0 -> virtual deadline = 4.0
+    lo1 = create_requests_with_priority(
+        num_requests=1,
+        priorities=[2],
+        arrival_times=[0.0],
+        num_tokens=num_tokens,
+        req_ids=["lo1"],
+    )[0]
+    scheduler.add_request(lo1)
+    out1 = scheduler.schedule()
+    scheduler.update_from_output(
+        out1,
+        ModelRunnerOutput(
+            req_ids=["lo1"],
+            sampled_token_ids=[[100]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    # hi_late: priority=0, arrival=5.0 -> virtual deadline = 5.0 (> 4.0)
+    hi_late = create_requests_with_priority(
+        num_requests=1,
+        priorities=[0],
+        arrival_times=[5.0],
+        num_tokens=num_tokens,
+        req_ids=["hi_late"],
+    )[0]
+    scheduler.add_request(hi_late)
+    out2 = scheduler.schedule()
+    assert len(scheduler.running) == 2
+    scheduler.update_from_output(
+        out2,
+        ModelRunnerOutput(
+            req_ids=["lo1", "hi_late"],
+            sampled_token_ids=[[101], [201]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    # Next step: lo1 needs a 6th block -> KV exhausted -> hi_late (deadline 5.0)
+    # has lower effective priority than aged lo1 (deadline 4.0) and is preempted.
+    out3 = scheduler.schedule()
+    assert [r.request_id for r in scheduler.running] == ["lo1"]
+    assert out3.preempted_req_ids == {"hi_late"}
+    assert [r.request_id for r in scheduler.waiting] == ["hi_late"]
+
+
+def test_priority_scheduling_aging_next_waiting_queue():
+    """Test _next_waiting_queue respects priority_aging_time across waiting and
+    async_kv_waiting queues."""
+    scheduler = create_scheduler_with_priority(priority_aging_time=2.0)
+    aged_local, fresh_async = create_requests_with_priority(
+        num_requests=2,
+        priorities=[2, 0],
+        arrival_times=[0.0, 5.0],
+        req_ids=["aged_local", "fresh_async"],
+    )
+    # aged_local deadline = 0.0 + 4.0 = 4.0 < fresh_async deadline = 5.0
+    scheduler.waiting.add_request(aged_local)
+    scheduler.async_kv_waiting.add_request(fresh_async)
+    assert scheduler._next_waiting_queue(take_async_kv=True) is scheduler.waiting
+
+    urgent_async = create_requests_with_priority(
+        num_requests=1,
+        priorities=[0],
+        arrival_times=[3.0],
+        req_ids=["urgent_async"],
+    )[0]
+    scheduler.async_kv_waiting.add_request(urgent_async)
+    assert scheduler._next_waiting_queue(take_async_kv=True) is (
+        scheduler.async_kv_waiting
+    )
 
 
 def test_schedule_skip_tokenizer_init():

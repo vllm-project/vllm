@@ -149,9 +149,12 @@ Two policies are supported via `--scheduling-policy`:
 
 - **FCFS** (default): requests are scheduled first-come, first-served. When
     the KV cache is exhausted, the last-admitted running request is preempted.
-- **Priority**: requests carry an integer `priority` field. When the KV cache
-    is exhausted, the running request with the lowest priority (highest
-    `priority` value, then latest arrival time) is preempted.
+- **Priority**: requests carry an integer `priority` field (smaller values are
+    scheduled first, breaking ties by arrival time). When `--priority-aging-time`
+    is set, waiting requests age by 1 priority unit per configured interval so
+    lower-priority requests cannot starve under continuous high-priority load.
+    When the KV cache is exhausted, the running request with the lowest
+    effective priority is preempted.
 
 ### Preemption
 
@@ -161,8 +164,8 @@ blocks are free:
 
 1. The preempted request's KV cache blocks are freed.
 2. Its progress is reset and it returns to the waiting queue. Under FCFS it
-    goes to the front of the queue; under Priority it is reinserted by
-    `(priority, arrival_time)`.
+    goes to the front of the queue; under Priority it is reinserted by its
+    priority key (accounting for `--priority-aging-time` when set).
 3. When re-admitted, it is recomputed rather than swapped back from CPU
     memory. Prefix caching or a KV connector can restore part of its progress
     immediately.

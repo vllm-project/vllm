@@ -62,6 +62,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
+    make_priority_key_fn,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -255,15 +256,28 @@ class Scheduler(SchedulerInterface):
         if collect_stats and self.observability_config.enable_logging_iteration_details:
             self.queued_workload_tally = QueuedWorkloadTally()
         tally = self.queued_workload_tally
+        priority_aging_time = (
+            self.scheduler_config.priority_aging_time
+            if self.policy == SchedulingPolicy.PRIORITY
+            else None
+        )
+        self._priority_key = make_priority_key_fn(priority_aging_time)
+        self._priority_preemption_key = make_priority_key_fn(
+            priority_aging_time, include_request_id=False
+        )
         # Priority queues for requests.
-        self.waiting = create_request_queue(self.policy, tally)
+        self.waiting = create_request_queue(self.policy, tally, priority_aging_time)
         # Waiting requests that hold KV blocks are always drained before
         # self.waiting: a block-holder must never sit behind a request whose
         # failed allocation would stop the scheduling scan.
-        self.kv_holding_waiting = create_request_queue(self.policy, tally)
+        self.kv_holding_waiting = create_request_queue(
+            self.policy, tally, priority_aging_time
+        )
         # With either async-load limit, keep requests that may load KV async
         # separate so throttling their loads doesn't block local requests.
-        self.async_kv_waiting = create_request_queue(self.policy, tally)
+        self.async_kv_waiting = create_request_queue(
+            self.policy, tally, priority_aging_time
+        )
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -942,7 +956,7 @@ class Scheduler(SchedulerInterface):
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
                             self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
+                            key=self._priority_preemption_key,
                         )
                     else:
                         preempted_req = self.running[-1]
@@ -3091,7 +3105,11 @@ class Scheduler(SchedulerInterface):
             return async_kv
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
         if self.policy == SchedulingPolicy.PRIORITY:
-            return async_kv if async_head < head else self.waiting
+            return (
+                async_kv
+                if self._priority_key(async_head) < self._priority_key(head)
+                else self.waiting
+            )
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:
@@ -3322,7 +3340,18 @@ class Scheduler(SchedulerInterface):
                 existing.streaming_queue.append(update)
             elif update is not None:
                 # Commence next input chunk.
-                self._update_request_as_session(existing, update)
+                updated = self._update_request_as_session(existing, update)
+                if updated and self.policy == SchedulingPolicy.PRIORITY:
+                    # Replace the heap entry keyed by the previous turn's arrival.
+                    for queue in (
+                        self.kv_holding_waiting,
+                        self.waiting,
+                        self.async_kv_waiting,
+                    ):
+                        if existing in queue:
+                            queue.remove_request(existing)
+                            queue.add_request(existing)
+                            break
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
