@@ -64,6 +64,10 @@ class DualQueueThreadPool:
     store queue.  Store-priority threads do the reverse.  Both queues share
     a condition variable. Idle waiters have a separate condition under the
     same lock so job completion does not wake workers looking for tasks.
+
+    `max_inflight_loads` caps the load tasks serviced at once. Further loads
+    wait in the load queue in submission order; a thread held back by the cap
+    takes a store instead, so stores keep flowing.
     """
 
     def __init__(
@@ -71,7 +75,15 @@ class DualQueueThreadPool:
         n_read_threads: int,
         n_write_threads: int,
         thread_name_prefix: str = "fs_secondary_tier",
+        max_inflight_loads: int | None = None,
     ) -> None:
+        if max_inflight_loads is not None and max_inflight_loads < 1:
+            raise ValueError(
+                f"max_inflight_loads must be a positive integer or None, "
+                f"got {max_inflight_loads!r}"
+            )
+        self._max_inflight_loads = max_inflight_loads
+        self._active_loads = 0  # guarded by _condition
         self._load_q: deque = deque()
         self._store_q: deque = deque()
         lock = threading.Lock()
@@ -163,18 +175,25 @@ class DualQueueThreadPool:
             for t in self._threads:
                 t.join()
 
+    def _can_load(self) -> bool:
+        return bool(self._load_q) and (
+            self._max_inflight_loads is None
+            or self._active_loads < self._max_inflight_loads
+        )
+
     def _worker(self, load_priority: bool) -> None:
         # Wait for tasks, process from primary queue first, fall back to secondary.
         while True:
             with self._condition:
                 self._condition.wait_for(
-                    lambda: self._stop or self._load_q or self._store_q
+                    lambda: self._stop or self._store_q or self._can_load()
                 )
                 if self._stop:
                     return
-                primary = self._load_q if load_priority else self._store_q
-                secondary = self._store_q if load_priority else self._load_q
-                task, state = primary.popleft() if primary else secondary.popleft()
+                take_load = self._can_load() and (load_priority or not self._store_q)
+                task, state = (self._load_q if take_load else self._store_q).popleft()
+                if take_load:
+                    self._active_loads += 1
             try:
                 start_time = time.monotonic()
                 task()
@@ -191,9 +210,14 @@ class DualQueueThreadPool:
                     False, transfer_time
                 )
 
-            if job_finished:
+            if take_load or job_finished:
                 with self._condition:
-                    self._finished_q.append((state.job_id, success, total_time))
-                    self._inflight_jobs -= 1
-                    if self._inflight_jobs == 0:
-                        self._idle.notify_all()
+                    if take_load:
+                        self._active_loads -= 1
+                        if self._max_inflight_loads is not None and self._load_q:
+                            self._condition.notify()
+                    if job_finished:
+                        self._finished_q.append((state.job_id, success, total_time))
+                        self._inflight_jobs -= 1
+                        if self._inflight_jobs == 0:
+                            self._idle.notify_all()

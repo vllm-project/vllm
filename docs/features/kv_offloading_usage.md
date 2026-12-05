@@ -328,6 +328,7 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `max_inflight_loads` | no | unset | Cap on load jobs read at once; queued loads start in submission order. Unset, every thread reads and concurrent loads share the storage. See [Tuning Tips](#tuning-tips). |
 
 Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
 
@@ -544,6 +545,7 @@ Implement `SecondaryTierManager` (`vllm/v1/kv_offload/tiering/base.py`) in your 
 - For single-tier (CPU-only) setups, set `cpu_bytes_to_use` larger than the aggregate GPU KV cache. Because offloading is immediate, a smaller CPU tier just mirrors what the GPU already holds and adds no hit rate.
 - `block_size` / `blocks_per_chunk`: larger offloaded chunks reduce per-block bookkeeping overhead but increase the granularity of lookups.
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.
+- `max_inflight_loads`: on storage that one reader already saturates (a cloud persistent disk, a network share with a per-VM bandwidth cap), concurrent loads share the bandwidth and all finish late. `max_inflight_loads: 1` serves them one at a time in arrival order: `k` equal loads finish at `1, 2, …, k` times the solo time instead of all at `k` times, which lowers mean time to first token without delaying the last load. Leave it unset on storage that needs queue depth to reach its bandwidth (local NVMe), and note that arrival order then decides: a large load ahead of small ones delays them.
 - Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout, and dtype share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory; old ones are orphaned but harmless. Delete them to reclaim disk. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
 
 ## Per-Request Selective Offload

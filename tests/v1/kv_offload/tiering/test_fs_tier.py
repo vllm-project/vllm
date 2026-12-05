@@ -777,6 +777,62 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
         waiter.join(timeout=5.0)
 
 
+def test_max_inflight_loads_serves_loads_in_order_and_keeps_stores_flowing():
+    """With a cap of 1, queued loads run one at a time in submission order
+    while a store still completes alongside the held load."""
+    pool = DualQueueThreadPool(
+        n_read_threads=2, n_write_threads=1, max_inflight_loads=1
+    )
+    gates = [threading.Event() for _ in range(3)]
+    started = [threading.Event() for _ in range(3)]
+    store_done = threading.Event()
+
+    def load(i: int):
+        def run() -> None:
+            started[i].set()
+            assert gates[i].wait(timeout=5.0)
+
+        return run
+
+    try:
+        for i in range(3):
+            pool.enqueue_load(job_id=i, n_tasks=1, tasks=[load(i)])
+        pool.enqueue_store(job_id=10, n_tasks=1, tasks=[store_done.set])
+        assert started[0].wait(timeout=5.0)
+        assert store_done.wait(timeout=5.0)
+        assert not started[1].wait(timeout=0.2), "second load started under cap 1"
+        gates[0].set()
+        assert started[1].wait(timeout=5.0)
+        assert not started[2].wait(timeout=0.2), "third load started under cap 1"
+        gates[1].set()
+        assert started[2].wait(timeout=5.0)
+        gates[2].set()
+        pool.wait_idle()
+        assert [job_id for job_id, _, _ in pool.get_finished()] == [10, 0, 1, 2]
+    finally:
+        for gate in gates:
+            gate.set()
+        pool.shutdown(wait=True)
+
+
+def test_factory_forwards_max_inflight_loads_to_fs_tier(tmp_path):
+    """The tier config key reaches the pool: an invalid value fails at
+    construction through the factory."""
+    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="max_inflight_loads"):
+        SecondaryTierFactory.create_secondary_tier(
+            {
+                "type": "fs",
+                "root_dir": str(tmp_path),
+                "n_read_threads": 1,
+                "n_write_threads": 1,
+                "max_inflight_loads": 0,
+            },
+            memoryview(tensor.numpy()),
+            _MOCK_OFFLOADING_SPEC,
+        )
+
+
 def test_batch_lookup_c_extension(tmp_path):
     """Validates batch_lookup_C: empty, single, all-existing, all-missing,
     mixed ordering, and input type validation."""
