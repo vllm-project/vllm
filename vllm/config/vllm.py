@@ -813,30 +813,41 @@ class VllmConfig:
 
         Dynamic speculative decoding drafts as many tokens as its schedule gives
         the batch size, so a query length only runs up to the largest batch size
-        that drafts its number of tokens.
+        that drafts its number of tokens. Realized-tau fallback can select K=0
+        at any batch size and K=1 when probing a positive tier.
         """
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
-        if (
-            speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
-            or num_new_sampled_tokens <= 0
-        ):
+        if speculative_config is None or num_new_sampled_tokens <= 0:
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
-        dense_schedule = build_dynamic_sd_schedule_lookup(
-            speculative_config.num_speculative_tokens_per_batch_size,
-            vllm_max_batch_size=max_num_seqs,
-            vllm_num_speculative_tokens=self.num_speculative_tokens,
-        )
-        # By ascending batch size, so each query length keeps its widest batch.
-        return {
-            k + num_new_sampled_tokens: batch_size
-            for batch_size, k in enumerate(dense_schedule)
-            if batch_size > 0
-        }
+        query_lens = {decode_query_len: max_num_seqs}
+        if speculative_config.uses_dynamic_speculative_decoding():
+            from vllm.v1.spec_decode.dynamic.utils import (
+                build_dynamic_sd_schedule_lookup,
+            )
+
+            dense_schedule = build_dynamic_sd_schedule_lookup(
+                speculative_config.num_speculative_tokens_per_batch_size,
+                vllm_max_batch_size=max_num_seqs,
+                vllm_num_speculative_tokens=self.num_speculative_tokens,
+            )
+            # By ascending batch size, each query length keeps its widest batch.
+            query_lens = {
+                k + num_new_sampled_tokens: batch_size
+                for batch_size, k in enumerate(dense_schedule)
+                if batch_size > 0
+            }
+        if speculative_config.enable_realized_tau_fallback:
+            max_probe_batch = max(
+                (n for q, n in query_lens.items() if q > num_new_sampled_tokens),
+                default=0,
+            )
+            query_lens[num_new_sampled_tokens] = max_num_seqs
+            if max_probe_batch:
+                query_lens[num_new_sampled_tokens + 1] = max_probe_batch
+        return query_lens
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
@@ -1251,12 +1262,19 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if (
             speculative_config is None
-            or not speculative_config.uses_dynamic_speculative_decoding()
             or self.parallel_config.data_parallel_size <= 1
             # Non-MoE DP ranks run as independent engines with no DP
             # collectives, so each rank can pick its own K.
             or (self.model_config is not None and not self.model_config.is_moe)
         ):
+            return
+
+        if speculative_config.enable_realized_tau_fallback:
+            raise ValueError(
+                "enable_realized_tau_fallback is not supported with MoE data "
+                "parallelism because ranks can choose different K and deadlock."
+            )
+        if not speculative_config.uses_dynamic_speculative_decoding():
             return
 
         logger.warning_once(
