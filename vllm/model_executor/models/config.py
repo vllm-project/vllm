@@ -201,11 +201,8 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
             cache_config.cache_dtype = "fp8_e4m3"
             logger.info_once("Using fp8 kv-cache for GlmMoeDsaForCausalLM on SM10x")
 
-        # For Glm-Moe-DSA, qrep + a2a is better than the default all-gather + ag-rs
-        # in most cases.
-        vllm_config.parallel_config.set_dcp_defaults(
-            comm_backend="a2a", q_replicate=True
-        )
+        # For Glm-Moe-DSA, a2a is better than the default ag-rs in most cases.
+        vllm_config.parallel_config.set_dcp_defaults(comm_backend="a2a")
 
 
 class Glm5NextModelConfig(VerifyAndUpdateConfig):

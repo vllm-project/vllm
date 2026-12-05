@@ -12,8 +12,7 @@ import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, get_current_vllm_config
-from vllm.distributed import get_tp_group
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -1413,7 +1412,7 @@ def exchange_shardq_topk(
     topk_buffer: torch.Tensor,
     width: int,
 ) -> None:
-    """Each TP rank scored only its ShardQ slice of the prefill tokens, written
+    """Each rank scored only its ShardQ slice of the prefill tokens, written
     compactly after the decode rows; for layers with `gather_shardq_topk`,
     gather every rank's rows back into token order."""
     split = prefill_metadata.shardq_split
@@ -1421,7 +1420,7 @@ def exchange_shardq_topk(
         return
     start = split.num_decode_tokens
     sizes = split.num_tokens_per_rank.tolist()
-    group = get_tp_group()
+    group = get_pcp_group(ParallelGroup.ATTENTION)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :width]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
     if (rows := prefill_metadata.shardq_rows) is None:

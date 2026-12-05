@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.parallel import ParallelGroup
 from vllm.v1.attention.backend import AttentionBackend, AttentionImpl
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
@@ -21,6 +22,8 @@ class AttentionLayerBase(ABC):
 
     impl: "AttentionImpl"
     supports_dcp: bool = True
+    # The parallelism group whose sizes this layer runs at, if not the model's.
+    parallel_group: ParallelGroup | None = None
     # Set by the speculator on its draft model's layers.
     is_draft_layer: bool = False
     # Name of the layer whose KV cache this layer reads instead of owning one.

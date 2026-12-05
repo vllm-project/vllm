@@ -10,11 +10,16 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import (
+    ParallelGroup,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -674,6 +679,11 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
         rank = get_tensor_model_parallel_rank()
         world_size = get_tensor_model_parallel_world_size()
         self.group_size = max(dcp_world_size, 1)
+        # A smaller query projection TP group is the one this layer shards over.
+        assert get_tp_group(ParallelGroup.Q_PROJ).world_size in (
+            world_size,
+            world_size // self.group_size,
+        )
         self.qrep_active = self.group_size > 1
         self.rank_in_group = rank % self.group_size
         super().__init__(
@@ -1145,7 +1155,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             total_num_kv_heads = total_num_heads
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
-        tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        tp_group = None if disable_tp else get_tp_group(ParallelGroup.Q_PROJ)
+        tp_size = tp_group.world_size if tp_group else 1
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1172,6 +1183,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=tp_group.rank_in_group if tp_group else None,
+            tp_size=tp_size,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):

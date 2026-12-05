@@ -8,7 +8,12 @@ from typing import Any, ClassVar, cast
 
 import torch
 
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -101,8 +106,7 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        vllm_config.attention_config.sparse_mla_shard_q
-        and parallel.tensor_parallel_size > 1
+        parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size > 1
         and parallel.decode_context_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL

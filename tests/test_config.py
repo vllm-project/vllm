@@ -39,6 +39,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -790,6 +791,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            max_dcp_size=2,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
@@ -1872,6 +1874,111 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def test_parallel_group_sizes_override_model_wide_sizes():
+    # The ranks sharing the KV cache hold the same heads.
+    config = _parallel_config(tensor_parallel_size=4, decode_context_parallel_size=4)
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
+    assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
+
+    config = _parallel_config(
+        tensor_parallel_size=4,
+        tensor_parallel_group_sizes={"q_proj": 2},
+        decode_context_parallel_size=2,
+    )
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
+    attention = config.for_group(ParallelGroup.ATTENTION)
+    assert attention.tensor_parallel_size == 2
+    assert attention.decode_context_parallel_size == 2
+    # A group without a size of its own uses its parent's.
+    assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 4
+
+    config = _parallel_config(
+        tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
+    )
+    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 4
+    assert config.for_group(None).decode_context_parallel_size == 1
+    assert config.max_dcp_size == 4
+
+    # Only attention layers use DCP, so `-dcp.attention` is `-dcp`.
+    config = _parallel_config(
+        tensor_parallel_size=4,
+        decode_context_parallel_group_sizes={"attention": 4, "indexer": 1},
+    )
+    assert config.decode_context_parallel_size == 4
+    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
+
+    config = _parallel_config(
+        tensor_parallel_size=4, prefill_context_parallel_group_sizes={"attention": 4}
+    )
+    attention = config.for_group(ParallelGroup.ATTENTION)
+    assert attention.tensor_parallel_size == 1
+    assert attention.prefill_context_parallel_size == 4
+    # The indexer follows the attention's split of the tokens itself.
+    assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
+    assert config.prefill_context_parallel_size == 1
+    assert config.world_size == 4
+
+    # The vocabulary can also span the PCP and then the DP ranks.
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=2,
+        tensor_parallel_group_sizes={"embed_tokens": 8, "lm_head": 4},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 8
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 4
+    with pytest.raises(ValueError, match=r"tp.lm_head=8 must be one of \[2, 4\]"):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=2,
+            tensor_parallel_group_sizes={"lm_head": 8},
+        )
+
+
+def test_parallel_group_paths():
+    """A group's path names its parent, and its last component names it on
+    the CLI."""
+    for group in ParallelGroup:
+        parent, _, name = group.rpartition(".")
+        assert group.parent == (ParallelGroup(parent) if parent else None)
+        assert ParallelGroup(name) is group
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention=1"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 8}}, "tp.embed_tokens=8"),
+        (
+            {
+                "decode_context_parallel_size": 2,
+                "decode_context_parallel_group_sizes": {"indexer": 4},
+            },
+            "must be the same",
+        ),
+        ({"decode_context_parallel_group_sizes": {"indexer": 3}}, "divisible"),
+        ({"prefill_context_parallel_group_sizes": {"attention": 3}}, "divisible"),
+        (
+            {"prefill_context_parallel_group_sizes": {"indexer": 4}},
+            "pcp.attention.indexer is not supported",
+        ),
+        (
+            {
+                "prefill_context_parallel_size": 2,
+                "prefill_context_parallel_group_sizes": {"attention": 4},
+            },
+            "cannot be combined",
+        ),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(tensor_parallel_size=4, **sizes)
 
 
 @pytest.fixture
@@ -4786,6 +4893,7 @@ def test_validate_mamba_align_subblock_prefill():
         model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192,

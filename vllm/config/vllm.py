@@ -53,7 +53,7 @@ from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ParallelConfig, ParallelGroup
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2104,6 +2104,65 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
+        parallel_config = self.parallel_config
+        tp = parallel_config.tensor_parallel_size
+        dcp = parallel_config.decode_context_parallel_size
+        indexer = parallel_config.for_group(ParallelGroup.INDEXER)
+        if (
+            self.attention_config.hisparse_config is None
+            and self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and parallel_config.prefill_context_parallel_size == 1
+            # DCP ShardQ splits the tokens across the DCP group, which the
+            # indexer's must match.
+            and dcp in (1, tp)
+            and indexer.decode_context_parallel_size == dcp
+        ):
+            # Sparse-MLA (DSA) attention splits prefill queries by token across
+            # the TP ranks (ShardQ).
+            parallel_config.prefill_context_parallel_group_sizes.setdefault(
+                ParallelGroup.ATTENTION, tp
+            )
+        embed_tp, lm_head_tp = (
+            parallel_config.for_group(group).tensor_parallel_size
+            for group in (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
+        )
+        if max(embed_tp, lm_head_tp) > tp:
+            if (
+                self.speculative_config is not None
+                or self.lora_config is not None
+                or parallel_config.enable_batch_sharded_sampling
+                or parallel_config.enable_elastic_ep
+            ):
+                raise ValueError(
+                    "tp.embed_tokens and tp.lm_head above tp_size do not support "
+                    "speculative decoding, LoRA, batch-sharded sampling or "
+                    "elastic EP."
+                )
+            model_config = self.model_config
+            if (
+                model_config is not None
+                and getattr(model_config.hf_text_config, "tie_word_embeddings", False)
+                and embed_tp != lm_head_tp
+            ):
+                raise ValueError(
+                    "Tied word embeddings need tp.embed_tokens == tp.lm_head."
+                )
+            if (
+                embed_tp > tp * parallel_config.prefill_context_parallel_size
+                and model_config is not None
+                and (
+                    not model_config.is_moe
+                    or model_config.supports_multimodal_inputs
+                    or model_config.enable_prompt_embeds
+                )
+            ):
+                # Every DP rank must embed its tokens in the same steps.
+                raise ValueError(
+                    "tp.embed_tokens across DP ranks needs an MoE model without "
+                    "multimodal or prompt-embedding inputs."
+                )
+
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
@@ -3844,7 +3903,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

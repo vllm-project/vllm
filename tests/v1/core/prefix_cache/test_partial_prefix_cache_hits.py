@@ -2333,7 +2333,7 @@ def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
     ).coordinator
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
     )
 
     assert isinstance(coordinator, HybridKVCacheCoordinator)

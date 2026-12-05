@@ -145,7 +145,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
             model=model_path, dtype="bfloat16", skip_tokenizer_init=True
         ),
         cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
-        attention_config=AttentionConfig(sparse_mla_shard_q=True),
+        attention_config=AttentionConfig(),
         parallel_config=ParallelConfig(tensor_parallel_size=world),
         scheduler_config=SchedulerConfig(
             max_model_len=8192,

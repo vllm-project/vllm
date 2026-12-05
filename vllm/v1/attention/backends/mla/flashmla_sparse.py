@@ -9,9 +9,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -867,14 +867,14 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
             if self.use_shardq:
                 # A ShardQ call attends this rank's token slice with all heads.
-                # It owns at most two chunks of ceil(n / (2 * tp)) per request
+                # It owns at most two chunks of ceil(n / (2 * qp)) per request
                 # (allocate_shardq_buffers).
-                tp_size = vllm_config.parallel_config.tensor_parallel_size
+                qp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 max_reqs = vllm_config.scheduler_config.max_num_seqs
-                rank_tokens = min(max_tokens, -(-max_tokens // tp_size) + 2 * max_reqs)
+                rank_tokens = min(max_tokens, -(-max_tokens // qp_size) + 2 * max_reqs)
                 self.mixed_batch_profile_bytes = max(
                     self.mixed_batch_profile_bytes,
-                    self._mixed_batch_peak_bytes(rank_tokens, num_heads * tp_size),
+                    self._mixed_batch_peak_bytes(rank_tokens, num_heads * qp_size),
                 )
 
     def _mixed_batch_peak_bytes(self, num_tokens: int, num_heads: int) -> int:

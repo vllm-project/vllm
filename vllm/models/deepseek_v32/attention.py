@@ -7,7 +7,7 @@ import torch.nn as nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
+from vllm.config import CacheConfig, CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
@@ -44,7 +44,7 @@ from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
 )
-from vllm.v1.attention.ops.shardq import shard_q, unshard_out
+from vllm.v1.attention.ops.shardq import remap_parallelism
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
@@ -226,6 +226,11 @@ class DeepseekV32Attention(MLAAttention):
             and self.sequence_parallel_moe
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
+            # SP shards the tokens across the whole TP group.
+            and parallel_config.for_group(
+                ParallelGroup.ATTENTION
+            ).prefill_context_parallel_size
+            == parallel_config.tensor_parallel_size
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
         if indexer is not None:
@@ -575,14 +580,8 @@ class DeepseekV32Attention(MLAAttention):
                 use_pcp=self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
                 dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
-                dcp_rank=(
-                    self.dcp_manager.group.rank_in_group
-                    if self.dcp_manager is not None
-                    else 0
-                ),
-                dcp_world_size=(
-                    self._vllm_config.parallel_config.decode_context_parallel_size
-                ),
+                dcp_rank=self.indexer.indexer_op.dcp_rank,
+                dcp_world_size=self.indexer.indexer_op.dcp_world_size,
                 cp_kv_cache_interleave_size=(
                     self._vllm_config.parallel_config.cp_kv_cache_interleave_size
                 ),
@@ -675,23 +674,36 @@ class DeepseekV32Attention(MLAAttention):
             assert self.dcp_manager.query_gather is not None
             mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
         if shardq is not None:
+            if isinstance(mqa_q_arg, tuple):
+                mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+            decode_q = mqa_q_arg[: shardq.num_decode_tokens]
             decode_out = None
-            if sequence_parallel:
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-            else:
-                decode_q, mqa_q_arg = shard_q(mqa_q_arg, shardq)
-                if decode_q.shape[0]:
-                    # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
+            # Sequence-parallel projections already split the query by token.
+            if not sequence_parallel:
+                mqa_q_arg = remap_parallelism(
+                    mqa_q_arg,
+                    self.q_proj_parallel_config,
+                    self.attention_parallel_config,
+                    shardq,
+                )
+            if decode_q.shape[0]:
+                # Decode tokens attend head-sharded.
+                decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    decode_q, kv_cache, attn_metadata, self
+                )
             mqa_metadata = shardq.attn_metadata
         attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
             mqa_q_arg, kv_cache, mqa_metadata, self
         )
         if shardq is not None:
-            attn_out = unshard_out(attn_out, shardq, decode_out)
+            attn_out = remap_parallelism(
+                attn_out,
+                self.attention_parallel_config,
+                self._vllm_config.parallel_config,
+                shardq,
+            )
+            if decode_out is not None:
+                attn_out[: shardq.num_decode_tokens] = decode_out
 
         if self.impl.dcp_world_size > 1:
             assert lse is not None and self.dcp_manager is not None

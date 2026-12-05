@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
     get_dcp_group,
     get_tensor_model_parallel_world_size,
@@ -1015,6 +1015,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
         dcp_size = parallel_config.decode_context_parallel_size
+        qp_size = parallel_config.for_group(
+            ParallelGroup.ATTENTION
+        ).prefill_context_parallel_size
+        indexer_parallel_config = parallel_config.for_group(ParallelGroup.INDEXER)
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.
@@ -1025,15 +1029,16 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and vllm_config.attention_config.sparse_mla_shard_q
+            and qp_size > 1
             and vllm_config.attention_config.hisparse_config is None
-            and parallel_config.tensor_parallel_size > 1
+            # The indexer follows this layer's split of the tokens.
+            and indexer_parallel_config.decode_context_parallel_size == dcp_size
             and (
                 dcp_size == 1
                 or (
                     self.supports_dcp_shardq
                     and not decode_instance
-                    and dcp_size == parallel_config.tensor_parallel_size
+                    and dcp_size == qp_size == parallel_config.tensor_parallel_size
                     # The gathered context is laid out for interleave 1, in
                     # one workspace that micro-batches would share, and its
                     # exchanges need symmetric memory.

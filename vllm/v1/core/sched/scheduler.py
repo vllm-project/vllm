@@ -239,7 +239,7 @@ class Scheduler(SchedulerInterface):
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
 
         self.block_size = block_size
-        self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_world_size = vllm_config.parallel_config.max_dcp_size
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}

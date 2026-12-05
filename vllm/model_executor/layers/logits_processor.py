@@ -53,6 +53,13 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
+def _all_gather(lm_head: VocabParallelEmbedding, x: torch.Tensor) -> torch.Tensor:
+    """Concatenate `x`'s last dim across the ranks that shard `lm_head`."""
+    if lm_head.parallel_group is not None:
+        return lm_head.parallel_group.all_gather(x, dim=-1)
+    return tensor_model_parallel_all_gather(x, dim=-1)
+
+
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -194,7 +201,9 @@ class LogitsProcessor(PluggableLayer):
             return logits
 
         # Gather logits for TP
-        if lm_head.tp_size > 1:
+        if lm_head.parallel_group is not None:
+            logits = _all_gather(lm_head, logits)
+        elif lm_head.tp_size > 1:
             logits = self._gather_logits(logits)
 
         # Remove paddings in vocab (if any).
@@ -260,7 +269,7 @@ class LogitsProcessor(PluggableLayer):
             [local_max_vals.float(), global_indices.float()], dim=-1
         )
         # [batch, 2] -> [batch, 2 * tp_size]
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        gathered = _all_gather(lm_head, local_pair)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
@@ -307,7 +316,7 @@ class LogitsProcessor(PluggableLayer):
             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
             if lm_head.tp_size > 1:
                 log_partition = torch.logsumexp(
-                    tensor_model_parallel_all_gather(log_partition, dim=-1),
+                    _all_gather(lm_head, log_partition),
                     dim=-1,
                     keepdim=True,
                 )
@@ -317,8 +326,8 @@ class LogitsProcessor(PluggableLayer):
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
+            values = _all_gather(lm_head, values)
+            ids = _all_gather(lm_head, ids)
             values, selected = _topk(values, k)
             ids = ids.gather(-1, selected)
 

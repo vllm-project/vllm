@@ -221,6 +221,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
     ModelConfig,
+    ParallelGroup,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -311,8 +312,7 @@ from vllm.v1.attention.ops.pcp import (
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
-    shard_q,
-    unshard_out,
+    remap_parallelism,
 )
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -643,6 +643,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.use_shardq = shardq_eligible and getattr(impl, "use_shardq", False)
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
         self.shardq_index_entry_bytes = 0
+        # The layouts remap_parallelism moves ShardQ steps' activations between.
+        for_group = get_current_vllm_config().parallel_config.for_group
+        self.q_proj_parallel_config = for_group(ParallelGroup.Q_PROJ)
+        self.attention_parallel_config = for_group(ParallelGroup.ATTENTION)
         if self.use_shardq:
             vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
@@ -1253,7 +1257,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     q_dcp_replicated[:num_mqa_tokens], qrep_decode=True
                 )
             else:
-                # A DCP ShardQ step exchanges the local heads' query (shard_q)
+                # A DCP ShardQ step remaps the local heads' query
                 # instead of gathering it.
                 mqa_q = self._prepare_mqa_query(
                     q[:num_mqa_tokens],
@@ -1264,7 +1268,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             mqa_metadata = attn_metadata
             mqa_kv_cache = kv_cache
             if shardq is not None:
-                decode_q, mqa_q = shard_q(mqa_q, shardq)
+                if isinstance(mqa_q, tuple):
+                    mqa_q = torch.cat(mqa_q, dim=-1)
+                decode_q = mqa_q[: shardq.num_decode_tokens]
+                mqa_q = remap_parallelism(
+                    mqa_q,
+                    self.q_proj_parallel_config,
+                    self.attention_parallel_config,
+                    shardq,
+                )
                 decode_out = None
                 if decode_q.shape[0] and gathered_context is not None:
                     # Decode tokens keep the DCP path.
@@ -1287,7 +1299,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q, mqa_kv_cache, mqa_metadata, self
             )
             if shardq is not None:
-                attn_out = unshard_out(attn_out, shardq, decode_out)
+                attn_out = remap_parallelism(
+                    attn_out,
+                    self.attention_parallel_config,
+                    self._vllm_config.parallel_config,
+                    shardq,
+                )
+                if decode_out is not None:
+                    attn_out[: shardq.num_decode_tokens] = decode_out
 
             # correct dcp attn_out with lse.
             if self.impl.dcp_world_size > 1 and gathered_context is None:

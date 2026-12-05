@@ -642,7 +642,7 @@ def make_nixl_scheduler(
         num_reprefillable_tokens=0,
         num_hash_lookahead_tokens=0,
         cache_config=CacheConfig(block_size=16),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         kv_transfer_config=None,
     )
 
@@ -723,6 +723,7 @@ def make_nixl_push_scheduler(
     vllm_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.max_dcp_size = 1
     vllm_config.cache_config = CacheConfig(block_size=16)
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0

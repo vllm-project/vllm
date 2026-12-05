@@ -328,6 +328,7 @@ def _shared_layout_config():
     config.model_config.get_num_kv_heads.return_value = 2
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.max_dcp_size = 1
     config.cache_config.block_size = 16
     config.cache_config.enable_prefix_caching = False
     config.cache_config.prefix_match_unit = None

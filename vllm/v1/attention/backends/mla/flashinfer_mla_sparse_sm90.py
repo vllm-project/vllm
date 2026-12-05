@@ -39,8 +39,9 @@ from typing import Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelGroup, VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
@@ -580,7 +581,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         )
         self.shardq_state: _SM90State | None = None
         if impl.use_shardq:
-            world = vllm_config.parallel_config.tensor_parallel_size
+            world = get_pcp_group(ParallelGroup.ATTENTION).world_size
             scheduler = vllm_config.scheduler_config
             # Each rank owns at most two rounded chunks per request.
             rank_rows = min(

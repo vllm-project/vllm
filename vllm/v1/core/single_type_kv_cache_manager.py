@@ -136,7 +136,7 @@ class SingleTypeKVCacheManager(ABC):
         )
         if max_blocks is not None:
             return max_blocks
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         if dcp_sharded and dcp_world_size > 1:
             max_model_len = cdiv(max_model_len, dcp_world_size)
         return cdiv(max_model_len, block_size)
@@ -162,7 +162,7 @@ class SingleTypeKVCacheManager(ABC):
                 encoder length for encoder-decoder models.
 
         """
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         kv_shard_count = dcp_world_size if dcp_sharded else 1
         return cdiv(max_len, block_size * kv_shard_count)
 
@@ -1134,10 +1134,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
     ) -> int:
-        assert (
-            not dcp_sharded
-            or vllm_config.parallel_config.decode_context_parallel_size == 1
-        ), "DCP not support sliding window."
+        assert not dcp_sharded or vllm_config.parallel_config.max_dcp_size == 1, (
+            "DCP not support sliding window."
+        )
         return super().max_allocated_blocks_per_request(
             config, block_size, dcp_sharded, vllm_config
         )
@@ -1899,7 +1898,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # token size, so in practice this happens only with DCP > 1, where
             # attention blocks are DCP times larger, or when the Mamba block was
             # lowered below the attention block.
-            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+            dcp_size = vllm_config.parallel_config.max_dcp_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
                 vllm_config.cache_config.prefix_cache_retention_interval is not None

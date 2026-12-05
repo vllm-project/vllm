@@ -879,7 +879,7 @@ def resolve_kv_cache_block_sizes(
       hashing is inactive, or prefix caching is off for a mamba group.
     """
     cache_config = vllm_config.cache_config
-    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    dcp = vllm_config.parallel_config.max_dcp_size
     groups = kv_cache_config.kv_cache_groups
 
     if len(groups) <= 1:
@@ -1003,7 +1003,7 @@ def resolve_cache_hit_alignment_tokens(
     if partial_hash_hits_enabled(
         groups,
         hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
+        vllm_config.parallel_config.max_dcp_size,
         manager_classes,
     ):
         return hash_block_size

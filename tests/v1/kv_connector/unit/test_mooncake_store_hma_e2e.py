@@ -99,6 +99,7 @@ def _minimal_vllm_config(cache_block_size=16):
     cfg.cache_config.enable_prefix_caching = True
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.max_dcp_size = 1
     cfg.parallel_config.pipeline_parallel_size = 1
     cfg.parallel_config.world_size = 1
     cfg.parallel_config.rank = 0

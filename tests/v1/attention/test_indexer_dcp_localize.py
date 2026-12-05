@@ -243,7 +243,7 @@ def _merge_local_topks_global_with_fake_dcp(
 
     fake_group = _FakeDCPGroup(torch.cat(packed_per_rank, dim=0).contiguous())
     original_get_dcp_group = sparse_indexer.get_dcp_group
-    sparse_indexer.get_dcp_group = lambda: fake_group
+    sparse_indexer.get_dcp_group = lambda parallel_group=None: fake_group
     try:
         merged = []
         for rank, (logits, indices) in enumerate(zip(local_logits, local_topks)):

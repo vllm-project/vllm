@@ -778,6 +778,7 @@ def test_mixed_page_byte_placement_is_dcp_invariant():
         vllm_config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
         vllm_config.cache_config.num_gpu_blocks_override = None
         vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+        vllm_config.parallel_config.max_dcp_size = dcp_size
         vllm_config.attention_config.hisparse_config = None
         vllm_config.kv_transfer_config = None
 

@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -563,15 +563,21 @@ class BuildPrefillChunkMetadataKernel(
     def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
-        parallel_config = vllm_config.parallel_config
+        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
         dcp_world = parallel_config.decode_context_parallel_size
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
-        dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
+        dcp_rank = (
+            get_dcp_group(ParallelGroup.INDEXER).rank_in_group if dcp_world > 1 else 0
+        )
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
-        if dcp_world > 1 and (
-            parallel_config.prefill_context_parallel_size > 1
-            or vllm_config.attention_config.sparse_mla_shard_q
-        ):
+        # Prefill queries split by token: model-wide PCP or ShardQ.
+        query_split = (
+            vllm_config.parallel_config.for_group(
+                ParallelGroup.ATTENTION
+            ).prefill_context_parallel_size
+            > 1
+        )
+        if dcp_world > 1 and query_split:
             # PCP+DCP prefill constructs a global PCP chunk plan and therefore
             # dispatches this kernel with already-localized row starts, and a
             # DCP ShardQ step plans its chunks over a gathered, non-DCP
@@ -609,11 +615,7 @@ class BuildPrefillChunkMetadataKernel(
             BLOCK_SIZE=self.BLOCK_SIZE,
             COMPRESS_RATIO=list(compress_ratios),
             # ShardQ passes the query tokens' positions.
-            HAS_POSITIONS=(
-                [False, True]
-                if vllm_config.attention_config.sparse_mla_shard_q
-                else [False]
-            ),
+            HAS_POSITIONS=[False, True] if query_split else [False],
             # PCP's global cumulative lengths are the second row of one packed
             # allocation, so their pointer is not always 16-byte aligned.
             # Prefill chunking can independently unalign uncompressed lengths.
@@ -1022,9 +1024,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
-        parallel_config = self.vllm_config.parallel_config
+        parallel_config = self.vllm_config.parallel_config.for_group(
+            ParallelGroup.INDEXER
+        )
         self.dcp_world_size = parallel_config.decode_context_parallel_size
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        self.dcp_rank = (
+            get_dcp_group(ParallelGroup.INDEXER).rank_in_group
+            if self.dcp_world_size > 1
+            else 0
+        )
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0

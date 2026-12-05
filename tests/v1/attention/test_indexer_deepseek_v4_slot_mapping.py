@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelGroup, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -49,6 +49,18 @@ requires_accelerator = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="requires a CUDA, ROCm or XPU device",
 )
+
+
+def _parallel_config(attention_pcp: int | None = None, **fields) -> SimpleNamespace:
+    """`attention_pcp` is the attention group's PCP size (`-pcp.attention`)."""
+    config = SimpleNamespace(**fields)
+    attention = SimpleNamespace(**fields)
+    if attention_pcp is not None:
+        attention.prefill_context_parallel_size = attention_pcp
+    config.for_group = lambda group: (
+        attention if group is ParallelGroup.ATTENTION else config
+    )
+    return config
 
 
 @requires_accelerator
@@ -398,14 +410,13 @@ def test_indexer_preserves_deepseek_v41_mla_block_size():
 
 def test_indexer_warmup_normalizes_zero_compress_ratios():
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 compress_ratios=[0, 0, 4, 128, 0], index_kpool=32
             )
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
@@ -424,22 +435,22 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
 
 # PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
 @pytest.mark.parametrize(
-    "pcp,shard_q,normalized", [(4, False, True), (1, True, True), (1, False, False)]
+    "pcp,attention_pcp,normalized", [(4, None, True), (1, 4, True), (1, 1, False)]
 )
 def test_indexer_warmup_includes_pcp_normalized_dcp_key(
-    monkeypatch, pcp, shard_q, normalized
+    monkeypatch, pcp, attention_pcp, normalized
 ):
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
-        lambda: SimpleNamespace(rank_in_group=2),
+        lambda _: SimpleNamespace(rank_in_group=2),
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=shard_q),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(compress_ratios=[32], index_kpool=32)
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
+            attention_pcp,
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
             cp_kv_cache_interleave_size=1,
@@ -465,7 +476,7 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=256),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_kpool=32)),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
         ),
     )
@@ -539,7 +550,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
             max_model_len=1024,
             hf_text_config=SimpleNamespace(index_topk=2048),
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=_parallel_config(
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
