@@ -7,6 +7,7 @@ import torch
 
 import vllm.distributed as distributed
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe import (
@@ -167,6 +168,34 @@ def test_fp8_tp_default_keeps_refined_layout(monkeypatch, backend, tp_size, bloc
     layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, backend)
     assert layer.moe_config.intermediate_size_per_partition == 640 // tp_size
     assert layer.quant_method.moe_block_shape == [block, block]
+
+
+@pytest.mark.parametrize(
+    "use_aiter,use_aiter_moe,padded",
+    [("1", "1", True), ("0", "1", False), ("1", None, False)],
+)
+def test_fp8_tp_env_forced_aiter_uses_block_aligned_layout(
+    monkeypatch, use_aiter, use_aiter_moe, padded
+):
+    # An explicit VLLM_ROCM_USE_AITER_MOE forces AITER, which only supports
+    # 128x128 blocks, even when moe_backend is left on auto. VLLM_ROCM_USE_AITER
+    # alone only prefers AITER, so the refined layout is kept for the fallback.
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", use_aiter)
+    if use_aiter_moe is None:
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", use_aiter_moe)
+    monkeypatch.setattr(rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
+    layer = _make_fp8_tp_experts(monkeypatch, 4, 0, "auto")
+    assert layer.moe_config.tp_shard_with_padding is padded
+    if padded:
+        assert layer.moe_config.intermediate_size_per_partition == 256
+        assert layer.moe_config.intermediate_pad == 0
+        assert layer.quant_method.moe_block_shape == [128, 128]
+    else:
+        assert layer.moe_config.intermediate_size_per_partition == 160
+        assert layer.moe_config.intermediate_pad is None
+        assert layer.quant_method.moe_block_shape == [32, 32]
 
 
 @pytest.mark.parametrize(

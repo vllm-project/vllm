@@ -374,7 +374,37 @@ def pad_tp_shard_to_weight_blocks(
     config.intermediate_size_per_partition = round_up(
         config.intermediate_size_per_partition, block_n
     )
+    # Ranks hold varying amounts of checkpoint data followed by zero weights,
+    # so there is no uniform tail to mask; the zero rows contribute nothing.
+    if config.intermediate_pad is None:
+        config.intermediate_pad = 0
     return True
+
+
+def _is_aiter_fp8_moe_enabled() -> bool:
+    """Whether the AITER env vars leave the AITER backend selectable in
+    `select_fp8_moe_backend`."""
+    if not (
+        envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE")
+    ):
+        return True
+    return (
+        envs.VLLM_ROCM_USE_AITER
+        and envs.VLLM_ROCM_USE_AITER_MOE
+        and not rocm_aiter_ops.is_rdna_aiter_enabled()
+    )
+
+
+def _forced_fp8_moe_backend(
+    config: FusedMoEConfig,
+) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None] | None:
+    """The backend `select_fp8_moe_backend` will use without falling back, or
+    None if it will pick by priority."""
+    if config.moe_backend != "auto":
+        return _resolve_fp8_backend(config.moe_backend)
+    if envs.is_set("VLLM_ROCM_USE_AITER_MOE") and _is_aiter_fp8_moe_enabled():
+        return Fp8MoeBackend.AITER, None
+    return None
 
 
 def resolve_fp8_moe_weight_block_shape(
@@ -388,12 +418,14 @@ def resolve_fp8_moe_weight_block_shape(
     refined_shape = refine_fp8_moe_block_shape(config, weight_block_size)
     # A requantization source never runs FP8 kernels: a pinned backend, which may
     # not even be an FP8 one (the target's), must not choose its layout.
-    if (
-        is_checkpoint_fp8_serialized
-        and config.moe_backend != "auto"
+    forced = (
+        _forced_fp8_moe_backend(config)
+        if is_checkpoint_fp8_serialized
         and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
-    ):
-        backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
+        else None
+    )
+    if forced is not None:
+        backend, experts_cls = forced
         kernel_classes = (
             [experts_cls] if experts_cls is not None else backend_to_kernel_cls(backend)
         )
@@ -414,7 +446,7 @@ def resolve_fp8_moe_weight_block_shape(
             logger.info_once(
                 "FP8 %s TP loading uses complete checkpoint blocks: "
                 "local allocation %d, without weight requantization.",
-                config.moe_backend,
+                config.moe_backend if config.moe_backend != "auto" else backend.value,
                 config.intermediate_size_per_partition,
             )
             return weight_block_size, None
@@ -523,12 +555,7 @@ def select_fp8_moe_backend(
 
     # Handle explicit AITER FP8 configuration.
     if envs.is_set("VLLM_ROCM_USE_AITER") or envs.is_set("VLLM_ROCM_USE_AITER_MOE"):
-        skip_aiter_moe = (
-            not envs.VLLM_ROCM_USE_AITER
-            or not envs.VLLM_ROCM_USE_AITER_MOE
-            or rocm_aiter_ops.is_rdna_aiter_enabled()
-        )
-        if skip_aiter_moe:
+        if not _is_aiter_fp8_moe_enabled():
             if Fp8MoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(Fp8MoeBackend.AITER)
         elif envs.is_set("VLLM_ROCM_USE_AITER_MOE"):
