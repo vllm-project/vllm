@@ -34,6 +34,8 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+ReusedBlock = tuple[int, tuple[BlockHashWithGroupId, ...], int | None]
+
 
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
@@ -171,6 +173,29 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Cached blocks `get_new_blocks` reused, while tracking is enabled.
+        self._reused_cached_blocks: list[ReusedBlock] | None = None
+
+    def track_reused_cached_blocks(self) -> None:
+        """Record the cached blocks `get_new_blocks` reuses, with their hashes.
+
+        The scheduler drains them once per step for all connector consumers.
+        """
+        if self._reused_cached_blocks is None:
+            self._reused_cached_blocks = []
+
+    def take_reused_cached_blocks(self) -> list[ReusedBlock]:
+        """Drain the cached blocks reused since the last call.
+
+        Entries are `(block_id, block_hashes, block_hash_num_tokens)`, with the
+        primary hash first, captured before the reuse dropped them. The new
+        owners may overwrite the blocks from this step on.
+        """
+        reused = self._reused_cached_blocks
+        if not reused:
+            return []
+        self._reused_cached_blocks = []
+        return reused
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -690,6 +715,21 @@ class BlockPool:
         if self._reuse_watchers:
             self._notify_reuse(ret)
 
+        if self._reused_cached_blocks is not None:
+            for block in ret:
+                if block.block_hash is None:
+                    continue
+                secondary_hashes = self.cached_block_hashes_by_block.get(
+                    block.block_id, ()
+                )
+                self._reused_cached_blocks.append(
+                    (
+                        block.block_id,
+                        (block.block_hash, *secondary_hashes),
+                        block.block_hash_num_tokens,
+                    )
+                )
+
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
             if self.metrics_collector:
@@ -887,6 +927,8 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        if self._reused_cached_blocks is not None:
+            self._reused_cached_blocks.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

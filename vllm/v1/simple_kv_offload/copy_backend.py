@@ -30,6 +30,7 @@ class DmaCopyBackend:
         self._queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
+        self._store_before_reuse_done: torch.Event | None = None
 
     def init(
         self,
@@ -76,6 +77,10 @@ class DmaCopyBackend:
     ) -> None:
         params = self._store_params if is_store else self._load_params
         assert params is not None and self._queue is not None
+        if not is_store:
+            assert wait_event is None
+            # Capture the dependency now; older queued loads keep their own.
+            wait_event = self._store_before_reuse_done
         self._queue.put(
             (
                 src_blocks,
@@ -87,6 +92,23 @@ class DmaCopyBackend:
                 wait_event,
             )
         )
+
+    def store_before_reuse(
+        self, src_blocks: list[int], dst_blocks: list[int]
+    ) -> torch.Event:
+        """Save old block contents before compute or loads can overwrite them.
+
+        Submits on the calling thread without waiting for GPU completion.
+        """
+        assert self._store_params is not None and self._store_stream is not None
+        compute_stream = torch.cuda.current_stream()
+        self._store_stream.wait_stream(compute_stream)
+        copy_blocks(src_blocks, dst_blocks, self._store_params)
+        event = torch.Event()
+        event.record(self._store_stream)
+        compute_stream.wait_event(event)
+        self._store_before_reuse_done = event
+        return event
 
     def shutdown(self) -> None:
         if self._shutdown:

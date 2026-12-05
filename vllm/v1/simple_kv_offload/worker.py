@@ -86,6 +86,10 @@ class SimpleCPUOffloadWorker:
         # Compute-done event recorded before each store; reused across steps
         # (get_finished runs once per step, copy queue is FIFO).
         self._store_compute_done: torch.Event | None = None
+        # Lazy mode: stores of reused blocks, issued on the main thread and
+        # polled individually, since the copy thread may still be issuing
+        # earlier stores.
+        self._reused_store_events: dict[int, torch.Event] = {}
 
         # Pending event index sets, populated in bind_connector_metadata
         self._pending_load_event_indices: set[int] = set()
@@ -331,7 +335,8 @@ class SimpleCPUOffloadWorker:
         # Invoked after the forward launch on steps without sync loads
         # (SchedulerOutput.has_sync_kv_loads), so the CPU-side block copy
         # op overhead (~5ms) stays hidden behind GPU compute. Stores are
-        # issued in wait_for_save().
+        # issued in wait_for_save(), those of reused blocks in
+        # handle_preemptions().
         metadata = self._connector_metadata
         if metadata is not None and metadata.load_cpu_blocks:
             backend = self._backend
@@ -373,7 +378,8 @@ class SimpleCPUOffloadWorker:
     ) -> tuple[set[str] | None, set[str] | None]:
         """Report completed transfer events to the scheduler.
 
-        Loads are submitted in start_load_kv() and stores in wait_for_save().
+        Loads are submitted in start_load_kv(), stores in wait_for_save() and
+        stores of reused blocks in handle_preemptions().
 
         Returns:
             `(finished_sending, finished_recving)`, where `finished_sending` is
@@ -400,6 +406,10 @@ class SimpleCPUOffloadWorker:
             for j in [j for j in self._pending_store_event_indices if j <= store_wm]:
                 self._pending_store_event_indices.discard(j)
                 self._completed_store_events[j] = 1
+        for j, event in list(self._reused_store_events.items()):
+            if event.query():
+                del self._reused_store_events[j]
+                self._completed_store_events[j] = 1
         if not self._completed_store_events:
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
@@ -411,10 +421,21 @@ class SimpleCPUOffloadWorker:
     def handle_preemptions(
         self, kv_connector_metadata: SimpleCPUOffloadMetadata
     ) -> None:
-        """Sync all in-flight transfers before preempted blocks are reused."""
-        if not kv_connector_metadata.need_flush:
-            return
-        self._flush_and_sync_all()
+        """Runs before this step writes any KV cache block.
+
+        Syncs in-flight transfers before preempted blocks are reused, and in
+        lazy mode saves the blocks this step reuses.
+        """
+        if kv_connector_metadata.need_flush:
+            self._flush_and_sync_all()
+        if kv_connector_metadata.reused_store_gpu_blocks:
+            backend = self._backend
+            assert isinstance(backend, DmaCopyBackend)
+            done = backend.store_before_reuse(
+                kv_connector_metadata.reused_store_gpu_blocks,
+                kv_connector_metadata.reused_store_cpu_blocks,
+            )
+            self._reused_store_events[kv_connector_metadata.reused_store_event] = done
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
@@ -427,6 +448,10 @@ class SimpleCPUOffloadWorker:
             event.synchronize()
             self._store_hwm = event_idx
         self._store_events.clear()
+
+        # Reported by the next get_finished().
+        for event in self._reused_store_events.values():
+            event.synchronize()
 
     def _poll_stream_events(self, is_store: bool) -> int:
         """Non-blocking poll for completed events and return the high-water mark."""
