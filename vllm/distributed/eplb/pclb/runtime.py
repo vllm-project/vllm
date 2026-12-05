@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime step protocol for predict-and-correct EPLB (`EPLBConfig.mode="pclb"`)."""
 
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -197,6 +198,8 @@ class PclbRuntime:
 
         self.board_epoch = 0
         self.dir_epoch = 0
+        self._prefill_fast_dp = os.environ.get("VLLM_PCLB_PREFILL_FAST_DP", "0") == "1"
+        self._prefill_dp_iters = int(os.environ.get("VLLM_PCLB_PREFILL_DP_ITERS", "0"))
         self._step_active = False
         self._prev_was_prefill = False
         self._plan_pending = False
@@ -206,7 +209,7 @@ class PclbRuntime:
         if self._rank == 0:
             logger.info(
                 "PCLB enabled: mode=%s R=%d E=%d LP=%d NL=%d active=%d top_k=%d "
-                "(%.2f s)",
+                "prefill_fast_dp=%s dp_iters=%d (%.2f s)",
                 settings.mode,
                 topology.ep_size,
                 topology.num_experts,
@@ -214,6 +217,8 @@ class PclbRuntime:
                 num_layers,
                 settings.active_layers,
                 top_k,
+                self._prefill_fast_dp,
+                self._prefill_dp_iters,
                 time.perf_counter() - start_time,
             )
 
@@ -332,6 +337,14 @@ class PclbRuntime:
             self._plan_pending = False
             self.main_stream.wait_event(self._plan_done)
         if not self._tp:
+            if self._prefill_fast_dp or self._prefill_dp_iters > 0:
+                bm_arg = (
+                    (self._router_block_m & 0xFFFF)
+                    | ((1 << 17) if self._prefill_fast_dp else 0)
+                    | ((self._prefill_dp_iters & 0xF) << 20)
+                )
+            else:
+                bm_arg = self._router_block_m
             self._route_dp(
                 topk_ids,
                 self._board_ptrs,
@@ -342,7 +355,7 @@ class PclbRuntime:
                 self._num_layers,
                 self.board_epoch,
                 self.dir_epoch,
-                self._router_block_m,
+                bm_arg,
                 self._min_move_tokens,
                 self._dp_timeout_us,
             )
