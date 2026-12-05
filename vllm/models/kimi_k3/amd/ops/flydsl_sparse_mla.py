@@ -32,12 +32,14 @@ from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla_gfx950 import (
     RECORD_BYTES,
     build_sparse_mla_fp8ds_module,
 )
+from vllm.platforms.rocm import get_cdna_version
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 # Softmax runs in exp2.
 LOG2E = 1.4426950408889634
 
 __all__ = [
+    "MIN_TOKENS",
     "flydsl_sparse_mla_fp8ds_fwd",
     "flydsl_sparse_mla_fp8ds_supported",
     "flydsl_sparse_mla_fp8ds_warmup",
@@ -47,32 +49,21 @@ __all__ = [
 # descriptor is sized in bytes (numel * 4) and kept well inside i32.
 _MAX_INDICES = 1 << 29
 
+# Keyed by get_cdna_version(): 3 is gfx942, 4 is gfx950.
 _BUILDERS = {
-    "gfx942": flydsl_sparse_mla_gfx942.build_sparse_mla_fp8ds_module,
-    "gfx950": build_sparse_mla_fp8ds_module,
+    3: flydsl_sparse_mla_gfx942.build_sparse_mla_fp8ds_module,
+    4: build_sparse_mla_fp8ds_module,
 }
+# Smallest query batch rocm_aiter_ops sends here unless
+# VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS is set: the measured crossover
+# against Gluon for 2048-key rows at H 8..16. Below it (decode, small chunks)
+# Gluon, which splits the rows, is faster.
+MIN_TOKENS = {3: 80, 4: 160}
 
 
 @functools.cache
-def _get_launcher(num_heads, has_invalid, return_lse, arch="gfx950"):
-    return _BUILDERS[arch](num_heads, has_invalid, return_lse)
-
-
-@functools.lru_cache(maxsize=16)
-def _kernel_arch(device_index):
-    """The device's arch if it has a kernel here ("gfx942" / "gfx950"), else
-    None."""
-    try:
-        arch = torch.cuda.get_device_properties(device_index).gcnArchName
-    except Exception:  # noqa: BLE001
-        return None
-    arch = arch.split(":")[0]
-    return arch if arch in _BUILDERS else None
-
-
-def _device_index(t):
-    index = t.device.index
-    return torch.accelerator.current_device_index() if index is None else index
+def _get_launcher(num_heads, has_invalid, return_lse, cdna_version):
+    return _BUILDERS[cdna_version](num_heads, has_invalid, return_lse)
 
 
 def _kv_rows(kv):
@@ -175,7 +166,7 @@ def flydsl_sparse_mla_fp8ds_supported(
         return False
     if skip_reduce or dot_precision != "bf16":
         return False
-    if _kernel_arch(_device_index(q)) is None:
+    if get_cdna_version() not in _BUILDERS:
         return False
     if q.stride(2) != 1 or q.stride(0) % 2 or q.stride(1) % 2:
         return False
@@ -288,7 +279,7 @@ def flydsl_sparse_mla_fp8ds_fwd(
         # Every row is empty; the kernel still wants a live index pointer.
         kv_indices = torch.zeros(1, dtype=torch.int32, device=q.device)
     launcher = _get_launcher(
-        num_heads, bool(has_invalid), bool(return_lse), _kernel_arch(_device_index(q))
+        num_heads, bool(has_invalid), bool(return_lse), get_cdna_version()
     )
     _run_compiled(
         launcher,

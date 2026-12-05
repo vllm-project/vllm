@@ -76,18 +76,13 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-__all__ = [
-    "KV_LORA_RANK",
-    "MAX_HEADS",
-    "QK_ROPE_HEAD_DIM",
-    "RECORD_BYTES",
-    "build_sparse_mla_fp8ds_module",
-]
+from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla_gfx950 import (
+    KV_LORA_RANK,
+    MAX_HEADS,
+    RECORD_BYTES,
+)
 
-KV_LORA_RANK = 512
-QK_ROPE_HEAD_DIM = 64
-RECORD_BYTES = KV_LORA_RANK + 16 + 2 * QK_ROPE_HEAD_DIM  # 656
-MAX_HEADS = 16
+__all__ = ["build_sparse_mla_fp8ds_module"]
 
 _L = KV_LORA_RANK
 _TILE = 64
@@ -136,10 +131,6 @@ def _global_i32(addr, words):
     if words == 1:
         return fx.Int32(fx.generic_load(ptr, dtype=fx.Int32).ir_value())
     return Vec(fx.generic_load(ptr, dtype=fx.Vector[fx.Int32, words]).ir_value())
-
-
-def _cat(a, b, n):
-    return Vec(a).shuffle(Vec(b), list(range(2 * n)))
 
 
 def _pair(v, k):

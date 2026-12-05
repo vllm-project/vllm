@@ -21,9 +21,9 @@ ROW_BYTES = KV_LORA_RANK + 4 * 4 + ROPE_DIM * 2
 @pytest.fixture
 def flydsl_ops(monkeypatch):
     """rocm_aiter_ops with the FlyDSL flag on; yields the FlyDSL launch log."""
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    if not (on_gfx942() or on_gfx950()):
+    if get_cdna_version() not in (3, 4):
         pytest.skip("FlyDSL sparse MLA is gfx942 / gfx950-only")
     flydsl = pytest.importorskip("vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla")
     pytest.importorskip("aiter.ops.triton.attention.sparse_mla")
@@ -37,10 +37,11 @@ def flydsl_ops(monkeypatch):
             q, *args, has_invalid=has_invalid, return_lse=return_lse, **kwargs
         )
 
+    supported, _, min_tokens = rocm_aiter_ops._flydsl_sparse_mla_ops()
     monkeypatch.setattr(
         rocm_aiter_ops,
         "_flydsl_sparse_mla_ops",
-        staticmethod(lambda: (flydsl.flydsl_sparse_mla_fp8ds_supported, fwd)),
+        staticmethod(lambda: (supported, fwd, min_tokens)),
     )
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA", "1")
@@ -129,15 +130,20 @@ def _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale):
     return out, lse
 
 
-def _torch_reference(q, cache, indptr, indices, scale):
-    """f32 (out, natural-log lse) over each row's entries >= 0; a row with none
-    gives out 0 and lse -inf."""
+def _dequant(cache):
+    """[N, 656] records -> (f32 [N, 576] latent | rope, f32 [N, 4] scales)."""
     n = cache.shape[0]
     latent = cache[:, :KV_LORA_RANK].contiguous().view(current_platform.fp8_dtype())
     scales = cache[:, KV_LORA_RANK : KV_LORA_RANK + 16].contiguous().view(torch.float32)
     rope = cache[:, KV_LORA_RANK + 16 :].contiguous().view(torch.bfloat16)
     latent = latent.float().view(n, 4, -1) * scales.view(n, 4, 1)
-    kv = torch.cat([latent.view(n, KV_LORA_RANK), rope.float()], dim=1)
+    return torch.cat([latent.view(n, KV_LORA_RANK), rope.float()], dim=1), scales
+
+
+def _torch_reference(q, cache, indptr, indices, scale):
+    """f32 (out, natural-log lse) over each row's entries >= 0; a row with none
+    gives out 0 and lse -inf."""
+    kv, _ = _dequant(cache)
     num_tokens, num_heads, _ = q.shape
     out = torch.zeros(num_tokens, num_heads, KV_LORA_RANK, device=q.device)
     lse = torch.full((num_tokens, num_heads), float("-inf"), device=q.device)
@@ -166,38 +172,27 @@ def _live_rows(indptr, indices):
     )
 
 
-def _assert_close(out, ref):
-    torch.testing.assert_close(out.float(), ref.float(), atol=3e-2, rtol=2e-2)
-    if ref.any():  # no direction to compare otherwise
-        cos = torch.nn.functional.cosine_similarity(
-            out.float().flatten(), ref.float().flatten(), dim=0
-        )
-        assert cos > 0.9999
+def _assert_close(out, ref, atol=1e-3):
+    """Element-wise at the output's scale (RMS ~1e-2 for a near-uniform
+    softmax), plus a float64 relative error over the whole tensor, which also
+    catches a gain error that a cosine ignores."""
+    out, ref = out.double(), ref.double()
+    torch.testing.assert_close(out, ref, atol=atol, rtol=2e-2)
+    if ref.any():  # no scale to compare to otherwise
+        assert (out - ref).norm() / ref.norm() < 1e-2
 
 
-@pytest.mark.parametrize("case", ["fixed", "ragged", "holes"])
-@pytest.mark.parametrize("return_lse", [False, True])
-@pytest.mark.parametrize(
-    "num_heads,num_tokens", [(12, 300), (16, 37), (8, 160), (1, 70), (4, 1)]
-)
-@torch.inference_mode()
-def test_flydsl_matches_triton(
-    flydsl_ops, case: str, return_lse: bool, num_heads: int, num_tokens: int
-) -> None:
-    ops, launches = flydsl_ops
-    gen = torch.Generator().manual_seed(num_heads * 1000 + num_tokens)
-    num_slots = 3 * TOPK
-    cache = _fp8_ds_mla_cache(num_slots, gen)
+def _assert_close_to_triton(out, ref):
+    # The Triton (Gluon) kernel is itself up to ~1.2e-3 off the f32 reference.
+    _assert_close(out, ref, atol=2e-3)
+
+
+def _check(ops, launches, q, cache, indptr, indices, has_invalid, return_lse, scale):
+    """FlyDSL against Gluon and the torch reference over [N, 656] records."""
     # As forward_mqa hands it over: one row per page.
     kv = cache.unsqueeze(1)
-    indptr, indices, has_invalid = _indices(case, num_tokens, num_slots, gen)
-    q = (
-        torch.randn(num_tokens, num_heads, KV_LORA_RANK + ROPE_DIM, generator=gen) * 0.5
-    ).to("cuda", torch.bfloat16)
-    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
-
     out, lse = _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale)
-    assert launches == [(num_heads, has_invalid, return_lse)]
+    assert launches == [(q.shape[1], has_invalid, return_lse)]
     ops._FLYDSL_SPARSE_MLA = False
     ref_out, ref_lse = _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale)
     assert len(launches) == 1
@@ -205,7 +200,7 @@ def test_flydsl_matches_triton(
 
     assert not out.isnan().any()
     live = _live_rows(indptr, indices)
-    _assert_close(out[live], ref_out[live])
+    _assert_close_to_triton(out[live], ref_out[live])
     _assert_close(out, t_out)
     assert not out[~live].any()
     if return_lse:
@@ -216,6 +211,82 @@ def test_flydsl_matches_triton(
         torch.testing.assert_close(lse, t_lse, atol=1e-3, rtol=1e-4)
     else:
         assert lse is None
+
+
+def _q(num_tokens, num_heads, q_gain, gen):
+    """bf16 q. At q_gain 1 the scores have std ~0.1 and the softmax is nearly
+    uniform; at 30 it is sharp, so a missed rescale or a lost Q residual
+    shows in the output."""
+    q = torch.randn(num_tokens, num_heads, KV_LORA_RANK + ROPE_DIM, generator=gen)
+    return (q * 0.5 * q_gain).to("cuda", torch.bfloat16)
+
+
+@pytest.mark.parametrize("q_gain", [1.0, 30.0])
+@pytest.mark.parametrize("case", ["fixed", "ragged", "holes"])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize(
+    "num_heads,num_tokens", [(12, 300), (16, 37), (8, 160), (1, 70), (4, 1)]
+)
+@torch.inference_mode()
+def test_flydsl_matches_triton(
+    flydsl_ops,
+    q_gain: float,
+    case: str,
+    return_lse: bool,
+    num_heads: int,
+    num_tokens: int,
+) -> None:
+    ops, launches = flydsl_ops
+    gen = torch.Generator().manual_seed(num_heads * 1000 + num_tokens)
+    num_slots = 3 * TOPK
+    cache = _fp8_ds_mla_cache(num_slots, gen)
+    indptr, indices, has_invalid = _indices(case, num_tokens, num_slots, gen)
+    q = _q(num_tokens, num_heads, q_gain, gen)
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+    _check(ops, launches, q, cache, indptr, indices, has_invalid, return_lse, scale)
+
+
+@pytest.mark.parametrize("q_gain", [1.0, 30.0])
+@torch.inference_mode()
+def test_flydsl_on_written_cache(flydsl_ops, q_gain: float) -> None:
+    """Records written by concat_and_cache_mla("fp8_ds_mla"), i.e. the device's
+    native e4m3 bytes (fnuz on gfx942) and the writer's pow2 scales (from the
+    /224 divisor on gfx942, /448 on gfx950), which the kernel cannot check."""
+    if not hasattr(torch.ops._C_cache_ops, "concat_and_cache_mla"):
+        pytest.skip("needs vLLM's compiled cache ops")
+    from vllm import _custom_ops as vllm_ops
+
+    ops, launches = flydsl_ops
+    gen = torch.Generator().manual_seed(4)
+    num_slots, num_tokens, num_heads = 3 * TOPK, 96, 16
+    # A different magnitude per 128-dim block, so the scales vary; overall
+    # about _fp8_ds_mla_cache's, so the output has the same ~1e-2 scale.
+    gain = torch.exp2(torch.randint(-8, -1, (num_slots, 4, 1), generator=gen).float())
+    kv_c = (torch.randn(num_slots, 4, 128, generator=gen) * gain).view(num_slots, -1)
+    kv_c = kv_c.to("cuda", torch.bfloat16)
+    k_pe = (torch.randn(num_slots, ROPE_DIM, generator=gen) * 0.5).to(
+        "cuda", torch.bfloat16
+    )
+    cache = torch.zeros(num_slots, 1, ROW_BYTES, dtype=torch.uint8, device="cuda")
+    slots = torch.arange(num_slots, dtype=torch.long, device="cuda")
+    one = torch.tensor(1.0, device="cuda")
+    vllm_ops.concat_and_cache_mla(kv_c, k_pe, cache, slots, "fp8_ds_mla", one)
+    cache = cache.squeeze(1)
+
+    deq, scales = _dequant(cache)
+    assert (torch.frexp(scales).mantissa == 0.5).all()
+    assert scales.max() <= 2**7
+    # Read as the native e4m3, the bytes give back kv_c to e4m3 precision
+    # (2^-4 relative, plus 2^-10 of the block scale for subnormals).
+    latent = kv_c.float().view(num_slots, 4, 128)
+    err = (deq[:, :KV_LORA_RANK].view(num_slots, 4, 128) - latent).abs()
+    assert (err <= latent.abs() * 2**-4 + scales.view(-1, 4, 1) * 2**-10).all()
+    torch.testing.assert_close(deq[:, KV_LORA_RANK:], k_pe.float(), atol=0, rtol=0)
+
+    indptr, indices, has_invalid = _indices("holes", num_tokens, num_slots, gen)
+    q = _q(num_tokens, num_heads, q_gain, gen)
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+    _check(ops, launches, q, cache, indptr, indices, has_invalid, True, scale)
 
 
 @torch.inference_mode()
@@ -270,7 +341,7 @@ def test_flydsl_cache_past_4gib(flydsl_ops) -> None:
     )
     assert len(launches) == 2
     assert not out.isnan().any()
-    _assert_close(out, ref_out)
+    _assert_close_to_triton(out, ref_out)
     torch.testing.assert_close(lse, ref_lse.view_as(lse), atol=1e-3, rtol=1e-4)
     t_out, t_lse = _torch_reference(q, small, indptr, local, scale)
     _assert_close(out, t_out)
@@ -380,6 +451,8 @@ def _resolve(monkeypatch, broken: tuple[str, ...]):
 
 def test_flydsl_ops_prefer_in_tree(monkeypatch) -> None:
     """The lookup takes vLLM's own FlyDSL kernel over aiter's copy."""
+    from vllm.platforms.rocm import get_cdna_version
+
     in_tree = pytest.importorskip(IN_TREE_MODULE)
 
     ops = _resolve(monkeypatch, ())
@@ -387,6 +460,7 @@ def test_flydsl_ops_prefer_in_tree(monkeypatch) -> None:
     assert ops == (
         in_tree.flydsl_sparse_mla_fp8ds_supported,
         in_tree.flydsl_sparse_mla_fp8ds_fwd,
+        in_tree.MIN_TOKENS.get(get_cdna_version(), 0),
     )
 
 
@@ -394,7 +468,9 @@ def test_flydsl_ops_fall_back_to_aiter(monkeypatch) -> None:
     """Without the in-tree kernel the lookup still finds aiter's copy."""
     aiter_flydsl = pytest.importorskip(AITER_MODULE)
 
-    assert _resolve(monkeypatch, (IN_TREE_MODULE,)) == (
+    ops = _resolve(monkeypatch, (IN_TREE_MODULE,))
+    assert ops is not None
+    assert ops[:2] == (
         aiter_flydsl.flydsl_sparse_mla_fp8ds_supported,
         aiter_flydsl.flydsl_sparse_mla_fp8ds_fwd,
     )
@@ -412,37 +488,42 @@ def test_flydsl_ops_none_without_flydsl(monkeypatch) -> None:
 
 @torch.inference_mode()
 def test_flydsl_min_tokens_gate(flydsl_ops, monkeypatch) -> None:
-    """Batches below the min-tokens gate (decode) stay on Triton."""
+    """Batches below the min-tokens gate (decode) stay on Triton. The env var
+    sets the gate; unset, it is the kernel module's MIN_TOKENS for this arch."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    flydsl = pytest.importorskip(IN_TREE_MODULE)
     ops, launches = flydsl_ops
     gen = torch.Generator().manual_seed(2)
     cache = _fp8_ds_mla_cache(TOPK, gen)
-    q = torch.randn(64, 12, KV_LORA_RANK + ROPE_DIM, generator=gen).to(
-        "cuda", torch.bfloat16
-    )
-    indptr, indices, _ = _indices("ragged", 64, TOPK, gen)
+
+    def run(num_tokens):
+        q = torch.randn(num_tokens, 12, KV_LORA_RANK + ROPE_DIM, generator=gen)
+        indptr, indices, _ = _indices("ragged", num_tokens, TOPK, gen)
+        _run(
+            ops,
+            q.to("cuda", torch.bfloat16),
+            cache.unsqueeze(1),
+            indptr,
+            indices,
+            False,
+            True,
+            0.04,
+        )
+
     monkeypatch.setenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "65")
     ops.refresh_env_variables()
-    _run(ops, q, cache.unsqueeze(1), indptr, indices, False, True, 0.04)
+    run(64)
     assert not launches
     monkeypatch.setenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "64")
     ops.refresh_env_variables()
-    _run(ops, q, cache.unsqueeze(1), indptr, indices, False, True, 0.04)
+    run(64)
     assert launches == [(12, False, True)]
 
-
-def test_flydsl_min_tokens_default(monkeypatch) -> None:
-    """Unset, the gate is the arch's measured crossover (2048-key rows)."""
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.platforms.rocm import on_gfx942
-
-    monkeypatch.delenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", raising=False)
-    rocm_aiter_ops.refresh_env_variables()
-    try:
-        expected = 80 if on_gfx942() else 160
-        assert rocm_aiter_ops._flydsl_sparse_mla_min_tokens() == expected
-        monkeypatch.setenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "7")
-        rocm_aiter_ops.refresh_env_variables()
-        assert rocm_aiter_ops._flydsl_sparse_mla_min_tokens() == 7
-    finally:
-        monkeypatch.undo()
-        rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.delenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS")
+    ops.refresh_env_variables()
+    default = flydsl.MIN_TOKENS[get_cdna_version()]
+    run(default - 1)
+    assert len(launches) == 1
+    run(default)
+    assert len(launches) == 2

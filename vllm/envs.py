@@ -1474,8 +1474,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Smallest query batch VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA sends to the
     # FlyDSL kernel; smaller ones (decode) stay on Triton, which is faster
-    # there. Unset: the arch's measured crossover for 2048-key rows, H 8..16,
-    # which is 160 on gfx950 and 80 on gfx942.
+    # there. Unset: the arch's measured crossover, MIN_TOKENS in
+    # vllm/models/kimi_k3/amd/ops/flydsl_sparse_mla.py.
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", None)
     ),
