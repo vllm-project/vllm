@@ -323,6 +323,24 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={"trust_remote_code": True},
         marks=[pytest.mark.core_model],
     ),
+    "interns1": VitCudagraphTestConfig(
+        model="internlm/Intern-S1-mini",
+        num_video_frames=8,
+        image_prompt=internvl_chat_template("<IMG_CONTEXT>\nWhat is in this image?"),
+        video_prompt=internvl_chat_template(
+            "<video>\nDescribe this video in one sentence."
+        ),
+        needs_video_metadata=False,
+        marks=[pytest.mark.core_model],
+        vllm_runner_kwargs={
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="InternS1ForConditionalGeneration",
+            ),
+        },
+    ),
     "idefics3": VitCudagraphTestConfig(
         model="HuggingFaceTB/SmolVLM-256M-Instruct",
         modalities=["image"],
@@ -851,6 +869,79 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     ) as model:
         model.llm.collective_rpc(
             partial(_check_deepseek_ocr2_encoder_outputs, batches=batches)
+        )
+
+
+def _check_interns1_encoder_outputs(worker, batches):
+    """Compare graph replay with eager on the same random tiles."""
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    # Each tile or video frame is 256 tokens, so the budgets are whole tiles.
+    assert manager.path_token_budgets == {"default": [256, 512, 768, 1024]}
+
+    with torch.inference_mode():
+        for modality, tiles, (new_hits, new_misses) in batches:
+            gen = torch.Generator().manual_seed(len(tiles) * 100 + sum(tiles))
+            pixels = torch.randn(sum(tiles), 3, 448, 448, generator=gen)
+            pixels_key = (
+                "pixel_values" if modality == "image" else "pixel_values_videos"
+            )
+            kwargs = {
+                pixels_key: pixels.to(device=runner.device, dtype=runner.dtype),
+                f"{modality}_num_patches": torch.tensor(tiles),
+                f"{modality}_token_id": torch.tensor(0),
+            }
+            before = manager.get_cumulative_stats()
+            actual = [output.clone() for output in manager.execute(kwargs)]
+            after = manager.get_cumulative_stats()
+            expected = runner.model.embed_multimodal(**kwargs)
+            assert len(actual) == len(expected) == len(tiles)
+            for output, reference, num_tiles in zip(actual, expected, tiles):
+                assert output.shape == (num_tiles * 256, reference.shape[-1])
+                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+            # Hits and misses count items, not replays.
+            assert after["graph_hits"] - before["graph_hits"] == new_hits
+            assert after["graph_misses"] - before["graph_misses"] == new_misses
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
+    """Replay equals eager on whole-tile budgets; oversized input runs eager."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["interns1"]
+    # (modality, tiles per item, expected new (hits, misses))
+    batches = [
+        ("image", [1], (1, 0)),
+        ("image", [3], (1, 0)),
+        ("image", [2, 1], (2, 0)),
+        ("video", [4], (1, 0)),
+        ("image", [5], (0, 1)),
+    ]
+    with vllm_runner(
+        config.model,
+        mm_encoder_only=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 2, "video": 1},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [1024],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+            "encoder_cudagraph_max_frames_per_batch": 4,
+        },
+        **config.vllm_runner_kwargs,
+    ) as model:
+        model.llm.collective_rpc(
+            partial(_check_interns1_encoder_outputs, batches=batches)
         )
 
 
