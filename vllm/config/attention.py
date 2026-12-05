@@ -111,7 +111,11 @@ class AttentionConfig:
     indexer, mxfp4 for DeepSeek-V4 on ROCm CDNA4 with aiter). Quantized
     formats (fp8, mxfp4, nvfp4) require indexer kernel support in the
     backend; MiniMax M3 supports nvfp4 on SM100/SM103/SM107 with at most 8
-    decode queries per request."""
+    decode queries per request.
+    On ROCm gfx950 with `VLLM_ROCM_USE_AITER=1`, DeepSeek-V3.2 and GLM-5
+    DSA models also support `--attention-config '{"indexer_kv_dtype":"mxfp4"}'`
+    with `--block-size 64` or `128`. Their default remains fp8; selecting
+    mxfp4 also applies to their MTP draft indexer cache."""
 
     indexer_decode_cp: bool = False
     """Split the sparse-attention indexer's decode scoring across the
