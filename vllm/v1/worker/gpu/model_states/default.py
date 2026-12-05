@@ -266,6 +266,14 @@ class DefaultModelState(ModelState):
             dcp_local_seq_lens_cpu_upper_bound = (
                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
             )
+        rswa_prefix_lens = input_batch.prompt_lens
+        if (
+            for_capture
+            and self.model_config.rswa_window is not None
+            and rswa_prefix_lens is None
+        ):
+            # Dummy batches need to bind the backend's persistent R-SWA buffer.
+            rswa_prefix_lens = torch.zeros_like(input_batch.seq_lens[:num_reqs])
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -285,7 +293,7 @@ class DefaultModelState(ModelState):
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             mm_req_doc_ranges=req_doc_ranges,
             for_cudagraph_capture=for_capture,
-            rswa_prefix_lens=input_batch.prompt_lens,
+            rswa_prefix_lens=rswa_prefix_lens,
             req_idx=input_batch.idx_mapping_np,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
