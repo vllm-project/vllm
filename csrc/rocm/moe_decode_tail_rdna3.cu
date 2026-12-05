@@ -3,15 +3,16 @@
 //
 // Decode tail of a Qwen3-Next style MoE block on RDNA3 (gfx1100), one launch:
 //   - softmax top-k routing of the router logits (same arithmetic and tie
-//     order as topkGatingSoftmax for 384 experts on wave32),
+//     order as topkGatingSoftmax for 256 or 384 experts on wave32),
 //   - shared expert: SiLU-and-mul, down projection and sigmoid gate, written
-//     to the fp32 `out`, which the routed experts then accumulate into,
+//     to `out` (fp32 or fp16), which the routed experts then accumulate into,
 //   - zeroes the routed gate_up workspace that the expert kernels accumulate
 //     into with atomics.
 // Replaces topk_softmax, silu_and_mul, the down GEMM, the gate kernel, the
 // zero fill and the shared + routed add.
 
 #include <cstdint>
+#include <type_traits>
 
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -27,23 +28,25 @@ constexpr int kThreads = 256;
 constexpr int kWaves = kThreads / 32;
 constexpr int kRowsPerBlock = 64;
 constexpr int kMaxI = 256;
-constexpr int kExperts = 384;
 constexpr int kMaxTopK = 16;
 
 struct alignas(16) half8 {
   half v[8];
 };
 
-// One wave per token row: the topkGatingSoftmax schedule for 384 experts,
+// One wave per token row: the topkGatingSoftmax schedule for E experts,
 // fp16 logits, 4-byte loads, 32 threads per row.
-__device__ __forceinline__ void topk_row(const half* __restrict__ logits, float* topk_w,
-                         int32_t* topk_ids, int k, bool renormalize, int lane) {
-  constexpr int kLdg = 6, kVpt = 12, kColsPerLdg = 64;
+template <int E>
+__device__ __forceinline__ void topk_row(const half* __restrict__ logits,
+                                         float* topk_w, int32_t* topk_ids,
+                                         int k, bool renormalize, int lane) {
+  constexpr int kColsPerLdg = 64, kLdg = E / kColsPerLdg, kVpt = 2 * kLdg;
+  static_assert(E % kColsPerLdg == 0);
   float v[kVpt];
 #pragma unroll
   for (int ii = 0; ii < kLdg; ++ii) {
-    const float2 f = __half22float2(
-        *reinterpret_cast<const __half2*>(logits + lane * 2 + ii * kColsPerLdg));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(
+        logits + lane * 2 + ii * kColsPerLdg));
     v[2 * ii] = f.x;
     v[2 * ii + 1] = f.y;
   }
@@ -115,13 +118,13 @@ __device__ __forceinline__ void topk_row(const half* __restrict__ logits, float*
   }
 }
 
-template <int MT>
+template <int MT, int E, typename OutT>
 __global__ void __launch_bounds__(kThreads)
     tail_kernel(const half* __restrict__ logits, int64_t s_logits,
                 const half* __restrict__ gu, int64_t s_gu,
                 const half* __restrict__ x, int64_t s_x,
                 const half* __restrict__ w_gate,
-                const half* __restrict__ w_down, float* __restrict__ out,
+                const half* __restrict__ w_down, OutT* __restrict__ out,
                 int64_t s_out, float* __restrict__ topk_w,
                 int32_t* __restrict__ topk_ids, uint4* __restrict__ zero_buf,
                 int64_t zero_n16, int M, int H, int I, int k, bool renormalize,
@@ -137,8 +140,8 @@ __global__ void __launch_bounds__(kThreads)
   if (blockIdx.x >= down_blocks) {
     const int m = blockIdx.x - down_blocks;
     if (wave == 0)
-      topk_row(logits + m * s_logits, topk_w + m * k, topk_ids + m * k, k,
-               renormalize, lane);
+      topk_row<E>(logits + m * s_logits, topk_w + m * k, topk_ids + m * k, k,
+                  renormalize, lane);
     return;
   }
 
@@ -224,7 +227,11 @@ __global__ void __launch_bounds__(kThreads)
     for (int m = 0; m < MT; ++m) {
       if (m < M && (m & 3) == q) {
         const float o = __half2float(__float2half_rn(d[m]));
-        out[m * s_out + n] = __half2float(__float2half_rn(o * gate[m]));
+        const half r = __float2half_rn(o * gate[m]);
+        if constexpr (std::is_same_v<OutT, half>)
+          out[m * s_out + n] = r;
+        else
+          out[m * s_out + n] = __half2float(r);
       }
     }
   }
@@ -233,12 +240,13 @@ __global__ void __launch_bounds__(kThreads)
 }  // namespace moe_decode_tail_rdna3
 }  // namespace vllm
 
-// logits    [M, >=384] fp16, row stride s_logits (unit column stride)
+// logits    [M, E] fp16, E = 256 or 384, row stride s_logits (unit column
+//           stride)
 // gate_up   [M, >=2I] fp16: shared expert [gate | up]
 // x         [M, H] fp16: MoE input, for the shared expert gate
 // w_gate    [1, H] fp16; w_down [H, I] fp16
-// out       [M, H] fp32 <- sigmoid(x . w_gate) * down(silu(gate) * up),
-//           rounded to fp16 values
+// out       [M, H] fp32 or fp16 <- sigmoid(x . w_gate) * down(silu(gate) *
+//           up), rounded to fp16 values
 // topk_w    [M, k] fp32, topk_ids [M, k] int32
 // zero_buf  fp16 tensor zeroed in full (numel % 8 == 0)
 void moe_decode_tail_rdna3(torch::Tensor logits, torch::Tensor gate_up,
@@ -253,19 +261,22 @@ void moe_decode_tail_rdna3(torch::Tensor logits, torch::Tensor gate_up,
     TORCH_CHECK(p->scalar_type() == torch::kHalf && p->stride(-1) == 1 &&
                     reinterpret_cast<uintptr_t>(p->data_ptr()) % 16 == 0,
                 "moe_decode_tail_rdna3: fp16, unit column stride, aligned");
-  TORCH_CHECK(logits.size(0) == M && logits.size(1) >= kExperts,
-              "moe_decode_tail_rdna3: logits [M, 384]");
+  const int E = logits.size(1);
+  TORCH_CHECK(logits.size(0) == M && (E == 256 || E == 384),
+              "moe_decode_tail_rdna3: logits [M, 256 or 384]");
   TORCH_CHECK(gate_up.size(0) == M && gate_up.size(1) >= 2 * I,
               "moe_decode_tail_rdna3: gate_up [M, 2I]");
   TORCH_CHECK(w_down.size(0) == H && w_gate.numel() == H && out.size(0) == M &&
                   out.size(1) == H,
               "moe_decode_tail_rdna3: shape mismatch");
-  TORCH_CHECK(out.scalar_type() == torch::kFloat && out.stride(1) == 1,
-              "moe_decode_tail_rdna3: out fp32 with unit column stride");
+  const bool out_half = out.scalar_type() == torch::kHalf;
+  TORCH_CHECK(
+      (out_half || out.scalar_type() == torch::kFloat) && out.stride(1) == 1,
+      "moe_decode_tail_rdna3: out fp32 or fp16, unit column stride");
   TORCH_CHECK(w_down.is_contiguous() && w_gate.is_contiguous(),
               "moe_decode_tail_rdna3: contiguous weights");
-  TORCH_CHECK(I % 8 == 0 && I <= kMaxI && H % 8 == 0 &&
-                  x.stride(0) % 8 == 0 && logits.stride(0) % 2 == 0,
+  TORCH_CHECK(I % 8 == 0 && I <= kMaxI && H % 8 == 0 && x.stride(0) % 8 == 0 &&
+                  logits.stride(0) % 2 == 0,
               "moe_decode_tail_rdna3: unsupported sizes");
   TORCH_CHECK(topk_w.scalar_type() == torch::kFloat &&
                   topk_ids.scalar_type() == torch::kInt &&
@@ -283,15 +294,26 @@ void moe_decode_tail_rdna3(torch::Tensor logits, torch::Tensor gate_up,
   const int down_blocks = (H + kRowsPerBlock - 1) / kRowsPerBlock;
   const dim3 grid(down_blocks + M);
 
-#define TAIL_LAUNCH(MT)                                                       \
-  tail_kernel<MT><<<grid, kThreads, 0, stream>>>(                             \
+#define TAIL_LAUNCH_T(MT, E, OutT)                                            \
+  tail_kernel<MT, E, OutT><<<grid, kThreads, 0, stream>>>(                    \
       (const half*)logits.data_ptr(), logits.stride(0),                       \
       (const half*)gate_up.data_ptr(), gate_up.stride(0),                     \
-      (const half*)x.data_ptr(), x.stride(0),                                 \
-      (const half*)w_gate.data_ptr(), (const half*)w_down.data_ptr(),         \
-      out.data_ptr<float>(), out.stride(0), topk_w.data_ptr<float>(),         \
-      topk_ids.data_ptr<int32_t>(), (uint4*)zero_buf.data_ptr(),              \
-      zero_buf.numel() / 8, M, H, I, k, renormalize, down_blocks)
+      (const half*)x.data_ptr(), x.stride(0), (const half*)w_gate.data_ptr(), \
+      (const half*)w_down.data_ptr(), (OutT*)out.data_ptr(), out.stride(0),   \
+      topk_w.data_ptr<float>(), topk_ids.data_ptr<int32_t>(),                 \
+      (uint4*)zero_buf.data_ptr(), zero_buf.numel() / 8, M, H, I, k,          \
+      renormalize, down_blocks)
+#define TAIL_LAUNCH(MT)              \
+  do {                               \
+    if (E == 256 && out_half)        \
+      TAIL_LAUNCH_T(MT, 256, half);  \
+    else if (E == 256)               \
+      TAIL_LAUNCH_T(MT, 256, float); \
+    else if (out_half)               \
+      TAIL_LAUNCH_T(MT, 384, half);  \
+    else                             \
+      TAIL_LAUNCH_T(MT, 384, float); \
+  } while (0)
 
   if (M <= 1)
     TAIL_LAUNCH(1);
@@ -306,4 +328,5 @@ void moe_decode_tail_rdna3(torch::Tensor logits, torch::Tensor gate_up,
   else
     TAIL_LAUNCH(32);
 #undef TAIL_LAUNCH
+#undef TAIL_LAUNCH_T
 }

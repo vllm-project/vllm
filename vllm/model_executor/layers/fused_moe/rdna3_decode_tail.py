@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Decode path of a softmax top-k MoE block with a gated shared expert and
-Octave-W3 routed experts on RDNA3 (gfx1100).
+Octave-W3 or W4A16 routed experts on RDNA3 (gfx1100).
 
 Per layer it runs one GEMM for the router and the shared gate_up, one
 ``moe_decode_tail_rdna3`` launch (top-k, shared expert SiLU / down / gate,
-workspace zeroing) and the two expert kernels, which accumulate in fp32 on top
-of the shared output and write it back in fp16. That replaces the top-k,
-SiLU, down, gate, zero fill and shared + routed add of the generic path.
+workspace zeroing) and the two expert kernels, which accumulate on top of the
+shared output (Octave-W3 in fp32, written back in fp16; W4A16 with fp16
+atomics). That replaces the top-k, SiLU, down, gate, zero fill and shared +
+routed add of the generic path.
 """
 
 import os
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 MAX_TOKENS = 32
-NUM_EXPERTS = 384
+NUM_EXPERTS = (256, 384)
 MAX_TOP_K = 16
 
 
@@ -45,6 +46,7 @@ class Rdna3MoEDecodeTail:
         self.runner = runner
         self.shared = shared
         self.top_k = runner.router.top_k
+        self.num_experts = runner.moe_config.num_logical_experts
         self.renormalize = runner.router.renormalize
         self._empty_f32: torch.Tensor | None = None
         self._w_router_gate_up: torch.Tensor | None = None
@@ -76,7 +78,7 @@ class Rdna3MoEDecodeTail:
             and type(router) is FusedTopKRouter
             and router.scoring_func == "softmax"
             and router.eplb_state is None
-            and router.global_num_experts == NUM_EXPERTS
+            and router.global_num_experts in NUM_EXPERTS
             and router.top_k <= MAX_TOP_K
             and _fp16_unquantized(runner.gate)
             and not runner._fse_fuse_gate
@@ -113,6 +115,9 @@ class Rdna3MoEDecodeTail:
         self._counters = torch.zeros(8, dtype=torch.int32, device=w.device)
 
     def supports(self, x: torch.Tensor) -> bool:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
+            Rdna3WNA16Experts,
+        )
         from vllm.model_executor.layers.fused_moe.experts.rdna3_octw3_moe import (
             Rdna3OctaveW3Experts,
         )
@@ -126,7 +131,9 @@ class Rdna3MoEDecodeTail:
             and x.is_contiguous()
             and self.runner.router.capture_fn is None
             and kernel is not None
-            and isinstance(kernel.fused_experts, Rdna3OctaveW3Experts)
+            and isinstance(
+                kernel.fused_experts, (Rdna3OctaveW3Experts, Rdna3WNA16Experts)
+            )
             and not kernel.output_is_reduced()
             and routed.expert_map is None
             and not routed.apply_router_weight_on_input
@@ -134,6 +141,7 @@ class Rdna3MoEDecodeTail:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
+            Rdna3WNA16Experts,
             _identity_routing,
         )
 
@@ -144,10 +152,17 @@ class Rdna3MoEDecodeTail:
 
         assert self._w_router_gate_up is not None
         y = dispatch_unquantized_gemm()(runner.gate, x, self._w_router_gate_up, None)
-        logits, gate_up = y[:, :NUM_EXPERTS], y[:, NUM_EXPERTS:]
-        n = routed.w2_weight.size(1) * 32
+        e = self.num_experts
+        logits, gate_up = y[:, :e], y[:, e:]
+        w4 = isinstance(experts, Rdna3WNA16Experts)
+        n = routed.w13_weight.size(2) // 2 if w4 else routed.w2_weight.size(1) * 32
         rows = M * top_k
-        out = torch.empty(M, x.shape[1], dtype=torch.float32, device=x.device)
+        out = torch.empty(
+            M,
+            x.shape[1],
+            dtype=x.dtype if w4 else torch.float32,
+            device=x.device,
+        )
         topk_w = torch.empty(M, top_k, dtype=torch.float32, device=x.device)
         topk_ids = torch.empty(M, top_k, dtype=torch.int32, device=x.device)
         experts_gate_up = torch.empty(rows, 2 * n, dtype=x.dtype, device=x.device)
@@ -168,6 +183,39 @@ class Rdna3MoEDecodeTail:
             self._empty_f32 = torch.empty(0, dtype=torch.float32, device=x.device)
         sorted_ids, n_post_pad = _identity_routing(rows, x.device)
         expert_ids = topk_ids.view(-1)
+        if w4:
+            ops.moe_gptq_gemm_rdna3(
+                x,
+                experts_gate_up,
+                routed.w13_weight,
+                experts.w1_scale,
+                experts.w1_zp,
+                self._empty_f32,
+                sorted_ids,
+                expert_ids,
+                n_post_pad,
+                top_k,
+                1,
+                False,
+                use_v2_format=True,
+            )
+            ops.moe_gptq_gemm_rdna3(
+                experts_gate_up,
+                out,
+                routed.w2_weight,
+                experts.w2_scale,
+                experts.w2_zp,
+                topk_w.view(-1),
+                sorted_ids,
+                expert_ids,
+                n_post_pad,
+                1,
+                1,
+                True,
+                output_topk=top_k,
+                use_v2_format=True,
+            )
+            return out
         ops.moe_octw3_gemm_rdna3(
             x,
             experts_gate_up,
