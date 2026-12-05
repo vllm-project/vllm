@@ -165,14 +165,15 @@ def test_connector_none_hit_is_treated_as_zero():
 
 
 def test_missing_peek_kv_falls_back_to_arrival_order():
-    scheduler = _peek_scheduler()
+    # peek-kv is resolved at construction; without it, peek_lpm degrades to
+    # fcfs (no reorder) rather than failing.
+    with mock.patch.dict(sys.modules, {"peek_kv._core": None}):
+        scheduler = _peek_scheduler()
+    assert scheduler.peek_lpm is False
     reqs = create_requests(num_requests=3, num_tokens=40)
     for r in reqs:
         scheduler.add_request(r)
     ids = [r.request_id for r in reqs]
     _stub_hits(scheduler, {ids[0]: 0, ids[1]: 30, ids[2]: 10})
-    # Simulate peek-kv being unavailable: importing peek_kv._core raises.
-    with mock.patch.dict(sys.modules, {"peek_kv._core": None}):
-        scheduler._reorder_waiting_peek_lpm()
+    scheduler._reorder_waiting_peek_lpm()  # safe no-op when peek-kv is absent
     assert _order(scheduler) == ids  # unchanged
-    assert scheduler._peek_lpm_disabled is True

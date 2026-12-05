@@ -463,7 +463,18 @@ class Scheduler(SchedulerInterface):
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
         )
-        self._peek_lpm_disabled = False
+        self._peek_kv: tuple | None = None
+        if self.peek_lpm:
+            try:
+                from peek_kv._core import PendingTree, lpm_sort_order
+
+                self._peek_kv = (PendingTree, lpm_sort_order)
+            except ImportError:
+                logger.warning(
+                    "peek-lpm needs the 'peek-kv' package (pip install "
+                    "vllm[peek]); the waiting queue stays in arrival order."
+                )
+                self.peek_lpm = False
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3125,21 +3136,13 @@ class Scheduler(SchedulerInterface):
         request defer to the tail, so the first of them caches the shared prefix
         and the rest then hit it (in-batch prefix caching). Only plain,
         not-yet-computed WAITING requests move; others keep their exact position.
-        Falls back to arrival order if the optional ``peek-kv`` package is
-        absent.
+        ``peek-kv`` is resolved once at construction; if it was absent,
+        ``peek_lpm`` is False and this never runs (the queue stays fcfs).
         """
         waiting = self.waiting
-        if self._peek_lpm_disabled or len(waiting) < 2:
+        if self._peek_kv is None or len(waiting) < 2:
             return
-        try:
-            from peek_kv._core import PendingTree, lpm_sort_order
-        except ImportError:
-            self._peek_lpm_disabled = True
-            logger.warning(
-                "peek-lpm needs the 'peek-kv' package (pip install "
-                "vllm[peek]); the waiting queue stays in arrival order."
-            )
-            return
+        PendingTree, lpm_sort_order = self._peek_kv
 
         head = list(waiting)
         slots = [
