@@ -624,7 +624,16 @@ steps:
   timeout_in_minutes: 20
   device: cpu-small
   source_file_dependencies:
-  - vllm/models/qwen4_exp/
+  - cmake/cpu_extension.cmake
+  - csrc/cpu/sgl-kernels/paged_mqa_logits.cpp
+  - csrc/cpu/sgl-kernels/qsa.cpp
+  - csrc/cpu/sgl-kernels/topk.cpp
+  - csrc/cpu/torch_bindings.cpp
+  - vllm/_cpu_ops.py
+  - vllm/models/qwen4_exp/__init__.py
+  - vllm/models/qwen4_exp/common/
+  - vllm/models/qwen4_exp/cpu/
+  - vllm/model_executor/models/config.py
   - vllm/config/compilation.py
   - vllm/v1/attention/backends/short_conv_attn.py
   - tests/models/qwen4_exp/
@@ -633,7 +642,10 @@ steps:
     - >-
       pytest -v -s
       tests/models/qwen4_exp/test_config.py
+      tests/models/qwen4_exp/test_hc_ops_cpu.py
       tests/models/qwen4_exp/test_ple.py
+      tests/models/qwen4_exp/test_ple_cpu.py
+      tests/models/qwen4_exp/test_qsa_cpu.py
 
 - label: ":nvidia: (B200) Qwen3.5"
   key: qwen3-5-unit-tests-b200

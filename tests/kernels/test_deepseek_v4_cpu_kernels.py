@@ -24,10 +24,10 @@ from vllm._cpu_ops import (
     compress_norm_rope_store_cpu,
     compress_norm_rope_store_indexer_cpu,
     flash_mla_with_kvcache_cpu,
-    fp8_paged_mqa_logits_cpu,
     fused_indexer_q_rope_quant_cpu,
     fused_qnorm_rope_kv_insert_cpu,
     inverse_gptj_rope_o_proj_cpu,
+    paged_mqa_logits_cpu,
     save_partial_states_cpu,
 )
 from vllm.models.deepseek_v4.common.ops import fused_indexer_q_rope_quant
@@ -61,7 +61,7 @@ pytestmark = pytest.mark.skipif(
         "flash_mla_with_kvcache_cpu",
         "fused_qnorm_rope_kv_insert_cpu",
         "inverse_gptj_rope_o_proj_cpu",
-        "fp8_paged_mqa_logits_cpu",
+        "paged_mqa_logits_cpu",
         "fused_indexer_q_rope_quant_cpu",
     ),
     reason="CPU not available or DeepSeek-V4 CPU kernels not built in",
@@ -1185,7 +1185,7 @@ def test_fp8_paged_mqa_logits_cpu_matches_eager(block_size: int):
         _build_paged_mqa_logits_batch(block_size, seq_lens, num_heads, pages, seed=0)
     )
 
-    logits = fp8_paged_mqa_logits_cpu(
+    logits = paged_mqa_logits_cpu(
         q_fp8, pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
     ref = _reference_paged_mqa_logits(q_fp8, weight, ref_k, ref_scale, max_seq_len)
@@ -1221,10 +1221,10 @@ def test_fp8_paged_mqa_logits_cpu_non_contiguous_kv_cache_row_stride():
     )
     assert strided_pages.stride(0) != strided_pages.size(1)
 
-    logits_tight = fp8_paged_mqa_logits_cpu(
+    logits_tight = paged_mqa_logits_cpu(
         q_fp8, tight_pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
-    logits_strided = fp8_paged_mqa_logits_cpu(
+    logits_strided = paged_mqa_logits_cpu(
         q_fp8, strided_pages, weight, seq_lens_t, page_table, block_size, max_seq_len
     )
     # Only [:seq_len] is ever written (and ever read downstream by
