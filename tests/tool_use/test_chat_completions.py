@@ -84,6 +84,29 @@ async def test_chat_completion_without_tools(
     assert "".join(chunks) == output_text
 
 
+# test: a JSON answer streams the same content as non-streaming, even with a
+# tool parser that accepts tool calls written as bare JSON objects.
+@pytest.mark.asyncio
+async def test_chat_completion_json_answer_without_tools(
+    client: openai.AsyncOpenAI, server_config: ServerConfig
+):
+    request = dict(
+        messages=ensure_system_prompt(MESSAGES_WITHOUT_TOOLS, server_config),
+        temperature=0,
+        max_completion_tokens=50,
+        model=(await client.models.list()).data[0].id,
+        seed=SEED,
+        response_format={"type": "json_object"},
+    )
+    message = (await client.chat.completions.create(**request)).choices[0].message
+    assert message.content and not message.tool_calls
+
+    stream = await client.chat.completions.create(**request, stream=True)
+    deltas = [chunk.choices[0].delta async for chunk in stream]
+    assert not any(delta.tool_calls for delta in deltas)
+    assert "".join(delta.content or "" for delta in deltas) == message.content
+
+
 # test: `tools: []` is served like a request without tools, as OpenAI does,
 # instead of being rejected with HTTP 400.
 @pytest.mark.asyncio

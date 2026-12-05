@@ -373,6 +373,23 @@ def test_tool_choice_none_streaming_preserves_bare_json(
     assert all(not delta.tool_calls for delta in results if delta)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 2, 5])
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"city": "Paris", "temp_c": 18}',
+        '{"name": "Evelyn", "age": 28}',
+        "{}",
+        '{"name": "a", "parameters": {"x',
+    ],
+)
+def test_streaming_bare_json_answer_is_content(parser, mock_request, chunk_size, text):
+    results = _stream(parser, mock_request, text, chunk_size)
+
+    assert "".join(delta.content or "" for delta in results if delta) == text
+    assert all(not delta.tool_calls for delta in results if delta)
+
+
 @pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 11])
 @pytest.mark.parametrize("with_marker", [False, True])
 def test_streaming_parallel_calls_are_chunk_invariant(
