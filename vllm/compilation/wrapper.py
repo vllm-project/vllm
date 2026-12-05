@@ -186,7 +186,10 @@ class TorchCompileWithNoGuardsWrapper:
                 "Please make sure torch.compile is enabled with the latest "
                 f"version of PyTorch (current using torch: {torch.__version__})"
             )
-        return self._compiled_callable.aot_compile((args, kwargs))
+        compiled = self._compiled_callable.aot_compile((args, kwargs))
+        if not self.evaluate_guards:
+            compiled.disable_guard_check()
+        return compiled
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if envs.VLLM_USE_BYTECODE_HOOK:
