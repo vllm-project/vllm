@@ -84,6 +84,14 @@ else:
     )
 
 
+def _aligned_contiguous_state_indices(state_indices: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous, 16-byte-aligned tensor for FlashInfer's CuTe-DSL
+    TVM-FFI ABI (zero-copy when already satisfied)."""
+    if not state_indices.is_contiguous() or state_indices.data_ptr() % 16 != 0:
+        return state_indices.clone(memory_format=torch.contiguous_format)
+    return state_indices
+
+
 class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
     """Merged projection with multiple replicated output shards.
 
@@ -984,11 +992,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             norm_eps=self.o_norm.eps,
             output=output,
         )
+        state_indices = _aligned_contiguous_state_indices(state_indices)
         if query_start_loc is None:
             flashinfer_fused_kda_decode(state_indices=state_indices, **kwargs)
         else:
             flashinfer_packed_fused_kda_decode(
-                state_indices=state_indices.contiguous(),
+                state_indices=state_indices,
                 query_start_loc=query_start_loc,
                 num_accepted_tokens=num_accepted_tokens,
                 **kwargs,
@@ -1022,9 +1031,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
         if out is None:
             out = torch.empty_like(q)
-        # With speculative decoding the slots are column 0 of the
-        # [N, 1 + num_spec] block table, which FlashInfer rejects.
-        state_indices = state_indices.contiguous()
+        # With speculative decoding or mixed batches the slots may be strided
+        # (column 0 of `[N, 1 + num_spec]`) or offset from a 16-byte boundary.
+        state_indices = _aligned_contiguous_state_indices(state_indices)
         if q.size(1) == 1:
             assert checkpoint is None
             # FlashInfer's prefill needs two tokens; one is a decode step.

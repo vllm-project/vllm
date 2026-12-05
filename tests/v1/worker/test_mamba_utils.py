@@ -3072,3 +3072,60 @@ class TestPostprocessMambaFusedKernel:
             atol=0,
             msg="DS num_accepted_tokens result is wrong",
         )
+
+
+@pytest.mark.parametrize("max_num_reqs", [1, 2, 3, 5, 128, 129])
+@pytest.mark.parametrize("num_speculative_blocks", [0, 1, 2])
+def test_aligned_state_indices_16byte_aligned_across_groups(
+    max_num_reqs: int, num_speculative_blocks: int
+):
+    """Every Mamba group slice of `aligned_state_indices` must stay contiguous
+    and 16-byte aligned regardless of `max_num_reqs` so FlashInfer's CuTe-DSL
+    TVM-FFI KDA decode kernels accept `all_group_indices[group_idx]`."""
+    num_groups = 3
+    groups = []
+    forward_context: dict[str, Any] = {}
+    for g in range(num_groups):
+        layer_name = f"mamba_group_{g}"
+        spec = MambaSpec(
+            block_size=16,
+            shapes=((4, 8), (16,)),
+            dtypes=(torch.float32, torch.float32),
+        )
+        groups.append(
+            new_kv_cache_group(
+                [layer_name],
+                spec,
+                MambaManager.config(
+                    enable_prefix_caching=True,
+                    num_speculative_blocks=num_speculative_blocks,
+                ),
+            )
+        )
+        conv = torch.zeros((4, 4, 8), dtype=torch.float32)
+        temporal = torch.zeros((4, 16), dtype=torch.float32)
+        forward_context[layer_name] = _make_mock_attention(conv, temporal)
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    ctx = MambaSpecDecodeGPUContext.create(
+        max_num_reqs=max_num_reqs,
+        kv_cache_config=kv_cache_config,
+        copy_funcs=_COPY_FUNCS,
+        forward_context=forward_context,
+        device=torch.device("cpu"),
+    )
+    assert ctx.aligned_state_indices is not None
+    assert ctx.aligned_state_indices.shape == (
+        num_groups,
+        max_num_reqs,
+        1 + num_speculative_blocks,
+    )
+    for g in range(num_groups):
+        group_slice = ctx.aligned_state_indices[g]
+        assert group_slice.is_contiguous()
+        assert group_slice.data_ptr() % 16 == 0, (
+            f"group {g} misaligned for max_num_reqs={max_num_reqs}, "
+            f"num_spec={num_speculative_blocks}: {group_slice.data_ptr() % 16}"
+        )

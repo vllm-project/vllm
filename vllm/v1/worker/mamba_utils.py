@@ -819,6 +819,21 @@ class MambaSpecDecodeGPUContext:
             for layer_name in kv_cache_config.kv_cache_groups[gid].layer_names
         )
 
+        # Pad the per-group row stride to a multiple of 4 int32 elements
+        # (16 bytes) so each group slice `aligned_state_indices[group_idx]`
+        # meets FlashInfer's 16-byte CuTe-DSL/TVM-FFI alignment requirement
+        # even when `max_num_reqs` is not divisible by 4.
+        aligned_num_reqs = ((max_num_reqs + 3) // 4) * 4
+        aligned_state_indices = torch.empty(
+            (
+                len(mamba_group_ids),
+                aligned_num_reqs,
+                1 + num_speculative_blocks,
+            ),
+            dtype=torch.int32,
+            device=device,
+        )[:, :max_num_reqs, :]
+
         return cls(
             state_base_addrs=torch.zeros(
                 total_states, dtype=torch.int64, device=device
@@ -857,15 +872,7 @@ class MambaSpecDecodeGPUContext:
             aligned_index_block_table_ptrs=torch.zeros(
                 len(mamba_group_ids), dtype=torch.int64, device=device
             ),
-            aligned_state_indices=torch.empty(
-                (
-                    len(mamba_group_ids),
-                    max_num_reqs,
-                    1 + num_speculative_blocks,
-                ),
-                dtype=torch.int32,
-                device=device,
-            ),
+            aligned_state_indices=aligned_state_indices,
             is_initialized=False,
             replayssm=None,
         )
