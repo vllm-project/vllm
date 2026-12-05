@@ -5303,6 +5303,7 @@ def test_async_load_fences_block_writes(
     }
     if sync_load:
         extra_config["sync_load_budget_bytes"] = 1 << 30
+        extra_config["store_failure_policy"] = "preserve"
     config = create_vllm_config(
         block_size=4,
         kv_connector="OffloadingConnector",

@@ -2000,6 +2000,139 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
 
 
 @pytest.mark.asyncio
+async def test_late_pull_of_expired_transfer_is_refused(monkeypatch):
+    """A pull that arrives after the delayed-free timeout is refused.
+
+    The producer already force-freed the blocks and recorded the transfer id
+    as expired, so the pull is answered through the existing "before the pull"
+    channel instead of transferring blocks that may have been reused.
+    """
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
+    config = _make_test_kv_cache_config()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (producer, _):
+        try:
+            producer.kv_caches_base_addr = [0x1000]
+            producer.block_len_per_layer = [256]
+            producer.kv_block_len_per_layer = [256]
+            producer.registered_layer_names = ["model.layers.0.self_attn"]
+            producer.registered_layer_indices = [0]
+
+            transfer_id = "xfer-expired-before-pull"
+            producer.reqs_need_send[transfer_id] = SendBlockMeta(
+                p_req_id="p-req-expired",
+                transfer_id=transfer_id,
+                local_block_ids=[[10]],
+                ready=asyncio.Event(),
+                expire_time=time.perf_counter() - 1,
+            )
+
+            # The delayed-free timeout fires before the decode side pulls.
+            producer._expire_sends()
+            assert producer.get_finished()[0] == {"p-req-expired"}
+            assert transfer_id not in producer.reqs_need_send
+            assert transfer_id in producer._expired_transfer_ids
+
+            metadata = _xfer_meta(
+                [
+                    _region(
+                        0x2000,
+                        row_offset=-1,
+                        layer_name=producer.registered_layer_names[0],
+                    )
+                ],
+                {"d-req-late": (transfer_id, [[20]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            with patch.object(producer, "_send_blocks") as send:
+                await producer.send_kv_to_decode(b"consumer-late-pull", sock, metadata)
+                send.assert_not_called()
+
+            sock.send_multipart.assert_awaited_once()
+            _, payload = sock.send_multipart.call_args.args[0]
+            response = producer._xfer_resp_decoder.decode(payload)
+            assert response.status == MooncakeXferResponseStatus.FINISH
+            assert not response.ok_reqs
+            assert response.err_reqs == ["d-req-late"]
+            assert response.err_msg == "KV expired on P side before the pull."
+        finally:
+            producer.shutdown()
+            producer.is_kv_consumer = True
+
+
+@pytest.mark.asyncio
+async def test_pull_with_stale_send_meta_is_not_transferred(monkeypatch):
+    """A waiting pull must not use a SendBlockMeta replaced under the same id.
+
+    The transfer id is registered again as a fresh object while the pull still
+    waits on the withdrawn one. The old object's block ids may already be
+    reused, so the request is silently omitted (neither ok nor err) and the new
+    registration stays pending for a later pull.
+    """
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
+    config = _make_test_kv_cache_config()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (producer, _):
+        try:
+            producer.kv_caches_base_addr = [0x1000]
+            producer.block_len_per_layer = [256]
+            producer.kv_block_len_per_layer = [256]
+            producer.registered_layer_names = ["model.layers.0.self_attn"]
+            producer.registered_layer_indices = [0]
+
+            transfer_id = "xfer-stale-meta"
+            stale_meta = SendBlockMeta(
+                p_req_id="p-req-stale",
+                transfer_id=transfer_id,
+                local_block_ids=[[10]],
+                ready=asyncio.Event(),
+            )
+            producer.reqs_need_send[transfer_id] = stale_meta
+
+            metadata = _xfer_meta(
+                [
+                    _region(
+                        0x2000,
+                        row_offset=-1,
+                        layer_name=producer.registered_layer_names[0],
+                    )
+                ],
+                {"d-req-stale": (transfer_id, [[20]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            with patch.object(producer, "_send_blocks") as send:
+                task = asyncio.create_task(
+                    producer.send_kv_to_decode(b"consumer-stale", sock, metadata)
+                )
+                # The worker is now waiting on stale_meta.ready.
+                await asyncio.sleep(0)
+
+                fresh_meta = SendBlockMeta(
+                    p_req_id="p-req-fresh",
+                    transfer_id=transfer_id,
+                    local_block_ids=[[11]],
+                    ready=asyncio.Event(),
+                )
+                producer.reqs_need_send[transfer_id] = fresh_meta
+                stale_meta.ready.set()
+
+                await task
+                send.assert_not_called()
+
+            sock.send_multipart.assert_awaited_once()
+            _, payload = sock.send_multipart.call_args.args[0]
+            response = producer._xfer_resp_decoder.decode(payload)
+            assert response.status == MooncakeXferResponseStatus.FINISH
+            assert response.ok_reqs is None
+            assert response.err_reqs is None
+            assert response.err_msg is None
+            # The newer registration was neither sent nor removed.
+            assert producer.reqs_need_send.get(transfer_id) is fresh_meta
+            assert fresh_meta.sending == 0
+        finally:
+            producer.shutdown()
+            producer.is_kv_consumer = True
+
+
+@pytest.mark.asyncio
 async def test_kv_consumuer(monkeypatch):
     """Simulates a Consumer Worker (Decoder) initiating a pull from a Producer.
 
@@ -2208,6 +2341,33 @@ def _remote_prefill_request(request_id: int, block_size: int):
         }
     )
     return request
+
+
+@pytest.mark.parametrize("kv_lease_duration", [None, 30])
+def test_unstarted_remote_prefill_queues_one_empty_handoff(kv_lease_duration):
+    scheduler, block_size = _lease_decode_scheduler(kv_lease_duration)
+    request = _remote_prefill_request(1, block_size)
+    original_prompt = list(request.prompt_token_ids)
+    scheduler.add_request(request)
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    metadata = scheduler.schedule().kv_connector_metadata
+    assert metadata.reqs_to_recv == {
+        "my-engine-id": {
+            request.request_id: PullReqMeta(
+                d_req_id=request.request_id,
+                local_block_ids=[],
+                remote_engine_id="my-engine-id",
+                remote_bootstrap_addr="http://prefill:8998",
+                transfer_id="xfer-1",
+            )
+        }
+    }
+    assert not metadata.lease_heartbeats
+    assert request.prompt_token_ids == original_prompt
+    connector = scheduler.get_kv_connector()
+    assert connector.request_finished_all_groups(request, ([],)) == (False, None)
+    assert not scheduler.schedule().kv_connector_metadata.reqs_to_recv
 
 
 @pytest.mark.parametrize("kv_lease_duration", [None, 30])

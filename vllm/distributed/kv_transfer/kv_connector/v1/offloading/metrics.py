@@ -53,6 +53,8 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    DEGRADED_TRANSFERS = "vllm:kv_offload_degraded_transfers"
+    SKIPPED_STORES = "vllm:kv_offload_skipped_stores"
 
 
 class _TransferType:
@@ -141,6 +143,19 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
+            ),
+        ),
+        _ConnectorMetricName.DEGRADED_TRANSFERS: OffloadingCounterMetadata(
+            documentation=(
+                "Number of KV offload store/load jobs that completed with "
+                "failure while HBM fallback is armed (store_failure_policy="
+                "hbm_only)."
+            ),
+        ),
+        _ConnectorMetricName.SKIPPED_STORES: OffloadingCounterMetadata(
+            documentation=(
+                "Number of request-level KV offload stores skipped because "
+                "the connector is degraded to HBM-only."
             ),
         ),
     }

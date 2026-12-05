@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Core abstractions for KV cache offloading in vLLM v1."""
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -20,6 +21,8 @@ from typing import (
 
 import numpy as np
 import torch
+
+from vllm import envs
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -744,7 +747,10 @@ class IOCompletion(Protocol):
     backends can implement this with a CUDA event, avoiding a thread.
     """
 
-    def done(self) -> bool: ...
+    def done(self) -> bool:
+        """Whether I/O has ended and its buffers can be reused, even on failure."""
+        ...
+
     def result(self, timeout: float | None = None) -> object: ...
 
 
@@ -759,7 +765,13 @@ class TransferResult:
 class OffloadingWorker(ABC):
     """Runs in the worker process. Performs async KV transfers for ONE
     offloaded medium (e.g. CPU). Direction is explicit via submit_store /
-    submit_load, so there is no (src_medium, dst_medium) routing."""
+    submit_load, so there is no (src_medium, dst_medium) routing.
+
+    `False` from either submit method means the submission was rejected:
+    no I/O was started and no completion will ever be reported for that job,
+    so `wait()` must ignore such ids. Partially enqueued transfers return
+    `True` and report exactly one result after the device has quiesced.
+    """
 
     @abstractmethod
     def submit_store(
@@ -785,7 +797,12 @@ class OffloadingWorker(ABC):
     def get_finished(self) -> list[TransferResult]: ...
 
     @abstractmethod
-    def wait(self, job_ids: set[int]) -> None: ...
+    def wait(self, job_ids: set[int]) -> None:
+        """Block until the given jobs finish.
+
+        Ids whose submission was rejected never produce a completion;
+        implementations must ignore unknown ids instead of waiting for them.
+        """
 
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
@@ -800,6 +817,35 @@ class OffloadingWorker(ABC):
 
     def shutdown(self) -> None:
         return
+
+
+def _resolve_store_failure_policy(extra_config: Mapping[str, Any]) -> bool:
+    """Whether a failed transfer degrades to HBM-only (True) or is fatal.
+
+    Precedence: explicit `store_failure_policy` in `extra_config`, then
+    the process environment (`os.environ`), then `vllm.envs`, then the
+    `hbm_only` default. Blank environment values count as unset so a
+    placeholder exported by a co-deployed project cannot block startup.
+    """
+    explicit = extra_config.get("store_failure_policy")
+    if explicit is not None:
+        if explicit not in ("preserve", "hbm_only"):
+            raise ValueError("store_failure_policy must be preserve or hbm_only")
+        return explicit == "hbm_only"
+
+    raw = os.getenv("VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE")
+    if raw is not None and raw.strip():
+        value = raw.strip().lower()
+        if value in ("1", "true"):
+            return True
+        if value in ("0", "false"):
+            return False
+        raise ValueError(
+            "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE must be one of 0/1/false/true, "
+            f"got {raw!r}"
+        )
+
+    return getattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE", True)
 
 
 class OffloadingSpec(ABC):
@@ -835,6 +881,9 @@ class OffloadingSpec(ABC):
             )
         self.config = config
         self.extra_config = config.extra_config
+        # "preserve" keeps the legacy fatal semantics on transfer failure;
+        # "hbm_only" degrades the connector to HBM-only instead.
+        self.hbm_on_failure: bool = _resolve_store_failure_policy(self.extra_config)
         self.replicated_layout: bool = False
         # When True, the worker finishes its setup in the background and the
         # engine serves without offloading until every worker is ready.

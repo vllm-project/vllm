@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FSOffloadingWorker._submit_io block_indices handling."""
 
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
 
 
@@ -126,3 +130,117 @@ def test_offset_spanning_two_files(monkeypatch):
     assert len(ops1) == 2
     assert ops1[0].file_offset == 0 * block_size
     assert ops1[1].file_offset == 1 * block_size
+
+
+def _submit_store_with_completions(monkeypatch, completions):
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+
+    class CompletionFSWorker(RecordingFSWorker):
+        def __init__(self, blocks_per_file):
+            super().__init__(blocks_per_file)
+            self.closed_resources = []
+
+        def submit_io(self, file_ops, is_store, ready_event):
+            return completions
+
+        def shutdown_dispatch(self):
+            self.closed_resources.append("dispatch")
+
+        def shutdown_backend(self):
+            self.closed_resources.append("backend")
+
+    worker = CompletionFSWorker(blocks_per_file=1)
+    device_ptrs = _make_device_ptrs(2, 1, 64, (0,))
+    assert worker.submit_store(7, device_ptrs, FSLoadStoreSpec(_keys(2)))
+    return worker
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["wait", "shutdown"])
+def test_failed_wait_drains_remaining_io_before_releasing_source(monkeypatch, shutdown):
+    """A failed file must not leave another file still reading the source KV."""
+    waiting = threading.Event()
+
+    class PendingIO(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+
+    failed: Future[None] = Future()
+    failed.set_exception(OSError("offload store ran out of space"))
+    pending = PendingIO()
+    worker = _submit_store_with_completions(monkeypatch, [failed, pending])
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        operation = worker.shutdown if shutdown else lambda: worker.wait({7})
+        wait_result = executor.submit(operation)
+        try:
+            assert waiting.wait(timeout=5), "wait stopped at the first failed I/O"
+            assert not wait_result.done()
+            assert worker.get_finished() == []
+            pending.set_result(None)
+            wait_result.result(timeout=5)
+        finally:
+            if not pending.done():
+                pending.set_result(None)
+
+    results = worker.get_finished()
+    expected = [] if shutdown else [(7, False)]
+    assert [(result.job_id, result.success) for result in results] == expected
+    assert worker.get_finished() == []
+    worker.shutdown()
+
+
+def test_wait_remembers_failure_after_completion_consumes_error(monkeypatch):
+    """Polling must still report failure when the backend consumes its error."""
+
+    class ConsumedErrorIO:
+        def __init__(self):
+            self.error = OSError("store failed")
+
+        def done(self):
+            return True
+
+        def result(self, timeout=None):
+            error, self.error = self.error, None
+            if error is not None:
+                raise error
+
+    worker = _submit_store_with_completions(monkeypatch, [ConsumedErrorIO()])
+    worker.wait({7})
+    results = worker.get_finished()
+    assert [(result.job_id, result.success) for result in results] == [(7, False)]
+    assert worker.get_finished() == []
+    worker.shutdown()
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["wait", "shutdown"])
+def test_wait_does_not_swallow_error_without_io_completion(monkeypatch, shutdown):
+    """A device error that leaves I/O unsettled must preserve the source fence."""
+
+    class UnsettledIO:
+        def __init__(self):
+            self.completed = False
+
+        def done(self):
+            return self.completed
+
+        def result(self, timeout=None):
+            if not self.completed:
+                raise RuntimeError("cannot prove I/O completed")
+
+    completion = UnsettledIO()
+    worker = _submit_store_with_completions(monkeypatch, [completion])
+    with pytest.raises(RuntimeError, match="cannot prove I/O completed"):
+        if shutdown:
+            worker.shutdown()
+        else:
+            worker.wait({7})
+    assert worker.get_finished() == []
+    assert worker.closed_resources == []
+
+    completion.completed = True
+    results = worker.get_finished()
+    assert [(result.job_id, result.success) for result in results] == [(7, False)]
+    worker.shutdown()
+    assert worker.closed_resources == ["dispatch", "backend"]

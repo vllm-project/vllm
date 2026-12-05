@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
+    VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE: bool = True
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
@@ -397,6 +398,27 @@ def maybe_convert_bool(value: str | None) -> bool | None:
     if value is None:
         return None
     return bool(int(value))
+
+
+def _kv_connector_graceful_degrade() -> bool:
+    """Whether KV connectors degrade to HBM-only instead of failing fast.
+
+    A blank value counts as unset: both repos may export the variable as a
+    placeholder in the same deployment, and an empty string must not block
+    startup. Non-blank values must be one of 0/1/false/true.
+    """
+    value = os.getenv("VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE")
+    if value is None or not value.strip():
+        return True
+    value = value.strip().lower()
+    if value in ("1", "true"):
+        return True
+    if value in ("0", "false"):
+        return False
+    raise ValueError(
+        "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE must be one of 0/1/false/true, "
+        f"got {value!r}"
+    )
 
 
 def maybe_convert_json_str_or_file(value: str | None) -> dict[str, Any] | None:
@@ -1943,6 +1965,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": lambda: float(
         os.getenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "30.0")
     ),
+    # Degrade KV connectors to HBM-only instead of raising a fatal error
+    # when offloading transfers fail. When 0/false, restore the legacy
+    # fail-fast semantics for the OffloadingConnector.
+    "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE": _kv_connector_graceful_degrade,
     # Port used for Mooncake handshake between remote agents.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(
         os.getenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")
