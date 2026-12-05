@@ -61,9 +61,7 @@ def test_decoded_budget_counts_the_multichannel_decode(num_channels):
     """The request budget must cover the PCM the decoder allocated, not the
     mono waveform the caller receives."""
     budget = MediaDecodedBudget()
-    audio, _ = AudioMediaIO(decoded_budget=budget).load_bytes(
-        _pcm_wav(num_channels)
-    )
+    audio, _ = AudioMediaIO(decoded_budget=budget).load_bytes(_pcm_wav(num_channels))
 
     assert audio.ndim == 1
     assert budget.used == audio.nbytes * num_channels
