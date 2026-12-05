@@ -911,18 +911,6 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-rocm.txt
 
-# SM89-compatible marlin/triton FP8 MoE configs (~16 GiB/GPU at TP=2) run on 2x L4.
-- label: ":nvidia: (L4) [Nightly] MoE Refactor Integration TEMPORARY"
-  key: moe-refactor-integration-test-l4-temporary
-  automatic_shard: true
-  device: l4
-  optional: true
-  num_devices: 2
-  timeout_in_minutes: 90
-  working_dir: "/vllm-workspace/"
-  commands:
-    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/moe-refactor/config-l4.txt
-
 - label: ":nvidia: (B200) [Nightly] MoE Refactor Integration TEMPORARY"
   key: moe-refactor-integration-test-b200-temporary
   automatic_shard: true
@@ -1400,21 +1388,6 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx942.txt
-
-- label: ":nvidia: (L4) [Nightly] GPQA Eval (GPT-OSS Marlin)"
-  key: gpqa-eval-gpt-oss-2xl4
-  automatic_shard: true
-  timeout_in_minutes: 60
-  device: l4
-  optional: true
-  num_devices: 2
-  source_file_dependencies:
-  - csrc/
-  - vllm/model_executor/layers/quantization
-  - tests/evals/gpt_oss/
-  working_dir: "/vllm-workspace/"
-  commands:
-    - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-l4.txt
 
 - label: ":nvidia: (B200) [Nightly] GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-2xb200

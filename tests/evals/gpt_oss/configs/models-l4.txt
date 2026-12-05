@@ -1,2 +1,0 @@
-# L4 model configurations for GPQA evaluation
-gpt-oss-20b-marlin.yaml

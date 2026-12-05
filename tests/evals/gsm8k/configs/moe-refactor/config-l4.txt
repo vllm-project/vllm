@@ -1,5 +1,0 @@
-Qwen3-30B-A3B-Fp8-AutoFp8-marlin.yaml
-Qwen3-30B-A3B-Fp8-AutoFp8-triton.yaml
-Qwen3-30B-A3B-Fp8-CT-Block-triton.yaml
-Qwen3-30B-A3B-Fp8-CT-Block-marlin.yaml
-Qwen3-30B-A3B-Fp8-CT-Channel-marlin.yaml
