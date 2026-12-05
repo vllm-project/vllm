@@ -25,8 +25,8 @@ from vllm.config import (
 )
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputSchedulerConnector,
     AuxRequestOutput,
+    InlineAuxOutputSchedulerConnector,
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
@@ -514,9 +514,9 @@ def test_add_requests():
         assert len(scheduler.waiting) == i + 1
 
 
-def _aux_output_connector(scheduler: Scheduler) -> AuxOutputSchedulerConnector:
+def _aux_output_connector(scheduler: Scheduler) -> InlineAuxOutputSchedulerConnector:
     manager = scheduler.kv_cache_manager
-    return AuxOutputSchedulerConnector(
+    return InlineAuxOutputSchedulerConnector(
         manager, retained_objects(scheduler.vllm_config, manager.kv_cache_config)[0]
     )
 
@@ -3054,7 +3054,7 @@ def test_scheduler_reset_prefix_cache():
         request.num_in_flight_tokens = 0
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    scheduler.aux_output_connector.reset.assert_called_once_with()
+    scheduler.aux_output_connector.reset.assert_called_once_with(clear_dropped=True)
 
     # Verify requests moved from running to waiting
     assert len(scheduler.waiting) == len(requests)
@@ -3096,6 +3096,7 @@ def test_kv_cache_release_after_keep_pause_preserves_requests():
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.scheduler = scheduler
+    core.vllm_config = scheduler.vllm_config
     core.model_executor = Mock(is_sleeping=False)
     core.mm_receiver_cache = None
     core.batch_queue = None
@@ -3134,6 +3135,7 @@ def test_pause_that_clears_the_kv_cache_lets_weight_updates_borrow_it(extensible
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.scheduler = create_scheduler()
+    core.vllm_config = core.scheduler.vllm_config
     core.mm_receiver_cache = None
     core.batch_queue = None
     core.model_executor = Mock(
@@ -5589,6 +5591,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
 
     scheduler.perf_metrics = None
+    scheduler.prefill_hold = None
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
@@ -10020,17 +10023,13 @@ def create_layered_scheduler(**kwargs):
 
 
 @pytest.mark.parametrize("pp_size,num_groups", [(1, 2), (2, 2), (2, 3), (3, 2)])
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_layered_prefill_advances_within_each_pipeline_rank(
-    pp_size, num_groups, async_scheduling
-):
+def test_layered_prefill_advances_within_each_pipeline_rank(pp_size, num_groups):
     """Keep the admitted batch intact through every local layer group."""
     scheduler = create_layered_scheduler(
         model="Qwen/Qwen3-0.6B",
         pipeline_parallel_size=pp_size,
         num_layer_groups=num_groups,
         max_num_batched_tokens=32,
-        async_scheduling=async_scheduling,
     )
     requests = create_requests(num_requests=2, num_tokens=16, max_tokens=2)
     for request in requests:

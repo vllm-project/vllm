@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -61,8 +62,7 @@ def test_none_when_no_row_samples():
     assert pp_utils.compute_need_sampled_mask(batch) is None
 
 
-@pytest.mark.parametrize("with_length_cap", [False, True])
-def test_keeps_decoding_request_past_its_length_cap(with_length_cap):
+def test_keeps_decoding_request_past_its_length_cap():
     """A decoding request must never be dropped from the broadcast.
 
     Speculative decoding advances `num_computed_tokens` several tokens per step,
@@ -78,9 +78,6 @@ def test_keeps_decoding_request_past_its_length_cap(with_length_cap):
         num_computed=[14176],
         prefill_len=[12175],
         num_scheduled=[8],
-        is_prefilling=[False],
-        # The length-cap path must reach the same verdict as the plain one.
-        max_seq_len=[12176] if with_length_cap else None,
     )
 
     mask = pp_utils.compute_need_sampled_mask(batch)
@@ -129,6 +126,27 @@ def test_keeps_final_prefill_chunk_with_generation_budget_left():
         num_scheduled=[4],
         is_prefilling=[True],
         max_seq_len=[1004 + 256],
+    )
+
+    mask = pp_utils.compute_need_sampled_mask(batch)
+
+    assert mask is not None
+    assert mask.tolist() == [True]
+
+
+def test_length_cap_overrun_decode_row_is_kept():
+    """Decoding rows are never excluded, even past their length cap.
+
+    Speculative decoding can transiently overrun prompt_len + max_tokens
+    while the scheduler still runs the request; dropping the row would
+    desynchronize the PP stages.
+    """
+    batch = _batch(
+        num_computed=[14176],
+        prefill_len=[12175],
+        num_scheduled=[8],
+        is_prefilling=[False],
+        max_seq_len=[12176],
     )
 
     mask = pp_utils.compute_need_sampled_mask(batch)
@@ -189,3 +207,52 @@ def test_recv_ring_surfaces_a_batch_after_ring_depth_steps(monkeypatch, world_si
 def test_last_rank_never_consumes_a_batch(monkeypatch):
     handler = _pp_handler(monkeypatch, 2, is_last_rank=True)
     assert handler.get_prev_sampled_outputs() is None
+
+
+def test_finishing_prefill_row_does_not_drop_a_sibling_row():
+    """Only finishing rows are excluded; a decoding sibling keeps its row."""
+    batch = _batch(
+        num_computed=[1000, 10],
+        prefill_len=[1004, 8],
+        num_scheduled=[4, 1],
+        is_prefilling=[True, False],
+        max_seq_len=[1005, 1024],
+    )
+
+    mask = pp_utils.compute_need_sampled_mask(batch)
+
+    assert mask is not None
+    assert mask.tolist() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "sender_padded", "receiver_padded", "lines_up"),
+    [
+        (5, 8, 8, True),
+        # TP rank 0 holds every token on both stages.
+        (2, 8, 16, True),
+        (5, 8, 16, False),
+        (9, 12, 16, False),
+        (3, 16, 8, False),
+    ],
+)
+def test_sequence_shard_check_compares_both_stages_tp_split(
+    monkeypatch, num_tokens, sender_padded, receiver_padded, lines_up
+):
+    """A sequence-sharded stage reads the previous stage's TP rows as its own,
+    which is right only if both stages split the batch over TP alike."""
+    tp_size = 4
+    monkeypatch.setattr(
+        pp_utils, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
+    handler = object.__new__(pp_utils.PPHandler)
+    handler.sequence_sharded = True
+    # What the previous stage sends: its rows, cut to the real tokens.
+    sent_rows = min(-(-sender_padded // tp_size), num_tokens)
+    received = IntermediateTensors({"hidden_states": torch.empty(sent_rows, 2)})
+
+    if lines_up:
+        handler.check_sequence_shard(received, num_tokens, receiver_padded)
+    else:
+        with pytest.raises(RuntimeError, match="pad every batch alike"):
+            handler.check_sequence_shard(received, num_tokens, receiver_padded)

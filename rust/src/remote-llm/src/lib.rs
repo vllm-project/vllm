@@ -30,6 +30,9 @@ use vllm_proto as pb;
 
 use self::pb::inference_client::InferenceClient;
 
+/// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 1 << 30;
+
 /// Token-only client for a vllm.Inference endpoint.
 pub struct GrpcLlm {
     readiness: watch::Receiver<bool>,
@@ -58,6 +61,7 @@ impl GrpcLlm {
             model_dtype: None,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
+            is_kv_consumer: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
         };
@@ -126,7 +130,8 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
         let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
-        let mut client = InferenceClient::new(self.channel.clone());
+        let mut client = InferenceClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
         let frames = response.into_inner().map_err(status_to_llm_error);
         Ok(vec![
@@ -176,19 +181,14 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "structured_outputs",
         });
     }
-    if sampling_params.logprobs.is_some() || sampling_params.logprob_token_ids.is_some() {
-        return Err(Error::Unsupported { field: "logprobs" });
-    }
-    if sampling_params.prompt_logprobs.is_some()
-        || sampling_params.prompt_logprob_token_ids.is_some()
-    {
+    if sampling_params.prompt_logprob_token_ids.is_some() {
         return Err(Error::Unsupported {
-            field: "prompt_logprobs",
+            field: "prompt_logprob_token_ids",
         });
     }
-    if sampling_params.repetition_detection.is_some() {
+    if sampling_params.prompt_logprob_start.is_some_and(|start| start != 0) {
         return Err(Error::Unsupported {
-            field: "repetition_detection",
+            field: "prompt_logprob_start",
         });
     }
     if sampling_params.stream_interval.is_some() {
@@ -217,9 +217,25 @@ async fn generate_outputs_from_proto(
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
     }
+    // Every output repeats the prompt frame's counts, which consumers merge by
+    // keeping the largest, so one that stops reading early (e.g. on a
+    // stop-string match) still gets them. Workers without these counts report
+    // the cached count on the terminal frame only.
+    let (prompt_cached_tokens, prompt_cache_creation_tokens) =
+        (prompt.num_cached_tokens, prompt.num_cache_creation_tokens);
+    let mut prompt_logprobs = convert::logprobs_from_proto(
+        &prompt.token_ids,
+        &prompt.logprobs,
+        &prompt.ranks,
+        &prompt.candidate_tokens,
+    )?;
+    if let Some(logprobs) = &mut prompt_logprobs {
+        // The first prompt token is unscored, so the worker sends a placeholder for it.
+        logprobs.positions.remove(0);
+    }
     let mut prompt = Some(Box::new(GeneratePromptInfo {
         prompt_token_ids: prompt.token_ids.into(),
-        prompt_logprobs: None,
+        prompt_logprobs,
         prompt_token_id_logprobs: None,
     }));
     let mut output_tokens = 0u64;
@@ -231,6 +247,12 @@ async fn generate_outputs_from_proto(
         {
             return Err(remote_error("invalid token delta"));
         }
+        let logprobs = convert::logprobs_from_proto(
+            &out.token_ids,
+            &out.logprobs,
+            &out.ranks,
+            &out.candidate_tokens,
+        )?;
         output_tokens += u64::from(out.num_tokens);
         let terminal = out.finish_info.as_ref();
         let finish_reason = terminal.map(finish_reason_from_proto).transpose()?;
@@ -251,12 +273,15 @@ async fn generate_outputs_from_proto(
             prompt_info: prompt.take(),
             weight_versions: WeightVersions::new(None, out.token_ids.len()),
             token_ids: out.token_ids,
-            logprobs: None,
+            logprobs,
             finish_reason,
             prompt_cache_usage: PromptCacheUsage {
-                cached_token_count: terminal.and_then(|f| f.num_cached_tokens).unwrap_or_default()
+                cached_token_count: terminal
+                    .and_then(|f| f.num_cached_tokens)
+                    .or(prompt_cached_tokens)
+                    .unwrap_or_default() as usize,
+                cache_creation_token_count: prompt_cache_creation_tokens.unwrap_or_default()
                     as usize,
-                ..Default::default()
             },
             kv_transfer_params: None,
             ec_transfer_params: None,
@@ -275,14 +300,16 @@ async fn generate_outputs_from_proto(
 
 fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {
     use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
+    let stop_reason = || match &info.stop_reason {
+        Some(PbStopReason::StopTokenId(id)) => Some(StopReason::TokenId(*id)),
+        Some(PbStopReason::StopString(s)) => Some(StopReason::Text(s.clone())),
+        Some(PbStopReason::EosTokenId(_)) | None => None,
+    };
     match PbFinishReason::try_from(info.finish_reason) {
         Ok(PbFinishReason::Length) => Ok(FinishReason::Length),
+        Ok(PbFinishReason::Repetition) => Ok(FinishReason::Repetition(stop_reason())),
         Ok(PbFinishReason::Aborted) => Ok(FinishReason::Abort),
-        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(match &info.stop_reason {
-            Some(PbStopReason::StopTokenId(id)) => Some(StopReason::TokenId(*id)),
-            Some(PbStopReason::StopString(s)) => Some(StopReason::Text(s.clone())),
-            _ => None,
-        })),
+        Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(stop_reason())),
         _ => Err(remote_error("invalid worker finish reason")),
     }
 }
@@ -306,7 +333,35 @@ fn status_to_llm_error(status: Status) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use vllm_llm::GenerateOutputStreamExt as _;
+
     use super::*;
+
+    #[test]
+    fn stop_finish_preserves_explicit_stop_details_and_omits_eos() {
+        use pb::finish_info::StopReason as PbStopReason;
+
+        let cases = [
+            (PbStopReason::EosTokenId(42), None),
+            (PbStopReason::StopTokenId(42), Some(StopReason::TokenId(42))),
+            (
+                PbStopReason::StopString("</stop>".into()),
+                Some(StopReason::Text("</stop>".into())),
+            ),
+        ];
+
+        for (wire_detail, expected) in cases {
+            let info = pb::FinishInfo {
+                finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                stop_reason: Some(wire_detail),
+                ..Default::default()
+            };
+            assert_eq!(
+                finish_reason_from_proto(&info).unwrap(),
+                FinishReason::Stop(expected)
+            );
+        }
+    }
 
     fn terminal_frames(num_output_tokens: u32) -> [Result<pb::GenerateResponse>; 2] {
         [
@@ -397,6 +452,25 @@ mod tests {
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
         assert!(last.prompt_info.is_none());
+    }
+
+    /// A worker without the prompt-frame counts reports the cached count on
+    /// the terminal frame only.
+    #[tokio::test]
+    async fn cached_tokens_fall_back_to_the_terminal_frame() {
+        let [prompt, terminal] = terminal_frames(1);
+        let mut terminal = terminal.unwrap();
+        let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut());
+        finish.unwrap().num_cached_tokens = Some(3);
+        let frames = futures::stream::iter([prompt, Ok(terminal)]);
+        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
+        assert_eq!(
+            output.unwrap().usage.prompt_cache_usage,
+            PromptCacheUsage {
+                cached_token_count: 3,
+                cache_creation_token_count: 0,
+            }
+        );
     }
 
     #[tokio::test]

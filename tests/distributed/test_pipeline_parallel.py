@@ -31,7 +31,6 @@ logger = init_logger("test_pipeline_parallel")
 
 
 def _layered_captured_groups(worker):
-    assert worker.use_v2_model_runner
     manager = worker.model_runner.cudagraph_manager
     groups = {"FULL": {desc.layer_group_idx for desc in manager.graphs}}
     if manager.breakable_cg_runner is not None:
