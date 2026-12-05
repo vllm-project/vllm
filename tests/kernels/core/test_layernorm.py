@@ -32,6 +32,36 @@ def _rms_norm_tolerance(dtype: torch.dtype) -> dict[str, float]:
     return ir.ops.rms_norm.get_tolerance(dtype)
 
 
+@pytest.mark.parametrize("add_residual", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_rms_norm_zero_width(add_residual: bool, quantized: bool) -> None:
+    x_storage = torch.ones((2, 1), dtype=torch.float16, device="cuda")
+    residual_storage = torch.full_like(x_storage, 2)
+    out_storage = torch.full_like(x_storage, 3)
+    if quantized:
+        out_storage = out_storage.to(FP8_DTYPE)
+    x = x_storage[:, :0]
+    residual = residual_storage[:, :0]
+    out = out_storage[:, :0]
+    weight = x.new_empty((0,))
+    scale = torch.ones(1, device=x.device, dtype=torch.float32)
+
+    if quantized and add_residual:
+        torch.ops._C.fused_add_rms_norm_static_fp8_quant(
+            out, x, residual, weight, scale, 1e-6
+        )
+    elif quantized:
+        torch.ops._C.rms_norm_static_fp8_quant(out, x, weight, scale, 1e-6)
+    elif add_residual:
+        torch.ops._C.fused_add_rms_norm(x, residual, weight, 1e-6)
+    else:
+        torch.ops._C.rms_norm(out, x, weight, 1e-6)
+
+    assert torch.all(x_storage == 1)
+    assert torch.all(residual_storage == 2)
+    assert torch.all(out_storage.float() == 3)
+
+
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("add_residual", ADD_RESIDUAL)

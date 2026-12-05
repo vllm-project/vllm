@@ -222,6 +222,9 @@ void scaled_fp4_quant_sm1xxa(torch::stable::Tensor const& output,
       input.scalar_type() == torch::headeronly::ScalarType::Half ||
           input.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "Unsupported input data type for quantize_to_fp4.");
+  if (m == 0) {
+    return;
+  }
 
   int multiProcessorCount =
       get_device_attribute(cudaDevAttrMultiProcessorCount, -1);

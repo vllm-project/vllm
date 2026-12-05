@@ -72,11 +72,20 @@ static bool nvfp4_quant_sm_supported() {
 }
 #endif
 
+static int64_t checked_scaled_fp4_quant_width(
+    torch::stable::Tensor const& input) {
+  STD_TORCH_CHECK(input.dim() == 2, "input must be a 2D tensor");
+  const int64_t n = input.size(-1);
+  STD_TORCH_CHECK(n > 0, "last dimension of input must be positive");
+  return n;
+}
+
 void scaled_fp4_quant_out(torch::stable::Tensor const& input,
                           torch::stable::Tensor const& input_sf,
                           bool is_sf_swizzled_layout,
                           torch::stable::Tensor& output,
                           torch::stable::Tensor& output_sf) {
+  checked_scaled_fp4_quant_width(input);
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),
@@ -93,8 +102,8 @@ void scaled_fp4_quant_out(torch::stable::Tensor const& input,
 std::tuple<torch::stable::Tensor, torch::stable::Tensor> scaled_fp4_quant_func(
     torch::stable::Tensor const& input, torch::stable::Tensor const& input_sf,
     bool is_sf_swizzled_layout) {
-  int64_t n = input.size(-1);
-  int64_t m = input.numel() / n;
+  const int64_t n = checked_scaled_fp4_quant_width(input);
+  const int64_t m = input.size(0);
   auto device = input.device();
 
   // Two fp4 values packed into a uint8
