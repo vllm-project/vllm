@@ -37,6 +37,9 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        # Chain parents of every request, set when the speculator drafts trees:
+        # dummy batches (CUDA graph capture included) verify chains as trees.
+        self.spec_tree_chain: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -134,6 +137,15 @@ class InputBatch:
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+
+    # [num_reqs_padded, num_speculative_tokens + 1] parent of each verify row
+    # within its request (-1 for the root, chains for requests without drafts).
+    # Set only when the speculator drafts trees; see `SpecTreeInputs`.
+    spec_tree_parents: torch.Tensor | None = None
+    # Set by the tree rejection sampler: `[num_reqs, num_speculative_tokens + 1]`
+    # verify row at each depth of the accepted path, and `[num_reqs]` its length.
+    spec_tree_path: torch.Tensor | None = None
+    spec_tree_path_len: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(
@@ -242,6 +254,11 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            spec_tree_parents=(
+                None
+                if input_buffers.spec_tree_chain is None
+                else input_buffers.spec_tree_chain[:num_reqs_after_padding]
+            ),
         )
 
 
@@ -430,6 +447,88 @@ def prepare_pos_seq_lens(
         seq_lens.shape[0],
         BLOCK_SIZE=1024,
     )
+
+
+@triton.jit
+def _apply_spec_tree_kernel(
+    parents_ptr,
+    parents_stride,
+    out_ptr,
+    out_stride,
+    pos_ptr,
+    idx_mapping_ptr,
+    query_start_loc_ptr,
+    cu_num_logits_ptr,
+    num_reqs,
+    ROWS: tl.constexpr,
+    ROWS_P: tl.constexpr,
+):
+    b = tl.program_id(0)
+    r = tl.arange(0, ROWS_P)
+    real = b < num_reqs
+    n = tl.load(cu_num_logits_ptr + b + 1, mask=real, other=0) - tl.load(
+        cu_num_logits_ptr + b, mask=real, other=0
+    )
+    req = tl.load(idx_mapping_ptr + b, mask=real, other=0)
+    par = tl.load(
+        parents_ptr + req * parents_stride + r, mask=real & (r < ROWS), other=0
+    )
+    # Rows past the verify, and any row whose parent does not precede it,
+    # are a chain.
+    par = tl.where((r > 0) & (r < n) & (par >= 0) & (par < r), par, r - 1)
+    tl.store(out_ptr + b * out_stride + r, par, mask=r < ROWS)
+    if n > 1:
+        depth = tl.zeros([ROWS_P], dtype=tl.int32)
+        for i in range(1, ROWS):
+            parent = tl.sum(tl.where(r == i, par, 0))
+            parent_depth = tl.sum(tl.where(r == parent, depth, 0))
+            depth = tl.where(r == i, parent_depth + 1, depth)
+        rows = tl.load(query_start_loc_ptr + b + 1) - n + r
+        mask = (r > 0) & (r < n)
+        pos = tl.load(pos_ptr + rows, mask=mask)
+        tl.store(pos_ptr + rows, pos + depth - r, mask=mask)
+
+
+class SpecTreeInputs:
+    """Tree verify inputs of a speculator that drafts trees: each step, its
+    per-request parent table (`BaseSpeculator.spec_tree_parents`) gathered
+    into batch order, and each verify row's position moved from
+    `context + row` to `context + depth`. Slot mappings stay those of a chain,
+    so a tree takes the KV slots of a chain with as many rows."""
+
+    def __init__(self, parents_by_req: torch.Tensor, input_buffers: InputBuffers):
+        self.parents_by_req = parents_by_req
+        rows = parents_by_req.shape[1]
+        chain = torch.arange(
+            -1, rows - 1, dtype=torch.int32, device=parents_by_req.device
+        )
+        self.chain = chain.expand(input_buffers.max_num_reqs, -1).contiguous()
+        self.parents = self.chain.clone()
+        input_buffers.spec_tree_chain = self.chain
+
+    def apply(self, input_batch: InputBatch, dummy: bool) -> None:
+        """Set `input_batch.spec_tree_parents`. Must run after slot mappings
+        are computed from the chain positions."""
+        num_reqs_padded = input_batch.num_reqs_after_padding
+        if dummy or input_batch.num_draft_tokens == 0:
+            input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
+            return
+        rows = self.parents.shape[1]
+        _apply_spec_tree_kernel[(num_reqs_padded,)](
+            self.parents_by_req,
+            self.parents_by_req.stride(0),
+            self.parents,
+            self.parents.stride(0),
+            input_batch.positions,
+            input_batch.idx_mapping,
+            input_batch.query_start_loc,
+            input_batch.cu_num_logits,
+            input_batch.num_reqs,
+            ROWS=rows,
+            ROWS_P=triton.next_power_of_2(rows),
+            num_warps=1,
+        )
+        input_batch.spec_tree_parents = self.parents[:num_reqs_padded]
 
 
 @triton.jit
