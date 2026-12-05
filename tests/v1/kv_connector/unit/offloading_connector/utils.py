@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
     create_model_runner_output,
@@ -36,12 +38,22 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
+    ManagerConfig,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
@@ -55,13 +67,79 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     RequestOffloadingContext,
+    StepEndContext,
+    StepResult,
     TransferResult,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+
+
+def make_kv_cache_group_from_specs(
+    specs: dict[str, KVCacheSpec],
+    manager_cls: type[SingleTypeKVCacheManager] | None = None,
+    manager_config: ManagerConfig | None = None,
+    **kwargs,
+) -> KVCacheGroup:
+    """Group of the given per-layer specs under one manager, defaulting to
+    full attention (or Mamba, for `MambaSpec` layers)."""
+    if manager_cls is None:
+        first = next(iter(specs.values()))
+        manager_cls = (
+            MambaManager if isinstance(first, MambaSpec) else FullAttentionManager
+        )
+    config = manager_config or manager_cls.config()
+    return KVCacheGroup.from_layers(
+        {name: KVCacheLayerConfig(config, spec) for name, spec in specs.items()},
+        **kwargs,
+    )
+
+
+def make_kv_cache_group(
+    layer_names: list[str],
+    layer: KVCacheSpec | KVCacheLayerConfig,
+    manager_cls: type[SingleTypeKVCacheManager] | None = None,
+    manager_config: ManagerConfig | None = None,
+    **kwargs,
+) -> KVCacheGroup:
+    """Group of layers sharing one spec (or layer config)."""
+    if isinstance(layer, KVCacheLayerConfig):
+        assert manager_cls is None and manager_config is None
+        return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer), **kwargs)
+    return make_kv_cache_group_from_specs(
+        dict.fromkeys(layer_names, layer), manager_cls, manager_config, **kwargs
+    )
+
+
+def sliding_window_layer(
+    *, sliding_window: int, extra_retained_tokens: int = 0, **spec_kwargs
+) -> KVCacheLayerConfig:
+    """Sliding-window attention layer with a `AttentionSpec` layout."""
+    return SlidingWindowManager.layer_config(
+        AttentionSpec(**spec_kwargs),
+        sliding_window=sliding_window,
+        extra_retained_tokens=extra_retained_tokens,
+    )
+
+
+def mamba_layer(
+    *,
+    enable_prefix_caching: bool = False,
+    num_speculative_blocks: int = 0,
+    **spec_kwargs,
+) -> KVCacheLayerConfig:
+    return MambaManager.layer_config(
+        MambaSpec(**spec_kwargs),
+        enable_prefix_caching=enable_prefix_caching,
+        num_speculative_blocks=num_speculative_blocks,
+    )
+
+
+def circular_buffer_layer(**spec_kwargs) -> KVCacheLayerConfig:
+    """Per-request ring (scratch) layer with a `AttentionSpec` layout."""
+    return CircularBufferManager.layer_config(AttentionSpec(**spec_kwargs))
 
 
 def to_key(int_hash: int) -> OffloadKey:
@@ -137,15 +215,36 @@ class MockOffloadingWorker(OffloadingWorker):
         self.complete_jobs(job_ids)
 
 
+def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
+    """Record each completed transfer as a complete_load() or complete_store()
+    call on the mocked manager, so tests can assert on single jobs."""
+    for transfer in context.transfers:
+        if transfer.trigger is None:
+            manager.complete_load(transfer.keys, transfer.req_context)
+        else:
+            manager.complete_store(
+                transfer.keys,
+                transfer.req_context,
+                trigger=transfer.trigger,
+                success=transfer.success,
+            )
+    return StepResult()
+
+
 class MockOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
         self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.get_load_source.return_value = CacheHitSource.EXTERNAL_UNSPECIFIED
-        self.manager.get_stats.return_value = None
+        self.manager.commit_hits.return_value = {}
+        self.manager.prepare_store.return_value.keys_to_retry = []
+        self.manager.on_schedule_end.return_value = False
+        self.manager.complete_load = MagicMock()
+        self.manager.complete_store = MagicMock()
+        self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
         self.manager.config_info.return_value = [{}]
         self.manager.on_new_request.return_value = RequestOffloadingContext()
 
@@ -189,13 +288,13 @@ class MockOffloadingSpec(OffloadingSpec):
         return specs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GPUBlock:
     group_idx: int
     request_block_offset: int
 
 
-@dataclass
+@dataclass(slots=True)
 class TransferSummary:
     gpu_blocks: list[GPUBlock]
     offload_addresses: list[Any]
@@ -208,15 +307,14 @@ class RequestRunner:
         num_gpu_blocks: int,
         blocks_per_chunk: int = 1,
         async_scheduling: bool = True,
-        kv_cache_groups: list[KVCacheGroupSpec] | None = None,
+        kv_cache_groups: list[KVCacheGroup] | None = None,
         extra_config_overrides: dict[str, Any] | None = None,
         worker_count: int = 1,
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
     ):
         assert blocks_per_chunk == 1 or all(
-            group.kv_cache_spec.block_size == block_size
-            for group in kv_cache_groups or ()
+            group.block_size == block_size for group in kv_cache_groups or ()
         ), "blocks_per_chunk > 1 requires every group to use block_size"
 
         self.blocks_per_chunk: int = blocks_per_chunk
@@ -269,9 +367,9 @@ class RequestRunner:
 
         if kv_cache_groups is None:
             kv_cache_groups = [
-                KVCacheGroupSpec(
+                make_kv_cache_group(
                     ["layer"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
@@ -281,16 +379,13 @@ class RequestRunner:
             ]
 
         # Groups overlay one allocation, sized by the largest group.
-        block_stride = max(
-            group.kv_cache_spec.page_size_bytes * len(group.layer_names)
-            for group in kv_cache_groups
-        )
+        block_stride = max(group.page_size_bytes for group in kv_cache_groups)
         kv_cache_tensors = [
             KVCacheTensor(
                 size=block_stride * num_gpu_blocks,
                 layers=list(group.layer_names),
-                layer_stride=group.kv_cache_spec.page_size_bytes * num_gpu_blocks,
-                block_stride=group.kv_cache_spec.page_size_bytes,
+                layer_stride=uniform_spec(group).page_size_bytes * num_gpu_blocks,
+                block_stride=uniform_spec(group).page_size_bytes,
             )
             for group in kv_cache_groups
         ]
@@ -311,7 +406,7 @@ class RequestRunner:
         self.scheduler = scheduler_cls(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
-            log_stats=True,
+            collect_stats=True,
             structured_output_manager=StructuredOutputManager(vllm_config),
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
@@ -324,7 +419,7 @@ class RequestRunner:
         # register worker kv_caches to enable OffloadingWorker creations
         kv_caches: dict[str, torch.Tensor] = {}
         for group in kv_cache_groups:
-            spec = group.kv_cache_spec
+            spec = uniform_spec(group)
             assert isinstance(spec, AttentionSpec)
             for layer_name in group.layer_names:
                 # Shape follows FlashAttention layout:
@@ -361,7 +456,7 @@ class RequestRunner:
             self.connector_scheduler.config.kv_group_configs,
             kv_cache_config.kv_cache_groups,
         ):
-            tokens_per_block = kv_cache_group.kv_cache_spec.block_size
+            tokens_per_block = kv_cache_group.block_size
             assert group_config.tokens_per_block == tokens_per_block
             assert group_config.tokens_per_chunk == tokens_per_block * blocks_per_chunk
 

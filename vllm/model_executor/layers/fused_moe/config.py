@@ -289,6 +289,11 @@ class FusedMoEQuantConfig:
 
     mx_alignment: int = 0
 
+    # Quantization the experts apply to their own unquantized (``_a1``) input,
+    # e.g. MXFP8 for AITER's MXFP4 w4a16 kernels. An all-to-all may apply it
+    # before dispatch instead, which the experts then consume as is.
+    deferred_activation_key: QuantKey | None = None
+
     def __post_init__(self):
         assert not self.per_act_token_quant or self.block_shape is None, (
             "illegal quantization"
@@ -1063,7 +1068,7 @@ def biased_moe_quant_config(
 FUSED_MOE_UNQUANTIZED_CONFIG: FusedMoEQuantConfig = FusedMoEQuantConfig.make()
 
 
-@dataclass
+@dataclass(slots=True)
 class FusedMoEParallelConfig:
     tp_size: int
     pcp_size: int
@@ -1117,7 +1122,11 @@ class FusedMoEParallelConfig:
 
     @property
     def needs_round_robin_routing_tables(self):
-        return self.use_deepep_ll_kernels or self.use_nixl_ep_kernels
+        return (
+            self.use_deepep_ll_kernels
+            or self.use_nixl_ep_kernels
+            or self.use_mooncake_ep_kernels
+        )
 
     @property
     def use_ag_rs_all2all_kernels(self):
@@ -1152,6 +1161,10 @@ class FusedMoEParallelConfig:
             and self.all2all_backend == "mori"
             and self.mori_ep_v2
         )
+
+    @property
+    def use_mooncake_ep_kernels(self):
+        return self.use_all2all_kernels and self.all2all_backend == "mooncake_ep"
 
     @property
     def use_nixl_ep_kernels(self):
@@ -1501,6 +1514,7 @@ class FusedMoEConfig:
         if (
             conf.use_deepep_ll_kernels
             or conf.use_nixl_ep_kernels
+            or conf.use_mooncake_ep_kernels
             or conf.use_alltoall_batched_kernels
             or self.moe_backend == "batched_triton"
         ):
@@ -1671,6 +1685,10 @@ class FusedMoEConfig:
     @property
     def use_alltoall_batched_kernels(self):
         return self.moe_parallel_config.use_alltoall_batched_kernels
+
+    @property
+    def use_mooncake_ep_kernels(self):
+        return self.moe_parallel_config.use_mooncake_ep_kernels
 
     @property
     def use_nixl_ep_kernels(self):
