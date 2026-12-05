@@ -5,6 +5,7 @@
 import threading
 from typing import Any
 
+import openai
 import pytest
 import requests
 
@@ -74,6 +75,31 @@ class TestPauseResume:
             assert is_paused(server_url) is paused
 
             assert resume(server_url) == 200
+
+    def test_aborted_response_status(self, server_url):
+        with (
+            openai.OpenAI(base_url=f"{server_url}/v1", api_key="test") as client,
+            client.responses.create(
+                model="m",
+                input="Count upward from one.",
+                max_output_tokens=256,
+                temperature=0,
+                store=False,
+                stream=True,
+                extra_body={"ignore_eos": True},
+            ) as stream,
+        ):
+            for event in stream:
+                if event.type == "response.output_text.delta" and event.delta:
+                    assert pause(server_url, mode="abort") == 200
+                    break
+            else:
+                pytest.fail("No text delta received before the stream ended")
+            terminal = list(stream)[-1]
+
+        assert terminal.type == "response.completed"
+        assert terminal.response.status == "cancelled"
+        assert 0 < terminal.response.usage.output_tokens < 256
 
     @pytest.mark.parametrize(
         ("mode", "max_tokens", "inflight_finish_reason"),

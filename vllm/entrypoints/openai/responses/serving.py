@@ -799,13 +799,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 input_messages = context.messages[: context.num_init_messages]
                 output_messages = context.messages[context.num_init_messages :]
             num_tool_output_tokens = context.num_tool_output_tokens
-            if len(output) > 0:
-                if context.finish_reason == "length":
-                    status = "incomplete"
-                elif context.finish_reason == "abort":
-                    status = "cancelled"
-                else:
-                    self._raise_if_error(context.finish_reason, request.request_id)
+            finish_reason = context.finish_reason
+            if output:
+                self._raise_if_error(finish_reason, request.request_id)
             else:
                 status = "incomplete"
         elif isinstance(context, ParsableContext):
@@ -819,9 +815,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             # assert final_res.prompt_token_ids is not None
             num_tool_output_tokens = 0
 
-            # Check finish reason from the parser
-            if context.finish_reason == "length":
-                status = "incomplete"
+            finish_reason = context.finish_reason
         else:
             assert isinstance(context, SimpleContext)
             # Use final_output which has accumulated text/token_ids/logprobs
@@ -831,11 +825,8 @@ class OpenAIServingResponses(GenerateBaseServing):
             final_output = final_res.outputs[0]
 
             # finish_reason='error' indicates retryable internal error
-            self._raise_if_error(final_output.finish_reason, request.request_id)
-
-            # Check if generation was stopped due to max_tokens
-            if final_output.finish_reason == "length":
-                status = "incomplete"
+            finish_reason = final_output.finish_reason
+            self._raise_if_error(finish_reason, request.request_id)
 
             streamed_items = context.streamed_output_items
             self._log_final_output(
@@ -858,6 +849,11 @@ class OpenAIServingResponses(GenerateBaseServing):
             # Calculate usage.
             assert final_res.prompt_token_ids is not None
             num_tool_output_tokens = 0
+
+        if finish_reason == "abort":
+            status = "cancelled"
+        elif finish_reason == "length":
+            status = "incomplete"
 
         assert isinstance(context, (SimpleContext, HarmonyContext, ParsableContext))
         num_prompt_tokens = context.num_prompt_tokens
