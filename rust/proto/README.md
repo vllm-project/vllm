@@ -19,13 +19,18 @@ are to be deprecated: on requests each one shares a oneof with its `*_json`
 form, and responses set both. Options with a fixed set of keys get a typed
 message instead.
 
+`Control.GetServerInfo` reports the engine's configured KV-transfer capability
+as `kv_transfer_role`: producer, consumer, both, none, or mixed across local
+data-parallel engines. An older server that omits the field decodes as
+unspecified rather than none.
+
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:
 
 ```toml
 [dependencies]
-vllm-proto = "0.7"
+vllm-proto = "0.8"
 ```
 
 For example, import `vllm_proto::inference_client::InferenceClient`,

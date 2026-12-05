@@ -177,6 +177,9 @@ class EngineCoreReadyResponse:
     # Whether this engine receives KV cache transferred from another instance
     # (`kv_role` is `kv_consumer` or `kv_both`).
     is_kv_consumer: bool = False
+    # Whether this engine sends KV cache to another instance (`kv_role` is
+    # `kv_producer` or `kv_both`).
+    is_kv_producer: bool = False
     # Encoder cache tokens a request's distinct multimodal items may need in
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.

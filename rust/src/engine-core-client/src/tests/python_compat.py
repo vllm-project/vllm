@@ -578,6 +578,7 @@ class EngineCoreReadyResponse:
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
+    is_kv_producer: bool = False
     is_kv_consumer: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
@@ -632,6 +633,7 @@ ready_response = EngineCoreReadyResponse(
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
+    is_kv_producer=True,
     is_kv_consumer=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
