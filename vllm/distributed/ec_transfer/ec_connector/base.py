@@ -331,6 +331,20 @@ class ECConnectorBase(ABC):
         """Notify the connector that an encoder cache entry was released."""
         return
 
+    def cancel_pending_load(self, identifier: str) -> bool:
+        """Cancel an external load queued for this step, before worker dispatch."""
+        return False
+
+    def on_encoder_cache_allocated(
+        self, request: "Request", index: int, *, external_load: bool
+    ) -> None:
+        """Notify the connector of a provisional encoder cache allocation."""
+        self.update_state_after_alloc(request, index)
+
+    def commit_local_encode(self, request: "Request", index: int) -> None:
+        """Prepare write-side work for an encode in the finalized batch."""
+        return
+
     @abstractmethod
     def update_state_after_alloc(self, request: "Request", index: int):
         """Update ECConnector state to decide allocate cache for requests.
