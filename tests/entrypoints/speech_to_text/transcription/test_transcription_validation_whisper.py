@@ -307,6 +307,9 @@ async def test_audio_with_timestamp(mary_had_lamb, whisper_client):
     assert len(transcription.segments) > 0
     assert transcription.segments[0].avg_logprob is not None
     assert transcription.segments[0].compression_ratio is not None
+    no_speech_prob = transcription.segments[0].no_speech_prob
+    assert no_speech_prob is not None and 0.0 <= no_speech_prob <= 1.0
+    assert all(s.no_speech_prob == no_speech_prob for s in transcription.segments)
 
 
 @pytest.mark.asyncio
