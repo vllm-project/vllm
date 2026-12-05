@@ -466,30 +466,58 @@ def run_context_prefill_warmup(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     num_context_tokens: int,
+    num_query_tokens: int | None = None,
 ) -> bool:
     """Run a prefill step over about `num_context_tokens` of cached context.
 
     MLA up-projects a prefix cache hit's context chunk by chunk, a transient
-    that no step starting from an empty prefix reaches. The queries are kept
-    short: the full-budget step already measured theirs.
+    that no step starting from an empty prefix reaches. When `num_query_tokens`
+    is set, pair the context with up to that query budget so the measured peak
+    covers query activations and context up-projection live together.
     """
-    query_len = model_runner.decode_query_len + 1
-    # Leave room for a sampled token after the prompt; and no request needs
-    # more context than the step does.
-    context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
-    if model_runner.is_pooling_model or context_len <= 0:
+    min_query_len = model_runner.decode_query_len + 1
+    max_context_len = model_runner.max_model_len - min_query_len - 1
+    if model_runner.is_pooling_model or num_context_tokens <= 0 or max_context_len <= 0:
         return False
+
+    query_lens = [min_query_len]
+    if num_query_tokens is not None:
+        spec_config = model_runner.speculative_config
+        num_draft_slots = (
+            spec_config.max_num_new_slots_for_drafting if spec_config is not None else 0
+        )
+        target_reqs = min(
+            cdiv(num_context_tokens, max_context_len), model_runner.max_num_reqs
+        )
+        min_ctx_per_req = cdiv(num_context_tokens, target_reqs)
+        query_budget = min(num_query_tokens, model_runner.max_num_tokens)
+        full_query_len = min(
+            query_budget // target_reqs - num_draft_slots,
+            model_runner.max_model_len - min_ctx_per_req - 1,
+        )
+        if full_query_len > min_query_len:
+            query_lens.insert(0, full_query_len)
 
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
     block_count = _warmup_block_counter(model_runner)
-    block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
     blocks = _WarmupBlockIds(model_runner)
-    num_reqs = min(
-        cdiv(num_context_tokens, context_len),
-        _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
-        blocks.num_reqs_fitting(block_counts),
-    )
-    if num_reqs < 1:
+    for query_len in query_lens:
+        # Leave room for a sampled token after the prompt; and no request needs
+        # more context than the step does.
+        context_len = min(
+            model_runner.max_model_len - query_len - 1, num_context_tokens
+        )
+        block_counts = [
+            block_count(context_len + query_len, g) for g in kv_cache_groups
+        ]
+        num_reqs = min(
+            cdiv(num_context_tokens, context_len),
+            _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, query_len),
+            blocks.num_reqs_fitting(block_counts),
+        )
+        if num_reqs >= 1:
+            break
+    else:
         return False
     blocks.ensure(num_reqs, block_counts)
 
@@ -620,8 +648,9 @@ def run_kv_cache_sizing_warmup(
             MLACommonMetadataBuilder,
         )
 
-        # Fill one chunked-context workspace, so the measured peak covers
-        # up-projecting a prefix cache hit's context.
+        # Fill one chunked-context workspace alongside the full query budget, so
+        # the measured peak covers query activations and prefix up-projection
+        # live at the same time.
         workspace_size = (
             MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(
                 model_runner.vllm_config
@@ -629,7 +658,11 @@ def run_kv_cache_sizing_warmup(
         )
         with _measure_sizing_step(model_runner):
             run_context_prefill_warmup(
-                model_runner, worker_execute_model, worker_sample_tokens, workspace_size
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                workspace_size,
+                num_query_tokens=max_num_tokens,
             )
 
 

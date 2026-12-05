@@ -919,6 +919,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             committed_kv_cache_tensors=lambda config, layout, num_blocks: [],
             num_committed_blocks=8,
             physical_bytes=0,
+            torch_limit_anchor=None,
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
         ),

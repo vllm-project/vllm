@@ -3190,6 +3190,37 @@ def accumulate_mla_context_chunk(
         output_lse[:, init_start:token_end].copy_(attn_softmax_lse[:, written:])
 
 
+def _run_mla_context_chunks(
+    chunked_context: "MLACommonPrefillMetadata.ChunkedContextMetadata",
+    num_tokens: int,
+    run_chunk: Callable[
+        ["MLACommonPrefillMetadata.ContextChunk"],
+        tuple[torch.Tensor, torch.Tensor],
+    ],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run each chunk in its own scope so up-projected K/V temporaries are freed
+    on return before `init_mla_context_partial` and before the next chunk."""
+    chunks = chunked_context.chunks
+    if len(chunks) == 1 and not chunked_context.empty_token_slices:
+        return run_chunk(chunks[0])
+
+    attn_output, attn_softmax_lse = run_chunk(chunks[0])
+    output, output_lse = init_mla_context_partial(
+        chunked_context,
+        attn_output,
+        attn_softmax_lse,
+        num_tokens=num_tokens,
+    )
+    accumulate_mla_context_chunk(
+        chunks[0], attn_output, attn_softmax_lse, output, output_lse
+    )
+    del attn_output, attn_softmax_lse
+
+    for chunk in chunks[1:]:
+        accumulate_mla_context_chunk(chunk, *run_chunk(chunk), output, output_lse)
+    return output, output_lse
+
+
 class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
     """Shared MLA base providing dense-MHA prefill (via the selected
     MLAPrefillBackend) for both dense and sparse impls; subclasses add decode
@@ -3269,6 +3300,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.prefill_backend is not None
+        prefill_backend = prefill_metadata.prefill_backend
         chunked_context = prefill_metadata.chunked_context
         assert chunked_context is not None
 
@@ -3281,9 +3313,9 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         if use_fp8_prefill:
             q = q.to(prefill_metadata.q_data_type)
 
-        output = None
-        output_lse = None
-        for chunk in chunked_context.chunks:
+        def run_chunk(
+            chunk: MLACommonPrefillMetadata.ContextChunk,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             toks = chunk.num_context_tokens
             chunk_block_table = prefill_metadata.block_table[chunk.request_slice]
             if self.kv_cache_dtype == "fp8_ds_mla":
@@ -3357,32 +3389,14 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
 
             k = self._concat_k_nope_k_pe(k_nope, k_pe)
 
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
+            return prefill_backend.run_prefill_context_chunk(
+                chunk=chunk,
+                q=q[chunk.token_slice],
+                k=k,
+                v=v,
             )
 
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-
-        return output, output_lse
+        return _run_mla_context_chunks(chunked_context, q.shape[0], run_chunk)
 
     def _context_parallel_compute_prefill_context(
         self,
@@ -3401,6 +3415,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.prefill_backend is not None
+        prefill_backend = prefill_metadata.prefill_backend
         chunked_context = prefill_metadata.chunked_context
         assert chunked_context is not None
 
@@ -3408,11 +3423,11 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(
             self.kv_b_proj, use_fp8_prefill
         )
-        output = None
-        output_lse = None
         workspace = chunked_context.workspace
 
-        for chunk in chunked_context.chunks:
+        def run_chunk(
+            chunk: MLACommonPrefillMetadata.ContextChunk,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
             assert chunk.padded_local_seq_lens is not None
             assert chunk.local_context_lens_allranks is not None
             assert chunk.padded_local_cu_seq_lens is not None
@@ -3511,32 +3526,14 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
                 )
                 k = self._concat_k_nope_k_pe(k_nope, k_pe)
 
-            attn_output, attn_softmax_lse = (
-                prefill_metadata.prefill_backend.run_prefill_context_chunk(
-                    chunk=chunk,
-                    q=q[chunk.token_slice],
-                    k=k,
-                    v=v,
-                )
+            return prefill_backend.run_prefill_context_chunk(
+                chunk=chunk,
+                q=q[chunk.token_slice],
+                k=k,
+                v=v,
             )
 
-            if output is None:
-                if (
-                    len(chunked_context.chunks) == 1
-                    and not chunked_context.empty_token_slices
-                ):
-                    return attn_output, attn_softmax_lse
-                output, output_lse = init_mla_context_partial(
-                    chunked_context,
-                    attn_output,
-                    attn_softmax_lse,
-                    num_tokens=q.shape[0],
-                )
-            accumulate_mla_context_chunk(
-                chunk, attn_output, attn_softmax_lse, output, output_lse
-            )
-
-        return output, output_lse
+        return _run_mla_context_chunks(chunked_context, q.shape[0], run_chunk)
 
     def forward_mha(  # type: ignore[override]
         self,
@@ -3552,6 +3549,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
         assert attn_metadata.prefill is not None
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata.prefill_backend is not None
+        prefill_backend = prefill_metadata.prefill_backend
         use_fp8_prefill = prefill_metadata.q_data_type == current_platform.fp8_dtype()
 
         # Convert q to FP8 if FP8 prefill attention is enabled
@@ -3563,28 +3561,32 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
             "Fused FP8 output is only wired for the non-chunked-context path"
         )
 
-        kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        )
-        k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        k = self._concat_k_nope_k_pe(k_nope, k_pe)
+        # Scope in a helper so new-token kv_nope/k/v free before context prefill.
+        def run_new_tokens() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            kv_nope = self.kv_b_proj(kv_c_normed)[0].view(
+                -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+            )
+            k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+            k = self._concat_k_nope_k_pe(k_nope, k_pe)
 
-        if use_fp8_prefill:
-            k = k.to(prefill_metadata.q_data_type)
-            v = v.to(prefill_metadata.q_data_type)
+            if use_fp8_prefill:
+                k = k.to(prefill_metadata.q_data_type)
+                v = v.to(prefill_metadata.q_data_type)
 
-        output_prefill = prefill_metadata.prefill_backend.run_prefill_new_tokens(
-            q=q,
-            k=k,
-            v=v,
-            return_softmax_lse=has_context,
-            out=(
-                output.view(-1, self.num_heads, self.v_head_dim)
-                if output_scale is not None
-                else None
-            ),
-            output_scale=output_scale,
-        )
+            return prefill_backend.run_prefill_new_tokens(
+                q=q,
+                k=k,
+                v=v,
+                return_softmax_lse=has_context,
+                out=(
+                    output.view(-1, self.num_heads, self.v_head_dim)
+                    if output_scale is not None
+                    else None
+                ),
+                output_scale=output_scale,
+            )
+
+        output_prefill = run_new_tokens()
 
         if has_context:
             assert prefill_metadata.chunked_context is not None
