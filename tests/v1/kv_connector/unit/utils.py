@@ -69,8 +69,8 @@ if TYPE_CHECKING:
 EOS_TOKEN_ID = 50256
 
 
-def create_mock_connector() -> Mock:
-    connector = Mock()
+def create_mock_connector(spec: type | None = None) -> Mock:
+    connector = Mock(spec=spec)
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )

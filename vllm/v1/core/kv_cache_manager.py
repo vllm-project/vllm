@@ -14,7 +14,12 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    ExternalKVLoad,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -186,6 +191,7 @@ class KVCacheManager:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
+        self._external_loads: dict[str, ExternalKVLoad] = {}
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
@@ -674,6 +680,25 @@ class KVCacheManager:
             num_encoder_tokens,
         )
 
+        load = self._external_loads.get(request.request_id)
+        if (
+            num_external_computed_tokens > 0
+            and not delay_cache_blocks
+            and self.num_kv_cache_groups > 1
+            and self.enable_caching
+        ):
+            load = self._external_loads[request.request_id] = ExternalKVLoad()
+            local_blocks = {id(b) for group in new_computed_block_list for b in group}
+            for group in self.coordinator.get_blocks(request.request_id):
+                for block in group:
+                    if not block.is_null and id(block) not in local_blocks:
+                        block.external_load = load
+        elif load is not None:
+            for group in new_blocks:
+                for block in group:
+                    if not block.is_null:
+                        block.external_load = load
+
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
@@ -703,6 +728,11 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def complete_external_load(self, request_id: str, success: bool = True) -> None:
+        load = self._external_loads.pop(request_id, None)
+        if load is not None:
+            load.ready = success
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -712,6 +742,7 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        self.complete_external_load(request.request_id, success=False)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -746,6 +777,7 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
+        self.complete_external_load(request.request_id, success=False)
         return self.coordinator.pop_blocks_for_free(request)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

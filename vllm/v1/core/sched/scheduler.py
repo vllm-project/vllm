@@ -277,6 +277,7 @@ class Scheduler(SchedulerInterface):
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
+        self._kv_recompute_preemptions: set[str] = set()
 
         # Preemptions since the last make_stats(), for the preemption counter.
         self._num_preempted_reqs = 0
@@ -1146,6 +1147,10 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
+                if request_id in self._kv_recompute_preemptions:
+                    skip_request(request_queue)
+                    continue
+
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
                     skip_request(request_queue)
@@ -2008,6 +2013,7 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+        self._kv_recompute_preemptions.clear()
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2591,6 +2597,8 @@ class Scheduler(SchedulerInterface):
             if output_is_stale and request.drop_stale_output:
                 continue
 
+            if scheduler_output.has_sync_kv_loads:
+                self.kv_cache_manager.complete_external_load(req_id)
             req_index = req_indices[req_id]
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
@@ -4176,20 +4184,39 @@ class Scheduler(SchedulerInterface):
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
-        """Fail closed for layouts whose block IDs are not globally unique."""
+        """Recover failed receives without interpreting group-local block IDs."""
         affected_req_ids: set[str] = set()
         for req_id in failed_req_ids:
             request = self.requests.get(req_id)
-            if (
-                request is not None
-                and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-            ):
+            if request is None or request.is_finished():
+                continue
+            if request.drop_stale_output and request.num_stale_output_tokens:
                 affected_req_ids.add(req_id)
-                if self.recompute_kv_load_failures:
-                    request.num_computed_tokens = 0
-                    self._refresh_queued_workload(request)
-                    self.failed_recving_kv_req_ids.add(req_id)
-        return set() if self.recompute_kv_load_failures else affected_req_ids
+                continue
+            self.kv_cache_manager.complete_external_load(req_id, success=False)
+            if not self.recompute_kv_load_failures:
+                affected_req_ids.add(req_id)
+                continue
+            logger.warning(
+                "Recomputing request %s after KV load failure (status=%s)",
+                req_id,
+                request.status.name,
+            )
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                request.num_computed_tokens = 0
+                self._refresh_queued_workload(request)
+                self.failed_recving_kv_req_ids.add(req_id)
+            elif request.status == RequestStatus.RUNNING:
+                self.running.remove(request)
+                self._preempt_request(request, time.monotonic(), drop_stale_output=True)
+                self._kv_recompute_preemptions.add(req_id)
+                affected_req_ids.add(req_id)
+            elif request.status == RequestStatus.PREEMPTED:
+                request.drop_stale_output = True
+                request.num_stale_output_tokens = request.num_in_flight_tokens
+                self._kv_recompute_preemptions.add(req_id)
+                affected_req_ids.add(req_id)
+        return affected_req_ids
 
     def _handle_invalid_blocks(
         self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]

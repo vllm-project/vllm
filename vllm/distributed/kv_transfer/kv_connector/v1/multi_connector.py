@@ -312,8 +312,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
+            parent = vllm_config.kv_transfer_config
             temp_config.kv_transfer_config = KVTransferConfig(
-                **{"engine_id": vllm_config.kv_transfer_config.engine_id, **ktc}
+                **{
+                    "engine_id": parent.engine_id,
+                    "kv_load_failure_policy": parent.kv_load_failure_policy,
+                    **ktc,
+                }
             )
             ret.append(
                 (

@@ -157,6 +157,11 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
 
 
 @dataclass(slots=True)
+class ExternalKVLoad:
+    ready: bool = False
+
+
+@dataclass(slots=True)
 class KVCacheBlock:
     """KV-cache block metadata."""
 
@@ -182,6 +187,10 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+    # Shared by blocks whose contents depend on an unconfirmed external load.
+    external_load: ExternalKVLoad | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def set_block_hash(
         self,
