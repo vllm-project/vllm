@@ -464,6 +464,11 @@ class Worker(WorkerBase):
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
+        if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
+            self._check_host_pinned_kv_cache()
+            # The KV cache is registered host memory, outside any pool.
+            return nullcontext()
+
         if (
             current_platform.is_cuda_alike()
             and not self.vllm_config.model_config.enable_cumem_allocator
@@ -480,6 +485,45 @@ class Worker(WorkerBase):
             return nullcontext()
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
+
+    def _check_host_pinned_kv_cache(self) -> None:
+        """See CacheConfig.kv_cache_host_pinned. Integrated (unified-memory)
+        GPUs only: on every other part the GPU has its own memory, and the KV
+        cache belongs there."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_integrated_gpu(self.local_rank)
+        ):
+            raise ValueError(
+                "kv_cache_host_pinned is only supported on integrated "
+                "(unified-memory) GPUs such as GB10 / DGX Spark or Thor, whose "
+                "device memory the NIC cannot register for RDMA."
+            )
+        if self.vllm_config.model_config.enable_sleep_mode:
+            # The host mapping cannot be released while keeping the virtual
+            # address that the KV views and captured CUDA graphs point to.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with enable_sleep_mode."
+            )
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            # It only speeds up KV transfers; without them decode just pays the
+            # cost of host memory (7-10% TPOT at long contexts on GB10).
+            raise ValueError(
+                "kv_cache_host_pinned only speeds up KV transfers and needs a KV "
+                "connector (kv_transfer_config)."
+            )
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_buffer_device == "cpu"
+        ):
+            # The KV cache is already in host memory: a host staging buffer
+            # would only add a copy, and the deferred block release needs CUDA.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with kv_buffer_device='cpu'."
+            )
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
 
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
