@@ -51,6 +51,20 @@
     healthcheck can be attached to a running container with `docker update` (the
     flag does not exist on Docker 29.9.3): it takes effect at the next recreate.
 
+    TOOL-CONTINUATION TURNS (2026-12-05): with the model's stock chat template, thinking
+    enabled (the default) and a tool result as the last message, Mellum answers without
+    opening a think block - no <think>, no </think>. Qwen3ReasoningParser reads a missing
+    </think> as a truncated output and files the whole answer under `reasoning`, so the
+    response carries an EMPTY `content` (measured: 56 of 56 runs at temperature 0, 0.6 and
+    1.0; on po-2025's 91-item bench, 39 of the 60 tool items end this way). The fix is one
+    condition in the template: close the think block when the last message is a tool
+    response. -ChatTemplate defaults to scripts/deploy/mellum/chat_template.jinja, a copy
+    of the snapshot's template with that single line changed, and the tool-turn prompt it
+    produces is byte-identical to the stock prompt with `enable_thinking: false` on that
+    turn. -ChatTemplate '' starts the stock template. Measured on the tools section, seeds
+    42-45: mean 4.0/15 stock, 11.5/15 fixed; the remaining failures are capability, not
+    empty content.
+
     SECURITY: defaults to 127.0.0.1 (loopback only). Publishing for the fleet
     (Claudish hub / sk-agent harnesses on other seats) is an explicit, guarded
     gesture: -BindAddress 0.0.0.0 -EnvFile <file>, where the env file carries
@@ -77,6 +91,7 @@ param(
     [string]$BindAddress = '127.0.0.1',
     [string]$EnvFile = '',
     [string]$ModelPathInContainer = '/model',
+    [string]$ChatTemplate = (Join-Path $PSScriptRoot 'mellum\chat_template.jinja'),
     [int]$MaxModelLen = 131072,
     [int]$MaxNumSeqs = 4,
     [int]$MaxNumBatchedTokens = 8192,
@@ -94,6 +109,11 @@ $UtcNow = { (Get-Date).ToUniversalTime().ToString('o') }
 # --- preflight -------------------------------------------------------------
 if (-not (Test-Path $ModelDir)) { throw "model directory not found: $ModelDir" }
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker not on PATH' }
+# The chat template is a startup argument, not a runtime setting: a missing file would
+# only surface as a boot failure, so it is refused here.
+if ($ChatTemplate -and -not (Test-Path $ChatTemplate)) {
+    throw "ChatTemplate not found: $ChatTemplate (pass -ChatTemplate '' to start the model's stock template)"
+}
 
 # SECURITY GUARD (2026-12-03): an interface other than loopback is only allowed
 # with an API key. Fleet rule: never expose an unauthenticated model on the network.
@@ -157,6 +177,7 @@ $vllmArgs = @(
     '--enable-auto-tool-choice',
     '--tool-call-parser', 'hermes'
 )
+if ($ChatTemplate) { $vllmArgs += @('--chat-template', '/chat_template.jinja') }
 
 # Assembled as one array: `--env-file` is only appended when an EnvFile is given, so
 # no empty/null argument can reach `docker run` (a $null splat element would be passed
@@ -171,6 +192,7 @@ $dockerArgs = @(
     '-p', "${BindAddress}:${Port}:8000",
     '-v', "${ModelDir}:/model:ro"
 )
+if ($ChatTemplate) { $dockerArgs += @('-v', "${ChatTemplate}:/chat_template.jinja:ro") }
 if ($EnvFile) { $dockerArgs += @('--env-file', $EnvFile) }
 $dockerArgs += @($Image) + $vllmArgs
 

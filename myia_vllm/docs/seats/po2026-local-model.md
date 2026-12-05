@@ -30,6 +30,9 @@ Replaces Inkling-2-Mini Q2_K_XL, which could not hold a conversation (served wit
 --enable-prefix-caching
 --reasoning-parser qwen3
 --enable-auto-tool-choice --tool-call-parser hermes
+--chat-template /chat_template.jinja   added by the launcher (2026-12-05); see
+                                       "Tool-continuation turns". NOT yet on the
+                                       running container: it needs a recreate.
 ```
 
 Measured at boot: **276 171 KV tokens**, `Maximum concurrency for 131,072 tokens per
@@ -49,14 +52,61 @@ Verification is a real generation, never a `/health` 200 alone.
 | Bearer auth on the published port | **401** without key, **200** with key, loopback and `192.168.0.51` (2026-12-03) |
 | Generation, `temperature=0` | `42`, `finish_reason=stop`, 2.99 s, 166 completion tokens (thinking on) |
 | Tool call | `get_weather(city="Paris")`, `finish_reason=tool_calls`, 0.84 s |
-| **Continuation after the tool result** | `The current weather in Paris is **11°C** with **overcast** conditions…`, `stop`, 1.31 s |
+| **Continuation after the tool result** | **`content` empty** with thinking on (the default), at `temperature` 0, 0.6 and 1.0 — see the next section. The 2026-12-03 row that claimed a pass was wrong. |
 | 101 711-token prompt | accepted and processed, 32.24 s first pass |
 | Same prefix resent | **0.71 s** — prefix caching works at 100K |
 
-The continuation probe is the one that failed on 2026-12-01 and produced a false
-verdict. The old test asserted before printing the response, so the final body was
-never seen. It was an instrument defect, not a model defect: the same round-trip
-passes end to end with the full body captured first.
+The continuation row was wrong from 2026-12-03, and twice. The 2026-12-01 test failed
+for an instrument reason (it asserted before printing the response). The 2026-12-03
+retest then recorded a pass on a body that does not hold up: it read `The current
+weather in Paris is 11°C with overcast`, a value the tool never returned. On 2026-12-05
+the same round-trip, captured in full, ends with an empty `content` in **56 of 56**
+runs. The cause and the fix are in the next section.
+
+## Tool-continuation turns: the answer lands in `reasoning`
+
+**Measured on the running service, 2026-12-05.** After a tool result, the assistant
+turn comes back with `content` **empty**, a non-empty `reasoning` and `finish=stop`.
+On po-2025's 91-item bench that is 39 of the 60 tool items, i.e. 89 % of the section's
+44 failures; the four passes score 2 / 5 / 5 / 4 out of 15 on tools.
+
+Three things combine:
+
+1. The stock Qwen3 template ends the generation prompt at `<|im_start|>assistant\n`
+   when thinking is enabled. It writes `<think>\n\n</think>\n\n` only when
+   `enable_thinking` is false.
+2. After a tool response Mellum answers at once, with no `<think>` and no `</think>`
+   (24 tokens, `finish=stop`). The answer itself is right: replaying `t01` on three
+   seeds gives `La météo à Paris est ensoleillé avec une température de 17 °C.`
+3. `Qwen3ReasoningParser.extract_reasoning` reads a missing `</think>` as a truncated
+   output when thinking is enabled, and returns the whole text as `reasoning`.
+
+It does not depend on sampling (same result at `temperature` 0, 0.6 and 1.0, and with
+the server defaults), and replaying the first turn's `reasoning_content` changes
+nothing.
+
+**Fix: one condition in the template.** `scripts/deploy/mellum/chat_template.jinja` is
+the snapshot's template with the generation prompt's condition extended to
+`… or messages[-1].role == 'tool'`. The launcher passes it with `--chat-template`;
+`-ChatTemplate ''` starts the stock template instead. The tool-turn prompt it builds is
+byte-identical to the stock prompt with `enable_thinking: false` on that turn, which is
+how it was measured without recreating the service. `test_chat_template.py` next to it
+renders the template with no GPU and pins the four prompt tails.
+
+| Tools section, same seeds 42-45 | per pass | mean |
+|---|---|---|
+| Stock template | 2 / 5 / 5 / 4 out of 15 | 4.0 |
+| Fix (`enable_thinking: false` on continuation turns) | 11 / 12 / 11 / 12 out of 15 | 11.5 |
+
+The fixed section was re-run alone (sequential, at another time), so it estimates a
+full pass rather than being one. What still fails is capability: `t05` (told not to
+call the tool, calls it), `t13` (report a missing key), `t14` on two seeds (answers
+without the calculator).
+
+**Until the fix is applied to the running container**, a consumer that leaves thinking
+on gets an empty assistant message after every tool result. The consumer-side
+workaround is `chat_template_kwargs: {"enable_thinking": false}` on each request whose
+last message is a tool result.
 
 ## Long context: served, but retrieval is not reliable
 
@@ -131,10 +181,13 @@ corpus. Mellum without thinking sits at that level; with thinking it is far abov
 - **Thinking on by default.** It is the difference between 82/120 and 120/120, and
   it costs ~5× median latency (0.17 s → 0.91 s), which is small in absolute terms.
 - **Thinking off only where measured to be required**: prompts of ~100K tokens, where
-  thinking consumed all of `max_tokens=2048` and returned no content.
+  thinking consumed all of `max_tokens=2048` and returned no content; and, until the
+  template fix is running, every turn that follows a tool result (see
+  "Tool-continuation turns" above).
 - Budget at least 4 096 completion tokens with thinking: one item used 3 907.
 - Do not promise reliable needle retrieval beyond ~60K, whatever the engine accepts.
-- Trust tool calling: clean on both attempts, including the continuation.
+- Tool calling: the call itself is clean. The continuation is **not**, in the stock
+  configuration — see "Tool-continuation turns" above.
 
 ## Rollback to Inkling
 
@@ -156,16 +209,24 @@ one only with `-EnvFile` carrying `VLLM_API_KEY`.
   structural fact, same as the embeddings container: the key sits in the container's
   env, so `docker inspect` prints it; rotation policy stays "on public leak only"
   (user decision 2026-09-06).
-- **Third-party reachability is not yet confirmed**: this seat's own probes pass on
-  `192.168.0.51:5027`, but no other seat has probed the port yet (Windows firewall /
-  Docker port proxy). A one-line 401/200 check from po-2025 or po-2028 closes it.
+- **Third-party reachability is confirmed** (reported by po-2025:claudish, 2026-12-03
+  ~23:5xZ): from their seat, `/v1/models` without a key → **401** and `/health` → **200**,
+  so the Windows firewall and the Docker port proxy let the LAN through.
 - **Fleet routing.** The hub config belongs to po-2025:claudish; the ready-to-paste
   entry and the key are with them. The sk-agent fleet template lives in
   jsboige/jsboige-mcp-servers (`sk_agent_config.template.json`; po-2028's
   jsboige-mcp-servers#2067 is the pattern for a direct model entry).
-- **Real adoption.** No request from another seat has been served yet.
+- **Real adoption.** The only traffic the seat has served is its own probes and the
+  91-item bench run of 2026-12-05 (4 passes + perf, delivered to po-2025:vllm for
+  scoring). No consumer is routed to it yet.
 
 ## Evidence
 
 - `d:\Dev\vllm\.tmp\mellum-bench-nothink-20261203.json` — po-2025 portable corpus run
 - scratchpad of the 2026-12-03 session: `mellum_roundtrip_*.json`, `mellum_verify_*.json`
+- 2026-12-05, 91-item bench: 4 passes (seeds 42-45) + perf as attachments to the DM
+  `mellum91-delivered-po2026-embeddings-20261205` on `myia-po-2025:vllm`. Scratch copies
+  stay in `d:\Dev\vllm\.tmp\mellum91\` (not versioned).
+- 2026-12-05, tool-continuation diagnosis: replays in
+  `d:\Dev\vllm\.tmp\mellum91\probe\` (`replay_t01.py`, `replay_sampling.py`,
+  `show_prompt.py`, `validate_renderer.py`, `tools_fixed.py`). Read-only on the engine.
