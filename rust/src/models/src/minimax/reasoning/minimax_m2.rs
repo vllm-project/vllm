@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
-use xgrammar_structural_tag::format::Format;
-
-use crate::output_grammar::{self, OutputGrammarContext};
-
-use super::{
+use vllm_parser::output_grammar::{self, OutputGrammarContext};
+use vllm_parser::reasoning::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
     ReasoningParserContext, Result,
 };
+use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
 
-/// Reasoning parser for DeepSeek R1 style outputs.
-pub struct DeepSeekR1ReasoningParser {
+/// Reasoning parser for MiniMax M2 models, using Qwen3-style
+/// `<think>...</think>` framing.
+pub struct MiniMaxM2ReasoningParser {
     inner: DelimitedReasoningParser,
 }
 
-impl DeepSeekR1ReasoningParser {
-    /// Create a DeepSeek R1 parser backed by the shared delimited state machine.
+impl MiniMaxM2ReasoningParser {
+    /// Create a MiniMax M2 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
         Ok(Self {
             inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
                 .with_after_start("\n")
+                .with_before_end("\n")
+                .with_after_end("\n\n")
                 .build()?,
         })
     }
@@ -31,7 +32,7 @@ impl DeepSeekR1ReasoningParser {
     }
 }
 
-impl ReasoningParser for DeepSeekR1ReasoningParser {
+impl ReasoningParser for MiniMaxM2ReasoningParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -50,23 +51,5 @@ impl ReasoningParser for DeepSeekR1ReasoningParser {
 
     fn finish(&mut self) -> Result<ReasoningDelta> {
         Ok(self.inner.finish())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::DeepSeekR1ReasoningParser;
-    use crate::reasoning::test_utils::{content_str, fake_tokenizer, push_str};
-
-    #[test]
-    fn deepseek_r1_without_prompt_markers_expects_start_token() {
-        let tokenizer = Arc::new(fake_tokenizer());
-        let mut parser = DeepSeekR1ReasoningParser::new(tokenizer).unwrap();
-
-        let delta = push_str(&mut parser, "reason</think>answer");
-        assert_eq!(delta.reasoning, None);
-        assert_eq!(content_str(&delta), Some("reason</think>answer"));
     }
 }

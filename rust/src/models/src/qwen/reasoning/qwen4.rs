@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
-use xgrammar_structural_tag::format::Format;
-
-use crate::output_grammar::{self, OutputGrammarContext};
-
-use super::{
+use vllm_parser::output_grammar::{self, OutputGrammarContext};
+use vllm_parser::reasoning::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
     ReasoningParserContext, Result,
 };
+use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
 
-/// Reasoning parser for DeepSeek V3 style outputs.
-pub struct DeepSeekV3ReasoningParser {
+/// Reasoning parser for Qwen4 models, using bare `<think>...</think>`
+/// delimiters.
+pub struct Qwen4ReasoningParser {
     inner: DelimitedReasoningParser,
 }
 
-impl DeepSeekV3ReasoningParser {
-    /// Create a DeepSeek V3 parser backed by the shared delimited state machine.
+impl Qwen4ReasoningParser {
+    /// Create a Qwen4 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
         Ok(Self {
             inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
@@ -30,7 +29,7 @@ impl DeepSeekV3ReasoningParser {
     }
 }
 
-impl ReasoningParser for DeepSeekV3ReasoningParser {
+impl ReasoningParser for Qwen4ReasoningParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }

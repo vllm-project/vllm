@@ -79,8 +79,9 @@ fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
 type FamilyCase = (&'static str, u32, &'static str);
 
 /// The reasoning families built on
-/// [`DelimitedReasoningParser`](vllm_parser::reasoning::DelimitedReasoningParser). DeepSeek V4,
-/// GLM-4.7, Kimi K2, and MiMo alias the DeepSeek V3 parser.
+/// [`DelimitedReasoningParser`](vllm_parser::reasoning::DelimitedReasoningParser). `deepseek_v3`
+/// stands for the families whose wrappers use the same bare `<think>`
+/// configuration: DeepSeek V4, GLM-4.7, Kimi K2, MiMo, Qwen4, and Step 5.
 fn delimited_families() -> Vec<FamilyCase> {
     vec![
         ("qwen3", THINK_START_ID, "</think>"),

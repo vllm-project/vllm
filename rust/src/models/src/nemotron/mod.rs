@@ -4,7 +4,12 @@
 //! Nemotron 3: the `nemotron_v3` reasoning parser.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::NemotronV3ReasoningParser;
+
+use self::reasoning::nemotron_v3::NemotronV3ReasoningParser;
+
+mod reasoning {
+    pub(super) mod nemotron_v3;
+}
 
 pub(crate) fn register(registry: &mut ModelRegistry) {
     registry

@@ -5,16 +5,21 @@
 //! parser, and the Step3-VL multimodal spec.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::{
-    DeepSeekV3ReasoningParser, Step3ReasoningParser, Step3p5ReasoningParser,
-};
 
+use self::reasoning::step3::Step3ReasoningParser;
+use self::reasoning::step3p5::Step3p5ReasoningParser;
+use self::reasoning::step5::Step5ReasoningParser;
 use self::tool::step5::Step5ToolParser;
 
 mod multimodal {
     pub(super) mod step3_vl;
     #[cfg(test)]
     mod tests;
+}
+mod reasoning {
+    pub(super) mod step3;
+    pub(super) mod step3p5;
+    pub(super) mod step5;
 }
 mod tool {
     pub(super) mod step5;
@@ -30,7 +35,7 @@ pub(crate) fn register(registry: &mut ModelRegistry) {
         .reasoning_parsers
         .register("step3", Step3ReasoningParser::create)
         .register("step3p5", Step3p5ReasoningParser::create)
-        .register("step5", DeepSeekV3ReasoningParser::create)
+        .register("step5", Step5ReasoningParser::create)
         // step3p5 patterns must precede `step3`: substring matching would
         // otherwise route step3p5 IDs to step3.
         .auto_by_model_id("step-3p5", "step3p5")

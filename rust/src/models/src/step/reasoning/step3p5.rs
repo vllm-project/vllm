@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
-use xgrammar_structural_tag::format::Format;
-
-use crate::output_grammar::{self, OutputGrammarContext};
-
-use super::{
+use vllm_parser::output_grammar::{self, OutputGrammarContext};
+use vllm_parser::reasoning::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
     ReasoningParserContext, Result,
 };
+use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
 
 /// Reasoning parser for Step3p5 style outputs.
 pub struct Step3p5ReasoningParser {
@@ -59,11 +57,12 @@ impl ReasoningParser for Step3p5ReasoningParser {
 mod tests {
     use std::sync::Arc;
 
-    use super::Step3p5ReasoningParser;
-    use crate::reasoning::ReasoningParser;
-    use crate::reasoning::test_utils::{
+    use vllm_parser::reasoning::ReasoningParser;
+    use vllm_parser::reasoning::test_utils::{
         THINK_START_ID, content_str, fake_tokenizer, push_str, reasoning_str,
     };
+
+    use super::Step3p5ReasoningParser;
 
     #[test]
     fn picks_up_prompt_start_boundary() {

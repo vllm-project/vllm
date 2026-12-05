@@ -4,13 +4,14 @@
 //! MiniMax M2 and M3: the tool and reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::MiniMaxM2ReasoningParser;
 
+use self::reasoning::minimax_m2::MiniMaxM2ReasoningParser;
 use self::reasoning::minimax_m3::MiniMaxM3ReasoningParser;
 use self::tool::minimax_m2::MinimaxM2ToolParser;
 use self::tool::minimax_m3::MinimaxM3ToolParser;
 
 mod reasoning {
+    pub(super) mod minimax_m2;
     pub(super) mod minimax_m3;
 }
 mod tool {

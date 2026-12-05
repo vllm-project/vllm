@@ -5,15 +5,16 @@
 //! reasoning parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::KimiK2ReasoningParser;
 
 use self::reasoning::kimi::KimiReasoningParser;
+use self::reasoning::kimi_k2::KimiK2ReasoningParser;
 use self::renderer::{KIMI_K31_MODEL_TYPE, KimiK3ChatRenderer};
 use self::tool::kimi_k2::KimiK2ToolParser;
 use self::unified::kimi_k3::KimiK3UnifiedParser;
 
 mod reasoning {
     pub(super) mod kimi;
+    pub(super) mod kimi_k2;
 }
 mod renderer;
 mod tool {

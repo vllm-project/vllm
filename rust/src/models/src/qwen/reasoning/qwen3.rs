@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer};
-use xgrammar_structural_tag::format::Format;
-
-use crate::output_grammar::{self, OutputGrammarContext};
-
-use super::{
+use vllm_parser::output_grammar::{self, OutputGrammarContext};
+use vllm_parser::reasoning::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
     ReasoningParserContext, Result,
 };
+use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
 
 /// Reasoning parser for the Qwen3/Qwen3.5 family.
 ///
@@ -61,12 +59,13 @@ impl ReasoningParser for Qwen3ReasoningParser {
 mod tests {
     use std::sync::Arc;
 
-    use super::Qwen3ReasoningParser;
-    use crate::reasoning::ReasoningParser;
-    use crate::reasoning::test_utils::{
+    use vllm_parser::reasoning::ReasoningParser;
+    use vllm_parser::reasoning::test_utils::{
         SPECIAL_BOUNDARY_ID, THINK_END_ID, THINK_START_ID, content_str, fake_tokenizer, push_str,
         reasoning_str,
     };
+
+    use super::Qwen3ReasoningParser;
 
     #[test]
     fn qwen3_without_prompt_markers_expects_start_token() {

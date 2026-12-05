@@ -5,14 +5,15 @@
 //! parsers.
 
 use vllm_chat::ModelRegistry;
-use vllm_parser::reasoning::Glm47ReasoningParser;
 
 use self::reasoning::glm45::Glm45ReasoningParser;
+use self::reasoning::glm47::Glm47ReasoningParser;
 use self::renderer::{GLM5_NEXT_MODEL_TYPE, Glm5NextChatRenderer};
 use self::tool::glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 
 mod reasoning {
     pub(super) mod glm45;
+    pub(super) mod glm47;
 }
 mod renderer;
 mod tool {
