@@ -1327,6 +1327,14 @@ class SimpleCPUOffloadScheduler:
                     # no capture is needed here; emit the event without a
                     # payload, as the size-mismatch fallback above already does.
                     block_meta.append({})
+        for gpu_block_id in self._find_cached_on_free_sources(block_ids):
+            if gpu_block_id in gpu_ids:
+                continue
+            if len(gpu_ids) >= self.cpu_block_pool.get_num_free_blocks():
+                break
+            gpu_ids.append(gpu_block_id)
+            if block_meta is not None:
+                block_meta.append({})
         if not gpu_ids:
             return
         cpu_blocks = self.cpu_block_pool.get_new_blocks(len(gpu_ids))
@@ -1335,6 +1343,44 @@ class SimpleCPUOffloadScheduler:
         )
         self._in_flight_store_gpu_blocks.update(gpu_ids)
         gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+
+    def _find_cached_on_free_sources(
+        self, block_ids: tuple[list[int], ...]
+    ) -> list[int]:
+        """Find held blocks with published keys missing from the CPU cache.
+
+        Finished tails are immutable; later partial hits use CoW. A missing
+        alias needs a fresh copy even if the primary key is already on CPU.
+        """
+        assert self._gpu_block_pool is not None
+        sources: list[int] = []
+        for group_idx in self.prefix_cacheable_group_ids:
+            if self.cpu_kv_cache_config.kv_cache_groups[group_idx].host_resident:
+                continue
+            for gpu_block_id in block_ids[group_idx]:
+                gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
+                if (
+                    gpu_block.is_null
+                    or gpu_block.block_hash is None
+                    or gpu_block_id in self._in_flight_store_gpu_blocks
+                ):
+                    continue
+                keys = (
+                    gpu_block.block_hash,
+                    *self._gpu_block_pool.cached_block_hashes_by_block.get(
+                        gpu_block_id, ()
+                    ),
+                )
+                if any(
+                    get_group_id(key) == group_idx
+                    and self.cpu_block_pool.cached_block_hash_to_block.get_one_block(
+                        key
+                    )
+                    is None
+                    for key in keys
+                ):
+                    sources.append(gpu_block_id)
+        return sources
 
     def _find_partial_tail_source(
         self,
