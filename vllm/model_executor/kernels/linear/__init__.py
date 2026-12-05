@@ -12,6 +12,7 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
+import dataclasses
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -1328,7 +1329,9 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    use_a16: bool = False,
+    act_dtype: torch.dtype | None = None,
+    partition_weight_shape: tuple[int, int] | None = None,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
@@ -1337,6 +1340,9 @@ def init_nvfp4_linear_kernel(
         use_a16: Weight-only (W4A16) instead of W4A4.
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
+        partition_weight_shape: (in, out) features of this rank's weight
+            shard, so that kernels with alignment limits are skipped for
+            layers they cannot run. None if unknown.
 
     Returns:
         The kernel, or a placeholder for requantization sources, which have
@@ -1347,7 +1353,9 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    config = NvFp4LinearLayerConfig(
+        act_dtype=act_dtype, partition_weight_shape=partition_weight_shape
+    )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1421,15 +1429,40 @@ def init_nvfp4_linear_kernel(
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
     # Apply --linear-backend filtering when set.
-    possible = _resolve_backend_kernels(
+    filtered = _resolve_backend_kernels(
         possible,
         "NVFP4",
         quantization=quantization,
     )
 
-    kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
-    )
+    activation_key = None if use_a16 else kNvfp4Dynamic
+    kernel_cls: type[NvFp4LinearKernel] | None
+    kernel_cls, failure_reasons = _first_usable_kernel(filtered, config, activation_key)
+    if (
+        kernel_cls is None
+        and linear_backend != "auto"
+        and partition_weight_shape is not None
+        and _first_usable_kernel(
+            filtered,
+            dataclasses.replace(config, partition_weight_shape=None),
+            activation_key,
+        )[0]
+        is not None
+    ):
+        # The requested backend runs this NVFP4 layer type, but not at this
+        # layer's shape.
+        logger.warning_once(
+            "--linear-backend=%s cannot implement the NVFP4 linear layer with "
+            "weight shape %s (%s); using automatic selection for this layer.",
+            linear_backend,
+            partition_weight_shape,
+            "; ".join(failure_reasons),
+        )
+        possible = prioritize_humming(possible, None)
+        kernel_cls, more_reasons = _first_usable_kernel(
+            possible, config, activation_key
+        )
+        failure_reasons += more_reasons
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(

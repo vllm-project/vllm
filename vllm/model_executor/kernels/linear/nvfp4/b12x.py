@@ -152,6 +152,16 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
             return False, f"requires BF16 activations, got {act_dtype}"
+        shape = config.partition_weight_shape if config is not None else None
+        if shape is not None:
+            in_features, out_features = shape
+            # b12x's A16 GEMM requires the stored K to be a multiple of 32 and
+            # N a multiple of 8 ("A16 requires stored K32 and N8").
+            if in_features % 32 or out_features % 8:
+                return False, (
+                    "requires in_features % 32 == 0 and out_features % 8 == 0, "
+                    f"got {in_features} x {out_features}"
+                )
         return True, None
 
     @classmethod
