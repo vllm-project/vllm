@@ -42,6 +42,7 @@ class UnquantizedMoeBackend(Enum):
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
+    BATCHED_XPU = "BATCHED_XPU"
     MOONEP = "MOONEP"
     CPU = "CPU"
     XPU = "XPU"
@@ -166,6 +167,13 @@ def backend_to_kernel_cls(
 
         return [BatchedTritonExperts]
 
+    elif backend == UnquantizedMoeBackend.BATCHED_XPU:
+        from vllm.model_executor.layers.fused_moe.experts.batched_xpu_moe import (
+            BatchedXPUExperts,
+        )
+
+        return [BatchedXPUExperts]
+
     elif backend == UnquantizedMoeBackend.MOONEP:
         from vllm.model_executor.layers.fused_moe.experts.moonep_experts import (
             MoonEPExperts,
@@ -203,6 +211,7 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
     mapping = {
         "triton": UnquantizedMoeBackend.TRITON,
         "batched_triton": UnquantizedMoeBackend.BATCHED_TRITON,
+        "batched_xpu": UnquantizedMoeBackend.BATCHED_XPU,
         "flashinfer_trtllm": UnquantizedMoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": UnquantizedMoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
@@ -440,6 +449,12 @@ def convert_to_unquantized_kernel_format(
     w2_weight: torch.Tensor,
     layer: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if unquantized_backend == UnquantizedMoeBackend.BATCHED_XPU:
+        # Keep logical [E,N,K] shapes while making N the contiguous dimension.
+        return (
+            w13_weight.transpose(-1, -2).contiguous().transpose(-1, -2),
+            w2_weight.transpose(-1, -2).contiguous().transpose(-1, -2),
+        )
     if unquantized_backend == UnquantizedMoeBackend.MOONEP:
         if layer is None:
             raise ValueError(

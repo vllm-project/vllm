@@ -1516,7 +1516,7 @@ class FusedMoEConfig:
             or conf.use_nixl_ep_kernels
             or conf.use_mooncake_ep_kernels
             or conf.use_alltoall_batched_kernels
-            or self.moe_backend == "batched_triton"
+            or self.moe_backend in ("batched_triton", "batched_xpu")
         ):
             return FusedMoEActivationFormat.BatchedExperts
         elif conf.use_deepep_v2_kernels:

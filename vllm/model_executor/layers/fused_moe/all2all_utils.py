@@ -26,6 +26,9 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize import (
     make_moe_prepare_and_finalize_naive_dp_ep,
     make_moe_prepare_and_finalize_no_dp_ep,
 )
+from vllm.model_executor.layers.fused_moe.prepare_finalize.batched import (
+    BatchedPrepareAndFinalizeDPEP,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_one_sided import (  # noqa: E501
     FlashInferNVLinkOneSidedPrepareAndFinalize,
 )
@@ -209,6 +212,15 @@ def maybe_make_prepare_finalize(
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
 ) -> FusedMoEPrepareAndFinalize | None:
+    if current_platform.is_xpu() and moe.moe_backend == "batched_xpu":
+        if not allow_new_interface:
+            return None
+        return BatchedPrepareAndFinalizeDPEP(
+            max_num_tokens=moe.max_num_tokens,
+            num_local_experts=moe.num_local_experts,
+            dp_size=moe.moe_parallel_config.dp_size,
+        )
+
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
         return PassThroughPrepareAndFinalize()
@@ -218,7 +230,7 @@ def maybe_make_prepare_finalize(
             return None
 
         # Opt-in XPU batched path: reorganize tokens into E x T x K locally
-        # (no all-to-all) so BatchedTritonExperts (moe_mmk TD) can run.
+        # (no all-to-all) for the explicitly selected batched experts.
         if current_platform.is_xpu() and moe.moe_backend == "batched_triton":
             return BatchedPrepareAndFinalize(
                 max_num_tokens=moe.max_num_tokens,
