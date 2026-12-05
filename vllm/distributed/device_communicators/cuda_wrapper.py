@@ -237,9 +237,7 @@ class CudaRTLibrary:
         return self.funcs["cudaHostUnregister"](ctypes.c_void_p(ptr))
 
     def cudaHostAlloc(self, size: int, flags: int = 0) -> tuple[int, int]:
-        """Return (pointer, raw error code) instead of raising, since callers
-        can fall back to pageable memory. Drain a failure with
-        cudaGetLastError."""
+        """Return (pointer, raw error code) instead of raising."""
         ptr = ctypes.c_void_p()
         error = self.funcs["cudaHostAlloc"](ctypes.byref(ptr), size, flags)
         return ptr.value or 0, error

@@ -41,9 +41,6 @@ logger = init_logger(__name__)
 
 cumem_available = False
 libcudart: Any = None
-# Backups from cudaHostAlloc, freed with cudaFreeHost on release.
-_host_alloc_ptrs: set[int] = set()
-
 try:
     from vllm.cumem_allocator import (
         init_module,
@@ -141,14 +138,10 @@ class CuMemAllocator:
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        # Use cudaHostAlloc rather than mmap + cudaHostRegister. On ATS systems
-        # such as Grace, a registered anonymous mapping stays ordinary process
-        # memory: NUMA balancing faults and migrates its pages, some into GPU
-        # memory, so a reused backup's next copy crawls page by page.
+        # On Grace, registered mmap pages get migrated, some into GPU memory.
         if PIN_MEMORY:
             ptr, error = libcudart.cudaHostAlloc(size_in_bytes)
             if not error:
-                _host_alloc_ptrs.add(ptr)
                 buffer = (ctypes.c_uint8 * size_in_bytes).from_address(ptr)
                 return torch.frombuffer(buffer, dtype=torch.uint8)
             libcudart.cudaGetLastError()
@@ -163,11 +156,8 @@ class CuMemAllocator:
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        ptr = backup.data_ptr()
-        if ptr in _host_alloc_ptrs:
-            _host_alloc_ptrs.remove(ptr)
-            if libcudart.cudaFreeHost(ptr):
-                libcudart.cudaGetLastError()
+        if backup.is_pinned() and libcudart.cudaFreeHost(backup.data_ptr()):
+            libcudart.cudaGetLastError()
 
     @staticmethod
     def _copy(src_ptr: int, dst_ptr: int, nbytes: int) -> None:

@@ -247,8 +247,7 @@ def test_basic_cumem(alloc_error, monkeypatch):
     with allocator.use_memory_pool("free-test"):
         temp = torch.full((4 << 20,), 7, dtype=torch.uint8, device=DEVICE_TYPE)
     allocator.sleep(offload_tags="free-test")
-    # Freed host memory may back the next backup at the same address, so
-    # release is checked through cudaFreeHost below, not is_pinned().
+    # A freed address can back the next backup, so check release via cudaFreeHost.
     temp_backups = cpu_backups(allocator, {"free-test"}, pinned)
     allocator.wake_up()
     assert torch.equal(temp, torch.full_like(temp, 7))
