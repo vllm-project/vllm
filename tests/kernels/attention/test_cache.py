@@ -2077,3 +2077,39 @@ def test_concat_and_cache_mla_cpu(
 
     ops.concat_and_cache_mla(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale)
     torch.testing.assert_close(kv_cache, ref_kv_cache)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA kernel")
+def test_reshape_and_cache_flash_head_strides() -> None:
+    """The kernels read each token's heads as one packed row: a token stride
+    (a slice of a fused QKV tensor) is honored, a padded head is rejected."""
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_size, block_size = 4, 2, 64, 16
+    key = torch.randn(
+        num_tokens, num_heads, head_size, dtype=torch.float16, device="cuda"
+    )
+    value = torch.randn_like(key)
+    slots = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    scale = torch.ones(1, dtype=torch.float32, device="cuda")
+
+    def cache_of(k, v):
+        kc = torch.zeros(
+            2, block_size, num_heads, head_size, dtype=key.dtype, device="cuda"
+        )
+        vc = torch.zeros_like(kc)
+        ops.reshape_and_cache_flash(k, v, kc, vc, slots, "auto", scale, scale)
+        return kc, vc
+
+    expected = cache_of(key, value)
+    fused = torch.cat([key, value], dim=1)
+    for a, b in zip(cache_of(fused[:, :num_heads], fused[:, num_heads:]), expected):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    padded_k = torch.zeros(
+        num_tokens, num_heads, head_size + 32, dtype=key.dtype, device="cuda"
+    )
+    padded_v = torch.zeros_like(padded_k)
+    padded_k[..., :head_size] = key
+    padded_v[..., :head_size] = value
+    with pytest.raises(RuntimeError, match="heads packed"):
+        cache_of(padded_k[..., :head_size], padded_v[..., :head_size])

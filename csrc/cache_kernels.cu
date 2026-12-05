@@ -859,6 +859,18 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
           reinterpret_cast<const float*>(k_scale.data_ptr()),               \
           reinterpret_cast<const float*>(v_scale.data_ptr()), interleaved_v);
 
+// The kernels read each token's heads as one packed row:
+// head h starts at token_offset + h * head_size.
+static void check_packed_heads(const torch::stable::Tensor& t,
+                               const char* name) {
+  STD_TORCH_CHECK(t.dim() == 3, name,
+                  " must be [num_tokens, num_heads, head_size]");
+  STD_TORCH_CHECK(t.size(2) <= 1 || t.stride(2) == 1, name,
+                  " must be contiguous in head_size");
+  STD_TORCH_CHECK(t.size(1) <= 1 || t.stride(1) == t.size(2), name,
+                  " must have its heads packed (stride(1) == head_size)");
+}
+
 void reshape_and_cache(
     torch::stable::Tensor& key,    // [num_tokens, num_heads, head_size]
     torch::stable::Tensor& value,  // [num_tokens, num_heads, head_size]
@@ -871,6 +883,8 @@ void reshape_and_cache(
     torch::stable::Tensor& slot_mapping,  // [num_tokens]
     const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
     torch::stable::Tensor& v_scale, bool interleaved_v) {
+  check_packed_heads(key, "key");
+  check_packed_heads(value, "value");
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
@@ -942,6 +956,8 @@ void reshape_and_cache_flash(
   // before padding.
   // For compatibility with both cases, we use slot_mapping.size(0) as the
   // number of tokens.
+  check_packed_heads(key, "key");
+  check_packed_heads(value, "value");
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
