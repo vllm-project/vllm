@@ -649,6 +649,27 @@ def test_nixl_connector_aliases(nixl_kv_transfer_config, connector_name):
     )
 
 
+def test_connector_names():
+    assert KVTransferConfig().connector_names() == []
+    assert KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    ).connector_names() == ["NixlConnector"]
+    multi_connector_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    assert multi_connector_config.connector_names() == [
+        "NixlConnector",
+        "OffloadingConnector",
+    ]
+
+
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
 def test_pd_dcp_interleave_size_respects_explicit_settings(
     caplog, disable_log_dedup, nixl_kv_transfer_config, explicit_interleave
