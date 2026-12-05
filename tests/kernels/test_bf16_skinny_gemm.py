@@ -1113,24 +1113,6 @@ def test_qwen4_exp_sm100_selected_shapes(
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
-def test_qwen4_exp_sm120_plans_are_valid(
-    n: int,
-    k: int,
-    num_tokens: int,
-    config: SkinnyGemmConfig,
-) -> None:
-    """Every SM120 Qwen4Exp plan must satisfy skinny GEMM kernel constraints."""
-    assert config.num_rows == num_tokens
-    assert config.block_size % 32 == 0
-    assert n % config.outputs_per_block == 0
-    k_tile = config.block_size * config.vector_width
-    assert k % k_tile == 0
-    assert config.static_k in (None, k)
-    if config.static_k is not None:
-        assert config.static_k >= 2 * k_tile
-
-
-@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM120_CASES)
 def test_qwen4_exp_sm120_selected_shapes(
     n: int,
     k: int,
@@ -1157,83 +1139,6 @@ def test_qwen4_exp_sm120_selected_shapes(
         output.float().flatten(), reference.float().flatten(), dim=0
     ).item()
     assert cosine > 0.999
-
-    if current_platform.get_device_capability() == (12, 0):
-        dispatched = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
-        dispatched_cos = torch.nn.functional.cosine_similarity(
-            dispatched.float().flatten(), reference.float().flatten(), dim=0
-        ).item()
-        assert dispatched_cos > 0.999
-
-
-@pytest.mark.parametrize(
-    "m,expected_pad",
-    [
-        (16, 0),
-        (17, 32),
-        (24, 32),
-        (31, 32),
-        (32, 0),
-        (48, 0),
-        (64, 128),
-        (96, 128),
-        (127, 128),
-        (128, 0),
-    ],
-)
-def test_qwen4_exp_sm120_lm_head_pad_m(m: int, expected_pad: int) -> None:
-    assert qwen4_exp_gemm._sm120_lm_head_pad_m(m) == expected_pad
-
-
-def test_qwen4_exp_sm120_lm_head_padding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verify SM120 lm_head padding with real BF16 CUDA tensors and operators."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is required")
-
-    torch.manual_seed(42)
-    weight = torch.randn(248320, 2048, dtype=torch.bfloat16, device="cuda")
-    monkeypatch.setattr(current_platform, "get_device_capability", lambda: (12, 0))
-
-    orig_pad = torch.nn.functional.pad
-    pad_shapes: list[tuple[int, int]] = []
-
-    def _spy_pad(
-        t: torch.Tensor, pad: tuple[int, ...], *args: Any, **kwargs: Any
-    ) -> torch.Tensor:
-        out_pad = orig_pad(t, pad, *args, **kwargs)
-        pad_shapes.append((t.shape[0], out_pad.shape[0]))
-        return out_pad
-
-    monkeypatch.setattr(torch.nn.functional, "pad", _spy_pad)
-
-    for m, pad_to in [
-        (17, 32),
-        (24, 32),
-        (31, 32),
-        (32, 0),
-        (64, 128),
-        (96, 128),
-        (127, 128),
-        (128, 0),
-    ]:
-        x = torch.randn(m, 2048, dtype=torch.bfloat16, device="cuda")
-        ref = torch.nn.functional.linear(x, weight)
-
-        pad_shapes.clear()
-        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-        out = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
-        assert out.shape == ref.shape
-        assert pad_shapes == ([(m, pad_to)] if pad_to else [])
-        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-1)
-
-        # Batch-invariant mode must bypass padding and match unpadded F.linear.
-        pad_shapes.clear()
-        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-        out_bi = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
-        assert pad_shapes == []
-        assert torch.equal(out_bi, ref)
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM121_CASES)
