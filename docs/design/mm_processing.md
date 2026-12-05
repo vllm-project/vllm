@@ -81,6 +81,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | name                       | Architecture                                  | Example HF Models                                     |
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
+| `colpali`                  | `ColPaliForRetrieval`                         | `vidore/colpali-v1.3-hf`                              |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
 | `diffusiongemma`           | `DiffusionGemmaForConditionalGeneration`      | `google/diffusiongemma-26B-A4B-it`                    |
@@ -105,6 +106,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `nemotron-parse`           | `NemotronParseForConditionalGeneration`       | `nvidia/NVIDIA-Nemotron-Parse-2.0`, etc.              |
+| `paligemma`                | `PaliGemmaForConditionalGeneration`           | `google/paligemma-3b-mix-224`, etc.                   |
 | `qwen2-vl`                 | `Qwen2VLForConditionalGeneration`             | `Qwen/Qwen2-VL-2B-Instruct`, etc.                     |
 | `qwen2.5-omni`             | `Qwen2_5OmniThinkerForConditionalGeneration`  | `Qwen/Qwen2.5-Omni-3B`, etc.                          |
 | `qwen2.5-vl`               | `Qwen2_5_VLForConditionalGeneration`          | `Qwen/Qwen2.5-VL-3B-Instruct`, etc.                   |
