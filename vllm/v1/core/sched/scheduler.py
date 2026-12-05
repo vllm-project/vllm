@@ -3318,12 +3318,8 @@ class Scheduler(SchedulerInterface):
         )
 
     def get_kv_cache_usage(self) -> float:
-        """Returns the fraction of the KV cache currently in use (0.0-1.0).
-
-        With private block pools this is the fullest pool's, since any pool
-        running out blocks admission.
-        """
-        return max(self.kv_cache_manager.pool_usages)
+        """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
+        return self.kv_cache_manager.usage
 
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
@@ -3881,7 +3877,7 @@ class Scheduler(SchedulerInterface):
         num_tokens = full_num_tokens
         if self.num_spec_tokens:
             num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate_by_pool(
+        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=num_tokens,
             new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,

@@ -512,7 +512,7 @@ def test_private_pool_regions_hold_their_pools_blocks(layout):
                 pool_id=1,
             ),
         ],
-        pool_num_blocks={1: num_pool_blocks},
+        private_pool_num_blocks={1: num_pool_blocks},
     )
     caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
     config = create_vllm_config(block_size=block_size)

@@ -1171,7 +1171,7 @@ def get_max_concurrency_for_kv_cache_config(
             num_blocks_per_request += required
     limits = [kv_cache_config.num_blocks / num_blocks_per_request]
     limits.extend(
-        kv_cache_config.num_blocks_of_pool(pool_id) / required
+        kv_cache_config.pool_num_blocks(pool_id) / required
         for pool_id, required in pool_blocks_per_request.items()
     )
     if host_blocks_per_request:
@@ -1194,7 +1194,7 @@ def generate_scheduler_kv_cache_config(
         for cfg in kv_cache_configs
     )
     assert all(
-        cfg.pool_num_blocks == kv_cache_configs[0].pool_num_blocks
+        cfg.private_pool_num_blocks == kv_cache_configs[0].private_pool_num_blocks
         for cfg in kv_cache_configs
     )
     # Worker configs share scheduler geometry and the resolved zeroing

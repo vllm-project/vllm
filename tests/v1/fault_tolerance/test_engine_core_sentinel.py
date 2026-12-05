@@ -70,6 +70,16 @@ def test_drain_batch_queue_drops_failures_and_empty_outputs():
     scheduler.update_from_output.assert_not_called()
 
 
+def test_drain_batch_queue_clears_deferred_step():
+    """A step deferred before the fault would block all further scheduling."""
+    sentinel, _ = _make_sentinel(deque())
+    sentinel.engine.deferred_step = (SchedulerOutput.make_empty(), Future())
+
+    sentinel._drain_batch_queue()
+
+    assert sentinel.engine.deferred_step is None
+
+
 def test_clear_contaminated_blocks_evicts_from_each_managers_pool():
     """Block IDs are per block pool, so each group's written blocks are evicted
     from its own pool (the drafter's KV pool reuses the shared pool's IDs)."""

@@ -239,18 +239,14 @@ class KVCacheManager:
 
     @property
     def usage(self) -> float:
-        """Get the KV cache usage.
+        """Get the KV cache usage: the fullest device block pool's, since any
+        pool running out blocks admission.
 
         Returns:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
-
-    @property
-    def pool_usages(self) -> list[float]:
-        """Usage of each device block pool, by `KVCacheGroup.pool_id`."""
-        return [pool.get_usage() for pool in self.coordinator.block_pools]
+        return max(pool.get_usage() for pool in self.coordinator.block_pools)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -444,7 +440,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int | Sequence[int] = 0,
+        reserved_blocks: Sequence[int] = (),
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -472,13 +468,12 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_blocks: Number of free blocks that must be left available for
-                other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free blocks - reserved_blocks). Used to gate
-                async KV-connector loads so their initial allocation cannot consume
-                blocks an already in-flight (prefilling) sequence is relying on.
-                A sequence gives the blocks per device pool (`pool_id`); an
-                int reserves shared-pool blocks only.
+            reserved_blocks: Free blocks per device pool (`pool_id`) that must be
+                left available for other in-flight sequences to complete. The
+                actual allocation is only made if it fits within (free blocks -
+                reserved_blocks). Used to gate async KV-connector loads so their
+                initial allocation cannot consume blocks an already in-flight
+                (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
@@ -589,20 +584,24 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = (
-                self.coordinator.get_num_blocks_to_allocate_by_pool(
-                    request_id=request.request_id,
-                    num_tokens=full_num_tokens,
-                    new_computed_blocks=new_computed_block_list,
-                    num_encoder_tokens=num_encoder_tokens,
-                    total_computed_tokens=total_computed_tokens,
-                    num_local_computed_tokens=num_local_computed_tokens,
-                    num_tokens_main_model=full_num_tokens,
-                    apply_admission_cap=True,
-                    prefill_end=prefill_end,
-                )
+            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=full_num_tokens,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=full_num_tokens,
+                apply_admission_cap=True,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
             )
-            if not self._fits_free_blocks(num_blocks_to_allocate, apply_watermark):
+            full_sequence_shortfall, *private_shortfalls = self._free_block_deficits(
+                num_blocks_to_allocate, apply_watermark
+            )
+            if max(private_shortfalls, default=0) > 0 or (
+                full_sequence_shortfall > 0 and self.reclaim_blocks is None
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -625,7 +624,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate_by_pool(
+        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -640,10 +639,21 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        if not self._fits_free_blocks(
+        deficit, *private_deficits = self._free_block_deficits(
             num_blocks_to_allocate, apply_watermark, reserved_blocks
+        )
+        headroom = num_blocks_to_allocate[0] - deficit
+        if full_sequence_shortfall > 0:
+            deficit = max(deficit, full_sequence_shortfall)
+        # Blocks taken by the hook could evict this request's untouched hits.
+        if max(private_deficits, default=0) > 0 or (
+            deficit > 0
+            and (
+                self.reclaim_blocks is None
+                or any(new_computed_block_list)
+                or not self.reclaim_blocks(request.request_id, deficit, headroom)
+            )
         ):
-            # Cannot allocate new blocks
             return None
 
         if (
@@ -697,27 +707,24 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
-    def _fits_free_blocks(
+    def _free_block_deficits(
         self,
         num_blocks_by_pool: list[int],
         apply_watermark: bool,
-        reserved_blocks: int | Sequence[int] = 0,
-    ) -> bool:
-        """Whether every device pool has the blocks free beyond
-        `reserved_blocks` (per pool, or shared-pool blocks for an int) and,
-        if `apply_watermark`, the watermark."""
-        if isinstance(reserved_blocks, int):
-            reserved_blocks = (reserved_blocks,)
-        for pool_id, num_blocks in enumerate(num_blocks_by_pool):
-            required = num_blocks
-            if apply_watermark:
-                required += self.watermark_blocks_by_pool[pool_id]
-            available = self.coordinator.block_pools[pool_id].get_num_free_blocks()
-            if pool_id < len(reserved_blocks):
-                available -= reserved_blocks[pool_id]
-            if required > available:
-                return False
-        return True
+        reserved_blocks: Sequence[int] = (),
+    ) -> list[int]:
+        """Blocks each device pool lacks to allocate `num_blocks_by_pool` while
+        keeping `reserved_blocks` (per pool) and, if `apply_watermark`, the
+        watermark free."""
+        return [
+            num_blocks
+            + (self.watermark_blocks_by_pool[pool_id] if apply_watermark else 0)
+            + (reserved_blocks[pool_id] if pool_id < len(reserved_blocks) else 0)
+            - pool.get_num_free_blocks()
+            for pool_id, (num_blocks, pool) in enumerate(
+                zip(num_blocks_by_pool, self.coordinator.block_pools, strict=True)
+            )
+        ]
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.

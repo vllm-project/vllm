@@ -135,7 +135,9 @@ class KVCacheCoordinator(ABC):
         )
         # Device block pools by `KVCacheGroup.pool_id`; pool 0 is shared.
         self.block_pools: list[BlockPool] = [self.block_pool]
-        for pool_id, num_blocks in sorted(kv_cache_config.pool_num_blocks.items()):
+        for pool_id, num_blocks in sorted(
+            kv_cache_config.private_pool_num_blocks.items()
+        ):
             assert pool_id == len(self.block_pools)
             self.block_pools.append(
                 SharedEventQueueBlockPool(
@@ -143,6 +145,7 @@ class KVCacheCoordinator(ABC):
                     enable_caching=enable_caching,
                     hash_block_size=hash_block_size,
                     enable_kv_cache_events=enable_kv_cache_events,
+                    num_hash_lookahead_tokens=num_hash_lookahead_tokens,
                     event_owner=self.block_pool,
                 )
             )
@@ -180,7 +183,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
-    ) -> int:
+    ) -> list[int]:
         """Get the number of device blocks needed to be allocated for the request.
 
         Args:
@@ -207,38 +210,11 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
 
         Returns:
-            The number of blocks to allocate from the shared pool (pool 0).
+            The number of blocks to allocate from each device block pool, by
+            `KVCacheGroup.pool_id`.
 
         """
-        return self.get_num_blocks_to_allocate_by_pool(
-            request_id,
-            num_tokens,
-            new_computed_blocks,
-            num_encoder_tokens,
-            total_computed_tokens,
-            num_local_computed_tokens,
-            num_tokens_main_model,
-            apply_admission_cap=apply_admission_cap,
-            prefill_end=prefill_end,
-        )[0]
-
-    def get_num_blocks_to_allocate_by_pool(
-        self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-        num_encoder_tokens: int,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-    ) -> list[int]:
-        """`get_num_blocks_to_allocate` for each device block pool, indexed
-        by `KVCacheGroup.pool_id`."""
         num_blocks_to_allocate = [0] * len(self.block_pools)
-        if self.retention_interval != 0:
-            prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             pool_id = self.kv_cache_config.kv_cache_groups[i].pool_id
             if isinstance(manager, CrossAttentionManager):
@@ -254,7 +230,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate[pool_id] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],

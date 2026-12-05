@@ -817,7 +817,7 @@ class KVCacheGroup:
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
     # Device block pool of this group: 0 is the shared pool, whose blocks are
     # as large as its widest group's; others are private pools of their own
-    # groups' blocks, sized by `KVCacheConfig.pool_num_blocks`.
+    # groups' blocks, sized by `KVCacheConfig.private_pool_num_blocks`.
     pool_id: int = 0
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
@@ -987,8 +987,12 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
-    pool_num_blocks: dict[int, int] = field(default_factory=dict)
-    """Block counts of the device pools other than pool 0 (`num_blocks`)."""
+    pipeline_stages: tuple[KVCacheStage, ...] = ()
+    """The KV cache of every pipeline stage, by PP rank, resolved by the engine
+    core so that both halves of a KV connector see every stage."""
+
+    private_pool_num_blocks: dict[int, int] = field(default_factory=dict)
+    """Block counts of the private device pools, by `KVCacheGroup.pool_id`."""
 
     separate_pool_backings: bool = False
     """Whether each private pool has its own backing allocation, its tensors'
@@ -1069,6 +1073,36 @@ class KVCacheConfig:
             if group.host_resident
         )
 
+    @cached_property
+    def block_pool_ids(self) -> tuple[int, ...]:
+        """Block pool each cache group indexes; pool 0 holds `num_blocks`, a
+        host-resident group indexes HiSparse's host pool (1), and any other
+        group its `pool_id`. HiSparse and private pools are never combined.
+
+        Block IDs are unique within a pool, not across pools.
+        """
+        return tuple(
+            1 if group.host_resident else group.pool_id
+            for group in self.kv_cache_groups
+        )
+
+    def pool_num_blocks(self, pool_id: int) -> int:
+        """Number of blocks in pool `pool_id`, null block included."""
+        if pool_id == 0:
+            return self.num_blocks
+        if pool_id in self.private_pool_num_blocks:
+            return self.private_pool_num_blocks[pool_id]
+        assert self.hisparse_host_num_blocks is not None
+        return self.hisparse_host_num_blocks
+
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
+        """Blocks addressable by each cache group: its pool's size, with pool 0
+        limited to `pool0_num_blocks`."""
+        return tuple(
+            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
+            for pool_id in self.block_pool_ids
+        )
+
     def backing_of(self, tensor: KVCacheTensor) -> int:
         """Key of the device allocation backing `tensor`: its pool with
         `separate_pool_backings`, else 0 (one allocation)."""
@@ -1076,22 +1110,7 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        if not tensor.host_resident:
-            return self.num_blocks_of_pool(tensor.pool_id)
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
-
-    def num_blocks_of_pool(self, pool_id: int) -> int:
-        """Number of blocks of device pool `pool_id`."""
-        return self.pool_num_blocks[pool_id] if pool_id else self.num_blocks
-
-    def num_blocks_of_group(self, group_id: int) -> int:
-        """Number of blocks of the pool backing cache group `group_id`."""
-        group = self.kv_cache_groups[group_id]
-        if group.host_resident:
-            assert self.hisparse_host_num_blocks is not None
-            return self.hisparse_host_num_blocks
-        return self.num_blocks_of_pool(group.pool_id)
+        return self.pool_num_blocks(1 if tensor.host_resident else tensor.pool_id)
 
     @property
     def has_mamba_layers(self) -> bool:

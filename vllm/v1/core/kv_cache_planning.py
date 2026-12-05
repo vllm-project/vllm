@@ -169,12 +169,8 @@ def _bucket_layers(
 def _pool_bytes_per_block(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
-    """Bytes consumed by one block in the worker's shared KV cache pool, mirroring
-    the divisor used by `get_kv_cache_config_from_groups` to convert
-    `available_memory` into `num_blocks`. Used to compute the effective KV cache
-    capacity once `num_gpu_blocks_override` is applied. Groups with a private
-    pool (`pool_id`) are excluded.
-    """
+    """Bytes consumed by one block in the worker's shared device KV cache pool.
+    Groups with a private pool (`pool_id`) are excluded."""
     return _get_kv_cache_bytes_per_block(
         [
             group
@@ -196,9 +192,8 @@ def _pool_bytes_per_block_from_builder(
     device backing. A placement with several device allocations declares the
     value through `KVCacheConfigBuilder._get_pool_bytes_per_block`. HiSparse
     keeps the pure computation, since probing its placement would check the host
-    pool against `max_model_len` before auto-fit shortens it.
-    `num_gpu_blocks_override` is suppressed so it cannot inflate the probe.
-    Groups with a private pool (`pool_id`) are excluded.
+    pool against `max_model_len` before auto-fit shortens it. Groups with a
+    private pool (`pool_id`) are excluded.
     """
     kv_cache_groups = [group for group in kv_cache_groups if not group.pool_id]
     if not kv_cache_groups:
@@ -559,9 +554,7 @@ def get_kv_cache_config_from_groups(
         )
 
     if any(group.pool_id for group in kv_cache_groups):
-        return _get_multi_pool_kv_cache_config(
-            vllm_config, kv_cache_groups, available_memory
-        )
+        return _get_multi_pool_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
 
     if vllm_config.attention_config.hisparse_config is not None:
         host_budget = get_hisparse_host_pool_bytes(vllm_config)
@@ -572,10 +565,6 @@ def get_kv_cache_config_from_groups(
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-
-    num_blocks = available_memory // bytes_per_block
-    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
-
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=_place_kv_cache_tensors(
@@ -727,10 +716,10 @@ def _private_pool_bytes(
 def _get_multi_pool_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
-    available_memory: int,
+    num_blocks: int,
     private_pool_num_blocks: int | None = None,
 ) -> KVCacheConfig:
-    """Lay out the shared pool in `available_memory`, then each private pool
+    """Lay out the shared pool with `num_blocks` blocks, then each private pool
     after it, in the same backing allocation. Under the extensible KV cache,
     which grows the shared pool's allocation after warmup, each private pool
     gets its own allocation instead (`KVCacheConfig.separate_pool_backings`).
@@ -740,9 +729,7 @@ def _get_multi_pool_kv_cache_config(
     assert all(group.pool_id for group in kv_cache_groups[len(shared_groups) :]), (
         "Groups of private KV pools must follow the shared pool's groups."
     )
-    config = get_kv_cache_config_from_groups(
-        vllm_config, shared_groups, available_memory
-    )
+    config = get_kv_cache_config_from_groups(vllm_config, shared_groups, num_blocks)
     separate_backings = bool(vllm_config.cache_config.enable_extensible_kv_cache)
     shared_size = config.kv_cache_tensors[0].size if config.kv_cache_tensors else 0
     offset = 0 if separate_backings else shared_size
@@ -751,10 +738,10 @@ def _get_multi_pool_kv_cache_config(
     pool_num_blocks: dict[int, int] = {}
     pool_tensors: list[KVCacheTensor] = []
     for pool_id, groups in _private_pool_groups(kv_cache_groups).items():
-        num_blocks = private_pool_num_blocks or _private_pool_num_blocks(
+        pool_blocks = private_pool_num_blocks or _private_pool_num_blocks(
             vllm_config, groups
         )
-        pool_num_blocks[pool_id] = num_blocks
+        pool_num_blocks[pool_id] = pool_blocks
         if not any(group.layer_names for group in groups):
             continue
         if separate_backings:
@@ -762,26 +749,26 @@ def _get_multi_pool_kv_cache_config(
         validate_kv_cache_layout(layout, groups)
         bytes_per_block = _get_kv_cache_bytes_per_block(groups, layout)
         pool_tensors += _place_kv_cache_tensors(
-            groups, layout, num_blocks, bytes_per_block, offset, pool_id
+            groups, layout, pool_blocks, bytes_per_block, offset, pool_id
         )
         if private_pool_num_blocks is None:
             shared_blocks = (
                 bytes_per_block
-                * num_blocks
+                * pool_blocks
                 // _pool_bytes_per_block(vllm_config, shared_groups)
             )
             logger.info_once(
                 "KV cache pool %d: %d blocks of %.2f MiB (%s GiB) for %d layers. "
                 "It takes the memory of %d shared pool blocks (%d tokens).",
                 pool_id,
-                num_blocks,
+                pool_blocks,
                 bytes_per_block / 2**20,
-                format_gib(bytes_per_block * num_blocks),
+                format_gib(bytes_per_block * pool_blocks),
                 sum(len(group.layer_names) for group in groups),
                 shared_blocks,
                 shared_blocks * shared_groups[0].block_size,
             )
-        offset += bytes_per_block * num_blocks
+        offset += bytes_per_block * pool_blocks
 
     if separate_backings:
         kv_cache_tensors = [*config.kv_cache_tensors, *pool_tensors]
@@ -794,7 +781,7 @@ def _get_multi_pool_kv_cache_config(
         config,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
-        pool_num_blocks=pool_num_blocks,
+        private_pool_num_blocks=pool_num_blocks,
         separate_pool_backings=separate_backings,
     )
 
@@ -1698,6 +1685,36 @@ def get_kv_cache_configs(
     return kv_cache_configs
 
 
+def resolve_mamba_block_size(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+) -> int | None:
+    """Mamba block size for every worker's prefix-caching Mamba specs, or None if
+    the workers already agree.
+
+    Each worker sizes its Mamba blocks from the attention layers it holds, which
+    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
+    size. The result is the largest size that every attention block size of the
+    model is a multiple of.
+    """
+    if not vllm_config.cache_config.enable_prefix_caching:
+        return None
+    configs = [lc for worker in layer_configs for lc in worker.values()]
+    mamba_sizes = {
+        lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
+    }
+    if len(mamba_sizes) <= 1:
+        return None
+    return math.gcd(
+        *(
+            lc.spec.block_size
+            for lc in configs
+            if not isinstance(lc.spec, MambaSpec)
+            and lc.manager_cls.prefix_cacheable(lc.manager_config)
+        )
+    )
+
+
 DRAFT_KV_POOL_ID = 1
 
 
@@ -1795,7 +1812,7 @@ def get_profiling_kv_cache_config(
     return _get_multi_pool_kv_cache_config(
         vllm_config,
         kv_cache_groups,
-        num_blocks * _pool_bytes_per_block(vllm_config, kv_cache_groups),
+        num_blocks,
         private_pool_num_blocks=num_blocks,
     )
 
@@ -1840,23 +1857,14 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    global_kv_cache_groups = get_kv_cache_groups_from_builder(
+    kv_cache_groups = get_kv_cache_groups_from_builder(
         builder, vllm_config, merged_layer_configs
     )
     if draft_pool_layers:
-        global_kv_cache_groups.append(
+        kv_cache_groups.append(
             KVCacheGroup.from_layers(draft_pool_layers, pool_id=DRAFT_KV_POOL_ID)
         )
-        merged_layer_configs.update(draft_pool_layers)
-    spec_config = vllm_config.speculative_config
-    if spec_config is not None and spec_config.use_eagle_block_drop():
-        draft_layer_names = {
-            name for name, config in merged_layer_configs.items() if config.is_draft
-        }
-        for group in global_kv_cache_groups:
-            group.is_eagle_group = not draft_layer_names.isdisjoint(group.layer_names)
-        _warn_if_unannotated_eagle_mamba(spec_config, global_kv_cache_groups)
-    return global_kv_cache_groups
+    return kv_cache_groups
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
