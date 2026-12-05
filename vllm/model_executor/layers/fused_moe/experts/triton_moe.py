@@ -672,9 +672,16 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quant_dtype=current_platform.fp8_dtype(),
             )
         elif (
-            # Only benchmarked on ROCm.
-            current_platform.is_rocm()
-            and activation == MoEActivation.SILU
+            # ROCm: SiLU only (as benchmarked there). CUDA: SiLU and tanh-GELU on
+            # SM90+; on SM89 Triton rounds float32 to FP8 twice, through fp16.
+            (
+                (current_platform.is_rocm() and activation == MoEActivation.SILU)
+                or (
+                    current_platform.is_cuda()
+                    and current_platform.has_device_capability(90)
+                    and activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
+                )
+            )
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
             and self.per_act_token_quant
@@ -696,6 +703,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids if skip_invalid else None,
                 expert_map if skip_invalid else None,
                 num_align_experts,
+                gelu_tanh=activation == MoEActivation.GELU_TANH,
             )
         else:
             self.activation(
