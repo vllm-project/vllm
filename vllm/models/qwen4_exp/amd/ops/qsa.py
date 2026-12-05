@@ -250,7 +250,16 @@ def _qsa_mqa_paged_rows_kernel(
     )
 
 
-@triton.jit
+# Counts and slice offsets follow the batch; one variant serves every shape.
+@triton.jit(
+    do_not_specialize=["rows", "num_requests"],
+    do_not_specialize_on_alignment=[
+        "block_indices_ptr",
+        "query_positions_ptr",
+        "token_to_req_ptr",
+        "output_ptr",
+    ],
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
