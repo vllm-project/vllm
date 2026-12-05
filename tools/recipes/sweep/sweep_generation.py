@@ -39,6 +39,9 @@ PROMPTS_PER_CONCURRENCY = 10
 MIN_NUM_PROMPTS = 100
 MAX_NUM_PROMPTS = 1000
 
+# Quote the runtime config path for shlex.split in the benchmark runners.
+_QUOTED_CONFIG_PATH = r"'${CONFIG_PATH//\'/\'\\\'\'}'"
+
 
 @dataclass(frozen=True, slots=True)
 class ModelParallelMetadata:
@@ -593,7 +596,7 @@ SWEEP_RETRY_COUNT="${{VLLM_RECIPE_SWEEP_RETRY_COUNT:-0}}"
 MAX_SWEEP_RETRIES="${{VLLM_RECIPE_SWEEP_RETRIES:-2}}"
 
 {prepare_config}vllm bench sweep serve \
-  --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
+  --serve-cmd "vllm serve --config {_QUOTED_CONFIG_PATH}" \
   --bench-cmd "{bench_cmd}" \
   --serve-params "${{SCRIPT_DIR}}/{serve_params_name}" \
   --bench-params "${{SCRIPT_DIR}}/bench_params.json" \
@@ -1124,7 +1127,7 @@ SERVER_READY_TIMEOUT="${{VLLM_RECIPE_SERVER_READY_TIMEOUT:-1800}}"
 run_concurrency_sweep() {{
   if [[ "{int(use_adaptive_sla_search)}" == "1" ]]; then
     python3 "${{SCRIPT_DIR}}/adaptive_concurrency.py" \
-      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
+      --serve-cmd "vllm serve --config {_QUOTED_CONFIG_PATH}" \
       --bench-cmd "{bench_cmd}" \
       --results-dir "${{SCRIPT_DIR}}/results/concurrency-tuning" \
       {adaptive_args_text} \
@@ -1133,7 +1136,7 @@ run_concurrency_sweep() {{
       "$@"
   else
     vllm bench sweep serve_workload \
-      --serve-cmd "vllm serve --config '${{CONFIG_PATH}}'" \
+      --serve-cmd "vllm serve --config {_QUOTED_CONFIG_PATH}" \
       --bench-cmd "{bench_cmd}" \
       --bench-params "${{SCRIPT_DIR}}/concurrency_bench_params.json" \
       --output-dir "${{SCRIPT_DIR}}/results" \
