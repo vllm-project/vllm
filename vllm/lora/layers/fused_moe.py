@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernelModularImpl,
 )
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
+from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -99,6 +100,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     @property
     def global_num_experts(self) -> int:
         return self.moe_config.num_experts
+
+    @property
+    def local_expert_range(self) -> range:
+        return get_linear_expert_range(
+            self.global_num_experts,
+            self.moe_config.moe_parallel_config.ep_size,
+            self.ep_rank,
+        )
 
     @property
     def ep_rank(self) -> int:
