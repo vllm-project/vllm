@@ -2,15 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig
-
-logger = init_logger(__name__)
 
 
 class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
@@ -50,9 +47,8 @@ class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
         triton = AttentionBackendEnum.TRITON_ATTN
         requested = spec.attention_backend
         if requested is not None and requested != triton:
-            logger.warning(
+            raise ValueError(
                 "DNeo's prefix-only attention needs TRITON_ATTN on ROCm; "
-                "overriding the draft attention_backend %s.",
-                requested.name,
+                f"got draft attention_backend={requested.name}."
             )
         spec.attention_backend = triton
