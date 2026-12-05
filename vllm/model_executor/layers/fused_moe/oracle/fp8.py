@@ -137,6 +137,18 @@ def _get_priority_backends(
         else:
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
 
+    # On SM12x, prefer Triton over the vLLM CUTLASS grouped GEMM. CUTLASS
+    # stays available through --moe-backend cutlass.
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        for cutlass_backend, triton_backend in (
+            (Fp8MoeBackend.VLLM_CUTLASS, Fp8MoeBackend.TRITON),
+            (Fp8MoeBackend.BATCHED_VLLM_CUTLASS, Fp8MoeBackend.BATCHED_TRITON),
+        ):
+            cutlass_idx = _AVAILABLE_BACKENDS.index(cutlass_backend)
+            if _AVAILABLE_BACKENDS.index(triton_backend) > cutlass_idx:
+                _AVAILABLE_BACKENDS.remove(triton_backend)
+                _AVAILABLE_BACKENDS.insert(cutlass_idx, triton_backend)
+
     if current_platform.is_xpu():
         # XPU platform supports TritonExperts and XPUExpertsFp8,
         # move XPU backend to the front.

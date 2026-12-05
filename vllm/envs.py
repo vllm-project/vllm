@@ -338,6 +338,7 @@ if TYPE_CHECKING:
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
+    VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS: int | None = None
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
@@ -2343,6 +2344,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the MLP inline. Set to 0 to disable the dual stream.
     "VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD", "256")
+    ),
+    # FP8 MoE with the TritonOrCutlassExperts backend runs batches of at most
+    # this many tokens on Triton and larger ones on CUTLASS. Default: 512 on
+    # SM120, 8192 on SM121 (DGX Spark), 32 on SM10x/SM11x, 0 otherwise. Set to
+    # 0 to always use CUTLASS.
+    "VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS": lambda: maybe_convert_int(
+        os.getenv("VLLM_TRITON_OR_CUTLASS_MOE_MAX_TRITON_TOKENS")
     ),
     # Format for saving torch.compile cache artifacts
     # - "binary": saves as binary file
