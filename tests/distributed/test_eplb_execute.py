@@ -9,7 +9,6 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
-import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -171,49 +170,54 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
 
 
-def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
-    """Profile mode skips NCCL reservation for gloo and reuses expert_buffer
-    for NCCL communicators."""
+def test_profile_buffer_reservation_uses_communicator_p2p_warmup(monkeypatch):
+    """Profile mode skips reservation for gloo and issues small per-peer P2P
+    warm-up transfers on the EPLB communicator for NCCL backends."""
     monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
-    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
-    indices = torch.tensor([[0, 1, 2, 3]])
+    ep_size = 4
+    ep_rank = 1
+    fake_group = SimpleNamespace(size=lambda: ep_size, rank=lambda: ep_rank)
+    indices = torch.arange(ep_size * 2).unsqueeze(0)
     weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
     expert_buffer = [torch.empty_like(w) for w in weights[0]]
 
-    captured_recv_lists: list[list[torch.Tensor]] = []
-    barrier_calls = 0
+    p2p_calls: list[list[tuple[str, int, int]]] = []
+    monkeypatch.setattr(
+        eplb_comm,
+        "P2POp",
+        lambda op, tensor, peer=None, group=None, tag=0, group_peer=None: (
+            op.__name__,
+            group_peer if group_peer is not None else peer,
+            tensor.numel(),
+        ),
+    )
 
-    def fake_barrier(*args, **kwargs):
-        nonlocal barrier_calls
-        barrier_calls += 1
+    def fake_batch_isend_irecv(ops):
+        p2p_calls.append(list(ops))
+        return []
 
-    def fake_all_gather(tensor_list, tensor, group=None):
-        assert group is fake_group
-        captured_recv_lists.append(list(tensor_list))
+    monkeypatch.setattr(eplb_comm, "batch_isend_irecv", fake_batch_isend_irecv)
 
-    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
-    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
-
-    # Gloo stages through CPU and must not run dummy NCCL collectives.
+    # Gloo stages through CPU and must not run profile P2P warm-up.
     gloo = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
     assert gloo.needs_profile_buffer_reservation is False
     rearrange_expert_weights_inplace(
         indices, indices, weights, expert_buffer, fake_group, gloo, is_profile=True
     )
-    assert barrier_calls == 0
-    assert captured_recv_lists == []
+    assert p2p_calls == []
 
-    # NCCL keeps profile reservation and reuses expert_buffer in place.
+    # NCCL warms up each peer via tiny send/recv ops on its own communicator.
     nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
     assert nccl.needs_profile_buffer_reservation is True
     rearrange_expert_weights_inplace(
         indices, indices, weights, expert_buffer, fake_group, nccl, is_profile=True
     )
-    assert barrier_calls == len(weights[0])
-    assert len(captured_recv_lists) == len(weights[0])
-    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
-        assert len(recv_list) == 2
-        assert all(buf is expected_buf for buf in recv_list)
+    assert len(p2p_calls) == 1
+    expected_peers = [r for r in range(ep_size) if r != ep_rank]
+    sends = [(peer, numel) for op, peer, numel in p2p_calls[0] if op == "isend"]
+    recvs = [(peer, numel) for op, peer, numel in p2p_calls[0] if op == "irecv"]
+    assert sends == [(peer, 1) for peer in expected_peers]
+    assert recvs == [(peer, 1) for peer in expected_peers]
 
 
 def create_expert_indices_with_redundancy(
@@ -924,7 +928,9 @@ def test_rearrange_expert_weights_no_change(world_size):
     )
 
 
-def _test_rearrange_expert_weights_profile_mode(env, world_size) -> None:
+def _test_rearrange_expert_weights_profile_mode(
+    env, world_size, eplb_communicator: str
+) -> None:
     set_env_vars_and_device(env)
 
     vllm_config = VllmConfig()
@@ -976,10 +982,9 @@ def _test_rearrange_expert_weights_profile_mode(env, world_size) -> None:
             original_weights.append(layer_copy)
 
         expert_buffer = [torch.empty_like(w) for w in expert_weights[0]]
-        default_backend = "torch_xccl" if current_platform.is_xpu() else "torch_nccl"
         communicator = create_eplb_communicator_or_raise(
             group_coordinator=ep_group_coordinator,
-            backend=default_backend,
+            backend=eplb_communicator,
             expert_weights=expert_weights,
             expert_buffer=expert_buffer,
         )
@@ -1017,13 +1022,19 @@ def _test_rearrange_expert_weights_profile_mode(env, world_size) -> None:
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_rearrange_expert_weights_profile_mode(world_size):
+@pytest.mark.parametrize("eplb_communicator", ["torch_nccl", "pynccl", "torch_xccl"])
+def test_rearrange_expert_weights_profile_mode(world_size, eplb_communicator):
     """Test profile mode (should not copy actual weights)"""
+    if eplb_communicator in ("torch_nccl", "pynccl") and not torch.cuda.is_available():
+        pytest.skip(f"{eplb_communicator} requires CUDA")
+    if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
+        pytest.skip("torch_xccl requires XPU")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     distributed_run(
         _test_rearrange_expert_weights_profile_mode,
         world_size,
+        eplb_communicator,
     )
 
 
