@@ -774,6 +774,8 @@ JSON output is compatible with the `vllm bench serve` Python schema. Result file
 
 The `date` field uses the same local `{timestamp}` (`%Y%m%d-%H%M%S`) as Python.
 
+With `--max-concurrency`, select `e2el_including_client_queue` in `--percentile-metrics` to include each successful request's wait for a slot in its end-to-end latency. This metric is available for fixed-rate, ramp-up, and self-timed trace runs. To see the slot wait in an all-at-once run, select `client_queue_time`.
+
 Use `--append-result` to append multiple runs to the same file in JSONL format. `latencies` and `queue_times` are always included; `--save-detailed` adds the other per-request arrays (input/output lengths, ITLs, generated text, errors).
 
 Sweeps and `--num-runs` save one result per point or run. With an explicit `--result-filename`, each file gets a `-<point>` suffix (`out-concurrency8.json`, `out-run2.json`); with `--append-result`, all points go to the same file.

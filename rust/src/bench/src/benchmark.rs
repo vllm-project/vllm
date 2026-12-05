@@ -1111,13 +1111,7 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
         )
     };
 
-    attach_client_queue_metrics(
-        &mut metrics,
-        &outputs,
-        config.max_concurrency,
-        config.request_rate,
-        &config.selected_percentiles,
-    );
+    attach_client_queue_metrics(&mut metrics, &outputs, config);
 
     // Attach steady-state metrics when the closed-loop scope gate passes.
     // Trace replay is open-loop: an in-flight plateau there reflects a burst

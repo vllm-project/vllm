@@ -57,8 +57,7 @@ pub struct BenchmarkMetrics {
     /// `--max-concurrency`, as in Python.
     #[serde(default)]
     pub client_queue_time: Option<LatencyStats>,
-    /// E2EL plus client queue time. Set only with `--max-concurrency` and a
-    /// finite `--request-rate`, as in Python.
+    /// E2EL plus client queue time for scheduled arrivals with `--max-concurrency`.
     #[serde(default)]
     pub e2el_including_client_queue: Option<LatencyStats>,
 }
