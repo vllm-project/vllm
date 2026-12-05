@@ -3775,3 +3775,159 @@ def test_deprecated_deferral_and_layer_groups_still_answer():
     with pytest.warns(DeprecationWarning):
         groups = layerwise_groups(names)
     assert groups == [["embed"], ["model.layers.0.w"], ["model.layers.1.w"], ["norm"]]
+
+
+class TestIPCPerGpuReceive:
+    """Unit tests for per-GPU CUDA IPC receive, metadata caching, and EP checks."""
+
+    @staticmethod
+    def _make_engine(
+        monkeypatch,
+        *,
+        gpu_uuid: str = "gpu-0",
+        device_index: int = 0,
+        placement: str = "linear",
+    ):
+        loaded: list[list[tuple[str, torch.Tensor]]] = []
+
+        class _DummyModel(torch.nn.Module):
+            def load_weights(self, weights):
+                loaded.append([(k, v.clone()) for k, v in weights])
+
+        vllm_cfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                enable_eplb=False, expert_placement_strategy=placement
+            ),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(n_routed_experts=8)
+            ),
+        )
+        engine = IPCWeightTransferEngine(
+            config=WeightTransferConfig(backend="ipc"),
+            vllm_config=vllm_cfg,
+            device=torch.device("cpu"),
+            model=_DummyModel(),
+        )
+        monkeypatch.setattr(engine, "_local_gpu", lambda: (gpu_uuid, device_index))
+        return engine, loaded
+
+    @staticmethod
+    def _pack(*tensors: torch.Tensor) -> tuple[torch.Tensor, list[int]]:
+        raw = [t.view(torch.uint8).reshape(-1) for t in tensors]
+        offsets: list[int] = []
+        pos = 0
+        for r in raw:
+            offsets.append(pos)
+            pos += r.numel()
+        return torch.cat(raw), offsets
+
+    def test_receive_and_metadata_cache(self, monkeypatch):
+        import vllm.distributed.weight_transfer.ipc_engine as ipc_mod
+
+        engine, loaded = self._make_engine(monkeypatch)
+        w1 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+        w2 = torch.tensor([10.0, 20.0], dtype=torch.float32)
+        buf_v1, offsets = self._pack(w1, w2)
+        buf_v2, _ = self._pack(w1 + 100.0, w2 + 100.0)
+        buffers = {"v1": buf_v1, "v2": buf_v2}
+        monkeypatch.setattr(ipc_mod, "rebuild_cuda_tensor", lambda *a: buffers[a[0]])
+
+        # Cold sync populates cache for key "r0".
+        engine.receive_weights(
+            IPCWeightTransferUpdateInfo(
+                ipc_handles={"gpu-0": ("v1", 0, 0, 0, 0, 0, 0)},
+                per_gpu={
+                    "gpu-0": {
+                        "names": ["w1", "w2"],
+                        "dtype_names": ["float32", "float32"],
+                        "shapes": [[2, 3], [2]],
+                        "offsets": offsets,
+                    }
+                },
+                per_gpu_cache_key="r0",
+            )
+        )
+        assert [k for k, _ in loaded[0]] == ["w1", "w2"]
+        assert torch.equal(loaded[0][0][1], w1)
+        assert torch.equal(loaded[0][1][1], w2)
+
+        # Hot sync omits `per_gpu` and reuses cached layout for "r0".
+        hot_info = IPCWeightTransferUpdateInfo(
+            ipc_handles={"gpu-0": ("v2", 0, 0, 0, 0, 0, 0)},
+            per_gpu_cache_key="r0",
+        )
+        engine.receive_weights(hot_info)
+        assert torch.equal(loaded[1][0][1], w1 + 100.0)
+        assert torch.equal(loaded[1][1][1], w2 + 100.0)
+
+        # Unknown key fails loudly (e.g., after dynamic replan).
+        with pytest.raises(ValueError, match="cache miss"):
+            engine.receive_weights(
+                IPCWeightTransferUpdateInfo(
+                    ipc_handles={"gpu-0": ("v2", 0, 0, 0, 0, 0, 0)},
+                    per_gpu_cache_key="unknown",
+                )
+            )
+
+        # shutdown() clears cached layouts.
+        engine.shutdown()
+        with pytest.raises(ValueError, match="cache miss"):
+            engine.receive_weights(hot_info)
+
+    @pytest.mark.parametrize(
+        ("placement", "ep_size", "ep_rank", "good_ids", "bad_ids"),
+        [
+            ("linear", 4, 1, [2, 3], [0, 1]),
+            ("linear", 3, 0, [0, 1, 2], [0, 1]),
+            ("round_robin", 4, 1, [1, 5], [2, 3]),
+        ],
+    )
+    def test_check_local_experts(
+        self, monkeypatch, placement, ep_size, ep_rank, good_ids, bad_ids
+    ):
+        import vllm.distributed as dist_mod
+        import vllm.distributed.weight_transfer.ipc_engine as ipc_mod
+
+        engine, loaded = self._make_engine(monkeypatch, placement=placement)
+        monkeypatch.setattr(
+            dist_mod,
+            "get_ep_group",
+            lambda: SimpleNamespace(world_size=ep_size, rank_in_group=ep_rank),
+        )
+        buf = torch.zeros(32, dtype=torch.uint8)
+        monkeypatch.setattr(ipc_mod, "rebuild_cuda_tensor", lambda *_: buf)
+
+        def _make_info(eids: list[int]) -> IPCWeightTransferUpdateInfo:
+            return IPCWeightTransferUpdateInfo(
+                ipc_handles={"gpu-0": ("h", 0, 0, 0, 0, 0, 0)},
+                per_gpu={
+                    "gpu-0": {
+                        "names": [f"model.layers.0.mlp.experts.{i}.w1" for i in eids],
+                        "dtype_names": ["float32"] * len(eids),
+                        "shapes": [[2]] * len(eids),
+                        "offsets": [i * 8 for i in range(len(eids))],
+                    }
+                },
+            )
+
+        engine.receive_weights(_make_info(good_ids))
+        assert len(loaded) == 1
+
+        with pytest.raises(ValueError, match=f"EP rank {ep_rank} received experts"):
+            engine.receive_weights(_make_info(bad_ids))
+
+    def test_missing_gpu_uuid_raises(self, monkeypatch):
+        engine, _ = self._make_engine(monkeypatch)
+        info = IPCWeightTransferUpdateInfo(
+            ipc_handles={"gpu-0": ("h", 0, 0, 0, 0, 0, 0)},
+            per_gpu={
+                "other-gpu": {
+                    "names": [],
+                    "dtype_names": [],
+                    "shapes": [],
+                    "offsets": [],
+                }
+            },
+        )
+        with pytest.raises(ValueError, match="no entry for GPU gpu-0"):
+            engine.receive_weights(info)
