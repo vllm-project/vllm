@@ -1518,15 +1518,16 @@ presets:
       - "10"
     env:
       VLLM_ROCM_AITER_MLA_ASM_PADDING: "asm"
-      VLLM_ROCM_AITER_MLA_DCP_VERIFY: "asm"
       AITER_FLYDSL_STAGE2_FP8: "1"
     runbook: |
       The single-node MI355X TP8 AgentX configuration follows [InferenceX #4393](https://github.com/SemiAnalysisAI/InferenceX/pull/4393): its [master entry](https://github.com/SemiAnalysisAI/InferenceX/blob/dee7824e8ca3810cc36fe668ed75a927183af41f/inferencex-e2e/configs/amd-master.yaml#L766) and [lane recipe](https://github.com/SemiAnalysisAI/InferenceX/blob/dee7824e8ca3810cc36fe668ed75a927183af41f/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3/vllm/mi355x-fp4-mtp/agentic.yaml) at `dee7824`. It serves text with tool-call and reasoning parsers, using DCP8/A2A at every point. There is no concurrency-2 point.
 
-      **In the command builder.** Settings the lane uses at every concurrency are part of the MI355X TP8 command: `--gpu-memory-utilization 0.9`, `--max-model-len 1048576`, `--enable-prefix-caching`, `--kv-cache-dtype fp8`, `--attention-config '{"mla_prefill_backend":"ROCM_AITER_FA"}'`, `--stream-interval 10`, `VLLM_ROCM_AITER_MLA_ASM_PADDING=asm`, `VLLM_ROCM_AITER_MLA_DCP_VERIFY=asm` and `AITER_FLYDSL_STAGE2_FP8=1`. Weights load with vLLM's default loader (the AMD profile's `--load-format auto`): with `fastsafetensors`, the lane's servers ran out of GPU memory while loading weights on its image. The lane's `--moe-backend auto` is vLLM's default selection, so the builder leaves that flag unset. Other AMD GPUs keep the general AMD profile.
+      **In the command builder.** Settings the lane uses at every concurrency are part of the MI355X TP8 command: `--gpu-memory-utilization 0.9`, `--max-model-len 1048576`, `--enable-prefix-caching`, `--kv-cache-dtype fp8`, `--attention-config '{"mla_prefill_backend":"ROCM_AITER_FA"}'`, `--stream-interval 10`, `VLLM_ROCM_AITER_MLA_ASM_PADDING=asm` and `AITER_FLYDSL_STAGE2_FP8=1`. Weights load with vLLM's default loader (the AMD profile's `--load-format auto`): with `fastsafetensors`, the lane's servers ran out of GPU memory while loading weights on its image. The lane's `--moe-backend auto` is vLLM's default selection, so the builder leaves that flag unset. Other AMD GPUs keep the general AMD profile.
 
       - **Spec decoding** serves the lane's draft, the published [`Inferact/Kimi-K3-DSpark`](https://huggingface.co/Inferact/Kimi-K3-DSpark), with its attention on `ROCM_AITER_MLA` ([vllm-project/vllm#55966](https://github.com/vllm-project/vllm/pull/55966)), FP8 KV, probabilistic drafting and block verification. Draft length is tuned per cell in the matrix below.
       - **Target quantization** is set per cell in the **AgentX cells** preset: resident c1 passes no online quantization config, preserving the BF16 target weights required by specialized decode. Every other cell quantizes only the KDA `in_proj_qkvgfab` projections to FP8 per-channel. Routed experts retain their native MXFP4 weights. The DSpark draft remains BF16 with FP8 KV: vLLM builds the named draft from its own unquantized config, so removing c1's target quantization does not change the draft's dtype.
+      On vLLM v0.34.0 and newer, AITER selects its DCP verification path automatically. The AgentX cells below still reproduce the older pinned image.
+
       - **DCP8** (`--decode-context-parallel-size 8`, `--attention-backend ROCM_AITER_MLA`, `--dcp-comm-backend a2a`, `ROCM_AITER_FA` prefill, and the direct DCP ops off) is part of the **AgentX cells** preset; this preset serves without DCP.
       - The **Simple** KV-offload option emits the connector the lane uses (`SimpleCPUOffloadConnector`, `kv_both`, `lazy_offload: false`).
 
@@ -2002,7 +2003,7 @@ guide: |
   export NCCL_IB_HCA="$RDMA_DEVICES"
   export VLLM_ROCM_USE_AITER=1 AITER_BF16_FP8_MOE_BOUND=0
   export AITER_FLYDSL_STAGE2_FP8=1
-  export VLLM_ROCM_AITER_MLA_ASM_PADDING=asm VLLM_ROCM_AITER_MLA_DCP_VERIFY=asm
+  export VLLM_ROCM_AITER_MLA_ASM_PADDING=asm
   export VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4
   export VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB=256
   export SAFETENSORS_FAST_GPU=1
