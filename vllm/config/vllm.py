@@ -1684,6 +1684,12 @@ class VllmConfig:
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 
+        nan_fault_tolerance_enabled = (
+            self.parallel_config.fault_tolerance_config.enable_nan_fault_tolerance
+        )
+        if nan_fault_tolerance_enabled:
+            self.observability_config.enable_detect_nans_in_logits = True
+
         if self.model_config is not None and self.model_config.is_submodel_config:
             # Derived view: the parent config was already validated. The code below
             # would check the view's architecture against the parent's deployment
@@ -1694,6 +1700,16 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+        if nan_fault_tolerance_enabled and (
+            self.is_mm_encoder_only
+            or (
+                self.model_config is not None
+                and self.model_config.runner_type == "pooling"
+            )
+        ):
+            raise ValueError(
+                "NaN fault tolerance requires a model that produces logits."
+            )
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language

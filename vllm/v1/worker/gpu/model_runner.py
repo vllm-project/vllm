@@ -159,6 +159,10 @@ from vllm.v1.worker.gpu.lora_utils import (
     get_lora_capture_cases,
     get_num_active_loras_for_dispatch,
 )
+from vllm.v1.worker.gpu.metrics.logits import (
+    aggregate_num_nans_per_request,
+    get_num_nans,
+)
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
@@ -559,6 +563,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             custom = self.model_state.custom_sampler(self.sampler)
 
+            self.check_raw_logits = (
+                self.observability_config.enable_detect_nans_in_logits
+                and custom is None
+            )
             if custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
                     "A custom rejection sampler cannot read batch-sharded draft logits"
@@ -1776,6 +1784,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
+        # Masking can overwrite a NaN with -inf before the sampler sees it.
+        num_nans = None
+        if self.check_raw_logits and input_batch.num_reqs:
+            num_nans = get_num_nans(logits)
+            if input_batch.num_draft_tokens:
+                num_nans = aggregate_num_nans_per_request(
+                    num_nans, input_batch.cu_num_logits[1:]
+                )
+
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
@@ -1810,6 +1827,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.draft_logits,
             )
 
+        if num_nans is not None:
+            assert sampler_output is not None
+            sampler_output.num_nans = num_nans
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
             # sampler output.
@@ -1820,7 +1840,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
                 global_batch=global_input_batch,
                 local_batch=input_batch,
-                gather_num_nans=self.sampler.compute_nans,
+                gather_num_nans=self.observability_config.enable_detect_nans_in_logits,
                 logprobs_dims=self.sampler.get_logprobs_dims(
                     global_input_batch.idx_mapping_np
                 ),

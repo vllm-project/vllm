@@ -103,6 +103,7 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    enable_nan_fault_tolerance = False
 
     def __init__(
         self,
@@ -458,6 +459,9 @@ class Scheduler(SchedulerInterface):
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+        self.enable_nan_fault_tolerance = (
+            self.parallel_config.fault_tolerance_config.enable_nan_fault_tolerance
+        )
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
@@ -925,6 +929,7 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
+                        delay_cache_blocks=self.enable_nan_fault_tolerance,
                     )
 
                     if new_blocks is not None:
@@ -1543,7 +1548,13 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    # NaN fault tolerance must not expose KV blocks to prefix
+                    # cache lookups until the corresponding forward has been
+                    # validated. Async scheduling may enqueue another batch
+                    # before this batch's output is processed.
+                    delay_cache_blocks=(
+                        load_kv_async or self.enable_nan_fault_tolerance
+                    ),
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None
@@ -2563,6 +2574,7 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        nan_abort_req_ids: set[str] = set()
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2656,30 +2668,32 @@ class Scheduler(SchedulerInterface):
             watermarking = None
             status_before_stop = request.status
 
+            if num_nans_in_logits is not None and req_id in num_nans_in_logits:
+                request.num_nans_in_logits = num_nans_in_logits[req_id]
+                if self.enable_nan_fault_tolerance and request.num_nans_in_logits:
+                    logger.warning("Request %s produced NaN logits", req_id)
+                    nan_abort_req_ids.add(req_id)
+                    continue
+            elif self.enable_nan_fault_tolerance:
+                logger.error("Missing logits NaN count for request %s", req_id)
+                nan_abort_req_ids.add(req_id)
+                continue
+
+            cache_after_output = self.enable_nan_fault_tolerance
             # Check for stop and update request status.
             if new_token_ids:
-                has_output_placeholders = request.num_output_placeholders > 0
+                cache_after_output |= (
+                    request.num_output_placeholders > 0
+                    or self.num_spec_tokens > 0
+                    or (
+                        self.has_mamba_layers
+                        and not self.scheduler_config.async_scheduling
+                        and self.cache_config.enable_prefix_caching
+                    )
+                )
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
-                if (
-                    not output_is_stale
-                    and status_before_stop == RequestStatus.RUNNING
-                    and (
-                        has_output_placeholders
-                        or self.num_spec_tokens > 0
-                        or (
-                            self.has_mamba_layers
-                            and not self.scheduler_config.async_scheduling
-                            and self.cache_config.enable_prefix_caching
-                        )
-                    )
-                ):
-                    # Publish finalized states before retirement or completion.
-                    self.kv_cache_manager.cache_blocks(
-                        request,
-                        request.num_computed_tokens - request.num_in_flight_tokens,
-                    )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
@@ -2695,6 +2709,15 @@ class Scheduler(SchedulerInterface):
                 # a consumed prompt also means every item in it was encoded.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+
+            if (
+                cache_after_output
+                and not output_is_stale
+                and status_before_stop == RequestStatus.RUNNING
+            ):
+                self.kv_cache_manager.cache_blocks(
+                    request, request.num_computed_tokens - request.num_in_flight_tokens
+                )
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
@@ -2777,10 +2800,6 @@ class Scheduler(SchedulerInterface):
                     new_sampling_mask = sampling_masks.slice_request(
                         req_index, len(new_token_ids)
                     )
-
-            if num_nans_in_logits is not None and req_id in num_nans_in_logits:
-                request.num_nans_in_logits = num_nans_in_logits[req_id]
-
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
@@ -2847,6 +2866,7 @@ class Scheduler(SchedulerInterface):
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
+        error_req_ids.update(nan_abort_req_ids)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -2861,6 +2881,7 @@ class Scheduler(SchedulerInterface):
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
                         error=request_errors.get(request.request_id),
+                        num_nans_in_logits=request.num_nans_in_logits,
                     )
                 )
 

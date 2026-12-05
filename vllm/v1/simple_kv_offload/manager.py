@@ -246,6 +246,8 @@ class SimpleCPUOffloadScheduler:
         self._pending_local_hits: dict[str, int] = {}
 
         # Store metadata
+        fault_tolerance = vllm_config.parallel_config.fault_tolerance_config
+        self.enable_nan_fault_tolerance = fault_tolerance.enable_nan_fault_tolerance
         self._lazy_mode = lazy_offload
         if self._lazy_mode:
             self._target_free = self._estimate_lazy_target_blocks(
@@ -884,6 +886,11 @@ class SimpleCPUOffloadScheduler:
         )
         request = state.request
         confirmed_tokens = request.num_computed_tokens - request.num_output_placeholders
+        if self.enable_nan_fault_tolerance:
+            confirmed_tokens = min(
+                confirmed_tokens,
+                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+            )
         # Mimic the GPU KV cache manager's cacheable prefix.
         cacheable_tokens = min(
             self.cpu_coordinator.get_num_cacheable_tokens(confirmed_tokens),

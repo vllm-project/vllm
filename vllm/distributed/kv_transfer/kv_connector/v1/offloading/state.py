@@ -25,7 +25,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -111,6 +111,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    enable_nan_fault_tolerance: bool = False
 
     @property
     def supports_handoff(self) -> bool:
@@ -226,6 +227,9 @@ class SchedulerOffloadConfig(NamedTuple):
 
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
+            enable_nan_fault_tolerance=(
+                vllm_config.parallel_config.fault_tolerance_config.enable_nan_fault_tolerance
+            ),
             kv_group_configs=kv_group_configs,
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
@@ -365,6 +369,15 @@ class RequestOffloadState:
         )
         num_keyed_chunks = len(group_state.offload_keys)
         return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
+
+    @property
+    def num_validated_tokens(self) -> int:
+        if self.req.status in (
+            RequestStatus.FINISHED_ABORTED,
+            RequestStatus.FINISHED_ERROR,
+        ):
+            return 0
+        return max(0, self.req.num_computed_tokens - self.req.num_in_flight_tokens)
 
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
