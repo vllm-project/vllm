@@ -153,6 +153,7 @@ steps:
       - tests/models/test_deepseek_v41_amd_replay_forward.py
       - tests/models/test_deepseek_v4_dspark_rocm.py
       - tests/models/test_deepseek_dspark_packed_mapping.py
+      - tests/models/test_dspark_mla.py
       - tests/models/test_deepseek_v4_rocm_wo_a.py
       - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
       - tests/models/test_dsv41_mono_decode.py
@@ -213,6 +214,7 @@ steps:
         tests/models/test_deepseek_v41_amd_replay_forward.py
         tests/models/test_deepseek_v4_dspark_rocm.py
         tests/models/test_deepseek_dspark_packed_mapping.py
+        tests/models/test_dspark_mla.py
         tests/models/test_deepseek_v4_rocm_wo_a.py
         tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
         tests/models/test_dsv41_mono_decode.py
@@ -299,6 +301,40 @@ steps:
       tests/models/inkling2/test_moe.py
       tests/models/inkling2/test_model.py
       -k 'humming or sm12x or loop_norm or conv_mix'
+
+- label: ":amd: (MI355) Inkling 2"
+  key: inkling2-unit-tests-mi355
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi355_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
+
+- label: ":amd: (MI300) Inkling 2"
+  key: inkling2-unit-tests-mi300
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi300_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
 
 # Disabled until the gguf installation is locked.
 # - label: ":nvidia: (B200) Flint"
@@ -669,6 +705,7 @@ steps:
   - tests/models/test_alice_ai_config.py
   - tests/models/test_indexer_logits_dtype_config.py
   - tests/models/test_qwen3_5_slot.py
+  - tests/models/test_gemma4_slot.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_beam_numerics.py
   - tests/models/transformers/fusers/
@@ -707,6 +744,7 @@ steps:
       tests/models/test_alice_ai_config.py
       tests/models/test_indexer_logits_dtype_config.py
       tests/models/test_qwen3_5_slot.py
+      tests/models/test_gemma4_slot.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe_parallel_block.py
