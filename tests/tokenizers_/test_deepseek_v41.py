@@ -936,7 +936,7 @@ def test_prefix_token_cache_ids_equal_whole_encode(prefix_cache, normalized, thi
         assert cached == whole
         prompts.append(tokenizer.apply_chat_template(messages, tokenize=False))
     assert cache.enabled
-    assert len(cache._entries) == len(prompts)  # every turn went through it
+    assert cache._next_id == len(prompts)  # every turn went through it
     # From the second turn on, at most the new turn plus the generation prompt
     # (which the next turn replaces) are encoded.
     for n, prev, text in zip(encoded[1:], prompts, prompts[1:]):
@@ -953,7 +953,7 @@ def test_prefix_token_cache_truncation(prefix_cache, side):
         assert tokenizer.apply_chat_template(
             messages, prefix_token_cache=cache, **kwargs
         ) == tokenizer.apply_chat_template(messages, **kwargs)
-    assert len(cache._entries) == 3
+    assert cache._next_id == 3
 
 
 def test_prefix_token_cache_skips_escaped_prompts(prefix_cache):
@@ -990,4 +990,4 @@ def test_renderer_uses_prefix_token_cache(prefix_cache, tmp_path, normalized):
         _, prompt = renderer.render_messages(messages, ChatParams())
         ids = cast(dict[str, Any], prompt)["prompt_token_ids"]
         assert ids == tokenizer.apply_chat_template(messages)
-    assert len(cache._entries) == 4
+    assert cache._next_id == 4

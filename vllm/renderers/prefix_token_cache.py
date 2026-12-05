@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
 MAX_TOKENS = 32 << 20  # cached ids, 4 bytes each (128 MiB)
 VERIFY_FIRST = 8
+SUPERSEDE_FRACTION = 0.9  # see `encode`: a hit entry reused this much is dropped
 
 
 def _is_identity(normalizer: dict | None) -> bool:
@@ -132,11 +133,13 @@ class PrefixTokenCache:
             digests.append(h.copy().digest())
             prev = c
         best, head = -1, None
+        hit_id: int | None = None  # the entry this prompt extends
+        hit_n = 0
         with self._lock:
             for i in range(len(digests) - 1, -1, -1):
                 hit = self._by_digest.get(digests[i])
                 if hit is not None:
-                    best = i
+                    best, (hit_id, hit_n) = i, hit
                     self._entries.move_to_end(hit[0])
                     head = self._entries[hit[0]][0][: hit[1]]
                     break
@@ -181,6 +184,20 @@ class PrefixTokenCache:
             self._tokens += len(ids)
             for i, n in counts.items():
                 self._by_digest[digests[i]] = (eid, n)
+            # The entry this prompt extended (usually the conversation's previous
+            # turn) is superseded when this prompt reuses nearly all of it: the
+            # previous turn differs only in its tail (the generation prompt). Drop
+            # it, so a conversation holds one entry instead of two until LRU
+            # eviction; a later prompt sharing that tail re-encodes at most it.
+            old_entry = self._entries.get(hit_id) if hit_id is not None else None
+            if old_entry is not None and hit_n >= SUPERSEDE_FRACTION * len(
+                old_entry[0]
+            ):
+                for d in old_entry[1]:
+                    if self._by_digest.get(d, (None,))[0] == hit_id:
+                        del self._by_digest[d]
+                del self._entries[hit_id]
+                self._tokens -= len(old_entry[0])
             while self._tokens > MAX_TOKENS and len(self._entries) > 1:
                 old_id, (old_ids, old_digests) = self._entries.popitem(last=False)
                 self._tokens -= len(old_ids)

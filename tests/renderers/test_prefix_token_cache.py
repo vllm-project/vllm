@@ -73,6 +73,23 @@ def test_eviction_keeps_ids_exact(monkeypatch):
     assert cache._tokens <= 2000 or len(cache._entries) == 1
 
 
+def test_superseded_turn_is_dropped():
+    tok = _tokenizer()
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    a, b = _turns(5), [t.replace("user the", "user an") for t in _turns(5)]
+    for x, y in zip(a, b):  # two interleaved conversations
+        assert cache.encode(x) == tok.encode(x, add_special_tokens=False)
+        assert cache.encode(y) == tok.encode(y, add_special_tokens=False)
+    # one entry per conversation, and the bookkeeping matches what is kept
+    assert len(cache._entries) == 2
+    assert cache._tokens == sum(len(ids) for ids, _ in cache._entries.values())
+    assert {e for e, _ in cache._by_digest.values()} == set(cache._entries)
+    # a prompt sharing a dropped turn's tail is still encoded exactly
+    for text in a[:3] + b[:3]:
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+
+
 def _normalized_tokenizer(normalizer=None, specials=SPECIALS) -> TokenizersBackend:
     """Added tokens marked normalized, as DeepSeek-V4.1's chat tokens are."""
     vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
