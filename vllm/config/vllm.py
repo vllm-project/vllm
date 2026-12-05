@@ -2244,6 +2244,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        # Model and platform hooks can disable chunked prefill or change its budget.
+        if self.model_config is not None:
+            self.resolve_unchunked_prefill()
+
         # After the platform hook, which has the last word on async scheduling.
         if (
             self.diffusion_config is not None
@@ -3769,6 +3773,47 @@ class VllmConfig:
                     "The CPU model runner without Triton does not yet support: "
                     f"{', '.join(unsupported)}"
                 )
+
+    def resolve_unchunked_prefill(self, *, no_kv_cache: bool = False) -> None:
+        """Validate the step budget, or fit the context after KV cache discovery."""
+        scheduler = self.scheduler_config
+        if no_kv_cache:
+            if scheduler.enable_chunked_prefill:
+                logger.warning("Disabling chunked prefill for model without KV cache")
+                scheduler.enable_chunked_prefill = False
+            if self.cache_config.enable_prefix_caching:
+                logger.warning(
+                    "Disabling prefix caching for model without KV cache: "
+                    "there are no blocks to share (see vllm-project/vllm#55049)."
+                )
+                self.cache_config.enable_prefix_caching = False
+
+        limit = scheduler.max_unchunked_prompt_len(
+            self.speculative_config, self.is_mm_encoder_only
+        )
+        if limit is None:
+            return
+        # Generation admits at most max_model_len - 1 input tokens.
+        model = self.model_config
+        output_slots = 1 if model.runner_type == "generate" else 0
+        if limit >= model.max_model_len - output_slots:
+            return
+        if not no_kv_cache or limit <= 0:
+            raise ValueError(
+                f"Chunked prefill is disabled, but one step fits only {limit} "
+                "prompt tokens with the configured budget and draft slots. "
+                "Increase max_num_batched_tokens (and max_num_scheduled_tokens, "
+                f"if set), or decrease max_model_len ({model.max_model_len})."
+            )
+        # Workers are already sized, so fit the context to the step budget.
+        logger.warning(
+            "Lowering max_model_len from %d to %d for a model without KV "
+            "cache. Increase --max-num-batched-tokens (and "
+            "--max-num-scheduled-tokens, if set) to accept longer prompts.",
+            model.max_model_len,
+            limit + output_slots,
+        )
+        model.max_model_len = limit + output_slots
 
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
