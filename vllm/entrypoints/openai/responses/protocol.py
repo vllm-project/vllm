@@ -76,6 +76,7 @@ from vllm.entrypoints.generate.base.protocol import (
     TopLogprobsParam,
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
+    validate_kv_transfer_params,
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
@@ -1277,6 +1278,13 @@ class ResponsesRequest(OpenAIBaseModel):
         if added:
             request._tool_search_tools = added
         return request
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_kv_transfer_params_fields(cls, data):
+        if isinstance(data, dict) and data.get("kv_transfer_params") is not None:
+            validate_kv_transfer_params(data["kv_transfer_params"])
+        return data
 
     @model_validator(mode="before")
     @classmethod
