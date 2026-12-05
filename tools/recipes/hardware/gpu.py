@@ -37,3 +37,7 @@ class GPULayoutPolicy:
     device_label: str = "GPU"
     title: str = "GPU"
     memory_label: str = "GPU"
+    devices: tuple[GPUDeviceInfo, ...] = ()
+    reserve_fraction: float = 0.05
+    weight_multiplier: float = 1.0
+    runtime_reserve_bytes: int = 0
