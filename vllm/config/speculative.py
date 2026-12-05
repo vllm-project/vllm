@@ -121,6 +121,48 @@ SpeculativeMethod = Literal[
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
+RemoteDraftTransport = Literal["auto", "inline"]
+RemoteDraftFailurePolicy = Literal["error", "target_only"]
+
+
+@config
+class RemoteDraftConfig:
+    """Placement configuration for running a target-conditioned speculator
+    in a standalone process on a dedicated same-host GPU.
+
+    This is orthogonal to the speculative method: `method` selects the
+    algorithm and `remote_draft` selects where it runs. Exactly one endpoint
+    is supported; routing across multiple draft servers is out of scope.
+    """
+
+    endpoint: str = ""
+    """Control-plane endpoint of the standalone speculator server:
+    "unix:///path" or "tcp://host:port". The server is unauthenticated, so
+    prefer a UNIX socket or a loopback address."""
+    transport: RemoteDraftTransport = "auto"
+    """Data-plane transport for target features and draft results. The initial
+    runtime supports the copy-based "inline" transport; "auto" currently
+    selects it. Zero-copy transports will be exposed when implemented."""
+    failure_policy: RemoteDraftFailurePolicy = "target_only"
+    """What to do when the remote speculator fails or times out.
+    "target_only" (production default) keeps decoding without speculation
+    for the affected requests; "error" surfaces the failure as an engine
+    error (development / CI)."""
+    request_timeout_ms: int = Field(default=100, gt=0)
+    """Deadline for collecting a proposal before the affected rows fall
+    back to target-only decoding with valid_length=0."""
+    startup_timeout_ms: int = Field(default=30_000, gt=0)
+    """Deadline for the initial connection and HELLO handshake."""
+
+    @model_validator(mode="after")
+    def _validate_endpoint(self) -> Self:
+        from vllm.v1.spec_decode.remote.transport import parse_endpoint
+
+        if not self.endpoint.strip():
+            raise ValueError("remote_draft.endpoint must not be empty")
+        parse_endpoint(self.endpoint)
+        return self
+
 
 _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
@@ -554,6 +596,14 @@ class SpeculativeConfig:
     parallel_drafting: bool | None = None
     """Deprecated and has no effect. DFlash and DSpark always draft in
     parallel, and no other method supports it."""
+
+    # Placement
+    remote_draft: RemoteDraftConfig | None = None
+    """Run the speculator in a standalone process on a dedicated same-host
+    GPU instead of co-located with the target model. Only supported for
+    target-conditioned speculators that keep their own draft KV cache
+    (EAGLE/EAGLE3/P-EAGLE and standard native MTP). `None` keeps the
+    existing co-located behavior."""
 
     # required configuration params passed from engine
     target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
@@ -1519,6 +1569,8 @@ class SpeculativeConfig:
             or issubclass(config_cls, DraftModelSpeculatorConfig)
         ):
             self.model = config_cls.default_model(self)
+        if self.remote_draft is not None and self.draft_tensor_parallel_size is None:
+            self.draft_tensor_parallel_size = 1
         config_cls.configure(self)
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
@@ -1563,7 +1615,36 @@ class SpeculativeConfig:
                 "materializes. Disable one of them."
             )
 
+        if self.remote_draft is not None:
+            self._validate_remote_draft(config_cls)
+
         return self
+
+    def _validate_remote_draft(self, config_cls: type[SpeculatorConfig]) -> None:
+        from vllm.v1.spec_decode.remote.capabilities import (
+            remote_draft_config_incompatibilities,
+        )
+        from vllm.v1.worker.gpu.spec_decode.gemma4.config import (
+            Gemma4MTPSpeculatorConfig,
+        )
+
+        if self.method == "mtp" and self.draft_model_config is None:
+            # The MTP variant (and thus KV sharing) cannot be determined
+            # without the draft model config; fail closed.
+            uses_target_kv = None
+        else:
+            uses_target_kv = issubclass(config_cls, Gemma4MTPSpeculatorConfig)
+        reasons = remote_draft_config_incompatibilities(
+            method=self.method,
+            draft_tensor_parallel_size=self.draft_tensor_parallel_size,
+            draft_sample_method=self.draft_sample_method,
+            uses_target_kv=uses_target_kv,
+        )
+        if reasons:
+            raise ValueError(
+                "speculative_config.remote_draft is not supported with this "
+                "configuration: " + "; ".join(reasons)
+            )
 
     @property
     def speculator_config(self) -> SpeculatorConfig:
@@ -2087,6 +2168,9 @@ class SpeculativeConfig:
         than adding rows to the target batch.
         """
         return self.speculator_config.max_num_new_slots_for_drafting
+
+    def use_remote_draft(self) -> bool:
+        return self.remote_draft is not None
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"
