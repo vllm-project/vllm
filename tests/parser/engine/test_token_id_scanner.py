@@ -578,6 +578,73 @@ class TestEndToEndReasoningHoldback:
 
         assert "`hostname`." in reasoning_text
 
+    def test_partial_buffer_release_through_plain_text_shortcut(self):
+        """Engine plain-text fast path keeps held-back scanner text in sync."""
+        prefix_tok_id = 207
+        literal_tok_id = 208
+        x_tok_id = 210
+        answer_tok_id = 211
+        config = gemma4_config()
+
+        def make_tok():
+            tok = MagicMock()
+            tok.all_special_tokens = []
+            tok.get_vocab.return_value = {
+                CHANNEL_START: CHANNEL_START_ID,
+                CHANNEL_END: CHANNEL_END_ID,
+            }
+            tok.decode.side_effect = lambda ids: {
+                CHANNEL_START_ID: CHANNEL_START,
+                CHANNEL_END_ID: CHANNEL_END,
+                prefix_tok_id: "Prefix",
+                literal_tok_id: CHANNEL_END,
+                x_tok_id: "X",
+                answer_tok_id: "Answer",
+            }.get(ids[0], f"tok{ids[0]}")
+            return tok
+
+        def run_batches(batches):
+            engine = StreamingParserEngine(config, make_tok())
+            events = []
+            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
+            events.extend(engine.feed("thought\n", [10]))
+            for text, tids in batches:
+                events.extend(engine.feed(text, tids))
+            events.extend(engine.finish())
+            reasoning = "".join(
+                e.value for e in events if e.type == EventType.REASONING_CHUNK
+            )
+            content = "".join(
+                e.value for e in events if e.type == EventType.TEXT_CHUNK
+            )
+            return reasoning, content
+
+        single_batch = run_batches(
+            [
+                (
+                    "Prefix<channel|>X<channel|>Answer",
+                    [
+                        prefix_tok_id,
+                        literal_tok_id,
+                        x_tok_id,
+                        CHANNEL_END_ID,
+                        answer_tok_id,
+                    ],
+                )
+            ]
+        )
+        # Plain "Prefix" hits StreamingParserEngine.feed()'s fast path while
+        # "<channel|>X" remains held back by the detokenizer stop buffer.
+        partial_release = run_batches(
+            [
+                ("Prefix", [prefix_tok_id, literal_tok_id, x_tok_id]),
+                ("<channel|>X", [CHANNEL_END_ID]),
+                ("<channel|>Answer", [answer_tok_id]),
+            ]
+        )
+        assert single_batch == ("thought\nPrefix<channel|>X", "Answer")
+        assert partial_release == single_batch
+
 
 _CHANNEL_START_TAG = "<|channel>"
 _CHANNEL_END_TAG = "<channel|>"

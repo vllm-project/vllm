@@ -245,6 +245,7 @@ class StreamingParserEngine:
                     has_special = True
                     break
             if not has_special:
+                self._scanner.record_plain_text(delta_text, delta_token_ids)
                 events = self._emit_for_state(
                     delta_text, token_count=len(delta_token_ids)
                 )

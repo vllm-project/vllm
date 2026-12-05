@@ -77,6 +77,28 @@ class TokenIDScanner:
             return ()
         return tuple(self._decode_token(tid) for tid in token_ids)
 
+    def _update_held_back_text(
+        self, delta_text: str, token_texts: tuple[str, ...]
+    ) -> None:
+        expected = self._held_back_text + "".join(token_texts)
+        if expected.startswith(delta_text):
+            self._held_back_text = expected[len(delta_text) :]
+        else:
+            self._held_back_text = ""
+
+    def record_plain_text(
+        self,
+        delta_text: str,
+        delta_token_ids: Sequence[int],
+    ) -> None:
+        """Keep held-back text bookkeeping in sync when the engine fast-path
+        bypasses scan() for plain non-special deltas."""
+        if not self.token_id_to_terminal or (
+            not self._held_back_text and not delta_token_ids
+        ):
+            return
+        self._update_held_back_text(delta_text, self._decode_tokens(delta_token_ids))
+
     _EMPTY: tuple[LexerInput, ...] = ()
 
     def scan(
@@ -115,11 +137,7 @@ class TokenIDScanner:
         if not has_special:
             if effective_text:
                 token_texts = self._decode_tokens(delta_token_ids)
-                expected = self._held_back_text + "".join(token_texts)
-                if expected.startswith(effective_text):
-                    self._held_back_text = expected[len(effective_text) :]
-                else:
-                    self._held_back_text = ""
+                self._update_held_back_text(effective_text, token_texts)
                 if not prefix_items:
                     return [TextChunk(effective_text, token_texts, len(token_texts))]
                 prefix_items.append(
@@ -206,6 +224,7 @@ class TokenIDScanner:
         return prefix_items + results
 
     def flush_pending(self) -> list[LexerInput]:
+        self._held_back_text = ""
         if not self._deferred_terminals and not self._deferred_post_text:
             return []
         results: list[LexerInput] = []
