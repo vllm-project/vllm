@@ -72,6 +72,12 @@ sudo apt-get install -y --no-install-recommends ccache git curl wget ca-certific
 sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 10 --slave /usr/bin/g++ g++ /usr/bin/g++-12
 ```
 
+On openSUSE, the default compiler already satisfies this requirement:
+
+```bash
+sudo zypper install -y --no-recommends ccache git curl wget ca-certificates gcc gcc-c++ libtcmalloc_minimal4 libnuma-devel ffmpeg libSM6 libXext6 Mesa-libGL1 jq lsof
+```
+
 Second, clone the vLLM project:
 
 ```bash

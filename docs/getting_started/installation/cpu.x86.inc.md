@@ -71,6 +71,12 @@ sudo apt-get install -y gcc-12 g++-12 libnuma-dev
 sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 10 --slave /usr/bin/g++ g++ /usr/bin/g++-12
 ```
 
+On openSUSE, the default compiler already satisfies this requirement:
+
+```bash
+sudo zypper install -y gcc gcc-c++ libnuma-devel
+```
+
 --8<-- "docs/getting_started/installation/python_env_setup.inc.md"
 
 Clone the vLLM project:
