@@ -190,20 +190,37 @@ message StoppingCriteria {
   optional int64 thinking_token_budget = 7;
 }
 
+// Output content mode. UNSPECIFIED preserves the legacy output_text flag.
+enum OutputMode {
+  OUTPUT_MODE_UNSPECIFIED = 0;
+  OUTPUT_MODE_TEXT = 1;
+  OUTPUT_MODE_TOKENS = 2;
+  OUTPUT_MODE_DERENDER = 3;
+}
+
 message ResponseOptions {
   // Prompt options
   bool prompt_token_ids = 1;
   bool prompt_logprobs = 2;
   optional CandidateTokens prompt_candidates = 3;
 
-  // Output options; output_text defaults to true. When false, the server does
-  // not detokenize, and stop_strings must be empty.
+  // Legacy output text flag, used when output_mode is UNSPECIFIED (default
+  // true). When false in that mode, the server does not detokenize and
+  // stop_strings must be empty. Explicit output_mode selects the behavior;
+  // an explicitly conflicting output_text value is rejected.
   optional bool output_text = 4;
   bool output_token_ids = 5;
   bool output_logprobs = 6;
   optional CandidateTokens output_candidates = 7;
   // Defaults to the model's generation config, else true, when omitted.
   optional bool skip_special_tokens = 8;
+  // Selects the output behavior; UNSPECIFIED uses output_text (default true).
+  // Explicit TEXT/TOKENS with a conflicting output_text return INVALID_ARGUMENT.
+  // TEXT requires a tokenizer; otherwise returns INVALID_ARGUMENT.
+  // TOKENS omits text, detokenizing internally only to match stop strings
+  // (which require a tokenizer); output_token_ids still controls returned IDs.
+  // DERENDER returns UNIMPLEMENTED; unknown enum values return INVALID_ARGUMENT.
+  OutputMode output_mode = 9;
 }
 
 message KVCacheParameters {

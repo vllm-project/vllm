@@ -97,6 +97,34 @@ pub fn to_text_request(
     let response = req.response.as_ref();
     let kv = req.kv.as_ref();
 
+    if let Some(options) = response {
+        // Validate the raw value: prost getters map unknown enums to Unspecified.
+        let mode = pb::OutputMode::try_from(options.output_mode).map_err(|_| {
+            Status::invalid_argument(format!(
+                "unknown output_mode value: {}",
+                options.output_mode
+            ))
+        })?;
+        match (mode, options.output_text) {
+            (pb::OutputMode::Derender, _) => {
+                return Err(Status::unimplemented(
+                    "output_mode derender is not implemented yet",
+                ));
+            }
+            (pb::OutputMode::Text, Some(false)) => {
+                return Err(Status::invalid_argument(
+                    "output_mode text conflicts with output_text=false",
+                ));
+            }
+            (pb::OutputMode::Tokens, Some(true)) => {
+                return Err(Status::invalid_argument(
+                    "output_mode tokens conflicts with output_text=true",
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
     sampling_params.watermarking = req.watermarking;
@@ -127,12 +155,19 @@ pub fn to_text_request(
         }
     }
 
+    let stop_strings = stopping.map(|s| &s.stop_strings).filter(|ss| !ss.is_empty()).cloned();
+    // Like HTTP tokens mode, decode internally for stop strings without emitting text.
+    // Preserve the legacy output_text=false behavior when the mode is unspecified.
+    let detokenize = ResponseOpts::from_proto(response).output_text
+        || (response.is_some_and(|options| options.output_mode() == pb::OutputMode::Tokens)
+            && stop_strings.is_some());
+
     let decode_options = TextDecodeOptions {
         skip_special_tokens: response.and_then(|options| options.skip_special_tokens),
         include_stop_str_in_output: stopping.is_some_and(|s| s.include_stop_strings),
-        stop_strings: stopping.map(|s| &s.stop_strings).filter(|ss| !ss.is_empty()).cloned(),
+        stop_strings,
         min_tokens: stopping.map_or(0, |s| s.min_new_tokens),
-        detokenize: response.and_then(|options| options.output_text).unwrap_or(true),
+        detokenize,
     };
 
     Ok(TextRequest {
@@ -658,7 +693,11 @@ impl ResponseOpts {
             Some(r) => Self {
                 prompt_token_ids: r.prompt_token_ids,
                 prompt_logprobs: r.prompt_logprobs,
-                output_text: r.output_text.unwrap_or(true),
+                output_text: match r.output_mode() {
+                    pb::OutputMode::Tokens => false,
+                    pb::OutputMode::Text => true,
+                    _ => r.output_text.unwrap_or(true),
+                },
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,
             },
@@ -711,6 +750,47 @@ mod tests {
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
             assert!(status.message().contains("stream_interval"));
         }
+    }
+
+    #[test]
+    fn grpc_output_mode_selects_response_and_decode_options() {
+        // Without stop strings, TOKENS does not need detokenization.
+        let request = pb::GenerateRequest {
+            response: Some(pb::ResponseOptions {
+                output_mode: pb::OutputMode::Tokens as i32,
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let text = to_text_request(request.clone(), false, &served()).expect("convert ok");
+        assert!(!text.decode_options.detokenize);
+        let opts = ResponseOpts::from_proto(request.response.as_ref());
+        assert!(!opts.output_text);
+
+        // A matching explicit legacy flag is allowed.
+        let request = pb::GenerateRequest {
+            response: Some(pb::ResponseOptions {
+                output_mode: pb::OutputMode::Text as i32,
+                output_text: Some(true),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let text = to_text_request(request.clone(), false, &served()).expect("convert ok");
+        assert!(text.decode_options.detokenize);
+        let opts = ResponseOpts::from_proto(request.response.as_ref());
+        assert!(opts.output_text);
+
+        // Unset output_mode preserves the legacy output_text default.
+        let request = pb::GenerateRequest {
+            response: Some(pb::ResponseOptions {
+                output_text: Some(false),
+                ..Default::default()
+            }),
+            ..base_request()
+        };
+        let text = to_text_request(request, false, &served()).expect("convert ok");
+        assert!(!text.decode_options.detokenize);
     }
 
     #[test]
