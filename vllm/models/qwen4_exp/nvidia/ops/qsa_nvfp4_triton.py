@@ -4,6 +4,8 @@
 release wheels have none. Reads the cache rows `qsa_nvfp4._store_qat_row`
 writes: packed E2M1, then one E4M3 scale per 16 values."""
 
+import functools
+
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
@@ -52,13 +54,18 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
     E4M3 is exact in FP16."""
     pairs = tl.arange(0, HEAD_DIM // 2)
     packed = tl.load(rows[:, None] + pairs[None, :], mask=valid[:, None], other=0)
-    # Dims 2j and 2j + 1 share the scale of their 16-dim block.
+    # One 16-byte load of the row's scales, broadcast to the 8 pairs each covers.
     scales = tl.load(
-        rows[:, None] + HEAD_DIM // 2 + pairs[None, :] // 8,
+        rows[:, None] + HEAD_DIM // 2 + tl.arange(0, HEAD_DIM // 16)[None, :],
         mask=valid[:, None],
         other=0,
     ).to(tl.float8e4nv, bitcast=True)
-    scales = scales.to(tl.float16)
+    scales = tl.reshape(
+        tl.broadcast_to(
+            scales.to(tl.float16)[:, :, None], (rows.shape[0], HEAD_DIM // 16, 8)
+        ),
+        (rows.shape[0], HEAD_DIM // 2),
+    )
     even, odd = _e2m1_to_fp16(packed)
     return even * scales, odd * scales
 
@@ -249,20 +256,27 @@ def _qsa_nvfp4_splitk_kernel(
             tl.extra.cuda.gdc_launch_dependents()
 
 
-# 136 registers per thread at 4 warps: 3 CTAs per SM on SM12x.
-_BLOCK_N = 16
 _NUM_WARPS = 4
-_CTAS_PER_SM = 3
+_CTAS_PER_SM = 3  # at either BLOCK_N
+
+
+@functools.cache
+def _device_config(device_index: int) -> tuple[int, int]:
+    """(BLOCK_N, SM count). GB10 (SM121, LPDDR5X) is faster with 16-token
+    tiles, the GDDR7 SM120 parts with 32."""
+    block_n = 16 if current_platform.is_device_capability(121, device_index) else 32
+    return block_n, current_platform.num_compute_units(device_index)
 
 
 def _launch_config(
-    num_rows: int, num_kv_heads: int, selection_width: int, num_sms: int
-) -> tuple[int, int]:
-    """(num_tiles, num_splits): split the selection until the grid fills one
-    wave; powers of two bound the JIT variants."""
-    num_tiles = cdiv(selection_width, _BLOCK_N)
+    num_rows: int, num_kv_heads: int, selection_width: int, device_index: int
+) -> tuple[int, int, int]:
+    """(BLOCK_N, num_tiles, num_splits): split the selection until the grid
+    fills one wave; powers of two bound the JIT variants."""
+    block_n, num_sms = _device_config(device_index)
+    num_tiles = cdiv(selection_width, block_n)
     target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
-    return num_tiles, min(1 << (target.bit_length() - 1), 64, num_tiles)
+    return block_n, num_tiles, min(1 << (target.bit_length() - 1), 64, num_tiles)
 
 
 def qsa_nvfp4_triton(
@@ -286,11 +300,11 @@ def qsa_nvfp4_triton(
     if not num_rows:
         return
     block_topk = block_ids.shape[1]
-    num_tiles, num_splits = _launch_config(
+    block_n, num_tiles, num_splits = _launch_config(
         num_rows,
         num_kv_heads,
         qsa_selection_width(block_topk, compress_ratio),
-        current_platform.num_compute_units(q.device.index),
+        q.device.index,
     )
     if num_splits == 1:
         partial_output = partial_lse = out
@@ -338,7 +352,7 @@ def qsa_nvfp4_triton(
         NUM_SPLITS=num_splits,
         NUM_TILES=num_tiles,
         BLOCK_M=triton.next_power_of_2(group_size),
-        BLOCK_N=_BLOCK_N,
+        BLOCK_N=block_n,
         num_warps=_NUM_WARPS,
         num_stages=2,
         launch_pdl=use_pdl,
@@ -379,9 +393,8 @@ def warmup_qsa_nvfp4_triton(
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    num_sms = current_platform.num_compute_units(kv_cache.device.index)
     profiles = {
-        _launch_config(num_rows, num_kv_heads, selection_width, num_sms)
+        _launch_config(num_rows, num_kv_heads, selection_width, kv_cache.device.index)
         for num_rows in range(1, 8193)
     }
     # Batch and pool sizes are runtime bounds (do_not_specialize); strides and
@@ -401,7 +414,7 @@ def warmup_qsa_nvfp4_triton(
     gate = TritonWarmupTensor(torch.bfloat16, shape=q_shape)
     row_stride = num_query_heads * head_dim
     warmed = []
-    for num_tiles, num_splits in sorted(profiles):
+    for block_n, num_tiles, num_splits in sorted(profiles):
         if num_splits == 1:
             partial_output = partial_lse = out
         else:
@@ -447,7 +460,7 @@ def warmup_qsa_nvfp4_triton(
             NUM_SPLITS=num_splits,
             NUM_TILES=num_tiles,
             BLOCK_M=triton.next_power_of_2(group_size),
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             num_warps=_NUM_WARPS,
             num_stages=2,
             launch_pdl=use_pdl,

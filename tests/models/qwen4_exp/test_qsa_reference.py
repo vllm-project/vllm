@@ -54,9 +54,9 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
-requires_triton_nvfp4_owner = pytest.mark.skipif(
+requires_triton_nvfp4 = pytest.mark.skipif(
     not current_platform.is_device_capability_family(120),
-    reason="The QSA owner uses the Triton NVFP4 kernel on SM12x only",
+    reason="QSA uses the Triton NVFP4 kernel on SM12x only",
 )
 
 
@@ -695,10 +695,7 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 
 
 @requires_qsa_kernels
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(100),
-    reason="The Triton NVFP4 kernel decodes E2M1 with SM100+ instructions",
-)
+@requires_triton_nvfp4
 @pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
 def test_qsa_nvfp4_triton_correctness(num_rows):
     """The Triton NVFP4 kernel matches dense attention over the dequantized
@@ -864,7 +861,7 @@ def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_
 
 
 @requires_qsa_kernels
-@requires_triton_nvfp4_owner
+@requires_triton_nvfp4
 def test_qsa_nvfp4_triton_owner_correctness(nvfp4_reader_inputs, nvfp4_owner):
     """The owner layer serves NVFP4 KV on SM12x."""
     data = nvfp4_reader_inputs
