@@ -2616,9 +2616,25 @@ class KNvfp4Static(QuantKeyScheme):
         if role is not WEIGHT:
             self.reject(role)
         if shapes.input_size_per_partition % 16 != 0:
-            raise ValueError(
-                "Unsupported model when in features size is not multiple of 16"
+            n = shapes.input_size_per_partition
+            prefix = getattr(layer, "prefix", "<unknown>")
+            msg = (
+                "NVFP4 weights need in_features per rank divisible by 16, but "
+                f"{prefix} has {n}."
             )
+            # Same row-parallel check as validate_fp8_block_shape: only then is
+            # the input dim split, and tensor parallelism the likely cause.
+            tp_size = getattr(layer, "tp_size", 1)
+            if tp_size > 1 and getattr(layer, "input_size", n) != n:
+                msg += (
+                    f" Its input dim is split across {tp_size} tensor-parallel ranks."
+                )
+                if "visual" in prefix or "vision" in prefix:
+                    msg += (
+                        " For a vision encoder, `--mm-encoder-tp-mode data` keeps "
+                        "the encoder unsharded."
+                    )
+            raise ValueError(msg)
         # Packed NVFP4 weight: 2 fp4 items per byte along the input dim.
         self.register_params(
             layer,
