@@ -475,6 +475,37 @@ class MultiprocExecutor(Executor):
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
         )
 
+    @staticmethod
+    def _collect_warmup_responses(
+        response_mqs: Sequence[MessageQueue], deadline: float | None
+    ) -> list[Any]:
+        # A worker that failed during warmup may leave its peers blocked in a
+        # collective. Waiting in rank order could then hide the only error.
+        responses: list[Any] = [None] * len(response_mqs)
+        pending = dict(enumerate(response_mqs))
+        while pending:
+            for rank, mq in list(pending.items()):
+                if not mq.readable():
+                    continue
+                remaining = (
+                    None if deadline is None else max(0, deadline - time.monotonic())
+                )
+                status, result = mq.dequeue(timeout=remaining)
+                if status != WorkerProc.ResponseStatus.SUCCESS:
+                    raise RuntimeError(f"Warmup failed on rank {rank}: {result}")
+                responses[rank] = result
+                del pending[rank]
+            if pending:
+                remaining = (
+                    0.01 if deadline is None else min(0.01, deadline - time.monotonic())
+                )
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "RPC call to compile_or_warm_up_model timed out."
+                    )
+                time.sleep(remaining)
+        return responses
+
     def collective_rpc(  # type: ignore[override]
         self,
         method: str | Callable,
@@ -527,6 +558,12 @@ class MultiprocExecutor(Executor):
             response_mqs = (response_mqs[output_rank],)
 
         def get_response():
+            if (
+                method == "compile_or_warm_up_model"
+                and not non_block
+                and output_rank is None
+            ):
+                return self._collect_warmup_responses(response_mqs, deadline)
             responses = []
             has_failure = False
 

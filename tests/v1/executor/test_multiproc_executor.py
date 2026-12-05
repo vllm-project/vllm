@@ -173,3 +173,44 @@ def test_execute_worker_rpc_feeds_watchdog():
         worker_proc._execute_worker_rpc(("ok", (), {}, None))
 
     assert calls == ["feed", "rpc", "feed"]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_warmup_collects_ready_workers(fail):
+    # Rank 0 cannot finish its collective until rank 1 progresses.
+    # An unconditional dequeue on rank 0 would block startup here.
+    consumed = []
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = MagicMock()
+
+    def dequeue(rank, *, timeout):
+        assert rank == 1 or consumed == [1]
+        consumed.append(rank)
+        if fail and rank == 1:
+            return WorkerProc.ResponseStatus.FAILURE, "warmup failed on rank 1"
+        return WorkerProc.ResponseStatus.SUCCESS, rank
+
+    executor.response_mqs = [
+        SimpleNamespace(
+            readable=lambda: bool(consumed),
+            dequeue=lambda **kw: dequeue(0, **kw),
+        ),
+        SimpleNamespace(readable=lambda: True, dequeue=lambda **kw: dequeue(1, **kw)),
+    ]
+    if fail:
+        with pytest.raises(RuntimeError, match="warmup failed on rank 1"):
+            executor.collective_rpc("compile_or_warm_up_model")
+        assert consumed == [1]
+    else:
+        assert executor.collective_rpc("compile_or_warm_up_model") == [0, 1]
+        assert consumed == [1, 0]
+
+
+def test_warmup_timeout_with_no_ready_worker():
+    mq = MagicMock()
+    mq.readable.return_value = False
+    with pytest.raises(TimeoutError, match="compile_or_warm_up_model timed out"):
+        MultiprocExecutor._collect_warmup_responses([mq], deadline=0)
+    mq.dequeue.assert_not_called()
