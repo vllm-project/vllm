@@ -14,7 +14,13 @@ pytest.importorskip("triton")
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
 
+import vllm.envs as envs
 from vllm.sampling_params import SamplingParams
+from vllm.v1.sample.ops.topk_topp_sampler import (
+    FLASHINFER_RNG_OFFSET_STRIDE,
+    flashinfer_sample,
+    flashinfer_sampler_supported,
+)
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -125,3 +131,86 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch-inv"])
+def test_seeded_request_batch_position_invariance(monkeypatch, batch_invariant):
+    """FlashInfer keys a seeded draw on the row index, so in default mode a
+    seeded request's token depends on its row in the batch. Under
+    VLLM_BATCH_INVARIANT=1 seeded batches take the native (seed, pos) path,
+    where it does not."""
+    if not flashinfer_sampler_supported():
+        pytest.skip("FlashInfer sampler not available on this GPU")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    sampler = _make_sampler()
+    for req_idx, seed in enumerate([11, 12, 13, 14]):
+        sampler.add_request(
+            req_idx, SamplingParams(temperature=1.0, top_k=4, seed=seed)
+        )
+    sampler.apply_staged_writes()
+    # Near-uniform over the top-4 tokens, so a different RNG stream lands on
+    # the same token with probability 1/4 per draw.
+    logits = torch.full((4, VOCAB_SIZE), -1.0e4, device=DEVICE)
+    logits[:, :4] = 0.0
+
+    def tokens_by_row(order: list[int], pos: int) -> list[int]:
+        idx = torch.tensor(order, dtype=torch.int64, device=DEVICE)
+        sampled, _ = sampler.sample(
+            logits[order],
+            idx,
+            idx,
+            idx.cpu().numpy(),
+            torch.full((4,), pos, dtype=torch.int64, device=DEVICE),
+            torch.zeros(4, dtype=torch.int32, device=DEVICE),
+            torch.zeros(4, dtype=torch.int32, device=DEVICE),
+            np.full(4, pos + 1, dtype=np.int64),
+        )
+        return sampled.tolist()
+
+    invariant = all(
+        tokens_by_row([0, 1, 2, 3], pos) == tokens_by_row([3, 2, 1, 0], pos)[::-1]
+        for pos in range(4)
+    )
+    assert invariant is batch_invariant
+
+
+def test_seeded_offset_advances_by_flashinfer_reservation():
+    """FlashInfer draws one uniform per rejection round from
+    Philox(seed, row, offset), so successive positions must advance the
+    offset by FlashInfer's per-call reservation; advancing by 1 let a second
+    round at position p reuse position p+1's first uniform. Position p
+    therefore starts at offset 32 * p."""
+    if not flashinfer_sampler_supported():
+        pytest.skip("FlashInfer sampler not available on this GPU")
+    sampler = _make_sampler()
+    sampler.add_request(0, SamplingParams(temperature=1.0, top_k=64, seed=11))
+    sampler.apply_staged_writes()
+    # All mass flat over the top-64: round 1 is always accepted and the token
+    # is floor(64 * u), so it reveals which uniform a draw consumed.
+    logits = torch.full((1, VOCAB_SIZE), -30.0, device=DEVICE)
+    logits[:, :64] = 0.0
+    idx = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    k = torch.full((1,), 64, dtype=torch.int32, device=DEVICE)
+    seed = torch.tensor([11], dtype=torch.int64, device=DEVICE)
+
+    def token_at_offset(offset: int) -> int:
+        return flashinfer_sample(
+            logits,
+            k,
+            None,
+            seed=seed,
+            offset=torch.full((1,), offset, dtype=torch.int64, device=DEVICE),
+        )[0].item()
+
+    for pos in (1, 2, 5, 9):
+        sampled, _ = sampler.sample(
+            logits,
+            idx,
+            idx,
+            idx.cpu().numpy(),
+            torch.full((1,), pos, dtype=torch.int64, device=DEVICE),
+            torch.zeros(1, dtype=torch.int32, device=DEVICE),
+            torch.zeros(1, dtype=torch.int32, device=DEVICE),
+            np.full(1, pos + 1, dtype=np.int64),
+        )
+        assert sampled[0].item() == token_at_offset(pos * FLASHINFER_RNG_OFFSET_STRIDE)
