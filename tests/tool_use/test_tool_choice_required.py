@@ -612,6 +612,26 @@ class TestMalformedToolSchemaDefs:
         assert isinstance(schema, dict)
         assert schema["$defs"] == {"D": {"type": "string"}}
 
+    def test_defs_are_hoisted_without_mutating_the_request_tools(self):
+        """The tool parser later resolves `$ref` against the request's tools,
+        so hoisting must read `$defs`, never pop it."""
+        params = {
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs/D"}},
+            "$defs": {"D": {"type": "string"}},
+        }
+        tools = [self._tool(params)]
+
+        schema = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert isinstance(schema, dict)
+        assert schema["$defs"] == {"D": {"type": "string"}}
+        request_params = tools[0].function.parameters
+        assert request_params is not None
+        assert request_params["$defs"] == {"D": {"type": "string"}}
+        tool_schema = schema["items"]["anyOf"][0]
+        assert "$defs" not in tool_schema["properties"]["parameters"]
+
     def test_absent_defs_still_works(self):
         tools = [
             self._tool({"type": "object", "properties": {"a": {"type": "string"}}})

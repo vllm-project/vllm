@@ -369,24 +369,77 @@ def _extract_tool_info(
         raise TypeError(f"Unsupported tool type: {type(tool)}")
 
 
+def _resolve_local_ref(root: Any, ref: str) -> Any:
+    """Follow a local JSON pointer such as `#/$defs/Name` (RFC 6901)."""
+    node = root
+    for part in ref[2:].split("/"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part.replace("~1", "/").replace("~0", "~"))
+    return node
+
+
+# Keywords whose value is data, not a subschema.
+_SCHEMA_DATA_KEYWORDS = frozenset({"const", "default", "enum", "examples"})
+
+
+def _inline_local_refs(
+    schema: Any, root: dict[str, Any], seen: frozenset[str] = frozenset()
+) -> Any:
+    """Copy *schema* with each local `$ref` replaced by what it points to.
+
+    Keywords next to a `$ref`, such as `description`, win over the target's.
+    A `$ref` that does not resolve, or that is already being resolved (a
+    recursive model), stays as it is.
+    """
+    if isinstance(schema, list):
+        return [_inline_local_refs(item, root, seen) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/") and ref not in seen:
+        target = _resolve_local_ref(root, ref)
+        if isinstance(target, dict):
+            site = {key: value for key, value in schema.items() if key != "$ref"}
+            return _inline_local_refs({**target, **site}, root, seen | {ref})
+    return {
+        key: value
+        if key in _SCHEMA_DATA_KEYWORDS
+        else _inline_local_refs(value, root, seen)
+        for key, value in schema.items()
+    }
+
+
+def _resolved_properties(params: dict[str, Any] | None) -> dict[str, Any]:
+    """A tool's `properties`, with local `$ref`s inlined so that callers see
+    the referenced `type`, `properties` and `items` directly.
+    """
+    properties = (params or {}).get("properties", {})
+    if not isinstance(params, dict) or not isinstance(properties, dict):
+        return properties
+    return {
+        name: _inline_local_refs(schema, params) for name, schema in properties.items()
+    }
+
+
 def find_tool_properties(
     tools: list[Tool] | None,
     tool_name: str,
 ) -> dict[str, Any]:
-    """Find a tool by name and return its properties dict, or {}."""
+    """Find a tool by name and return its ref-resolved properties dict, or {}."""
     if not tools:
         return {}
     for tool in tools:
         if isinstance(tool, (FunctionTool, NamespaceTool, CustomTool, ToolSearchTool)):
             for name, params in iter_response_function_tool_info(tool):
                 if name == tool_name:
-                    return (params or {}).get("properties", {})
+                    return _resolved_properties(params)
             continue
         if not _is_function_tool(tool):
             continue
         name, params = _extract_tool_info(tool)
         if name == tool_name:
-            return (params or {}).get("properties", {})
+            return _resolved_properties(params)
     return {}
 
 
@@ -419,6 +472,9 @@ def _params_or_empty_object(params: dict[str, Any] | None) -> dict[str, Any]:
 def _get_tool_schema_from_name_and_params(
     name: str, params: dict[str, Any] | None
 ) -> dict:
+    if params and "$defs" in params:
+        # `_get_tool_schema_defs` hoists the definitions to the schema root.
+        params = {key: value for key, value in params.items() if key != "$defs"}
     return {
         "properties": {
             "name": {"type": "string", "enum": [name]},
@@ -441,7 +497,9 @@ def _get_tool_schema_defs(
         name, params = _extract_tool_info(tool)
         if params is None:
             continue
-        defs = params.pop("$defs", {})
+        # Read, never pop: the tool parser resolves `$ref` against the
+        # request's tools after this has run.
+        defs = params.get("$defs", {})
         if not isinstance(defs, dict):
             raise VLLMValidationError(
                 f"`$defs` in the parameters of tool '{name}' must be an "

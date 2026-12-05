@@ -6,6 +6,10 @@ import json
 
 import pytest
 
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionToolsParam,
+    FunctionDefinition,
+)
 from vllm.tool_parsers.utils import (
     UnexpectedAstError,
     coerce_to_schema_type,
@@ -13,6 +17,7 @@ from vllm.tool_parsers.utils import (
     escape_ctrl_chars_in_strings,
     escape_nested_quotes_in_strings,
     extract_types_from_schema,
+    find_tool_properties,
     get_parameter_value,
     handle_single_tool,
     make_valid_python,
@@ -236,6 +241,218 @@ class TestCoerceToSchemaType:
 
         def test_unrecognized_type_falls_back_to_json(self):
             assert coerce_to_schema_type("42", "interval") == 42
+
+
+class TestFindToolProperties:
+    """`find_tool_properties` inlines local `$ref`s so that the parsers'
+    type-based coercion sees the referenced schema."""
+
+    @staticmethod
+    def _tool(parameters: dict) -> ChatCompletionToolsParam:
+        return ChatCompletionToolsParam(
+            function=FunctionDefinition(name="f", parameters=parameters)
+        )
+
+    def test_ref_to_defs_is_inlined(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {"count": {"$ref": "#/$defs/Count"}},
+                    "$defs": {"Count": {"type": "integer"}},
+                }
+            )
+        ]
+        assert find_tool_properties(tools, "f") == {"count": {"type": "integer"}}
+
+    def test_ref_site_keywords_win_over_target(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "count": {"$ref": "#/$defs/Count", "description": "site"}
+                    },
+                    "$defs": {"Count": {"type": "integer", "description": "def"}},
+                }
+            )
+        ]
+        assert find_tool_properties(tools, "f")["count"] == {
+            "type": "integer",
+            "description": "site",
+        }
+
+    def test_ref_in_all_of_and_any_of_is_inlined(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "home": {"allOf": [{"$ref": "#/$defs/Address"}]},
+                        "work": {
+                            "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}]
+                        },
+                    },
+                    "$defs": {
+                        "Address": {
+                            "type": "object",
+                            "properties": {"zip": {"type": "integer"}},
+                        }
+                    },
+                }
+            )
+        ]
+        address = {"type": "object", "properties": {"zip": {"type": "integer"}}}
+        properties = find_tool_properties(tools, "f")
+        assert properties["home"] == {"allOf": [address]}
+        assert properties["work"] == {"anyOf": [address, {"type": "null"}]}
+
+    def test_ref_in_items_and_nested_properties_is_inlined(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "ids": {"type": "array", "items": {"$ref": "#/$defs/Id"}},
+                        "box": {
+                            "type": "object",
+                            "properties": {"id": {"$ref": "#/$defs/Id"}},
+                        },
+                    },
+                    "$defs": {"Id": {"type": "integer"}},
+                }
+            )
+        ]
+        properties = find_tool_properties(tools, "f")
+        assert properties["ids"] == {"type": "array", "items": {"type": "integer"}}
+        assert properties["box"]["properties"] == {"id": {"type": "integer"}}
+
+    def test_ref_chain_and_pointer_into_definition(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "alias": {"$ref": "#/$defs/Alias"},
+                        "floor": {"$ref": "#/$defs/Location/properties/floor"},
+                    },
+                    "$defs": {
+                        "Alias": {"$ref": "#/$defs/Count"},
+                        "Count": {"type": "integer"},
+                        "Location": {
+                            "type": "object",
+                            "properties": {"floor": {"type": "integer"}},
+                        },
+                    },
+                }
+            )
+        ]
+        properties = find_tool_properties(tools, "f")
+        assert properties["alias"] == {"type": "integer"}
+        assert properties["floor"] == {"type": "integer"}
+
+    def test_pydantic_v1_definitions_and_escaped_pointer(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "count": {"$ref": "#/definitions/Count"},
+                        "path": {"$ref": "#/definitions/a~1b~0c"},
+                    },
+                    "definitions": {
+                        "Count": {"type": "integer"},
+                        "a/b~c": {"type": "boolean"},
+                    },
+                }
+            )
+        ]
+        properties = find_tool_properties(tools, "f")
+        assert properties["count"] == {"type": "integer"}
+        assert properties["path"] == {"type": "boolean"}
+
+    def test_recursive_ref_is_left_in_place(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {"tree": {"$ref": "#/$defs/Node"}},
+                    "$defs": {
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "integer"},
+                                "children": {
+                                    "type": "array",
+                                    "items": {"$ref": "#/$defs/Node"},
+                                },
+                            },
+                        }
+                    },
+                }
+            )
+        ]
+        tree = find_tool_properties(tools, "f")["tree"]
+        assert tree["type"] == "object"
+        assert tree["properties"]["value"] == {"type": "integer"}
+        assert tree["properties"]["children"]["items"] == {"$ref": "#/$defs/Node"}
+
+    def test_unresolvable_or_remote_ref_is_unchanged(self):
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "a": {"$ref": "#/$defs/Missing"},
+                        "b": {"$ref": "https://example.com/schema.json"},
+                    },
+                    "$defs": {},
+                }
+            )
+        ]
+        assert find_tool_properties(tools, "f") == {
+            "a": {"$ref": "#/$defs/Missing"},
+            "b": {"$ref": "https://example.com/schema.json"},
+        }
+
+    def test_data_keywords_are_not_treated_as_schemas(self):
+        default = {"$ref": "#/$defs/Count"}
+        tools = [
+            self._tool(
+                {
+                    "type": "object",
+                    "properties": {
+                        "raw": {"type": "object", "default": default, "enum": [default]}
+                    },
+                    "$defs": {"Count": {"type": "integer"}},
+                }
+            )
+        ]
+        assert find_tool_properties(tools, "f")["raw"] == {
+            "type": "object",
+            "default": default,
+            "enum": [default],
+        }
+
+    def test_request_tools_are_not_mutated(self):
+        parameters = {
+            "type": "object",
+            "properties": {"count": {"$ref": "#/$defs/Count"}},
+            "$defs": {"Count": {"type": "integer"}},
+        }
+        tools = [self._tool(parameters)]
+        find_tool_properties(tools, "f")
+        request_params = tools[0].function.parameters
+        assert request_params is not None
+        assert request_params["properties"] == {"count": {"$ref": "#/$defs/Count"}}
+
+    def test_schema_without_refs_is_returned_as_is(self):
+        tools = [
+            self._tool({"type": "object", "properties": {"a": {"type": "string"}}})
+        ]
+        assert find_tool_properties(tools, "f") == {"a": {"type": "string"}}
+        assert find_tool_properties(tools, "g") == {}
+        assert find_tool_properties(None, "f") == {}
 
 
 class TestExtractTypesFromSchema:
