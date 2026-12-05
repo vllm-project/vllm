@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
         generation_config: Default::default(),
         override_generation_config: Default::default(),
         served_model_name: vec![],
+        remote_lora_model_prefix: None,
         listener_mode: HttpListenerMode::BindTcp {
             host: "127.0.0.1".to_string(),
             port,
