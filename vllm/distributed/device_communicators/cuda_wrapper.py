@@ -236,15 +236,15 @@ class CudaRTLibrary:
         """Return the raw error code instead of raising."""
         return self.funcs["cudaHostUnregister"](ctypes.c_void_p(ptr))
 
-    def cudaHostAlloc(self, size: int, flags: int = 0) -> int:
-        """Allocate exactly `size` bytes of page-locked host memory."""
+    def cudaHostAlloc(self, size: int, flags: int = 0) -> tuple[int, int]:
+        """Return (pointer, raw error code) instead of raising."""
         ptr = ctypes.c_void_p()
-        self.CUDART_CHECK(self.funcs["cudaHostAlloc"](ctypes.byref(ptr), size, flags))
-        assert ptr.value is not None
-        return ptr.value
+        error = self.funcs["cudaHostAlloc"](ctypes.byref(ptr), size, flags)
+        return ptr.value or 0, error
 
-    def cudaFreeHost(self, ptr: int) -> None:
-        self.CUDART_CHECK(self.funcs["cudaFreeHost"](ctypes.c_void_p(ptr)))
+    def cudaFreeHost(self, ptr: int) -> int:
+        """Return the raw error code instead of raising."""
+        return self.funcs["cudaFreeHost"](ctypes.c_void_p(ptr))
 
     def cudaGetLastError(self) -> int:
         """Return and clear the error pending on this thread."""

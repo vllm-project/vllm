@@ -662,6 +662,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Qwen3VLMoeForConditionalGeneration` <sup>Q</sup> | Qwen3-VL-MOE | T + I<sup>E+</sup> + V<sup>E+</sup> | `Qwen/Qwen3-VL-30B-A3B-Instruct`, etc. | ✅︎ | ✅︎ |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | Qwen3-Omni | T + I<sup>E+</sup> + V<sup>E+</sup> + A<sup>+</sup> | `Qwen/Qwen3-Omni-30B-A3B-Instruct`, `Qwen/Qwen3-Omni-30B-A3B-Thinking` | ✅︎ | ✅︎ |
 | `Qwen3ASRForConditionalGeneration` | Qwen3-ASR | T + A<sup>+</sup> | `Qwen/Qwen3-ASR-1.7B` | ✅︎ | ✅︎ |
+| `Qwen4MoeForConditionalGeneration` | [Qwen4](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) | T + I<sup>+</sup> + V<sup>+</sup> | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8` | | |
 | `RForConditionalGeneration` | R-VL-4B | T + I<sup>E+</sup> | `YannQi/R-4B` | | ✅︎ |
 | `SkyworkR1VChatModel` | Skywork-R1V-38B | T + I | `Skywork/Skywork-R1V-38B` | | ✅︎ |
 | `SmolVLMForConditionalGeneration` | SmolVLM2 | T + I | `SmolVLM2-2.2B-Instruct` | ✅︎ | |
@@ -695,6 +696,10 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
     NVIDIA CUDA only. Published HY4 Flash checkpoints use
     `HYV4FlashForConditionalGeneration`, which vLLM maps to
     `HYV4FlashVLForConditionalGeneration`.
+
+    On compute capability 12 (RTX 50, RTX PRO Blackwell, DGX Spark), attention
+    runs through FlashInfer's SM120 sparse MLA kernels with the `fp8_ds_mla` KV
+    cache. Expert weights may be blockwise FP8, MXFP4 or ModelOpt NVFP4.
 
 On ROCm, Unlimited-OCR-2 DASH defaults to `ROCM_AITER_FA` and uses AITER CK
 varlen attention; the vision encoder also defaults to `ROCM_AITER_FA`.
@@ -829,6 +834,20 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `"ulysses_prefill": "output_only"` only the O copy is kept: the attention input
     is then all-gathered as FP8 rows and projected by each rank's own QKV shard, and
     only the attention output takes the Ulysses all-to-all.
+
+!!! note
+    On ROCm gfx950 (MI355X), `MuseSparkForConditionalGeneration` runs the
+    [online](../features/quantization/online.md) `fp8_per_channel` quantization of
+    the target decoder's fused QKV-gate projection and MoE pooler and unpooler as
+    FP8 W8A8, with the per-token activations quantized by the preceding norm where
+    the selected FP8 kernel takes pre-quantized input. Enable it with
+    `--quantization-config '{"linear": "fp8_per_channel", "ignore": ["*o_proj"]}'`.
+    Other online targets are rejected on these layers. Keep `o_proj` in BF16
+    (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
+    draft (it does not take `--quantization-config`), the router and `lm_head`
+    stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
+    cache. It cannot be combined with LoRA,
+    `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to

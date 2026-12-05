@@ -112,7 +112,13 @@ def _cudart():
 def _alloc(nbytes: int) -> torch.Tensor:
     """Allocate with cudaHostAlloc / hipHostMalloc; free with the last view."""
     cudart = _cudart()
-    ptr = cudart.cudaHostAlloc(nbytes, _HOST_ALLOC_FLAGS)
+    ptr, status = cudart.cudaHostAlloc(nbytes, _HOST_ALLOC_FLAGS)
+    if status != 0:
+        cudart.cudaGetLastError()  # or the next launch check raises this
+        raise RuntimeError(
+            f"cudaHostAlloc/hipHostMalloc failed with status {status} "
+            f"for {nbytes / 1e9:.2f} GB"
+        )
     buffer = (ctypes.c_uint8 * nbytes).from_address(ptr)
     release = weakref.finalize(buffer, cudart.cudaFreeHost, ptr)
     # The OS reclaims everything at exit, after the runtime may be gone.
