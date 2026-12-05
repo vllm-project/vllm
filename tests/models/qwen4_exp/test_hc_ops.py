@@ -321,3 +321,86 @@ def test_hc_padding_shard_is_not_expected_from_checkpoints(dist_init) -> None:
     assert (linear.weight[: hc.hc_lowrank + hc.hc_count] == 2).all()
     assert not linear.weight[hc.hc_lowrank + hc.hc_count :].any()
     assert linear.pop_missing_shards() == []
+
+
+@requires_sm90
+@pytest.mark.parametrize("num_tokens", [1, 8, 9, 48])
+def test_hc_down_and_inject_preserves_lora(
+    dist_init, monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    """LoRA-wrapped down+inject projections must not hit the raw-weight fused path."""
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.layers import (
+        LoRAMapping,
+        MergedColumnParallelLinearVariableSliceWithLoRA,
+    )
+    from vllm.lora.punica_wrapper import get_punica_wrapper
+    from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    torch.manual_seed(0)
+    cfg = HyperConnectionConfig(
+        hidden_size=HIDDEN_SIZE,
+        hc_count=HC,
+        hc_lowrank=LORA_RANK,
+        params_dtype=torch.bfloat16,
+    )
+    hc = GatedResidual(cfg).to("cuda")
+    assert hc._use_hc_down_silu
+
+    base_linear = hc.input_mix_weight_down_block_inject
+    with torch.no_grad():
+        base_linear.weight.zero_()
+
+    rank = 8
+    lora_config = LoRAConfig(
+        max_lora_rank=rank,
+        max_loras=1,
+        lora_dtype=torch.bfloat16,
+    )
+    lora_linear = MergedColumnParallelLinearVariableSliceWithLoRA(base_linear)
+    lora_linear.create_lora_weights(max_loras=1, lora_config=lora_config)
+    punica_wrapper = get_punica_wrapper(
+        max_num_batched_tokens=64,
+        max_batches=64,
+        device="cuda",
+        lora_config=lora_config,
+    )
+    lora_linear.set_mapping(punica_wrapper)
+
+    lora_a = torch.randn(
+        rank, hc.hyper_hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    total_out = sum(base_linear.output_sizes)
+    lora_b = torch.randn(total_out, rank, dtype=torch.bfloat16, device="cuda")
+    lora_linear.set_lora(0, lora_a, lora_b)
+
+    lora_mapping = LoRAMapping(
+        index_mapping=[1] * num_tokens,
+        prompt_mapping=[1],
+        is_prefill=True,
+    )
+    punica_wrapper.update_metadata(
+        lora_mapping,
+        lora_index_to_id=[1],
+        max_loras=1,
+        vocab_size=64,
+    )
+    hc.input_mix_weight_down_block_inject = lora_linear
+
+    xn = torch.randn(
+        num_tokens, hc.hyper_hidden_size, dtype=torch.bfloat16, device="cuda"
+    )
+    actual_lowrank, actual_injection = hc._down_and_inject(xn)
+
+    expected_down = lora_linear(xn)
+    expected_lowrank_raw, expected_injection, _ = expected_down.split(
+        [hc.hc_lowrank, hc.hc_count, hc.pad_size], dim=-1
+    )
+    expected_lowrank = hc_silu(expected_lowrank_raw, hc.hc_count)
+
+    assert expected_lowrank.abs().max() > 0.1
+    assert expected_injection.abs().max() > 0.1
+    torch.testing.assert_close(actual_lowrank, expected_lowrank)
+    torch.testing.assert_close(actual_injection, expected_injection)
