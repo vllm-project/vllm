@@ -568,6 +568,20 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+    enable_realized_tau_fallback: bool = False
+    """Allow the scheduler to temporarily select K=0 when EAGLE-3's realized
+    batch acceptance length falls below the trip threshold."""
+    realized_tau_trip_threshold: float = Field(default=1.30, gt=1, allow_inf_nan=False)
+    """Trip below this smoothed mean acceptance length."""
+    realized_tau_recovery_threshold: float = Field(
+        default=1.35, gt=1, allow_inf_nan=False
+    )
+    """Smoothed mean acceptance length required to restore the base K."""
+    realized_tau_min_sample_steps: int = Field(default=8, gt=0)
+    """Minimum number of batches with real draft verifications for a decision."""
+    realized_tau_probe_interval: int = Field(default=24, gt=0)
+    """Base number of eligible steps to skip before probing. A probe that
+    rejects with excess samples can extend the interval up to twice this."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
@@ -743,6 +757,11 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "enable_realized_tau_fallback",
+            "realized_tau_trip_threshold",
+            "realized_tau_recovery_threshold",
+            "realized_tau_min_sample_steps",
+            "realized_tau_probe_interval",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1534,6 +1553,25 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
+        if self.enable_realized_tau_fallback:
+            # EAGLE-3 is the initial scope because its K=0 path keeps draft
+            # KV synchronized across a later return to drafting.
+            if self.method != "eagle3":
+                raise ValueError(
+                    "enable_realized_tau_fallback currently requires method='eagle3' "
+                    "for its K=0 draft KV synchronization path."
+                )
+            if self.prefill_context_kv_only:
+                raise ValueError(
+                    "enable_realized_tau_fallback requires draft verification and "
+                    "cannot be combined with prefill_context_kv_only."
+                )
+            if self.enable_adaptive_verification:
+                raise ValueError(
+                    "enable_realized_tau_fallback and enable_adaptive_verification "
+                    "are mutually exclusive."
+                )
+
         if self.prefill_context_kv_only:
             if not config_cls.projects_context_kv:
                 raise ValueError(
@@ -1969,6 +2007,26 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+
+        if self.enable_realized_tau_fallback:
+            min_table_k = min(
+                (
+                    k
+                    for _, _, k in self.num_speculative_tokens_per_batch_size or []
+                    if k > 0
+                ),
+                default=self.num_speculative_tokens,
+            )
+            min_k = min(self.num_speculative_tokens, min_table_k)
+            if not (
+                self.realized_tau_trip_threshold
+                < self.realized_tau_recovery_threshold
+                <= 1 + min_k
+            ):
+                raise ValueError(
+                    "Expected 1 < realized_tau_trip_threshold < "
+                    "realized_tau_recovery_threshold <= 1 + smallest positive K."
+                )
 
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates
