@@ -356,6 +356,7 @@ def FusedMoEFactory(
             hash_indices_table=hash_indices_table,
             bias_vl=bias_vl,
             image_sentinel_lo=image_sentinel_lo,
+            gate=gate,
         )
     elif eplb_state is not None and router.eplb_state is None:
         # A caller-built router still needs the layer's EPLB state to map experts.
