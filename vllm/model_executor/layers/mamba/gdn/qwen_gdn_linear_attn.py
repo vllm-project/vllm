@@ -6,6 +6,7 @@ import functools
 import itertools
 import os
 from collections.abc import Callable
+from types import ModuleType
 from typing import Literal
 
 import torch
@@ -85,6 +86,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
 )
 from vllm.third_party.flash_linear_attention.ops import (
+    fused_post_conv_gating,
     fused_post_conv_prep,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
@@ -139,6 +141,112 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 
 logger = init_logger(__name__)
 
+
+@functools.cache
+def _aiter_gdn_fused_prefill_fn() -> ModuleType | None:
+    if not (current_platform.is_rocm() and rocm_aiter_ops.is_enabled()):
+        return None
+    try:
+        from aiter.ops.flydsl import gdn_fused_prefill
+    except ImportError:
+        return None
+    return gdn_fused_prefill
+
+
+# AITER finds its fused prefill slower than the staged kernels unless
+# H * T >= 24 * max_seqlen (or max_seqlen <= 1024); 24 value heads per rank
+# meet that for every batch.
+_FUSED_PREFILL_MIN_V_HEADS = 24
+
+
+def _aiter_gdn_fused_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    pool: torch.Tensor,
+) -> Callable | None:
+    """AITER's single-kernel FlyDSL GDN chunked prefill (gfx950, bf16 q/k/v,
+    fp32 g/beta, a bf16 [*, H, 128, 128] state `pool`, at least 24 value
+    heads) when it serves these operands, else None."""
+    module = _aiter_gdn_fused_prefill_fn()
+    if module is None or v.shape[2] < _FUSED_PREFILL_MIN_V_HEADS:
+        return None
+    if not module.gdn_fused_prefill_supported(q, k, v, g, beta, pool):
+        logger.info_once(
+            "AITER fused GDN prefill does not take q %s %s, g %s, beta %s; "
+            "using the multi-kernel path.",
+            q.dtype,
+            tuple(q.shape),
+            g.dtype,
+            beta.dtype,
+        )
+        return None
+    return module.gdn_fused_prefill_fwd
+
+
+def _unit_stride(t: torch.Tensor | None) -> torch.Tensor | None:
+    """`t` with a unit stride (a one-element column of a 2-D tensor has none,
+    and the FlyDSL convolution specializes on its unit-stride axis)."""
+    if t is None or 1 in t.stride():
+        return t
+    return t.clone(memory_format=torch.contiguous_format)
+
+
+@functools.cache
+def _flydsl_causal_conv1d_prefill() -> Callable | None:
+    """AITER's FlyDSL depthwise causal prefill convolution (the
+    `causal_conv1d_fn` contract) on gfx950, or None."""
+    if not (current_platform.is_rocm() and rocm_aiter_ops.is_enabled()):
+        return None
+    from vllm.platforms.rocm import get_cdna_version
+
+    if get_cdna_version() != 4:
+        return None
+    try:
+        from aiter.ops.flydsl.causal_conv1d_flydsl import (
+            causal_conv1d_prefill_flydsl_fn,
+        )
+    except ImportError:
+        return None
+    return causal_conv1d_prefill_flydsl_fn
+
+
+def _run_gdn_fused_prefill(
+    fused_prefill: Callable,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    pool: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Run AITER's fused prefill over the bf16 `pool` (one slot per sequence)."""
+    slots = _identity_slots(pool.shape[0], pool.device)
+    return fused_prefill(
+        q, k, v, g, beta, ssm_states=pool, cache_indices=slots, cu_seqlens=cu_seqlens
+    )
+
+
+_NUM_IDENTITY_SLOTS = 1024
+
+
+@functools.cache
+def _identity_slot_table(device: torch.device) -> torch.Tensor:
+    return torch.arange(_NUM_IDENTITY_SLOTS, dtype=torch.int32, device=device)
+
+
+def _identity_slots(n: int, device: torch.device) -> torch.Tensor:
+    """`arange(n)` as int32, without a launch per call for small n."""
+    if n > _NUM_IDENTITY_SLOTS:
+        return torch.arange(n, dtype=torch.int32, device=device)
+    return _identity_slot_table(device)[:n]
+
+
+# Compile keys of the FlyDSL prefill kernels already warmed in this process.
+_FLYDSL_PREFILL_WARMED: set[tuple] = set()
 MAX_FUSED_GDN_MTP_TOKENS = 16  # kMaxMtpTokens in csrc/gdn/fused_gdn_decode.h
 # Below this conservative threshold, overlap in_proj_ba with in_proj_qkvz on the aux
 # stream. On GB300, across Qwen3.5/3.8 shapes, quant formats and TP 1-8, the first
@@ -640,7 +748,12 @@ class ChunkGatedDeltaRule(CustomOp):
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
     ):
-        o, final_state = rocm_aiter_ops.gdn_flydsl_prefill(
+        o = None
+        if core_attn_out is not None:
+            # AITER writes its output stage straight into the buffer.
+            assert core_attn_out.is_contiguous()
+            o = core_attn_out.view(-1)[: v.numel()].view(v.shape)
+        return rocm_aiter_ops.gdn_flydsl_prefill(
             q=q,
             k=k,
             v=v,
@@ -651,11 +764,8 @@ class ChunkGatedDeltaRule(CustomOp):
             cu_seqlens=cu_seqlens,
             aiter_prefill_metadata=aiter_prefill_metadata,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            o=o,
         )
-        if core_attn_out is not None:
-            o_flat = o.reshape(-1)
-            core_attn_out.reshape(-1)[: o_flat.numel()].copy_(o_flat)
-        return o, final_state
 
     def forward_hip(
         self,
@@ -910,6 +1020,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
+            elif (
+                current_platform.is_cpu()
+                and not self.num_spec
+                and not self.cache_config.use_replayssm
+            ):
+                # The native kernel saves states on its chunk boundaries.
+                self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 
@@ -917,6 +1034,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             self._checkpoint_alignment is not None
             and self.gdn_prefill_backend != "sycl"
+            and not current_platform.is_cpu()
         ):
             self._max_num_batched_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
@@ -1432,7 +1550,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 output, _ = self.out_proj(core_attn_out.flatten(-2))
                 return output
-            z = torch.empty(
+            z_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                 dtype=projected_states_qkvz.dtype,
                 device=projected_states_qkvz.device,
@@ -1441,12 +1559,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             torch.ops.vllm.qwen_gdn_attention_core(
                 projected_states_qkvz,
                 projected_states_ba,
-                z,
+                z_out,
                 core_attn_out,
                 layer_name=_encode_layer_name(self.prefix),
                 use_aiter=True,
             )
 
+            if self.gqa_interleaved_layout:
+                z = z_out
+            else:
+                # Flat [q, k, v, z] layout: read z in place, so prefill does
+                # not copy it into z_out.
+                qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
+                z = projected_states_qkvz[:, qkv_size:].view(
+                    num_tokens, -1, self.head_v_dim
+                )
             return self._output_projection(core_attn_out, z)
         else:
             return self.forward_cuda(hidden_states)
@@ -1886,6 +2013,86 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state_indices=slots,
             )
 
+    def _warm_flydsl_prefill(
+        self, conv_state: torch.Tensor, conv_weights: torch.Tensor
+    ) -> None:
+        """Compile AITER's FlyDSL prefill convolution and fused GDN prefill on
+        the first eager call with metadata (a warm-up step before graph
+        capture), so the first prefill does not compile them. Profile runs
+        cannot: the convolution's compile key holds the cache's state strides.
+        Variants: one or two channels a thread (under / from 8192 tokens), and
+        a 16 / 32 wide V slice (one / several sequences)."""
+        key = (
+            tuple(conv_state.stride()),
+            tuple(conv_weights.shape),
+            tuple(conv_weights.stride()),
+            conv_state.dtype,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+        )
+        if key in _FLYDSL_PREFILL_WARMED or torch.cuda.is_current_stream_capturing():
+            return
+        _FLYDSL_PREFILL_WARMED.add(key)
+        device = conv_state.device
+        try:
+            flydsl_conv = _flydsl_causal_conv1d_prefill()
+            if flydsl_conv is not None and conv_state.dtype == conv_weights.dtype:
+                dim = conv_weights.shape[0]
+                for tokens in (64, 8192):
+                    x = torch.zeros(tokens, dim, dtype=conv_state.dtype, device=device)
+                    # A padded slot (the default pad id, -1): compiles and
+                    # launches, touches no state.
+                    flydsl_conv(
+                        x.transpose(0, 1),
+                        conv_weights,
+                        self.conv1d.bias,
+                        conv_state,
+                        torch.tensor([0, tokens], dtype=torch.int32, device=device),
+                        [tokens],
+                        cache_indices=torch.full(
+                            (1,), -1, dtype=torch.int32, device=device
+                        ),
+                        has_initial_state=torch.zeros(
+                            1, dtype=torch.bool, device=device
+                        ),
+                        activation=self.activation,
+                    )
+            if self.gdn_prefill_backend != "aiter_flydsl":
+                return
+            hk = self.num_k_heads // self.tp_size
+            hv = self.num_v_heads // self.tp_size
+            for seqs in (1, 2):
+                tokens = FLA_CHUNK_SIZE * seqs
+                q = torch.zeros(
+                    1, tokens, hk, self.head_k_dim, dtype=torch.bfloat16, device=device
+                )
+                v = torch.zeros(
+                    1, tokens, hv, self.head_v_dim, dtype=torch.bfloat16, device=device
+                )
+                g = torch.zeros(1, tokens, hv, dtype=torch.float32, device=device)
+                pool = torch.zeros(
+                    seqs,
+                    hv,
+                    self.head_v_dim,
+                    self.head_k_dim,
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                fused_prefill = _aiter_gdn_fused_prefill(q, q, v, g, g, pool)
+                if fused_prefill is None:
+                    break
+                cu_seqlens = torch.arange(
+                    0, tokens + 1, FLA_CHUNK_SIZE, dtype=torch.int32, device=device
+                )
+                _run_gdn_fused_prefill(fused_prefill, q, q, v, g, g, pool, cu_seqlens)
+        except Exception:
+            logger.warning(
+                "FlyDSL GDN prefill warm-up failed for layer %s; the first "
+                "prefill compiles its kernels.",
+                self.prefix,
+                exc_info=True,
+            )
+
     def _forward_core_rocm(
         self,
         qkvz: torch.Tensor,
@@ -1947,12 +2154,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
 
-        core_attn_out.zero_()
+        if attn_metadata.num_prefills > 0:
+            # The prefill paths write every actual row; only padding needs zeros.
+            core_attn_out[attn_metadata.num_actual_tokens :].zero_()
+        else:
+            # Decode kernels skip null-block padding requests.
+            core_attn_out.zero_()
         num_tokens_all = qkvz.shape[0]
         mixed_qkv, z, b, a = self.prepare_gdn_attention_core_inputs(
             qkvz, ba, num_tokens_all
         )
-        if z_out is not None:
+        # forward_hip reads a flat-layout z straight from qkvz.
+        if z_out is not None and self.gqa_interleaved_layout:
             z_out[:] = z
         self._forward_core(
             mixed_qkv=mixed_qkv,
@@ -2038,6 +2251,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
+        if current_platform.is_rocm():
+            self._warm_flydsl_prefill(conv_state, conv_weights)
 
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -2113,17 +2328,41 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
             #   pointed to by "state_indices_tensor"
-            mixed_qkv_non_spec = causal_conv1d_fn(
-                mixed_qkv_non_spec_T,
-                conv_weights,
-                self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=non_spec_state_indices_tensor,
-                query_start_loc=non_spec_query_start_loc,
-                metadata=attn_metadata,
-            ).transpose(0, 1)
+            flydsl_conv = _flydsl_causal_conv1d_prefill()
+            lens = attn_metadata.non_spec_query_lens_cpu
+            if (
+                flydsl_conv is not None
+                and lens is not None
+                and non_spec_query_start_loc is not None
+                and non_spec_query_start_loc.shape == (len(lens) + 1,)
+                and all(
+                    t is None or (t.shape == (len(lens),) and t.is_contiguous())
+                    for t in (non_spec_state_indices_tensor, has_initial_state)
+                )
+            ):
+                mixed_qkv_non_spec = flydsl_conv(
+                    mixed_qkv_non_spec_T,
+                    conv_weights,
+                    self.conv1d.bias,
+                    conv_state,
+                    _unit_stride(non_spec_query_start_loc),
+                    lens,
+                    cache_indices=_unit_stride(non_spec_state_indices_tensor),
+                    has_initial_state=_unit_stride(has_initial_state),
+                    activation=self.activation,
+                ).transpose(0, 1)
+            else:
+                mixed_qkv_non_spec = causal_conv1d_fn(
+                    mixed_qkv_non_spec_T,
+                    conv_weights,
+                    self.conv1d.bias,
+                    activation=self.activation,
+                    conv_states=conv_state,
+                    has_initial_state=has_initial_state,
+                    cache_indices=non_spec_state_indices_tensor,
+                    query_start_loc=non_spec_query_start_loc,
+                    metadata=attn_metadata,
+                ).transpose(0, 1)
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec = causal_conv1d_update(
@@ -2149,6 +2388,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_decodes > 0
         )
         num_decode_tokens = attn_metadata.num_decode_tokens
+        # AITER's fused prefill when it takes the batch (q/k/v are then raw
+        # conv output views).
+        fused_prefill = None
+        fused_prefill_pool = None
 
         if attn_metadata.num_prefills > 0:
             if prefill_post_conv is None:
@@ -2171,19 +2414,61 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     a_prefill = a_non_spec
                     b_prefill = b_non_spec
 
-                prefill_post_conv = fused_post_conv_prep(
-                    conv_output=conv_output_prefill,
-                    a=a_prefill,
-                    b=b_prefill,
-                    A_log=self.A_log,
-                    dt_bias=self.dt_bias,
-                    num_k_heads=self.num_k_heads // self.tp_size,
-                    head_k_dim=self.head_k_dim,
-                    head_v_dim=self.head_v_dim,
-                    apply_l2norm=True,
-                    output_g_exp=self.gdn_prefill_backend == "flashinfer",
-                    beta_scale=self.beta_scale,
-                )
+                if (
+                    self.gdn_prefill_backend == "aiter_flydsl"
+                    and attn_metadata.checkpoint is None
+                    and conv_output_prefill.stride(-1) == 1
+                    and ssm_state.dim() == 4
+                    and self.num_v_heads // self.tp_size >= _FUSED_PREFILL_MIN_V_HEADS
+                    and _aiter_gdn_fused_prefill_fn() is not None
+                ):
+                    # The fused kernel reads q/k/v from the conv output and
+                    # normalizes q/k itself, so only g and beta are computed.
+                    q_view, k_view, v_view = self._split_conv_output(
+                        conv_output_prefill
+                    )
+                    g_gate, beta_gate = fused_post_conv_gating(
+                        a_prefill,
+                        b_prefill,
+                        self.A_log,
+                        self.dt_bias,
+                        beta_scale=self.beta_scale,
+                    )
+                    prefill_post_conv = (q_view, k_view, v_view, g_gate, beta_gate)
+                    # The fused kernel runs on a bf16 copy of the prefill
+                    # sequences' states, which go back to the fp32 pool below
+                    # (decode stays fp32).
+                    fused_prefill_pool = gather_initial_states(
+                        ssm_state,
+                        attn_metadata.prefill_state_indices,
+                        attn_metadata.prefill_has_initial_state,
+                        dtype=torch.bfloat16,
+                    )
+                    fused_prefill = _aiter_gdn_fused_prefill(
+                        q_view.unsqueeze(0),
+                        k_view.unsqueeze(0),
+                        v_view.unsqueeze(0),
+                        g_gate.unsqueeze(0),
+                        beta_gate.unsqueeze(0),
+                        fused_prefill_pool,
+                    )
+                    if fused_prefill is None:
+                        prefill_post_conv = None
+                        fused_prefill_pool = None
+                if prefill_post_conv is None:
+                    prefill_post_conv = fused_post_conv_prep(
+                        conv_output=conv_output_prefill,
+                        a=a_prefill,
+                        b=b_prefill,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        num_k_heads=self.num_k_heads // self.tp_size,
+                        head_k_dim=self.head_k_dim,
+                        head_v_dim=self.head_v_dim,
+                        apply_l2norm=True,
+                        output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                        beta_scale=self.beta_scale,
+                    )
             (
                 query_non_spec,
                 key_non_spec,
@@ -2322,10 +2607,35 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         conv_input=conv_input_non_spec,
                     )
                 )
+            elif fused_prefill is not None:
+                # One FlyDSL kernel for l2norm, prepare, state scan and output.
+                assert fused_prefill_pool is not None
+                pool = fused_prefill_pool
+                core_attn_out_non_spec = _run_gdn_fused_prefill(
+                    fused_prefill,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    pool,
+                    attn_metadata.prefill_query_start_loc,
+                )
+                last_recurrent_state = pool
             else:
                 initial_state = gather_initial_states(
                     ssm_state, prefill_state_indices, prefill_has_initial_state
                 )
+                # AITER writes the prefill rows straight into core_attn_out;
+                # they follow the peeled decodes when there are no spec decodes.
+                prefill_out = None
+                if (
+                    self.gdn_prefill_backend == "aiter_flydsl"
+                    and spec_sequence_masks is None
+                ):
+                    prefill_out = core_attn_out[
+                        num_decode_tokens:num_actual_tokens
+                    ].unsqueeze(0)
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -2341,8 +2651,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     chunk_indices=attn_metadata.chunk_indices,
                     chunk_offsets=attn_metadata.chunk_offsets,
                     use_qk_l2norm_in_kernel=False,
+                    core_attn_out=prefill_out,
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
+                prefill_in_place = prefill_out is not None
             # Init cache
             scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if self.use_replayssm and self._plans_replayssm_decode:
@@ -2393,6 +2705,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         elif not prefill_in_place:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+
+    def _split_conv_output(
+        self, conv_output: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """q, k and v as `[T, heads, dim]` views of the conv output."""
+        num_tokens = conv_output.shape[0]
+        key_dim = self.key_dim // self.tp_size
+        q, k, v = conv_output.split(
+            [key_dim, key_dim, self.value_dim // self.tp_size], dim=-1
+        )
+        return (
+            q.view(num_tokens, -1, self.head_k_dim),
+            k.view(num_tokens, -1, self.head_k_dim),
+            v.view(num_tokens, -1, self.head_v_dim),
+        )
 
     def _forward_flashinfer_prefill(
         self,
@@ -2796,6 +3123,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             query_start_loc=cu_seqlens[: num_requests + 1],
             max_query_len=state_indices.size(1),
             validate_data=False,
+            enable_pdl=True,
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
             mixed_qkv=mixed_qkv,
@@ -2823,6 +3151,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
+        pdl_kwargs = (
+            {"enable_pdl": True} if current_platform.is_arch_support_pdl() else {}
+        )
         fused_mtp_decode_impl()(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -2839,6 +3170,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scale=self.head_k_dim**-0.5,
             norm_eps=self.layer_norm_epsilon,
             output_gate_activation=self.norm.activation,
+            **pdl_kwargs,
         )
 
     def _forward_core_fused_norm_packed(
