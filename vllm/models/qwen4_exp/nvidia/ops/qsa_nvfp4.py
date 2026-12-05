@@ -356,6 +356,12 @@ _primts_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 _primts_prefill_plans: OrderedDict[tuple, _QSAPrimTSPlan] = OrderedDict()
 
 
+def clear_qsa_nvfp4_primts_plans() -> None:
+    """Drop cached PrimTS plans (e.g., after CUDA graph memory profiling)."""
+    _primts_plans.clear()
+    _primts_prefill_plans.clear()
+
+
 def qsa_nvfp4_paged_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -553,6 +559,7 @@ def qsa_nvfp4_primts_attention(
 __all__ = [
     "QSAPrimTSMetadata",
     "build_qsa_nvfp4_primts_metadata",
+    "clear_qsa_nvfp4_primts_plans",
     "qsa_nvfp4_max_workspace_size",
     "qsa_nvfp4_paged_attention",
     "qsa_nvfp4_primts_attention",

@@ -63,7 +63,10 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
@@ -156,6 +159,25 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
                 yield name, weight
 
         return super().load_weights(remap_shards())
+
+
+def _get_qsa_nvfp4_primts_workspace(
+    min_bytes: int, device: torch.device
+) -> torch.Tensor:
+    """Return the persistent SM100 PrimTS NVFP4 workspace, growing before lock."""
+    manager = current_workspace_manager()
+    box = manager.get_persistent_resource(
+        "qsa_nvfp4_primts_workspace",
+        lambda: [torch.zeros((min_bytes,), dtype=torch.uint8, device=device)],
+    )
+    if box[0].numel() < min_bytes:
+        if manager.is_locked():
+            raise AssertionError(
+                "Workspace is locked but 'qsa_nvfp4_primts_workspace' needs "
+                f"{min_bytes} bytes (allocated {box[0].numel()} bytes)."
+            )
+        box[0] = torch.zeros((min_bytes,), dtype=torch.uint8, device=device)
+    return box[0]
 
 
 @dataclass
@@ -251,12 +273,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 device,
             )
             self._primts_ws_bytes = max_bytes
-            current_workspace_manager().get_persistent(
-                "qsa_nvfp4_primts_workspace",
-                (max_bytes,),
-                torch.uint8,
-                zero_init=True,
-            )
+            _get_qsa_nvfp4_primts_workspace(max_bytes, device)
             return
         self.workspace_size = get_workspace_size(
             scheduler_config.max_num_batched_tokens,
@@ -319,11 +336,8 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 self.prefill_plan_limit,
                 num_tokens=cm.num_actual_tokens,
                 cache_group=tuple(self.layer_names),
-                workspace_buffer=current_workspace_manager().get_persistent(
-                    "qsa_nvfp4_primts_workspace",
-                    (self._primts_ws_bytes,),
-                    torch.uint8,
-                    zero_init=True,
+                workspace_buffer=_get_qsa_nvfp4_primts_workspace(
+                    self._primts_ws_bytes, self.device
                 ),
             )
             return metadata
@@ -943,10 +957,44 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.layer_name in static_context:
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
+        self._vllm_config = vllm_config
+
+    def _primts_workspace_bytes(self, cfg: VllmConfig, device: torch.device) -> int:
+        block_size = cfg.cache_config.block_size
+        return qsa_nvfp4_max_workspace_size(
+            cfg.scheduler_config.max_num_batched_tokens,
+            cfg.scheduler_config.max_num_seqs,
+            self._max_decode_query_len,
+            cfg.compilation_config.cudagraph_capture_sizes or [],
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            block_size,
+            cdiv(cfg.model_config.max_model_len, block_size) * block_size,
+            self.block_topk,
+            self.indexer.compress_ratio,
+            device,
+        )
 
     def process_weights_after_loading(self) -> None:
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
+        if (
+            self.impl.is_nvfp4
+            and current_platform.is_device_capability_family(100)
+            and is_workspace_manager_initialized()
+        ):
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            cfg = get_current_vllm_config_or_none() or getattr(
+                self, "_vllm_config", None
+            )
+            if device is not None and cfg is not None:
+                # Allocate the persistent PrimTS workspace before profile_run so
+                # layer-0 peak tracking includes it and memory_profiling counts
+                # it in total_consumed without cancelling transient headroom.
+                _get_qsa_nvfp4_primts_workspace(
+                    self._primts_workspace_bytes(cfg, device), device
+                )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = None
@@ -1029,6 +1077,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         self.kv_cache_torch_dtype,
                         output.device,
                     )
+                elif (
+                    self.impl.is_nvfp4
+                    and current_platform.is_device_capability_family(100)
+                ):
+                    primts_ws_bytes = self._primts_workspace_bytes(cfg, output.device)
+                    if is_workspace_manager_initialized():
+                        _get_qsa_nvfp4_primts_workspace(primts_ws_bytes, output.device)
+                    else:
+                        logits_bytes += primts_ws_bytes
             _ = torch.empty(
                 logits_bytes + _TOPK_WORKSPACE_BYTES,
                 dtype=torch.uint8,

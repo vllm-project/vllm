@@ -3022,3 +3022,184 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
+
+
+@pytest.mark.parametrize("workspace_initialized", [True, False])
+def test_qsa_nvfp4_profiling_accounts_for_primts_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    workspace_initialized: bool,
+) -> None:
+    """Profiling dummy run must reserve SM100 PrimTS NVFP4 workspace bytes."""
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_mod
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        init_workspace_manager,
+        is_workspace_manager_initialized,
+        reset_workspace_manager,
+    )
+
+    fake_ws_bytes = 4096 if workspace_initialized else 52_012_544
+    captured_args: list[tuple] = []
+    allocated_sizes: list[int] = []
+
+    def _fake_max_ws(*args):
+        captured_args.append(args)
+        return fake_ws_bytes
+
+    real_empty = torch.empty
+
+    def _recording_empty(*args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], int):
+            allocated_sizes.append(args[0])
+            # Avoid large host allocations in unit tests; record requested bytes.
+            return real_empty(1, dtype=kwargs.get("dtype", torch.uint8))
+        return real_empty(*args, **kwargs)
+
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        scheduler_config=SimpleNamespace(max_num_seqs=32, max_num_batched_tokens=16384),
+        cache_config=SimpleNamespace(block_size=16),
+        model_config=SimpleNamespace(max_model_len=262144),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4, 8]),
+    )
+    owner = SimpleNamespace(
+        flashinfer_qsa_supported=False,
+        impl=SimpleNamespace(is_nvfp4=True),
+        indexer=SimpleNamespace(compress_ratio=4),
+        _max_decode_query_len=4,
+        num_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        block_topk=512,
+        kv_cache_torch_dtype=torch.uint8,
+        _k_scale=torch.tensor(1.0),
+        _v_scale=torch.tensor(1.0),
+        _vllm_config=cfg,
+        parameters=lambda: iter([SimpleNamespace(is_cuda=True, device=output.device)]),
+    )
+    owner._primts_workspace_bytes = lambda c, d: (
+        qsa_mod.Qwen4ExpQSAAttention._primts_workspace_bytes(owner, c, d)
+    )
+
+    output = torch.ones((1, 16, 256), dtype=torch.bfloat16)
+    dummy = torch.empty(1)
+
+    monkeypatch.setattr(
+        qsa_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None)
+    )
+    monkeypatch.setattr(qsa_mod, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(
+        qsa_mod.current_platform,
+        "is_device_capability_family",
+        lambda fam: fam == 100,
+    )
+    monkeypatch.setattr(qsa_mod, "qsa_nvfp4_max_workspace_size", _fake_max_ws)
+    monkeypatch.setattr(qsa_mod.torch, "empty", _recording_empty)
+
+    was_init = is_workspace_manager_initialized()
+    if was_init:
+        reset_workspace_manager()
+    try:
+        if workspace_initialized:
+            init_workspace_manager(output.device)
+            # process_weights_after_loading pre-allocates before profile_run.
+            qsa_mod.Qwen4ExpQSAAttention.process_weights_after_loading(owner)
+            ws_pre = qsa_mod._get_qsa_nvfp4_primts_workspace(
+                fake_ws_bytes, output.device
+            )
+            assert ws_pre.shape == (fake_ws_bytes,)
+
+        qsa_mod.Qwen4ExpQSAAttention._run_qsa(
+            owner, dummy, dummy, None, None, None, output, None, dummy
+        )
+
+        assert len(captured_args) == (2 if workspace_initialized else 1)
+        assert captured_args[0][:11] == (
+            16384,
+            32,
+            4,
+            [1, 2, 4, 8],
+            16,
+            2,
+            256,
+            16,
+            262144,
+            512,
+            4,
+        )
+        assert len(allocated_sizes) == 1
+        expected_base = (
+            max(
+                qsa_mod.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+                128 * (262144 // 4) * 4,
+            )
+            + qsa_mod._TOPK_WORKSPACE_BYTES
+        )
+        if workspace_initialized:
+            assert allocated_sizes[0] == expected_base
+            ws = qsa_mod._get_qsa_nvfp4_primts_workspace(fake_ws_bytes, output.device)
+            assert ws.data_ptr() == ws_pre.data_ptr()
+            assert ws.shape == (fake_ws_bytes,)
+            assert ws.dtype == torch.uint8
+            assert torch.count_nonzero(ws) == 0
+            # Subsequent layers / MetadataBuilder reuse the exact same buffer.
+            ws_reused = qsa_mod._get_qsa_nvfp4_primts_workspace(
+                fake_ws_bytes, output.device
+            )
+            assert ws_reused.data_ptr() == ws.data_ptr()
+            # Growing before lock succeeds (e.g. if page_size scales up later).
+            ws_grown = qsa_mod._get_qsa_nvfp4_primts_workspace(
+                fake_ws_bytes + 256, output.device
+            )
+            assert ws_grown.shape == (fake_ws_bytes + 256,)
+            # Growing after lock must fail loudly.
+            current_workspace_manager().lock()
+            with pytest.raises(AssertionError, match="Workspace is locked"):
+                qsa_mod._get_qsa_nvfp4_primts_workspace(
+                    fake_ws_bytes + 512, output.device
+                )
+        else:
+            assert allocated_sizes[0] == expected_base + fake_ws_bytes
+        assert torch.all(output == 0)
+    finally:
+        reset_workspace_manager()
+        if was_init:
+            init_workspace_manager(
+                torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            )
+
+
+def test_teardown_profiling_state_clears_qsa_nvfp4_primts_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Profiling teardown must drop throwaway captured PrimTS plans."""
+    from vllm.v1.worker.gpu import cudagraph_utils
+
+    qsa_nvfp4_ops._primts_plans.clear()
+    qsa_nvfp4_ops._primts_prefill_plans.clear()
+    try:
+        qsa_nvfp4_ops._primts_plans[("throwaway_decode",)] = (
+            qsa_nvfp4_ops._QSAPrimTSPlan(wrapper=object(), offsets=None, captured=True)
+        )
+        qsa_nvfp4_ops._primts_prefill_plans[("throwaway_prefill",)] = (
+            qsa_nvfp4_ops._QSAPrimTSPlan(wrapper=object(), offsets=None, captured=True)
+        )
+        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+        monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+        runner = SimpleNamespace(
+            model_state=SimpleNamespace(supports_mm_inputs=False),
+            kv_caches={},
+            attn_groups=[],
+            cudagraph_manager=object(),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+            model=None,
+            cache_config=SimpleNamespace(num_gpu_blocks=4),
+            lora_config=None,
+            maybe_remove_all_loras=lambda _cfg: None,
+        )
+        cudagraph_utils._teardown_profiling_state(runner)
+        assert len(qsa_nvfp4_ops._primts_plans) == 0
+        assert len(qsa_nvfp4_ops._primts_prefill_plans) == 0
+    finally:
+        qsa_nvfp4_ops._primts_plans.clear()
+        qsa_nvfp4_ops._primts_prefill_plans.clear()
