@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests online quantization."""
 
+import hashlib
 import importlib
 import inspect
 import json
@@ -52,6 +53,7 @@ from vllm.model_executor.kernels.linear.requantization_source import (
     FakeMxFp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm import (
+    CutlassFP8ScaledMMLinearKernel,
     MarlinFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
@@ -186,6 +188,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
     weight_amax,
 )
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -194,6 +199,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.base_loader import log_online_quantization
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.reload.layerwise import (
     _get_original_loader,
     finalize_layerwise_processing,
@@ -203,10 +209,12 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     record_metadata_for_reloading,
 )
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.granitemoe import (
     GraniteMoeModel,
 )
+from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     has_flashinfer_nvlink_one_sided,
@@ -2941,6 +2949,296 @@ def test_online_ptpc_activation_override(default_vllm_config) -> None:
     )
     with pytest.raises(NotImplementedError, match="activation override"):
         OnlineQuantizationConfig(args).resolve_quant_method_cls(_TestLinear, "linear")
+
+
+@pytest.mark.skipif(
+    not cutlass_fp8_supported(), reason="Tied FP8 lm_head requires CUTLASS W8A8."
+)
+@pytest.mark.parametrize("capture_graph", [False, True], ids=["eager", "graph"])
+def test_online_fp8_tied_lm_head_reloads_in_place(dist_init, tmp_path, capture_graph):
+    """Quantize the same padded shard as the untied path and refresh on reload."""
+    from vllm.config import set_current_vllm_config
+
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(linear_backend="cutlass"),
+    )
+    quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"lm_head": "fp8_per_channel"})
+    )
+
+    class TiedModel(torch.nn.ModuleDict):
+        def load_weights(self, weights):
+            return AutoWeightsLoader(self).load_weights(weights)
+
+    vocab_size, hidden_size = 97, 128
+    device = torch.device("cuda")
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(torch.bfloat16),
+        device,
+    ):
+        embed_tokens = VocabParallelEmbedding(vocab_size, hidden_size)
+        tied = ParallelLMHead(
+            vocab_size, hidden_size, quant_config=quant_config, prefix="lm_head"
+        ).tie_weights(embed_tokens)
+        untied = ParallelLMHead(
+            vocab_size, hidden_size, quant_config=quant_config, prefix="lm_head"
+        )
+        biased = ParallelLMHead(
+            vocab_size,
+            hidden_size,
+            bias=True,
+            quant_config=quant_config,
+            prefix="lm_head",
+        )
+        with pytest.raises(ValueError, match="requires a bias-free head"):
+            biased.tie_weights(embed_tokens)
+        model = TiedModel({"embed_tokens": embed_tokens, "lm_head": tied})
+        record_metadata_for_reloading(model)
+
+    generator = torch.Generator(device=device).manual_seed(0)
+    loaded = torch.randn(
+        vocab_size,
+        hidden_size,
+        dtype=torch.bfloat16,
+        device=device,
+        generator=generator,
+    )
+    x = torch.randn(
+        4, hidden_size, dtype=torch.bfloat16, device=device, generator=generator
+    )
+    model.load_weights([("lm_head.weight", -loaded), ("embed_tokens.weight", loaded)])
+    untied.weight.weight_loader(untied.weight, loaded)
+    finalize_layerwise_processing(untied, config.model_config)
+    process_weights_after_loading(model, config.model_config, device)
+
+    logits = tied.quant_method.apply(tied, x)
+    torch.testing.assert_close(logits, untied.quant_method.apply(untied, x))
+    torch.testing.assert_close(
+        logits[:, vocab_size:], torch.zeros_like(logits[:, vocab_size:])
+    )
+    reference = x.float() @ loaded.float().T
+    relative_error = (
+        logits[:, :vocab_size].float() - reference
+    ).norm() / reference.norm()
+    assert relative_error < 0.05
+    assert tied.weight.dtype == current_platform.fp8_dtype()
+    assert tied.weight.nbytes == embed_tokens.weight.nbytes // 2
+    assert tied.weight_scale.nbytes == 4 * tied.num_embeddings_per_partition
+    torch.testing.assert_close(embed_tokens.weight[:vocab_size], loaded, rtol=0, atol=0)
+
+    # Capture the production GEMM before reloading. Replay must observe the new
+    # values through the same weight and scale addresses.
+    if capture_graph:
+        warmup_stream = torch.cuda.Stream()
+        warmup_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup_stream):
+            tied.quant_method.apply(tied, x)
+        torch.cuda.current_stream().wait_stream(warmup_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_logits = tied.quant_method.apply(tied, x)
+        graph.replay()
+        torch.testing.assert_close(captured_logits, logits)
+
+    weight_ptr = tied.weight.data_ptr()
+    scale_ptr = tied.weight_scale.data_ptr()
+    initial_weight = tied.weight.float()
+    fp8_max = torch.tensor(
+        torch.finfo(tied.weight.dtype).max, device=device, dtype=torch.float32
+    )
+    min_scale = 1.0 / (fp8_max * 512)
+
+    def check_scales(weight):
+        real_scales = weight.float().abs().amax(dim=1, keepdim=True) / fp8_max
+        torch.testing.assert_close(
+            tied.weight_scale[:vocab_size],
+            real_scales.clamp_min(min_scale),
+            rtol=0,
+            atol=0,
+        )
+        padding_scales = tied.weight_scale[vocab_size:]
+        torch.testing.assert_close(
+            padding_scales, min_scale.expand_as(padding_scales), rtol=0, atol=0
+        )
+        padding_weights = tied.weight[:, vocab_size:].float()
+        torch.testing.assert_close(
+            padding_weights, torch.zeros_like(padding_weights), rtol=0, atol=0
+        )
+
+    check_scales(loaded)
+    for factor, with_alias in ((-2, False), (4, True)):
+        updated = factor * loaded
+        weights = [("embed_tokens.weight", updated)]
+        if with_alias:
+            weights.append(("lm_head.weight", -updated.to(torch.float16)))
+        reload_weights(config, model, iter(weights), None, True)
+        assert tied.weight.data_ptr() == weight_ptr
+        assert tied.weight_scale.data_ptr() == scale_ptr
+        torch.testing.assert_close(
+            tied.weight.float(),
+            initial_weight * (1 if factor > 0 else -1),
+            rtol=0,
+            atol=0,
+        )
+        check_scales(updated)
+        torch.testing.assert_close(
+            embed_tokens.weight[:vocab_size], updated, rtol=0, atol=0
+        )
+        torch.testing.assert_close(tied.quant_method.apply(tied, x), factor * logits)
+        if capture_graph:
+            graph.replay()
+            torch.testing.assert_close(captured_logits, factor * logits)
+
+    for name, value in model.named_parameters():
+        with pytest.raises(ValueError, match="requires checkpoint-format reload"):
+            reload_weights(
+                config, model, iter([(name, torch.zeros_like(value))]), None, False
+            )
+    torch.testing.assert_close(
+        embed_tokens.weight[:vocab_size], updated, rtol=0, atol=0
+    )
+    assert tied.weight.data_ptr() == weight_ptr
+    assert tied.weight_scale.data_ptr() == scale_ptr
+    torch.testing.assert_close(tied.quant_method.apply(tied, x), factor * logits)
+
+
+@pytest.mark.skipif(
+    not cutlass_fp8_supported(), reason="Tied FP8 lm_head requires CUTLASS W8A8."
+)
+def test_online_fp8_tied_lm_head_loads_lfm25(vllm_runner, monkeypatch):
+    """Load the real tied checkpoint through LLM with the head opt-in only."""
+    model_name = "LiquidAI/LFM2.5-1.2B-Instruct"
+    revision = "b9d816ab510f9a28dca37cb182e9da8b0226e13c"
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_TEST_FORCE_LOAD_FORMAT", "auto")
+
+    prompts = (
+        "The capital of France is",
+        "Compute 17 times 23, then explain your reasoning.",
+        "A client received two different status codes. Explain the distinction.",
+    )
+
+    def capture_inputs(model):
+        def remember(_module, args):
+            if len(model.tied_fp8_test_inputs) < len(prompts):
+                model.tied_fp8_test_inputs.append(args[1].detach().clone())
+
+        model.tied_fp8_test_inputs = []
+        model.logits_processor.register_forward_pre_hook(remember)
+
+    def check_model(model):
+        embedding = model.model.embed_tokens
+        assert embedding.weight.dtype == torch.bfloat16
+        digest = hashlib.sha256(
+            embedding.weight.detach().view(torch.uint8).cpu().numpy()
+        )
+        head = model.lm_head
+        methods = {
+            name: type(module.quant_method).__name__
+            for name, module in model.named_modules()
+            if name != "lm_head" and getattr(module, "quant_method", None) is not None
+        }
+        if enable_fp8:
+            assert isinstance(head.quant_method, Fp8PtpcOnlineLinearMethod)
+            kernel = head.quant_method.fp8_linear
+            assert type(kernel) is CutlassFP8ScaledMMLinearKernel
+            assert kernel.config.activation_quant_key == kFp8DynamicTokenSym
+            assert kernel.config.weight_quant_key == kFp8StaticChannelSym
+            assert head.weight.dtype == current_platform.fp8_dtype()
+            assert head.weight.data_ptr() != embedding.weight.data_ptr()
+        else:
+            assert isinstance(head.quant_method, UnquantizedEmbeddingMethod)
+            assert head.weight is embedding.weight
+        assert len(model.tied_fp8_test_inputs) == len(prompts)
+        hidden = torch.cat(model.tied_fp8_test_inputs)
+        logits = model.compute_logits(hidden).float()
+        reference = torch.nn.functional.linear(hidden.float(), embedding.weight.float())
+        assert torch.isfinite(logits).all()
+        error = (logits - reference).norm(dim=-1) / reference.norm(dim=-1)
+        # The scale is per token and per vocabulary row, with E4M3 rounding
+        # on both operands. Compare a full logit vector relative to its norm.
+        assert (error < (0.06 if enable_fp8 else 0.005)).all(), error
+        return digest.hexdigest(), methods, head.weight.data_ptr()
+
+    evidence = []
+    for enable_fp8 in (False, True):
+        quant_config = (
+            {"targets": {"lm_head": "fp8_per_channel"}} if enable_fp8 else None
+        )
+        with vllm_runner(
+            model_name,
+            revision=revision,
+            tokenizer_revision=revision,
+            dtype="bfloat16",
+            enforce_eager=True,
+            linear_backend="cutlass",
+            max_model_len=256,
+            max_num_seqs=1,
+            kv_cache_memory_bytes=256 * 1024**2,
+            gpu_memory_utilization=0.88,
+            quantization="online" if enable_fp8 else None,
+            quantization_config=quant_config,
+        ) as llm:
+            llm.apply_model(capture_inputs)
+            for prompt in prompts:
+                [(token_ids, _)] = llm.generate_greedy([prompt], 1)
+                assert token_ids
+            loaded = llm.apply_model(check_model)[0]
+            evidence.append(loaded[:2])
+            if enable_fp8:
+                llm.collective_rpc("reload_weights")
+                assert llm.apply_model(check_model)[0] == loaded
+
+    assert evidence[0] == evidence[1]
+
+
+@pytest.mark.skipif(
+    not cutlass_fp8_supported(), reason="Tied FP8 lm_head requires CUTLASS W8A8."
+)
+@pytest.mark.parametrize("guard", ["alignment", "layout", "sharded", "ipc", "w8a16"])
+def test_online_fp8_tied_lm_head_rejects_unsupported(dist_init, tmp_path, guard):
+    from vllm.config import set_current_vllm_config
+
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        load_config=LoadConfig(
+            load_format={"sharded": "sharded_state", "ipc": "ipc_cache"}.get(
+                guard, "auto"
+            )
+        ),
+        kernel_config=KernelConfig(
+            linear_backend="marlin" if guard == "w8a16" else "cutlass"
+        ),
+    )
+    target = (
+        QuantSpec(weight="fp8_per_channel_static", activation=None)
+        if guard == "w8a16"
+        else "fp8_per_channel"
+    )
+    quant = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"lm_head": target})
+    )
+    hidden = 130 if guard == "alignment" else 128
+    reason = {
+        "alignment": "16-aligned",
+        "layout": "same vocabulary shard layout",
+        "sharded": "ordinary checkpoint",
+        "ipc": "ordinary checkpoint",
+        "w8a16": "requires the CUTLASS W8A8 backend",
+    }[guard]
+    with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+        embedding = VocabParallelEmbedding(95 if guard == "layout" else 97, hidden)
+        head = ParallelLMHead(97, hidden, quant_config=quant, prefix="lm_head")
+        with pytest.raises(ValueError, match=reason):
+            head.tie_weights(embedding)
 
 
 def test_online_quantization_targets_reject_unsupported_layer() -> None:

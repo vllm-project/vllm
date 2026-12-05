@@ -298,12 +298,41 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
   `OnlineLMHeadMethodBase` implements the weight-only methods above that are
   specific to the lm_head.
 
+For an LM head tied to the input embedding during model construction, select
+`fp8_per_channel` to keep the original FP16/BF16 embedding and derive a
+separate FP8 head. The validated LFM2.5-1.2B-Instruct checkpoint stores the
+shared weight only under the input embedding.
+
+```bash
+vllm serve LiquidAI/LFM2.5-1.2B-Instruct --linear-backend cutlass \
+    --quantization online \
+    --quantization-config '{"targets":{"lm_head":"fp8_per_channel"}}'
+```
+
+Tied FP8 heads require CUDA with the CUTLASS W8A8 backend, a bias-free head,
+matching vocabulary shards, and weight dimensions divisible by 16.
+
+For an already-tied head, a model loader that dispatches a redundant
+`lm_head.weight` to the head's custom loader can consume an FP16/BF16 alias
+of the original checkpoint shape. The input embedding supplies the values
+for the derived head. Upstream detection of a separate checkpoint head can
+still configure an untied head. Alias delivery depends on the model loader,
+and checkpoints containing both tensors are outside the validated cold-start
+example.
+
+Standard checkpoint loading supports load formats `auto`, `safetensors` and
+`pt`. Layerwise checkpoint-format reload refreshes the derived head in place.
+Changed weights, scales, logits, and stable addresses were tested using the
+checkpoint iterator. The LFM2.5 disk reload smoke reused the same snapshot.
+Kernel-format reload, pre-sharded state dictionaries, pre-processed weight
+caches, weight-transfer engines, weight offloading, and direct reload are
+unsupported.
+
 !!! warning
-    A lm_head tied to the input embeddings (e.g. small Qwen3 and Gemma models)
-    keeps the embeddings' fp16/bf16 weight and adds the `int4_per_group_32_asym`
-    copy next to it. It reduces the weight bytes read per decode step, but
-    increases memory instead of saving it; the extra size is logged at load.
-    The other online methods reject a tied lm_head.
+    A tied head keeps the original embedding and adds a quantized copy for
+    logits, increasing resident memory. FP8 adds one byte per weight and one
+    FP32 scale per output channel, about 128 MiB at TP=1 for LFM2.5-1.2B.
+    Quantizing the head can change generated tokens.
 
     A tied `int4_per_group_32_asym` lm_head is not updated by in-place weight
     reloading (`reload_weights`, RL weight sync): the head keeps the copy
@@ -419,9 +448,10 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
       `fp8_per_channel` (W8A8), `fp8_per_channel_static` with
       `"activation": None` (weight-only; CUDA and XPU only, use
       `fp8_per_channel` on ROCm), or `int4_per_group_32_asym` (weight-only).
-      Other schemes, and a lm_head the checkpoint already quantizes, raise an
-      error; so does a tied lm_head, except with `int4_per_group_32_asym`. It
-      cannot be combined with `draft_lm_head_quantization` or with models that
+      Other schemes and a lm_head the checkpoint already quantizes raise an
+      error. Tied heads support `fp8_per_channel` and `int4_per_group_32_asym`
+      with the restrictions above. Online lm_head quantization cannot be combined
+      with `draft_lm_head_quantization` or with models that
       read `lm_head.weight` directly (Gemma4 MTP, DiffusionGemma, K2Horizon).
       Models converted to sequence classification raise an error.
     - `"activation": None` on `fp8_per_channel_static` is valid for any linear

@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
+from functools import partial
 from typing import TYPE_CHECKING
+from weakref import proxy
 
 import torch
 from torch.nn import Module
@@ -67,6 +70,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     cutlass_fp8_supported,
 )
 from vllm.model_executor.model_loader.reload.layerwise import (
+    get_layerwise_info,
     initialize_online_processing,
 )
 from vllm.model_executor.parameter import ModelWeightParameter
@@ -440,6 +444,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         self.activation_quant_key = self.resolve_activation_quant_key(
             activation_quant_key, explicit=True
         )
+        self._tied_lm_head = False
 
     @classmethod
     def resolve_activation_quant_key(
@@ -455,9 +460,84 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFP8ScaledMMLinearKernel
+        return (
+            not self._tied_lm_head
+            and self.requantization_source is None
+            and isinstance(
+                getattr(self, "fp8_linear", None), CutlassFP8ScaledMMLinearKernel
+            )
         )
+
+    def tie_weights(self, layer: Module, embed_tokens: Module) -> Module:
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        if not isinstance(self.fp8_linear, CutlassFP8ScaledMMLinearKernel):
+            raise ValueError("Tied FP8 lm_head requires the CUTLASS W8A8 backend.")
+        if (
+            layer.has_bias
+            or not isinstance(embed_tokens.quant_method, UnquantizedEmbeddingMethod)
+            or embed_tokens.weight.dtype not in (torch.float16, torch.bfloat16)
+            or embed_tokens.shard_indices != layer.shard_indices
+            or embed_tokens.weight.shape != layer.weight.shape
+        ):
+            raise ValueError(
+                "Tied FP8 lm_head requires a bias-free head and unquantized "
+                "FP16/BF16 embeddings with the same vocabulary shard layout."
+            )
+        if any(size % 16 for size in layer.weight.shape):
+            raise ValueError("Tied FP8 lm_head requires 16-aligned weight dimensions.")
+        config = get_current_vllm_config()
+        if config.load_config.load_format not in ("auto", "safetensors", "pt"):
+            raise ValueError(
+                "Tied FP8 lm_head requires an ordinary checkpoint "
+                "(auto, safetensors or pt)."
+            )
+        if config.weight_transfer_config is not None:
+            raise ValueError("Tied FP8 lm_head does not support weight transfer.")
+        offload = config.offload_config
+        if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
+            raise ValueError("Tied FP8 lm_head does not support weight offloading.")
+
+        # Only the embedding has checkpoint weights. Refresh the derived head
+        # after the entire model has loaded or reloaded.
+        del layer.weight
+        get_layerwise_info(layer).reset()
+        layer._skip_layerwise_reload = True
+        layer.load_weights = partial(self._load_tied_lm_head_alias, proxy(layer))
+        layer.process_weights_after_loading = partial(
+            self._refresh_tied_lm_head, proxy(layer), embed_tokens
+        )
+        self._tied_lm_head = True
+        return layer
+
+    def _load_tied_lm_head_alias(
+        self, layer: Module, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str]:
+        # AutoWeightsLoader passes relative names here, even after the head has
+        # acquired its own runtime parameter. The embedding is authoritative.
+        for name, weight in weights:
+            if (
+                name != "weight"
+                or weight.dtype not in (torch.float16, torch.bfloat16)
+                or weight.shape != (layer.org_vocab_size, layer.input_size)
+            ):
+                raise ValueError(
+                    "Tied FP8 lm_head accepts only a redundant full-precision "
+                    "checkpoint weight. Load the input embedding as the source."
+                )
+        return set()
+
+    def validate_kernel_weight_reload(self) -> None:
+        if self._tied_lm_head:
+            raise ValueError("Tied FP8 lm_head requires checkpoint-format reload.")
+
+    def _refresh_tied_lm_head(self, layer: Module, embed_tokens: Module) -> None:
+        if is_weights_pre_processed():
+            self.validate_kernel_weight_reload()
+        self._quantize_weight(layer, embed_tokens.weight)
+        expose_input_quant_key(layer, self.fp8_linear)
 
     def create_weights(
         self,
@@ -514,6 +594,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             )
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if self._tied_lm_head:
+            return
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(
@@ -527,8 +609,13 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        self._quantize_weight(layer, self.get_weight_for_quantization(layer))
+        expose_input_quant_key(layer, self.fp8_linear)
+        self.release_requantization_source_weights(layer)
+        layer._already_called_process_weights_after_loading = True
+
+    def _quantize_weight(self, layer: Module, weight: torch.Tensor) -> None:
         layer.input_scale = None
-        weight = self.get_weight_for_quantization(layer)
         amax = weight_amax(weight, dim=-1, keepdim=True)
         amax = amax_for_tp_weight_quant(
             amax, _is_tp_sharded(layer, reduces_output_dim=False)
@@ -540,10 +627,6 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_scale", weight_scale)
 
         self.fp8_linear.process_weights_after_loading(layer)
-        expose_input_quant_key(layer, self.fp8_linear)
-        self.release_requantization_source_weights(layer)
-
-        layer._already_called_process_weights_after_loading = True
 
     def apply(
         self,
