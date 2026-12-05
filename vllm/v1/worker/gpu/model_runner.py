@@ -2412,6 +2412,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            outlier_detector=self.sampler.outlier_detector,
+            outlier_vocab_size=self.vocab_size,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

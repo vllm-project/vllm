@@ -24,6 +24,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.metrics.outlier import OutlierDetector
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +128,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        outlier_detector: "OutlierDetector | None" = None,
+        outlier_vocab_size: int | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -142,6 +145,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
+        self._outlier_detector = outlier_detector
+        self._outlier_vocab_size = outlier_vocab_size
+        self._outlier_snapshot: torch.Tensor | None = None
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
@@ -189,6 +195,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            if self._outlier_detector is not None:
+                self._outlier_snapshot = self._outlier_detector.snapshot_for_host()
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
@@ -240,6 +248,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
             )
             self.model_runner_output.aux_dropped_objects = (
                 self.pending_aux_output.take_dropped_objects()
+            )
+
+        if self._outlier_detector is not None:
+            self._outlier_detector.raise_if_detected(
+                self._outlier_snapshot,
+                vocab_size=self._outlier_vocab_size,
             )
 
         if self._has_fault is not None and self._has_fault.item():
