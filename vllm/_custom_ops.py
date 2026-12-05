@@ -3530,6 +3530,17 @@ def free_shared_buffer(ptr: int) -> None:
     torch.ops._C_custom_ar.free_shared_buffer(ptr)
 
 
+# pinned-host all reduce
+def pinned_host_all_reduce(
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    buffer: torch.Tensor,
+    seq: torch.Tensor,
+    rank: int,
+) -> None:
+    torch.ops._C_custom_ar.pinned_host_all_reduce(inp, out, buffer, seq, rank)
+
+
 # quick all reduce
 def init_custom_qr(rank: int, world_size: int, qr_max_size: int | None = None) -> int:
     return torch.ops._C_custom_ar.init_custom_qr(rank, world_size, qr_max_size)
