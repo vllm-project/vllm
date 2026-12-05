@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
+    init_wfp8_a16_linear_kernel,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
@@ -28,6 +29,9 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 )
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.marlin import (
+    MarlinFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.fused_moe import (
@@ -113,6 +117,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     is_layer_skipped,
     kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
@@ -178,6 +183,8 @@ LINEAR_ALGOS: dict[str, tuple[str, str]] = {
     "FP8_PER_CHANNEL_PER_TOKEN": ("modelopt", "fp8_config"),
     # FP8 128x128 per-block weight (ModelOpt may emit this lowercase).
     "FP8_PB_WO": ("modelopt", "fp8_config"),
+    # FP8 per-tensor weight, fp16/bf16 activations (W8A16, weight-only).
+    "FP8_WO": ("modelopt", "fp8_config"),
     # NVFP4 W4A4: 4-bit float weights AND 4-bit float activations.
     "NVFP4": ("modelopt_fp4", "nvfp4_config"),
     # W4A16 NVFP4: 4-bit float weights, fp16/bf16 activations.
@@ -205,6 +212,15 @@ def _pack_int8_pb_wo(weight: torch.Tensor) -> torch.Tensor:
     if weight.dtype != torch.int8:
         raise ValueError(f"expected an int8 weight, got {weight.dtype}")
     return (weight.contiguous().view(torch.uint8) ^ 0x80).view(torch.int32)
+
+
+# FP8_WO is weight-only and has no MoE method.
+def _reject_fp8_wo_moe(algos: set[str | None], prefix: str) -> None:
+    if "FP8_WO" in algos:
+        raise NotImplementedError(
+            f"ModelOpt FP8_WO supports linear layers only; {prefix} is a "
+            "FusedMoE layer."
+        )
 
 
 class ModelOptKVCacheMethod(BaseKVCacheMethod):
@@ -480,6 +496,13 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt"
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
+            _reject_fp8_wo_moe({self.quant_method}, prefix)
+        return super().get_quant_method(layer, prefix)
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
         return [torch.bfloat16, torch.half]
@@ -2392,6 +2415,25 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             f"{sorted(entries, key=str)}."
         )
 
+    def _routed_expert_algos(self, prefix: str) -> set[str]:
+        """The quant_algo of every expert projection of a MoE layer: entries
+        under the prefix, and for "...experts" the "*_proj" entries directly
+        under its parent ("...moe.gate_proj")."""
+        under = tuple(c + "." for c in self._quantized_layer_prefix_candidates(prefix))
+        parent = prefix.removesuffix("experts") if prefix.endswith(".experts") else None
+
+        def is_expert_proj(key: str) -> bool:
+            if key.startswith(under):
+                return True
+            rest = key.removeprefix(parent) if parent else key
+            return rest != key and "." not in rest and rest.endswith("_proj")
+
+        return {
+            str(info.get("quant_algo")).upper()
+            for key, info in self.quantized_layers.items()
+            if is_expert_proj(key)
+        }
+
     @staticmethod
     def _quantized_layer_prefix_candidates(prefix: str) -> tuple[str, ...]:
         candidates = [prefix]
@@ -2427,6 +2469,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
+        if isinstance(layer, RoutedExperts):
+            # Any FP8_WO expert projection, not only the first resolved one.
+            _reject_fp8_wo_moe({quant_algo} | self._routed_expert_algos(prefix), prefix)
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
@@ -2778,6 +2823,11 @@ class KFp8StaticTensor(QuantKeyScheme):
                 )
                 if input_scale is not None:
                     replace_parameter(layer, "input_scale", input_scale)
+            if getattr(layer, "fp8_shard_scales", False):
+                # FP8 Marlin takes one scale per fused shard: no requantization.
+                replace_parameter(layer, "weight", weight.t())
+                layer.processed_weight_dims = (0, 1)
+                return
             max_w_scale = weight_scale.max()
             if not (weight_scale == weight_scale[0]).all():
                 max_w_scale, weight = requantize_with_max_scale(
@@ -3112,9 +3162,33 @@ def select_linear_kernel(
             bmm_batch_size=getattr(layer, "bmm_batch_size", None),
             activation_quant_key=spec.activation,
         )
-    # fp8 family: init_fp8 routes block-vs-plain itself off the activation key,
-    # and needs a real key -- weight-only fp8 is not a ModelOpt format.
     act = spec.activation
+    if act is None and w == kFp8StaticTensorSym:
+        # FP8_WO (W8A16): FP8 Marlin, which expands the FP8 weights in the GEMM
+        # and takes 16-bit activations, unless --linear-backend picks another
+        # W8A16 kernel. FP8 Marlin has no batch-invariant mode.
+        from vllm.model_executor.kernels.linear import _get_linear_backend
+
+        auto = _get_linear_backend(quantization="w8a16_fp8") == "auto"
+        if auto and envs.VLLM_BATCH_INVARIANT:
+            raise ValueError(
+                "ModelOpt FP8_WO uses FP8 Marlin, which does not support "
+                "VLLM_BATCH_INVARIANT; select a batch-invariant W8A16 kernel "
+                "with --linear-backend."
+            )
+        return init_wfp8_a16_linear_kernel(
+            weight_quant_key=w,
+            # The FP8 kernel base class needs an activation key; Marlin does not
+            # quantize activations (its executed activation key is None).
+            activation_quant_key=kFp8DynamicTensorSym,
+            weight_shape=weight_shape or layer.weight.shape,
+            input_dtype=rt.input_dtype,
+            out_dtype=rt.out_dtype,
+            force_kernel=MarlinFP8ScaledMMLinearKernel if auto else None,
+            module_name=type(layer).__name__,
+        )
+    # Other fp8: init_fp8 routes block-vs-plain itself off the activation key,
+    # and needs a real key.
     assert isinstance(act, QuantKey), f"fp8 needs an activation key, got {act!r}"
     return init_fp8_linear_kernel(
         activation_quant_key=act,
@@ -3332,6 +3406,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
         expose_input_quant_key(layer, self.kernel)
+        layer.fp8_shard_scales = isinstance(self.kernel, MarlinFP8ScaledMMLinearKernel)
 
     def process_weights_after_loading(self, layer) -> None:
         if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
@@ -3428,6 +3503,14 @@ def resolve(algo: str, subcfg, prefix: str):
             QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym),
             ctx,
             None,
+        )
+    if algo == "FP8_WO":
+        # Per-tensor static weight, no activation quant (W8A16 -> FP8 Marlin).
+        # A legacy input_scale is dropped, as for W4A16_NVFP4.
+        return (
+            QuantSpec(weight=kFp8StaticTensorSym, activation=None),
+            CkptCtx(),
+            _DROP_INPUT_SCALE,
         )
     if algo == "FP8_PER_CHANNEL_PER_TOKEN":
         # PcPt: per-channel static weight, dynamic per-token activation (W8A8).
