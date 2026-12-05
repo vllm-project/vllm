@@ -537,7 +537,7 @@ def _get_backend_priorities(
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
-    if rocm_aiter_ops.is_rdna_aiter_enabled():
+    if rocm_aiter_ops.is_rdna_unified_attn_enabled():
         if on_rdna4():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
         else:
@@ -1458,6 +1458,8 @@ class RocmPlatform(Platform):
             cc.cudagraph_mode != CUDAGraphMode.NONE
             and envs.VLLM_ROCM_USE_AITER
             and envs.VLLM_ROCM_USE_AITER_RMSNORM
+            # RDNA4 (gfx1201): AITER RMSNorm is 4.9x-9.5x slower than native.
+            and on_cdna()
             and not on_gfx90a()  # AITER not built for gfx90a, rmsnorm -> SEGV.
         ):
             rms_norm = ["aiter"] + default

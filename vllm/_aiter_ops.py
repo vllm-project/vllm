@@ -2643,6 +2643,13 @@ class rocm_aiter_ops:
         return cls.is_rdna_aiter_enabled() and cls._LINEAR_ENABLED
 
     @classmethod
+    def is_rdna_unified_attn_enabled(cls) -> bool:
+        """RDNA analog of is_triton_unified_attn_enabled() so RDNA users can
+        toggle AITER unified attention independently via
+        VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION."""
+        return cls.is_rdna_aiter_enabled() and cls._TRITON_UNIFIED_ATTN_ENABLED
+
+    @classmethod
     @if_aiter_supported
     def is_linear_enabled(cls) -> bool:
         return cls._AITER_ENABLED and cls._LINEAR_ENABLED
