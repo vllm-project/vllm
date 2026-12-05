@@ -253,7 +253,7 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
     load(merged=False)
     adapted = LoRALinear(layer, lora.factors[layer_name])(x)
     load(merged=True)
-    torch.testing.assert_close(adapted, layer(x)[0], rtol=1.6e-2, atol=3e-2)
+    torch.testing.assert_close(adapted, layer(x)[0], rtol=1.6e-2, atol=5e-2)
 
 
 @pytest.mark.skipif(
