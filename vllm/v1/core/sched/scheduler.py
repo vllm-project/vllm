@@ -74,8 +74,9 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.kv_hints.actions import SetPriority
+from vllm.v1.kv_hints.actions import Invalidate, SetPriority
 from vllm.v1.kv_hints.dispatch import KvHintDispatcher, UnsupportedExecutor
+from vllm.v1.kv_hints.g1 import G1InvalidateExecutor
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkloadTally,
     make_scheduled_workload,
@@ -421,6 +422,12 @@ class Scheduler(SchedulerInterface):
             UnsupportedExecutor(
                 frozenset({"GPU"}), reason="No G1 priority executor is configured"
             ),
+        )
+        self.kv_hint_dispatcher.register(
+            "vllm.invalidate",
+            "1.0",
+            Invalidate,
+            G1InvalidateExecutor(self.kv_cache_manager),
         )
         # TODO: Let KV connectors offer executors for vllm.* actions (for
         # example Mooncake Store or CPU offload) and register them here.

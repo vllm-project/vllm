@@ -38,3 +38,24 @@ class SetPriority(  # type: ignore[call-arg]
                 "token_range and output_tokens name blocks that the request "
                 "creates, so they need apply_at: completion"
             )
+
+
+class Invalidate(  # type: ignore[call-arg]
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    """`vllm.invalidate`: remove blocks from the prefix cache.
+
+    The named blocks are no longer cache hits. A running request that holds a
+    block keeps using it.
+    """
+
+    apply_at: ApplyAt
+    blocks: Blocks
+    location: Location
+
+    def __post_init__(self) -> None:
+        if self.apply_at == "admission" and not isinstance(self.blocks, BlockHashes):
+            raise ValueError(
+                "token_range and output_tokens name blocks that the request "
+                "creates, so they need apply_at: completion"
+            )

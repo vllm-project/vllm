@@ -79,3 +79,30 @@ Payload fields:
 - `extra_args` is optional. It carries options for the executor, such as a hard pin, and the executor decides what they mean.
 
 A G1 executor implements `KvHintExecutor[SetPriority]` in `dispatch.py` for the `GPU` location. Until one is registered, the scheduler registers an `UnsupportedExecutor`, which reports each valid hint as `unsupported` at its hook.
+
+## INVALIDATE
+
+`vllm.invalidate` removes blocks from the prefix cache. Later requests do not get cache hits on these blocks. A running request that holds a block keeps using it. When the blocks are freed, vLLM reuses them first.
+
+Codex compaction is an example. A compaction request replaces the old history of a session with a summary. The old history, the summary prompt, and the summary output are then not used again. In this example, the stable system prompt and tools end at token 6000. The compaction request carries this action:
+
+```json
+{
+  "action_id": "drop-compacted-history",
+  "action_type": "vllm.invalidate",
+  "action_version": "1.0",
+  "payload": {
+    "apply_at": "completion",
+    "blocks": {"type": "token_range", "start": 6000, "end": null},
+    "location": "GPU"
+  }
+}
+```
+
+The range starts at token 6000 and has no end. Thus it covers the old history, the summary prompt, and the summary output. The system prompt and tools stay in the cache.
+
+Payload fields:
+
+- `apply_at`: `token_range` and `output_tokens` need `completion`, because the carrying request creates those blocks.
+- `blocks`: the executor removes every block that holds a token of the range. `block_hashes` is `unsupported` for now. It needs a lookup by 64-bit hash.
+- `location`: only `GPU` has an executor. KVCR removes copies in the CPU tier with its own `kv.invalidate` action.
