@@ -211,10 +211,13 @@ def test_backend_selection(
                                 "FlashInfer MLA only supports block_size 32 or 64"
                             )
                         backend = get_attn_backend(
-                            576, torch.float16, None, use_mla=use_mla
+                            576, torch.bfloat16, None, use_mla=use_mla
                         )
                         expected = "FLASHINFER_MLA"
                         assert backend.get_name() == expected
+                        # Its decode kernels take BF16 or FP8 queries only.
+                        with pytest.raises(ValueError):
+                            get_attn_backend(576, torch.float16, None, use_mla=use_mla)
                     elif name == "FLASHMLA":
                         if block_size != 64:
                             # FlashMLA only supports block_size == 64
