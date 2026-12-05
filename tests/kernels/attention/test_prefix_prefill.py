@@ -486,6 +486,86 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
     torch.testing.assert_close(output, expected.to(dtype).expand_as(output))
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm Triton decode")
+# 544 is not a power of two, so the kernel reads it in 32-token tiles.
+@pytest.mark.parametrize("block_size", [16, 32, 544])
+@torch.inference_mode()
+def test_paged_decode_sliding_window_skips_out_of_window_blocks(
+    block_size: int,
+) -> None:
+    """Sliding-window decode matches a torch reference and skips out-of-window KV blocks.
+
+    The reference attends to the last `window` keys. Sequence lengths sit on and next to the
+    tile boundary `window + m * block_size`, so a wrongly skipped in-window tile changes the output.
+    Blocks wholly before the window hold NaN; the output must still have the same bits.
+    """
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+    dtype = torch.bfloat16
+    num_heads, num_kv_heads, head_size, window = 8, 2, 128, 128
+    boundary = [window + m * block_size + d for m in (0, 1, 2) for d in (-1, 0, 1)]
+    seq_lens = [5, window, window + 1, *boundary, 8192 + 17]
+    num_seqs = len(seq_lens)
+    max_blocks = max(math.ceil(s / block_size) for s in seq_lens)
+    num_blocks = num_seqs * max_blocks
+    x = 16 // dtype.itemsize
+    query = torch.randn(num_seqs, num_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(
+        num_blocks, num_kv_heads, head_size // x, block_size, x, dtype=dtype
+    )
+    value_cache = torch.randn(
+        num_blocks, num_kv_heads, head_size, block_size, dtype=dtype
+    )
+    block_table = torch.randperm(num_blocks, dtype=torch.int32).view(num_seqs, -1)
+    before_window = torch.zeros(num_blocks, dtype=torch.bool)
+    for i, seq_len in enumerate(seq_lens):
+        first_block = max(seq_len - window, 0) // block_size
+        before_window[block_table[i, :first_block].long()] = True
+    scale = 1.0 / head_size**0.5
+
+    def run() -> torch.Tensor:
+        output = torch.empty_like(query)
+        one = torch.tensor(1.0, dtype=torch.float32)
+        chunked_prefill_paged_decode(
+            query=query,
+            key=None,
+            value=None,
+            output=output,
+            kv_cache_dtype="auto",
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=block_table,
+            query_start_loc=torch.arange(num_seqs + 1, dtype=torch.int32),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            max_seq_len=max(seq_lens),
+            max_query_len=1,
+            k_scale=one,
+            v_scale=one,
+            sliding_window=window,
+        )
+        return output
+
+    # Torch reference: attention over the last `window` keys of each sequence, in float32.
+    group = num_heads // num_kv_heads
+    ref = torch.empty(query.shape, dtype=torch.float32)
+    for i, seq_len in enumerate(seq_lens):
+        pos = torch.arange(max(seq_len - window, 0), seq_len, device=query.device)
+        blk = block_table[i, pos // block_size].long()
+        off = pos % block_size
+        k = key_cache[blk, :, :, off, :].float().reshape(len(pos), num_kv_heads, head_size)
+        v = value_cache[blk, :, :, off].float()
+        q = query[i].float().view(num_kv_heads, group, head_size)
+        p = torch.einsum("kgd,nkd->kgn", q, k).mul(scale).softmax(dim=-1)
+        ref[i] = torch.einsum("kgn,nkd->kgd", p, v).reshape(num_heads, head_size).cpu()
+
+    clean = run()
+    torch.testing.assert_close(clean.float(), ref.to(clean.device), atol=2e-2, rtol=2e-2)
+
+    key_cache[before_window] = float("nan")
+    value_cache[before_window] = float("nan")
+    torch.testing.assert_close(run(), clean, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
 @pytest.mark.parametrize("num_queries_per_kv", NUM_QUERIES_PER_KV)
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
