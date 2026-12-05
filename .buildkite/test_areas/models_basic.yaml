@@ -686,6 +686,8 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/models/nemotron_shortcut/
+  - vllm/model_executor/models/pixtral.py
+  - vllm/model_executor/layers/activation.py
   - tests/models/nemotron_shortcut/
   working_dir: "/vllm-workspace/"
   commands:
