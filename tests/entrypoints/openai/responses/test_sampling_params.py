@@ -80,6 +80,17 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.thinking_token_budget == 128
         assert sampling_params.extra_args == {"custom": "value"}
 
+    def test_min_tokens_mapping(self):
+        """Test that min_tokens is correctly mapped to SamplingParams."""
+        request = ResponsesRequest(
+            model="test-model",
+            input="test input",
+            min_tokens=25,
+        )
+
+        sampling_params = request.to_sampling_params(default_max_tokens=1000)
+        assert sampling_params.min_tokens == 25
+
     def test_stop_string_conversion(self):
         """Test that single stop string is converted to list."""
         request = ResponsesRequest(
@@ -105,6 +116,7 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.stop == []  # Empty list
         assert sampling_params.min_tokens == 0
         assert sampling_params.thinking_token_budget is None
+        assert sampling_params.min_tokens == 0
         assert sampling_params.extra_args == {}  # Empty dict
 
     def test_null_top_logprobs_is_same_as_omitted(self):
