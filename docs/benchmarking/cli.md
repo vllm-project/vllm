@@ -885,18 +885,18 @@ GPU KV cache size: 15,728,640 tokens
 Maximum concurrency for 8,192 tokens per request: 1920
 ```
 
-Where:
+The startup concurrency figure estimates how many sequences the KV cache can
+hold at the stated length. It is a memory-sizing estimate, not a request rate or
+an SLA limit. The server's `--max-num-seqs` limits how many sequences the
+scheduler can process per iteration; the benchmark's `--max-concurrency`
+independently limits outstanding client requests.
 
-- GPU KV cache size: Total tokens that can be cached across all concurrent requests
-- Maximum concurrency: Theoretical maximum concurrent requests for the given `max_model_len`
-- Calculation: `max_concurrency = kv_cache_size / max_model_len`
-
-Using KV cache metrics for load pattern configuration:
-
-- For Capacity Planning: Set `--max-concurrency` to 80-90% of the reported maximum to test realistic resource constraints
-- For SLA Validation: Use the reported maximum as your SLA limit to ensure compliance testing matches production capacity
-- For Realistic Testing: Monitor memory usage when approaching theoretical limits to understand sustainable request rates
-- Request rate guidance: Use the KV cache size to estimate sustainable request rates for your specific workload and sequence lengths
+For capacity planning, use the KV cache estimate and scheduler configuration to
+choose an initial range of loads. For an SLA, sweep request rate and concurrency
+using representative arrival patterns, prompt and output lengths, and cache
+conditions. Report the highest tested load that meets your latency and error-rate
+targets, including time to first token (TTFT) and time per output token (TPOT)
+where applicable.
 
 </details>
 
