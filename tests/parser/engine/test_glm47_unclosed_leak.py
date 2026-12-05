@@ -171,6 +171,28 @@ class TestUnclosedToolRegion:
         assert "WriteNot" in content
         assert "def main():" in content
 
+    def test_content_same_batch_leak_suppressed(self, parser, mock_request):
+        # bzsuni pin: real prose before the region must beat the leak
+        # guard regardless of chunk boundary — same batch returns just OK.
+        # THINK_END closes reasoning first: without it "OK." is reasoning,
+        # not content, and the leak legitimately fires (no content latch).
+        mock_request.tools = [WRITE_TOOL]
+        text = f"{THINK_END}OK.{TOOL_CALL_START}Wri"
+        reasoning, content, tool_calls = parser.parse(text, mock_request)
+        assert not tool_calls
+        assert content == "OK."
+
+    def test_content_split_batch_leak_suppressed(self, parser, mock_request):
+        # the same stream split after the period returns the same content
+        mock_request.tools = [WRITE_TOOL]
+        first = parser.parse_delta(f"{THINK_END}OK.", [], mock_request, finished=False)
+        assert first and first.content == "OK."
+        second = parser.parse_delta(
+            f"{TOOL_CALL_START}Wri", [], mock_request, finished=True
+        )
+        assert not (second and second.tool_calls)
+        assert not (second and second.content and "Wri" in second.content)
+
 
 class TestMinimaxUnclosedToolRegion:
     """The engine-level leak guard is parser-agnostic: minimax_m2 rides

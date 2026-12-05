@@ -925,6 +925,8 @@ class ParserEngine(Parser):
                         self._deferred_content += event.value
                     else:
                         content_parts.append(event.value)
+                        if event.value.strip():
+                            self._content_has_nonws = True
                 case EventType.REASONING_CHUNK:
                     reasoning_parts.append(event.value)
                 case EventType.REASONING_END:
@@ -979,7 +981,9 @@ class ParserEngine(Parser):
             deferred_now = self._deferred_content[len(carried_deferred) :]
             if carried_deferred:
                 content_parts.insert(0, carried_deferred)
-            if deferred_now:
+            if deferred_now and (
+                deferred_now.strip() or not (self._content_has_nonws and finished)
+            ):
                 content_parts.append(deferred_now)
             self._deferred_content = ""
 
