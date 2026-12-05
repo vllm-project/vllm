@@ -586,22 +586,29 @@ def test_rust_frontend_uses_pulled_object_storage_model(
 
 
 @pytest.mark.parametrize(
-    ("runner_type", "architecture", "logprobs_mode", "expected"),
+    ("runner_type", "architecture", "logprobs_mode", "knowline_config", "expected"),
     [
-        ("generate", "Qwen3ForCausalLM", "raw_logprobs", "NextTokenStrategy"),
+        ("generate", "Qwen3ForCausalLM", "raw_logprobs", None, "NextTokenStrategy"),
         # Forwarded even though the Rust frontend refuses it at startup.
-        ("generate", "Qwen3_5ForSlotDecision", "raw_logprobs", "SlotLMStrategy"),
-        ("pooling", "D3ForSequenceClassification", "raw_logits", "D3Strategy"),
+        (
+            "generate",
+            "Qwen3_5ForConditionalGeneration",
+            "raw_logprobs",
+            {},
+            "KnowLineStrategy",
+        ),
+        ("generate", "Qwen3_5ForSlotDecision", "raw_logprobs", None, "SlotLMStrategy"),
+        ("pooling", "D3ForSequenceClassification", "raw_logits", None, "D3Strategy"),
         # Where Python answers 501, nothing is forwarded: architectures
         # without a read strategy, and the cases select_read_strategy refuses.
-        ("generate", "LlamaForCausalLM", "raw_logprobs", None),
-        ("generate", "Qwen3ForCausalLM", "raw_logits", None),
-        ("pooling", "Qwen3ForCausalLM", "raw_logprobs", None),
-        ("generate", "D3ForSequenceClassification", "raw_logprobs", None),
+        ("generate", "LlamaForCausalLM", "raw_logprobs", None, None),
+        ("generate", "Qwen3ForCausalLM", "raw_logits", None, None),
+        ("pooling", "Qwen3ForCausalLM", "raw_logprobs", None, None),
+        ("generate", "D3ForSequenceClassification", "raw_logprobs", None, None),
     ],
 )
 def test_rust_frontend_receives_decisions_read_strategy(
-    monkeypatch, runner_type, architecture, logprobs_mode, expected
+    monkeypatch, runner_type, architecture, logprobs_mode, knowline_config, expected
 ):
     """The launcher forwards the read strategy Python's table picks, so the
     Rust frontend keeps no copy of the table."""
@@ -619,6 +626,7 @@ def test_rust_frontend_receives_decisions_read_strategy(
         runner_type=runner_type,
         architecture=architecture,
         logprobs_mode=logprobs_mode,
+        hf_config=SimpleNamespace(knowline_config=knowline_config),
     )
 
     class _FakeProc:

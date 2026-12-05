@@ -402,6 +402,46 @@ vllm serve LiquidAI/d1-3B
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
 
+### KnowLine
+
+KnowLine checkpoints share the Qwen3.5 architecture and opt in to the trained
+decision prompt with a `knowline_config` object in the model config. To serve a
+checkpoint that omits the marker, pass it on the command line.
+
+```bash
+vllm serve PelaAI/KnowLine-35B-A3B-Gen1.5 \
+    --hf-overrides '{"knowline_config": {}}'
+```
+
+The model reads chat states as turns and other JSON states as indented text.
+Each question supplies its own instructions. Missing or null instructions use
+the checkpoint's default question. Explicit empty values (`""`, `[]`, or
+`{}`) leave the question heading empty. The model accepts text inputs only and
+rejects top-level instructions and requests that enable thinking.
+
+At startup the server finds 255 labels that each add one token after
+`Answer:`. A tokenizer with fewer valid labels disables the decisions
+endpoints and the server logs the reason.
+
+Gen1.5 reads the state and question twice when the single-pass request fits
+`twice_max_tokens` (default 3000), including a request exactly at the bound.
+The cutoff counts the shared state once. Usage counts both copies in each
+doubled prompt. To use one pass for every request, set
+`--hf-overrides '{"knowline_config": {"twice_max_tokens": 0}}'`. Include any
+other checkpoint marker fields you need because the override replaces the
+whole object.
+
+The reference server uses FP8 weights with an FP32 LM head. To match those
+settings, pass `--quantization fp8_per_tensor` and include
+`"head_dtype": "float32"` alongside the marker in `--hf-overrides`.
+Lower precision can tie closely scored options.
+
+- `/v1/systemone` supports up to 255 choices or score levels. A `noul`
+  returns the probability of true. Choices and scores report one minus the
+  normalized entropy as confidence. A score echoes the criteria in its legend.
+- `/v1/decisions` keeps the OpenAI-style response shapes and confidence,
+  with up to 26 choices, 10 score levels, and a probability for predicates.
+
 ### Mammoth-1 and Elephant-1
 
 Base Labs [`baselabs/mammoth-1`](https://huggingface.co/baselabs/mammoth-1)
