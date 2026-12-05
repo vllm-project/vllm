@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
@@ -69,9 +70,11 @@ class ErgoMLP(nn.Module):
         config: ErgoConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         assert config.first_dense_intermediate_size is not None
+        self.sequence_parallel = sequence_parallel
         self.up = ColumnParallelLinear(
             config.hidden_size,
             config.first_dense_intermediate_size,
@@ -83,15 +86,19 @@ class ErgoMLP(nn.Module):
             config.first_dense_intermediate_size,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Under sequence parallelism `x` and the output are token shards."""
+        if self.sequence_parallel:
+            x = sp_all_gather(x)
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
-        return output
+        return sp_reduce_scatter(output) if self.sequence_parallel else output
 
 
 class ErgoMoE(nn.Module):
