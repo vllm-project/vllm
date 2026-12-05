@@ -77,6 +77,7 @@ If you frequently encounter preemptions, consider the following actions:
 
 - Leave `gpu_memory_utilization` unset, or increase it. With the extensible KV cache (the default on CUDA and ROCm) it defaults to 1.0, and a lower value takes memory away from the KV cache; elsewhere it defaults to 0.92 and sets the fraction of device memory vLLM uses. See [GPU Memory Utilization](#gpu-memory-utilization).
 - Decrease `max_num_seqs` or `max_num_batched_tokens`. This reduces the number of concurrent requests in a batch, thereby requiring less KV cache space.
+- Enable `--scheduler-reserve-running-prefills` if you set `--long-prefill-token-threshold`. Long prompts then prefill in chunks at the same time, and by default each one is admitted while its own prompt fits, so together they can run out of KV cache and preempt each other. With the flag, a new prompt also leaves room for the blocks that running prefills still need. It is off by default because it can delay a request that would have fit in time.
 - Increase `tensor_parallel_size`. This shards model weights across GPUs, allowing each GPU to have more memory available for KV cache. However, increasing this value may cause excessive synchronization overhead.
 - Increase `pipeline_parallel_size`. This distributes model layers across GPUs, reducing the memory needed for model weights on each GPU, indirectly leaving more memory available for KV cache. However, increasing this value may cause latency penalties.
 

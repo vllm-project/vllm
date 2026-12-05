@@ -2218,6 +2218,186 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+def _step(scheduler: Scheduler, finished_recving: set[str] | None = None):
+    """Run one step: prefill chunks sample nothing, the others one token."""
+    output = scheduler.schedule()
+    req_ids = list(output.num_scheduled_tokens)
+    sampled = [[] if scheduler.requests[r].is_prefill_chunk else [7] for r in req_ids]
+    kv_output = KVConnectorOutput(finished_recving=finished_recving)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=sampled,
+            kv_connector_output=kv_output if finished_recving else None,
+        ),
+    )
+    return output
+
+
+def _step_until_finished(scheduler: Scheduler, requests: list[Request]) -> None:
+    for _ in range(100):
+        if all(request.is_finished() for request in requests):
+            return
+        _step(scheduler)
+    raise AssertionError("requests did not finish")
+
+
+def _reserving_scheduler(**kwargs) -> Scheduler:
+    """100 usable blocks: one 960-token (60-block) prompt fits, two do not."""
+    defaults = dict(
+        max_num_batched_tokens=512,
+        max_model_len=2048,
+        long_prefill_token_threshold=128,
+        num_blocks=101,
+        scheduler_reserve_running_prefills=True,
+    )
+    return create_scheduler(**(defaults | kwargs))
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_reserve_running_prefills_holds_back_second_prompt(reserve: bool):
+    """By default a second long prompt starts beside the first even though both
+    do not fit. With the flag it waits until the first has finished, and neither
+    is preempted."""
+    scheduler = _reserving_scheduler(
+        scheduler_reserve_running_prefills=reserve, enable_prefix_caching=True
+    )
+    first, second = create_requests(num_requests=2, num_tokens=960, max_tokens=2)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    # The first chunk leaves 92 free blocks: enough for the second prompt, but
+    # the first still needs 52 of them.
+    expected = {"0": 128} if reserve else {"0": 128, "1": 128}
+    assert _step(scheduler).num_scheduled_tokens == expected
+    if reserve:
+        _step_until_finished(scheduler, [first, second])
+        assert [first.num_preemptions, second.num_preemptions] == [0, 0]
+
+
+def test_reserve_running_prefills_admits_once_blocks_are_free():
+    """A held-back request starts as soon as the blocks it needs are free: here
+    when a short request finishes, while a long one is still prefilling."""
+    scheduler = _reserving_scheduler()
+    [long] = create_requests(1, num_tokens=960, max_tokens=2, req_ids=["long"])
+    [short] = create_requests(1, num_tokens=160, max_tokens=2, req_ids=["short"])
+    [new] = create_requests(1, num_tokens=496, max_tokens=2, req_ids=["new"])
+    for request in (long, short, new):
+        scheduler.add_request(request)
+
+    # Until the short request has finished, the new prompt's 31 blocks do not
+    # fit beside what the two others still need. Then they fit beside the long
+    # one, which is still prefilling.
+    for _ in range(3):
+        _step(scheduler)
+        assert new.status == RequestStatus.WAITING
+    assert short.is_finished()
+    assert long.num_computed_tokens < long.num_prompt_tokens
+    assert "new" in _step(scheduler).num_scheduled_tokens
+
+
+def test_reserve_running_prefills_counts_only_unallocated_blocks():
+    """A running prefill reserves only the blocks it has not allocated yet, and a
+    cached prefix the new request shares is not counted again."""
+    scheduler = _reserving_scheduler(num_blocks=81, enable_prefix_caching=True)
+    [prefix] = create_requests(1, num_tokens=640, max_tokens=1, same_prompt=True)
+    scheduler.add_request(prefix)
+    _step_until_finished(scheduler, [prefix])
+    for i in range(1, 4):
+        scheduler.add_request(
+            Request(
+                request_id=str(i),
+                prompt_token_ids=[0] * 640 + [i] * 320,
+                sampling_params=SamplingParams(max_tokens=2),
+                pooling_params=None,
+                block_hasher=get_request_block_hasher(16, sha256),
+            )
+        )
+
+    # Each request reuses the 40 cached prefix blocks and needs 20 more. The
+    # second fits exactly (20 + 12 left for the first, of 32 free); the third
+    # does not (20 + 12 + 12, of 24 free).
+    assert _step(scheduler).num_scheduled_tokens == {"1": 128, "2": 128}
+
+
+@pytest.mark.parametrize(
+    ("priority", "admitted"),
+    [(0, True), (1, False), (2, False)],
+    ids=["higher", "equal", "lower"],
+)
+def test_reserve_running_prefills_by_priority(priority: int, admitted: bool):
+    """Under the priority policy only the running prefills the new request would
+    not preempt are counted: higher priority, or the same priority and an
+    earlier arrival. A higher-priority request still preempts as before."""
+    scheduler = _reserving_scheduler(scheduling_policy="priority")
+    running, new = create_requests_with_priority(
+        num_requests=2, priorities=[1, priority], num_tokens=960, max_tokens=2
+    )
+    scheduler.add_request(running)
+    _step(scheduler)
+    scheduler.add_request(new)
+    _step(scheduler)
+
+    expected = RequestStatus.RUNNING if admitted else RequestStatus.WAITING
+    assert new.status == expected
+    _step_until_finished(scheduler, [running, new])
+    preemptions = [running.num_preemptions, new.num_preemptions]
+    assert preemptions == ([1, 0] if admitted else [0, 0])
+
+
+def test_reserve_running_prefills_leaves_async_loads_unchanged():
+    """The flag changes no async KV load decision: neither a new load's admission
+    nor the promotion of a load whose KV has arrived, which holds its blocks."""
+
+    def load_statuses(reserve: bool) -> list[RequestStatus]:
+        scheduler = create_scheduler(
+            max_num_batched_tokens=64,
+            long_prefill_token_threshold=32,
+            num_blocks=21,
+            use_kv_connector=mock_kv(matched_tokens=32, is_async=True),
+            scheduler_reserve_running_prefills=reserve,
+        )
+        params = SamplingParams(max_tokens=2, skip_reading_prefix_cache=True)
+        [local] = create_requests(1, 192, req_ids=["local"], sampling_params=params)
+        [load] = create_requests(1, num_tokens=160, req_ids=["load"])
+        scheduler.add_request(local)
+        _step(scheduler)
+        scheduler.add_request(load)
+        _step(scheduler)
+        started = load.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        statuses = [load.status]
+        # The worker reports the KV as received only for a load it started.
+        _step(scheduler, {"load"} if started else None)
+        statuses.append(load.status)
+        _step(scheduler)
+        return statuses + [load.status]
+
+    # When the load arrives, 14 blocks are free and the local prefill still needs
+    # 6: the load's 10 blocks fit in the 14, not in the other 8. When it is
+    # promoted, 8 are free, it needs 8 more, and the local prefill 2 more.
+    assert load_statuses(reserve=True) == load_statuses(reserve=False)
+
+
+@pytest.mark.parametrize(("num_blocks", "admitted"), [(81, True), (71, False)])
+def test_reserve_running_prefills_with_sliding_window(num_blocks, admitted):
+    """With sliding window attention a request holds at most its admission cap
+    (37 blocks here), so a running prefill reserves up to that cap only."""
+    scheduler = _reserving_scheduler(
+        num_blocks=num_blocks,
+        kv_cache_layer_config=new_sliding_window_layer(sliding_window=64),
+    )
+    first, second = create_requests(num_requests=2, num_tokens=960, max_tokens=2)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    # After the first chunk the second prompt needs 37 blocks and the first 29
+    # more (37 - 8): 66 fit in 72 free blocks, not in 62.
+    _step(scheduler)
+    expected = RequestStatus.RUNNING if admitted else RequestStatus.WAITING
+    assert second.status == expected
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()
