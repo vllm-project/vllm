@@ -372,7 +372,7 @@ def maybe_make_prepare_finalize(
 
         # MXFP4 activations are dispatched as packed FP4 with their e8m0
         # block scales, which the experts consume without re-quantizing.
-        use_fp4_dispatch = quant_config.use_mxfp4_w4a4
+        use_fp4_dispatch = moe.use_mori_fp4_dispatch(quant_config)
         # Experts that quantize their BF16 input to group-32 MXFP8 themselves
         # say so in the quant config. Doing that in prepare() instead means a
         # token is quantized once by the rank that owns it rather than once
