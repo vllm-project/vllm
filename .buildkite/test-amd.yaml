@@ -660,6 +660,19 @@ steps:
   commands:
   - find tests/compile/fullgraph/ -name 'test_*.py' -not -name 'test_full_cudagraph.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'
 
+- label: ":amd: (MI300 DPX) PyTorch Nightly Dependency Override Check" # TBD
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
+  dind: false
+  agent_pool: mi300_dpx
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - requirements/test/nightly-torch.txt
+  - vllm/platforms/rocm.py
+  commands:
+  - bash tests/standalone_tests/pytorch_nightly_dependency.sh
+
 - label: ":amd: (MI300) Distributed Compile (Inductor Partition)" # TBD
   timeout_in_minutes: 75
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx942nightly, amdmi300]
