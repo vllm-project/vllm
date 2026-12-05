@@ -1575,7 +1575,7 @@ class SparseAttnIndexer(CustomOp):
         assert isinstance(q_quant, torch.Tensor), (
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
         )
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx90a, on_gfx950
 
         if (
             rocm_aiter_ops.is_enabled()
@@ -1584,6 +1584,9 @@ class SparseAttnIndexer(CustomOp):
             # its cache insert, MQA logits, and top-k fallbacks are implemented
             # by local Triton/C++ kernels and do not require the aiter package.
             or on_gfx950()
+            # gfx90a (CDNA 2) is below the AITER floor; it runs the same op
+            # with the fp16-widening Triton paged MQA-logits kernel.
+            or on_gfx90a()
         ):
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,
@@ -1613,7 +1616,7 @@ class SparseAttnIndexer(CustomOp):
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "
-            "native architecture (gfx950)."
+            "native architecture (gfx950, gfx90a)."
         )
 
     def forward_cpu(
