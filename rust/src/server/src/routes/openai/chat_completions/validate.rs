@@ -3,6 +3,7 @@
 
 use super::types::ChatCompletionRequest;
 use crate::error::{ApiError, bail_invalid_request};
+use crate::routes::openai::utils::types::{ToolChoice, ToolChoiceObject};
 
 /// Validate OpenAI chat-completions protocol invariants and reject
 /// unimplemented request fields.
@@ -37,6 +38,24 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
         bail_invalid_request!(
             param = "prompt_logprobs",
             "prompt_logprobs are not available when stream=true."
+        );
+    }
+
+    // Like Python, a `json`, `regex` or `choice` constraint can't be combined
+    // with a named function `tool_choice`.
+    let has_constraint = request.structured_outputs.as_ref().is_some_and(|params| {
+        ["json", "regex", "choice"]
+            .iter()
+            .any(|key| params.get(key).is_some_and(|value| !value.is_null()))
+    });
+    if has_constraint
+        && matches!(
+            request.tool_choice,
+            Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
+        )
+    {
+        bail_invalid_request!(
+            "You can only either use constraints for structured outputs or tools, not both."
         );
     }
 
@@ -82,6 +101,7 @@ mod tests {
     use serde_json::json;
 
     use super::validate_request;
+    use crate::error::ApiError;
     use crate::routes::openai::chat_completions::types::ChatCompletionRequest;
     use crate::routes::openai::utils::structured_outputs::ResponseFormat;
     use crate::routes::openai::utils::types::{
@@ -304,5 +324,57 @@ mod tests {
         };
 
         validate_request(&request).expect("tool_choice=none is ok");
+    }
+
+    #[test]
+    fn validate_request_rejects_structured_outputs_with_named_tool_choice() {
+        let request = |structured_outputs: serde_json::Value, tool_choice: serde_json::Value| {
+            serde_json::from_value::<ChatCompletionRequest>(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+                "tool_choice": tool_choice,
+                "structured_outputs": structured_outputs,
+            }))
+            .expect("parse request")
+        };
+        let named = json!({"type": "function", "function": {"name": "f"}});
+
+        for constraint in [
+            json!({"choice": ["yes", "no"]}),
+            json!({"regex": "[0-9]+"}),
+            json!({"json": {"type": "object"}}),
+        ] {
+            let error = validate_request(&request(constraint.clone(), named.clone()))
+                .expect_err("a constraint with a named tool should be rejected");
+            assert!(
+                matches!(
+                    &error,
+                    ApiError::InvalidRequest { message, param: None }
+                        if message == "You can only either use constraints for structured outputs or tools, not both."
+                ),
+                "{constraint}: {error:?}"
+            );
+            // `allowed_tools` has no Python counterpart, and with mode auto
+            // Rust still applies the constraint.
+            let allowed_tools = |mode| {
+                json!({
+                    "type": "allowed_tools",
+                    "allowed_tools": {"mode": mode, "tools": [{"type": "function", "function": {"name": "f"}}]}
+                })
+            };
+            for tool_choice in [
+                json!("none"),
+                json!("auto"),
+                json!("required"),
+                allowed_tools("auto"),
+                allowed_tools("required"),
+            ] {
+                validate_request(&request(constraint.clone(), tool_choice.clone()))
+                    .unwrap_or_else(|error| panic!("{constraint} with {tool_choice}: {error:?}"));
+            }
+        }
+        validate_request(&request(json!({"grammar": "root ::= \"x\""}), named))
+            .expect("only json, regex and choice count as constraints");
     }
 }
