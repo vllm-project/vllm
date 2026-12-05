@@ -93,11 +93,8 @@ class LargeStepMoE:
         wts = topk_weights.float().reshape(-1).contiguous()
         b = self.scratch
         tab, cnt = b.table.data_ptr(), b.count.data_ptr()
-        # `_run_compiled`, not the launcher itself: a flyc.jit launcher compiles
-        # on every call unless its compiled callable is cached on the launcher.
-        # The mono path caches (`mono/runner.py`), and this block did not, so it
-        # recompiled six kernels per layer per step: 178 ms for one layer, flat
-        # from 42 to 256 rows, measured on MI325X 4 Dec 2026.
+        # Reuse each launcher's compiled callable via _run_compiled so eager
+        # steps do not recompile.
         _run_compiled(self.sort, ids.data_ptr(), p, tab, cnt, st)
         xb, xs = b.xb, b.xs
         x = x.contiguous()
