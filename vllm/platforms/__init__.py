@@ -141,6 +141,8 @@ def rocm_platform_plugin() -> str | None:
 
 
 def xpu_platform_plugin() -> str | None:
+    if os.environ.get("VLLM_API_SERVER_NO_XPU") == "1":
+        return "vllm.platforms.xpu.XPUPlatform"
     is_xpu = False
     logger.debug("Checking if XPU platform is available.")
     try:

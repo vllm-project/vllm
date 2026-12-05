@@ -359,6 +359,10 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:
+        if os.environ.get("VLLM_API_SERVER_NO_XPU") == "1":
+            cached = os.environ.get("VLLM_API_XPU_DEVICE_NAME")
+            if cached:
+                return cached
         return torch.xpu.get_device_name(device_id)
 
     @classmethod
@@ -373,6 +377,10 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
+        if os.environ.get("VLLM_API_SERVER_NO_XPU") == "1":
+            cached = os.environ.get("VLLM_API_XPU_TOTAL_MEMORY")
+            if cached:
+                return int(cached)
         device_props = torch.xpu.get_device_properties(device_id)
         return device_props.total_memory
 
@@ -670,6 +678,10 @@ class XPUPlatform(Platform):
 
     @classmethod
     def device_count(cls) -> int:
+        if os.environ.get("VLLM_API_SERVER_NO_XPU") == "1":
+            cached = os.environ.get("VLLM_API_XPU_DEVICE_COUNT")
+            if cached:
+                return int(cached)
         return torch.xpu.device_count()
 
     @classmethod

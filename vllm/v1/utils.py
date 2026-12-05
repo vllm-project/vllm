@@ -224,6 +224,26 @@ class APIServerProcessManager:
 
         listeners = [*input_listeners, *output_listeners]
         self._listeners = listeners
+        # API server workers only tokenize, render templates, and proxy ZMQ
+        # to EngineCore; they must not initialize an accelerator context
+        # (on XPU/Level Zero, each child process otherwise reserves ~0.4 GiB
+        # of device memory, shrinking KV cache capacity).
+        saved_env: dict[str, str | None] = {}
+        from vllm.platforms import current_platform
+
+        if current_platform.is_xpu():
+            env_overrides = {
+                "VLLM_API_SERVER_NO_XPU": "1",
+                "VLLM_API_XPU_DEVICE_NAME": current_platform.get_device_name(0),
+                "VLLM_API_XPU_TOTAL_MEMORY": str(
+                    current_platform.get_device_total_memory(0)
+                ),
+                "VLLM_API_XPU_DEVICE_COUNT": str(current_platform.device_count()),
+                "ZE_AFFINITY_MASK": "-1",
+            }
+            for k, v in env_overrides.items():
+                saved_env[k] = os.environ.get(k)
+                os.environ[k] = v
         try:
             listener_pairs = zip(
                 range(num_servers), input_listeners, output_listeners, strict=True
@@ -258,6 +278,12 @@ class APIServerProcessManager:
         except BaseException:
             _shutdown_processes_and_cleanup_listeners(self.processes, listeners)
             raise
+        finally:
+            for k, orig in saved_env.items():
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
 
         logger.info("Started %d API server processes", len(self.processes))
 
