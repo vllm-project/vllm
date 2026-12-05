@@ -363,6 +363,21 @@ steps:
   commands:
     - pytest -v -s tests/models/test_minimax_m3_mega_moe.py
 
+- label: ":nvidia: (B200) Ergo MegaMoE"
+  key: ergo-mega-moe-test-b200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - cmake/external_projects/deepgemm.cmake
+  - vllm/models/ergo/nvidia/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/models/common/ops/sequence_parallel.py
+  - tests/models/ergo/test_mega_moe.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/test_mega_moe.py
+
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
   automatic_shard: true

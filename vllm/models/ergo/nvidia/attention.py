@@ -17,6 +17,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 
@@ -29,9 +30,11 @@ class ErgoAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
+        self.sequence_parallel = sequence_parallel
         self.eps = config.rms_norm_eps
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
@@ -47,6 +50,7 @@ class ErgoAttention(nn.Module):
             config.num_attention_heads * config.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
@@ -106,28 +110,32 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Under sequence parallelism `x` and the output are token shards."""
+        if self.sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         qkv, _ = self.wqkv(x)
         if self.fuse_kv_insert:
             q = self._qk_norm_rope_kv_insert(qkv, positions)
-            output, _ = self.wo(self.attn(q, None, None, output_dtype=x.dtype))
-            return output
-        rope = self.rotary_emb
-        ops.fused_qk_norm_rope(
-            qkv,
-            self.wqkv.num_heads,
-            self.wqkv.num_kv_heads,
-            self.wqkv.num_kv_heads,
-            self.head_dim,
-            self.eps,
-            self.q_norm.weight,
-            self.k_norm.weight,
-            None if rope is None else rope.cos_sin_cache,
-            False,
-            None if rope is None else positions,
-        )
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
-        return output
+            output = self.attn(q, None, None, output_dtype=x.dtype)
+        else:
+            rope = self.rotary_emb
+            ops.fused_qk_norm_rope(
+                qkv,
+                self.wqkv.num_heads,
+                self.wqkv.num_kv_heads,
+                self.wqkv.num_kv_heads,
+                self.head_dim,
+                self.eps,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                None if rope is None else rope.cos_sin_cache,
+                False,
+                None if rope is None else positions,
+            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            output = self.attn(q, k, v)
+        output, _ = self.wo(output)
+        return sp_reduce_scatter(output) if self.sequence_parallel else output
 
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor
