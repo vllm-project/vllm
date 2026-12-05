@@ -203,6 +203,23 @@ repos:
       ]
       files: ^(requirements/(common|xpu|test/xpu)\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
     - id: pip-compile
+      alias: pip-compile-kv-connectors-xpu
+      name: pip-compile-kv-connectors-xpu
+      args: [
+        requirements/test/kv_connectors_xpu.in,
+        -c, requirements/xpu.txt,
+        -c, requirements/test/xpu.txt,
+        --override, requirements/test/kv_connectors_xpu.overrides,
+        -o, requirements/test/kv_connectors_xpu.txt,
+        --generate-hashes,
+        # lmcache pulls in the CUDA 13 bindings through cuda-python; keep them out of the XPU image.
+        --no-emit-package, cuda-bindings,
+        --index-strategy, unsafe-best-match,
+        --python-platform, x86_64-manylinux_2_39,
+        --python-version, "3.14",
+      ]
+      files: ^requirements/(common|xpu|test/(xpu|kv_connectors_xpu))\.(in|txt|overrides)$
+    - id: pip-compile
       alias: pip-compile-cpu
       name: pip-compile-cpu
       args: [
