@@ -77,6 +77,12 @@ def use_media_request_budgets(budgets: MediaRequestBudgets) -> Iterator[None]:
         _media_request_budgets.reset(token)
 
 
+def get_prompt_embeds_budget() -> TensorDecodeBudget | None:
+    """Return the prompt-embedding budget for the active request, if any."""
+    budgets = _media_request_budgets.get()
+    return budgets.prompt_embeds if budgets is not None else None
+
+
 if TYPE_CHECKING:
     import torch
     import transformers

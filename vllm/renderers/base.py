@@ -57,6 +57,7 @@ from vllm.utils.sparse_utils import TensorDecodeBudget
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
+from .chat_utils.item_tracker import get_prompt_embeds_budget
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -615,7 +616,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        budget = TensorDecodeBudget()
+        budget = get_prompt_embeds_budget() or TensorDecodeBudget()
         return [
             self.render_prompt(prompt, prompt_embeds_budget=budget)
             for prompt in prompts
@@ -644,7 +645,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        budget = TensorDecodeBudget()
+        budget = get_prompt_embeds_budget() or TensorDecodeBudget()
         rendered_prompts = []
         for prompt in prompts:
             rendered_prompts.append(
@@ -1586,7 +1587,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
 
-        prompt_embeds_budget = TensorDecodeBudget()
+        prompt_embeds_budget = get_prompt_embeds_budget() or TensorDecodeBudget()
         rendered = [
             self._render_messages_with_budget(
                 conversation, chat_params, prompt_embeds_budget, tok_params
@@ -1645,7 +1646,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             chat_params = replace(chat_params, media_io_kwargs=merged_media_io_kwargs)
 
-        prompt_embeds_budget = TensorDecodeBudget()
+        prompt_embeds_budget = get_prompt_embeds_budget() or TensorDecodeBudget()
         rendered = [
             self._render_messages_async_with_budget(
                 conversation, chat_params, prompt_embeds_budget, tok_params

@@ -256,7 +256,7 @@ def _build_mixed_prompt_embeds(
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
     if max_bytes > 0:
         tensor_bytes = sum(
-            tensor.numel() * tensor.element_size() for tensor in prompt_embeds_tensors
+            tensor.untyped_storage().nbytes() for tensor in prompt_embeds_tensors
         )
         combined_bytes = total_len * hidden_size * torch.empty(
             (), dtype=dtype
@@ -1656,6 +1656,47 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             tensors = tensors[-num_placeholders:] if side == "left" else tensors[
                 :num_placeholders
             ]
+
+        if tok_params is not None and tok_params.truncate_prompt_tokens is not None:
+            expanded_length = len(token_ids) - num_placeholders + sum(
+                tensor.shape[0] for tensor in tensors
+            )
+            truncation = tok_params._truncation_slice(
+                self.tokenizer, expanded_length
+            )
+            if truncation is not None:
+                keep_start, keep_stop, _ = truncation.indices(expanded_length)
+                new_token_ids: list[int] = []
+                new_tensors: list[torch.Tensor] = []
+                tensor_index = 0
+                expanded_offset = 0
+                for token_id in token_ids:
+                    if token_id != placeholder_token_id:
+                        if keep_start <= expanded_offset < keep_stop:
+                            new_token_ids.append(token_id)
+                        expanded_offset += 1
+                        continue
+
+                    tensor = tensors[tensor_index]
+                    tensor_index += 1
+                    span_end = expanded_offset + tensor.shape[0]
+                    span_start = max(expanded_offset, keep_start)
+                    span_stop = min(span_end, keep_stop)
+                    if span_start < span_stop:
+                        new_token_ids.append(token_id)
+                        new_tensors.append(
+                            tensor[
+                                span_start - expanded_offset : span_stop
+                                - expanded_offset
+                            ]
+                        )
+                    expanded_offset = span_end
+
+                token_ids[:] = new_token_ids
+                tensors = new_tensors
+
+        if not tensors:
+            return
 
         self._apply_prompt_embeds_to_prompt(
             prompt, list(tensors), placeholder_token_id, budget

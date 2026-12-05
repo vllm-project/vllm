@@ -17,6 +17,10 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt
 from vllm.renderers import TokenizeParams
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import parse_model_prompt, prompt_to_seq
 from vllm.renderers.registry import RENDERER_REGISTRY
@@ -851,6 +855,30 @@ class TestRenderEmbedPrompt:
             _preprocess_prompt(renderer.model_config, payload)
         )
         assert len(results) == 1
+
+    def test_prompt_embed_budget_is_shared_across_render_calls(self, monkeypatch):
+        renderer = _build_renderer(MockModelConfig())
+        tensor = torch.randn(64, 768, dtype=torch.float32)
+        payload = self._create_test_embed_bytes(tensor)
+        archive_bytes = len(pybase64.b64decode(payload))
+        tensor_bytes = tensor.numel() * tensor.element_size()
+        monkeypatch.setattr(
+            "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
+            archive_bytes + tensor_bytes,
+        )
+
+        with use_media_request_budgets(MediaRequestBudgets()):
+            renderer.render_prompts(
+                _preprocess_prompt(renderer.model_config, payload)
+            )
+            with pytest.raises(VLLMValidationError, match="request limit"):
+                renderer.render_prompts(
+                    _preprocess_prompt(renderer.model_config, payload)
+                )
+
+        assert len(
+            renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))
+        ) == 1
 
     def test_prompt_embed_truncation(self):
         renderer = _build_renderer(MockModelConfig())
