@@ -347,6 +347,9 @@ class SchedulerOutput:
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
 
+    # Scheduler-side provenance of drafts verified by this output.
+    realized_tau_verification_epochs: dict[str, int] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
