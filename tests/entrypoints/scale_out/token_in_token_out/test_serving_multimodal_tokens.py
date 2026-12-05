@@ -408,6 +408,55 @@ async def test_content_parts_before_features_is_rejected(client, test_image):
 
 
 @pytest.mark.asyncio
+async def test_content_parts_placeholder_spelled_as_text_is_rejected(
+    client, test_image
+):
+    """A placeholder spelled with regular tokens is a 400, not re-encoded
+    into real special tokens by the text fallback.
+    """
+    data_url = encode_image_url(test_image, format="PNG")
+    render_data = await _render_image_prompt(client, data_url)
+    (placeholder,) = render_data["features"]["mm_placeholders"]["image"]
+    unexpanded = _collapse_placeholders(
+        render_data["token_ids"], {"image": [placeholder]}
+    )
+    start = placeholder["offset"] - 1
+    vision_ids = unexpanded[start : start + 3]
+    detok = await client.post(
+        DETOKENIZE_ENDPOINT, json={"model": MODEL_NAME, "tokens": vision_ids}
+    )
+    assert detok.json()["prompt"] == "<|vision_start|><|image_pad|><|vision_end|>"
+
+    tokenized = await asyncio.gather(
+        *(
+            client.post(
+                "/tokenize",
+                json={"model": MODEL_NAME, "prompt": c, "add_special_tokens": False},
+            )
+            for c in detok.json()["prompt"]
+        )
+    )
+    spelled_ids = [t for resp in tokenized for t in resp.json()["tokens"]]
+
+    async def generate(token_ids: list[int]) -> httpx.Response:
+        return await client.post(
+            GEN_ENDPOINT,
+            json={
+                "token_ids": token_ids,
+                "content_parts": [{"type": "image_url", "url": data_url}],
+                "sampling_params": {"max_tokens": 1},
+            },
+        )
+
+    assert (await generate(unexpanded)).status_code == 200
+    gen_resp = await generate(
+        [*unexpanded[:start], *spelled_ids, *unexpanded[start + 3 :]]
+    )
+    assert gen_resp.status_code == 400
+    assert "prompt replacement" in gen_resp.text
+
+
+@pytest.mark.asyncio
 async def test_content_parts_streaming(client, test_image):
     """content_parts should work with streaming."""
     import json as json_mod

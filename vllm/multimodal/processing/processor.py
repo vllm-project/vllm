@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1034,6 +1035,52 @@ class MultiModalProcessingResult(NamedTuple):
     prompt_updates: MultiModalPromptUpdates
 
 
+def _decode_with_added_spans(
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    added_tokens: Mapping[int, str],
+    decode_one: Callable[[int], str],
+) -> tuple[str, list[tuple[int, int, list[int]]]] | None:
+    """Decode `token_ids` and split them into segments, each being an added
+    token or a run of other tokens, with its `(start, end, token_ids)` span in
+    the decoded text.
+
+    Added tokens are decoded on their own, without the spaces that some slow
+    tokenizers put around them. Each run of other tokens is decoded after the
+    added token preceding it, so that context-dependent decoders (e.g.
+    stripping a leading space only at the start of the text) behave as in a
+    full decode.
+    Returns `None` if a run cannot be separated from its context.
+    """
+    pieces = list[str]()
+    segments = list[tuple[int, int, list[int]]]()
+    text_len = 0
+    run_start = 0
+    for i, token_id in enumerate([*token_ids, None]):
+        if token_id is not None and token_id not in added_tokens:
+            continue
+
+        if run_start < i:
+            run = token_ids[run_start:i]
+            context_text = decode_one(token_ids[run_start - 1]) if run_start else ""
+            text = tokenizer.decode(token_ids[max(run_start - 1, 0) : i])
+            if not text.startswith(context_text):
+                return None
+            pieces.append(text[len(context_text) :])
+            segments.append((text_len, text_len + len(pieces[-1]), run))
+            text_len += len(pieces[-1])
+
+        if token_id is not None:
+            content = added_tokens[token_id]
+            text = decode_one(token_id)
+            pieces.append(content if text.strip() == content else text)
+            segments.append((text_len, text_len + len(pieces[-1]), [token_id]))
+            text_len += len(pieces[-1])
+        run_start = i + 1
+
+    return "".join(pieces), segments
+
+
 class BaseMultiModalProcessor(ABC, Generic[_I]):
     """Abstract base class to process multi-modal inputs to be used in vLLM.
 
@@ -1859,6 +1906,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         update: ResolvedPromptUpdate,
         prompt_text: str,
         tokenizer: TokenizerLike,
+        decode: Callable[[list[int]], str],
         *,
         start_idx: int = 0,
     ) -> Generator[PromptTargetMatch, None, None]:
@@ -1872,7 +1920,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
             return
 
-        target_text = tokenizer.decode(target)
+        target_text = decode(target)
         if not target_text:
             return
 
@@ -1886,31 +1934,207 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         self,
         token_ids: list[int],
         mm_prompt_updates: MultiModalPromptUpdates,
-        *,
-        encode_segments_separately: bool = False,
     ) -> tuple[list[int], MultiModalPromptUpdatesApplyResult]:
-        """Apply multi-modal prompt updates in text space, then encode the
-        result.
+        """Apply multi-modal prompt updates in text space.
 
         A non-special-token target may be tokenized differently inside the
         prompt because the tokens may go across the boundaries of the target
         (e.g. when searching for "foo" in "food", if "food" itself makes up
         a token, then the token ID of "foo" will not appear at all). Since
         it is inefficient to search for all possible tokenizations of the
-        target in the prompt, we instead perform text-based updates on the
-        decoded token IDs, then encode them back.
+        target in the prompt, we instead match the targets in the decoded
+        token IDs.
+
+        Prompt tokens outside of the matches and the update contents are
+        kept as token IDs. Only text that a match cuts out of a run of
+        regular tokens is encoded again.
+
+        A text occurrence of a target only matches if it has the same added
+        tokens as the target and does not cut through one. Raises
+        `PromptUpdateMismatchError` if the re-encoded text would contain an
+        added token (e.g. the text spelling of a special token).
         """
         tokenizer = self.info.get_tokenizer()
-        prompt_text = tokenizer.decode(token_ids)
-
-        matched_updates, result = _plan_prompt_updates_with(
-            mm_prompt_updates,
-            lambda update, start_idx: self._iter_text_matches(
-                update, prompt_text, tokenizer, start_idx=start_idx
-            ),
+        added_tokens = {v: k for k, v in tokenizer.get_added_vocab().items()}
+        mismatch_error = PromptUpdateMismatchError(
+            "Matching multimodal placeholders in the decoded prompt would "
+            "change its special tokens. Make sure the prompt keeps one "
+            "placeholder token per multimodal item (e.g. that "
+            "truncate_prompt_tokens does not remove them)."
         )
 
-        out_texts = list[str]()
+        @cache
+        def decode_one(token_id: int) -> str:
+            return tokenizer.decode([token_id])
+
+        def decode_segments(
+            ids: list[int],
+        ) -> tuple[str, list[tuple[int, int, list[int]]]]:
+            decoded = _decode_with_added_spans(tokenizer, ids, added_tokens, decode_one)
+            if decoded is None:
+                raise mismatch_error
+            return decoded
+
+        prompt_text, segments = decode_segments(token_ids)
+        seg_starts = [start for start, _, _ in segments]
+
+        def first_segment(start_idx: int) -> int:
+            return max(bisect_left(seg_starts, start_idx) - 1, 0)
+
+        run_prefix_lens = defaultdict[int, dict[int, int]](lambda: {0: 0})
+
+        def run_prefix_len(seg_idx: int, num_tokens: int) -> int | None:
+            """Return the text length of the first `num_tokens` tokens of a
+            regular run, or `None` if they end inside a character.
+
+            Decodes from the closest known token boundary before it."""
+            seg_start, _, seg_ids = segments[seg_idx]
+            known = run_prefix_lens[seg_idx]
+            if num_tokens in known:
+                return known[num_tokens]
+            anchor = max(n for n in known if n < num_tokens)
+            if anchor:
+                context = [seg_ids[anchor - 1]]
+            else:
+                context = segments[seg_idx - 1][2] if seg_idx else []
+            context_text = decode_one(context[0]) if context else ""
+            text = tokenizer.decode(context + seg_ids[anchor:num_tokens])
+            piece = text[len(context_text) :]
+            if not text.startswith(context_text) or not prompt_text.startswith(
+                piece, seg_start + known[anchor]
+            ):
+                return None
+            known[num_tokens] = known[anchor] + len(piece)
+            return known[num_tokens]
+
+        def split_run(
+            seg_idx: int, start_idx: int, end_idx: int
+        ) -> Generator[tuple[int, int, list[int]], None, None]:
+            """Split the part `[start_idx, end_idx)` of a regular run into the
+            whole tokens it contains and the text of the tokens it cuts."""
+            seg_start, seg_end, seg_ids = segments[seg_idx]
+
+            def prefix_end(n: int) -> int:
+                length = run_prefix_len(seg_idx, n)
+                return -1 if length is None else seg_start + length
+
+            # First token starting at or after `start_idx`
+            lo, hi = 0, len(seg_ids)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if 0 <= prefix_end(mid) < start_idx:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            first, first_start = lo, prefix_end(lo)
+            # Last token ending at or before `end_idx`
+            lo, hi = first, len(seg_ids)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if 0 <= prefix_end(mid) <= end_idx:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            last, last_end = lo, prefix_end(lo)
+
+            if first_start < start_idx or last_end < 0 or first >= last:
+                yield start_idx, end_idx, []
+                return
+            if last_end < end_idx:
+                # Encoders that add a leading space would split the cut word
+                tail = seg_ids[last - 1]
+                fragment = prompt_text[last_end:end_idx]
+                fragment_ids = tokenizer.encode(fragment, add_special_tokens=False)
+                if tokenizer.decode([tail, *fragment_ids]) != (
+                    decode_one(tail) + fragment
+                ):
+                    yield start_idx, end_idx, []
+                    return
+            if start_idx < first_start:
+                yield start_idx, first_start, []
+            yield first_start, last_end, seg_ids[first:last]
+            if last_end < end_idx:
+                yield last_end, end_idx, []
+
+        def iter_segments(
+            start_idx: int, end_idx: int | None
+        ) -> Generator[tuple[int, int, list[int]], None, None]:
+            """Yield the segments starting in `[start_idx, end_idx)`, and split
+            a regular run that overlaps it partially."""
+            if end_idx is not None and start_idx > end_idx:
+                raise mismatch_error
+            for k in range(first_segment(start_idx), len(segments)):
+                seg_start, seg_end, seg_ids = segments[k]
+                if end_idx is not None and seg_start >= end_idx:
+                    break
+                if start_idx <= seg_start and (end_idx is None or seg_end <= end_idx):
+                    yield seg_start, seg_end, seg_ids
+                    continue
+                cut_start = max(start_idx, seg_start)
+                cut_end = seg_end if end_idx is None else min(end_idx, seg_end)
+                if cut_start < cut_end:
+                    if seg_ids[0] in added_tokens:
+                        raise mismatch_error
+                    yield from split_run(k, cut_start, cut_end)
+
+        def get_added_ids(start_idx: int, end_idx: int) -> list[int] | None:
+            """Return the added tokens in `[start_idx, end_idx)`, or `None` if
+            the span cuts through one."""
+            added_ids = list[int]()
+            for k in range(first_segment(start_idx), len(segments)):
+                seg_start, seg_end, seg_ids = segments[k]
+                if seg_start >= end_idx:
+                    break
+                if seg_ids[0] not in added_tokens:
+                    continue
+                if seg_start < start_idx < seg_end or seg_end > end_idx:
+                    return None
+                if seg_start >= start_idx:
+                    added_ids.append(seg_ids[0])
+            return added_ids
+
+        def iter_valid_matches(
+            update: ResolvedPromptUpdate, start_idx: int
+        ) -> Generator[PromptTargetMatch, None, None]:
+            target_added_ids = (
+                []
+                if isinstance(update.target, PromptIndex)
+                else [t for t in update.target if t in added_tokens]
+            )
+            for match in self._iter_text_matches(
+                update,
+                prompt_text,
+                tokenizer,
+                lambda ids: decode_segments(ids)[0],
+                start_idx=start_idx,
+            ):
+                if get_added_ids(match.start_idx, match.end_idx) == target_added_ids:
+                    yield match
+
+        matched_updates, result = _plan_prompt_updates_with(
+            mm_prompt_updates, iter_valid_matches
+        )
+
+        new_token_ids = list[int]()
+
+        def encode(text: str) -> list[int]:
+            if new_token_ids and (prev_id := new_token_ids[-1]) in added_tokens:
+                ids = tokenizer.encode(
+                    added_tokens[prev_id] + text, add_special_tokens=False
+                )
+                if ids[:1] != [prev_id]:
+                    raise mismatch_error
+                ids = ids[1:]
+            else:
+                ids = tokenizer.encode(text, add_special_tokens=False)
+            if any(t in added_tokens for t in ids):
+                raise mismatch_error
+            return ids
+
+        def keep(start_idx: int, end_idx: int | None) -> None:
+            for seg_start, seg_end, seg_ids in iter_segments(start_idx, end_idx):
+                new_token_ids.extend(seg_ids or encode(prompt_text[seg_start:seg_end]))
+
         prev_end_idx = 0
         for matched_update in matched_updates:
             update = matched_update.update
@@ -1923,24 +2147,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             else:
                 assert_never(update.mode)
 
-            out_texts.append(prompt_text[prev_end_idx:end_idx_to_insert])
-            out_texts.append(tokenizer.decode(update.content.full))
+            keep(prev_end_idx, end_idx_to_insert)
+            new_token_ids.extend(update.content.full)
             prev_end_idx = match.end_idx
 
-        out_texts.append(prompt_text[prev_end_idx:])
-
-        if encode_segments_separately:
-            # Encode each segment separately instead of joining into one
-            # text and encoding it in a single pass. Joining first would
-            # let BPE merge tokens across a segment boundary, silently
-            # changing how a non-special-token placeholder is tokenized.
-            new_token_ids = flatten_2d_lists(
-                [tokenizer.encode(text, add_special_tokens=False) for text in out_texts]
-            )
-        else:
-            new_token_ids = tokenizer.encode(
-                "".join(out_texts), add_special_tokens=False
-            )
+        keep(prev_end_idx, None)
 
         return new_token_ids, result
 
