@@ -181,6 +181,7 @@ class EngineCore:
 
             # Setup KV Caches and update CacheConfig after profiling.
             kv_cache_config = self._initialize_kv_caches(vllm_config)
+            self.structured_output_manager = StructuredOutputManager(vllm_config)
         except BaseException:
             # Otherwise module-level state keeps an in-process model alive.
             try:
@@ -188,7 +189,6 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
-        self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.
         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
