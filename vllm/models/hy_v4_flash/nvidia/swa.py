@@ -11,9 +11,12 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+from vllm.v1.attention.backend import max_decode_query_len
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
+    require_uniform_decodes = False
+
     def _topk_tokens(self, layer: MLAAttention) -> int:
         assert layer.topk_buffer_width is not None
         return layer.topk_buffer_width
@@ -21,6 +24,10 @@ class FlashSparseBackend(HYV4FlashMLASparseBackend):
     def _fp8_mixed_batch(self) -> bool:
         # The direct paged kernel never gathers evicted SWA history.
         return True
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        # Both BF16 and mixed FP8 kernels use device per-token request indices.
+        return max_decode_query_len(self.vllm_config)
 
     @classmethod
     def supports_pcp(cls):

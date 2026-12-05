@@ -25,9 +25,11 @@ Every layer takes the whole-layer path (K1 + K2); the five hold each variant:
 - 4: ratio-1 index source over 3's candidates and KV
 """
 
+import functools
 import os
 import zlib
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -185,13 +187,31 @@ class RandomWeightLoader(DummyModelLoader):
     processing, so every processed copy follows (plain dummy weights leave the
     E8M0 scales zero, and both paths would agree on zeros)."""
 
+    def _process_online_quant_layer(self, layer, info) -> None:
+        """Online quantization (`--quantization-config`) processes a layer as
+        it loads: fill it first, as the checkpoint would."""
+        from vllm.model_executor.model_loader import dummy_loader
+
+        def fill(t, name):
+            _fill(f"{self._names[layer]}.{name}", t)
+
+        self._online.add(layer)
+        with patch.object(dummy_loader, "initialize_single_dummy_weight", fill):
+            super()._process_online_quant_layer(layer, info)
+
     def load_weights(self, model, model_config) -> None:
         from vllm.distributed import get_tensor_model_parallel_world_size
 
         _count_large()
+        # The shared experts are also `experts._shared_experts._layer`: the
+        # loop below fills them under both names, and the last one stays.
+        # An online layer is filled under that last name too.
+        self._names = {m: n for n, m in model.named_modules(remove_duplicate=False)}
+        self._online: set[torch.nn.Module] = set()
         super().load_weights(model, model_config)
         for name, t in model.state_dict().items():
-            _fill(name, t)
+            if model.get_submodule(name.rpartition(".")[0]) not in self._online:
+                _fill(name, t)
         # the routed experts' intermediate past this rank's share is the
         # loader's zero padding (576 -> 640 at TP4): the kernels skip it
         inter = model_config.hf_text_config.moe_intermediate_size
@@ -326,6 +346,13 @@ class MonoProbe:
         return {
             "layers": layers,
             "epoch": -1 if runner is None else int(runner.epoch[0]),
+            "requantized": any(
+                getattr(t.quant_method, "requantization_source", None) is not None
+                and t.weight.dtype == current_platform.fp8_dtype()
+                for m in self._decoder_layers().values()
+                for t in m.modules()
+                if hasattr(t, "quant_method")
+            ),
             "large_steps": {i: _LARGE_CALLS.get(i) for i in self._decoder_layers()},
             "large_captured": {
                 i: _LARGE_CAPTURED.get(i) for i in self._decoder_layers()
@@ -547,7 +574,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
+def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -562,10 +589,15 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
     # the pytest process's import, made without it, and skip the patches.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     g = torch.Generator().manual_seed(0)
-    prompt = torch.randint(1000, 60000, (1000,), generator=g).tolist()
+    # one request, then (TP4 only, which also merges the two-request widths)
+    # two at once: 7 then 14 target rows, 6 then 12 draft rows
+    prompts = [
+        torch.randint(1000, 60000, (n,), generator=g).tolist()
+        for n in (1000, 1300, 1700)
+    ]
     with vllm_runner(
         MODEL,
-        tensor_parallel_size=8,
+        tensor_parallel_size=tp,
         load_format=LOAD_FORMAT,
         hf_overrides={
             "engram_num_embeddings": [32768, 32768],
@@ -591,11 +623,23 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
     ) as runner:
         runner.llm.collective_rpc("compare_merged_replays")
         params = SamplingParams(temperature=0.0, max_tokens=14, ignore_eos=True)
-        runner.llm.generate([TokensPrompt(prompt_token_ids=prompt)], params)
-        ranks = runner.llm.collective_rpc("merged_replays")
-    for r in ranks:
-        assert r["merged"] == [34, 2], r["merged"]
-        assert min(len(r["target"]), len(r["draft"])) >= STEPS, r
+        runner.llm.generate([TokensPrompt(prompt_token_ids=prompts[0])], params)
+        one = runner.llm.collective_rpc("merged_replays")
+        ranks = one
+        if tp == 4:
+            runner.llm.generate(
+                [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
+            )
+            ranks = runner.llm.collective_rpc("merged_replays")
+    # 34 target boundaries and 2 draft ones a merge width: one width at TP8,
+    # two at TP4
+    widths = 2 if tp == 4 else 1
+    for a, r in zip(one, ranks):
+        assert r["merged"] == [34 * widths, 2 * widths], r["merged"]
+        assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
+        if tp == 4:
+            # the two-request steps replayed too
+            assert len(r["target"]) - len(a["target"]) >= STEPS, (a, r)
         assert not any(r["target"] + r["draft"]), r
 
 
@@ -606,7 +650,9 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
         (8, 8), (8, 28), (8, 42), (8, 48), (8, 96),
     ],
 )  # fmt: skip
-def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, rows):
+def test_mono_decode_matches_the_model(
+    vllm_runner, monkeypatch, tmp_path, tp, rows, requantized=False
+):
     arch = _arch()
     if not arch:
         pytest.skip("the mono kernels target CDNA4 and gfx942")
@@ -660,6 +706,7 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, r
             assert rank["epoch"] >= launches * STEPS * decodes, rank
             assert rank["epoch"] % launches == 0, rank
     assert all(set(r["layers"].values()) == {None} for r in probe_off)
+    assert all(r["requantized"] == requantized for r in probe_on + probe_off)
     assert all(set(r["large_steps"].values()) == {None} for r in probe_off)
 
     def matching(mono_outs, ref_outs) -> set[tuple[int, int]]:
@@ -739,9 +786,25 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, r
             f"rank {rank}: {pooled_flips}/{pooled_keys} flipped, {per_pair}"
         )
 
-    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`).
-    if (tp, rows) == (8, 8) and arch == "cdna4":
-        _merged_matches_two_launches(vllm_runner, monkeypatch)
+    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
+    # (`mono_decode.MERGE_WIDTHS`).
+    if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
+        _merged_matches_two_launches(vllm_runner, monkeypatch, tp)
+
+
+def test_mono_decode_matches_the_model_fp8_per_channel(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """With `--quantization-config`, vLLM requantizes the dense linears but
+    wo_a at load, and the gfx942 kernels read copies of the checkpoint's
+    weights."""
+    from vllm.platforms.rocm import get_cdna_version
+
+    if not (current_platform.is_rocm() and get_cdna_version() == 3):
+        pytest.skip("online quantization is supported on CDNA3 only")
+    quant = {"linear": "fp8_per_channel"}
+    runner = functools.partial(vllm_runner, quantization_config=quant)
+    test_mono_decode_matches_the_model(runner, monkeypatch, tmp_path, 4, 8, True)
 
 
 # The largest difference of the chosen token's log-probability between the

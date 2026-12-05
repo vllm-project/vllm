@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -265,6 +265,7 @@ def prepare_attn_backends(
     rswa_prefix_lens: torch.Tensor | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, AttentionBackend]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:
@@ -273,7 +274,8 @@ def prepare_attn_backends(
     attn_backends: dict[str, AttentionBackend] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and backend differ only in their state
-    # indices, so later groups re-gather those from the first group's state.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's state.
     sources: dict[tuple[KVCacheSpec, type], AttentionGroup] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -297,6 +299,11 @@ def prepare_attn_backends(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
+        group_checkpoints = (
+            mamba_prefill_checkpoints.get(i)
+            if mamba_prefill_checkpoints is not None
+            else None
+        )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc,
             query_start_loc_cpu=query_start_loc,
@@ -314,6 +321,7 @@ def prepare_attn_backends(
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             req_idx=req_idx,
+            mamba_prefill_checkpoints=group_checkpoints,
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )
@@ -321,8 +329,10 @@ def prepare_attn_backends(
         for attn_group in attn_groups[i]:
             instance = attn_group.instances[0]
             reuse_key = None
-            if instance.supports_prepare_from and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                instance.supports_prepare_from
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and group_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(instance))
             kwargs = (

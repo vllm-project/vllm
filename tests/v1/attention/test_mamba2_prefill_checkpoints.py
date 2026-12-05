@@ -102,7 +102,12 @@ def _create_mamba2_backend(
     return backend
 
 
-def _prepare(backend, seq_lens, query_lens):
+def _prepare(
+    backend,
+    seq_lens,
+    query_lens,
+    checkpoints: dict[int, tuple[int, int]] | None = None,
+):
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
         MAMBA_BLOCK_SIZE,
@@ -111,7 +116,10 @@ def _prepare(backend, seq_lens, query_lens):
     )
     # create_common_attn_metadata leaves is_prefilling unset; the backend
     # asserts on it. Every row here is a full prefill.
-    common = common.replace(is_prefilling=torch.ones(len(seq_lens), dtype=torch.bool))
+    common = common.replace(
+        is_prefilling=torch.ones(len(seq_lens), dtype=torch.bool),
+        mamba_prefill_checkpoints=checkpoints,
+    )
     backend.prepare(common)
     return backend
 
@@ -119,9 +127,14 @@ def _prepare(backend, seq_lens, query_lens):
 def test_backend_emits_one_checkpoint_entry_per_prefill_row():
     """Declined rows stay in place, masked, and a chunk ends on the checkpoint."""
     backend = _create_mamba2_backend()
-    # Row 0 (seq_len 900) checkpoints at 768; row 1 (seq_len 100) is too short
-    # for a checkpoint at all.
-    meta = _prepare(backend, seq_lens=[900, 100], query_lens=[900, 100])
+    # Row 0 (seq_len 900) checkpoints at 768 into detached block 42; row 1
+    # has no checkpoint.
+    meta = _prepare(
+        backend,
+        seq_lens=[900, 100],
+        query_lens=[900, 100],
+        checkpoints={0: (768, 42)},
+    )
 
     assert meta.checkpoint_chunk_idx is not None
     assert meta.checkpoint_meta is not None
@@ -129,7 +142,7 @@ def test_backend_emits_one_checkpoint_entry_per_prefill_row():
     # The exporter masks row 1 off by its zero offset and null block, but
     # still loads its chunk index first, so the placeholder must be in range.
     assert meta.checkpoint_meta.checkpoint_offsets.tolist() == [768, 0]
-    assert meta.checkpoint_meta.state_indices[1].item() == NULL_BLOCK_ID
+    assert meta.checkpoint_meta.state_indices.tolist() == [42, NULL_BLOCK_ID]
     assert meta.checkpoint_chunk_idx[1].item() == 0
     # The checkpoint's token offset is the end of its chunk. Asserting it here
     # also proves the chunk split actually landed on the checkpoint.
@@ -137,33 +150,33 @@ def test_backend_emits_one_checkpoint_entry_per_prefill_row():
     assert meta.cu_chunk_seqlen_p[ckpt_chunk + 1].item() == 768
 
 
-def test_prepare_from_regathers_checkpoint_blocks():
-    """Groups sharing a spec reuse one group's state via prepare_from.
-
-    Checkpoint destinations are block-table entries, so each group needs its
-    own: layers of different groups share physical tensors, and reusing the
-    first group's indices writes every group's checkpoint into its blocks.
-    """
-    meta = _prepare(
-        _create_mamba2_backend(), seq_lens=[900, 100], query_lens=[900, 100]
+def test_backend_uses_distinct_checkpoint_blocks_per_group():
+    """Each Mamba group consumes its own scheduler-assigned checkpoint block."""
+    meta_group_1 = _prepare(
+        _create_mamba2_backend(),
+        seq_lens=[900, 100],
+        query_lens=[900, 100],
+        checkpoints={0: (768, 42)},
     )
-    assert meta.checkpoint_meta is not None
-
-    # A second group's table: same shape as the first, disjoint block ids.
-    other_table = torch.arange(1000, 1016, dtype=torch.int32).reshape(2, 8)
-    updated = _create_mamba2_backend()
-    updated.prepare_from(meta, other_table, torch.zeros(1000, dtype=torch.int64))
-
-    # Row 0 checkpoints in column cdiv(900, 256) - 2 == 2; row 1 declined.
-    assert updated.checkpoint_meta is not None
-    assert updated.checkpoint_meta.state_indices.tolist() == [
-        other_table[0, 2].item(),
-        NULL_BLOCK_ID,
-    ]
+    meta_group_2 = _prepare(
+        _create_mamba2_backend(),
+        seq_lens=[900, 100],
+        query_lens=[900, 100],
+        checkpoints={0: (768, 1042)},
+    )
+    assert meta_group_1.checkpoint_meta is not None
+    assert meta_group_2.checkpoint_meta is not None
+    assert meta_group_1.checkpoint_meta.state_indices.tolist() == [42, NULL_BLOCK_ID]
+    assert meta_group_2.checkpoint_meta.state_indices.tolist() == [1042, NULL_BLOCK_ID]
 
 
 def test_backend_emits_nothing_without_prefix_caching():
     backend = _create_mamba2_backend(enable_prefix_caching=False)
-    meta = _prepare(backend, seq_lens=[900], query_lens=[900])
+    meta = _prepare(
+        backend,
+        seq_lens=[900],
+        query_lens=[900],
+        checkpoints={0: (768, 42)},
+    )
 
     assert meta.checkpoint_chunk_idx is None

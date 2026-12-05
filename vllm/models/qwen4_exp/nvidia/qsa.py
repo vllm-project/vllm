@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NVIDIA QSA owner with Triton kernels."""
+"""NVIDIA QSA owner."""
 
 from __future__ import annotations
 
@@ -38,9 +38,11 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
+    nvfp4_kv_cache_full_dim,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -50,15 +52,10 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     decode_threshold,
 )
-from vllm.v1.attention.backends.mla.index_group import (
-    HiSparseMLAIndexGroup,
-    SparseMLAIndexGroupBuilder,
-    get_sparse_mla_index_group_max_rows,
-)
+from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.runtime import (
-    HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
     hisparse_staging_block_capacity,
 )
@@ -68,23 +65,33 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa import Qwen4ExpQSACommonBackend
 from ..common.qsa_indexer import QSAIndexerBackend, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
+    _zero_partial_tail_kernel,
     get_workspace_size,
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_nvfp4 import (
+    QSAPrimTSMetadata,
+    build_qsa_nvfp4_primts_metadata,
+    qsa_nvfp4_max_workspace_size,
+    qsa_nvfp4_paged_attention,
+    qsa_nvfp4_primts_attention,
+    qsa_store_nvfp4_cache,
+)
+from .qsa_hisparse import (
+    Qwen4ExpQSAHiSparsePrefillMetadata,
+    build_qsa_hisparse_index_group,
+    run_hisparse_qsa_attention,
+)
 from .qsa_indexer import QSAIndexer
-
-
-@dataclass
-class Qwen4ExpQSAHiSparsePrefillMetadata:
-    host_staging_plan: HiSparsePrefillStagingPlan
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -182,6 +189,7 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        "nvfp4",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -228,8 +236,14 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
         num_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
+        self.is_nvfp4: Final = kv_cache_spec.kv_quant_mode.is_nvfp4
+        # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel.
+        self.use_primts: Final = (
+            self.is_nvfp4 and current_platform.is_device_capability_family(100)
+        )
         self.use_flashinfer: Final = (
             self.supports_flashinfer_prefill
+            and not self.is_nvfp4
             and is_flashinfer_qsa_supported(
                 kv_cache_spec.dtype,
                 self.compress_ratio,
@@ -262,6 +276,40 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
             if self.use_flashinfer
             else 0
         )
+        self.num_heads: Final = num_heads
+        self.block_topk: Final = block_topk
+        self.max_decode_query_len: Final = 1 + vllm_config.num_speculative_tokens
+        # Eager plans are bounded separately from CUDA Graph-owned plans.
+        self.eager_plan_limit: Final = 2 * len(layer_names)
+        self.prefill_plan_limit: Final = 4 * len(layer_names)
+        self.primts_workspace_bytes: Final = (
+            qsa_nvfp4_max_workspace_size(
+                scheduler_config.max_num_batched_tokens,
+                scheduler_config.max_num_seqs,
+                self.max_decode_query_len,
+                vllm_config.compilation_config.cudagraph_capture_sizes or [],
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+                kv_cache_spec.head_size,
+                page_size,
+                self.max_seq_len_kv,
+                block_topk,
+                self.compress_ratio,
+                device,
+            )
+            if self.use_primts
+            else 0
+        )
+        if self.use_primts:
+            self._primts_workspace()
+
+    def _primts_workspace(self) -> torch.Tensor:
+        return current_workspace_manager().get_persistent(
+            "qsa_nvfp4_primts_workspace",
+            (self.primts_workspace_bytes,),
+            torch.uint8,
+            zero_init=True,
+        )
 
     def prepare(
         self,
@@ -278,7 +326,31 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
         )
         self.num_decodes = num_decodes
         self.num_decode_tokens = num_decode_tokens
+        self.seq_lens = cm.seq_lens[: cm.num_reqs]
         self.flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None = None
+        self.nvfp4_primts: QSAPrimTSMetadata | None = None
+        if self.use_primts and cm.num_actual_tokens:
+            spec = cast(AttentionSpec, self.kv_cache_spec)
+            self.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
+                cm.query_start_loc_cpu[: cm.num_reqs + 1].tolist(),
+                self.num_heads,
+                spec.num_kv_heads,
+                spec.head_size,
+                spec.block_size,
+                min(
+                    cm.block_table_tensor.shape[1] * spec.block_size,
+                    self.max_seq_len_kv,
+                ),
+                self.block_topk,
+                self.compress_ratio,
+                self.device,
+                cm.max_query_len > self.max_decode_query_len,
+                self.eager_plan_limit,
+                self.prefill_plan_limit,
+                num_tokens=cm.num_actual_tokens,
+                cache_group=tuple(self.layer_names),
+                workspace_buffer=self._primts_workspace(),
+            )
         if not self.use_flashinfer or num_prefills == 0:
             return
         query_start_loc = cm.query_start_loc_cpu[num_decodes : cm.num_reqs + 1]
@@ -321,26 +393,78 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
         # outputs — same contract as the other attention backends.
         if num_tokens == 0:
             return
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
-            raise RuntimeError("QSA owner did not provide its top-k buffer")
-        selected = topk_buffer[:num_tokens]
+        block_indices = block_indices[:num_tokens]
+        positions = positions[:num_tokens]
         query = query[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
         out = output[:num_tokens]
         output_gate = output_gate[:num_tokens]
+        kv_cache = layer.kv_cache
+        if impl.is_nvfp4:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                impl.cache_head_size, dim=-1
+            )
+            if self.nvfp4_primts is not None:
+                # Clear K/V together using the written extent, not an MTP
+                # reused position.
+                _zero_partial_tail_kernel[(self.seq_lens.numel(),)](
+                    kv_cache,
+                    self.block_table,
+                    self.seq_lens,
+                    kv_cache.stride(0),
+                    kv_cache.stride(1),
+                    kv_cache.stride(2),
+                    self.block_table.stride(0),
+                    PAGE_SIZE=kv_cache.shape[2],
+                    NUM_KV_HEADS=kv_cache.shape[1],
+                    ROW=kv_cache.shape[-1],
+                    ROW_BLOCK=triton.next_power_of_2(kv_cache.shape[-1]),
+                    KV_BLOCK=layer.indexer.compress_ratio,
+                    launch_pdl=current_platform.is_arch_support_pdl(),
+                )
+                qsa_nvfp4_primts_attention(
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_indices,
+                    self.block_table,
+                    token_to_req,
+                    positions,
+                    self.nvfp4_primts,
+                    layer.indexer.compress_ratio,
+                    use_prefill_config,
+                    out,
+                    output_gate,
+                    force_single_query=layer.indexer.skip_topk,
+                )
+                return
+            qsa_nvfp4_paged_attention(
+                query,
+                key_cache,
+                value_cache,
+                block_indices,
+                self.block_table,
+                token_to_req,
+                positions,
+                layer.indexer.compress_ratio,
+                use_prefill_config,
+                out,
+                output_gate,
+            )
+            return
         if impl.index_group is None:
             num_decode_tokens = self.num_decode_tokens
             impl.attend(
                 layer,
                 query[:num_decode_tokens],
-                layer.kv_cache,
-                selected[:num_decode_tokens],
+                kv_cache,
+                block_indices[:num_decode_tokens],
                 self.block_table,
                 token_to_req[:num_decode_tokens],
                 False,
                 out[:num_decode_tokens],
                 output_gate[:num_decode_tokens],
+                positions=positions[:num_decode_tokens],
             )
             if num_decode_tokens == num_tokens:
                 return
@@ -350,13 +474,14 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
                 impl.attend(
                     layer,
                     query[prefill_rows],
-                    layer.kv_cache,
-                    selected[prefill_rows],
+                    kv_cache,
+                    block_indices[prefill_rows],
                     self.block_table,
                     token_to_req[prefill_rows],
                     True,
                     out[prefill_rows],
                     output_gate[prefill_rows],
+                    positions=positions[prefill_rows],
                 )
             else:
                 k_scale = v_scale = 1.0
@@ -365,7 +490,7 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
                     v_scale = cast(float, layer._v_scale_float)
                 qsa_sparse_paged_prefill(
                     query[prefill_rows],
-                    layer.kv_cache,
+                    kv_cache,
                     self.block_table,
                     self.num_decodes,
                     flashinfer_prefill.seq_lens,
@@ -384,66 +509,20 @@ class Qwen4ExpQSABackend(Qwen4ExpQSACommonBackend):
                 )
             return
 
-        group = impl.index_group
-        metadata = cast(Qwen4ExpQSAHiSparseBackend, self)
-        cache = group.cache(0)
-        num_decode_tokens = metadata.num_decode_tokens
-        if cache.all_context_pages_resident and num_decode_tokens < num_tokens:
-            # The kernel resolves logical indices against the resident view.
-            state_indices = cache.runtime.request_state_indices
-            assert cache.view is not None and cache.block_table is not None
-            assert state_indices is not None
-            impl.attend(
-                layer,
-                query,
-                impl.kv_view(cache.view.cache),
-                selected,
-                cache.block_table,
-                state_indices[token_to_req],
-                use_prefill_config,
-                out,
-                output_gate,
-            )
-            return
-        if num_decode_tokens:
-            physical = group.convert_logical_to_physical_topk(
-                0,
-                selected[:num_decode_tokens, :-1],
-                metadata,
-                block_stride_rows=None,
-                return_valid_counts=False,
-            )
-            assert isinstance(physical, torch.Tensor)
-            impl.attend(
-                layer,
-                query[:num_decode_tokens],
-                impl.kv_view(group.physical_kv_cache(0)),
-                physical,
-                metadata.block_table,
-                token_to_req[:num_decode_tokens],
-                use_prefill_config,
-                out[:num_decode_tokens],
-                output_gate[:num_decode_tokens],
-                valid_counts=selected[:num_decode_tokens, -1],
-            )
-        if num_decode_tokens < num_tokens:
-            host_rows = cache.runtime.host_cache.view(
-                -1, metadata.block_size, cache.runtime.row_width
-            )
-            staged_cache, block_table, req_ids = group.stage_prefill_rows(
-                0, host_rows, metadata
-            )
-            impl.attend(
-                layer,
-                query[num_decode_tokens:],
-                impl.kv_view(staged_cache),
-                selected[num_decode_tokens:],
-                block_table,
-                req_ids,
-                use_prefill_config,
-                out[num_decode_tokens:],
-                output_gate[num_decode_tokens:],
-            )
+        run_hisparse_qsa_attention(
+            impl,
+            impl.index_group,
+            layer,
+            query,
+            block_indices,
+            positions,
+            cast(Qwen4ExpQSAHiSparseBackend, self),
+            token_to_req,
+            use_prefill_config,
+            out,
+            output_gate,
+            impl.kv_view,
+        )
 
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
@@ -512,16 +591,28 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        if self.is_nvfp4:
+            if head_size != 256:
+                raise NotImplementedError("QSA NVFP4 requires head_dim=256")
+            cap = current_platform.get_device_capability()
+            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+                raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
+        self.cache_head_size = (
+            nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+        )
         self.index_group = index_group
+        if self.is_nvfp4 and index_group is not None:
+            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
 
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
@@ -538,7 +629,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
         slot_mapping: torch.Tensor,
     ) -> None:
         """Scatter K/V using the same layout and scales as the fused writer."""
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        cache_head_size = self.cache_head_size
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+        if self.is_nvfp4:
+            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
+            qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
+            return
         ops.reshape_and_cache_flash(
             key,
             value,
@@ -561,6 +657,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
         use_prefill_config: bool,
         output: torch.Tensor,
         output_gate: torch.Tensor,
+        positions: torch.Tensor | None = None,
         valid_counts: torch.Tensor | None = None,
     ) -> None:
         if query.shape[0] == 0:
@@ -601,6 +698,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase):
             k_scale=k_scale,
             v_scale=v_scale,
             output_gate=output_gate,
+            positions=positions,
+            compress_ratio=layer.indexer.compress_ratio if valid_counts is None else 0,
             valid_counts=valid_counts,
         )
 
@@ -628,14 +727,28 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if cache_config.cache_dtype == "nvfp4":
+            architecture = model_config.architecture
+            speculative_config = vllm_config.speculative_config
+            if (
+                architecture == "Qwen4ExpMTP"
+                and speculative_config is not None
+                and speculative_config.target_model_config is not None
+            ):
+                architecture = speculative_config.target_model_config.architecture
+            if architecture != "Qwen4MoeForConditionalGeneration":
+                raise NotImplementedError(
+                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
+                )
         if cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
             "fp8",
             "fp8_e4m3",
+            "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -729,31 +842,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        # uint8 storage must hold e4m3 bytes (not, e.g., fp8_e5m2): Q and the
-        # kernels assume e4m3.
+        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 or FP8-e4m3 (uint8) cache storage"
+                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
             )
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
 
-        index_group: HiSparseMLAIndexGroup | None = None
-        if vllm_config.attention_config.hisparse_config is not None:
-            group, _ = SparseMLAIndexGroupBuilder(
-                topk_indices_buffer[:, :-1],
-                get_sparse_mla_index_group_max_rows(vllm_config),
-            ).register_layer(
-                True,
-                vllm_config,
-                row_width=self.num_kv_heads * 2 * self.head_dim,
-                kv_cache_dtype=self.kv_cache_dtype,
-            )
-            assert isinstance(group, HiSparseMLAIndexGroup)
-            index_group = group
+        index_group = build_qsa_hisparse_index_group(
+            vllm_config,
+            config.indexer_budget // config.indexer_compress_ratio,
+            config.indexer_compress_ratio,
+            row_width=self.num_kv_heads * 2 * self.head_dim,
+            kv_cache_dtype=self.kv_cache_dtype,
+            device=topk_indices_buffer.device,
+        )
         self.index_group = index_group
         self.hisparse_cache = index_group.cache(0) if index_group else None
         self.attn_backend = (
@@ -776,14 +883,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache (uint8 storage) takes FP8 Q, with unit scale.
+        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
         self.q_dtype = (
             torch.float8_e4m3fn
-            if self.kv_cache_torch_dtype == torch.uint8
+            if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
             else torch.bfloat16
         )
         self.flashinfer_qsa_supported = (
             index_group is None
+            and not self.impl.is_nvfp4
             and is_flashinfer_qsa_supported(
                 self.kv_cache_torch_dtype,
                 self.indexer.compress_ratio,
@@ -823,9 +931,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             del self.indexer.index_qk_proj
 
-        # MTP skip_topk steps reuse rows frozen from step 0; the valid count
-        # is a row column, so compaction/reuse keep it paired with the content.
+        # Shared across QSA layers (and with the MTP draft): each row's
+        # selected compressed block IDs.
         self.topk_indices_buffer = topk_indices_buffer
+        # MTP draft layers only: the query position each top-k row was selected
+        # at, so skip_topk steps reuse step 0's open-group tail with its blocks.
+        # None elsewhere: attention reads the batch's logical positions.
+        self.topk_positions_buffer: torch.Tensor | None = None
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -860,6 +972,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             cache_role=SparseCacheRole.SPARSE,
             topk_buffer_width=self.indexer.output_width,
             is_index_group_leader=True,
+            state_content_bytes=(
+                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+            ),
         )
         return FullAttentionManager.layer_config(spec)
 
@@ -932,12 +1047,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         main_kv_cache = self.kv_cache
         slot_mapping = backend.slot_mapping
-        block_indices = torch.empty(
-            num_tokens,
-            self.block_topk,
-            dtype=torch.int32,
-            device=projected_qk.device,
-        )
         if self.index_group is not None:
             self.index_group.prepare_for_batch(0, backend)
             resident, slot_mapping, _ = self.index_group.cache(0).write_target(
@@ -952,12 +1061,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
-            block_indices=block_indices,
         )
-        if selected.shape != (num_tokens, self.indexer.packed_output_width):
+        if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
-        if self.index_group is not None:
-            self.index_group.set_logical_topk_ready(0)
+        positions_buffer = self.topk_positions_buffer
+        if positions_buffer is None:
+            selected_positions = indexer_backend.logical_positions[:num_tokens]
+        else:
+            if not self.indexer.skip_topk:
+                positions_buffer[:num_tokens].copy_(
+                    indexer_backend.logical_positions[:num_tokens]
+                )
+            selected_positions = positions_buffer[:num_tokens]
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]
@@ -981,8 +1096,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             token_to_req=indexer_backend.token_to_req,
             use_prefill_config=backend.max_query_len > self._max_decode_query_len,
             output_gate=output_gate,
-            block_indices=block_indices,
-            positions=indexer_backend.logical_positions,
+            block_indices=selected,
+            positions=selected_positions,
         )
 
     def forward(

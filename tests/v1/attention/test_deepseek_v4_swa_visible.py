@@ -842,19 +842,39 @@ def test_v41_flashinfer_mixed_sparse_indices_respect_replay_start():
     assert bounded[1:].cpu().tolist() == rows[1:]
 
 
+def _on_gfx950() -> bool:
+    # vllm.platforms.rocm calls torch.cuda at import time; only import it on ROCm.
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 @requires_accelerator
-def test_dspark_noncausal_draft_decode_update_matches_build():
+@pytest.mark.parametrize("rocm", [False, True])
+def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     """A DSpark draft graph refreshes its non-causal SWA metadata in place
-    instead of rebuilding it, so the refresh must match a fresh build."""
+    instead of rebuilding it, so the refresh must match a fresh prepare. The
+    ROCm backend also refreshes the ragged form its decode kernel reads."""
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
     )
 
+    if rocm and not _on_gfx950():
+        pytest.skip("the ROCm backend updates draft state in place on gfx950")
+    backend_cls = DeepseekSparseSWABackend
+    if rocm:
+        from vllm.models.deepseek_v41.amd.rocm import (
+            DeepseekV41ROCMAiterSparseSWABackend,
+        )
+
+        backend_cls = DeepseekV41ROCMAiterSparseSWABackend
     num_spec = 4
     query_lens = [num_spec] * 3
 
     def make_dspark_backend():
-        backend = make_backend(vision=False)
+        backend = make_backend(vision=False, backend_cls=backend_cls)
         width = get_dspark_swa_index_width(WINDOW, num_spec)
         vars(backend).update(
             is_dspark=True,
@@ -864,6 +884,12 @@ def test_dspark_noncausal_draft_decode_update_matches_build():
                 64, 1, width, dtype=torch.int32, device=DEVICE_TYPE
             ),
         )
+        if rocm:
+            # Sized in __init__ from a DSpark spec config, which this config lacks.
+            max_tokens = backend.vllm_config.scheduler_config.max_num_batched_tokens
+            vars(backend)["decode_swa_ragged_indices_buffer"] = torch.empty(
+                max_tokens * width, dtype=torch.int32, device=DEVICE_TYPE
+            )
         return backend
 
     def common_metadata(seq_lens):
@@ -901,6 +927,14 @@ def test_dspark_noncausal_draft_decode_update_matches_build():
     assert md.decode_swa_width == md.noncausal_index_width
     torch.testing.assert_close(md.decode_swa_lens, expected.decode_swa_lens)
     torch.testing.assert_close(md.decode_swa_indices, expected.decode_swa_indices)
+    if rocm:
+        indptr = expected.decode_swa_ragged_indptr
+        torch.testing.assert_close(md.decode_swa_ragged_indptr, indptr)
+        nnz = int(indptr[-1])
+        torch.testing.assert_close(
+            md.decode_swa_ragged_indices[:nnz],
+            expected.decode_swa_ragged_indices[:nnz],
+        )
 
 
 class _StubLinear(torch.nn.Module):

@@ -111,7 +111,6 @@ class BailingLinearAttentionBackend(LinearAttentionBackend):
         self._decode_num_accepted_tokens_buf: Final = buffer(max_bs)
         self.checkpoint_builder: Final = MambaPrefillCheckpointBuilder(
             vllm_config,
-            kv_cache_spec,
             get_kv_cache_checkpoint_alignment(vllm_config),
         )
 

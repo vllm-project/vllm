@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import functools
 from typing import Any, ClassVar, Final, cast
 
@@ -18,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rocm_paged_mxfp4_indexer import (
     RocmSparseAttnIndexer,
@@ -44,7 +46,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWABackend,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950
+from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -576,6 +578,10 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekV41SparseSWABackend):
         self.decode_swa_ragged_indptr_buffer: Final = torch.empty(
             max_tokens + 1, dtype=torch.int32, device=device
         )
+        # Each row's ragged entry count, between swa_decode_meta's launches.
+        self.decode_swa_ragged_counts_buffer: Final = torch.empty(
+            max_tokens, dtype=torch.int32, device=device
+        )
         self._use_aiter_sparse_mla: Final = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(vllm_config)
         )
@@ -590,9 +596,14 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekV41SparseSWABackend):
 
     @property
     def supports_draft_decode_update(self) -> bool:
-        # Keep fused multi-step decode disabled until update_draft_decode()
-        # also refreshes the ROCm-specific ragged SWA indices and indptrs.
-        return False
+        # swa_decode_meta.update refreshes the ragged SWA indices and indptrs
+        # too (gfx950 only).
+        return _ON_GFX950
+
+    def update_draft_decode(self) -> None:
+        from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+        swa_decode_meta.update(self)
 
     def prepare(
         self,
@@ -601,10 +612,10 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekV41SparseSWABackend):
         replay_start: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> None:
-        # On gfx942 and gfx950 with --monokernel, a decode batch gets this
-        # state from one launch instead of 8 launches per SWA group
-        # (swa_decode_meta.py). Other batches return False there and take
-        # the path below.
+        # On gfx950, and on gfx942 with --monokernel, a decode batch gets this
+        # state from one or two launches instead of 8 per SWA group
+        # (swa_decode_meta.py). Other batches return False there and take the
+        # path below.
         from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
 
         if swa_decode_meta.prepare(self, common_attn_metadata, replay_start):
@@ -660,6 +671,23 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
 
+    @classmethod
+    def _wo_a_quant_config(
+        cls, quant_config: QuantizationConfig | None
+    ) -> QuantizationConfig | None:
+        # CDNA3's einsum path dequantizes the MXFP8 wo_a itself.
+        from vllm.platforms.rocm import get_cdna_version
+
+        if (
+            quant_config is None
+            or quant_config.online_quantization_config is None
+            or get_cdna_version() != 3
+        ):
+            return quant_config
+        narrowed = copy.copy(quant_config)
+        narrowed.online_quantization_config = None
+        return narrowed
+
     def _indexer_cls(
         self, k_cache: DeepseekV4IndexerCache | None
     ) -> type[DeepseekV4Indexer]:
@@ -672,6 +700,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
+        # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
+        # read its MXFP8 block scales.
+        if getattr(self.wo_a.quant_method, "requantization_source", None) is not None:
+            raise ValueError(
+                f"Online quantization of {self.wo_a.prefix} is only supported on "
+                "CDNA3; it is slower on CDNA4 and untested on other GPUs. "
+                "Drop --quantization-config."
+            )
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing
@@ -732,6 +768,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         from vllm._aiter_ops import rocm_aiter_ops
 
         if not rocm_aiter_ops.is_enabled():
+            return
+        # gemm_a8w8_blockscale_bpreshuffle has no working gfx1250 path
+        if on_gfx1250():
             return
         from vllm.model_executor.layers.quantization.utils.fp8_utils import (
             _upcast_e8m0_to_fp32,
@@ -1335,6 +1374,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             )
             return q.shape[0]
 
+        fuse_inv_rope = not on_gfx1250()
+        assert output_mxfp8 is None or fuse_inv_rope, (
+            "MXFP8 decode output needs the fused inverse RoPE; only gfx950 "
+            "allocates it (see _alloc_attn_out)"
+        )
         return rocm_sparse_attn_decode(
             q=q,
             kv_cache=kv_cache,
@@ -1355,8 +1399,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             rope_head_dim=self.rope_head_dim,
             output=output,
             output_mxfp8=output_mxfp8,
-            inv_rope_positions=positions,
-            inv_rope_cos_sin_cache=self.rotary_emb.cos_sin_cache,
+            inv_rope_positions=positions if fuse_inv_rope else None,
+            inv_rope_cos_sin_cache=(
+                self.rotary_emb.cos_sin_cache if fuse_inv_rope else None
+            ),
             extra_cache_nan_free=_trust_dsv4_extra_cache_nan_free(
                 self.kv_cache_dtype,
                 self._has_foreign_kv_writer,

@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.kda_checkpoint import (
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -161,6 +162,7 @@ _STEP_FIELDS = (
     "replayssm_align_block_size",
     "nums_dict",
     "batch_ptr",
+    "non_spec_query_lens_cpu",
     "token_chunk_offset_ptr",
 )
 """The per-step state `GDNAttentionBackend.prepare` sets."""
@@ -195,7 +197,7 @@ class GDNAttentionBackend(MambaAttentionBackend):
             speculative_config and speculative_config.enable_adaptive_verification
         )
         self.checkpoint_builder: Final = MambaPrefillCheckpointBuilder(
-            vllm_config, kv_cache_spec, self.checkpoint_alignment
+            vllm_config, self.checkpoint_alignment
         )
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             _resolve_gdn_prefill_backend,
@@ -396,6 +398,7 @@ class GDNAttentionBackend(MambaAttentionBackend):
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
+        non_spec_query_lens_host: list[int] | None = None
         if aligned_state_indices is not None:
             block_table_tensor = aligned_state_indices[: m.num_reqs]
         else:
@@ -641,6 +644,10 @@ class GDNAttentionBackend(MambaAttentionBackend):
                     device=query_start_loc.device,
                 )
             )
+            if current_platform.is_rocm():  # AITER FlyDSL prefill convolution
+                non_spec_query_lens_host = torch.diff(
+                    non_spec_query_start_loc_cpu
+                ).tolist()
             if spec_sequence_masks is None and num_decodes > 0:
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
@@ -809,6 +816,7 @@ class GDNAttentionBackend(MambaAttentionBackend):
         self.replayssm_align_block_size = replayssm_align_block_size
         self.nums_dict = nums_dict
         self.batch_ptr = batch_ptr
+        self.non_spec_query_lens_cpu = non_spec_query_lens_host
         self.token_chunk_offset_ptr = token_chunk_offset_ptr
 
     def _stage_spec_decode(
@@ -851,11 +859,7 @@ class GDNAttentionBackend(MambaAttentionBackend):
         batch-level and stays shared with `source`."""
         assert isinstance(source, GDNAttentionBackend)
         m = source
-        checkpoint = (
-            m.checkpoint.regather_state_indices(block_table)
-            if m.checkpoint is not None
-            else None
-        )
+        assert m.checkpoint is None
         blk_table = block_table
         if self.vllm_config.cache_config.enable_prefix_caching:
             assert aligned_state_indices is not None
@@ -899,4 +903,3 @@ class GDNAttentionBackend(MambaAttentionBackend):
         self.spec_state_indices_tensor = spec_indices
         self.non_spec_state_indices_tensor = non_spec_indices
         self.prefill_state_indices = prefill_indices
-        self.checkpoint = checkpoint

@@ -371,6 +371,7 @@ class QSAIndexer(nn.Module):
                 backend.num_prefills == 0 and backend.decode_query_len == 1
             ),
             max_seq_len=backend.max_seq_len,
+            has_prefill=backend.num_prefills > 0,
         )
 
     def forward(

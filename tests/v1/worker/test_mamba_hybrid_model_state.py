@@ -311,6 +311,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         dcp_local_seq_lens=None,
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        mamba_prefill_checkpoints=None,
     )
     expected_backends = {"layer": object()}
     prepare_attn_backends = Mock(return_value=expected_backends)
@@ -388,6 +389,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
+        mamba_prefill_checkpoints=None,
     )
     prepare_attn_backends = Mock(return_value={})
     monkeypatch.setattr(mamba_hybrid, "prepare_attn_backends", prepare_attn_backends)
@@ -462,6 +464,7 @@ def _input_batch(
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
+        mamba_prefill_checkpoints=None,
     )
 
 
@@ -720,6 +723,216 @@ def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
     metadata = _prepare_attn_metadata(state, monkeypatch, input_batch)
 
     assert metadata.num_decode_draft_tokens_cpu.tolist() == [-1, -1]
+
+
+@pytest.mark.parametrize("runner_kind", ["gpu", "cpu"])
+def test_prepare_attn_backends_routes_mamba_prefill_checkpoints_per_group(
+    runner_kind: str,
+) -> None:
+    """Explicit prefill checkpoints route through prepare_attn_backends to only
+    their owning Mamba groups, bypass prepare_from reuse when present, and
+    still share batch-level state via prepare_from when absent."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        align_mamba_prefill_checkpoints,
+    )
+    from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.worker.cpu import attn_utils as cpu_attn_utils
+    from vllm.v1.worker.gpu import attn_utils as gpu_attn_utils
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+
+    class _RecordCommonBackend(AttentionBackend):
+        get_name = staticmethod(lambda: "RECORD_COMMON")
+        get_impl_cls = staticmethod(lambda: None)
+
+        def prepare(
+            self,
+            common_attn_metadata: CommonAttentionMetadata,
+            for_cudagraph_capture: bool = False,
+            **kwargs,
+        ) -> None:
+            self.mamba_prefill_checkpoints = (
+                common_attn_metadata.mamba_prefill_checkpoints
+            )
+
+    block_size = 256
+    device = torch.device("cpu")
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B",
+        block_size=block_size,
+    )
+    config.cache_config.enable_prefix_caching = True
+    config.model_config.hf_text_config.mamba_chunk_size = block_size
+    register_mamba_layers(config, ["mamba.1", "mamba.2"], checkpoint_alignment=16)
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((16, 64),),
+        dtypes=(torch.float16,),
+    )
+    attn_backend = _RecordCommonBackend(attn_spec, ["attn.0"], config, device)
+    mamba_backends = [
+        Mamba2AttentionBackend(mamba_spec, [name], config, device)
+        for name in ("mamba.1", "mamba.2")
+    ]
+    attn_groups = [
+        [
+            AttentionGroup(
+                _RecordCommonBackend,
+                ["attn.0"],
+                attn_spec,
+                kv_cache_group_id=0,
+                instances=[attn_backend],
+            )
+        ],
+        [
+            AttentionGroup(
+                Mamba2AttentionBackend,
+                ["mamba.1"],
+                mamba_spec,
+                kv_cache_group_id=1,
+                instances=[mamba_backends[0]],
+            )
+        ],
+        [
+            AttentionGroup(
+                Mamba2AttentionBackend,
+                ["mamba.2"],
+                mamba_spec,
+                kv_cache_group_id=2,
+                instances=[mamba_backends[1]],
+            )
+        ],
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(attn_spec)}
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "mamba.1": MambaManager.layer_config(
+                        mamba_spec,
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "mamba.2": MambaManager.layer_config(
+                        mamba_spec,
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    )
+                }
+            ),
+        ],
+    )
+
+    qsl = torch.tensor([0, 900, 1000], dtype=torch.int32)
+    seq_lens = torch.tensor([900, 100], dtype=torch.int32)
+    is_prefilling = torch.tensor([True, True])
+    block_tables = [
+        torch.arange(16, dtype=torch.int32).reshape(2, 8) + 100 * (gid + 1)
+        for gid in range(3)
+    ]
+    slot_mappings = torch.zeros(3, 1000, dtype=torch.int64)
+
+    def _run(raw_ckpts: dict[int, dict[str, tuple[int, int]]] | None):
+        aligned = align_mamba_prefill_checkpoints(raw_ckpts, ["req_0", "req_1"])
+        if runner_kind == "gpu":
+            return gpu_attn_utils.prepare_attn_backends(
+                attn_groups=attn_groups,
+                num_reqs=2,
+                num_tokens=1000,
+                query_start_loc_gpu=qsl,
+                query_start_loc_cpu=qsl,
+                max_query_len=900,
+                seq_lens=seq_lens,
+                max_seq_len=900,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                kv_cache_config=kv_cache_config,
+                seq_lens_cpu_upper_bound=seq_lens,
+                is_prefilling=is_prefilling,
+                model_specific_attn_metadata=MambaHybridAttnMetadata(
+                    is_prefilling=is_prefilling,
+                    mamba_prefill_checkpoints=aligned,
+                ),
+            )
+        return cpu_attn_utils.prepare_attn_backends(
+            attn_groups=attn_groups,
+            num_reqs=2,
+            num_tokens=1000,
+            query_start_loc=qsl,
+            max_query_len=900,
+            seq_lens=seq_lens,
+            max_seq_len=900,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=seq_lens,
+            is_prefilling=is_prefilling,
+            mamba_prefill_checkpoints=aligned,
+        )
+
+    # 1. Both Mamba groups receive their own detached checkpoint blocks;
+    #    full attention receives none; prepare_from reuse is bypassed.
+    backends_both = _run({1: {"req_0": (768, 42)}, 2: {"req_0": (768, 1042)}})
+    assert backends_both["attn.0"].mamba_prefill_checkpoints is None
+    assert backends_both["mamba.1"].checkpoint_meta is not None
+    assert backends_both["mamba.2"].checkpoint_meta is not None
+    assert backends_both["mamba.1"].checkpoint_meta.checkpoint_offsets.tolist() == [
+        768,
+        0,
+    ]
+    assert backends_both["mamba.1"].checkpoint_meta.state_indices.tolist() == [
+        42,
+        NULL_BLOCK_ID,
+    ]
+    assert backends_both["mamba.2"].checkpoint_meta.checkpoint_offsets.tolist() == [
+        768,
+        0,
+    ]
+    assert backends_both["mamba.2"].checkpoint_meta.state_indices.tolist() == [
+        1042,
+        NULL_BLOCK_ID,
+    ]
+
+    # 2. Only group 1 has a checkpoint -> group 2 still gets checkpoint_meta=None.
+    backends_one = _run({1: {"req_0": (768, 42)}})
+    assert backends_one["mamba.1"].checkpoint_meta is not None
+    assert backends_one["mamba.1"].checkpoint_meta.state_indices.tolist() == [
+        42,
+        NULL_BLOCK_ID,
+    ]
+    assert backends_one["mamba.2"].checkpoint_meta is None
+
+    # 3. No checkpoints -> group 2 reuses group 1's state via prepare_from.
+    backends_none = _run(None)
+    assert backends_none["mamba.1"].checkpoint_meta is None
+    assert backends_none["mamba.2"].checkpoint_meta is None
+    assert (
+        backends_none["mamba.2"].cu_chunk_seqlen_p
+        is backends_none["mamba.1"].cu_chunk_seqlen_p
+    )
+    assert not torch.equal(
+        backends_none["mamba.1"].state_indices_tensor_p,
+        backends_none["mamba.2"].state_indices_tensor_p,
+    )
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")

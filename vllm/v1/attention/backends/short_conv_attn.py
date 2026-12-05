@@ -10,7 +10,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mamba_attn import MambaCommonBackend
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
@@ -43,7 +43,7 @@ class ShortConvAttentionBackend(MambaCommonBackend):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.checkpoint_builder: Final = MambaPrefillCheckpointBuilder(
-            vllm_config, kv_cache_spec, self.checkpoint_alignment
+            vllm_config, self.checkpoint_alignment
         )
 
     def _checkpoint_rows(self) -> list[int]:
@@ -74,17 +74,6 @@ class ShortConvAttentionBackend(MambaCommonBackend):
             else None
         )
 
-    def prepare_from(
-        self,
-        source: AttentionBackend,
-        block_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        **kwargs: Any,
-    ) -> None:
-        super().prepare_from(source, block_table, slot_mapping, **kwargs)
-        # Checkpoint destinations are block-table entries of this group.
-        if self.checkpoint is not None:
-            self.checkpoint = self.checkpoint.regather_state_indices(block_table)
 
 
 class PleShortConvAttentionBackend(ShortConvAttentionBackend):

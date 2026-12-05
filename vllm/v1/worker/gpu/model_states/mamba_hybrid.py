@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,11 +44,19 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
         default_factory=dict
     )
     num_accepted_tokens_buffer: torch.Tensor | None = None
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        if (
+            self.mamba_prefill_checkpoints is not None
+            and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
+            is not None
+        ):
+            kwargs["mamba_prefill_checkpoints"] = ckpts
+        return kwargs
 
     def get_extra_attn_kwargs(
         self, attn_backend: AttentionBackend, num_reqs: int
@@ -333,6 +342,7 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             aligned_state_indices=aligned_state_indices,
             num_accepted_tokens_buffer=self._mamba_num_accepted_tokens_batch,
+            mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_backends = prepare_attn_backends(
             attn_groups=attn_groups,

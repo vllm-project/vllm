@@ -1,42 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""One-launch decode prepare of the DeepSeek V4.1 SWA state on ROCm.
+"""Decode prepare of the DeepSeek V4.1 SWA state on ROCm in one or two launches.
 
 DeepseekV41ROCMAiterSparseSWABackend.prepare runs once per SWA KV cache
-group, which is 8 times a step for DeepSeek-V4.1-Flash at TP 4. For a decode
-batch that this file does not take, each prepare launches 8 small kernels:
-torch.ge for is_valid_token, the zero fill of the unused decode_swa_lens,
-_compute_swa_indices_and_lens_kernel, the ragged row count, torch.cumsum, the
-ragged compaction and 2 copies into the CUDA graph buffers. On MI325X each
-took about 4.2 us, so at 128k context the 8 prepares held the GPU for 281 us of
-every step before the decode graph could start.
+group: 8 times a step for DeepSeek-V4.1-Flash at TP 4, plus 3 for the DSpark
+draft's non-causal block after every target step. For a decode batch that
+this file does not take, each prepare launches 8 small kernels: torch.ge for
+is_valid_token, the zero fill of the unused decode_swa_lens,
+_compute_swa_indices_and_lens_kernel (ComputeDSparkNoncausalSWAIndicesKernel
+for the draft block), the ragged row count, torch.cumsum, the ragged
+compaction and 2 copies into the CUDA graph buffers.
 
-_decode_swa_meta_kernel writes the same tensors with one program: the dense
-window indices and lengths, is_valid_token, the zero lengths after the batch,
-and the ragged indices and indptr directly into the graph buffers. It does not
-write the ragged entries past indptr[-1]. _copy_ragged_to_graph_buffers copies
-them from an uninitialized tensor, and the attention kernels read only up to
-indptr.
+_decode_swa_meta_kernel writes the dense window indices and lengths,
+is_valid_token, the zero lengths after the batch and each row's ragged entry
+count; _decode_swa_ragged_kernel then writes the ragged indices and indptr
+directly into the graph buffers, each program summing the counts of the rows
+before its own. A batch of up to ONE_PROGRAM_ROWS rows takes one program that
+does both. Neither writes the ragged entries past indptr[-1]:
+_copy_ragged_to_graph_buffers copies them from an uninitialized tensor, and
+the attention kernels read only up to indptr.
 
-The DSpark draft's 3 layers build their non-causal block the same way, with
-ComputeDSparkNoncausalSWAIndicesKernel in place of the window kernel. That
-is 3 more prepares of 8 launches after every target step.
-
-On gfx942 and gfx950 with --monokernel
-(`ops.monokernel_cdna3_or_4()`), decode batches of up to MAX_ROWS rows,
-causal or the draft block, use it. Other batches take the rest of
+On gfx950, decode batches, causal or the draft block, use it; on gfx942 with
+--monokernel (`ops.monokernel_cdna3_or_4()`), those of up to GFX942_MAX_ROWS
+rows, in one program. Other batches take the rest of
 DeepseekV41ROCMAiterSparseSWABackend.prepare.
-tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the vLLM ops
-that it replaces.
+tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py compares it with the
+vLLM ops that it replaces.
 """
 
+import sys
+
 from vllm.models.deepseek_v41.amd.ops import monokernel_cdna3_or_4
+from vllm.platforms.rocm import _ON_GFX950
 from vllm.triton_utils import tl, triton
 
-# One program holds all rows of the batch in registers, as a ROWS x WIDTH
-# tile of int32. 32 rows of a 128 wide window are 16 values per thread.
-MAX_ROWS = 32
+# One program per batch up to ONE_PROGRAM_ROWS rows, then TILE_ROWS rows per
+# program and a second launch. MI355X, graph replay: one program 4.0-4.3 us at
+# 5-6 rows, 5.0-5.7 us at 10-12, 6.6-8.1 us at 18-30; two launches 5.1-6.2 us
+# at 6-1024 rows; the 8 launches 15.3-18.9 us.
+ONE_PROGRAM_ROWS = 8
+GFX942_MAX_ROWS = 32
+TILE_ROWS = 2
+NUM_WARPS = 2
 TAIL_BLOCK = 1024
+SCAN_BLOCK = 1024
+
+
+def _max_rows() -> int:
+    """Rows of the largest decode batch that this file builds (0: none)."""
+    if _ON_GFX950:
+        return sys.maxsize
+    return GFX942_MAX_ROWS if monokernel_cdna3_or_4() else 0
 
 
 @triton.jit(do_not_specialize=["num_tokens", "lens_size"])
@@ -47,6 +61,7 @@ def _decode_swa_meta_kernel(
     indices_stride,
     lens_ptr,
     lens_size,
+    counts_ptr,
     ragged_ptr,
     indptr_ptr,
     query_start_loc_ptr,
@@ -63,8 +78,14 @@ def _decode_swa_meta_kernel(
     ROWS: tl.constexpr,
     TAIL: tl.constexpr,
     NONCAUSAL: tl.constexpr,
+    ONE_PROGRAM: tl.constexpr,
 ):
-    rows = tl.arange(0, ROWS)
+    """Rows [ROWS * pid, ROWS * (pid + 1)): is_valid, the dense indices and
+    lengths, and the number of ragged entries of each row in counts. With
+    ONE_PROGRAM, the only program holds the whole batch and also writes the
+    ragged form, as _decode_swa_ragged_kernel does."""
+    pid = tl.program_id(0)
+    rows = pid * ROWS + tl.arange(0, ROWS)
     cols = tl.arange(0, BLOCK)
     in_batch = rows < num_tokens
     # A token is valid when it has a KV slot. Padded tokens have slot -1.
@@ -110,23 +131,67 @@ def _decode_swa_meta_kernel(
         slots,
         mask=in_batch[:, None] & (cols[None, :] < WIDTH),
     )
-
-    # The ragged form keeps, in order, the entries of each row that are inside
-    # its length and not negative, as build_ragged_indices_from_dense does.
-    # indptr[r + 1] is the number of entries kept in rows 0 to r.
     keep = inside & (slots >= 0)
     counts = tl.sum(keep.to(tl.int32), axis=1)
-    ends = tl.cumsum(counts, axis=0)
-    tl.store(indptr_ptr, 0)
-    tl.store(indptr_ptr + 1 + rows, ends, mask=in_batch)
-    rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
-    tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
+    if ONE_PROGRAM:
+        ends = tl.cumsum(counts, axis=0)
+        tl.store(indptr_ptr, 0)
+        tl.store(indptr_ptr + 1 + rows, ends, mask=in_batch)
+        rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
+        tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
+    else:
+        tl.store(counts_ptr + rows, counts, mask=in_batch)
 
     # Set the lengths of all rows after the batch to 0, as
     # DeepseekSparseSWABackend.prepare does.
-    for i in range(num_tokens, lens_size, TAIL):
+    for i in range(num_tokens + pid * TAIL, lens_size, tl.num_programs(0) * TAIL):
         offs = i + tl.arange(0, TAIL)
         tl.store(lens_ptr + offs, 0, mask=offs < lens_size)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _decode_swa_ragged_kernel(
+    indices_ptr,
+    indices_stride,
+    lens_ptr,
+    counts_ptr,
+    ragged_ptr,
+    indptr_ptr,
+    num_tokens,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+    SCAN: tl.constexpr,
+):
+    """The ragged form of rows [ROWS * pid, ROWS * (pid + 1)): in order, the
+    entries of each row that are inside its length and not negative, as
+    build_ragged_indices_from_dense keeps them. indptr[r + 1] is the number of
+    entries kept in rows 0 to r."""
+    pid = tl.program_id(0)
+    row0 = pid * ROWS
+    offset = 0
+    for i in range(0, row0, SCAN):
+        offs = i + tl.arange(0, SCAN)
+        offset += tl.sum(tl.load(counts_ptr + offs, mask=offs < row0, other=0))
+    rows = row0 + tl.arange(0, ROWS)
+    cols = tl.arange(0, BLOCK)
+    in_batch = rows < num_tokens
+    counts = tl.load(counts_ptr + rows, mask=in_batch, other=0)
+    ends = offset + tl.cumsum(counts, axis=0)
+    if pid == 0:
+        tl.store(indptr_ptr, 0)
+    tl.store(indptr_ptr + 1 + rows, ends, mask=in_batch)
+
+    lens = tl.load(lens_ptr + rows, mask=in_batch, other=0)
+    inside = (cols[None, :] < lens[:, None]) & (cols[None, :] < WIDTH)
+    slots = tl.load(
+        indices_ptr + rows[:, None] * indices_stride + cols[None, :],
+        mask=inside,
+        other=-1,
+    )
+    keep = inside & (slots >= 0)
+    rank = tl.cumsum(keep.to(tl.int32), axis=1) - 1
+    tl.store(ragged_ptr + (ends - counts)[:, None] + rank, slots, mask=keep)
 
 
 def launch(
@@ -136,6 +201,7 @@ def launch(
     lens,
     ragged,
     indptr,
+    counts,
     query_start_loc,
     seq_lens,
     token_to_req,
@@ -147,16 +213,23 @@ def launch(
     noncausal=False,
 ):
     """Write is_valid[:num_tokens], indices[:num_tokens], all of lens, and
-    the ragged form into ragged and indptr, in one launch. noncausal builds
-    the DSpark draft block's rows, whose width is the index tensor's."""
+    the ragged form into ragged and indptr, in one launch up to
+    ONE_PROGRAM_ROWS rows and two after them, with each row's ragged entry
+    count in counts between the two. noncausal builds the DSpark draft
+    block's rows, whose width is the index tensor's."""
     width = indices.shape[-1]
-    _decode_swa_meta_kernel[(1,)](
+    block = triton.next_power_of_2(width)
+    one_program = num_tokens <= (ONE_PROGRAM_ROWS if _ON_GFX950 else GFX942_MAX_ROWS)
+    rows = triton.next_power_of_2(num_tokens) if one_program else TILE_ROWS
+    grid = (triton.cdiv(num_tokens, rows),)
+    _decode_swa_meta_kernel[grid](
         slot_mapping,
         is_valid,
         indices,
         indices.stride(0),
         lens,
         lens.shape[0],
+        counts,
         ragged,
         indptr,
         query_start_loc,
@@ -169,19 +242,37 @@ def launch(
         window_size,
         block_size,
         WIDTH=width,
-        BLOCK=triton.next_power_of_2(width),
-        ROWS=triton.next_power_of_2(num_tokens),
+        BLOCK=block,
+        ROWS=rows,
         TAIL=TAIL_BLOCK,
         NONCAUSAL=noncausal,
-        num_warps=4,
+        ONE_PROGRAM=one_program,
+        num_warps=4 if one_program else NUM_WARPS,
+    )
+    if one_program:
+        return
+    _decode_swa_ragged_kernel[grid](
+        indices,
+        indices.stride(0),
+        lens,
+        counts,
+        ragged,
+        indptr,
+        num_tokens,
+        WIDTH=width,
+        BLOCK=block,
+        ROWS=TILE_ROWS,
+        SCAN=SCAN_BLOCK,
+        num_warps=NUM_WARPS,
     )
 
 
 def prepare(backend, cam, replay_start) -> bool:
     """Prepare the ROCm SWA state of a decode batch, causal or the DSpark
-    draft block, with one launch; False when the batch needs the rest of
+    draft block, by launch; False when the batch needs the rest of
     DeepseekV41ROCMAiterSparseSWABackend.prepare."""
-    if not monokernel_cdna3_or_4():
+    max_rows = _max_rows()
+    if max_rows == 0:
         return False
     from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 
@@ -194,7 +285,7 @@ def prepare(backend, cam, replay_start) -> bool:
     slot_mapping = cam.slot_mapping
     if (
         num_prefill_tokens > 0
-        or not 0 < num_decode_tokens <= MAX_ROWS
+        or not 0 < num_decode_tokens <= max_rows
         or slot_mapping.shape[0] != num_decode_tokens
     ):
         return False
@@ -219,6 +310,7 @@ def prepare(backend, cam, replay_start) -> bool:
         backend._decode_swa_lens_buf,
         backend.decode_swa_ragged_indices_buffer,
         backend.decode_swa_ragged_indptr_buffer,
+        backend.decode_swa_ragged_counts_buffer,
         cam.query_start_loc,
         cam.seq_lens,
         token_to_req,
@@ -269,3 +361,38 @@ def prepare(backend, cam, replay_start) -> bool:
     backend.prefill_swa_ragged_indices = None
     backend.prefill_swa_ragged_indptr = None
     return True
+
+
+def update(backend) -> None:
+    """Refresh in place, on gfx950, the decode state that prepare made, as
+    DeepseekSparseSWABackend.update_draft_decode does, and its ragged form."""
+    num_tokens = backend.num_decode_tokens
+    if num_tokens == 0:
+        return
+    from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+
+    noncausal = backend._decode_swa_indices_noncausal_buf
+    compute_token_to_req_indices(
+        backend.query_start_loc, backend.token_to_req_indices, num_tokens, num_tokens
+    )
+    launch(
+        backend.slot_mapping,
+        backend.is_valid_token,
+        backend.decode_swa_indices,
+        backend._decode_swa_lens_buf,
+        backend.decode_swa_ragged_indices_buffer,
+        backend.decode_swa_ragged_indptr_buffer,
+        backend.decode_swa_ragged_counts_buffer,
+        backend.query_start_loc,
+        backend.seq_lens,
+        backend.token_to_req_indices,
+        backend.block_table,
+        backend.replay_start,
+        num_tokens,
+        backend.window_size,
+        backend.block_size,
+        noncausal=noncausal is not None
+        and backend.decode_swa_indices.data_ptr() == noncausal.data_ptr(),
+    )
+    backend._set_tile_schedulers(num_tokens)
+    backend.flashinfer_sparse_index_cache.clear()

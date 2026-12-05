@@ -58,6 +58,27 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
+def _max_seqs_64_segments(num_heads_kv: int) -> int:
+    """Largest batch whose decode uses 64 softmax segments instead of 16."""
+    # On SM120, batches whose 16-segment decode grid under-fills the SMs use
+    # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
+    # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
+    # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
+    if current_platform.is_cuda() and current_platform.is_device_capability((12, 0)):
+        programs = current_platform.num_compute_units()
+    elif current_platform.is_rocm():
+        from vllm.platforms.rocm import get_cdna_version
+
+        # 64 segments stay faster until the 16-segment grid has about two
+        # programs per CU (measured on MI325X, 304 CUs).
+        if get_cdna_version() != 3:
+            return 0
+        programs = 2 * current_platform.num_compute_units()
+    else:
+        return 0
+    return (programs - 1) // (NUM_PAR_SOFTMAX_SEGMENTS * num_heads_kv)
+
+
 class TritonAttentionBackend(AttentionBackend):
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
@@ -192,17 +213,7 @@ class TritonAttentionBackend(AttentionBackend):
             )
         self.seq_threshold_3D: Final = seq_threshold_3D
 
-        # On SM120, batches whose 16-segment decode grid under-fills the SMs use
-        # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
-        # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
-        # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
-        self.max_seqs_64_segments: Final = (
-            (current_platform.num_compute_units() - 1)
-            // (NUM_PAR_SOFTMAX_SEGMENTS * num_heads_kv)
-            if current_platform.is_cuda()
-            and current_platform.is_device_capability((12, 0))
-            else 0
-        )
+        self.max_seqs_64_segments: Final = _max_seqs_64_segments(num_heads_kv)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
         # The INT4 launcher runs multi-query batches in 2D only.

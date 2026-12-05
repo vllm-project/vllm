@@ -498,8 +498,9 @@ def prepare_attn_backends(
     attn_backends: dict[str, AttentionBackend] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and backend differ only in their state
-    # indices, so later groups re-gather those from the first group's state.
-    # Also at capture, so FULL graphs share the batch-level buffers.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's state. Also at capture,
+    # so FULL graphs share the batch-level buffers.
     sources: dict[tuple[KVCacheSpec, type], AttentionGroup] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -555,8 +556,10 @@ def prepare_attn_backends(
         for attn_group in groups:
             instance = attn_group.instances[ubatch_idx]
             reuse_key = None
-            if instance.supports_prepare_from and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                instance.supports_prepare_from
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(instance))
             kwargs = (

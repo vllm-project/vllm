@@ -12,7 +12,6 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     CommonAttentionMetadata,
     max_decode_query_len,
 )
@@ -125,7 +124,7 @@ class Mamba2AttentionBackend(MambaCommonBackend):
         )
         self.chunk_size: Final[int] = chunk_size
         self.checkpoint_builder: Final = MambaPrefillCheckpointBuilder(
-            vllm_config, kv_cache_spec, self.checkpoint_alignment
+            vllm_config, self.checkpoint_alignment
         )
         self._reads_model_state_buffers: Final = torch.device(device).type == "cuda"
 
@@ -211,20 +210,6 @@ class Mamba2AttentionBackend(MambaCommonBackend):
         self.checkpoint_chunk_idx = checkpoint_chunk_idx
         self.checkpoint_meta = checkpoint_meta
 
-    def prepare_from(
-        self,
-        source: AttentionBackend,
-        block_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        **kwargs: Any,
-    ) -> None:
-        super().prepare_from(source, block_table, slot_mapping, **kwargs)
-        # Checkpoint destinations are block-table entries, so each group
-        # re-gathers its own rather than writing into the source group's.
-        if self.checkpoint_meta is not None:
-            self.checkpoint_meta = self.checkpoint_meta.regather_state_indices(
-                block_table
-            )
 
     def _prefill_cpu_metadata(
         self, common_attn_metadata: CommonAttentionMetadata
