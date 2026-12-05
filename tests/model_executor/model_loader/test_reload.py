@@ -1527,6 +1527,53 @@ def test_direct_reload_keeps_lm_head_untied(vllm_runner, monkeypatch, tmp_path):
         assert llm.collective_rpc(_lm_head_state) == [(False, True)]
 
 
+@pytest.mark.skipif(not current_platform.is_cpu(), reason="CPU kernel layouts")
+@pytest.mark.parametrize(
+    "model,dtype",
+    [
+        # unquantized fused MoE: the CPU experts pad and prepack their weights
+        ("axolotl-ai-co/tiny-mixtral-30m", "float32"),
+        # MLA: on AMX CPUs, attention packs kv_b_proj and empties its weight
+        ("vllm/tiny-random-DeepseekV2ForCausalLM", "bfloat16"),
+    ],
+)
+def test_cpu_reload_matches_cold_start(model, dtype, vllm_runner, tmp_path):
+    """A reload must serve what a cold start on the new checkpoint serves,
+    though the CPU kernels hold the weights in their own layouts."""
+    from safetensors.torch import load_file, save_file
+
+    src = Path(hf_api().snapshot_download(model))
+    new = tmp_path / "new"
+    new.mkdir()
+    for f in src.iterdir():
+        if f.is_file() and f.suffix != ".safetensors":
+            (new / f.name).write_bytes(f.read_bytes())
+    gen = torch.Generator().manual_seed(0)
+    weights = load_file(src / "model.safetensors")
+    for name, w in weights.items():
+        weights[name] = w + (0.05 * torch.randn(w.shape, generator=gen)).to(w.dtype)
+    save_file(weights, new / "model.safetensors")
+
+    def outputs(llm):
+        prompts = ["The capital of France is", "def fibonacci(n):"]
+        return llm.generate_greedy_logprobs(
+            prompts, max_tokens=8, num_logprobs=0, num_prompt_logprobs=0
+        )
+
+    kwargs = dict(
+        dtype=dtype,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_model_len=64,
+        max_num_seqs=1,
+    )
+    with vllm_runner(str(new), **kwargs) as llm:
+        cold = outputs(llm)
+    with vllm_runner(model, **kwargs) as llm:
+        llm.collective_rpc("reload_weights", kwargs={"weights_path": str(new)})
+        assert outputs(llm) == cold
+
+
 def _reload_with_lora_expert_names(worker, base_layer_names: bool = True) -> None:
     """Reload the checkpoint under PEFT (`base_layer`) or plain expert names."""
 

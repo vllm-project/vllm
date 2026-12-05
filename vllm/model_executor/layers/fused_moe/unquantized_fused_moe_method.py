@@ -192,13 +192,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, CustomOp):
             # does not need to be re-built.
             self._init_moe_kernel(layer)
 
-            # No-op by default. Experts that need the layer itself for setup
-            # convert_to_unquantized_kernel_format cannot express override
-            # it: CPU prepacks into its grouped-gemm layout and captures the
-            # router config; MoonEP picks up the [E+B] weight layout for
-            # prefetch and the up projection.
-            assert self.moe_kernel is not None
-            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        # No-op by default. Experts that need the layer itself for setup
+        # convert_to_unquantized_kernel_format cannot express override it: CPU
+        # pads and prepacks into its grouped-gemm layout and captures the
+        # router config; MoonEP picks up the [E+B] weight layout for prefetch
+        # and the up projection. Like the conversion above, it runs on weight
+        # updates too: a reload hands it weights in checkpoint layout.
+        assert self.moe_kernel is not None
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def _init_moe_kernel(self, layer: "RoutedExperts") -> None:
         """Build the MoE kernel from the layer's current (shuffled) weights."""
