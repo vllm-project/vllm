@@ -36,18 +36,20 @@ def validate_config(config: dict):
             raise ValueError(f"{k} is not an allowed Tensorizer argument.")
 
 
+def get_tensorizer_config(load_config: LoadConfig) -> TensorizerConfig:
+    extra_config = load_config.model_loader_extra_config
+    if isinstance(extra_config, TensorizerConfig):
+        return extra_config
+    validate_config(extra_config)
+    return TensorizerConfig(**extra_config["tensorizer_config"])
+
+
 class TensorizerLoader(BaseModelLoader):
     """Model loader using CoreWeave's tensorizer library."""
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        if isinstance(load_config.model_loader_extra_config, TensorizerConfig):
-            self.tensorizer_config = load_config.model_loader_extra_config
-        else:
-            validate_config(load_config.model_loader_extra_config)
-            self.tensorizer_config = TensorizerConfig(
-                **load_config.model_loader_extra_config["tensorizer_config"]
-            )
+        self.tensorizer_config = get_tensorizer_config(load_config)
 
     def _verify_config(
         self, model_config: ModelConfig, parallel_config: ParallelConfig
