@@ -14,7 +14,7 @@ import torch.nn as nn
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import BatchEncoding, LlavaConfig, TokenizersBackend
+from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm import envs
@@ -28,6 +28,7 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLMultiModalProcessor,
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
+    _has_vision_final_layernorm,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -1087,6 +1088,28 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
             pixels, num_frames=2 if mode == "video" else None
         )
     torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize(
+    ("vision_final_layernorm", "num_nextn_predict_layers", "expected"),
+    [
+        (None, 0, False),
+        (None, 1, True),  # MTP checkpoints (Nemotron Super) always have it
+        (True, 0, True),  # the config flag alone, as in the HF model
+        (False, 0, False),
+    ],
+)
+def test_vision_final_layernorm_follows_config_flag_or_mtp(
+    vision_final_layernorm, num_nextn_predict_layers, expected
+):
+    text_config = PreTrainedConfig(num_nextn_predict_layers=num_nextn_predict_layers)
+    flag = (
+        {}
+        if vision_final_layernorm is None
+        else {"vision_final_layernorm": vision_final_layernorm}
+    )
+    config = PreTrainedConfig(text_config=text_config, **flag)
+    assert _has_vision_final_layernorm(config) is expected
 
 
 def _make_mm_items_with_video_bytes(
