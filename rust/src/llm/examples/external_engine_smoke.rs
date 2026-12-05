@@ -56,6 +56,7 @@ fn build_request(request_id: String, max_tokens: u32) -> GenerateRequest {
         mm_features: None,
         arrival_time: None,
         cache_salt: None,
+        block_hashes: None,
         trace_headers: None,
         priority: 0,
         data_parallel_rank: None,

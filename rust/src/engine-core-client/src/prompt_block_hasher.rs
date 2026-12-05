@@ -18,6 +18,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::protocol::handshake::PrefixHashConfig;
+use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
 
 /// Python's C pickler starts a new frame once one reaches 64 KiB, which this
@@ -115,9 +116,23 @@ impl PromptBlockHasher {
         if unsupported {
             return None;
         }
-        let lora = request.lora_request.as_ref();
+        let token_ids = request.prompt_token_ids.as_ref()?.to_u32_vec()?;
+        self.hash_tokens(
+            &token_ids,
+            request.cache_salt.as_deref(),
+            request.lora_request.as_ref(),
+        )
+    }
+
+    /// Hash a token-only prompt using the same inputs as engine submission.
+    pub(crate) fn hash_tokens(
+        &self,
+        token_ids: &[u32],
+        cache_salt: Option<&str>,
+        lora: Option<&LoraRequest>,
+    ) -> Option<Vec<BlockHash>> {
         // Python adds no cache-salt key for an empty salt.
-        let cache_salt = request.cache_salt.as_deref().filter(|salt| !salt.is_empty());
+        let cache_salt = cache_salt.filter(|salt| !salt.is_empty());
         let strings = (lora.into_iter())
             .flat_map(|lora| [lora.lora_name.as_str(), lora.lora_path.as_str()])
             .chain(cache_salt);
@@ -134,8 +149,7 @@ impl PromptBlockHasher {
             }),
             cache_salt,
         };
-        let token_ids = request.prompt_token_ids.as_ref()?.to_u32_vec()?;
-        self.hash_prompt(&token_ids, &keys)
+        self.hash_prompt(token_ids, &keys)
     }
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in

@@ -22,9 +22,9 @@ use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
-use crate::protocol::handshake::EngineCoreReadyResponse;
+use crate::protocol::handshake::{EngineCoreReadyResponse, PrefixHashConfig};
 use crate::protocol::lora::LoraRequest;
-use crate::protocol::request::EngineCoreRequest;
+use crate::protocol::request::{BlockHash, EngineCoreRequest};
 use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
@@ -690,6 +690,22 @@ impl EngineCoreClient {
     /// labeling.
     pub fn model_name(&self) -> &str {
         self.inner.model_name()
+    }
+
+    /// The common engine configuration for which this client can hash prompts.
+    pub fn prefix_hash_config(&self) -> Option<&PrefixHashConfig> {
+        self.prompt_block_hasher.as_ref()?;
+        self.ready_response().prefix_hash_config.as_ref()
+    }
+
+    /// Compute block hashes before routing a token-only request.
+    pub fn hash_prompt_tokens(
+        &self,
+        token_ids: &[u32],
+        cache_salt: Option<&str>,
+        lora: Option<&LoraRequest>,
+    ) -> Option<Vec<BlockHash>> {
+        self.prompt_block_hasher.as_ref()?.hash_tokens(token_ids, cache_salt, lora)
     }
 
     /// Return whether the connected engines record stats.

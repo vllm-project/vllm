@@ -100,6 +100,7 @@ pub fn lower_text_request(
             tokenizer,
         )?,
         cache_salt: request.cache_salt.clone(),
+        block_hashes: None,
         priority: request.priority,
         data_parallel_rank: request.data_parallel_rank,
         session_id: request.session_id.clone(),
