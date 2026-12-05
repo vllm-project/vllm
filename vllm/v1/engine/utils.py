@@ -31,6 +31,7 @@ from vllm.utils.network_utils import (
 )
 from vllm.utils.system_utils import get_mp_context, set_env_var
 from vllm.v1.engine.coordinator import DPCoordinator
+from vllm.v1.engine.dp_rpc_port import dp_rpc_port_guard
 from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.executor.ray_utils import WORKER_SPECIFIC_ENV_VARS
 from vllm.v1.utils import _SubprocessWrapper, get_engine_client_zmq_addr, shutdown
@@ -1386,9 +1387,16 @@ def launch_core_engines(
         local_handshake_address = handshake_address
         client_handshake_address = None
 
-    with zmq_socket_ctx(
-        local_handshake_address, zmq.ROUTER, bind=True
-    ) as handshake_socket:
+    # The handshake address is bound here. When a stale engine still holds the
+    # data parallel RPC port, the bind fails with a bare "Address already in
+    # use" that does not say which process has to be stopped, so the guard
+    # turns that error into one that names the holder.
+    with (
+        dp_rpc_port_guard(local_handshake_address),
+        zmq_socket_ctx(
+            local_handshake_address, zmq.ROUTER, bind=True
+        ) as handshake_socket,
+    ):
         # Start local engines.
         if local_engine_count:
             local_engine_manager = CoreEngineProcManager(

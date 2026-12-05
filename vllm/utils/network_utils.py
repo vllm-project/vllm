@@ -282,6 +282,52 @@ def find_process_using_port(port: int) -> psutil.Process | None:
     return None
 
 
+def find_listener_using_port(port: int, host: str = "") -> psutil.Process | None:
+    """Return the process that listens on `port`, if it can be identified.
+
+    Only listening sockets are considered, so the result is the process that
+    holds the port. `host` restricts the match to a listener bound to that
+    address (or to the wildcard address), so a listener on another address of
+    the same port is not reported.
+    """
+    # TODO: We can not check for running processes with network
+    # port on macOS, see `find_process_using_port`.
+    if sys.platform.startswith("darwin"):
+        return None
+
+    try:
+        connections = psutil.net_connections(kind="tcp")
+    except (psutil.Error, OSError):
+        return None
+
+    for conn in connections:
+        if conn.status != psutil.CONN_LISTEN or conn.laddr is None:
+            continue
+        if conn.laddr.port != port or conn.pid is None:
+            continue
+        if host and not _listener_holds_address(str(conn.laddr.ip), host):
+            continue
+        try:
+            return psutil.Process(conn.pid)
+        except psutil.NoSuchProcess:
+            return None
+    return None
+
+
+def _listener_holds_address(listen_ip: str, host: str) -> bool:
+    """Whether a socket bound to `listen_ip` also owns `host`."""
+    if listen_ip in ("0.0.0.0", "::", ""):
+        # A wildcard listener owns every local address of the port.
+        return True
+    if listen_ip == host:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError):
+        return False
+    return listen_ip in {str(info[4][0]) for info in infos}
+
+
 def split_zmq_path(path: str) -> tuple[str, str, str]:
     """Split a zmq path into its parts."""
     parsed = parse_url(path)

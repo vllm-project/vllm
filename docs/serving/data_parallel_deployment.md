@@ -177,3 +177,36 @@ Notes and limitations:
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
 - Has no effect on prefill-only or decode-only instances of disaggregated serving.
+
+## Troubleshooting
+
+### The engine fails to start with "Address already in use"
+
+The rank 0 frontend binds the data parallel RPC port (`--data-parallel-rpc-port`,
+`29550` by default) for the startup handshake. When a previous engine hangs or
+exits abnormally, that stale process keeps the port and the accelerator devices
+alive, so starting an engine again on the same node fails with:
+
+```text
+zmq.error.ZMQError: Address already in use (addr='tcp://<node-ip>:29550')
+```
+
+vLLM reports the process that holds the port when the bind fails:
+
+```text
+The data parallel RPC port 10.99.48.128:29550 is already in use by PID 1234 (python).
+```
+
+Recover from it by stopping the stale process, or by restarting the node or
+container:
+
+```bash
+# Show the process that still holds the port.
+ss -lntp | grep 29550
+
+# Stop the stale engine process.
+kill -9 <pid>
+```
+
+Restarting the node or container always releases both the port and the accelerator
+devices.
