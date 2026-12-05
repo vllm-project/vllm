@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import KimiLinearConfig
 
 from vllm.config import (
     CompilationMode,
@@ -35,7 +36,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import (
     mla_weight_reasons,
     weight_reasons,
 )
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+from vllm.models.kimi_k3.common.config import is_kda_layer
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -53,7 +54,7 @@ def test_dsa_layers_use_k2_after_sparse_attention():
         dsa_config={"dsa_layers": [4, 8, 12, 16]},
     )
     kinds = layer_kinds(config)
-    assert kinds == {i: WHOLE if config.is_kda_layer(i) else FFN for i in range(1, 16)}
+    assert kinds == {i: WHOLE if is_kda_layer(config, i) else FFN for i in range(1, 16)}
 
 
 def _vllm_config(**over) -> SimpleNamespace:
@@ -221,13 +222,14 @@ def test_supported_config_is_accepted(supported_vllm_config):
 
 @pytest.fixture
 def supported_vllm_config(tmp_path, monkeypatch, on_mi355x):
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+    from transformers import KimiLinearConfig
 
     # CUDA must not auto-enable a process-wide setting in this ROCm fixture.
     monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
     KimiLinearConfig(
         architectures=["KimiLinearForCausalLM"],
         hidden_size=7168,
+        num_hidden_layers=2,
         num_experts=896,
         attn_res_block_size=12,
         linear_attn_config={

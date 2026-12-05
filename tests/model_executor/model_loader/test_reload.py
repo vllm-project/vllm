@@ -1029,8 +1029,9 @@ def test_kda_online_loading_releases_sources_and_zeros_padding(
     monkeypatch, default_vllm_config, num_heads, tp_rank, reverse
 ):
     """Finish KDA's merged projection after six inputs, before model finalization."""
+    from transformers import KimiLinearConfig
+
     from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_tp_group",
@@ -1039,6 +1040,7 @@ def test_kda_online_loading_releases_sources_and_zeros_padding(
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.float32)
     config = KimiLinearConfig(
         hidden_size=16,
+        num_hidden_layers=1,
         linear_attn_config={
             "kda_layers": [0],
             "full_attn_layers": [],

@@ -762,7 +762,6 @@ _SEQUENCE_CLASSIFICATION_EXAMPLE_MODELS = {
     ),
     "GteForSequenceClassification": _HfExamplesInfo(
         "alibaba-nlp-community/gte-multilingual-reranker-base",
-        min_transformers_version="5.18",
         hf_overrides={"architectures": ["GteForSequenceClassification"]},
     ),
     "GteNewForSequenceClassification": _HfExamplesInfo(
@@ -819,13 +818,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     # [Decoder-only]
     "Alpamayo2Edge": _HfExamplesInfo("nvidia/Alpamayo2-Edge", max_model_len=8192),
     "Alpamayo2Super": _HfExamplesInfo("nvidia/Alpamayo2-Super", max_model_len=8192),
-    "AriaForConditionalGeneration": _HfExamplesInfo(
-        "rhymes-ai/Aria",
-        min_transformers_version="5.18.0",
-        transformers_version_reason={
-            "vllm": "Needs https://github.com/huggingface/transformers/pull/48907"
-        },
-    ),
+    "AriaForConditionalGeneration": _HfExamplesInfo("rhymes-ai/Aria"),
     "AudioFlamingo3ForConditionalGeneration": _HfExamplesInfo(
         "nvidia/audio-flamingo-3-hf"
     ),
@@ -1178,9 +1171,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "openbmb/MiniCPM-V-4_6",
     ),
     "MiniCPMV4_7ForConditionalGeneration": _HfExamplesInfo(
-        "openbmb/MiniCPM-V-4_7",
-        min_transformers_version="5.18.0",
-        is_available_online=False,
+        "openbmb/MiniCPM-V-4_7", is_available_online=False
     ),
     "MiniMaxM3SparseForConditionalGeneration": _HfExamplesInfo(
         "MiniMaxAI/MiniMax-M3",
@@ -1284,7 +1275,6 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "NemotronH_Omni_Reasoning_V3": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
-        min_transformers_version="5.18.0",
         max_model_len=4096,
         use_original_num_layers=True,
         hf_overrides={

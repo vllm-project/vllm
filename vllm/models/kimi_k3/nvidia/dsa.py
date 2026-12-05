@@ -17,6 +17,7 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import KimiLinearConfig
 
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.sparse_attn_indexer import dcp_shardq_context
 from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.models.kimi_k3.common.config import get_dsa_config
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerCache,
     indexer_cache_entry_bytes,
@@ -64,7 +66,6 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import (
     mxfp4_q_quant,
 )
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, _encode_layer_name
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
@@ -448,7 +449,8 @@ class KimiK3DSAAttention(nn.Module):
         aux_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
-        if config.dsa_config is None:
+        dsa_config = get_dsa_config(config)
+        if dsa_config is None:
             raise ValueError("dsa_config is required for KimiK3DSAAttention")
         if current_platform.is_rocm():
             raise NotImplementedError(
@@ -534,7 +536,7 @@ class KimiK3DSAAttention(nn.Module):
         if "rope_theta" not in rope_parameters:
             rope_parameters["rope_theta"] = 10000.0
         is_scaled_rope = rope_parameters.get("rope_type") not in (None, "default")
-        self.use_nope = bool(config.mla_use_nope)
+        self.use_nope = getattr(config, "mla_use_nope", False)
         if self.use_nope:
             self.rotary_emb = None
         else:
@@ -554,7 +556,7 @@ class KimiK3DSAAttention(nn.Module):
 
         # The output gate is full-rank (v_head_dim * num_heads), same shape
         # as the dense Kimi-K3 MLA's g_proj.
-        if config.mla_use_output_gate:
+        if getattr(config, "mla_use_output_gate", False):
             self.g_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.v_head_dim * self.num_heads,
@@ -563,7 +565,6 @@ class KimiK3DSAAttention(nn.Module):
                 prefix=f"{prefix}.g_proj",
             )
 
-        dsa_config = config.dsa_config
         self.index_topk = dsa_config.index_topk
         self.index_head_dim = dsa_config.index_head_dim
         self.index_num_heads = dsa_config.index_num_heads

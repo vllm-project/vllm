@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from transformers import KimiLinearConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
@@ -26,7 +27,6 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import (
 )
 from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
     GDNAttentionMetadata,
@@ -1088,6 +1088,7 @@ def test_recoverssm_layer_keeps_records_outside_kv_cache(
     default_vllm_config.cache_config.use_kda_recoverssm = True
     config = KimiLinearConfig(
         hidden_size=16,
+        num_hidden_layers=1,
         linear_attn_config={
             "kda_layers": [0],
             "full_attn_layers": [],

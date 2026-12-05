@@ -53,7 +53,6 @@ _CLASS_TO_MODULE: dict[str, str] = {
         "vllm.transformers_utils.configs.nemotron3_5_transcribe"
     ),
     "MoonViTConfig": "vllm.transformers_utils.configs.moonvit",
-    "KimiLinearConfig": "vllm.transformers_utils.configs.kimi_linear",
     "KimiVLConfig": "vllm.transformers_utils.configs.kimi_vl",
     "Lfm3Config": "vllm.transformers_utils.configs.lfm3",
     "Lfm3AudioConfig": "vllm.transformers_utils.configs.lfm3_audio",
@@ -90,6 +89,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     # Upstream Transformers classes registered in _CONFIG_REGISTRY
     "DeepseekV3Config": "transformers",
     "HyperCLOVAXConfig": "transformers",
+    "KimiLinearConfig": "transformers",
     "Kimi_K25Config": "transformers",
     "MiniMaxM3VLConfig": "transformers",
     "Step3p7TextConfig": "transformers",

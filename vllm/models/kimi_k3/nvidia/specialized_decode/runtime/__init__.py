@@ -6,6 +6,7 @@ by `additional_config={"decode_backend": "latency_specialized"}`."""
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.common.config import get_dsa_config
 
 logger = init_logger(__name__)
 
@@ -237,10 +238,11 @@ def dsa_unsupported(vllm_config) -> str | None:
     fronts implement the K3.1 indexer (no indexer RoPE, LayerNorm keys; an FP8
     wq_index is refused when the layer is built), and on a FlashInfer sparse cache
     the per-batch kernel policy needs FlashInfer's prims_ts kernel."""
-    dsa = vllm_config.model_config.hf_text_config.dsa_config
-    if getattr(dsa, "index_rope_dim", 0) != 0:
+    dsa = get_dsa_config(vllm_config.model_config.hf_text_config)
+    assert dsa is not None
+    if dsa.index_rope_dim != 0:
         return "DSA indexer RoPE (index_rope_dim > 0)"
-    if getattr(dsa, "index_k_norm_type", None) != "layernorm":
+    if dsa.index_k_norm_type != "layernorm":
         return "DSA indexer keys normalized other than by LayerNorm"
     dtype = vllm_config.cache_config.cache_dtype
     if dtype in FI_CACHE_DTYPES:
