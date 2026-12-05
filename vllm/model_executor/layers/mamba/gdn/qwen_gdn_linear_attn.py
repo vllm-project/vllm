@@ -2231,11 +2231,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and attn_metadata.num_decodes == 0
             and self.conv1d.bias is None
             and self.activation in ("silu", "swish")
+            and not envs.VLLM_BATCH_INVARIANT
             and gdn_prefill_conv_supported(
                 mixed_qkv, conv_weights, conv_state, self.head_k_dim, self.head_v_dim
             )
         ):
-            # Pure prefill: conv + post-conv prep in one kernel.
+            # Pure prefill: conv + post-conv prep in one kernel. Skipped under
+            # batch invariance: this fused kernel processes every prefill
+            # sequence in the batch together and isn't guaranteed invariant
+            # to batch composition; the per-sequence loop below is.
             assert mixed_qkv_non_spec is not None
             if spec_sequence_masks is not None:
                 a_non_spec = a.index_select(0, non_spec_token_indx)
