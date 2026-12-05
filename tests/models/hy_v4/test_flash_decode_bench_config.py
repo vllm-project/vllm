@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.models.hy_v4.common import dfly_speculator
 from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
 
@@ -37,6 +38,7 @@ def test_dfly_speculator_config_rejects_unknown_rejection_method():
         ("DecodeBenchConnector", True),
         ("NixlConnector", True),
         ("MooncakeConnector", True),
+        ("SimpleCPUOffloadConnector", True),
         ("LMCacheConnectorV1", False),
     ],
 )
@@ -44,7 +46,7 @@ def test_dfly_speculator_kv_connector_guard(monkeypatch, connector: str, allowed
     cfg = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
         speculative_config=SimpleNamespace(kv_cache_dtype=None),
-        kv_transfer_config=SimpleNamespace(kv_connector=connector),
+        kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_both"),
         lora_config=None,
         parallel_config=SimpleNamespace(use_ubatching=False),
     )
