@@ -284,6 +284,50 @@ curl -X POST http://localhost:8000/v1/load_lora_adapter \
 }'
 ```
 
+### Updating GPU-resident LoRA weights
+
+A worker can update individual A or B tensors of an active, pinned adapter
+with `update_adapter_weights(adapter_id, weights)`. This is useful in
+zeroth-order optimization or evolution strategies when successive forwards use
+different probe weights. Each call takes the current GPU tensors and writes
+the selected factors into their existing slots in one Triton launch.
+
+Load the adapter and pin it with `llm.llm_engine.pin_lora(adapter_id)`. Inside a
+worker extension, pass a mapping from runtime module names to `(A, B)` pairs:
+
+```python
+# new_b is already on this worker's GPU.
+manager = self.model_runner.lora_manager
+manager.update_adapter_weights(
+    adapter_id, {"model.layers.0.mlp.down_proj": (None, new_b)}
+)
+```
+
+This updates only the named B. Each call can use different modules and new
+source tensors. Omit a module or pass `None` for A or B to preserve its current
+values. For packed modules such as `qkv_proj`, supply a sequence in the
+module's physical slice order. Individual entries may also be `None`.
+
+Use this worker's TP/EP partition at the loaded rank, excluding padding, and
+fold LoRA scaling into B (including `embed_scale` for scaled embeddings).
+Sources may be strided FP16, BF16 or FP32 tensors. The copy converts to the
+slot dtype. Source and destination elements must be disjoint. All selected
+factors are validated before the first write. Layers on other pipeline ranks
+are skipped.
+
+MoE tensors retain a leading local expert dimension (size one for shared
+factors). Supply gated factors in `w1, w2, w3` order, non-gated factors in
+`w1, w2` order, and 3D fused factors in `w13, w2` order. Preserve the model's
+gate/up order for `w13`. For non-interleaved B, supply the local gate rows
+followed immediately by the local up rows.
+
+Call between forwards, outside CUDA graph capture, and order the update after
+any producer on another stream. Before the next affected request, invalidate
+prefix-cache entries computed with the old weights (for example, with
+`llm.reset_prefix_cache()`). The update affects the resident slot only.
+Reloading the adapter restores the registered weights. Use adapter replacement
+when the new weights should survive eviction.
+
 ## New format for `--lora-modules`
 
 In the previous version, users would provide LoRA modules via the following format, either as a key-value pair or in JSON format. For example:

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.model_manager import (
     LoRAModelManager,
+    LoRAWeightMapping,
     LRUCacheLoRAModelManager,
     create_lora_manager,
 )
@@ -272,6 +273,14 @@ class WorkerLoRAManager:
 
     def list_adapters(self) -> set[int]:
         return set(self._adapter_manager.list_adapters())
+
+    def update_adapter_weights(
+        self,
+        adapter_id: int,
+        weights: LoRAWeightMapping,
+    ) -> None:
+        """Overwrite the selected GPU factors of an active, pinned adapter."""
+        self._adapter_manager.update_adapter_weights(adapter_id, weights)
 
 
 class LRUCacheWorkerLoRAManager(WorkerLoRAManager):

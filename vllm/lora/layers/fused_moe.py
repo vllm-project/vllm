@@ -397,6 +397,22 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
     #
 
+    def _slot_weights(
+        self, index: int
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        """Rank-local factors: w1/w2/w3, w1/w2 if non-gated, w13/w2 if 3D.
+
+        Factors have a leading local-expert axis, except shared factors,
+        whose expert axis has size one. Rank and output dims follow the
+        allocated TP layout; no stacking or copying is performed.
+        """
+        return (
+            (self.w13_lora_a_stacked[0][index], self.w2_lora_a_stacked[0][index])
+            + tuple(a[index] for a in self.w13_lora_a_stacked[1:]),
+            (self.w13_lora_b_stacked[0][index], self.w2_lora_b_stacked[0][index])
+            + tuple(b[index] for b in self.w13_lora_b_stacked[1:]),
+        )
+
     def set_lora(
         self,
         index: int,
