@@ -1279,12 +1279,22 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+_ENGRAM_WEIGHT_RE = re.compile(
+    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
+    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
+    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
+    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
+)
+
+
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
+    *,
+    load_engram_on_cpu: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files
-    using fastsafetensor library.
+    using fastsafetensor library, optionally mapping Engram tables on CPU.
 
     Uses ParallelLoader for pipelined loading: the producer thread
     prepares metadata for the next shard while the consumer yields
@@ -1303,6 +1313,19 @@ def fastsafetensors_weights_iterator(
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
+    gpu_weight_files: list[str] = hf_weights_files
+    cpu_weight_files: dict[str, list[str]] = {}
+    if load_engram_on_cpu:
+        gpu_weight_files = []
+        for path in hf_weights_files:
+            with safe_open(path, framework="pt") as metadata:
+                names = list(metadata.keys())  # noqa: SIM118
+            if any(_ENGRAM_WEIGHT_RE.search(n) for n in names):
+                # Engram tables can exceed device memory before TP sharding.
+                cpu_weight_files[path] = names
+            else:
+                gpu_weight_files.append(path)
+
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
@@ -1314,12 +1337,27 @@ def fastsafetensors_weights_iterator(
     def _make_loader(nogds: bool) -> "ParallelLoader":
         return ParallelLoader(
             pg=pg,
-            hf_weights_files=hf_weights_files,
+            hf_weights_files=gpu_weight_files,
             queue_size=queue_size,
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
         )
+
+    def _iter_cpu_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
+        for path, names in tqdm(
+            cpu_weight_files.items(),
+            desc="Loading Engram/PLE safetensors shards on CPU",
+            disable=not tqdm_enabled,
+            mininterval=2,
+        ):
+            with safe_open(path, framework="pt", device="cpu") as f:
+                for name in names:
+                    yield name, f.get_tensor(name)
+
+    if not gpu_weight_files:
+        yield from _iter_cpu_weights()
+        return
 
     # GDS can fail either at construction or lazily inside the producer
     # thread during iteration (e.g. cuFileHandleRegister returning
@@ -1350,13 +1388,7 @@ def fastsafetensors_weights_iterator(
         if pl is not None:
             pl.close()
 
-
-_ENGRAM_WEIGHT_RE = re.compile(
-    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
-    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
-    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
-    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
-)
+    yield from _iter_cpu_weights()
 
 
 def instanttensor_weights_iterator(

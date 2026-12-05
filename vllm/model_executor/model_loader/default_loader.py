@@ -346,9 +346,14 @@ class DefaultModelLoader(BaseModelLoader):
             )
         elif use_safetensors:
             if self.load_config.load_format == "fastsafetensors":
+                vllm_config = get_current_vllm_config_or_none()
+                engram_config = vllm_config.engram_config if vllm_config else None
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
+                    load_engram_on_cpu=bool(
+                        engram_config and engram_config.cpu_offload
+                    ),
                 )
             elif self.load_config.load_format == "instanttensor":
                 vllm_config = get_current_vllm_config_or_none()
