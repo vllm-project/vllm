@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+
 import pandas as pd
 import pytest
 
 from vllm.benchmarks.sweep.plot import (
     PlotBinner,
+    PlotBinners,
     PlotEqualTo,
     PlotFilterBase,
     PlotFilters,
@@ -237,3 +240,18 @@ class TestPlotFilters:
 
         assert binner.var == "request_rate"
         assert binner.bin_size == 5
+
+
+def test_decimal_bin_boundaries():
+    values = [math.nextafter(0.3, 0.0), 0.3, 0.31, 0.99, 1.0, 1.01, -0.31, math.nan]
+    df = pd.DataFrame({"request_throughput": values})
+    bins = PlotBinners.parse_str("request_throughput%0.1")
+
+    result = bins.apply(df)
+
+    expected = pd.Series(
+        [0.2, 0.3, 0.3, 0.9, 1.0, 1.0, -0.4, math.nan], name="request_throughput"
+    )
+    pd.testing.assert_series_equal(
+        result["request_throughput"], expected, check_exact=True
+    )
