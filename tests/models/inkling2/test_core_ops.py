@@ -734,3 +734,202 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
     # Saturating, unlike torch's out-of-range -> NaN.
     expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [1, 16, 32, 64, 128] if current_platform.is_device_capability_family(100) else [],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2304, 6552, 1024),
+        (2304, 3276, 512),
+        (2304, 819, 128),
+        (4608, 13104, 1024),
+        (136, 131, 40),
+    ],
+)
+def test_sm100_qkv_linear_projection_and_graph(tokens, shape):
+    """Handle low/mid-M regimes, unaligned TP splits, padded strides, and graph
+    replay within fp32 accumulation + bf16 rounding tolerance."""
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import qkv_linear, use_qkv_linear
+
+    torch.manual_seed(0)
+    k, q_side, kv_size = shape
+    total = q_side + 2 * kv_size
+    n = total + (-total % 8)
+    k_end = q_side + kv_size
+    # Padded 16-byte-aligned row strides exercise TMA inner-stride handling.
+    x_q = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
+    x_k = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
+    x_v = torch.randn(tokens, k + 8, device=DEVICE).bfloat16()[:, :k]
+    weight = (torch.randn(n, k + 8, device=DEVICE) * 0.02).bfloat16()[:, :k]
+    if tokens > 2:
+        assert use_qkv_linear(x_q, x_k, x_v, weight, q_side, k_end)
+
+    def check(out: torch.Tensor) -> None:
+        ref = torch.cat(
+            [
+                x_q.double() @ weight[:q_side].double().T,
+                x_k.double() @ weight[q_side:k_end].double().T,
+                x_v.double() @ weight[k_end:].double().T,
+            ],
+            dim=-1,
+        )
+        rounding = (ref.to(torch.bfloat16).double() - ref).abs()
+        assert ((out.double() - ref).abs() <= 2e-4 + rounding).all()
+
+    check(qkv_linear(x_q, x_k, x_v, weight, q_side, k_end))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = qkv_linear(x_q, x_k, x_v, weight, q_side, k_end)
+    for _ in range(3):
+        x_q.copy_(torch.randn_like(x_q))
+        x_k.copy_(torch.randn_like(x_k))
+        x_v.copy_(torch.randn_like(x_v))
+        graph.replay()
+        check(out)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Blackwell SM100/SM103 only",
+)
+def test_sm100_qkv_linear_guards(monkeypatch):
+    """Enforce safety guards: M <= 128 cap, 16-byte TMA alignment, K alignment,
+    bf16 dtype, and batch-invariant fallback."""
+    import vllm.envs as envs
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import use_qkv_linear
+
+    k, q_side, kv_size = 256, 300, 64
+    k_end = q_side + kv_size
+    n = q_side + 2 * kv_size + (-(q_side + 2 * kv_size) % 8)
+    xq = torch.randn(16, k, device=DEVICE).bfloat16()
+    xk = torch.randn(16, k, device=DEVICE).bfloat16()
+    xv = torch.randn(16, k, device=DEVICE).bfloat16()
+    w = torch.randn(n, k, device=DEVICE).bfloat16()
+    assert use_qkv_linear(xq, xk, xv, w, q_side, k_end)
+
+    big = torch.randn(129, k, device=DEVICE).bfloat16()
+    assert not use_qkv_linear(big, big, big, w, q_side, k_end)
+
+    unaligned = torch.randn(16, k + 8, device=DEVICE).bfloat16()[:, 1 : k + 1]
+    assert not use_qkv_linear(unaligned, xk, xv, w, q_side, k_end)
+
+    odd_x = torch.randn(16, 130, device=DEVICE).bfloat16()
+    odd_w = torch.randn(n, 130, device=DEVICE).bfloat16()
+    assert not use_qkv_linear(odd_x, odd_x, odd_x, odd_w, q_side, k_end)
+    assert not use_qkv_linear(xq.half(), xk.half(), xv.half(), w.half(), q_side, k_end)
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert not use_qkv_linear(xq, xk, xv, w, q_side, k_end)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Blackwell SM100/SM103 only",
+)
+def test_sm100_attention_project_with_lora(tmp_path, dist_init):
+    """Inkling2Attention._project on Blackwell fused QKV3 applies LoRA deltas
+    to all 6 slices with unaligned q_side padding."""
+    import json
+
+    from tests.models.inkling2.test_model import TINY_CONFIG
+    from vllm.config import (
+        LoRAConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.lora.layers import LoRAMapping
+    from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
+    from vllm.models.inkling2.configs import Inkling2ModelConfig
+    from vllm.models.inkling2.nvidia.attention import Inkling2Attention
+    from vllm.models.inkling2.nvidia.lora import Inkling2QKVRWithLoRA
+    from vllm.models.inkling2.nvidia.ops.qkv_sm100 import use_qkv_linear
+    from vllm.models.inkling2.nvidia.sconv import InklingConvState
+
+    torch.manual_seed(0)
+    tokens = 16
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=2048,
+        )
+    )
+    # 6 heads -> q_side = 6 * 273 = 1638 (not multiple of 8), pad_size = 2.
+    config = Inkling2ModelConfig(
+        hidden_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=6,
+        num_key_value_heads=2,
+        head_dim=128,
+        d_rel=16,
+    )
+    with set_current_vllm_config(vllm_config), torch.device(DEVICE):
+        conv_state = InklingConvState(
+            num_kv_heads=2,
+            head_dim=128,
+            hidden_size=config.hidden_size,
+            kernel_size=4,
+            prefix="test_qkv_lora.conv",
+        )
+        attn = Inkling2Attention(
+            config, is_local=False, conv_state=conv_state, prefix="test_qkv_lora"
+        )
+        attn.qkvr.weight.data = (
+            torch.randn_like(attn.qkvr.weight, dtype=torch.bfloat16) * 0.02
+        )
+        lora_config = LoRAConfig(
+            max_lora_rank=8, max_loras=1, lora_dtype=torch.bfloat16
+        )
+        lora_qkvr = Inkling2QKVRWithLoRA(attn.qkvr)
+        lora_qkvr.create_lora_weights(1, lora_config)
+        punica = PunicaWrapperGPU(
+            max_num_batched_tokens=64,
+            max_batches=4,
+            device=torch.device(DEVICE),
+            lora_config=lora_config,
+        )
+        lora_qkvr.set_mapping(punica)
+        lora_a = [
+            torch.randn(8, config.hidden_size, dtype=torch.bfloat16) * 0.05
+            for _ in range(6)
+        ]
+        lora_b = [
+            torch.randn(size, 8, dtype=torch.bfloat16) * 0.05
+            for size in attn.split_sizes[:6]
+        ]
+        lora_qkvr.set_lora(0, lora_a, lora_b)
+        attn.qkvr = lora_qkvr
+        punica.update_metadata(
+            LoRAMapping(
+                index_mapping=(1,) * tokens, prompt_mapping=(1,), is_prefill=False
+            ),
+            lora_index_to_id=[1],
+            max_loras=1,
+            vocab_size=1024,
+        )
+
+        x_q = torch.randn(tokens, config.hidden_size, dtype=torch.bfloat16)
+        x_k = torch.randn(tokens, config.hidden_size, dtype=torch.bfloat16)
+        x_v = torch.randn(tokens, config.hidden_size, dtype=torch.bfloat16)
+        q_side = sum(attn.split_sizes[:4])
+        k_end = q_side + attn.split_sizes[4]
+        assert use_qkv_linear(x_q, x_k, x_v, attn.qkvr.weight, q_side, k_end)
+        got = attn._project(x_q, x_k, x_v)
+
+        w_slices = attn.qkvr.base_layer.weight.split(attn.split_sizes, dim=0)[:6]
+        xs = [x_q, x_q, x_q, x_q, x_k, x_v]
+        for g, x, w_s, a_s, b_s in zip(got, xs, w_slices, lora_a, lora_b):
+            ref = (
+                x.double() @ w_s.double().T
+                + (x.double() @ a_s.double().T) @ b_s.double().T
+            )
+            torch.testing.assert_close(g.double(), ref, atol=1e-2, rtol=1e-2)
