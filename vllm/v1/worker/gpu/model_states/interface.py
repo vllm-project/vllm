@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
@@ -23,6 +24,8 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+logger = init_logger(__name__)
 
 
 class ModelSpecificAttnMetadata:
@@ -73,6 +76,19 @@ class ModelState(ABC):
                 and vllm_config.compilation_config.cudagraph_mm_encoder
                 and supports_encoder_cudagraph(model)
             )
+            if (
+                enable_encoder_cuda_graph
+                and vllm_config.lora_config is not None
+                and vllm_config.lora_config.enable_tower_connector_lora
+                and getattr(model, "supports_tower_connector_lora", False)
+            ):
+                logger.warning(
+                    "Disabling encoder CUDA graphs because "
+                    "`enable_tower_connector_lora` is incompatible with "
+                    "`cudagraph_mm_encoder`. Falling back to eager encoder "
+                    "execution."
+                )
+                enable_encoder_cuda_graph = False
             cudagraph_manager = (
                 EncoderCudaGraphManager(
                     vllm_config=vllm_config,
