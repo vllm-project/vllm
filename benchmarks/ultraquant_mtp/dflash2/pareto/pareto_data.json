@@ -1,0 +1,85 @@
+{
+ "source": "aiperf profile_export_aiperf.json, AgentX seed 43, 600 s per cell, commit b07b62f2c4628818dff84941df3f14d1d310de64",
+ "cells": [
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "FP8",
+   "conc": 8,
+   "out_tok_s": 163.4,
+   "itl_p50": 4.92,
+   "itl_avg": 5.52
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "FP8",
+   "conc": 16,
+   "out_tok_s": 182.7,
+   "itl_p50": 5.08,
+   "itl_avg": 5.81
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "FP8",
+   "conc": 24,
+   "out_tok_s": 261.8,
+   "itl_p50": 6.93,
+   "itl_avg": 8.21
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "FP8",
+   "conc": 32,
+   "out_tok_s": 316.3,
+   "itl_p50": 13.18,
+   "itl_avg": 19.79
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "FP8",
+   "conc": 40,
+   "out_tok_s": 284.1,
+   "itl_p50": 19.11,
+   "itl_avg": 35.28
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "UQ verify",
+   "conc": 8,
+   "out_tok_s": 165.7,
+   "itl_p50": 4.83,
+   "itl_avg": 5.42
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "UQ verify",
+   "conc": 16,
+   "out_tok_s": 182.7,
+   "itl_p50": 5.0,
+   "itl_avg": 6.32
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "UQ verify",
+   "conc": 24,
+   "out_tok_s": 264.0,
+   "itl_p50": 6.62,
+   "itl_avg": 8.36
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "UQ verify",
+   "conc": 32,
+   "out_tok_s": 341.3,
+   "itl_p50": 11.11,
+   "itl_avg": 18.08
+  },
+  {
+   "model": "Qwen3.8-27B (DFlash2)",
+   "arm": "UQ verify",
+   "conc": 40,
+   "out_tok_s": 344.3,
+   "itl_p50": 20.8,
+   "itl_avg": 31.11
+  }
+ ]
+}

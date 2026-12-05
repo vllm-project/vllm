@@ -1,0 +1,82 @@
+{
+  "suite": "agentx_uqdflash2_qwen38",
+  "note": "Qwen3.8-27B DFlash2 k=7, TP=1: FP8 target vs UltraQuant verify-decode target, on uq-dflash2-support.",
+  "model": "/huggingface/pretrained_models/Qwen/Qwen3.8-27B",
+  "out_root": "/workspace/vllm/out/agentx_uqdflash2_qwen38",
+  "tp": 1,
+  "concs": [
+    8,
+    16,
+    24,
+    32,
+    40
+  ],
+  "seed": 43,
+  "duration_s": 600,
+  "max_model_len": 262144,
+  "pin_max_model_len": 32768,
+  "mnbt": 8192,
+  "util": 0.7,
+  "reasoning_parser": "qwen3",
+  "language_model_only": true,
+  "dataset": "semianalysis_cc_traces_weka_062126_256k",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "reasoning_effort": "xhigh",
+    "chat_template_kwargs": {
+      "enable_thinking": true,
+      "preserve_thinking": true
+    }
+  },
+  "drafts": {
+    "dflash": "/workspace/pretrained_models/z-lab/Qwen3.8-27B-DFlash2"
+  },
+  "arms": [
+    {
+      "id": "fp8_dflash",
+      "label": "FP8 + DFlash2 k=7",
+      "attn": "ROCM_AITER_FA",
+      "kv": "fp8",
+      "retention": 49920,
+      "spec": {
+        "method": "dflash",
+        "model_key": "dflash",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+        "attention_backend": "TRITON_ATTN",
+        "kv_cache_dtype": "fp8"
+      },
+      "env": {},
+      "acceptance_length": 3.8838
+    },
+    {
+      "id": "uq_dflash_verify",
+      "label": "UQ + DFlash2 k=7, verify decode",
+      "attn": "ULTRAQUANT_SPEC_COMPAT",
+      "kv": "ultraquant_4bit",
+      "block_size": 64,
+      "retention": 50176,
+      "require_verify_decode": true,
+      "spec": {
+        "method": "dflash",
+        "model_key": "dflash",
+        "num_speculative_tokens": 7,
+        "draft_sample_method": "probabilistic",
+        "attention_backend": "TRITON_ATTN_UQ_DENSE",
+        "kv_cache_dtype": "auto"
+      },
+      "env": {
+        "VLLM_ULTRAQUANT_FUSED_MTP": "1",
+        "VLLM_ULTRAQUANT_PAIR_VERIFY": "0",
+        "VLLM_ULTRAQUANT_ROWPACK_VERIFY": "0",
+        "VLLM_ULTRAQUANT_SHARED_KV": "0"
+      },
+      "acceptance_length": 3.8788
+    }
+  ]
+}

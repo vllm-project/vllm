@@ -1,0 +1,109 @@
+{
+ "qwen3.8-27b": {
+  "model": "Qwen3.8-27B",
+  "draft": "z-lab/Qwen3.8-27B-DFlash2 (DFlash2, k=7)",
+  "tp": 1,
+  "code_commit": "b07b62f2c4628818dff84941df3f14d1d310de64",
+  "pins": {
+   "fp8": 3.8838,
+   "uq": 3.8788
+  },
+  "agentx_c8_c40_seed43_600s": [
+   {
+    "conc": 8,
+    "fp8_tok_s": 163.4,
+    "uq_tok_s": 165.7,
+    "tok_s_delta_pct": 1.4,
+    "fp8_itl_p50_ms": 4.92,
+    "uq_itl_p50_ms": 4.83,
+    "fp8_itl_mean_ms": 5.52,
+    "uq_itl_mean_ms": 5.42,
+    "itl_mean_delta_pct": -1.8,
+    "fp8_completed": 102,
+    "uq_completed": 101
+   },
+   {
+    "conc": 16,
+    "fp8_tok_s": 182.7,
+    "uq_tok_s": 182.7,
+    "tok_s_delta_pct": 0.0,
+    "fp8_itl_p50_ms": 5.08,
+    "uq_itl_p50_ms": 5.0,
+    "fp8_itl_mean_ms": 5.81,
+    "uq_itl_mean_ms": 6.32,
+    "itl_mean_delta_pct": 8.8,
+    "fp8_completed": 136,
+    "uq_completed": 136
+   },
+   {
+    "conc": 24,
+    "fp8_tok_s": 261.8,
+    "uq_tok_s": 264.0,
+    "tok_s_delta_pct": 0.8,
+    "fp8_itl_p50_ms": 6.93,
+    "uq_itl_p50_ms": 6.62,
+    "fp8_itl_mean_ms": 8.21,
+    "uq_itl_mean_ms": 8.36,
+    "itl_mean_delta_pct": 1.8,
+    "fp8_completed": 186,
+    "uq_completed": 187
+   },
+   {
+    "conc": 32,
+    "fp8_tok_s": 316.3,
+    "uq_tok_s": 341.3,
+    "tok_s_delta_pct": 7.9,
+    "fp8_itl_p50_ms": 13.18,
+    "uq_itl_p50_ms": 11.11,
+    "fp8_itl_mean_ms": 19.79,
+    "uq_itl_mean_ms": 18.08,
+    "itl_mean_delta_pct": -8.6,
+    "fp8_completed": 337,
+    "uq_completed": 341
+   },
+   {
+    "conc": 40,
+    "fp8_tok_s": 284.1,
+    "uq_tok_s": 344.3,
+    "tok_s_delta_pct": 21.2,
+    "fp8_itl_p50_ms": 19.11,
+    "uq_itl_p50_ms": 20.8,
+    "fp8_itl_mean_ms": 35.28,
+    "uq_itl_mean_ms": 31.11,
+    "itl_mean_delta_pct": -11.8,
+    "fp8_completed": 336,
+    "uq_completed": 374
+   }
+  ],
+  "accuracy": {
+   "fp8": {
+    "gpqa": {
+     "7": 87.88,
+     "8": 88.38,
+     "9": 90.4,
+     "mean": 88.89
+    },
+    "gsm8k": {
+     "7": 97.42,
+     "8": 97.42,
+     "9": 97.57,
+     "mean": 97.47
+    }
+   },
+   "uq": {
+    "gpqa": {
+     "7": 88.38,
+     "8": 90.4,
+     "9": 88.38,
+     "mean": 89.05
+    },
+    "gsm8k": {
+     "7": 97.65,
+     "8": 97.73,
+     "9": 97.57,
+     "mean": 97.65
+    }
+   }
+  }
+ }
+}
