@@ -6,10 +6,15 @@ Validates executor initialization, placement group support, RPC calls,
 and distributed execution with various TP/PP configurations.
 """
 
+import contextlib
 import errno
 import gc
+import os
 import socket
 import threading
+import time
+import weakref
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -23,6 +28,8 @@ from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.executor import ray_executor_v2
 from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
+from vllm.v1.executor.ray_utils import build_actor_name
+from vllm.v1.worker.worker_base import WorkerBase
 
 pytestmark = pytest.mark.usefixtures("enable_ray_v2_backend")
 
@@ -271,6 +278,7 @@ def test_ray_v2_executor_shutdown():
     assert executor.rpc_broadcast_mq is not None
     assert len(executor.response_mqs) == executor.world_size
 
+    executor_ref = weakref.ref(executor)
     actors = [h.actor for h in executor.ray_worker_handles]
     executor.shutdown()
 
@@ -278,8 +286,62 @@ def test_ray_v2_executor_shutdown():
         with pytest.raises(ray.exceptions.RayActorError):
             ray.get(actor.wait_for_init.remote(), timeout=5)
 
+    assert executor.ray_worker_handles == []
     assert executor.rpc_broadcast_mq is None
     assert len(executor.response_mqs) == 0
+
+    del executor
+    gc.collect()
+    assert executor_ref() is None
+
+
+class _FailingInitWorker(WorkerBase):
+    """Worker that raises during `init_device` to exercise init rollback."""
+
+    def init_device(self) -> None:
+        raise RuntimeError("simulated worker init failure")
+
+
+def _wait_named_actors_gone(names: list[str], timeout: float = 10.0) -> list[str]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        live = set(ray.util.list_named_actors())
+        remaining = [name for name in names if name in live]
+        if not remaining:
+            return []
+        time.sleep(0.1)
+    live = set(ray.util.list_named_actors())
+    return [name for name in names if name in live]
+
+
+@pytest.mark.parametrize("create_placement_group", [2], indirect=True)
+def test_ray_v2_executor_init_failure_cleans_up_workers(create_placement_group):
+    """Worker init failure must kill spawned actors instead of leaking them."""
+    vllm_config = create_vllm_config(
+        tensor_parallel_size=2,
+        placement_group=create_placement_group,
+    )
+    project_root = str(Path(__file__).resolve().parents[2])
+    existing_pypath = os.environ.get("PYTHONPATH", "")
+    pypath = f"{project_root}:{existing_pypath}" if existing_pypath else project_root
+    vllm_config.parallel_config.ray_runtime_env = {"env_vars": {"PYTHONPATH": pypath}}
+    vllm_config.parallel_config.worker_cls = (
+        "tests.distributed.test_ray_v2_executor._FailingInitWorker"
+    )
+    expected_names = [
+        build_actor_name(vllm_config.instance_id, rank, 2, 1, 1) for rank in range(2)
+    ]
+
+    with pytest.raises(RuntimeError, match="simulated worker init failure"):
+        RayExecutorV2(vllm_config=vllm_config)
+
+    remaining = _wait_named_actors_gone(expected_names)
+    try:
+        assert remaining == [], f"leaked worker actors after init failure: {remaining}"
+    finally:
+        for name in remaining:
+            with contextlib.suppress(ValueError):
+                ray.kill(ray.get_actor(name))
 
 
 @pytest.mark.parametrize(
@@ -405,3 +467,27 @@ def test_ray_v2_single_node_generation_with_pg(tp_size, pp_size):
         llm.llm_engine.model_executor.shutdown()
         del llm
         gc.collect()
+
+
+def test_ray_v2_executor_shutdown_skips_ray_after_disconnect():
+    """Ensure `shutdown()` after `ray.shutdown()` does not reconnect Ray."""
+    ensure_ray_initialized()
+    try:
+        # Avoid racing ray.shutdown() against the background ray.wait() thread.
+        with patch.object(
+            RayExecutorV2, "start_worker_monitor", lambda self, inline=False: None
+        ):
+            executor = RayExecutorV2(
+                vllm_config=create_vllm_config(tensor_parallel_size=1)
+            )
+        ray.shutdown()
+        assert not ray.is_initialized()
+
+        executor.shutdown()
+        assert not ray.is_initialized()
+        assert executor.ray_worker_handles == []
+        assert executor.rpc_broadcast_mq is None
+        assert executor.response_mqs == []
+    finally:
+        if ray.is_initialized():
+            ray.shutdown()

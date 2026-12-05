@@ -288,7 +288,16 @@ class RayExecutorV2(MultiprocExecutor):
         self.failure_callback = None
         self.shutting_down = False
         self.shutdown_lock = threading.Lock()
+        try:
+            self._init_executor_impl()
+        except BaseException:
+            try:
+                self.shutdown()
+            except Exception:
+                logger.exception("Failed to shut down RayExecutorV2 after init failure")
+            raise
 
+    def _init_executor_impl(self) -> None:
         # Step 1: Initialize Ray cluster and retrieve placement group
         if ray is None:
             raise ImportError("Using Ray backend requires installation of ray.")
@@ -564,12 +573,17 @@ class RayExecutorV2(MultiprocExecutor):
                 return
             self.shutting_down = True
 
-        for handle in getattr(self, "ray_worker_handles", []):
-            try:
-                ray.kill(handle.actor)
-                logger.debug("Killed actor rank=%d", handle.rank)
-            except Exception:
-                logger.exception("Failed to kill actor rank=%d", handle.rank)
+        if (finalizer := getattr(self, "_finalizer", None)) is not None:
+            finalizer.detach()
+
+        if ray is not None and ray.is_initialized():
+            for handle in getattr(self, "ray_worker_handles", []):
+                try:
+                    ray.kill(handle.actor)
+                    logger.debug("Killed actor rank=%d", handle.rank)
+                except Exception:
+                    logger.exception("Failed to kill actor rank=%d", handle.rank)
+        self.ray_worker_handles = []
 
         self._join_monitor_thread()
 
