@@ -20,17 +20,15 @@ from vllm.models.qwen4_exp.cpu.qsa import (
     Qwen4ExpQSACPUMetadata,
 )
 from vllm.models.qwen4_exp.cpu.qsa_indexer import apply_qsa_rope
-from vllm.models.qwen4_exp.cpu.runtime import has_active_triton_cpu_backend
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import CommonAttentionMetadata
+
+if torch.cpu._is_amx_tile_supported():
+    torch.cpu._init_amx()
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cpu(),
     reason="Qwen4Exp CPU QSA tests require a CPU platform",
-)
-requires_triton_cpu = pytest.mark.skipif(
-    not has_active_triton_cpu_backend(),
-    reason="Qwen4Exp QSA compression requires an active Triton-CPU backend",
 )
 requires_amx_qsa = pytest.mark.skipif(
     not (
@@ -38,6 +36,8 @@ requires_amx_qsa = pytest.mark.skipif(
         and hasattr(torch.ops._C, "paged_mqa_logits_cpu")
         and hasattr(torch.ops._C, "topk_transform_512_cpu")
         and hasattr(torch.ops._C, "qsa_sparse_attention_cpu")
+        and hasattr(torch.ops._C, "qsa_store_cache_rows_cpu")
+        and hasattr(torch.ops._C, "qsa_compress_groups_cpu")
     ),
     reason="C++ AVX-512/AMX QSA kernels are not available on this host",
 )
@@ -120,21 +120,29 @@ def test_qsa_metadata_cpu_fallback() -> None:
     assert visible_blocks.tolist() == [1, 2, 1, 0]
 
 
-@requires_triton_cpu
-@pytest.mark.parametrize("use_rope_cache", [False, True], ids=["1d", "mrope-ring8"])
+@requires_amx_qsa
+@pytest.mark.parametrize(
+    ("use_rope_cache", "head_dim"),
+    [(False, 4), (True, 128)],
+    ids=["1d-d4", "mrope-d128-packed"],
+)
 def test_qsa_cpu_streaming_compression_and_cache_store(
     use_rope_cache: bool,
+    head_dim: int,
 ) -> None:
+    torch.manual_seed(3 + head_dim)
     ring_capacity = 8 if use_rope_cache else 4
-    raw_keys = torch.arange(6 * 4, dtype=torch.bfloat16).reshape(6, 1, 4)
-    state_cache = torch.zeros(1, ring_capacity, 1, 4, dtype=torch.bfloat16)
-    state_cache[0, 0, 0] = -2
-    state_cache[0, 1, 0] = -1
+    raw_keys = torch.randn(6, 1, head_dim, dtype=torch.bfloat16)
     if use_rope_cache:
-        rope_cache = torch.zeros(1, ring_capacity, 1, 3, dtype=torch.int64)
+        # Mirror QSARawKeyCache packed layout (non-contiguous stride(1)).
+        packed = torch.zeros(1, ring_capacity, 1, head_dim * 2 + 24, dtype=torch.uint8)
+        state_cache = packed[..., : head_dim * 2].view(torch.bfloat16)
+        rope_cache = packed[..., head_dim * 2 :].view(torch.int64)
+        assert state_cache.stride(1) == head_dim + 12
+        assert rope_cache.stride(1) == head_dim // 4 + 3
         rope_cache[0, 0, 0] = torch.tensor([10, 20, 30], dtype=torch.int64)
         rope_cache[0, 1, 0] = torch.tensor([11, 21, 31], dtype=torch.int64)
-        raw_positions = (
+        raw_positions: torch.Tensor | None = (
             torch.stack(
                 [torch.arange(12, 18), torch.arange(22, 28), torch.arange(32, 38)],
                 dim=1,
@@ -144,25 +152,51 @@ def test_qsa_cpu_streaming_compression_and_cache_store(
             .contiguous()
         )
     else:
+        state_cache = torch.zeros(1, ring_capacity, 1, head_dim, dtype=torch.bfloat16)
         rope_cache = None
-        raw_positions = (
-            torch.arange(2, 8, dtype=torch.int64).view(6, 1, 1).expand(-1, 1, 3)
-        )
+        raw_positions = None
+    state_cache[0, 0, 0] = -2
+    state_cache[0, 1, 0] = -1
 
-    compressed_slots = torch.full((6,), -1, dtype=torch.int64)
-    compressed_slots[[1, 5]] = torch.tensor([0, 1])
-    pooled, first_positions = qsa_compress_groups_with_ratio(
+    block_table = torch.tensor([[0]], dtype=torch.int32)
+    token_to_req = torch.zeros(6, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 6], dtype=torch.int32)
+    logical_positions = torch.arange(2, 8, dtype=torch.int64)
+
+    # Empty completion case (all -1 compressed slots).
+    empty_pooled, empty_pos, empty_slots = qsa_compress_groups_with_ratio(
         raw_keys,
         raw_positions,
         state_cache,
-        torch.tensor([[0]], dtype=torch.int32),
-        torch.zeros(6, dtype=torch.int32),
-        torch.tensor([0, 6], dtype=torch.int32),
-        torch.arange(2, 8, dtype=torch.int64),
+        block_table,
+        token_to_req,
+        query_start_loc,
+        logical_positions,
+        torch.full((6,), -1, dtype=torch.int64),
+        compress_ratio=4,
+        rope_cache=rope_cache,
+    )
+    assert empty_pooled.shape == (0, 1, head_dim)
+    assert empty_pos.shape == (0, 3)
+    assert empty_slots.shape == (0,)
+
+    compressed_slots = torch.full((6,), -1, dtype=torch.int64)
+    compressed_slots[[1, 5]] = torch.tensor([0, 1])
+    pooled, first_positions, out_slots = qsa_compress_groups_with_ratio(
+        raw_keys,
+        raw_positions,
+        state_cache,
+        block_table,
+        token_to_req,
+        query_start_loc,
+        logical_positions,
         compressed_slots,
         compress_ratio=4,
         rope_cache=rope_cache,
     )
+    assert out_slots.tolist() == [0, 1]
+    assert pooled.shape == (2, 1, head_dim)
+    assert first_positions.shape == (2, 3)
 
     expected_first = (
         torch.stack(
@@ -171,22 +205,49 @@ def test_qsa_cpu_streaming_compression_and_cache_store(
         .float()
         .mean(0)
     )
-    torch.testing.assert_close(pooled[1, 0], expected_first.bfloat16())
+    torch.testing.assert_close(pooled[0, 0], expected_first.bfloat16())
     torch.testing.assert_close(
-        pooled[5, 0], raw_keys[2:6, 0].float().mean(0).bfloat16()
+        pooled[1, 0], raw_keys[2:6, 0].float().mean(0).bfloat16()
     )
 
     if use_rope_cache:
-        assert rope_cache is not None
-        assert first_positions[1].tolist() == [10, 20, 30]
-        assert first_positions[5].tolist() == [14, 24, 34]
-        qsa_store_cache_rows(
-            rope_cache, torch.arange(2, 8, dtype=torch.int64), raw_positions
-        )
+        assert rope_cache is not None and raw_positions is not None
+        assert first_positions[0].tolist() == [10, 20, 30]
+        assert first_positions[1].tolist() == [14, 24, 34]
+        slots = torch.arange(2, 8, dtype=torch.int64)
+        qsa_store_cache_rows(state_cache, slots, raw_keys)
+        qsa_store_cache_rows(rope_cache, slots, raw_positions)
+        torch.testing.assert_close(state_cache[0, 2, 0], raw_keys[0, 0])
+        torch.testing.assert_close(state_cache[0, 7, 0], raw_keys[5, 0])
         assert rope_cache[0, 2, 0].tolist() == [12, 22, 32]
         assert rope_cache[0, 7, 0].tolist() == [17, 27, 37]
+
+        # Exercise parallel paths (num_rows > 256, num_valid > 64).
+        n_par = 320
+        rk_par = torch.randn(n_par, 1, head_dim, dtype=torch.bfloat16)
+        c_slots = torch.full((n_par,), -1, dtype=torch.int64)
+        c_slots[3::4] = torch.arange(n_par // 4, dtype=torch.int64)
+        p_par, fp_par, s_par = qsa_compress_groups_with_ratio(
+            rk_par,
+            None,
+            torch.zeros(1, 4, 1, head_dim, dtype=torch.bfloat16),
+            block_table,
+            torch.zeros(n_par, dtype=torch.int32),
+            torch.tensor([0, n_par], dtype=torch.int32),
+            torch.arange(n_par, dtype=torch.int64),
+            c_slots,
+            compress_ratio=4,
+            rope_cache=None,
+        )
+        assert s_par.tolist() == list(range(n_par // 4))
+        assert fp_par[:, 0].tolist() == list(range(0, n_par, 4))
+        expected_par = rk_par.view(n_par // 4, 4, head_dim).float().mean(1).bfloat16()
+        torch.testing.assert_close(p_par[:, 0], expected_par)
+        dst_cache = torch.zeros(1, n_par, 1, head_dim, dtype=torch.bfloat16)
+        qsa_store_cache_rows(dst_cache, torch.arange(n_par, dtype=torch.int64), rk_par)
+        torch.testing.assert_close(dst_cache[0, :, 0], rk_par[:, 0])
     else:
-        assert first_positions[[1, 5], 0].tolist() == [0, 4]
+        assert first_positions[:, 0].tolist() == [0, 4]
         qsa_store_cache_rows(state_cache, torch.tensor([-1, 3, 0, 1, 2, -1]), raw_keys)
         torch.testing.assert_close(state_cache[0, 3, 0], raw_keys[1, 0])
         torch.testing.assert_close(state_cache[0, 0, 0], raw_keys[2, 0])
@@ -301,7 +362,6 @@ def test_qsa_cpu_kv_cache_update_handles_padded_kv_and_negative_slots() -> None:
 
 
 @requires_amx_qsa
-@requires_triton_cpu
 @pytest.mark.parametrize(
     "indexer_dtype",
     [torch.bfloat16, torch.float8_e4m3fn],

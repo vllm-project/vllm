@@ -200,6 +200,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 "Qwen4Exp CPU QSA requires AMX and head_size in "
                 f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, got {head_size}"
             )
+        torch.cpu._init_amx()
         self.num_heads = num_heads
         self.head_size = head_size
         self.num_kv_heads = num_kv_heads

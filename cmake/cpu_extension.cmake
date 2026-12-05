@@ -582,7 +582,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/flash_mla.cpp"
         "csrc/cpu/sgl-kernels/compressor.cpp"
         "csrc/cpu/sgl-kernels/paged_mqa_logits.cpp"
-        "csrc/cpu/sgl-kernels/qsa_sparse_attn.cpp"
+        "csrc/cpu/sgl-kernels/qsa.cpp"
         "csrc/cpu/sgl-kernels/topk.cpp"
         "csrc/cpu/sgl-kernels/indexer.cpp")
 

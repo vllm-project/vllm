@@ -207,35 +207,32 @@ class QSAIndexer(nn.Module):
     ) -> None:
         raw_key_cache = self.raw_key_cache.key_cache
         rope_position_cache = self.raw_key_cache.rope_position_cache
-
-        logical_positions = raw_metadata.logical_positions
-        if rope_position_cache is None:
-            position_rows = logical_positions.view(-1, 1, 1).expand(-1, 1, 3)
-        else:
-            position_rows = (
-                canonical_qsa_rope_positions(positions)
-                .to(device=raw_key_cache.device)
-                .contiguous()
-            )
-        if torch.any(compressed_metadata.slot_mapping >= 0):
-            pooled, first_positions = qsa_compress_groups_with_ratio(
-                token_k,
-                position_rows,
-                raw_key_cache,
-                raw_metadata.block_table,
-                raw_metadata.token_to_req,
-                raw_metadata.query_start_loc,
-                logical_positions,
-                compressed_metadata.slot_mapping,
-                self.compress_ratio,
-                rope_position_cache,
-            )
+        position_rows = (
+            None
+            if rope_position_cache is None
+            else canonical_qsa_rope_positions(positions)
+            .to(device=raw_key_cache.device)
+            .contiguous()
+        )
+        pooled, first_positions, compressed_slots = qsa_compress_groups_with_ratio(
+            token_k,
+            position_rows,
+            raw_key_cache,
+            raw_metadata.block_table,
+            raw_metadata.token_to_req,
+            raw_metadata.query_start_loc,
+            raw_metadata.logical_positions,
+            compressed_metadata.slot_mapping,
+            self.compress_ratio,
+            rope_position_cache,
+        )
+        if compressed_slots.numel() > 0:
             normalized = self.normalize_compressed_keys(pooled, first_positions).to(
                 self.indexer_dtype
             )
             qsa_store_cache_rows(
                 self.compressed_key_cache.kv_cache,
-                compressed_metadata.slot_mapping,
+                compressed_slots,
                 normalized,
             )
         qsa_store_cache_rows(
@@ -244,6 +241,7 @@ class QSAIndexer(nn.Module):
             token_k,
         )
         if rope_position_cache is not None:
+            assert position_rows is not None
             qsa_store_cache_rows(
                 rope_position_cache,
                 raw_metadata.slot_mapping,

@@ -211,6 +211,17 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output);
 
+void qsa_store_cache_rows_cpu(at::Tensor& cache, const at::Tensor& slot_mapping,
+                              const at::Tensor& rows);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
+    const at::Tensor& raw_keys, const std::optional<at::Tensor>& raw_positions,
+    const at::Tensor& compressor_state_cache,
+    const at::Tensor& compressor_state_block_table,
+    const at::Tensor& token_to_req, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, const at::Tensor& compressed_slots,
+    int64_t compress_ratio, const std::optional<at::Tensor>& rope_cache);
+
 // Adapted from sglang: DeepSeek-V4 MoE routing kernels (flat biased top-k and
 // hash-routed-layer top-k).
 std::tuple<at::Tensor, at::Tensor> biased_topk_cpu(
@@ -895,6 +906,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "token_to_req, Tensor query_positions, Tensor seq_lens, int "
       "compress_ratio, float scale, Tensor(a!) output) -> ()");
   ops.impl("qsa_sparse_attention_cpu", torch::kCPU, &qsa_sparse_attention_cpu);
+
+  ops.def(
+      "qsa_store_cache_rows_cpu(Tensor(a!) cache, Tensor slot_mapping, "
+      "Tensor rows) -> ()");
+  ops.impl("qsa_store_cache_rows_cpu", torch::kCPU, &qsa_store_cache_rows_cpu);
+
+  ops.def(
+      "qsa_compress_groups_cpu(Tensor raw_keys, Tensor? raw_positions, "
+      "Tensor compressor_state_cache, Tensor compressor_state_block_table, "
+      "Tensor token_to_req, Tensor query_start_loc, Tensor logical_positions, "
+      "Tensor compressed_slots, int compress_ratio, Tensor? rope_cache) -> "
+      "(Tensor, Tensor, Tensor)");
+  ops.impl("qsa_compress_groups_cpu", torch::kCPU, &qsa_compress_groups_cpu);
 
   ops.def(
       "fused_indexer_q_rope_quant_cpu(Tensor positions, Tensor index_q, "

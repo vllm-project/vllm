@@ -1432,6 +1432,40 @@ def qsa_sparse_attention_cpu(
     )
 
 
+def qsa_store_cache_rows_cpu(
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    rows: torch.Tensor,
+) -> None:
+    torch.ops._C.qsa_store_cache_rows_cpu(cache, slot_mapping, rows)
+
+
+def qsa_compress_groups_cpu(
+    raw_keys: torch.Tensor,
+    raw_positions: torch.Tensor | None,
+    compressor_state_cache: torch.Tensor,
+    compressor_state_block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    compress_ratio: int,
+    rope_cache: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops._C.qsa_compress_groups_cpu(
+        raw_keys,
+        raw_positions,
+        compressor_state_cache,
+        compressor_state_block_table,
+        token_to_req,
+        query_start_loc,
+        logical_positions,
+        compressed_slots,
+        compress_ratio,
+        rope_cache,
+    )
+
+
 def fused_indexer_q_rope_quant_cpu(
     positions: torch.Tensor,
     index_q: torch.Tensor,

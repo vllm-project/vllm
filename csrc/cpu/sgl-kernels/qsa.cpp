@@ -1,11 +1,12 @@
-// vLLM-native AVX-512 + AMX-BF16 sparse GQA kernel for Qwen4Exp QSA.
-// Reads CPU_ATTN's AMX VNNI key/value cache layout (cpu_attn_amx.hpp) directly
-// so dense (<= token_topk) and sparse (> token_topk) attention share one cache.
+// vLLM-native AVX-512 + AMX-BF16 QSA kernels for Qwen4Exp:
+// sparse GQA (reads CPU_ATTN's AMX VNNI cache layout), cache row store,
+// and streaming group compression.
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 #include "common.h"
@@ -13,7 +14,7 @@
 
 #if !defined(CPU_CAPABILITY_AVX512)
 static_assert(false,
-              "qsa_sparse_attn.cpp is only ever compiled into the "
+              "qsa.cpp is only ever compiled into the "
               "AVX512+AMX-flagged _C target (see cmake/cpu_extension.cmake's "
               "VLLM_EXT_SRC_SGL) and relies on that unconditionally -- "
               "CPU_CAPABILITY_AVX512 must be defined here.");
@@ -50,6 +51,13 @@ inline int64_t read_idx(const void* ptr, bool is_int64, int64_t i) {
   return is_int64
              ? reinterpret_cast<const int64_t*>(ptr)[i]
              : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[i]);
+}
+
+inline bool check_idx_tensor(const at::Tensor& t, const char* op,
+                             const char* name) {
+  TORCH_CHECK(t.scalar_type() == at::kInt || t.scalar_type() == at::kLong, op,
+              ": ", name, " must be int32 or int64");
+  return t.scalar_type() == at::kLong;
 }
 
 struct BlockLoc {
@@ -708,33 +716,18 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output) {
-  TORCH_CHECK(query.dim() == 3 && query.scalar_type() == at::kBFloat16,
-              "qsa_sparse_attention_cpu: query must be 3D bfloat16");
-  TORCH_CHECK(key_cache.dim() == 4 && key_cache.scalar_type() == at::kBFloat16,
-              "qsa_sparse_attention_cpu: key_cache must be 4D bfloat16");
-  TORCH_CHECK(value_cache.sizes() == key_cache.sizes() &&
-                  value_cache.scalar_type() == at::kBFloat16,
-              "qsa_sparse_attention_cpu: value_cache must match key_cache");
-  TORCH_CHECK(
-      output.sizes() == query.sizes() && output.scalar_type() == at::kBFloat16,
-      "qsa_sparse_attention_cpu: output must match query");
-  TORCH_CHECK(block_indices.dim() == 2 &&
+  TORCH_CHECK(query.dim() == 3 && key_cache.dim() == 4 &&
+                  value_cache.sizes() == key_cache.sizes() &&
+                  output.sizes() == query.sizes() &&
+                  query.scalar_type() == at::kBFloat16 &&
+                  key_cache.scalar_type() == at::kBFloat16 &&
+                  value_cache.scalar_type() == at::kBFloat16 &&
+                  output.scalar_type() == at::kBFloat16 &&
+                  block_indices.dim() == 2 &&
                   block_indices.scalar_type() == at::kInt &&
-                  block_indices.size(0) == query.size(0),
-              "qsa_sparse_attention_cpu: block_indices must be 2D int32 "
-              "[num_tokens, block_topk]");
-  TORCH_CHECK(block_table.dim() == 2,
-              "qsa_sparse_attention_cpu: block_table must be 2D");
-
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(value_cache);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_indices);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(block_table);
-  CHECK_INPUT(token_to_req);
-  CHECK_INPUT(query_positions);
-  CHECK_INPUT(seq_lens);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
+                  block_table.dim() == 2 && token_to_req.dim() == 1 &&
+                  query_positions.dim() == 1 && seq_lens.dim() == 1,
+              "qsa_sparse_attention_cpu: invalid tensor ranks or dtypes");
 
   const int64_t num_tokens = query.size(0);
   const int64_t num_heads = query.size(1);
@@ -745,43 +738,35 @@ void qsa_sparse_attention_cpu(
   const int64_t num_reqs = block_table.size(0);
   const int64_t max_pages = block_table.size(1);
 
-  TORCH_CHECK(key_cache.size(3) == head_dim,
-              "qsa_sparse_attention_cpu: head_dim mismatch");
-  TORCH_CHECK(
-      key_cache.stride(2) == head_dim && value_cache.stride(2) == head_dim,
-      "qsa_sparse_attention_cpu: cache blocks must be contiguous along "
-      "block_size x head_dim");
-  TORCH_CHECK(head_dim > 0 && head_dim % 32 == 0,
-              "qsa_sparse_attention_cpu: head_dim must be a positive multiple "
-              "of 32");
-  TORCH_CHECK(block_size > 0 && block_size % 32 == 0,
-              "qsa_sparse_attention_cpu: block_size must be a positive "
-              "multiple of 32");
-  TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0,
-              "qsa_sparse_attention_cpu: num_heads must be divisible by "
-              "num_kv_heads");
-  TORCH_CHECK(token_to_req.dim() == 1 && token_to_req.size(0) == num_tokens,
-              "qsa_sparse_attention_cpu: token_to_req must match num_tokens");
-  TORCH_CHECK(
-      query_positions.dim() == 1 && query_positions.size(0) == num_tokens,
-      "qsa_sparse_attention_cpu: query_positions must match num_tokens");
-  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == num_reqs,
-              "qsa_sparse_attention_cpu: seq_lens must match block_table rows");
-  TORCH_CHECK(compress_ratio > 0 && compress_ratio <= 32,
-              "qsa_sparse_attention_cpu: compress_ratio must be in [1, 32]");
+  TORCH_CHECK(key_cache.size(3) == head_dim && head_dim > 0 &&
+                  head_dim % 32 == 0 && block_size > 0 &&
+                  block_size % 32 == 0 && num_kv_heads > 0 &&
+                  num_heads % num_kv_heads == 0 &&
+                  block_indices.size(0) == num_tokens &&
+                  token_to_req.size(0) == num_tokens &&
+                  query_positions.size(0) == num_tokens &&
+                  seq_lens.size(0) == num_reqs && compress_ratio > 0 &&
+                  compress_ratio <= 32,
+              "qsa_sparse_attention_cpu: invalid shapes or alignment");
+  TORCH_CHECK(query.stride(2) == 1 && output.stride(2) == 1 &&
+                  block_indices.stride(1) == 1 && block_table.stride(1) == 1 &&
+                  key_cache.stride(3) == 1 && value_cache.stride(3) == 1 &&
+                  key_cache.stride(2) == head_dim &&
+                  value_cache.stride(2) == head_dim &&
+                  token_to_req.is_contiguous() &&
+                  query_positions.is_contiguous() && seq_lens.is_contiguous(),
+              "qsa_sparse_attention_cpu: inputs must be contiguous");
 
   if (num_tokens == 0) {
     return;
   }
 
-  auto check_idx = [](const at::Tensor& t, const char* name) {
-    TORCH_CHECK(t.scalar_type() == at::kInt || t.scalar_type() == at::kLong,
-                "qsa_sparse_attention_cpu: ", name, " must be int32 or int64");
-    return t.scalar_type() == at::kLong;
-  };
-  const bool req_i64 = check_idx(token_to_req, "token_to_req");
-  const bool pos_i64 = check_idx(query_positions, "query_positions");
-  const bool seq_i64 = check_idx(seq_lens, "seq_lens");
+  const bool req_i64 = check_idx_tensor(
+      token_to_req, "qsa_sparse_attention_cpu", "token_to_req");
+  const bool pos_i64 = check_idx_tensor(
+      query_positions, "qsa_sparse_attention_cpu", "query_positions");
+  const bool seq_i64 =
+      check_idx_tensor(seq_lens, "qsa_sparse_attention_cpu", "seq_lens");
 
   std::vector<int32_t> row_req(num_tokens);
   std::vector<int64_t> row_qpos(num_tokens);
@@ -834,4 +819,277 @@ void qsa_sparse_attention_cpu(
     TORCH_CHECK(false,
                 "qsa_sparse_attention_cpu: block_table must be int32 or int64");
   }
+}
+
+void qsa_store_cache_rows_cpu(at::Tensor& cache, const at::Tensor& slot_mapping,
+                              const at::Tensor& rows) {
+  TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.size(1) > 0 &&
+                  slot_mapping.dim() == 1 &&
+                  (rows.dim() == 2 || (rows.dim() == 3 && rows.size(1) == 1)) &&
+                  rows.scalar_type() == cache.scalar_type() &&
+                  rows.size(0) == slot_mapping.size(0) &&
+                  rows.size(rows.dim() - 1) == cache.size(3),
+              "qsa_store_cache_rows_cpu: invalid tensor shape or dtype");
+  TORCH_CHECK(cache.stride(3) == 1 && rows.stride(rows.dim() - 1) == 1 &&
+                  slot_mapping.is_contiguous(),
+              "qsa_store_cache_rows_cpu: non-contiguous last dim or slots");
+  const bool slot_i64 = check_idx_tensor(
+      slot_mapping, "qsa_store_cache_rows_cpu", "slot_mapping");
+  const int64_t num_rows = slot_mapping.size(0);
+  if (num_rows == 0) {
+    return;
+  }
+
+  const int64_t num_blocks = cache.size(0);
+  const int64_t page_size = cache.size(1);
+  const int64_t width = cache.size(3);
+
+  const int64_t elem_size = cache.element_size();
+  const size_t row_bytes = static_cast<size_t>(width * elem_size);
+  const int64_t cache_block_bytes = cache.stride(0) * elem_size;
+  const int64_t cache_tok_bytes = cache.stride(1) * elem_size;
+  const int64_t rows_stride_bytes = rows.stride(0) * elem_size;
+  auto* cache_ptr = reinterpret_cast<uint8_t*>(cache.data_ptr());
+  const auto* rows_ptr =
+      reinterpret_cast<const uint8_t*>(rows.const_data_ptr());
+  const void* slots_ptr = slot_mapping.const_data_ptr();
+
+  auto copy_range = [&](int64_t begin, int64_t end) {
+    for (int64_t r = begin; r < end; ++r) {
+      const int64_t slot = read_idx(slots_ptr, slot_i64, r);
+      if (slot < 0) {
+        continue;
+      }
+      const int64_t blk = slot / page_size;
+      if (blk >= num_blocks) {
+        continue;
+      }
+      std::memcpy(cache_ptr + blk * cache_block_bytes +
+                      (slot % page_size) * cache_tok_bytes,
+                  rows_ptr + r * rows_stride_bytes, row_bytes);
+    }
+  };
+  if (num_rows <= 256) {
+    copy_range(0, num_rows);
+  } else {
+    at::parallel_for(0, num_rows, 64, copy_range);
+  }
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_compress_groups_cpu(
+    const at::Tensor& raw_keys, const std::optional<at::Tensor>& raw_positions,
+    const at::Tensor& compressor_state_cache,
+    const at::Tensor& compressor_state_block_table,
+    const at::Tensor& token_to_req, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, const at::Tensor& compressed_slots,
+    int64_t compress_ratio, const std::optional<at::Tensor>& rope_cache) {
+  TORCH_CHECK(compress_ratio > 0 && token_to_req.dim() == 1 &&
+                  logical_positions.dim() == 1 && compressed_slots.dim() == 1 &&
+                  query_start_loc.dim() == 1 && query_start_loc.size(0) >= 2 &&
+                  raw_keys.dim() == 3 && compressor_state_cache.dim() == 4 &&
+                  compressor_state_block_table.dim() == 2,
+              "qsa_compress_groups_cpu: invalid tensor ranks or ratio");
+
+  const int64_t num_rows = token_to_req.size(0);
+  const int64_t num_reqs = query_start_loc.size(0) - 1;
+  const int64_t head_dim = raw_keys.size(2);
+  const int64_t num_state_blocks = compressor_state_cache.size(0);
+  const int64_t ring_capacity = compressor_state_cache.size(1);
+
+  TORCH_CHECK(logical_positions.size(0) == num_rows &&
+                  compressed_slots.size(0) == num_rows &&
+                  raw_keys.size(0) == num_rows && raw_keys.size(1) == 1 &&
+                  raw_keys.scalar_type() == at::kBFloat16 &&
+                  ring_capacity >= compress_ratio &&
+                  compressor_state_cache.size(2) == 1 &&
+                  compressor_state_cache.size(3) == head_dim &&
+                  compressor_state_cache.scalar_type() == at::kBFloat16 &&
+                  compressor_state_block_table.size(0) >= num_reqs &&
+                  compressor_state_block_table.size(1) >= 1,
+              "qsa_compress_groups_cpu: tensor shape or dtype mismatch");
+  TORCH_CHECK(
+      raw_keys.stride(2) == 1 && compressor_state_cache.stride(3) == 1 &&
+          token_to_req.is_contiguous() && query_start_loc.is_contiguous() &&
+          logical_positions.is_contiguous() && compressed_slots.is_contiguous(),
+      "qsa_compress_groups_cpu: inputs must be contiguous");
+
+  const bool req_i64 =
+      check_idx_tensor(token_to_req, "qsa_compress_groups_cpu", "token_to_req");
+  const bool qsl_i64 = check_idx_tensor(
+      query_start_loc, "qsa_compress_groups_cpu", "query_start_loc");
+  const bool pos_i64 = check_idx_tensor(
+      logical_positions, "qsa_compress_groups_cpu", "logical_positions");
+  const bool slot_i64 = check_idx_tensor(
+      compressed_slots, "qsa_compress_groups_cpu", "compressed_slots");
+  const bool bt_i64 =
+      check_idx_tensor(compressor_state_block_table, "qsa_compress_groups_cpu",
+                       "compressor_state_block_table");
+
+  const bool use_rope_cache = rope_cache.has_value();
+  const int64_t* rp_ptr = nullptr;
+  int64_t rp_s0 = 0;
+  const int64_t* rc_ptr = nullptr;
+  int64_t rc_s0 = 0;
+  int64_t rc_s1 = 0;
+  if (use_rope_cache) {
+    TORCH_CHECK(raw_positions.has_value(),
+                "qsa_compress_groups_cpu: raw_positions required with "
+                "rope_cache");
+    const auto& rp = *raw_positions;
+    const auto& rc = *rope_cache;
+    TORCH_CHECK(rp.dim() == 3 && rp.size(0) == num_rows && rp.size(2) == 3 &&
+                    rp.scalar_type() == at::kLong && rp.stride(2) == 1 &&
+                    rc.dim() == 4 && rc.size(0) == num_state_blocks &&
+                    rc.size(1) == ring_capacity && rc.size(3) == 3 &&
+                    rc.scalar_type() == at::kLong && rc.stride(3) == 1,
+                "qsa_compress_groups_cpu: rope_cache/raw_positions mismatch");
+    rp_ptr = rp.const_data_ptr<int64_t>();
+    rp_s0 = rp.stride(0);
+    rc_ptr = rc.const_data_ptr<int64_t>();
+    rc_s0 = rc.stride(0);
+    rc_s1 = rc.stride(1);
+  }
+
+  struct ValidRow {
+    int64_t row;
+    int64_t req;
+    int64_t q_start;
+    int64_t q_end;
+    int64_t end_pos;
+    int64_t slot;
+  };
+  std::vector<ValidRow> valid;
+  valid.reserve(static_cast<size_t>(num_rows / compress_ratio + 1));
+
+  const void* req_ptr = token_to_req.const_data_ptr();
+  const void* qsl_ptr = query_start_loc.const_data_ptr();
+  const void* pos_ptr = logical_positions.const_data_ptr();
+  const void* slot_ptr = compressed_slots.const_data_ptr();
+  for (int64_t r = 0; r < num_rows; ++r) {
+    const int64_t slot = read_idx(slot_ptr, slot_i64, r);
+    if (slot < 0) {
+      continue;
+    }
+    const int64_t req = read_idx(req_ptr, req_i64, r);
+    if (req < 0 || req >= num_reqs) {
+      continue;
+    }
+    const int64_t q_start = read_idx(qsl_ptr, qsl_i64, req);
+    const int64_t q_end = read_idx(qsl_ptr, qsl_i64, req + 1);
+    if (r < q_start || r >= q_end) {
+      continue;
+    }
+    const int64_t end_pos = read_idx(pos_ptr, pos_i64, r);
+    if (end_pos < compress_ratio - 1) {
+      continue;
+    }
+    valid.push_back({r, req, q_start, q_end, end_pos, slot});
+  }
+
+  const int64_t num_valid = static_cast<int64_t>(valid.size());
+  const auto i64_opts = raw_keys.options().dtype(at::kLong);
+  at::Tensor pooled = at::empty({num_valid, 1, head_dim}, raw_keys.options());
+  at::Tensor first_positions = at::empty({num_valid, 3}, i64_opts);
+  at::Tensor out_slots = at::empty({num_valid}, i64_opts);
+  if (num_valid == 0) {
+    return {pooled, first_positions, out_slots};
+  }
+
+  const auto* rk_ptr = raw_keys.const_data_ptr<at::BFloat16>();
+  const int64_t rk_s0 = raw_keys.stride(0);
+  const auto* sc_ptr = compressor_state_cache.const_data_ptr<at::BFloat16>();
+  const int64_t sc_s0 = compressor_state_cache.stride(0);
+  const int64_t sc_s1 = compressor_state_cache.stride(1);
+  const void* bt_ptr = compressor_state_block_table.const_data_ptr();
+  const int64_t bt_s0 = compressor_state_block_table.stride(0);
+
+  auto* pooled_ptr = pooled.data_ptr<at::BFloat16>();
+  auto* fp_ptr = first_positions.data_ptr<int64_t>();
+  auto* out_slots_ptr = out_slots.data_ptr<int64_t>();
+  const float inv_ratio = 1.0f / static_cast<float>(compress_ratio);
+  const __m512 v_inv = _mm512_set1_ps(inv_ratio);
+
+  auto compress_range = [&](int64_t begin, int64_t end) {
+    c10::SmallVector<const at::BFloat16*, 8> src_ptrs;
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const ValidRow& v = valid[idx];
+      out_slots_ptr[idx] = v.slot;
+      const int64_t chunk_start_pos = v.end_pos - (v.row - v.q_start);
+      const int64_t state_blk = read_idx(bt_ptr, bt_i64, v.req * bt_s0);
+      const bool valid_state = state_blk >= 0 && state_blk < num_state_blocks;
+
+      src_ptrs.clear();
+      for (int64_t g = 0; g < compress_ratio; ++g) {
+        const int64_t pos = v.end_pos - (compress_ratio - 1 - g);
+        if (pos >= chunk_start_pos) {
+          const int64_t raw_row = v.q_start + (pos - chunk_start_pos);
+          if (raw_row >= v.q_start && raw_row < v.q_end && raw_row < num_rows) {
+            src_ptrs.push_back(rk_ptr + raw_row * rk_s0);
+          }
+        } else if (valid_state) {
+          src_ptrs.push_back(sc_ptr + state_blk * sc_s0 +
+                             (pos % ring_capacity) * sc_s1);
+        }
+      }
+
+      auto* dst = pooled_ptr + idx * head_dim;
+      int64_t d = 0;
+      for (; d + 16 <= head_dim; d += 16) {
+        __m512 acc = _mm512_setzero_ps();
+        for (const at::BFloat16* src : src_ptrs) {
+          acc = _mm512_add_ps(acc,
+                              CVT_BF16_TO_FP32(_mm256_loadu_si256(
+                                  reinterpret_cast<const __m256i*>(src + d))));
+        }
+        _mm256_storeu_si256(
+            reinterpret_cast<__m256i*>(dst + d),
+            (__m256i)(_mm512_cvtneps_pbh(_mm512_mul_ps(acc, v_inv))));
+      }
+      for (; d < head_dim; ++d) {
+        float acc = 0.0f;
+        for (const at::BFloat16* src : src_ptrs) {
+          acc += static_cast<float>(src[d]);
+        }
+        dst[d] = static_cast<at::BFloat16>(acc * inv_ratio);
+      }
+
+      int64_t* pos_dst = fp_ptr + idx * 3;
+      const int64_t first_pos = v.end_pos - compress_ratio + 1;
+      if (!use_rope_cache) {
+        pos_dst[0] = first_pos;
+        pos_dst[1] = first_pos;
+        pos_dst[2] = first_pos;
+      } else if (first_pos >= chunk_start_pos) {
+        const int64_t raw_first_row = v.q_start + (first_pos - chunk_start_pos);
+        if (raw_first_row >= v.q_start && raw_first_row < v.q_end &&
+            raw_first_row < num_rows) {
+          const int64_t* rp_src = rp_ptr + raw_first_row * rp_s0;
+          pos_dst[0] = rp_src[0];
+          pos_dst[1] = rp_src[1];
+          pos_dst[2] = rp_src[2];
+        } else {
+          pos_dst[0] = 0;
+          pos_dst[1] = 0;
+          pos_dst[2] = 0;
+        }
+      } else if (valid_state) {
+        const int64_t* rc_src =
+            rc_ptr + state_blk * rc_s0 + (first_pos % ring_capacity) * rc_s1;
+        pos_dst[0] = rc_src[0];
+        pos_dst[1] = rc_src[1];
+        pos_dst[2] = rc_src[2];
+      } else {
+        pos_dst[0] = 0;
+        pos_dst[1] = 0;
+        pos_dst[2] = 0;
+      }
+    }
+  };
+  if (num_valid <= 64) {
+    compress_range(0, num_valid);
+  } else {
+    at::parallel_for(0, num_valid, 16, compress_range);
+  }
+
+  return {pooled, first_positions, out_slots};
 }
