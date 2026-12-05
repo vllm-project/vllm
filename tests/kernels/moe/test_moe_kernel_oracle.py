@@ -533,6 +533,82 @@ def oot_backends(monkeypatch):
     return backends
 
 
+class _BlockFp8Platform:
+    """Platform stub for `_get_priority_backends`: CUDA on one capability."""
+
+    def __init__(self, capability: int) -> None:
+        self.capability = capability
+
+    def is_cuda(self) -> bool:
+        return True
+
+    def is_xpu(self) -> bool:
+        return False
+
+    def is_cpu(self) -> bool:
+        return False
+
+    def get_device_capability(self, device_id: int = 0):
+        capability = self.capability
+
+        class _Cap:
+            def to_int(self) -> int:
+                return capability
+
+        return _Cap()
+
+    def is_device_capability(self, capability: int, device_id: int = 0) -> bool:
+        target = (capability // 10, capability % 10)
+        return (self.capability // 10, self.capability % 10) == target
+
+    def is_device_capability_family(self, capability: int, device_id: int = 0) -> bool:
+        return self.capability // 10 == capability // 10
+
+
+@pytest.mark.parametrize(
+    ("capability", "ep_size", "expected"),
+    [
+        (90, 1, Fp8MoeBackend.TRITON),
+        (90, 8, Fp8MoeBackend.FLASHINFER_CUTLASS),
+        # SM120 family: Triton wins even with EP, since FI CUTLASS has no
+        # 128x128 block-weight kernel there and DeepGEMM's MXFP8-shaped
+        # grouped GEMM is slower at decode.
+        (120, 1, Fp8MoeBackend.TRITON),
+        (120, 8, Fp8MoeBackend.TRITON),
+    ],
+)
+def test_fp8_block_quant_priority_frontends(capability, ep_size, expected, monkeypatch):
+    """Block-FP8 MoE prefers Triton (TP) / FI CUTLASS (EP, Hopper only) on
+    Hopper and SM120 family; other CUDA architectures keep the default
+    DeepGEMM-over-Triton order."""
+    monkeypatch.setattr(fp8_oracle, "current_platform", _BlockFp8Platform(capability))
+    moe_config = make_dummy_moe_config()
+    moe_config.moe_parallel_config.ep_size = ep_size
+    backends = fp8_oracle._get_priority_backends(
+        moe_config, kFp8Static128BlockSym, kFp8Dynamic128Sym
+    )
+    assert backends[0] is expected
+
+
+@pytest.mark.parametrize(
+    ("capability", "weight_key", "activation_key"),
+    [
+        # Family 100 keeps the default order.
+        (100, kFp8Static128BlockSym, kFp8Dynamic128Sym),
+        # The rule only matches block-FP8 weights over dynamic 128 activations.
+        (120, kFp8StaticTensorSym, kFp8Dynamic128Sym),
+        (120, kFp8Static128BlockSym, kFp8DynamicTokenSym),
+    ],
+)
+def test_fp8_block_quant_priority_not_applied(
+    capability, weight_key, activation_key, monkeypatch
+):
+    moe_config = make_dummy_moe_config()
+    monkeypatch.setattr(fp8_oracle, "current_platform", _BlockFp8Platform(capability))
+    backends = fp8_oracle._get_priority_backends(moe_config, weight_key, activation_key)
+    assert backends.index(Fp8MoeBackend.DEEPGEMM) < backends.index(Fp8MoeBackend.TRITON)
+
+
 def _select_fp8(moe_backend, weight_key=kFp8Static128BlockSym):
     config = make_dummy_moe_config()
     config.moe_backend = moe_backend

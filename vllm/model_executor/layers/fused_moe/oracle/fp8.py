@@ -125,14 +125,24 @@ def _get_priority_backends(
     ):
         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_TRTLLM)
 
-    # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP.
+    # On Hopper and the SM120 family (RTX PRO 6000 / DGX Spark) for Block
+    # Fp8, prefer Triton: on SM120 DeepGEMM only runs after converting the
+    # scales to E8M0 (its MXFP8-shaped grouped GEMM) and decodes slower than
+    # Triton even with Triton's default config; FI CUTLASS supports EP
+    # deployments but has no 128x128 block-weight kernel on SM120 family.
     if (
         current_platform.is_cuda()
-        and current_platform.is_device_capability(90)
+        and (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        )
         and activation_key == kFp8Dynamic128Sym
         and weight_key == kFp8Static128BlockSym
     ):
-        if moe_config.moe_parallel_config.ep_size > 1:
+        if (
+            moe_config.moe_parallel_config.ep_size > 1
+            and current_platform.is_device_capability(90)
+        ):
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_CUTLASS)
         else:
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
