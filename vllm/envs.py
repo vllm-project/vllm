@@ -1418,6 +1418,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4": lambda: maybe_convert_bool(
         os.getenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4")
     ),
+    # Opt-in wide-tile routed MoE for large prefill steps of
+    # DeepSeek-V4.1-Flash on gfx942. Off by default: the block replaces vLLM's
+    # routed MoE for prefill steps at or above VLLM_DSV41_GFX942_PREFILL_WS_MIN_ROWS
+    # rows, up to VLLM_DSV41_GFX942_PREFILL_WS_MAX_ROWS.
+    "VLLM_DSV41_GFX942_PREFILL_WS": lambda: (
+        os.getenv("VLLM_DSV41_GFX942_PREFILL_WS", "0") == "1"
+    ),
+    "VLLM_DSV41_GFX942_PREFILL_WS_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_DSV41_GFX942_PREFILL_WS_MIN_ROWS", "1024")
+    ),
+    "VLLM_DSV41_GFX942_PREFILL_WS_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_DSV41_GFX942_PREFILL_WS_MAX_ROWS", "16384")
+    ),
     # MoE sorting dispatch policy for AITER fused MoE kernels.
     #   0 = auto (default): single-pass for small batches, multi-pass
     #       for large batches

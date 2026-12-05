@@ -29,7 +29,8 @@ E, TOPK, HID = R.EXPERTS, R.TOPK, R.HIDDEN
 
 # Tolerances, as relative L2 error against the float64 reference, each about
 # 1.3x the largest error measured on MI300X (24 Nov 2026, TP4 and TP8, M 16 to
-# 256, uniform and skewed routing, weight scale codes 119..124).
+# 256, uniform and skewed routing, weight scale codes 119..124). M 320 and
+# 384 were added with the 384-row limit.
 # MXFP8 (e4m3, 3 mantissa bits, one power-of-two scale per 32 values) gives a
 # relative error of a few percent per value, and on random data a GEMM output
 # keeps about the relative error of its quantized input. A wrong expert, row or
@@ -49,7 +50,9 @@ ROWS = [
     pytest.param(48, id="M48-8req"),
     pytest.param(96, id="M96-16req"),
     pytest.param(144, id="M144-24req"),
-    pytest.param(256, id="M256-max"),
+    pytest.param(256, id="M256"),
+    pytest.param(320, id="M320-c64"),
+    pytest.param(384, id="M384-max"),
 ]
 TPS = [pytest.param(8, id="TP8-inter288"), pytest.param(4, id="TP4-inter576")]
 # Uniform: 6 distinct random experts a token, about 4 picks an expert at 256
@@ -186,7 +189,8 @@ def test_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     [
         pytest.param(45, 3, id="M45-pad3-to-48"),
         pytest.param(50, 6, id="M50-pad6-to-56"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(378, 6, id="M378-pad6-to-max"),
     ],
 )
 def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
@@ -315,7 +319,11 @@ def test_stage_combine_matches_fp64_reference(rows: int):
         pytest.param(1, id="M1"),
         pytest.param(16, id="M16-one-group-per-expert"),
         pytest.param(96, id="M96-several-groups"),
-        pytest.param(256, id="M256-max"),
+        pytest.param(139, id="M139-c32-decode"),
+        pytest.param(171, id="M171-more-than-one-round"),
+        pytest.param(256, id="M256"),
+        pytest.param(320, id="M320-c64-decode"),
+        pytest.param(384, id="M384-max"),
     ],
 )
 def test_pick_sort_matches_reference_table(rows: int):
@@ -350,11 +358,39 @@ def test_pick_sort_matches_reference_table(rows: int):
 
 @needs_gfx942
 @pytest.mark.parametrize(
+    "rows", [pytest.param(85, id="M85"), pytest.param(200, id="M200")]
+)  # fmt: skip
+def test_pick_sort_skewed_routing_matches_reference_table(rows: int):
+    """Skewed routing (a few experts take most picks, many experts none) puts
+    many picks of one expert in one wave, so the place step's per-wave ranks
+    and the cursor across rounds of 512 picks are both exercised."""
+    _flydsl()
+    from vllm.models.deepseek_v41.amd.largestep.moe_sort import build_moe_sort
+
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device=dev).manual_seed(rows)
+    w = 1.0 / torch.arange(1, E + 1, device=dev, dtype=torch.float64) ** 1.2
+    topk = torch.multinomial(w.expand(rows, -1), TOPK, generator=g)
+    topk = topk.to(torch.int32).contiguous()
+    want, ng = R.pick_groups(topk, E)
+    table = torch.full(
+        (E + rows * TOPK // 16 + 1, 4 + 16), -7, dtype=torch.int32, device=dev
+    )
+    count = torch.zeros(1, dtype=torch.int32, device=dev)
+    build_moe_sort()(topk.data_ptr(), rows * TOPK, table.data_ptr(), count.data_ptr())
+    torch.accelerator.synchronize()
+    assert int(count) == ng
+    assert torch.equal(table[:ng], want.to(torch.int32))
+
+
+@needs_gfx942
+@pytest.mark.parametrize(
     ("rows", "pad"),
     [
         pytest.param(43, 5, id="M43-pad5"),
         pytest.param(78, 18, id="M78-pad18"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(378, 6, id="M378-pad6-to-max"),
     ],
 )
 def test_pick_sort_skips_padding_rows(rows: int, pad: int):
@@ -389,7 +425,7 @@ def test_pick_sort_skips_padding_rows(rows: int, pad: int):
 @needs_gfx942
 @pytest.mark.parametrize(
     "rows", [pytest.param(1, id="M1"), pytest.param(48, id="M48"),
-             pytest.param(256, id="M256")]
+             pytest.param(384, id="M384")]
 )  # fmt: skip
 def test_quant_x_matches_reference_bytes(rows: int):
     """`moe_xq.build_quant_x` writes the bytes and codes of `quant_rows`
@@ -442,16 +478,17 @@ def test_quant_h_matches_reference_bytes(tp: int, picks: int):
     "rows,prefills,decodes,decode_tokens,takes",
     [
         pytest.param(48, 0, 8, 48, True, id="decode-only-verify-step"),
-        pytest.param(256, 0, 42, 252, True, id="largest-step-graph-padded-to-256"),
+        pytest.param(256, 0, 42, 252, True, id="graph-padded-to-256"),
+        pytest.param(384, 0, 64, 380, True, id="largest-step-graph-padded-to-384"),
         pytest.param(42, 0, 7, 42, False, id="mono-decode-layer-step"),
-        pytest.param(257, 0, 43, 257, False, id="above-block-limit"),
+        pytest.param(385, 0, 65, 385, False, id="above-block-limit"),
         pytest.param(96, 1, 0, 0, False, id="prefill-chunk"),
         pytest.param(96, 1, 8, 48, False, id="mixed-batch"),
     ],
 )
 @needs_gfx942
 def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
-    """`LargeStepHook.takes` takes decode-only steps of 43 to 256 rows and
+    """`LargeStepHook.takes` takes decode-only steps of 43 to 384 rows and
     nothing else, by the same attention-metadata check as the mono decode layer
     (`MonoDecodeLayer.decode_step`). The hook's block is not built and the
     forward context carries only the layer's SWA metadata, so no kernel runs.
