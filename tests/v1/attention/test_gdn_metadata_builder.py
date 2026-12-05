@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
     build_flashinfer_kda_checkpoint_plan,
+    dense_flashinfer_checkpoint_rows,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -740,6 +741,20 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
 
+    # Where FlashInfer would take its CP route, the GDN plan keeps it open.
+    # The KDA plan always passes slots.
+    builder._flashinfer_cp_cache[3] = True
+    plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
+
+    assert plan is not None
+    if is_kda:
+        assert plan.slots is not None
+        return
+    assert plan.slots is None
+    assert plan.num_checkpoints == 7
+    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert plan.rows.tolist() == ([2, 6, 0] if num_spec else [0, 2, 6, 0])
+
 
 def test_plan_flashinfer_checkpoints_writes_only_used_states():
     """Only the 2 used of 7 emitted states are written, packed in row order.
@@ -754,6 +769,19 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert cu_starts == [0, 3, 3, 7]
     assert slots == [-1, 0, -1, -1, -1, 1, -1]
     assert rows == [0, 0, 0, 1]
+
+
+def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():
+    """With all 7 emitted states written, rows index them directly."""
+    offsets = [0, 128, 0, 192]
+    every_n_tokens, cu_starts, _, slots = plan_flashinfer_checkpoints(
+        offsets=offsets, query_lens=[200, 50, 300]
+    )
+
+    assert (every_n_tokens, cu_starts) == (64, [0, 3, 3, 7])
+    assert slots is not None
+    rows = dense_flashinfer_checkpoint_rows(offsets, every_n_tokens, cu_starts)
+    assert rows == [0, 1, 0, 5]
 
 
 def test_plan_flashinfer_checkpoints_keeps_cp_without_unused_states():
