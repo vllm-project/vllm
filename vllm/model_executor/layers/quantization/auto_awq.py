@@ -91,6 +91,21 @@ def _replace_or_register_parameter(
         layer.register_parameter(name, Parameter(value, requires_grad=False))
 
 
+def _partition_group_size(
+    group_size: int, input_size: int, input_size_per_partition: int
+) -> int:
+    """Resolve group_size=-1 to input_size and check partition alignment."""
+    if group_size == -1:
+        group_size = input_size
+    if input_size_per_partition % group_size != 0:
+        raise ValueError(
+            "The input size is not aligned with the quantized "
+            "weight shape. This can be caused by too large "
+            "tensor parallel size."
+        )
+    return group_size
+
+
 def _convert_awq_to_standard_format(
     layer: torch.nn.Module,
     w_q_name: str,
@@ -301,12 +316,25 @@ class AutoAWQConfig(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
 
-            # On CPU and XPU, use the Marlin linear method which uses
+            # On CPU, XPU and ROCm, use the Marlin linear method which uses
             # choose_mp_linear_kernel to select the best available kernel
-            # (CPUWNA16LinearKernel on CPU, XPUwNa16LinearKernel on XPU).
-            # The AWQ checkpoint is converted to the standard GPTQ-like format
-            # in process_weights_after_loading before being handed to the kernel.
-            if current_platform.is_cpu() or current_platform.is_xpu():
+            # (CPUWNA16LinearKernel on CPU, XPUwNa16LinearKernel on XPU, and
+            # the RDNA/Triton W4A16 kernels on ROCm). The AWQ checkpoint is
+            # converted to the standard GPTQ-like format in
+            # process_weights_after_loading before being handed to the kernel.
+            # ROCm skips this in batch invariant mode: the W4A16 kernels pick
+            # different code paths by batch size.
+            if (
+                current_platform.is_cpu()
+                or current_platform.is_xpu()
+                or (
+                    current_platform.is_rocm()
+                    and not envs.VLLM_BATCH_INVARIANT
+                    and check_marlin_supported(
+                        self.quant_type, self.group_size, self.zero_point
+                    )
+                )
+            ):
                 return AutoAWQMarlinLinearMethod(self)
 
             # Check if Marlin is supported and not using batch invariant mode
@@ -433,11 +461,9 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
     ) -> None:
         output_size_per_partition = sum(output_partition_sizes)
         weight_loader = extra_weight_attrs.get("weight_loader")
-
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
-            group_size = input_size
+        group_size = _partition_group_size(
+            self.quant_config.group_size, input_size, input_size_per_partition
+        )
 
         mp_linear_kernel_config = MPLinearLayerConfig(
             full_weight_shape=(input_size, output_size),
@@ -811,18 +837,9 @@ class BaseAWQLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        # Normalize group_size
-        if self.quant_config.group_size != -1:
-            group_size = self.quant_config.group_size
-        else:
-            group_size = input_size
-
-        if input_size_per_partition % group_size != 0:
-            raise ValueError(
-                "The input size is not aligned with the quantized "
-                "weight shape. This can be caused by too large "
-                "tensor parallel size."
-            )
+        group_size = _partition_group_size(
+            self.quant_config.group_size, input_size, input_size_per_partition
+        )
 
         output_size_per_partition = sum(output_partition_sizes)
         if output_size_per_partition % self.quant_config.pack_factor != 0:
