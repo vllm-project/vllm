@@ -16,8 +16,8 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     UnquantizedFusedMoEMethod,
 )
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    resolve_default_moe_activation_key,
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
@@ -62,7 +62,7 @@ def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     # The checkpoint does not serialize an activation scheme for its experts;
     # MXFP8 is only a default the user may override.
     return Mxfp4MoEMethod(
-        moe, activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic)
+        moe, activation_key=resolve_moe_activation_key(kMxfp8Dynamic, is_default=True)
     )
 
 

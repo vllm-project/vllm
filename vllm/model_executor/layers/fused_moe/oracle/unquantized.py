@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     align_moe_weights_for_fi,
@@ -245,6 +246,11 @@ def select_unquantized_moe_backend(
     moe_config: FusedMoEConfig,
 ) -> tuple[UnquantizedMoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the primary Unquantized MoE backend.
+
+    These weights are not quantized, so there is nothing to combine a requested
+    activation quantization with: `quantization_config.moe.activation` is
+    rejected unless it asks for unquantized activations.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class when an online method
     replaces the unquantized one.
@@ -253,6 +259,12 @@ def select_unquantized_moe_backend(
     source = UnquantizedMoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    if (requested_key := resolve_moe_activation_key(None)) is not None:
+        raise NotImplementedError(
+            f"quantization_config.moe.activation={requested_key} requires "
+            "weight-quantized MoE layers, which this model does not have."
+        )
 
     if current_platform.is_tpu():
         return UnquantizedMoeBackend.TPU, None
@@ -378,14 +390,21 @@ def select_unquantized_moe_backend(
             if UnquantizedMoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.AITER)
 
+    rejected_reasons: list[str] = []
     for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
+        rejected_reasons.extend(
+            f"backend: {backend.value}, reason: {reason}"
+            for _, reason in rejected
+            if reason
+        )
 
     raise NotImplementedError(
-        "No Unquantized MoE backend supports the deployment configuration."
+        "No Unquantized MoE backend supports the deployment configuration. "
+        f"Unsupported reasons: {'; '.join(rejected_reasons)}"
     )
 
 

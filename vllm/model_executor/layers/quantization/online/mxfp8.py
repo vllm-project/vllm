@@ -124,34 +124,21 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
 
     fp8_backend: "Fp8MoeBackend"
     experts_cls: "type[mk.FusedMoEExperts] | None"
-    accepts_activation_override = True
-
-    @classmethod
-    def resolve_activation_quant_key(
-        cls, activation_quant_key: QuantKey | None, explicit: bool
-    ) -> QuantKey | None:
-        key = super().resolve_activation_quant_key(activation_quant_key, explicit)
-        if explicit and key != kMxfp8Dynamic:
-            raise NotImplementedError(
-                f"activation override for online {cls.__name__} supports only "
-                f"{kMxfp8Dynamic}, got {key}"
-            )
-        return key
+    activation_quant_key: QuantKey | None = kMxfp8Dynamic
 
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: QuantKey | None = None,
+        activation_quant_key: QuantKey | None = kMxfp8Dynamic,
     ):
-        super().__init__(moe)
-        self.activation_quant_key = self.resolve_activation_quant_key(
-            activation_quant_key, explicit=activation_quant_key is not None
-        )
+        super().__init__(moe, activation_quant_key)
         self.weight_block_size: list[int] = [1, MXFP8_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
 
-        self.fp8_backend, self.experts_cls = select_mxfp8_moe_backend(config=self.moe)
+        self.fp8_backend, self.experts_cls = select_mxfp8_moe_backend(
+            config=self.moe, activation_key=self.activation_quant_key
+        )
 
     def create_weights(
         self,

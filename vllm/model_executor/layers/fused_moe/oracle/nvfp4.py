@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.b12x_moe import (
@@ -237,6 +238,10 @@ def select_nvfp4_moe_backend(
     activation_key: QuantKey | None,
 ) -> tuple[NvFp4MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary NvFP4 MoE backend
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
@@ -244,6 +249,8 @@ def select_nvfp4_moe_backend(
     source = NvFp4MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    activation_key = resolve_moe_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     # FLASHINFER_B12X is intentionally excluded from auto-selection until
@@ -285,6 +292,7 @@ def select_nvfp4_moe_backend(
         map_nvfp4_backend(runner_backend) if runner_backend != "auto" else None
     )
     oracle = NvFp4MoEKernelOracle(config, weight_key, activation_key)
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(AVAILABLE_BACKENDS, activation_key)
 
     # Handle explicit moe_backend from user.
     if requested_backend is not None:
@@ -309,14 +317,21 @@ def select_nvfp4_moe_backend(
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
     # Select kernels in order of backend.
+    rejected_reasons: list[str] = []
     for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
+        rejected_reasons.extend(
+            f"backend: {backend.value}, reason: {reason}"
+            for _, reason in rejected
+            if reason
+        )
 
     raise NotImplementedError(
-        "No NvFp4 MoE backend supports the deployment configuration."
+        "No NvFp4 MoE backend supports the deployment configuration. "
+        f"Unsupported reasons: {'; '.join(rejected_reasons)}"
     )
 
 

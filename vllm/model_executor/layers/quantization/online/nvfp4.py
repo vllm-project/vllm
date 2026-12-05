@@ -231,12 +231,13 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self,
         *,
         moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = kNvfp4DynamicToken,
     ):
         if not current_platform.is_device_capability_family(100):
             raise ValueError(
                 "nvfp4_per_token online quantization requires a Blackwell (SM100) GPU."
             )
-        super().__init__(moe)
+        super().__init__(moe, activation_quant_key)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,

@@ -119,27 +119,27 @@ vllm serve <model> --quantization-config.moe.activation mxfp8
 ### Activation overrides
 
 `quantization_config` lets you select an activation format independently of
-the weight format. For online quantization, it can be used to override the
-default activation quantization of MXFP4 layers. Online MXFP8 MoE layers accept
-only `"activation": "mxfp8"`, their default; other online weight formats reject
-an activation override.
+the weight format. A requested activation quantization must be dynamic. Each MOE oracle handles the backend selection, depending on the requested activation. Combine with `--moe-backend` to pin a specific kernel family.
 
-For example, to enable MXFP4 MoE weights along MXFP8 activations:
+Example on a pre-quantized model:
+
+```bash
+vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8
+```
+
+Or to enable MXFP4 MoE weights along MXFP8 activations:
 
 ```bash
 vllm serve Qwen/Qwen3.5-35B-A3B --quantization online \
     --quantization-config '{"moe":{"weight":"mxfp4","activation":"mxfp8"}}'
 ```
 
-For pre-quantized models, the supported activation overrides are specific to each
-weight quantization type; today this is for example available for MXFP4
-MoE checkpoints where you can opt into e.g. FP8 activations:
-
-```bash
-vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8
-```
-
-Combine with `--moe-backend` to pin a specific kernel family.
+| `--quantization-config.moe.activation` request | Result |
+| ------- | ------ |
+| [a dynamic scheme](#supported-schemes), e.g. `mxfp8` or `fp8_per_token` | the oracle selects a backend supporting it, or raises if unsupported |
+| `null` | unquantized (BF16) activations |
+| a static key, e.g. `fp8_per_tensor_static` | rejected, unsupported |
+| no request, and no backend is available for the default key | 16-bit activations with a warning; [`VLLM_STRICT_QUANT_SCHEME=1`](https://github.com/vllm-project/vllm/pull/59460) raises instead |
 
 For MXFP4 linear layers on RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects
 the W4A8 int8-dot GEMV for decode (batches of up to 8 tokens); larger batches

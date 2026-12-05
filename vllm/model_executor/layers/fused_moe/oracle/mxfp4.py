@@ -7,13 +7,14 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import (
+    get_current_vllm_config_or_none,
+)
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_CUTEDSL,
     FLASHINFER_MOE_EP_DEEP_GEMM,
     MoEBackend,
 )
-from vllm.config.quantization import user_activation_override
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -32,6 +33,8 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    moe_activation_override,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     swap_w13_to_w31,
@@ -537,46 +540,6 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     return None  # BF16 activation
 
 
-def _user_moe_activation_override() -> QuantKey | None:
-    """User's MoE activation override from quantization_config, or None."""
-    return user_activation_override("moe", get_current_vllm_config())[0]
-
-
-def _user_moe_activation_override_is_set() -> bool:
-    """Whether the user set the MoE activation, explicit `null` included."""
-    return user_activation_override("moe", get_current_vllm_config_or_none())[1]
-
-
-def _resolve_activation_key(
-    model_activation_key: QuantKey | None,
-) -> QuantKey | None:
-    """Apply `--quantization-config.moe.activation` to the checkpoint's
-    activation key. An explicit override wins, `null` included (BF16)."""
-    user_override = _user_moe_activation_override()
-    if user_override is None and not _user_moe_activation_override_is_set():
-        return model_activation_key
-    if model_activation_key is not None and model_activation_key != user_override:
-        logger.warning_once(
-            "Overriding the checkpoint MoE activation=%s with "
-            "quantization_config.moe.activation=%s.",
-            model_activation_key,
-            user_override,
-        )
-    return user_override
-
-
-def resolve_default_moe_activation_key(
-    default_activation_key: QuantKey | None,
-) -> QuantKey | None:
-    """Combine an activation key the model only defaults to with the user
-    override, which takes precedence (`null` included, BF16). Unlike
-    `_resolve_activation_key`, a disagreement is not a conflict: nothing in the
-    checkpoint depends on the default."""
-    if not _user_moe_activation_override_is_set():
-        return default_activation_key
-    return _user_moe_activation_override()
-
-
 def _aiter_deferred_activation_key(
     config: FusedMoEConfig, activation_key: QuantKey | None
 ) -> QuantKey | None:
@@ -594,7 +557,7 @@ def _aiter_deferred_activation_key(
     A user request for an activation the experts do not compute with raises,
     an explicit `null` (BF16) included.
     """
-    user_requested = _user_moe_activation_override_is_set()
+    _, user_requested = moe_activation_override()
     if activation_key is None and not user_requested:
         return None
 
@@ -629,12 +592,13 @@ def _humming_input_schema(model_activation_key: QuantKey | None):
     """Humming input schema for the checkpoint activation combined with the
     user override, or None to keep Humming's default (BF16 or the
     VLLM_HUMMING_INPUT_QUANT_CONFIG env override, which wins)."""
-    activation_key = _resolve_activation_key(model_activation_key)
+    activation_key = resolve_moe_activation_key(model_activation_key)
     if activation_key is None or envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
         return None
+    override_key, _ = moe_activation_override()
     if (
         activation_key == kMxfp8Dynamic
-        and _user_moe_activation_override() is None
+        and override_key is None
         and current_platform.is_device_capability_family(90)
     ):
         # Humming's SM90 W4A8 kernels are tuned for block FP8 activations, so
@@ -651,35 +615,6 @@ def _humming_input_schema(model_activation_key: QuantKey | None):
     return quant_key_to_input_schema(activation_key)
 
 
-def _applies_requested_activation(
-    backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
-) -> bool:
-    """Whether `backend` quantizes activations to the requested key itself
-    rather than to a key of its own."""
-    # Humming quantizes activations itself to the user's override.
-    return backend == Mxfp4MoeBackend.EMULATION or (
-        backend == Mxfp4MoeBackend.HUMMING
-        and requested_activation_key == _user_moe_activation_override()
-    )
-
-
-def _warn_on_bf16_fallback(
-    backend: Mxfp4MoeBackend, requested_activation_key: QuantKey | None
-) -> None:
-    if (
-        requested_activation_key is not None
-        and not _applies_requested_activation(backend, requested_activation_key)
-        and _backend_activation_key(backend) is None
-    ):
-        logger.warning_once(
-            "No Mxfp4 MoE backend supports activation=%s for the deployment "
-            "configuration. Falling back to '%s' with BF16 activations. Set "
-            "VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.",
-            requested_activation_key,
-            backend.value,
-        )
-
-
 class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
     """MXFP4 MoE backend selection for one deployment configuration."""
 
@@ -690,6 +625,13 @@ class Mxfp4MoEKernelOracle(MoEKernelOracle[Mxfp4MoeBackend]):
         self, backend: Mxfp4MoeBackend
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
+
+    def backend_activation_key(self, backend: Mxfp4MoeBackend) -> QuantKey | None:
+        # EMULATION and Humming quantize activations themselves, the latter to the
+        # user's override; other backends run the key their variant names.
+        if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.HUMMING):
+            return self.activation_key
+        return _backend_activation_key(backend)
 
 
 def _requested_kernel_cls(
@@ -716,34 +658,8 @@ def _requested_kernel_cls(
     return [TrtLlmMxfp4LoRAExperts, *candidates]
 
 
-def _filter_by_activation(
-    backends: list[Mxfp4MoeBackend],
-    requested_activation_key: QuantKey | None,
-) -> list[Mxfp4MoeBackend]:
-    """Pick variants matching `requested_activation_key`, followed by BF16
-    variants as a higher-precision fallback unless VLLM_STRICT_QUANT_SCHEME
-    forbids it; without one, prefer BF16 if the list has any, else keep the
-    list as-is so explicit non-BF16 picks (e.g. the `_afp8` aliases) still
-    land."""
-    bf16 = [b for b in backends if _backend_activation_key(b) is None]
-    if requested_activation_key is not None:
-        matching = [
-            b
-            for b in backends
-            if _backend_activation_key(b) == requested_activation_key
-            or b == Mxfp4MoeBackend.EMULATION
-        ]
-        if envs.VLLM_STRICT_QUANT_SCHEME:
-            bf16 = [
-                b
-                for b in bf16
-                if _applies_requested_activation(b, requested_activation_key)
-            ]
-        return matching + [b for b in bf16 if b not in matching]
-    return bf16 if bf16 else backends
-
-
 def _get_requested_backends(
+    oracle: Mxfp4MoEKernelOracle,
     runner_backend: MoEBackend,
     requested_activation_key: QuantKey | None,
 ) -> list[Mxfp4MoeBackend]:
@@ -753,13 +669,13 @@ def _get_requested_backends(
             backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
             if requested_activation_key is None:
                 return backends
-            return _filter_by_activation(backends, requested_activation_key)
+            return oracle.filter_by_activation(backends, requested_activation_key)
         # W4A8 is the high-throughput b12x path and is preferred when the
         # model does not request an activation format. Keep this as backend
         # policy instead of exposing a separate backend name per precision.
         if requested_activation_key is None:
             return backends
-    return _filter_by_activation(backends, requested_activation_key)
+    return oracle.filter_by_activation(backends, requested_activation_key)
 
 
 def select_mxfp4_moe_backend(
@@ -770,10 +686,11 @@ def select_mxfp4_moe_backend(
 
     Args:
         config: MoE configuration
-        activation_key: Optional activation quantization key declared by
-            the checkpoint. Backends that match it are preferred, with BF16
-            activation backends as a fallback.
-            Use kFp8StaticTensorSym for W4A8 scheme.
+        activation_key: the activation quantization the layer asks for, i.e. what
+            its checkpoint declares or the method defaults to. The oracle applies
+            `quantization_config.moe.activation` on top: a key the user requests
+            is either honoured or rejected, while a declared one may fall back to
+            BF16 activations. Use kFp8StaticTensorSym for the W4A8 scheme.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -785,13 +702,14 @@ def select_mxfp4_moe_backend(
         return source
 
     runner_backend = config.moe_backend
-    requested_activation_key = _resolve_activation_key(activation_key)
+    requested_activation_key = resolve_moe_activation_key(activation_key)
+    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
 
     activation_format = config.activation_format
 
     if runner_backend != "auto":
         requested_backends = _get_requested_backends(
-            runner_backend, requested_activation_key
+            oracle, runner_backend, requested_activation_key
         )
         if activation_format.is_batched:
             requested_backends = [
@@ -808,46 +726,28 @@ def select_mxfp4_moe_backend(
                 f"moe_backend={runner_backend!r} does not support "
                 f"activation={requested_activation_key}{strict}"
             )
-        oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
         for requested_backend in requested_backends:
-            act_key = (
-                requested_activation_key
-                if requested_backend == Mxfp4MoeBackend.EMULATION
-                else _backend_activation_key(requested_backend)
-            )
             try:
-                selected = oracle.return_or_raise(
+                return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
-                    activation_key=act_key,
                 )
             except ValueError as e:
                 last_error = e
-            else:
-                _warn_on_bf16_fallback(requested_backend, requested_activation_key)
-                return selected
         assert last_error is not None
         raise last_error
 
     # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _filter_by_activation(
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(
         _get_priority_backends_for_gpt_oss(), requested_activation_key
     )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
-    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
     for backend in AVAILABLE_BACKENDS:
-        # EMULATION takes the requested key, other backends use their own
-        act_key = (
-            requested_activation_key
-            if backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(backend)
-        )
-        kernel_cls, rejected = oracle.try_backend(backend, activation_key=act_key)
+        kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
-            _warn_on_bf16_fallback(backend, requested_activation_key)
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
 
@@ -857,7 +757,6 @@ def select_mxfp4_moe_backend(
         return oracle.return_or_raise(
             Mxfp4MoeBackend.XPU,
             kernel_classes=_requested_kernel_cls(Mxfp4MoeBackend.XPU, config),
-            activation_key=None,
         )
 
     unsupported_log = "; ".join(
@@ -888,23 +787,31 @@ def select_deepseek_v4_mxfp4_moe_backend(
         return source
 
     activation_format = config.activation_format
+    # The activation this model runs: its QAT key, replaced by a
+    # `quantization_config.moe.activation` request.
+    requested_activation_key = resolve_moe_activation_key(
+        config.qat_activation_key, is_default=True
+    )
+    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         if runner_backend == "b12x":
-            requested_backends = _get_requested_backends(runner_backend, None)
+            requested_backends = _get_requested_backends(
+                oracle, runner_backend, requested_activation_key
+            )
         else:
             # Try every variant of the alias in priority order. Narrowing to
             # the BF16 variant would drop SM100+ W4A8 variants on devices where
             # the BF16 variant is gated to SM90.
             requested_backends = map_mxfp4_backend(runner_backend)
-            if config.qat_activation_key is not None:
+            if requested_activation_key is not None:
                 # Prefer the variants running the activations the experts
-                # were trained against.
-                requested_backends = _filter_by_activation(
-                    requested_backends, config.qat_activation_key
+                # were trained against, or the ones the user requested.
+                requested_backends = oracle.filter_by_activation(
+                    requested_backends, requested_activation_key
                 )
         if activation_format.is_batched:
             requested_backends = [
@@ -912,13 +819,11 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 for b in requested_backends
             ]
         last_error: Exception | None = None
-        oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
         for requested_backend in requested_backends:
             try:
                 return oracle.return_or_raise(
                     requested_backend,
                     kernel_classes=_requested_kernel_cls(requested_backend, config),
-                    activation_key=_backend_activation_key(requested_backend),
                 )
             except ValueError as e:
                 last_error = e
@@ -939,11 +844,8 @@ def select_deepseek_v4_mxfp4_moe_backend(
         priority_backends = _get_priority_backends()
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
-    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
     for backend in priority_backends:
-        kernel_cls, _ = oracle.try_backend(
-            backend, activation_key=_backend_activation_key(backend)
-        )
+        kernel_cls, _ = oracle.try_backend(backend)
         if kernel_cls is not None:
             logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls
@@ -2385,7 +2287,7 @@ def make_mxfp4_moe_quant_config(
             # Weight post-processing and lazy init may run without a current
             # vLLM config, so there is no user override to apply.
             if get_current_vllm_config_or_none() is not None:
-                activation_key = _resolve_activation_key(activation_key)
+                activation_key = resolve_moe_activation_key(activation_key)
             quant_config.deferred_activation_key = _aiter_deferred_activation_key(
                 moe_config, activation_key
             )

@@ -2921,7 +2921,6 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
     monkeypatch.setattr(
         mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [UnsupportedExperts]
     )
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
 
@@ -2941,24 +2940,6 @@ def test_select_mxfp4_moe_backend_raises_with_unsupported_reasons(
 
     with pytest.raises(NotImplementedError, match="Unsupported reasons"):
         mxfp4_oracle.select_mxfp4_moe_backend(moe_config)
-
-
-@pytest.mark.parametrize("override", [None, "mxfp8"])
-def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
-    """An explicit `moe.activation`, `null` (BF16) included, overrides the
-    checkpoint's activation."""
-    import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
-    from vllm.config.quantization import QUANT_KEY_NAMES
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kFp8StaticTensorSym,
-    )
-
-    key = None if override is None else QUANT_KEY_NAMES[override]
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: key)
-    monkeypatch.setattr(
-        mxfp4_oracle, "_user_moe_activation_override_is_set", lambda: True
-    )
-    assert mxfp4_oracle._resolve_activation_key(kFp8StaticTensorSym) == key
 
 
 @pytest.mark.parametrize(
@@ -2990,13 +2971,17 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     def backend_to_kernel_cls(backend):
         class Experts:
             @staticmethod
+            def executed_activation_key(weight_key, activation_key):
+                # Supports exactly the activation it is probed with.
+                return activation_key
+
+            @staticmethod
             def is_supported_config(*args):
                 return backend.name in supported, None
 
         return [Experts]
 
     monkeypatch.setattr(mxfp4_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
-    monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
     moe_config = make_dummy_moe_config()
     moe_config.moe_backend = moe_backend
 
