@@ -515,7 +515,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/fused_qknorm_rope_cache_kernel.cu")
+      "csrc/fused_qknorm_rope_cache_kernel.cu"
+      # Single-pass fused RMSNorm + quant fast path split by (mode, dtype).
+      "csrc/quantization/fused_kernels/fused_layernorm_single_pass_per_token_fp16.cu"
+      "csrc/quantization/fused_kernels/fused_layernorm_single_pass_per_token_bf16.cu"
+      "csrc/quantization/fused_kernels/fused_layernorm_single_pass_per_block_fp16.cu"
+      "csrc/quantization/fused_kernels/fused_layernorm_single_pass_per_block_bf16.cu")
     # CUDA-only: the tanh.approx inline PTX does not hipify.
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/mamba/gdn_prefill_conv.cu")
