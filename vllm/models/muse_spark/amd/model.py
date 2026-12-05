@@ -90,6 +90,7 @@ from .muse_moe_runner import (
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
+from .ops import fp8_a2a
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
 from .ops.router_bf16x3 import (
@@ -543,7 +544,7 @@ class MuseSparkMoE(nn.Module):
     def _gather_mxfp4(self, pooled: torch.Tensor, shard: UlyssesShard) -> torch.Tensor:
         """Pre-expert norm and MXFP4 quantization on the token shard, then gather the
         FP4 rows and E8M0 scales. Returns a placeholder `[T, hidden]` input that
-        carries them, one row per token, to the experts.
+        carries them, one row per token, and the layer's expert map to the experts.
         """
         from aiter.ops.quant import per_1x32_f4_quant_hip
 
@@ -555,6 +556,7 @@ class MuseSparkMoE(nn.Module):
             placeholder,
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
+            self.experts.routed_experts._expert_map,
         )
         return placeholder
 
@@ -1007,12 +1009,20 @@ class MuseSparkAttention(nn.Module):
             attn_output = self.attn(q, None, None)
         else:
             attn_output = self.attn(q, k, v)
-        heads = usp.a2a_heads_to_tokens(
-            attn_output.reshape(-1, self.q_size), shard, self.head_dim
+        # Fused: the received FP8 payload goes straight to the O-norm/gate/quant.
+        fused = fp8_a2a.supports_dequant_norm_gate_quant(
+            self.total_num_heads, self.head_dim
         )
+        exchange = usp.a2a_heads_to_tokens_packed if fused else usp.a2a_heads_to_tokens
+        heads = exchange(attn_output.reshape(-1, self.q_size), shard, self.head_dim)
         if og is None:
             assert w.gate is not None
             og = usp.gemm(xq, w.gate, dtype)
+        if fused:
+            oq = fp8_a2a.dequant_norm_gate_quant(
+                heads, shard.rows, self.q_size, self.head_dim, og, self.rms_norm_eps
+            )
+            return usp.gemm(oq, w.o, dtype)
         num_heads = heads.shape[1] // self.head_dim
         gated = rms_norm_gated(
             heads.view(-1, num_heads, self.head_dim),
