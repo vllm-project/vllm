@@ -1464,10 +1464,9 @@ def test_models_fse_init(
         vllm_config.additional_config = {"decode_backend": "stock"}
         for attention in ("Glm5NextLinearAttention", "Glm5NextMLAAttention"):
             monkeypatch.setattr(glm5_next_model, attention, _StubGlm5NextAttention)
-        # The gate allows fusion only at TP4/TP8 on gfx950, and this test
-        # runs at TP1; the gate has its own test.
+        # AITER has no tuned config for this tiny MoE; the gate has its own test.
         monkeypatch.setattr(
-            glm5_next_model, "_fused_shared_experts_tuned", lambda _: True
+            glm5_next_model.rocm_aiter_ops, "is_fused_moe_shape_tuned", lambda *_: True
         )
         from vllm.models.glm5next.common import mtp as glm5_next_mtp_model
 
@@ -1813,16 +1812,47 @@ def test_modelopt_mxfp8_shared_expert_fse_keeps_the_stored_format(
     assert (reason is None) is expected
 
 
+def test_fused_moe_shape_is_tuned_reads_aiter_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A shape is tuned only if AITER's merged CSV has a row for this GPU."""
+    from vllm._aiter_ops import _fused_moe_shape_is_tuned
+
+    tuned_csv = tmp_path / "tuned_fmoe.csv"
+    tuned_csv.write_text(
+        "cu_num,token,model_dim,inter_dim,expert,topk,gfx\n"
+        "304,16,4096,512,289,9,gfx942\n"
+    )
+    core = ModuleType("aiter.jit.core")
+    core.__dict__["AITER_CONFIGS"] = SimpleNamespace(
+        AITER_CONFIG_FMOE_FILE=str(tuned_csv)
+    )
+    chip_info = ModuleType("aiter.jit.utils.chip_info")
+    chip_info.__dict__["get_gfx_runtime"] = lambda: "gfx942"
+    chip_info.__dict__["get_cu_num"] = lambda: 304
+    monkeypatch.setitem(sys.modules, "aiter.jit.core", core)
+    monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip_info)
+
+    assert _fused_moe_shape_is_tuned(4096, 512, 289, 9)
+    assert not _fused_moe_shape_is_tuned(4096, 2048, 289, 9)
+    assert not _fused_moe_shape_is_tuned(4096, 512, 288, 8)
+    chip_info.__dict__["get_cu_num"] = lambda: 80
+    assert not _fused_moe_shape_is_tuned(4096, 512, 289, 9)
+    core.__dict__["AITER_CONFIGS"] = SimpleNamespace(
+        AITER_CONFIG_FMOE_FILE=str(tmp_path / "missing.csv")
+    )
+    assert not _fused_moe_shape_is_tuned(4096, 512, 289, 9)
+
+
 @pytest.mark.parametrize(
     ("setting", "value", "reason"),
     [
-        ("tensor_parallel_size", 4, None),
+        ("tensor_parallel_size", 2, None),
         ("tensor_parallel_size", 8, None),
-        ("tensor_parallel_size", 2, "tensor_parallel_size is 2"),
+        ("aiter_tuned", False, "no tuned fused-MoE config"),
         ("data_parallel_size", 2, "data_parallel_size is 2"),
         ("prefill_context_parallel_size", 2, "prefill_context_parallel_size is 2"),
         ("enable_expert_parallel", True, "expert parallelism is enabled"),
-        ("on_gfx950", False, "the GPU is not gfx950"),
     ],
 )
 def test_glm5_next_fuses_shared_experts_only_in_tuned_setups(
@@ -1831,30 +1861,49 @@ def test_glm5_next_fuses_shared_experts_only_in_tuned_setups(
     value: object,
     reason: str | None,
 ) -> None:
+    from transformers import Glm5NextTextConfig
+
     from vllm.models.glm5next.common import model as glm5_next_model
 
+    config = Glm5NextTextConfig(
+        hidden_size=4096,
+        moe_intermediate_size=2048,
+        n_routed_experts=288,
+        num_experts_per_tok=8,
+        n_shared_experts=1,
+    )
     parallel_config = SimpleNamespace(
         tensor_parallel_size=4,
         data_parallel_size=1,
         prefill_context_parallel_size=1,
         enable_expert_parallel=False,
     )
-    on_gfx950 = value if setting == "on_gfx950" else True
-    if setting != "on_gfx950":
+    if hasattr(parallel_config, setting):
         setattr(parallel_config, setting, value)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: on_gfx950)
+    shapes: list[tuple[int, ...]] = []
+
+    def is_tuned(*shape: int) -> bool:
+        shapes.append(shape)
+        return setting != "aiter_tuned"
+
+    monkeypatch.setattr(
+        glm5_next_model.rocm_aiter_ops, "is_fused_moe_shape_tuned", is_tuned
+    )
 
     with patch.object(glm5_next_model.logger, "warning_once") as warning:
         tuned = glm5_next_model._fused_shared_experts_tuned(
-            cast(ParallelConfig, parallel_config)
+            config, cast(ParallelConfig, parallel_config)
         )
 
+    assert shapes == [(4096, 2048 // parallel_config.tensor_parallel_size, 289, 9)]
     assert tuned is (reason is None)
     if reason is None:
         warning.assert_not_called()
     else:
         warning.assert_called_once()
-        assert warning.call_args.args[1] == reason
+        reported = warning.call_args.args[1].split("; ")
+        assert len(reported) == 1
+        assert reason in reported[0]
 
 
 def test_glm5_next_fused_shared_expert_loads_into_the_shared_slot() -> None:

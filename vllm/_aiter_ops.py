@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import csv
 import ctypes
 import dataclasses
 import functools
@@ -324,6 +325,34 @@ def _ck_gemm_shape_is_tuned(
             "Could not read aiter CK GEMM configs from AITER_CONFIGS.%s; "
             "treating all shapes as untuned.",
             csv_attr,
+        )
+        return False
+
+
+def _fused_moe_shape_is_tuned(
+    model_dim: int, inter_dim: int, expert: int, topk: int
+) -> bool:
+    try:
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+        shape = {
+            "gfx": get_gfx_runtime(),
+            "cu_num": get_cu_num(),
+            "model_dim": model_dim,
+            "inter_dim": inter_dim,
+            "expert": expert,
+            "topk": topk,
+        }
+        with open(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE, newline="") as f:
+            return any(
+                all(row[col] == str(val) for col, val in shape.items())
+                for row in csv.DictReader(f)
+            )
+    except (AttributeError, ImportError, KeyError, OSError):
+        logger.warning_once(
+            "Could not read aiter fused-MoE configs from "
+            "AITER_CONFIGS.AITER_CONFIG_FMOE_FILE; treating all shapes as untuned."
         )
         return False
 
@@ -5383,6 +5412,15 @@ class rocm_aiter_ops:
     @functools.cache
     def is_per_token_w8a8_gemm_tuned(N: int, K: int, q_dtype_w: torch.dtype) -> bool:
         return _ck_gemm_shape_is_tuned(N, K, q_dtype_w, "AITER_CONFIG_GEMM_A8W8_FILE")
+
+    @staticmethod
+    @functools.cache
+    def is_fused_moe_shape_tuned(
+        model_dim: int, inter_dim: int, expert: int, topk: int
+    ) -> bool:
+        """Whether AITER has tuned fused-MoE configs for this per-rank shape on
+        the current GPU."""
+        return _fused_moe_shape_is_tuned(model_dim, inter_dim, expert, topk)
 
     @staticmethod
     def shuffle_weight(
