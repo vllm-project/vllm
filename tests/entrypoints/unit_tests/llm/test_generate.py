@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import weakref
+from functools import partial
 
 import pytest
+from tqdm import tqdm
 
 from vllm import LLM, SamplingParams
 from vllm.exceptions import VLLMValidationError
@@ -107,6 +109,16 @@ def test_single_prompt_priority(llm: LLM):
     # Single string prompts should also accept a single priority value.
     outputs = llm.generate(PROMPTS[0], sampling_params=None, priority=1)
     assert len(outputs) == 1
+
+
+def test_generate_with_disabled_progress_bar(llm: LLM):
+    outputs = llm.generate(
+        PROMPTS[:2],
+        SamplingParams(temperature=0, max_tokens=2),
+        use_tqdm=partial(tqdm, disable=True),
+    )
+    assert len(outputs) == 2
+    assert all(output.outputs[0].token_ids for output in outputs)
 
 
 def test_max_model_len(vllm_runner):
