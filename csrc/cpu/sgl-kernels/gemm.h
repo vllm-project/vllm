@@ -4,6 +4,14 @@
 // clang-format off
 
 #pragma once
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#include <immintrin.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#endif
 #include "common.h"
 #include "blas_gemm.h"
 
@@ -24,6 +32,30 @@ constexpr int block_size_n() {
   return 2 * TILE_N;
 }
 
+inline bool host_has_amx_tile() {
+#if defined(__x86_64__) || defined(_M_X64)
+  static thread_local const bool has_amx = []() {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+    if (!((edx >> 24) & 1u) || !((edx >> 22) & 1u)) return false;
+    if (!__get_cpuid_count(1, 0, &eax, &ebx, &ecx, &edx)) return false;
+    if (!((ecx >> 27) & 1u)) return false;
+    unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x60000ULL) != 0x60000ULL) return false;
+#if defined(__linux__) && defined(SYS_arch_prctl)
+    // Linux 5.16+ arms IA32_XFD for XTILEDATA (bit 18) per process; request
+    // permission via ARCH_REQ_XCOMP_PERM (0x1023) before emitting tile ops.
+    if (syscall(SYS_arch_prctl, 0x1023UL, 18UL) != 0) return false;
+#endif
+    return true;
+  }();
+  return has_amx;
+#else
+  return false;
+#endif
+}
+
 constexpr bool brgemm_supported() {
 #if defined(CPU_CAPABILITY_AVX512)
   return true;
@@ -37,37 +69,39 @@ template <typename T>
 inline bool can_use_brgemm(int M);
 template <>
 inline bool can_use_brgemm<at::BFloat16>(int M) {
-  return brgemm_supported() && M > 4;
+  return brgemm_supported() && host_has_amx_tile() && M > 4;
 }
 template <>
 inline bool can_use_brgemm<at::Half>(int M) {
-  return brgemm_supported();
+  return brgemm_supported() && host_has_amx_tile();
 }
 // this requires PyTorch 2.7 or above
 template <>
 inline bool can_use_brgemm<int8_t>(int M) {
-  return brgemm_supported() && M > 4;
+  return brgemm_supported() && host_has_amx_tile() && M > 4;
 }
 
 template <>
 inline bool can_use_brgemm<uint8_t>(int M) {
-  return brgemm_supported() && M > 4;
+  return brgemm_supported() && host_has_amx_tile() && M > 4;
 }
 
 template <>
 inline bool can_use_brgemm<at::Float8_e4m3fn>(int M) {
-  return brgemm_supported() && M > 4;
+  return brgemm_supported() && host_has_amx_tile() && M > 4;
 }
 
 template <typename T>
 inline bool can_use_brgemm(int M, int N) {
-  return brgemm_supported() && (can_use_brgemm<T>(M) || N != block_size_n());
+  return brgemm_supported() && host_has_amx_tile() &&
+         (can_use_brgemm<T>(M) || N != block_size_n());
 }
 
 // Routed INT8 MoE uses a lower threshold than the M-only GEMM selector.
 template <>
 inline bool can_use_brgemm<int8_t>(int M, int N) {
-  return brgemm_supported() && (M > 3 || N != block_size_n());
+  return brgemm_supported() && host_has_amx_tile() &&
+         (M > 3 || N != block_size_n());
 }
 
 // work around compiler internal error
