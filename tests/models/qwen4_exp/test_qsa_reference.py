@@ -2998,10 +2998,38 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
 @requires_qsa_kernels
 @pytest.mark.skipif(
     (cap := current_platform.get_device_capability()) is None
-    or (cap != (12, 0) and (cap < (8, 9) or cap.major not in (8, 9))),
-    reason="Requires the SM89/SM90 or SM120 NVFP4 paged backend",
+    or cap < (8, 9)
+    or cap.major not in (8, 9),
+    reason="Requires SM89-SM90 FlashInfer default backend",
 )
-def test_qsa_nvfp4_paged_attention_correctness(
+def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
+    """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+        data["q"],
+        data["k"],
+        data["v"],
+        data["blocks"],
+        data["table"],
+        data["token_to_req"],
+        data["positions"],
+        4,
+        False,
+        out,
+        data["gate"],
+    )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(120),
+    reason="Requires the SM120 CAKE reader",
+)
+def test_qsa_nvfp4_sm120_paged_attention_graph(
     nvfp4_reader_inputs, nvfp4_owner
 ) -> None:
     data = nvfp4_reader_inputs

@@ -369,7 +369,7 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
     *,
-    backend: str,
+    backend: str = "default",
 ) -> None:
     """Run gated sparse attention over the packed NVFP4 pages."""
     from flashinfer.sparse import qsa_sparse_paged_attention

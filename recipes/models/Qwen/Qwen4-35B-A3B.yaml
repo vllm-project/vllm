@@ -228,10 +228,9 @@ guide: |
   ## Serving notes
 
   - **RTX 5090:** Use two 32 GB cards for the official FP8 checkpoint with
-    `--tensor-parallel-size 2` and the native KV settings above. On SM120,
-    the NVFP4 reader uses FlashInfer CAKE. For a pip installation with
-    FlashInfer 0.7.6.post1, install `flashinfer-python` from its source
-    distribution, which includes the CUDA files needed for JIT compilation.
+    `--tensor-parallel-size 2` and the native KV settings above. When building
+    vLLM from source with `flashinfer-python==0.7.6.post1`, install FlashInfer
+    from its source distribution so it can compile the SM120 CAKE reader.
   - **Context length:** `--max-model-len auto` uses the full window when KV
     cache allows and otherwise lowers it to fit (logged at startup); pass an
     explicit `--max-model-len` to pin a limit.
