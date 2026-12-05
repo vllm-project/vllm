@@ -907,9 +907,9 @@ def test_pp_microbatch_cap(arrivals: list[list[int]], expected: list[int]):
 
 
 def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
-    """Waiting requests count their uncached tokens (never below 0), each looked
-    up in the prefix cache again only if its num_tokens changes or more of its
-    prefix has been cached."""
+    """Waiting requests count their tokens not already computed, or else not
+    cached (never below 0), each looked up in the prefix cache again only if its
+    num_tokens changes or more of its prefix has been cached."""
     scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=4, num_blocks=1000)
     cap = _pp_cap(scheduler, 16)
     ids = [f"r{i}" for i in range(6)]
@@ -945,6 +945,17 @@ def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
     )
     cap.apply(512)
     assert looked_up == ids + ["r2", "r3"]
+
+    # A KV connector load counts before its blocks are in the prefix cache.
+    scheduler.requests["r5"].num_computed_tokens = 384
+    # 16 + 0 + 17 + 16 + 16 + 16 = 81 tokens -> ceil(81 / 4).
+    assert cap.apply(512) == 21
+
+    # Computed tokens win over a larger prefix hit: the scheduler resumes from
+    # them without looking up the prefix cache again.
+    scheduler.requests["r0"].num_computed_tokens = 128
+    # 272 + 0 + 17 + 16 + 16 + 16 = 337 tokens -> ceil(337 / 4).
+    assert cap.apply(512) == 85
 
 
 def test_pp_microbatch_cap_skips_decode_only_steps():

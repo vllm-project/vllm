@@ -6,6 +6,7 @@ import dataclasses
 import inspect
 import os
 import queue
+import socket
 import sys
 import tempfile
 import textwrap
@@ -3301,6 +3302,153 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     connector.shutdown()
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prepare_on_startup", [True, False])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
+    dist_init, prepare_on_startup
+):
+    """A restored worker gets a new agent without the old agent's peers and
+    advertises the restored engine id."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    vllm_config.model_config.checkpoint_prepare_on_startup = prepare_on_startup
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector.register_kv_caches({"layer0": cache})
+    worker = connector.connector_worker
+    assert worker is not None
+    assert bool(worker._registered_descs) != prepare_on_startup
+    source_agent = getattr(worker, "nixl_wrapper", None)
+
+    connector.unregister_kv_caches()
+    if source_agent is not None:
+        # A handshake that finished after the KV cache was released.
+        worker._remote_agents["late-peer"] = {(0, 0): "late-agent"}
+    _kv_transfer_config(vllm_config).engine_id = "restored"
+    connector.checkpoint_restore()
+    connector.restore_kv_caches()
+    assert worker.nixl_wrapper is not source_agent
+    assert not worker._remote_agents
+    assert set(worker.dst_num_blocks) == {"restored"}
+    assert worker._registered_descs
+    payload = worker.xfer_handshake_metadata
+    assert payload is not None
+    agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
+    assert agent.engine_id == "restored"
+    connector.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "source,source_eth0,restored_eth0,expected",
+    [
+        (
+            "10.0.0.5",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7")],
+            "10.0.9.7",
+        ),
+        (
+            "fd00::5",
+            [(socket.AF_INET6, "fd00::5")],
+            [(socket.AF_INET6, "fe80::1%eth0"), (socket.AF_INET6, "fd00::7")],
+            "fd00::7",
+        ),
+        (
+            "prefill.ns.svc",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7")],
+            "prefill.ns.svc",
+        ),
+        (
+            "10.0.0.5",
+            [(socket.AF_INET, "10.0.0.5")],
+            [(socket.AF_INET, "10.0.9.7"), (socket.AF_INET, "10.0.0.5")],
+            "10.0.0.5",
+        ),
+    ],
+    ids=["ipv4", "ipv6", "name", "in-place"],
+)
+def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
+    source, source_eth0, restored_eth0, expected
+):
+    """A restored listener moves to the new pod's routable address on the same
+    interface. A name, or an address the pod still has, is kept."""
+
+    def interfaces(eth0):
+        return {
+            "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
+            "eth0": [SimpleNamespace(family=f, address=a) for f, a in eth0],
+        }
+
+    vllm_config = create_vllm_config()
+    scheduler = NixlConnectorScheduler(
+        vllm_config,
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(16),
+    )
+    scheduler.side_channel_host = source
+    with patch("psutil.net_if_addrs", return_value=interfaces(source_eth0)):
+        scheduler.checkpoint_prepare()
+    _kv_transfer_config(vllm_config).engine_id = "restored"
+    with patch("psutil.net_if_addrs", return_value=interfaces(restored_eth0)):
+        scheduler.checkpoint_restore()
+    request = create_request(request_id=0, num_tokens=40, do_remote_decode=True)
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    params = scheduler.request_finished(request, ([0, 1, 2],))[1]
+    assert params is not None
+    assert params["remote_host"] == expected
+    assert params["remote_engine_id"] == "restored"
+    assert not scheduler._stop_event.is_set()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.timeout(60)
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_handshake_listener_bind_failure_raises():
+    """A listener that cannot bind its side-channel address must fail the
+    caller, such as a checkpoint restore, instead of hanging it."""
+    import zmq
+
+    vllm_config = create_vllm_config()
+    scheduler = NixlConnectorScheduler(
+        vllm_config,
+        _kv_transfer_config(vllm_config).engine_id,
+        make_kv_cache_config(16),
+    )
+    payload = NixlHandshakePayload(compatibility_hash="h", agent_metadata_bytes=b"a")
+    ctx = zmq.Context()
+    taken = ctx.socket(zmq.ROUTER)
+    try:
+        scheduler.side_channel_host = "127.0.0.1"
+        scheduler.side_channel_port = taken.bind_to_random_port("tcp://127.0.0.1")
+        with pytest.raises(RuntimeError, match="failed to bind"):
+            scheduler.set_xfer_handshake_metadata({(0, 0): payload})
+        # A later call tries to bind again.
+        assert scheduler._nixl_handshake_listener_t is None
+    finally:
+        taken.close(linger=0)
+        ctx.term()
+
+
 def test_registration_generation_bumps_on_changed_payload(
     default_vllm_config, dist_init
 ):
@@ -4916,6 +5064,35 @@ def test_transfer_mode_changes_compatibility_hash():
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
+def test_mamba_checkpoint_backoff_compatibility_hash(mode):
+    # Push mode registers D's blocks at the cut D mirrors before P computes, so
+    # the handshake must reject a P and D that disagree on the Mamba checkpoint
+    # backoff. Pull mode follows P's count, and the default leaves the hash as
+    # it was.
+    default_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(), "FLASH_ATTN", transfer_mode=mode
+    )
+    off_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": False}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+    on_hash = compute_nixl_compatibility_hash(
+        create_vllm_config(
+            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
+        ),
+        "FLASH_ATTN",
+        transfer_mode=mode,
+    )
+
+    assert off_hash == default_hash
+    assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mode", ["pull", "push"])
 @pytest.mark.parametrize(
     "tp_size,pcp_size,dcp_size,transfer_tp_size",
     [(1, 1, 1, 1), (4, 1, 1, 4), (4, 1, 4, 4), (1, 4, 1, 1), (1, 4, 4, 4)],
@@ -5449,16 +5626,36 @@ def test_pp_rejects_receiving_roles(
         )
 
 
+def _mamba_group(block_size: int):
+    return make_kv_cache_group(
+        ["mamba0"],
+        MambaSpec(
+            block_size=block_size,
+            shapes=((16, 3), (2, 4, 4)),
+            dtypes=(torch.float16, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
+        ),
+    )
+
+
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize(
+    "connector_cls, ssm_only, match",
+    [
+        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
+        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
+        (NixlPushConnector, False, None),
+    ],
+)
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_mamba_with_shared_error(
-    default_vllm_config, dist_init, connector_cls, monkeypatch
+def test_pp_mamba_is_push_only_and_needs_attention(
+    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
 ):
-    """Both transfer modes explain the shared Mamba PP restriction."""
+    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
+    attention layer besides its SSM layers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5468,25 +5665,16 @@ def test_pp_rejects_mamba_with_shared_error(
         num_blocks=cache.num_blocks,
         kv_cache_tensors=cache.kv_cache_tensors,
         kv_cache_groups=[
-            *cache.kv_cache_groups,
-            make_kv_cache_group(
-                ["mamba0"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((16, 3), (2, 4, 4)),
-                    dtypes=(torch.float16, torch.float32),
-                    mamba_type=MambaAttentionBackendEnum.MAMBA2,
-                ),
-            ),
+            *([] if ssm_only else cache.kv_cache_groups),
+            _mamba_group(block_size),
         ],
     )
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
-        connector_cls(
-            config,
-            KVConnectorRole.WORKER,
-            cache,
-        )
+    if match is None:
+        connector_cls(config, KVConnectorRole.WORKER, cache)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
 class _BackendRecordingNixlWrapper(FakeNixlWrapper):
@@ -5601,3 +5789,42 @@ def test_agent_is_synchronized(dist_init, transfer_mode):
         connector.shutdown()
     assert config.num_threads == (0 if transfer_mode == "push" else 4)
     assert config.sync_mode is rw
+
+
+@pytest.mark.cpu_test
+def test_restored_agent_creates_the_startup_backends(dist_init):
+    """The agent a checkpoint restore creates gets the backends and UCX
+    params of the agent created at startup."""
+
+    def agent_config(backends=None, num_threads=0, capture_telemetry=False):
+        return SimpleNamespace(backends=["UCX"] if backends is None else backends)
+
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config={
+            "ucx_backend_params": {"ucx_error_handling_mode": "none"}
+        }
+    )
+    vllm_config.model_config.enable_sleep_mode = True
+    with (
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+            _BackendRecordingNixlWrapper,
+        ),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.nixl_agent_config",
+            agent_config,
+        ),
+        set_current_vllm_config(vllm_config),
+    ):
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=16)
+        )
+    worker = connector.connector_worker
+    assert worker is not None
+    ucx_params = {
+        "num_threads": "4",
+        "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
+        "ucx_error_handling_mode": "none",
+    }
+    assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
+    assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]
