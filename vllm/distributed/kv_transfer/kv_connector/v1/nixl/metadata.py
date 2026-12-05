@@ -163,7 +163,8 @@ def compute_nixl_compatibility_hash(
 
     Factors included:
     - vLLM version and NIXL connector version
-    - Model architecture (name, dtype, KV heads, layers)
+    - Model identity (name, revision, code revision)
+    - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
@@ -198,6 +199,10 @@ def compute_nixl_compatibility_hash(
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         # Model architecture - affects KV cache shape
         "model": model_config.model,
+        # Two checkpoints of one model ID (e.g. during a rolling upgrade) can
+        # share every shape factor below; their KV is still not interchangeable.
+        "revision": model_config.revision,
+        "code_revision": model_config.code_revision,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),

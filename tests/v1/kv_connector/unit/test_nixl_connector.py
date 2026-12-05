@@ -4996,6 +4996,33 @@ def test_speculative_config_compatibility_hash(
     assert (local_hash == remote_hash) is should_match
 
 
+@pytest.mark.parametrize(
+    "remote_overrides,should_match",
+    [
+        ({}, True),
+        ({"revision": "rev-b"}, False),
+        ({"code_revision": "code-rev-b"}, False),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_model_revision_compatibility_hash(
+    remote_overrides: dict[str, Any], should_match: bool
+):
+    # Prefill and decode loaded from the same model ID but different
+    # revisions must not exchange KV, even when every shape factor matches.
+    local_config = create_vllm_config()
+    remote_config = create_vllm_config()
+    local_config.model_config.revision = "rev-a"
+    remote_config.model_config.revision = "rev-a"
+    for name, value in remote_overrides.items():
+        setattr(remote_config.model_config, name, value)
+
+    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
+    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
+
+    assert (local_hash == remote_hash) is should_match
+
+
 @pytest.mark.skip_global_cleanup
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()
