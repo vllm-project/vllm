@@ -126,6 +126,35 @@ def use_rel_proj_throughput(rows: int, rel_extent: int) -> bool:
     return rows >= min_rows
 
 
+def rel_proj_mfma16_config(
+    rows: int, rel_extent: int
+) -> tuple[bool, int, int, int, int] | None:
+    """gfx90a launch with 16x16 MFMA tiles, or None for the default launch.
+
+    With K=16 the projection is dominated by the output store, and the 16x16
+    MFMA output layout stores about twice as fast as the default 32x32 one.
+    Same per-element arithmetic, so the output is bit-identical. Returns
+    (throughput kernel, BLOCK_M, BLOCK_N, GROUP_M, num_warps).
+    """
+    if rel_extent not in (512, 1024):
+        return None
+    from vllm.platforms.rocm import on_gfx90a
+
+    if not on_gfx90a():
+        return None
+    if rel_extent == 512:
+        if rows < 4096:
+            return False, 32, 64, 1, 4
+        if rows < 65536:
+            return True, 64, 128, 1, 4
+        return True, 32, 256, 1, 4
+    if rows < 2048:
+        return False, 32, 64, 1, 4
+    if rows < 32768:
+        return True, 64, 128, 1, 4
+    return True, 32, 512, 1, 8
+
+
 def qkvr_rel_proj(
     qkvr: torch.Tensor,
     rel_proj: torch.Tensor,
@@ -148,6 +177,44 @@ def qkvr_rel_proj(
         REL_EXTENT=rel_extent,
         APPLY_LOG_SCALING=log_scaling is not None,
     )
+
+    tuned = rel_proj_mfma16_config(rows, rel_extent)
+    if tuned is not None:
+        throughput, block_m, block_n, group_m, num_warps = tuned
+        if throughput:
+            _rel_proj_throughput_kernel[
+                (triton.cdiv(rows, block_m * group_m), triton.cdiv(rel_extent, block_n))
+            ](
+                qkvr,
+                rel_proj,
+                rel_out,
+                log_scaling_ptr,
+                rows,
+                qkvr.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                GROUP_M=group_m,
+                num_warps=num_warps,
+                matrix_instr_nonkdim=16,
+                **common,
+            )
+        else:
+            _rel_proj_low_latency_kernel[
+                (triton.cdiv(rows, block_m), triton.cdiv(rel_extent, block_n))
+            ](
+                qkvr,
+                rel_proj,
+                rel_out,
+                log_scaling_ptr,
+                rows,
+                qkvr.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=num_warps,
+                matrix_instr_nonkdim=16,
+                **common,
+            )
+        return
 
     if use_rel_proj_throughput(rows, rel_extent):
         grid = (
