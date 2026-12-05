@@ -56,6 +56,7 @@ class StoreResult(NamedTuple):
 
     job_id: int
     success: bool
+    transferred_blocks: int = 0
 
 
 class StoreDrainResult(NamedTuple):
@@ -70,8 +71,8 @@ class _MatchResult(NamedTuple):
 
     local_idxs: list[int]
     remote_idxs: list[int]
-    # The set of store job IDs that contributed blocks
-    job_ids: set[int]
+    # Matched blocks per contributing store job.
+    blocks_per_job: dict[int, int]
     keys: list[OffloadKey]
 
 
@@ -133,7 +134,7 @@ class _OutboundRequestState:
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
-            job_ids={job_id} if local_idxs else set(),
+            blocks_per_job={job_id: len(local_idxs)} if local_idxs else {},
             keys=matched_keys,
         )
 
@@ -148,7 +149,7 @@ class _OutboundRequestState:
 
         local_idxs: list[int] = []
         remote_idxs: list[int] = []
-        job_ids: set[int] = set()
+        blocks_per_job: dict[int, int] = {}
         matched_keys: list[OffloadKey] = []
         for key, remote_idx in zip(keys, block_indexes):
             stored_entry = self.available.pop(key, None)
@@ -156,14 +157,14 @@ class _OutboundRequestState:
                 stored_job_id, local_idx = stored_entry
                 local_idxs.append(local_idx)
                 remote_idxs.append(remote_idx)
-                job_ids.add(stored_job_id)
+                blocks_per_job[stored_job_id] = blocks_per_job.get(stored_job_id, 0) + 1
                 matched_keys.append(key)
             else:
                 self.demanded[key] = remote_idx
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
-            job_ids=job_ids,
+            blocks_per_job=blocks_per_job,
             keys=matched_keys,
         )
 
@@ -174,8 +175,7 @@ class _InflightXfer:
 
     kv_request_id: str
     block_count: int
-    # The set of store job IDs that contributed blocks to this transfer.
-    job_ids: set[int]
+    blocks_per_job: dict[int, int]
     # Round this transfer serves and its key in ``st.outbound``;
     # remaining/finalize apply only while the round is still registered.
     # Dummy default for test-seeded entries.
@@ -936,7 +936,9 @@ class ServerRole:
         retained: dict[int, frozenset[int]] = {}
         if self._inflight:
             still = self._transport.cancel(list(self._inflight.keys()), mode="wait")
-            retained = {tid: frozenset(self._inflight[tid].job_ids) for tid in still}
+            retained = {
+                tid: frozenset(self._inflight[tid].blocks_per_job) for tid in still
+            }
         held = set().union(*retained.values())
         failed_stores = [jid for jid in self._store_jobs if jid not in held]
         self._store_jobs.clear()
@@ -1003,12 +1005,12 @@ class ServerRole:
         """
         results: list[StoreResult] = []
         still_pinned = self._read_job_ids() if xfer.round.cancelled else set()
-        for job_id in xfer.job_ids:
+        for job_id, count in xfer.blocks_per_job.items():
             if job_id in still_pinned:
                 continue
             if self._store_jobs.pop(job_id, None) is None:
                 continue
-            results.append(StoreResult(job_id=job_id, success=success))
+            results.append(StoreResult(job_id, success, count if success else 0))
             xfer.round.pending_job_ids.discard(job_id)
         return results
 
@@ -1046,7 +1048,7 @@ class ServerRole:
             jid
             for xfer in self._inflight.values()
             if rnd is None or xfer.round is rnd
-            for jid in xfer.job_ids
+            for jid in xfer.blocks_per_job
         }
 
     def _fail_unwritten_round_jobs(
@@ -1260,7 +1262,7 @@ class ServerRole:
                 _InflightXfer(
                     kv_request_id=kv_request_id,
                     block_count=len(result.local_idxs),
-                    job_ids=result.job_ids,
+                    blocks_per_job=result.blocks_per_job,
                     round=rnd,
                     round_key=round_key,
                 ),
@@ -1331,7 +1333,7 @@ class ServerRole:
         rounds = {
             (xfer.kv_request_id, xfer.round_key): xfer.round
             for xfer in self._inflight.values()
-            if xfer.round.cancelled or expired.intersection(xfer.job_ids)
+            if xfer.round.cancelled or expired.intersection(xfer.blocks_per_job)
         }
         for (kv_request_id, round_key), rnd in rounds.items():
             rnd.cancelled = True
