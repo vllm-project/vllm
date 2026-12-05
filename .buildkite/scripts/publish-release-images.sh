@@ -21,6 +21,12 @@ target_enabled() {
   [ "${TARGET}" = "all" ] || [ "${TARGET}" = "$1" ]
 }
 
+# Mirror published DockerHub tags to the Hugging Face registry (cr.hf.co/vllm, '-openai' dropped
+# from the repo name).
+mirror_to_hf() {
+  .buildkite/scripts/mirror-to-hf.sh "$@" || echo "WARNING: Hugging Face mirror failed for $1, continuing"
+}
+
 # Mirror a published DockerHub image to vllm/vllm, the short alias of every
 # vllm/vllm-openai* repo: alias_vllm <family suffix> <src latest> <src versioned>
 # tags vllm/vllm:latest<suffix> and vllm/vllm:v<ver><suffix>. Registry-side copy,
@@ -61,6 +67,7 @@ publish_image_family() {
   docker manifest push "${latest}"
   docker manifest push "${versioned}"
   alias_vllm "${suffix}" "${latest}" "${versioned}"
+  mirror_to_hf vllm/vllm-openai "latest${suffix}" "v${RELEASE_VERSION}${suffix}"
 }
 
 # Publish an opt-in family all-or-nothing, like the CPU images below: skip when
@@ -159,6 +166,8 @@ publish_rocm_stack() {
       -t "vllm/vllm:latest${s:--rocm}" -t "vllm/vllm:v${RELEASE_VERSION}${s:--rocm}" "$img"
     docker buildx imagetools create -t "$hub:latest$s-base" -t "$hub:v${RELEASE_VERSION}$s-base" \
       -t "$short:latest$s-base" -t "$short:v${RELEASE_VERSION}$s-base" "$base"
+    mirror_to_hf "$hub" "latest$s" "v${RELEASE_VERSION}$s"
+    mirror_to_hf "$hub" "latest$s-base" "v${RELEASE_VERSION}$s-base"
   done
 }
 
@@ -187,6 +196,7 @@ if target_enabled xpu; then
     docker manifest push "${repo}:v${RELEASE_VERSION}"
   done
   alias_vllm -xpu vllm/vllm-openai-xpu:latest "vllm/vllm-openai-xpu:v${RELEASE_VERSION}"
+  mirror_to_hf vllm/vllm-openai-xpu latest "v${RELEASE_VERSION}"
 fi
 
 # ---- CPU ----
@@ -225,6 +235,7 @@ if target_enabled cpu; then
     docker manifest push vllm/vllm-openai-cpu:latest
     docker manifest push "vllm/vllm-openai-cpu:v${RELEASE_VERSION}"
     alias_vllm -cpu vllm/vllm-openai-cpu:latest "vllm/vllm-openai-cpu:v${RELEASE_VERSION}"
+    mirror_to_hf vllm/vllm-openai-cpu latest "v${RELEASE_VERSION}"
   elif [ "$CPU_X86_AVAILABLE" = "false" ] && [ "$CPU_ARM_AVAILABLE" = "false" ]; then
     echo "WARNING: Neither CPU image found in ECR, skipping CPU publish (ensure block-cpu-release-image-build and block-arm64-cpu-release-image-build were unblocked and the builds finished pushing)"
   else
