@@ -1746,27 +1746,9 @@ class MooncakeStoreWorker:
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
         )
-        shared_engine: Any | None = None
-        if self._reuse_pd_transfer_engine:
-            shared = _reused_transfer_engine()
-            shared_engine = shared.engine.get_engine()
-            local_hostname = f"{shared.hostname}:{shared.rpc_port}"
-            store_config = replace(
-                store_config, metadata_server="", protocol=shared.protocol
-            )
-            logger.info(
-                "Mooncake store reusing MooncakeConnector TransferEngine at %s (%s)",
-                local_hostname,
-                shared.protocol,
-            )
-        else:
-            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
-
         self.store = MooncakeDistributedStore()
         self.store_service = MooncakeStoreService(self.store)
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
+        self._setup_store(store_config)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -1918,6 +1900,24 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _setup_store(self, config: MooncakeStoreConfig) -> None:
+        """Initialize this worker's Store transport."""
+        shared_engine: Any | None = None
+        if self._reuse_pd_transfer_engine:
+            shared = _reused_transfer_engine()
+            shared_engine = shared.engine.get_engine()
+            local_hostname = f"{shared.hostname}:{shared.rpc_port}"
+            config = replace(config, metadata_server="", protocol=shared.protocol)
+            logger.info(
+                "Mooncake store reusing MooncakeConnector TransferEngine at %s (%s)",
+                local_hostname,
+                shared.protocol,
+            )
+        else:
+            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+
+        setup_mooncake_store(self.store, config, local_hostname, engine=shared_engine)
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]

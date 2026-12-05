@@ -12,12 +12,13 @@ import threading
 import types
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import OPTConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
@@ -28,7 +29,10 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import create_model_runner_output
+from tests.v1.kv_connector.unit.utils import (
+    create_model_runner_output,
+    create_vllm_config,
+)
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -6295,6 +6299,113 @@ def _make_config(**overrides):
     )
     base.update(overrides)
     return worker.MooncakeStoreConfig(**base)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("via_env", [False, True])
+def test_config_load_preserves_subclass(tmp_path, monkeypatch, via_env):
+    @dataclass
+    class CustomConfig(mooncake_store.MooncakeStoreConfig):
+        extension: str = "plugin"
+
+    path = _write_mooncake_config(tmp_path, _p2p_store_config())
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", path)
+    config = (
+        CustomConfig.load_from_config() if via_env else CustomConfig.from_file(path)
+    )
+    assert isinstance(config, CustomConfig)
+    assert config.extension == "plugin"
+    assert config.global_segment_size == 4 * 1024**3
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "mode,segment,expected_size",
+    [
+        ("embedded", None, 4 * 1024**3),
+        ("embedded", "512MB", 512 * 1024**2),
+        ("standalone-store", "0", 0),
+    ],
+)
+def test_config_environment_overrides(
+    tmp_path, monkeypatch, mode, segment, expected_size
+):
+    monkeypatch.delenv("MOONCAKE_MASTER", raising=False)
+    monkeypatch.delenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", raising=False)
+    path = _write_mooncake_config(tmp_path, _p2p_store_config(mode=mode))
+    if segment is not None:
+        monkeypatch.setenv("MOONCAKE_MASTER", "store.example:50051")
+        monkeypatch.setenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", segment)
+    config = mooncake_store.MooncakeStoreConfig.from_file(path)
+    assert config.master_server_address == (
+        "store.example:50051" if segment is not None else "10.0.0.7:50051"
+    )
+    assert config.global_segment_size == expected_size
+    assert config.local_buffer_size == 64 * 1024**2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "segment,error", [("0", "embedded mode requires"), ("invalid", "Invalid format")]
+)
+def test_config_environment_override_validation(tmp_path, monkeypatch, segment, error):
+    path = _write_mooncake_config(tmp_path, _p2p_store_config())
+    monkeypatch.setenv("MOONCAKE_GLOBAL_SEGMENT_SIZE", segment)
+    with pytest.raises(ValueError, match=error):
+        mooncake_store.MooncakeStoreConfig.from_file(path)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_engine", [False, True])
+def test_worker_setup_hook_preserves_transport(tmp_path, monkeypatch, reuse_engine):
+    class CustomWorker(worker.MooncakeStoreWorker):
+        def _setup_store(self, config):
+            super()._setup_store(replace(config, local_buffer_size=128 * 1024**2))
+
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.delenv("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", raising=False)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(tmp_path, _p2p_store_config(protocol="tcp")),
+    )
+    engine = MagicMock()
+    inner_engine = engine.get_engine.return_value
+    if reuse_engine:
+        transfer_engine_registry.register_shared_transfer_engine(
+            engine=engine, hostname="10.9.8.7", rpc_port=16000, protocol="rdma"
+        )
+    OPTConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        ffn_dim=128,
+        word_embed_proj_dim=64,
+    ).save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path),
+        kv_connector="MooncakeStoreConnector",
+        kv_connector_extra_config={
+            "cache_prefix": "",
+            "reuse_pd_transfer_engine": reuse_engine,
+        },
+    )
+    store_worker = CustomWorker(config, _make_kv_cache_config(num_kv_heads=4))
+    assert store_worker.store is store
+    assert store.setup.call_args.args == (
+        "10.9.8.7:16000" if reuse_engine else "10.0.0.7",
+        "" if reuse_engine else "P2PHANDSHAKE",
+        4 * 1024**3,
+        128 * 1024**2,
+        "rdma" if reuse_engine else "tcp",
+        "" if reuse_engine else "mlx5_0",
+        "10.0.0.7:50051",
+    )
+    assert store.setup.call_args.kwargs == (
+        {"engine": inner_engine} if reuse_engine else {}
+    )
 
 
 def test_config_defaults_to_embedded():
