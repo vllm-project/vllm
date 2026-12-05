@@ -1742,6 +1742,7 @@ class VllmConfig:
                 "Layered prefill does not yet support attention-free models."
             )
         from vllm.distributed.utils import get_pp_indices
+        from vllm.model_executor.layered_prefill import get_layer_group_range
 
         depth = _layer_injection_depth(model)
         for rank in range(parallel.pipeline_parallel_size):
@@ -1754,19 +1755,19 @@ class VllmConfig:
                 raise ValueError(
                     "num_layer_groups must not exceed the layer count on any PP rank."
                 )
-            group_width = -(-(end - start) // scheduler.num_layer_groups)
-            if depth and group_width < depth:
-                # Same dependency PP encodes as `start_layer >= len(indexes)`: an
-                # injection cannot cross a boundary, and the payload is only
-                # produced on the rank that runs the encoder.
-                raise ValueError(
-                    f"num_layer_groups={scheduler.num_layer_groups} gives a "
-                    f"{group_width}-layer first group, but the model has a layer "
-                    f"that must run inside the first group and sits at index "
-                    f"{depth - 1} (deepstack injection or per-layer embedding). "
-                    f"Use at most {(end - start) // depth} layer groups, or run "
-                    "without layered prefill."
+            if rank == 0 and depth:
+                _, group_end = get_layer_group_range(
+                    start, end, 0, scheduler.num_layer_groups
                 )
+                group_width = group_end - start
+                if group_width < depth:
+                    raise ValueError(
+                        f"num_layer_groups={scheduler.num_layer_groups} gives a "
+                        f"{group_width}-layer first group, but decoder layer "
+                        f"{depth - 1} must run inside the first group "
+                        "(deepstack injection or per-layer embedding). "
+                        "Use fewer layer groups or disable layered prefill."
+                    )
         # Layer selection is Python control flow. Capture each group directly
         # instead of tracing a single full-depth torch.compile graph.
         self.compilation_config.mode = CompilationMode.NONE

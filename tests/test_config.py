@@ -223,6 +223,31 @@ def test_layered_prefill_rejects_group_narrower_than_special_layer(
     assert config.max_concurrent_batches >= 1
 
 
+@pytest.mark.cpu_test
+def test_layered_prefill_accepts_narrower_groups_on_later_pp_ranks(
+    monkeypatch, tmp_path
+):
+    from transformers import LlamaConfig
+
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "7,3")
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=10,
+        deepstack_num_inject_layers=3,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), max_model_len=256),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, distributed_executor_backend="mp"
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
+        ),
+    )
+    assert config.compilation_config.mode == CompilationMode.NONE
+
+
 def test_layered_prefill_accepts_hybrid_model(tmp_path):
     """Hybrid (linear-attention) models are admitted, not refused."""
     from transformers import Lfm2Config
@@ -320,7 +345,9 @@ def test_layered_prefill_refuses_unsupported_features(feature, overrides):
         VllmConfig(
             model_config=model,
             device_config=DeviceConfig(device="cpu"),
-            parallel_config=ParallelConfig(pipeline_parallel_size=2, **parallel_kwargs),
+            parallel_config=ParallelConfig(
+                distributed_executor_backend="mp", **parallel_kwargs
+            ),
             scheduler_config=SchedulerConfig(
                 max_model_len=256, is_encoder_decoder=False, num_layer_groups=2
             ),
