@@ -203,7 +203,7 @@ def _group_range_objects(
     for name in group.layer_names:
         range_index = (
             last_range
-            if last_range == 0 or name in draft_layers
+            if last_range == 0 or (last_range >= 0 and name in draft_layers)
             else _layer_range_index(layer_ranges, _decoder_layer_index(name))
         )
         spec_layers = range_layers.setdefault(range_index, {})
@@ -2109,10 +2109,16 @@ class MooncakeStoreWorker:
                 "VLLM_PP_LAYER_PARTITION or store_pp_size"
             )
         start, end = stages[self.pp_rank]
+        if start == end:
+            # A 0-layer stage (e.g. a final stage dedicated to lm_head +
+            # MTP/EAGLE draft layers via VLLM_PP_LAYER_PARTITION) still needs
+            # its own range key when it holds draft layers; groups with no
+            # layers on this stage emit no objects in _group_range_objects.
+            return ((start, end),)
         return tuple(
-            layer_range
-            for layer_range in itertools.pairwise(boundaries)
-            if start <= layer_range[0] < end
+            (range_start, range_end)
+            for range_start, range_end in itertools.pairwise(boundaries)
+            if start <= range_start < range_end <= end
         )
 
     def _build_token_databases(

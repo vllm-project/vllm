@@ -3629,14 +3629,17 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
         )
         stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
-        stage_groups = [
-            make_kv_cache_group(
-                [f"model.layers.{i}.self_attn.attn" for i in stage], _PP_ATTENTION
-            )
-        ]
+        layer_names = [f"model.layers.{i}.self_attn.attn" for i in stage]
         if rank == pp_size - 1:
-            for name in draft_layers:
-                stage_groups[0].kv_cache_specs[name] = _PP_ATTENTION
+            layer_names.extend(draft_layers)
+        if layer_names:
+            stage_groups = [make_kv_cache_group(layer_names, _PP_ATTENTION)]
+        else:
+            # Mirror _project_kv_cache_groups_to_worker for a 0-layer PP stage.
+            base = make_kv_cache_group(["placeholder"], _PP_ATTENTION)
+            stage_groups = [
+                replace(base, kv_cache_specs={}, unprojected_specs=(_PP_ATTENTION,))
+            ]
         w = worker.MooncakeStoreWorker(
             _make_vllm_config(
                 rank=rank,
@@ -3751,6 +3754,85 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
         first_range = len(_layout_keys(stages[0]))
         assert without_draft[:first_range] == with_draft[:first_range]
         assert set(without_draft[first_range:]).isdisjoint(with_draft[first_range:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("store_config", "layout_cls"),
+    [
+        ({}, LayerRangeStoreLayout),
+        ({"store_pp_size": 2}, LayerRangeStoreLayout),
+        ({"store_tp_size": 2}, HeadMajorStoreLayout),
+        ({"store_pp_size": 2, "store_tp_size": 2}, HeadMajorStoreLayout),
+    ],
+)
+def test_zero_layer_last_pp_stage_with_draft_layers(
+    pp_stage_layouts, monkeypatch, store_config, layout_cls
+):
+    """A 0-layer final PP stage (e.g. VLLM_PP_LAYER_PARTITION='4,4,0') holding
+    draft layers resolves to a single (8, 8) range instead of an empty tuple."""
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,0")
+    draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
+
+    stages = [
+        pp_stage_layouts(3, rank, store_config, num_layers=8, draft_layers=draft)[0]
+        for rank in range(3)
+    ]
+
+    assert all(type(stage) is layout_cls for stage in stages)
+    for stage, expected_range in zip(stages, ("0-4", "4-8", "8-8"), strict=True):
+        keys = _layout_keys(stage)
+        assert keys
+        assert all(f"@layers:{expected_range}@" in key for key in keys)
+    last_stage = stages[2]
+    assert last_stage.range_objects is not None
+    assert [m.layer_range for m in last_stage.range_objects.metadata] == [(8, 8)]
+    assert {last_stage.range_objects.layers[name][0] for name in draft} == {0}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("partition", "extra_config"),
+    [("0,4,4", {}), ("4,0,4", {}), ("4,4,0", {"store_pp_size": 2})],
+)
+def test_zero_layer_pp_stage_skips_empty_ranges_and_objects(
+    pp_stage_layouts, monkeypatch, partition, extra_config
+):
+    """Zero-layer PP stages emit no objects when empty and do not leak empty
+    adjacent ranges such as (0, 0) or (4, 4) into neighboring stages."""
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    # Every non-empty stage spans a single range here, so _group_range_objects
+    # must stay on the single-range path without parsing decoder layer indices.
+    monkeypatch.setattr(
+        worker,
+        "_decoder_layer_index",
+        lambda name: pytest.fail(f"unexpected multi-range lookup for {name}"),
+    )
+
+    all_keys: list[str] = []
+    for rank in range(3):
+        (layout,) = pp_stage_layouts(3, rank, extra_config, num_layers=8)
+        start, end = worker.get_pp_indices(8, rank, 3)
+        if start == end:
+            assert layout.local_shard_ids == ()
+            assert layout.lookup_key_prefixes([(0, 0, 0)]) == ()
+        else:
+            all_keys.extend(_layout_keys(layout))
+
+    assert len(all_keys) == 2
+    assert "@layers:0-4@" in all_keys[0]
+    assert "@layers:4-8@" in all_keys[1]
+
+
+@pytest.mark.cpu_test
+def test_group_range_objects_rejects_empty_layer_ranges_with_draft_layer():
+    """Empty layer_ranges with a draft layer raises ValueError, not IndexError."""
+    draft = "draft_model.model.layers.0.self_attn.attn"
+    group = make_kv_cache_group([draft], _PP_ATTENTION)
+    with pytest.raises(ValueError, match="not in the Store layer ranges"):
+        worker._group_range_objects(
+            KeyMetadata("test-model", 0, 0, 0, (8, 8)), group, (), frozenset([draft])
+        )
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
