@@ -455,6 +455,15 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        # peek-lpm: reorder the whole waiting queue each step by cached-prefix
+        # depth, from a radix tree of the waiting queue (PEEK). Needs a prefix
+        # cache to consult and the optional peek-kv package; without either it
+        # stays in arrival (fcfs) order. Only a FCFS-style deque is reorderable.
+        self.peek_lpm = (
+            self.policy == SchedulingPolicy.PEEK_LPM
+            and self.cache_config.enable_prefix_caching
+        )
+        self._peek_lpm_disabled = False
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -1087,7 +1096,9 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
+            if self.peek_lpm and not defer_prefills:
+                self._reorder_waiting_peek_lpm()
+            elif self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
@@ -3081,6 +3092,106 @@ class Scheduler(SchedulerInterface):
         self.waiting.remove_requests(head)
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
+
+    # In-batch prefix caching thresholds (PEEK / sglang lpm): a request with at
+    # most this many cached tokens is "cold"; cold requests that share at least
+    # this long a prefix defer behind the first of them.
+    _PEEK_IN_BATCH_THRESHOLD = 32
+
+    def _peek_cached_tokens(self, request: Request) -> int:
+        """Cached-prefix depth for ranking, across tiers.
+
+        The GPU prefix (``get_num_cached_tokens``) plus, when a KV connector is
+        attached, its external hit beyond the GPU prefix (CPU offload / remote
+        store) -- the multi-tier analogue of a HiCache host hit. Both are
+        side-effect-free probes (no references, no blocks, no load); a connector
+        that cannot answer yet (``None``) contributes 0.
+        """
+        gpu_hit = self.kv_cache_manager.get_num_cached_tokens(request)
+        connector = getattr(self, "connector", None)
+        if connector is None:
+            return gpu_hit
+        try:
+            external, _ = connector.get_num_new_matched_tokens(request, gpu_hit)
+        except Exception:
+            return gpu_hit
+        return gpu_hit + (external or 0)
+
+    def _reorder_waiting_peek_lpm(self) -> None:
+        """Reorder the whole waiting queue by longest-prefix-match (PEEK).
+
+        Deepest cached prefix first, arrival order breaking ties. Cold requests
+        (little cached) that share a >=32-token prefix with an earlier waiting
+        request defer to the tail, so the first of them caches the shared prefix
+        and the rest then hit it (in-batch prefix caching). Only plain,
+        not-yet-computed WAITING requests move; others keep their exact position.
+        Falls back to arrival order if the optional ``peek-kv`` package is
+        absent.
+        """
+        waiting = self.waiting
+        if self._peek_lpm_disabled or len(waiting) < 2:
+            return
+        try:
+            from peek_kv._core import PendingTree, lpm_sort_order
+        except ImportError:
+            self._peek_lpm_disabled = True
+            logger.warning(
+                "peek-lpm needs the 'peek-kv' package (pip install "
+                "vllm[peek]); the waiting queue stays in arrival order."
+            )
+            return
+
+        head = list(waiting)
+        slots = [
+            i
+            for i, request in enumerate(head)
+            if request.status == RequestStatus.WAITING
+            and not request.num_computed_tokens
+        ]
+        if len(slots) < 2:
+            return
+        reqs = [head[i] for i in slots]
+
+        # Cached-prefix depth per request, across every tier (GPU plus any KV
+        # connector / CPU-offload tier).
+        hits = [self._peek_cached_tokens(request) for request in reqs]
+
+        # In-batch dedup: a temporary radix tree of the cold requests' heads, in
+        # arrival order. A cold request whose head already matches a kept one
+        # defers; otherwise it is kept and inserted. One pass, each shared head
+        # compared once.
+        threshold = self._PEEK_IN_BATCH_THRESHOLD
+        dedup_tree = PendingTree()
+        deprioritized = [False] * len(reqs)
+        for j, request in enumerate(reqs):
+            if hits[j] > threshold:
+                continue
+            head_tokens = list(request.prompt_token_ids[:threshold])
+            if len(head_tokens) < threshold:
+                continue
+            try:
+                if dedup_tree.match_prefix(head_tokens) >= threshold:
+                    deprioritized[j] = True
+                else:
+                    dedup_tree.insert(j, head_tokens)
+            except (ValueError, OverflowError, TypeError):
+                # A token id outside peek-kv's range: rank it by hit only.
+                continue
+
+        # Non-deprioritized first by descending hit, deprioritized at the tail;
+        # ties keep arrival order (stable). Byte-identical to sglang's lpm sort.
+        order = lpm_sort_order(
+            [(hits[j], deprioritized[j]) for j in range(len(reqs))]
+        )
+        if order == list(range(len(reqs))):
+            return
+        new_reqs = [reqs[k] for k in order]
+        reordered = list(head)
+        for slot, request in zip(slots, new_reqs):
+            reordered[slot] = request
+        waiting.remove_requests(head)
+        for request in reversed(reordered):
+            waiting.prepend_request(request)
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
