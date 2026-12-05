@@ -922,6 +922,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
     # by default when the hardware supports it — set to 0 to opt out
     # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.
+    # Also gates DiffusionGemma's fused FlashInfer softcap + sampling
+    # (softcap_sampling_from_logits); 0 keeps its Triton kernels.
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ

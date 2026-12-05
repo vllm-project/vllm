@@ -39,6 +39,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.config import DiffusionGemmaDiffusionOptions
 from vllm.model_executor.models.diffusion_gemma_sampler import (
+    flashinfer_softcap_sample_row_stats,
+    flashinfer_softcap_sampling_fits,
+    flashinfer_softcap_sampling_supported,
+    register_flashinfer_softcap_sampling_warmup,
     sample_row_stats,
     sample_row_stats_reference,
     sample_step,
@@ -276,6 +280,16 @@ class DiffusionGemmaForConditionalGeneration(
             eps=getattr(text_config, "rms_norm_eps", 1e-6),
         )
 
+        # Whether the sampler runs FlashInfer's fused softcap + row stats in
+        # place of softcap_logits + sample_row_stats (on the tiles that allow
+        # it; see DiffusionSampler._use_fused_row_stats). Decided once here,
+        # for both the warmup below and the sampler.
+        self.use_fused_row_stats = flashinfer_softcap_sampling_supported(
+            text_config.vocab_size,
+            self.final_logit_softcapping,
+            vllm_config.model_config.dtype,
+        )
+
         # Only CUDA and ROCm launch these kernels; elsewhere the sampler runs
         # the PyTorch references.
         if current_platform.is_cuda_alike():
@@ -283,6 +297,8 @@ class DiffusionGemmaForConditionalGeneration(
                 softcap_logits.register_warmup()
             sample_row_stats.register_warmup()
             sample_step.register_warmup()
+            if self.use_fused_row_stats:
+                register_flashinfer_softcap_sampling_warmup()
 
     # ------------------------------------------------------------------ #
     # Multimodal: reuse Gemma4's image parsing, processing & embedding
@@ -344,7 +360,13 @@ class DiffusionGemmaForConditionalGeneration(
             **kwargs,
         )
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    def compute_logits(
+        self, hidden_states: torch.Tensor, apply_softcap: bool = True
+    ) -> torch.Tensor | None:
+        """The logits of `hidden_states`, final-logit softcapped unless
+        `apply_softcap` is False (the full-vocabulary `lm_head` output in the
+        model dtype, for the fused FlashInfer sampler, which softcaps them
+        itself)."""
         states = getattr(self, "diffusion_states", None)
         allowed = states.step_allowed if states is not None else None
         if allowed is not None:
@@ -355,7 +377,11 @@ class DiffusionGemmaForConditionalGeneration(
             ).float()
         else:
             logits = self.logits_processor(self.lm_head, hidden_states)
-        if logits is not None and self.final_logit_softcapping is not None:
+        if (
+            apply_softcap
+            and logits is not None
+            and self.final_logit_softcapping is not None
+        ):
             cap = self.final_logit_softcapping
             if logits.is_cuda:
                 logits = softcap_logits(logits, cap)
@@ -798,6 +824,8 @@ class DiffusionGemmaModelState(ModelState):
             vocab_size=self.model_config.get_vocab_size(),
             diffusion_states=self.diffusion_states,
             compute_logits=self.model.compute_logits,
+            use_fused_row_stats=self.model.use_fused_row_stats,
+            final_logit_softcapping=self.model.final_logit_softcapping,
             t_min=gen["t_min"],
             t_max=gen["t_max"],
             entropy_bound=entropy_bound,
@@ -1010,7 +1038,9 @@ class DiffusionSampler:
         vocab_size: int,
         diffusion_states: DiffusionGemmaRequestStates,
         *,
-        compute_logits: Callable[[torch.Tensor], torch.Tensor],
+        compute_logits: Callable[..., torch.Tensor],
+        use_fused_row_stats: bool = False,
+        final_logit_softcapping: float | None = None,
         confidence_threshold: float,
         t_min: float,
         t_max: float,
@@ -1023,6 +1053,7 @@ class DiffusionSampler:
         tp_group_name: str = "",
     ):
         self.compute_logits = compute_logits
+        self.final_logit_softcapping = final_logit_softcapping
         self.sampling_states = sampler.sampling_states
         self.logprob_token_ids_state = sampler.logprob_token_ids_state
         self.req_states = sampler.req_states
@@ -1047,6 +1078,18 @@ class DiffusionSampler:
         self.vocab_size = vocab_size
         self.diffusion_states = diffusion_states
         self.entropy_bound = entropy_bound
+        # FlashInfer's fused softcap + row stats replaces softcap_logits +
+        # sample_row_stats on the tiles that allow it (see
+        # _use_fused_row_stats). The model decides whether it can run
+        # (flashinfer_softcap_sampling_supported).
+        assert not use_fused_row_stats or final_logit_softcapping is not None
+        self.fused_row_stats_enabled = use_fused_row_stats
+        logger.info_once(
+            "DiffusionGemma sampler row stats: %s.",
+            "FlashInfer softcap_sampling_from_logits"
+            if self.fused_row_stats_enabled
+            else "Triton softcap_logits + sample_row_stats",
+        )
 
         max_num_reqs = diffusion_states.max_num_reqs
         device = diffusion_states.device
@@ -1305,6 +1348,33 @@ class DiffusionSampler:
             ),
             max_per_req_token_ids=max_token_ids,
             logits_mode=self.logits_mode,
+        )
+
+    def _use_fused_row_stats(
+        self,
+        rows: int,
+        allowed: torch.Tensor | None,
+        per_row: Sequence[torch.Tensor | None] | None,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        lp_np: np.ndarray,
+        wide_np: np.ndarray,
+    ) -> bool:
+        """Whether a tile runs FlashInfer's fused softcap + row stats.
+
+        The kernel reads the raw logits and keeps no softcapped copy, so it
+        takes only the tiles that never read the logits again: the full
+        vocabulary, no top_k/top_p or per-row allowed sets, and no logprobs.
+        """
+        return (
+            self.fused_row_stats_enabled
+            and allowed is None
+            and per_row is None
+            and top_k is None
+            and top_p is None
+            and not len(lp_np)
+            and not len(wide_np)
+            and flashinfer_softcap_sampling_fits(rows)
         )
 
     def _stash_tile_logprobs(
@@ -1602,9 +1672,6 @@ class DiffusionSampler:
                     tile_hidden = hidden_states[src.reshape(-1)].masked_fill_(
                         phantom, 0
                     )
-                tile_logits = self.compute_logits(tile_hidden)
-                if allowed is not None:
-                    assert tile_logits.shape[-1] == allowed.numel()
 
                 # Per-request top_k/top_p, mirroring the AR sampler. Masked
                 # tokens become -inf and survive the temperature scaling, so
@@ -1615,17 +1682,8 @@ class DiffusionSampler:
                     tile_slots.repeat_interleave(W, output_size=n * W),
                     decode_slots_np[sel_np],
                 )
-                if top_k is not None or top_p is not None:
-                    tile_logits = apply_top_k_top_p(tile_logits.float(), top_k, top_p)
-                    if phantom is not None:
-                        tile_logits.masked_fill_(phantom, 0)
-                if per_row is not None:
-                    tile_logits = _mask_rows_to_allowed(
-                        tile_logits,
-                        np.arange(n) * W,
-                        tile_valid_np,
-                        [per_row[i] for i in sel_np],
-                    )
+                lp_np = np.flatnonzero(lp_decode_np[sel_np])
+                wide_np = np.flatnonzero(wide_decode_np[sel_np])
                 compute_sc = (
                     not states.single_step_slots
                     or not states.single_step_slots.issuperset(
@@ -1641,15 +1699,49 @@ class DiffusionSampler:
                     self.t_max,
                 )
                 probs_dtype = self.embed_weight.dtype if compute_sc else None
-                if tile_logits.is_cuda:
+                if self._use_fused_row_stats(
+                    n * W, allowed, per_row, top_k, top_p, lp_np, wide_np
+                ):
+                    # The kernel softcaps the raw logits itself.
+                    assert self.final_logit_softcapping is not None
+                    tile_logits = self.compute_logits(tile_hidden, apply_softcap=False)
                     seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
-                    stats = sample_row_stats(tile_logits, temp, W, seed, probs_dtype)
+                    stats = flashinfer_softcap_sample_row_stats(
+                        tile_logits,
+                        temp,
+                        seed,
+                        self.final_logit_softcapping,
+                        probs_dtype,
+                    )
                     step_fn = sample_step
                 else:
-                    stats = sample_row_stats_reference(
-                        tile_logits, temp, W, probs_dtype
-                    )
-                    step_fn = sample_step_reference
+                    tile_logits = self.compute_logits(tile_hidden)
+                    if allowed is not None:
+                        assert tile_logits.shape[-1] == allowed.numel()
+                    if top_k is not None or top_p is not None:
+                        tile_logits = apply_top_k_top_p(
+                            tile_logits.float(), top_k, top_p
+                        )
+                        if phantom is not None:
+                            tile_logits.masked_fill_(phantom, 0)
+                    if per_row is not None:
+                        tile_logits = _mask_rows_to_allowed(
+                            tile_logits,
+                            np.arange(n) * W,
+                            tile_valid_np,
+                            [per_row[i] for i in sel_np],
+                        )
+                    if tile_logits.is_cuda:
+                        seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+                        stats = sample_row_stats(
+                            tile_logits, temp, W, seed, probs_dtype
+                        )
+                        step_fn = sample_step
+                    else:
+                        stats = sample_row_stats_reference(
+                            tile_logits, temp, W, probs_dtype
+                        )
+                        step_fn = sample_step_reference
                 argmax_rows, sample_rows, entropy_rows, probs_rows = stats
                 if allowed is not None:
                     # K-space picks back to token ids. The softmax stays K wide
@@ -1657,8 +1749,6 @@ class DiffusionSampler:
                     argmax_rows = allowed[argmax_rows]
                     sample_rows = allowed[sample_rows]
                 probs = probs_rows.view(n, W, -1) if probs_rows is not None else None
-                lp_np = np.flatnonzero(lp_decode_np[sel_np])
-                wide_np = np.flatnonzero(wide_decode_np[sel_np])
                 if len(lp_np):
                     # Read-only slots report logprobs at temperature 1.
                     lp_temp = torch.where(states.read_only[tile_slots], 1.0, temp)
