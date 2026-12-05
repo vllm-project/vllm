@@ -18,6 +18,7 @@ meta:
     810e: bf16
   hardware:
     b300: verified
+    b200: verified
     gb200: verified
     h200: verified
     h100: supported

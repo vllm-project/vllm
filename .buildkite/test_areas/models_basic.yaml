@@ -99,6 +99,7 @@ steps:
   - tests/models/test_muse_spark_rocm_drafter.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
+  - tests/models/hy_v4_flash/
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -126,6 +127,8 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
+      tests/models/hy_v4_flash/test_sm120_sink.py
+      tests/models/hy_v4_flash/test_sm120_sink_gpu.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -197,6 +200,7 @@ steps:
       - tests/kernels/models/amd/test_muse_spark_fused_markov.py
       - tests/models/test_muse_spark_rocm_drafter.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
       commands:
       - >-
@@ -228,6 +232,7 @@ steps:
         tests/kernels/models/amd/test_muse_spark_fused_markov.py
         tests/models/test_muse_spark_rocm_drafter.py
         tests/models/test_muse_spark_rocm_ulysses_sp.py
+        tests/models/test_muse_spark_rocm_fp8_dense.py
         tests/models/test_muse_spark_rocm_draft_fp8.py
         tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
