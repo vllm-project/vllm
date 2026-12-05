@@ -46,6 +46,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe import fc1_epi
 from vllm.models.nemotron_shortcut.nvidia.moe.config import activation_clamp
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_cutlass_fused_moe, has_flashinfer_cutedsl
@@ -431,6 +432,10 @@ class NemotronShortcutCuteDslNvFp4Experts(FlashInferCuteDSLExperts):
         super().__init__(moe_config, quant_config, per_token_activation)
         self.clamp = activation_clamp(moe_config)
         self.clamp_limit = _clamp_limit(moe_config)
+        assert self.clamp is not None
+        # Exact rewrites of FlashInfer's pre-FC2 GEMM1 epilogue, installed
+        # before any GEMM1 is compiled (fc1_epi.py).
+        fc1_epi.install(self.clamp)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
