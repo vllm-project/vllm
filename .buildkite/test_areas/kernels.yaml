@@ -1026,6 +1026,49 @@ steps:
       - amd-smi
       - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k test_nvfp4_dense_emulation
 
+# Initial Blackwell Ultra (SM103) bring-up on standalone b300-8 queue (dgxB300-01).
+# Nightly-only (optional + soft_fail) while proving green on the single-agent queue.
+- label: ":nvidia: (B300) [Nightly] Blackwell Ultra FP4 + Attention Smoke"
+  key: kernels-b300-fp4-attention-smoke
+  automatic_shard: false
+  timeout_in_minutes: 45
+  working_dir: "/vllm-workspace/"
+  device: b300
+  optional: true
+  soft_fail: true
+  source_file_dependencies:
+  - csrc/quantization/fp4/
+  - csrc/nvfp4_kv_cache_kernels.cu
+  - csrc/attention/mla/
+  - vllm/model_executor/kernels/linear/nvfp4/
+  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - vllm/v1/attention/backends/flashinfer.py
+  - vllm/v1/attention/backends/mla/cutlass_mla.py
+  - vllm/v1/attention/backends/mla/flashinfer_mla.py
+  - vllm/v1/attention/selector.py
+  - vllm/platforms/cuda.py
+  - tests/kernels/attention/test_attention_selector.py
+  - tests/kernels/attention/test_cache.py
+  - tests/kernels/attention/test_flashinfer_trtllm_attention.py
+  - tests/kernels/attention/test_flashinfer_mla_decode.py
+  - tests/kernels/attention/test_cutlass_mla_decode.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - tests/kernels/quantization/test_nvfp4_quant.py
+  - tests/kernels/quantization/test_nvfp4_scaled_mm.py
+  - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+  - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  commands:
+    - nvidia-smi
+    - pytest -v -s tests/kernels/attention/test_attention_selector.py
+    - pytest -v -s tests/kernels/attention/test_cache.py -k nvfp4
+    - pytest -v -s tests/kernels/attention/test_flashinfer_trtllm_attention.py
+    - pytest -v -s tests/kernels/attention/test_flashinfer_mla_decode.py
+    - pytest -v -s tests/kernels/attention/test_cutlass_mla_decode.py
+    - pytest -v -s tests/kernels/quantization/test_nvfp4_quant.py
+    - pytest -v -s tests/kernels/quantization/test_nvfp4_scaled_mm.py
+    - pytest -v -s tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+    - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
   automatic_shard: true
