@@ -3,7 +3,6 @@
 """GLiNER2.5 Decide's trained scalar head over selected DeBERTa-v2 tokens."""
 
 import regex as re
-import torch
 from torch import nn
 
 from vllm.config import VllmConfig
@@ -21,24 +20,18 @@ class Gliner2ForSchemaExtraction(DebertaEncoderMixin, VllmModelForPooling):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         width = self.text_config.hidden_size
-        with torch.device("meta"):
-            self.classifier = nn.Sequential(
-                nn.Linear(width, 2 * width), nn.ReLU(), nn.Linear(2 * width, 1)
-            )
-        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
+        dtype = self.model_config.head_dtype
+        self.classifier = nn.Sequential(
+            nn.Linear(width, 2 * width, dtype=dtype),
+            nn.ReLU(),
+            nn.Linear(2 * width, 1, dtype=dtype),
+        )
         pooler_config = self.model_config.pooler_config
         assert pooler_config is not None
         self.pooler = pooler_for_token_classify(
             pooler_config, classifier=self.classifier.__call__
         )
-        self.ignore_unexpected_prefixes.extend(
-            ("count_embed.", "count_pred.", "span_rep.")
-        )
-
-    def _patch_config(self) -> None:
-        # AutoModel builds the nested DeBERTa backbone, not the GLiNER2 head.
-        self.config = self.text_config
-        super()._patch_config()
+        self.ignore_unexpected_prefixes += ["count_embed.", "count_pred.", "span_rep."]
 
     def _create_hf_to_vllm_mapper(self) -> None:
         super()._create_hf_to_vllm_mapper()

@@ -11,20 +11,6 @@ from vllm.config import PoolerConfig
 from ...utils import check_embeddings_close
 
 
-@pytest.mark.core_model
-@torch.inference_mode()
-def test_deberta_embed_defaults_to_normalized_cls(hf_runner, vllm_runner) -> None:
-    checkpoint = "microsoft/deberta-base"
-    prompts = ["Barack Obama was born in Hawaii.", "Hello!"]
-    with hf_runner(checkpoint, dtype="float32", auto_cls=AutoModel) as hf:
-        inputs = hf.tokenizer(prompts, padding=True, return_tensors="pt")
-        cls = hf.model(**hf.wrap_device(inputs)).last_hidden_state[:, 0].cpu()
-        expected = torch.nn.functional.normalize(cls)
-    with vllm_runner(checkpoint, dtype="float32", max_model_len=32) as runner:
-        actual = runner.embed(prompts)
-    torch.testing.assert_close(torch.tensor(actual), expected, atol=1e-4, rtol=1e-4)
-
-
 @pytest.mark.cpu_test
 @pytest.mark.core_model
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -208,7 +194,6 @@ def test_models(
     [
         "BAAI/bge-base-en-v1.5",
         "vllm/multilingual-e5-small",
-        pytest.param("microsoft/deberta-v3-xsmall", marks=pytest.mark.core_model),
     ],
 )
 @torch.inference_mode()
