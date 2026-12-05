@@ -14,8 +14,18 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans imp
     SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
     get_skinny_fp8_block_gemm_plan,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.cute_dsl import (
+    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
+    FP8ScaledMMLinearLayerConfig,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8Static128BlockSym,
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fp8_groupwise_gemm
@@ -76,19 +86,17 @@ def test_skinny_fp8_block_gemm_matches_cutlass(
 
 @pytest.mark.skipif(
     not has_flashinfer_trtllm_fp8_groupwise_gemm(),
-    reason="the small-M dispatch op is used with FlashInfer's TRT-LLM GEMM",
+    reason="the fallback kernel runs FlashInfer's TRT-LLM GEMM",
 )
 @pytest.mark.parametrize("m", [1, 2, 3, 4, 16, 33])
 @torch.inference_mode()
-def test_small_m_dispatch_uses_skinny_plan(m: int):
-    """The dispatch op of FlashInferTrtllmFp8BlockScaledDynamicKernel takes
-    the skinny GEMM for planned token counts and keeps its other kernels
-    (bit-identical to CUTLASS) otherwise."""
-    import vllm.model_executor.kernels.linear.scaled_mm.flashinfer  # noqa: F401
-
+def test_skinny_dispatch_uses_plan(m: int):
+    """CuteDslSkinnyFp8BlockScaledDynamicKernel's op takes the skinny GEMM for
+    planned token counts and the TRT-LLM / CUTLASS kernel (bit-identical to
+    CUTLASS) otherwise."""
     n, k = 2048, 4096
     a, a_scale, w, w_scale = _operands(m, n, k, seed=m)
-    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(a, w, a_scale, w_scale)
+    out = torch.ops.vllm.cute_dsl_skinny_fp8_block_gemm(a, w, a_scale, w_scale)
     ref = ops.cutlass_scaled_mm(
         a, w.T, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=w_scale.T
     )
@@ -99,3 +107,18 @@ def test_small_m_dispatch_uses_skinny_plan(m: int):
         )
     else:
         assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("n,k", [(2048, 4096), (2048, 2048)])
+def test_skinny_kernel_only_for_planned_shapes(n: int, k: int):
+    """The skinny kernel is selectable only for weight shapes with a plan on
+    this device; other shapes keep the next kernel in priority order."""
+    config = FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(n, k),
+    )
+    can, _ = CuteDslSkinnyFp8BlockScaledDynamicKernel.base_type.can_implement(config)
+    assert can == (get_skinny_fp8_block_gemm_plan(n, k) is not None)

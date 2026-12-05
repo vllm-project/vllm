@@ -24,6 +24,9 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
     CutlassFP8ScaledMMLinearKernel,
     MarlinFP8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.cute_dsl import (
+    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
@@ -341,6 +344,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
             getattr(self, "fp8_linear", None),
             (
                 CutlassFp8BlockScaledMMKernel,
+                CuteDslSkinnyFp8BlockScaledDynamicKernel,
                 FlashInferTrtllmFp8BlockScaledDynamicKernel,
             ),
         )

@@ -13,6 +13,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.kernels.linear.scaled_mm import (
     CutlassFP8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.cute_dsl import (
+    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
 )
@@ -93,6 +96,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
                 kernel,
                 (
                     CutlassFp8BlockScaledMMKernel,
+                    CuteDslSkinnyFp8BlockScaledDynamicKernel,
                     FlashInferTrtllmFp8BlockScaledDynamicKernel,
                 ),
             )

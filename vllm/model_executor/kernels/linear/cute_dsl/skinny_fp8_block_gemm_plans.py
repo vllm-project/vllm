@@ -5,8 +5,9 @@
 Plans are keyed by device capability, local `(N, K)` weight shape and token
 count. A block-FP8 linear (1x128 activation groups, 128x128 weight blocks)
 whose shape is listed runs the skinny GEMM config planned for that token
-count. Other token counts keep the small-M dispatch of the CUTLASS block-FP8
-kernel (FlashInfer's TRT-LLM GEMM for small M, else CUTLASS).
+count (`CuteDslSkinnyFp8BlockScaledDynamicKernel`). Other token counts run
+`FlashInferTrtllmFp8BlockScaledDynamicKernel` (FlashInfer's TRT-LLM GEMM for
+small M, else CUTLASS).
 """
 
 import functools
