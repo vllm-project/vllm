@@ -92,7 +92,8 @@ def test_the_block_routes_every_launcher_through_run_compiled():
     `_run_compiled(`\n`self.name,` and a plain substring test would miss them.
     """
     import inspect
-    import re
+
+    import regex as re
 
     body = inspect.getsource(ls_moe.LargeStepMoE.__call__)
     flat = re.sub(r"\s+", " ", body).replace("_run_compiled( ", "_run_compiled(")

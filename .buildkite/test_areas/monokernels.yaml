@@ -40,7 +40,9 @@ steps:
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/bounds.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
+  - tests/models/deepseek_v41/amd/test_dsv41_largestep_launcher_cache.py
   commands:
+  - pytest -v -s tests/models/deepseek_v41/amd/test_dsv41_largestep_launcher_cache.py
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
