@@ -528,15 +528,10 @@ def stage_moe_weights_for_humming(
     w2_scale: torch.Tensor,
     w13_input_scale: torch.Tensor | None = None,
     w2_input_scale: torch.Tensor | None = None,
-) -> str:
-    """Install canonical weights and scales for Humming's layer-based converter.
-
-    Returns the scale parameter name used, `weight_scale` or
-    `weight_scale_inv`.
-    """
-    scale_name = (
-        "weight_scale_inv" if hasattr(layer, "w13_weight_scale_inv") else "weight_scale"
-    )
+    *,
+    scale_name: str = "weight_scale",
+) -> None:
+    """Install canonical weights and scales under the target schema's names."""
     replace_parameter(layer, "w13_weight", w13)
     replace_parameter(layer, "w2_weight", w2)
     replace_parameter(layer, f"w13_{scale_name}", w13_scale)
@@ -545,7 +540,6 @@ def stage_moe_weights_for_humming(
         replace_parameter(layer, "w13_input_scale", w13_input_scale)
     if w2_input_scale is not None:
         replace_parameter(layer, "w2_input_scale", w2_input_scale)
-    return scale_name
 
 
 def convert_to_humming_moe_kernel_format(

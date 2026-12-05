@@ -123,6 +123,7 @@ steps:
     source_file_dependencies:
       - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
       - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
+      - tests/quantization/test_online_numerics.py
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
