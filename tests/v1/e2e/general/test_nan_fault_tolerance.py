@@ -23,26 +23,34 @@ import pytest
 import torch
 
 from tests.conftest import VllmRunner
+from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.inputs import TokensPrompt
+from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.metrics.reader import Counter
 
 MODEL = "Qwen/Qwen3-0.6B"
 FORCED_TOKEN_ID = 42
 MAX_TOKENS = 8
 
 
-def _metric_value(runner: VllmRunner, name: str) -> float:
+def _corrupted_requests(runner: VllmRunner) -> int:
     return sum(
-        metric.value for metric in runner.llm.get_metrics() if metric.name == name
+        metric.value
+        for metric in runner.llm.get_metrics()
+        if isinstance(metric, Counter) and metric.name == "vllm:corrupted_requests"
     )
 
 
 def _model_runner(runner: VllmRunner):
-    engine_core = runner.llm.llm_engine.engine_core.engine_core
-    return engine_core.model_executor.driver_worker.worker.model_runner
+    client = runner.llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    return client.engine_core.model_executor.driver_worker.worker.model_runner
 
 
 def _assert_fault_tolerance_config(runner: VllmRunner) -> None:
@@ -115,7 +123,7 @@ def _run_abort_cache_recovery(
         * max(256, (2 if speculative else 1) * block_size + 16)
     )
 
-    corrupted_before = _metric_value(runner, "vllm:corrupted_requests")
+    corrupted_before = _corrupted_requests(runner)
 
     corrupted = runner.llm.generate(prompt, sampling_params)[0]
     assert corrupted.finished
@@ -127,7 +135,7 @@ def _run_abort_cache_recovery(
     else:
         assert not corrupted.outputs[0].token_ids
 
-    assert _metric_value(runner, "vllm:corrupted_requests") == corrupted_before + 1
+    assert _corrupted_requests(runner) == corrupted_before + 1
 
     # A first-chunk failure leaves no prefix; a later failure retains the
     # previously validated prompt blocks.
@@ -146,6 +154,85 @@ def _run_abort_cache_recovery(
     assert list(cached.outputs[0].token_ids) == [FORCED_TOKEN_ID] * MAX_TOKENS
     assert cached.num_cached_tokens is not None
     assert cached.num_cached_tokens > 0
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires NVIDIA CUDA")
+@single_gpu_only
+def test_async_prefill_isolates_nan_in_shared_prefix_kv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent reader reuses the clean block and recomputes the poisoned one."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_RAISE_ON_LOGIT_NANS", "0")
+    block_size = 16
+    prefix = list(range(100, 100 + 2 * block_size))
+    peer_prompt = TokensPrompt(prompt_token_ids=prefix + [200, 201, 202])
+    sampling = SamplingParams(
+        temperature=0, max_tokens=MAX_TOKENS, ignore_eos=True, logprobs=3
+    )
+
+    with VllmRunner(
+        MODEL,
+        dtype="bfloat16",
+        block_size=block_size,
+        max_num_batched_tokens=24,
+        max_model_len=64,
+        max_num_seqs=2,
+        num_gpu_blocks_override=32,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enable_nan_fault_tolerance=True,
+        async_scheduling=True,
+        enforce_eager=True,
+        distributed_executor_backend="uni",
+        disable_log_stats=False,
+    ) as runner:
+        llm = runner.llm
+        engine = llm.llm_engine
+        assert isinstance(engine.engine_core, InprocClient)
+        scheduler = engine.engine_core.engine_core.scheduler
+        assert isinstance(scheduler, AsyncScheduler)
+        worker = _model_runner(runner)
+        corrupted_before = _corrupted_requests(runner)
+        (writer_id,) = llm.enqueue(
+            TokensPrompt(prompt_token_ids=prefix),
+            SamplingParams(temperature=0, max_tokens=1),
+            use_tqdm=False,
+        )
+        assert engine.step() == []
+        writer = scheduler.requests[writer_id]
+        assert writer.num_computed_tokens == 24
+        (blocks,) = scheduler.kv_cache_manager.get_block_ids(writer_id)
+        # Token 16 has real KV in the half-filled second block. The next
+        # prefill reads it while completing that block.
+        with torch.inference_mode(), torch.cuda.stream(worker.main_stream):
+            worker.kv_caches[0][blocks[1], 0, 0, -1] = float("nan")
+
+        assert engine.step() == []
+        assert writer.num_computed_tokens == len(prefix)
+        assert writer.num_in_flight_tokens == 8
+        (peer_id,) = llm.enqueue(peer_prompt, sampling, use_tqdm=False)
+        (failed,) = engine.step()
+        assert scheduler.requests[peer_id].num_in_flight_tokens > 0
+        assert isinstance(failed, RequestOutput)
+        assert failed.outputs[0].finish_reason == "error"
+        assert not failed.outputs[0].token_ids
+        assert _corrupted_requests(runner) == corrupted_before + 1
+
+        (peer,) = llm.wait_for_completion(output_type=RequestOutput, use_tqdm=False)
+        assert peer.num_cached_tokens == block_size
+        assert peer.outputs[0].finish_reason == "length"
+
+        assert llm.reset_prefix_cache()
+        (clean,) = llm.generate(peer_prompt, sampling, use_tqdm=False)
+        assert clean.num_cached_tokens == 0
+        assert clean.outputs[0].finish_reason == "length"
+        check_logprobs_close(
+            outputs_0_lst=runner._final_steps_generate_w_logprobs([clean]),
+            outputs_1_lst=runner._final_steps_generate_w_logprobs([peer]),
+            name_0="cold reference",
+            name_1="concurrent reader",
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires NVIDIA CUDA")
