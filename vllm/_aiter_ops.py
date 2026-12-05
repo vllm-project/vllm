@@ -3121,16 +3121,33 @@ class rocm_aiter_ops:
 
         return cls._AITER_ENABLED and get_cdna_version() == 4
 
+    @staticmethod
+    def _aiter_hc_supports_gfx12() -> bool:
+        # AITER before ROCm/aiter#9307 has no gfx12 HC kernels and rejects them.
+        try:
+            from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.common import (
+                is_skinny_only_arch,
+            )
+        except ImportError:
+            return False
+        return is_skinny_only_arch()
+
     @classmethod
-    @if_aiter_supported
     def is_hc_two_stage_enabled(cls) -> bool:
         """Whether the FlyDSL two-stage HyperConnection kernels are used."""
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_rdna4
 
-        return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
+        if is_aiter_found_and_supported():
+            return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
+        return (
+            cls.is_rdna_aiter_enabled()
+            and on_rdna4()
+            and cls._aiter_hc_supports_gfx12()
+        )
 
-    # Decode graphs pad to 1, 2, 4 or 8 tokens. On MI355X and MI325X the
-    # two-stage kernels beat the Triton chain up to 4 tokens and lose to it at 8.
+    # Decode graphs pad to 1, 2, 4 or 8 tokens. On MI355X, MI325X and R9700
+    # (gfx1201) the two-stage kernels beat the Triton chain up to 4 tokens; at 8
+    # they lose to it on CDNA and are unsupported on gfx12.
     _HC_TWO_STAGE_MAX_TOKENS = 4
 
     @classmethod
