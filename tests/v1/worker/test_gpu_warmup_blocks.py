@@ -17,9 +17,10 @@ import torch
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config.speculative import SpeculativeConfig
-from vllm.config.vllm import VllmConfig
+from vllm.config.vllm import VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -317,6 +318,29 @@ def test_context_prefill_warmup_attends_to_the_requested_context():
         assert num_computed + num_scheduled < MAX_MODEL_LEN
         assert num_scheduled == runner.decode_query_len + 1
     assert cache.commits == [1 + 3 * cdiv(MAX_MODEL_LEN, BLOCK_SIZE)]
+
+
+def test_context_prefill_warmup_marks_sampling(gpu_model_runner_for_requests):
+    """Synthetic context prefill must not stage an uncollected draft."""
+    runner = gpu_model_runner_for_requests
+    with set_current_vllm_config(runner.vllm_config):
+        runner.load_model(model=torch.nn.Module())
+        resolve_kv_cache_layout(runner.vllm_config, [["LBNHC"]])
+        runner.initialize_kv_cache(
+            KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+            is_profiling=True,
+        )
+
+    sampling_contexts = []
+
+    def sample_tokens(_grammar_output):
+        sampling_contexts.append(warmup.kernel_warmup_active.get())
+
+    assert run_context_prefill_warmup(
+        runner, lambda _output: None, sample_tokens, num_context_tokens=16
+    )
+    assert sampling_contexts == [True]
+    assert not warmup.kernel_warmup_active.get()
 
 
 def test_context_prefill_warmup_stays_within_the_context_and_vocabulary():

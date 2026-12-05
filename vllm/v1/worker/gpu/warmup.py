@@ -32,7 +32,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
 )
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner, kernel_warmup_active
 
 logger = init_logger(__name__)
 
@@ -128,6 +128,18 @@ def _cap_num_warmup_reqs(
     )
 
 
+def _sample_warmup(
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    grammar_output: GrammarOutput | None,
+) -> None:
+    # Synthetic sampling never consumes the deferred proposal.
+    token = kernel_warmup_active.set(True)
+    try:
+        worker_sample_tokens(grammar_output)
+    finally:
+        kernel_warmup_active.reset(token)
+
+
 def _run_step(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any] | None,
@@ -141,7 +153,7 @@ def _run_step(
     """
     worker_execute_model(scheduler_output)
     if worker_sample_tokens is not None:
-        worker_sample_tokens(None)
+        _sample_warmup(worker_sample_tokens, None)
     torch.accelerator.synchronize()
 
 
@@ -201,8 +213,7 @@ class _WarmupBlockIds:
 
 @contextmanager
 def _fixed_draft_counts(model_runner: GPUModelRunner) -> Iterator[None]:
-    """Verify fixed draft counts: adaptive costs are calibrated during
-    capture, after the warmups."""
+    """Verify synthetic drafts at fixed width during warmup."""
     adaptive_verification = model_runner.adaptive_verification
     model_runner.adaptive_verification = None
     rejection_sampler = model_runner.rejection_sampler
@@ -792,7 +803,7 @@ def _warmup_kernels(
                 structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
             )
 
-        worker_sample_tokens(grammar_output)
+        _sample_warmup(worker_sample_tokens, grammar_output)
 
         # Per-request state carried across the decode steps.
         req_computed = [prompt_len] * num_reqs
@@ -835,7 +846,7 @@ def _warmup_kernels(
             )
 
             worker_execute_model(decode_output)
-            worker_sample_tokens(None)
+            _sample_warmup(worker_sample_tokens, None)
 
             for i, use_spec in zip(indices, spec_flags):
                 req_computed[i] += decode_query_len if use_spec else 1

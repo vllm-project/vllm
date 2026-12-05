@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +84,7 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    defer_proposal: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -132,6 +133,26 @@ class BaseSpeculator(ABC):
     ) -> None:
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
+
+    def prepare_deferred_proposal(
+        self,
+        input_batch: InputBatch,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_speculative_tokens: int,
+    ) -> Callable[[list[list[int]]], None] | None:
+        """Stage a batch and return a callback for its copied, raw sampled IDs.
+
+        Called on every worker. The callback runs only where the model runner
+        output is consumed.
+        """
+        raise NotImplementedError
+
+    def take_deferred_proposal(self) -> tuple[InputBatch, torch.Tensor] | None:
+        """Consume a staged batch with up to its requested number of draft columns.
+
+        Return zero columns to clear this batch's drafts.
+        """
+        raise NotImplementedError
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
