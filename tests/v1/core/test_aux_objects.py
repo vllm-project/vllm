@@ -743,6 +743,9 @@ def test_inline_instance_runs_no_object_code():
 def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expected):
     monkeypatch.setattr(aux_worker, "RoutedExpertsCapturer", Mock())
     monkeypatch.setattr(aux_worker, "bind_routed_experts_capturer", Mock())
+    monkeypatch.setattr(
+        aux_worker, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
     config = SimpleNamespace(
         aux_output_config=AuxOutputConfig(
             enable_return_routed_experts=True, object_key_prefix=key_prefix
@@ -751,6 +754,35 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         max_concurrent_batches=2,
     )
     assert type(aux_worker.get_aux_output_connector(Mock(), config)) is expected
+
+
+@pytest.mark.parametrize(
+    "tp_first,pp_last,owns",
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["output-rank", "other-tp-rank", "earlier-pp-stage"],
+)
+def test_object_worker_writes_only_on_the_output_rank(
+    monkeypatch, tp_first, pp_last, owns
+):
+    writer = Mock()
+    monkeypatch.setattr(aux_worker, "AuxObjectWriter", writer)
+    monkeypatch.setattr(aux_worker, "create_aux_object_store", Mock())
+    monkeypatch.setattr(
+        aux_worker, "get_tp_group", lambda: SimpleNamespace(is_first_rank=tp_first)
+    )
+    monkeypatch.setattr(
+        aux_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=pp_last)
+    )
+    worker = object.__new__(ObjectAuxOutputWorkerConnector)
+    worker._vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix="job"
+        )
+    )
+    worker._writer = None
+    worker.initialize_output_storage(Mock())
+    assert worker._owns_output() is owns
+    assert writer.call_count == owns
 
 
 @pytest.mark.parametrize(
