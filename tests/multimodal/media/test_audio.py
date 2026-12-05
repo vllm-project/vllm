@@ -12,6 +12,7 @@ import pytest
 import soundfile as sf
 
 import vllm.envs as envs
+from vllm.multimodal.audio import resample_audio_pyav
 from vllm.multimodal.media import AudioMediaIO
 from vllm.multimodal.media import audio as audio_module
 from vllm.multimodal.media.audio import (
@@ -102,6 +103,107 @@ def test_load_audio_max_duration_rejected(dummy_audio_bytes):
     """Audio exceeding the duration limit must be rejected during decode."""
     with pytest.raises(ValueError, match="exceeds maximum allowed duration"):
         load_audio(BytesIO(dummy_audio_bytes), sr=None, max_duration_s=0.0001)
+
+
+@pytest.mark.parametrize(
+    "native_sr,target_sr,num_samples",
+    [
+        (48000, 16000, 48000),
+        (16000, 22050, 16000),
+        (16000, 22050, 64),
+        (44100, 16000, 64),
+        (44100, 16000, 32),
+        (16000, 16000, 16000),
+    ],
+)
+def test_pyav_resampling_keeps_final_samples(native_sr, target_sr, num_samples):
+    """Resampling must retain the audio buffered after the last decoded frame."""
+    samples = np.full(num_samples, 0.25, dtype=np.float32)
+    buffer = BytesIO()
+    sf.write(buffer, samples, native_sr, format="WAV", subtype="FLOAT")
+    buffer.seek(0)
+
+    audio, sample_rate = load_audio(buffer, sr=target_sr, backend="pyav")
+
+    assert sample_rate == target_sr
+    assert len(audio) == (num_samples * target_sr + native_sr - 1) // native_sr
+    # The tail must carry signal, not padding; match the in-memory resampler.
+    expected = resample_audio_pyav(samples, orig_sr=native_sr, target_sr=target_sr)
+    np.testing.assert_array_equal(audio, expected)
+
+
+def test_pyav_short_unsigned_pcm_stays_silent():
+    """Padding a short unsigned 8-bit clip must not leak signal into its tail."""
+    buffer = BytesIO()
+    sf.write(
+        buffer,
+        np.zeros(64, dtype=np.float32),
+        44100,
+        format="WAV",
+        subtype="PCM_U8",
+    )
+    buffer.seek(0)
+
+    audio, sample_rate = load_audio(buffer, sr=16000, backend="pyav")
+
+    assert sample_rate == 16000
+    np.testing.assert_array_equal(audio, np.zeros(24, dtype=np.float32))
+
+
+def test_pyav_short_clip_padding_excluded_from_duration_limit():
+    """Only real output counts toward the duration limit, not the padding."""
+    buffer = BytesIO()
+    sf.write(buffer, np.zeros(1000, dtype=np.float32), 44100, format="WAV")
+    buffer.seek(0)
+
+    audio, sample_rate = load_audio(
+        buffer, sr=16000, backend="pyav", max_duration_s=0.023
+    )
+
+    assert sample_rate == 16000
+    assert len(audio) == 363
+
+
+def test_pyav_flushes_before_rejecting_empty_audio():
+    """A short clip can have all its output buffered until the final flush."""
+    buffer = BytesIO()
+    sf.write(buffer, np.zeros(64, dtype=np.float32), 44100, format="WAV")
+    buffer.seek(0)
+
+    audio, sample_rate = load_audio(buffer, sr=16000, backend="pyav")
+
+    assert sample_rate == 16000
+    assert audio.ndim == 1
+    assert audio.size > 0
+
+
+@pytest.mark.parametrize("max_decode_bytes", [63999, 64000])
+def test_pyav_resampler_tail_counts_toward_decode_limit(max_decode_bytes):
+    """The final resampled frame must not bypass the decoded-byte limit."""
+    buffer = BytesIO()
+    sf.write(buffer, np.zeros(48000, dtype=np.float32), 48000, format="WAV")
+    buffer.seek(0)
+
+    if max_decode_bytes < 64000:
+        with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"):
+            load_audio(
+                buffer, sr=16000, backend="pyav", max_decode_bytes=max_decode_bytes
+            )
+    else:
+        audio, _ = load_audio(
+            buffer, sr=16000, backend="pyav", max_decode_bytes=max_decode_bytes
+        )
+        assert audio.nbytes == max_decode_bytes
+
+
+def test_pyav_resampler_tail_counts_toward_duration_limit():
+    """Check duration after draining fractional-rate resampling output too."""
+    buffer = BytesIO()
+    sf.write(buffer, np.zeros(1600, dtype=np.float32), 44100, format="WAV")
+    buffer.seek(0)
+
+    with pytest.raises(ValueError, match="exceeds maximum allowed duration"):
+        load_audio(buffer, sr=16000, backend="pyav", max_duration_s=1600 / 44100)
 
 
 @pytest.mark.parametrize("backend", ["soundfile", "pyav", "torchcodec"])
