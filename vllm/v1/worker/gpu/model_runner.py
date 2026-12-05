@@ -169,6 +169,7 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
     gather_sampler_output,
+    tp_greedy_argmax,
 )
 from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -1755,6 +1756,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
+        if (
+            self.batch_sharder is not None
+            and input_batch.num_draft_tokens > 0
+            and grammar_output is None
+            and self.masked_token_ids is None
+            and type(self.rejection_sampler) is RejectionSampler
+            and self.rejection_sampler.can_verify_greedy(input_batch)
+        ):
+            # Greedy verification needs only the target argmax: gather each
+            # rank's (max, index) pairs instead of exchanging the logits.
+            target_argmax = tp_greedy_argmax(
+                self.model.compute_logits_local(
+                    hidden_states[input_batch.logits_indices]
+                ),
+                self.vocab_size,
+            )
+            out = self.rejection_sampler.verify_greedy(target_argmax, input_batch)
+            return out, out.num_sampled, out.num_rejected
         if self.batch_sharder is not None:
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.

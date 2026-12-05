@@ -149,6 +149,33 @@ def gather_draft_sampled(
     return draft_sampled, pos
 
 
+@triton.jit
+def _greedy_verify_kernel(
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    target_argmax_ptr,
+    draft_sampled_ptr,
+    cu_num_logits_ptr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    start = tl.load(cu_num_logits_ptr + req_idx)
+    num_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - start
+    offs = tl.arange(0, BLOCK_SIZE)
+    target = tl.load(target_argmax_ptr + start + offs, mask=offs < num_logits)
+    # Row i verifies the draft in row i + 1; the last row is the bonus token.
+    has_draft = offs + 1 < num_logits
+    draft = tl.load(draft_sampled_ptr + start + offs + 1, mask=has_draft, other=-1)
+    rejected = has_draft & (draft != target)
+    num_sampled = tl.min(tl.where(rejected, offs, num_logits - 1), axis=0) + 1
+    # Accepted drafts equal the target argmax, so every sampled token is one.
+    tl.store(
+        sampled_ptr + req_idx * sampled_stride + offs, target, mask=offs < num_logits
+    )
+    tl.store(num_sampled_ptr + req_idx, num_sampled.to(tl.int32))
+
+
 class RejectionSampler:
     def __init__(
         self,
@@ -428,6 +455,71 @@ class RejectionSampler:
             else None
         )
         return sampled, num_sampled, logprobs_tensors, sampling_mask_tensors
+
+    def can_verify_greedy(self, input_batch: InputBatch) -> bool:
+        """Whether the target argmax alone verifies this batch exactly: every
+        request is greedy with no logits processing, logprobs or other reader
+        of the logits, and verification is the standard one."""
+        sampler = self.sampler
+        if (
+            self.synthetic_conditional_rates is not None
+            or self.use_block_verification
+            or self.fly_window_size > 0
+            or self.watermark_key is not None
+            or self.enable_adaptive_verification
+            or sampler.compute_nans
+            or sampler.trace_replay_state is not None
+            or sampler.return_sampling_mask
+        ):
+            return False
+        idx = input_batch.idx_mapping_np
+        return bool(
+            np.all(sampler.sampling_states.temperature.np[idx] == 0.0)
+            and not np.any(sampler.needs_logits_processing[idx])
+            and sampler.get_logprobs_dims(idx) is None
+        )
+
+    def verify_greedy(
+        self, target_argmax: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """Greedy verification from the [num_logits] target argmax, with the
+        tokens and counts of `__call__` for a batch `can_verify_greedy` admits."""
+        draft_sampled, _ = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        num_reqs = input_batch.num_reqs
+        sampled = draft_sampled.new_empty(
+            num_reqs, self.num_speculative_steps + 1, dtype=torch.int64
+        )
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        _greedy_verify_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            target_argmax,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            BLOCK_SIZE=triton.next_power_of_2(self.num_speculative_steps + 1),
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def __call__(
         self,
