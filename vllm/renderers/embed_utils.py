@@ -85,7 +85,7 @@ def safe_load_prompt_embeds(
                 budget.release(cast_bytes)
             raise
         if budget is not None and accounting_enabled:
-            budget.release(tensor.numel() * tensor.element_size())
+            budget.release(tensor.untyped_storage().nbytes())
         tensor = cast_tensor
 
     return tensor

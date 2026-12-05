@@ -209,7 +209,11 @@ def safe_to_dense(
 
     max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
     if max_bytes > 0:
-        dense_bytes = tensor.numel() * tensor.element_size()
+        dense_bytes = (
+            tensor.numel() * tensor.element_size()
+            if tensor.layout != torch.strided
+            else tensor.untyped_storage().nbytes()
+        )
         if budget is not None:
             budget.reserve(dense_bytes, parameter=parameter)
         elif dense_bytes > max_bytes:
