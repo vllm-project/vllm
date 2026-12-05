@@ -238,6 +238,21 @@ def test_null_line_gets_zero_rows(held: float):
     _assert_rows_match_chain(out, step, 1, CHAIN)
 
 
+def test_line_without_request_is_refused():
+    """The kernel launches one grid row per row of `conv_state_indices` and
+    takes the number of requests from `conv_src`. A line without a request
+    would index the step tables and `out` behind their ends: the call is
+    refused before the launch."""
+    num_nodes = len(CHAIN)
+    step = _make_step(num_nodes, [3])
+    # One more row of lines than requests, as a padded table would have.
+    step.conv_state_indices = _int32([[1] * num_nodes, [NULL_BLOCK_ID] * num_nodes])
+    out = torch.empty(step.x.shape, dtype=DTYPE, device=DEVICE)
+    conv_src = prepared_tree([CHAIN], step.conv_history).conv_src
+    with pytest.raises(ValueError, match="one line per request"):
+        _run(step, step.conv_cache.clone(), conv_src, out)
+
+
 def test_cuda_graph_replay_reads_the_conv_src_of_the_step():
     """A decode graph is captured once and replayed on every tree: the replay
     must read `conv_src` as it is then, and give what an eager call on that

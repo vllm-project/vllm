@@ -329,6 +329,13 @@ class TreeCausalConv1dKernel(VllmCuTeDSLJitKernel["TreeCausalConv1dKernel.Compil
                 f"TreeCausalConv1dKernel requires {num_nodes} rows per request, "
                 f"got {x.shape[0]} rows for {num_reqs} requests"
             )
+        # The grid has one row per line. A line without a request would index
+        # the step tables and `out` behind their ends.
+        if conv_state_indices.shape[0] != num_reqs:
+            raise ValueError(
+                "TreeCausalConv1dKernel requires one line per request, got "
+                f"{conv_state_indices.shape[0]} lines for {num_reqs} requests"
+            )
         compile_key = self.dispatch(
             dim=x.shape[1],
             num_nodes=num_nodes,
