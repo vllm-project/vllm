@@ -989,12 +989,6 @@ class DiffusionGemmaModelState(ModelState):
     num_new_sampled_tokens_per_step: int = 0
 
 
-# Penalty stub for the diffusion path: the runner reads
-# penalties_state.output_bin_counts, and post_update treats None as
-# "no penalty bookkeeping".
-_NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
-
-
 class DiffusionSampler:
     """Batched accept/renoise sampler for DiffusionGemma.
 
@@ -1139,13 +1133,6 @@ class DiffusionSampler:
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
         self.logprob_token_ids_state.apply_staged_writes()
-
-    @property
-    def penalties_state(self):
-        # Diffusion applies no penalties. The runner reads
-        # penalties_state.output_bin_counts, so expose a stub holding None;
-        # post_update treats None bin counts as "no penalty bookkeeping".
-        return _NO_PENALTIES_STATE
 
     @torch.inference_mode()
     def profile_run(self, hidden_states: torch.Tensor) -> None:
