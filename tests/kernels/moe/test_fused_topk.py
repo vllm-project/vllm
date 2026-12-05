@@ -470,3 +470,24 @@ def test_topk_without_bias_matches_zero_bias(
             atol=0,
             rtol=0,
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("op", [ops.topk_softmax, ops.topk_sigmoid])
+def test_topk_op_rejects_strided_outputs_and_skips_empty_batch(op):
+    """The ops write dense output rows: a strided output must be rejected before
+    the kernel writes past its slice, and an empty batch must not launch."""
+    gating = torch.randn(4, 8, device="cuda", dtype=torch.float32)
+    ids = torch.empty(4, 2, device="cuda", dtype=torch.int32)
+    token_expert = torch.empty(4, 2, device="cuda", dtype=torch.int32)
+    canary = torch.full((4, 34), 99.0, device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="topk_weights must be contiguous"):
+        op(canary[:, :2], ids, token_expert, gating)
+    assert torch.all(canary == 99.0)
+
+    empty_weights = torch.empty(0, 2, device="cuda", dtype=torch.float32)
+    empty_ids = torch.empty(0, 2, device="cuda", dtype=torch.int32)
+    op(empty_weights, empty_ids, empty_ids.clone(), gating[:0])
+    torch.cuda.synchronize()
