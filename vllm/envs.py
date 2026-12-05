@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     VLLM_HTTP_MAX_REQUEST_BODY_SIZE: int = 32 * 1024 * 1024  # bytes
     VLLM_MAX_N_SEQUENCES: int = 16384
     VLLM_MAX_COMPLETION_PROMPTS: int = 1024
-    VLLM_MAX_STOP_STRINGS: int = 4
+    VLLM_MAX_STOP_STRINGS: int = 8
     VLLM_MAX_STOP_TOKEN_IDS: int = 128
     VLLM_MAX_TOKENIZE_TOKENS: int | None = None
     VLLM_MAX_NUM_BAD_WORDS: int = 128
@@ -1210,7 +1210,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_MAX_COMPLETION_PROMPTS", "1024")
     ),
     # Maximum number of stop strings allowed in a single request.
-    "VLLM_MAX_STOP_STRINGS": lambda: int(os.environ.get("VLLM_MAX_STOP_STRINGS", "4")),
+    "VLLM_MAX_STOP_STRINGS": lambda: int(os.environ.get("VLLM_MAX_STOP_STRINGS", "8")),
     # Maximum number of stop token IDs allowed in a single request.
     "VLLM_MAX_STOP_TOKEN_IDS": lambda: int(
         os.environ.get("VLLM_MAX_STOP_TOKEN_IDS", "128")
