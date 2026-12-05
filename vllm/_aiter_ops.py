@@ -434,9 +434,10 @@ def _rocm_aiter_fused_moe_impl(
         )
     if q_dtype_a is not None:
         # DeepSeek V4.1 a4w4 override (use_mxfp4_w4a4_dsv4 in
-        # rocm_aiter_moe.py). rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
-        # is checked at config time, so this is only reached on an AITER
-        # build new enough to accept it.
+        # rocm_aiter_moe.py) or an MXFP8 deferred_activation_key (oracle/mxfp4.py).
+        # rocm_aiter_ops.fused_moe_supports_quant_dtype_a() is checked at config
+        # time for both, so this is only reached on an AITER build new enough to
+        # accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
@@ -970,6 +971,42 @@ def _rocm_aiter_w8a8_gemm_fake(
     return Y
 
 
+def _rocm_aiter_triton_mxfp8_gemm_impl(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import gemm_afp8wfp8
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+    )
+
+    return gemm_afp8wfp8(
+        x_q,
+        weight,
+        x_scale,
+        weight_scale,
+        x_scale_group_size=MXFP8_BLOCK_SIZE,
+        w_scale_group_size=(1, MXFP8_BLOCK_SIZE),
+        dtype=out_dtype,
+    )
+
+
+def _rocm_aiter_triton_mxfp8_gemm_fake(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return torch.empty(
+        x_q.shape[0], weight.shape[0], dtype=out_dtype, device=x_q.device
+    )
+
+
 def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1212,6 +1249,47 @@ def _rocm_aiter_triton_per_tensor_fp8_gemm_fake(
     m = A.shape[0]
     n = B.shape[1]
     return torch.empty(m, n, dtype=out_dtype, device=A.device)
+
+
+def _rocm_aiter_triton_per_token_fp8_gemm_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_m: int,
+) -> torch.Tensor:
+    # B is the [N, K] weight. Checked inside the op so torch.compile does not
+    # specialize on M.
+    if bias is None and A.shape[0] <= max_m:
+        from aiter.ops.triton.gemm.basic.gemm_a8w8_per_token_scale import (
+            gemm_a8w8_per_token_scale,
+        )
+
+        return gemm_a8w8_per_token_scale(
+            A, B, As.reshape(-1, 1), Bs.reshape(-1, 1), dtype=out_dtype
+        )
+    return torch._scaled_mm(
+        A,
+        B.t(),
+        out_dtype=out_dtype,
+        scale_a=As.reshape(-1, 1),
+        scale_b=Bs.reshape(1, -1),
+        bias=bias,
+    )
+
+
+def _rocm_aiter_triton_per_token_fp8_gemm_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_m: int,
+) -> torch.Tensor:
+    return torch.empty(A.shape[0], B.shape[0], dtype=out_dtype, device=A.device)
 
 
 def _rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_impl(
@@ -2295,6 +2373,11 @@ def _resolve_situv2_activation() -> str:
     auto (default) and the legacy 1 mean a4w4; legacy 0 means a16w4.
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
+    if value == "auto" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            return "a8w4"
     if value in ("auto", "1"):
         return "a4w4"
     if value == "0":
@@ -3014,11 +3097,14 @@ class rocm_aiter_ops:
         RMSNorm in one launch, plain and speculative decode) ships CDNA4+
         (gfx950, gfx1250) builds only, and is absent in older aiter releases.
         """
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
+        # Not yet validated for Kimi-K3 on gfx1250, which keeps the Triton
+        # decode there.
         return (
             cls._AITER_ENABLED
             and get_cdna_version() >= 4
+            and not on_gfx1250()
             and cls._kda_gluon_decode_importable()
         )
 
@@ -3206,18 +3292,23 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None,
         aiter_prefill_metadata: object | None,
         use_qk_l2norm_in_kernel: bool,
+        o: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run GDN prefill through AITER's VK path with the FlyDSL kernels.
 
         Every argument AITER takes is named here rather than forwarded as
         `**kwargs`, so a rename or reordering on the AITER side fails at this
-        call instead of silently binding to the wrong parameter.
+        call instead of silently binding to the wrong parameter. `o`, if given,
+        is a contiguous `[1, T, H, V]` buffer the output stage writes in place.
         """
         from aiter.ops.flydsl.linear_attention_prefill_kernels import (
             gdn_prepare_flydsl_supported,
         )
         from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
+        assert o is None or (
+            o.is_contiguous() and o.shape == v.shape and o.dtype == v.dtype
+        )
         if cu_seqlens is not None and aiter_prefill_metadata is None:
             raise RuntimeError(
                 "AITER FlyDSL GDN prefill requires reusable varlen prefill metadata."
@@ -3248,6 +3339,7 @@ class rocm_aiter_ops:
             # the pool; there is correspondingly nothing to update in place.
             inplace_final_state=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            o=o,
         )
 
     @classmethod
@@ -3556,6 +3648,14 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_triton_mxfp8_gemm",
+                op_func=_rocm_aiter_triton_mxfp8_gemm_impl,
+                mutates_args=[],
+                fake_impl=_rocm_aiter_triton_mxfp8_gemm_fake,
+                dispatch_key=current_platform.dispatch_key,
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_mxfp4_gemm_dynamic_quant",
                 op_func=_rocm_aiter_mxfp4_gemm_dynamic_quant_impl,
                 mutates_args=[],
@@ -3585,6 +3685,12 @@ class rocm_aiter_ops:
                 op_name="rocm_aiter_triton_per_tensor_fp8_gemm",
                 op_func=_rocm_aiter_triton_per_tensor_fp8_gemm_impl,
                 fake_impl=_rocm_aiter_triton_per_tensor_fp8_gemm_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_triton_per_token_fp8_gemm",
+                op_func=_rocm_aiter_triton_per_token_fp8_gemm_impl,
+                fake_impl=_rocm_aiter_triton_per_token_fp8_gemm_fake,
             )
 
             direct_register_custom_op(
@@ -3897,6 +4003,18 @@ class rocm_aiter_ops:
         return torch.ops.vllm.rocm_aiter_w8a8_gemm(A, B, As, Bs, bias, output_dtype)
 
     @staticmethod
+    def triton_mxfp8_gemm(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_triton_mxfp8_gemm(
+            x_q, x_scale, weight, weight_scale, out_dtype
+        )
+
+    @staticmethod
     def mxfp4_gemm_dynamic_quant(
         x: torch.Tensor,
         weight: torch.Tensor,
@@ -3967,6 +4085,20 @@ class rocm_aiter_ops:
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_triton_per_tensor_fp8_gemm(
             A, B, out_dtype, As, Bs, bias, x_scale_vec, w_scale_vec, max_m
+        )
+
+    @staticmethod
+    def triton_per_token_fp8_gemm(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        max_m: int,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_triton_per_token_fp8_gemm(
+            A, B, out_dtype, As, Bs, bias, max_m
         )
 
     @staticmethod
@@ -4663,6 +4795,7 @@ class rocm_aiter_ops:
         return_kv: bool,
         q_out_fp8: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ) -> None:
         """Run the fused QK-norm+RoPE+KV-cache op on already-split k/v caches.
 
@@ -4675,7 +4808,8 @@ class rocm_aiter_ops:
         passes False, so the kernel skips that store). For fp8 caches the
         kernel writes the pre-quant K into k_out via k_out_unquantized. When
         q_out_fp8 is set, the kernel also writes Q statically quantized by the
-        fp32 device scalar q_scale (fp8 caches only).
+        fp32 device scalar q_scale (fp8 caches only). v_norm applies a
+        weightless RMS norm to V before the cache write (e.g. Gemma4).
         """
         is_fp8_cache = kv_cache_dtype.startswith("fp8")
         write_unquantized = return_kv and is_fp8_cache
@@ -4712,6 +4846,7 @@ class rocm_aiter_ops:
             block_size=key_cache.shape[1],
             x=16 // key_cache.element_size(),
             rotary_dim=kernel_rotary_dim,
+            v_norm=v_norm,
             k_out_unquantized=k_out if write_unquantized else None,
             q_out_fp8=q_out_fp8,
             per_tensor_q_scale=q_scale,
@@ -5106,6 +5241,16 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def is_triton_gemm_afp8wfp8_tuned(n: int, k: int) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        try:
+            return _triton_gemm_config_is_tuned("GEMM-AFP8WFP8_A32_W1X32", n, k)
+        except (AssertionError, ImportError, FileNotFoundError):
+            return False
+
+    @staticmethod
+    @functools.cache
     def is_triton_gemm_a8w8_tuned(n: int, k: int, max_m: int) -> bool:
         if not current_platform.is_rocm():
             return False
@@ -5118,6 +5263,23 @@ class rocm_aiter_ops:
                 _triton_gemm_config_is_tuned("GEMM-A8W8", n, k, M=m) for m in probes
             )
         except (AssertionError, ImportError):
+            return False
+
+    @staticmethod
+    @functools.cache
+    def is_triton_gemm_a8w8_per_token_tuned(n: int, k: int, max_m: int) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        # Probe every M_LEQ bucket from 8 up to max_m.
+        probes = [8]
+        while probes[-1] < max_m:
+            probes.append(probes[-1] * 2)
+        try:
+            return all(
+                _triton_gemm_config_is_tuned("GEMM-A8W8_PER_TOKEN_SCALE", n, k, M=m)
+                for m in probes
+            )
+        except (AssertionError, ImportError, KeyError):
             return False
 
     @staticmethod

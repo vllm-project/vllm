@@ -161,6 +161,9 @@ def test_python_error():
 
 @pytest.mark.parametrize("register_error", [0, 1], ids=["pinned", "register-fails"])
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="Requires CUDA host registration APIs"
+)
 def test_basic_cumem(register_error, monkeypatch):
     # some tensors from default memory pool
     shape = (1024, 1024)
@@ -687,8 +690,7 @@ def test_cumem_with_cudagraph():
     not current_platform.is_cuda_alike(), reason="cuMem CUDA graph pool"
 )
 def test_cudagraph_pool_sleep(level):
-    """Routing, and the graph pool backed up at both sleep levels and restored
-    in place by any wake."""
+    """Sleep releases graph scratch, backs up live and freed runtime allocations."""
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -706,7 +708,12 @@ def test_cudagraph_pool_sleep(level):
         with ctx, capture_pool(handle, cfg) as used:
             assert used == handle and allocator.current_tag != "cudagraph"
     with allocator.use_memory_pool("weights"):
-        weight = torch.full((1 << 20,), 2.0, device=DEVICE_TYPE)
+        # 16 MiB: each tensor gets its own allocation.
+        weight = torch.full((4 << 20,), 2.0, device=DEVICE_TYPE)
+    with allocator.use_memory_pool("runtime"):
+        freed = torch.empty_like(weight)
+    freed_ptr = freed.data_ptr()
+    del freed  # Freed after the pool context: its allocation stays mapped.
     x = torch.ones_like(weight)
 
     def capture() -> list:
@@ -729,7 +736,15 @@ def test_cudagraph_pool_sleep(level):
 
     held, backend = capture(), CuMemBackend()
     mapped = graph_pool()
+    live = {t.data_ptr() for t in held[1:]}
     backend.suspend({weight.data_ptr()} if level == 2 else ())
+    data = {p: d for p, d in allocator.pointer_to_data.items() if d.tag == "cudagraph"}
+    holds_live = {
+        p: any(p <= t < p + d.handle[1] for t in live) for p, d in data.items()
+    }
+    assert {p: d.cpu_backup_tensor is not None for p, d in data.items()} == holds_live
+    assert not all(holds_live.values())  # x * weight was scratch: released.
+    assert allocator.pointer_to_data[freed_ptr].cpu_backup_tensor is not None
     backend.resume(tags=["kv_cache"])
     assert graph_pool() == mapped
     backend.resume(tags=["weights"])

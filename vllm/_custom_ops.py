@@ -6,14 +6,11 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.flashinfer import (
     flashinfer_quant_nvfp4_8x4_sf_layout,
 )
-
-logger = init_logger(__name__)
 
 current_platform.import_kernels()
 
@@ -335,11 +332,13 @@ def fused_qk_norm_rope(
     eps: float,
     q_weight: torch.Tensor,
     k_weight: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
     is_neox: bool,
-    position_ids: torch.Tensor,
+    position_ids: torch.Tensor | None,
     forced_token_heads_per_warp: int = -1,
 ) -> None:
+    """Per-head Q/K RMSNorm then RoPE, in place on `qkv`. Without
+    `cos_sin_cache` and `position_ids` only the norm is applied (NoPE)."""
     torch.ops._C.fused_qk_norm_rope(
         qkv,
         num_heads_q,
@@ -3011,7 +3010,10 @@ def fused_gdn_decode_post_conv_mtp(
     scale: float = 128**-0.5,
     norm_eps: float = 1e-5,
     output_gate_activation: str = "silu",
+    enable_pdl: bool = False,
 ) -> torch.Tensor:
+    """When enable_pdl=True (SM90+), state and metadata may load before waiting
+    on the predecessor writing mixed_qkv."""
     if out is None:
         out = torch.empty_like(output_gate)
     torch.ops._C.fused_gdn_decode_post_conv_mtp(
@@ -3030,6 +3032,7 @@ def fused_gdn_decode_post_conv_mtp(
         scale,
         norm_eps,
         output_gate_activation,
+        enable_pdl,
     )
     return out
 
