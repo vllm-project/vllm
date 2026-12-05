@@ -3912,6 +3912,33 @@ class rocm_aiter_ops:
         return torch.ops.vllm.rocm_aiter_triton_add_rmsnorm_pad.default
 
     @staticmethod
+    @functools.cache
+    def is_fused_reduce_add_rmsnorm_supported() -> bool:
+        try:
+            import aiter.ops.triton.normalization.fused_reduce_add_rmsnorm  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    @staticmethod
+    def fused_reduce_add_rmsnorm(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+        gemma_norm: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """RMSNorm(sum(x) + residual) and sum(x) + residual, where x is a GEMM's
+        [num_ksplit, M, N] fp32 split-K partials or its [M, N] output."""
+        from aiter.ops.triton.normalization.fused_reduce_add_rmsnorm import (
+            fused_reduce_add_rmsnorm,
+        )
+
+        return fused_reduce_add_rmsnorm(
+            x, residual, weight, epsilon, gemma_norm=gemma_norm
+        )
+
+    @staticmethod
     def get_triton_rotary_embedding_op() -> OpOverload:
         return torch.ops.vllm.rocm_aiter_triton_rotary_embedding.default
 
