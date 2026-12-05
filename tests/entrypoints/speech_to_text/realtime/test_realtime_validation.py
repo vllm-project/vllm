@@ -21,6 +21,7 @@ from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.model_executor.models.interfaces import StreamingTranscriptionPostProcessor
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import CompletionOutput, RequestOutput
 
@@ -63,7 +64,12 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
     connection = object.__new__(RealtimeConnection)
     connection.connection_id = "test"
     connection.serving = SimpleNamespace(
-        model_cls=SimpleNamespace(realtime_max_tokens=1),
+        model_cls=SimpleNamespace(
+            realtime_max_tokens=1,
+            get_streaming_post_processor_cls=(
+                lambda: StreamingTranscriptionPostProcessor
+            ),
+        ),
         engine_client=EngineClient(),
     )
     connection.audio_queue = asyncio.Queue()
