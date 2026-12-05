@@ -338,8 +338,13 @@ def create_hisparse_layout(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroup],
     host_budget: int,
+    host_num_blocks: int | None = None,
 ) -> HiSparseLayout:
-    """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
+    """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`.
+
+    `host_num_blocks` overrides the budget-derived count; pipeline-parallel
+    stages use the count sized for the whole model's layers.
+    """
     (source_group,) = [group for group in groups if group.host_resident]
     gqa_source_specs = [
         spec
@@ -360,7 +365,9 @@ def create_hisparse_layout(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
             for spec in gqa_source_specs
         )
-    host_num_blocks = host_budget // logical_block_bytes
+    overridden = host_num_blocks is not None
+    if host_num_blocks is None:
+        host_num_blocks = host_budget // logical_block_bytes
     if host_num_blocks <= 0:
         raise ValueError("HiSparse has no allocatable host blocks.")
     # Every computed page needs a host block, so one request at max_model_len
@@ -374,14 +381,17 @@ def create_hisparse_layout(
             f"increase host_pool_gib to at least "
             f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
         )
-    logger.info_once(
-        "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
-        "%.2f GiB %s.",
-        host_budget / GiB_bytes,
-        host_num_blocks * gpu_block_size,
-        host_num_blocks * host_block_stride / GiB_bytes,
-        "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
-    )
+    # With PP, only the shared per-stage count is final; see get_kv_cache_configs.
+    pp_size = getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1)
+    if overridden or pp_size == 1:
+        logger.info_once(
+            "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
+            "%.2f GiB %s.",
+            host_budget / GiB_bytes,
+            host_num_blocks * gpu_block_size,
+            host_num_blocks * host_block_stride / GiB_bytes,
+            "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
+        )
 
     return HiSparseLayout(
         source_group=source_group,
@@ -445,13 +455,16 @@ def get_hisparse_kv_cache_config(
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
     host_budget: int,
+    host_num_blocks: int | None = None,
 ) -> KVCacheConfig:
     from vllm.v1.core.kv_cache_planning import (
         _get_kv_cache_bytes_per_block,
         validate_kv_cache_layout,
     )
 
-    hisparse_layout = create_hisparse_layout(vllm_config, kv_cache_groups, host_budget)
+    hisparse_layout = create_hisparse_layout(
+        vllm_config, kv_cache_groups, host_budget, host_num_blocks
+    )
     device_groups = hisparse_layout.device_groups
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, device_groups)
