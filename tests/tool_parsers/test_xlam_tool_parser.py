@@ -6,7 +6,11 @@ from collections.abc import Generator
 
 import pytest
 
-from tests.tool_parsers.utils import get_function_delta
+from tests.tool_parsers.utils import (
+    StreamingToolReconstructor,
+    get_function_delta,
+    run_tool_extraction_streaming,
+)
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     FunctionCall,
@@ -562,3 +566,67 @@ def test_extract_tool_calls_non_ascii(xlam_tool_parser, xlam_tokenizer, streamin
 
     assert "北京" in args
     assert "\\u" not in args
+
+
+@pytest.mark.parametrize(
+    ids=[
+        "empty_then_non_empty",
+        "consecutive_empty_and_interleaved",
+        "duplicate_names_and_whitespace_empty",
+    ],
+    argnames=["model_output", "expected_tool_calls"],
+    argvalues=[
+        (
+            '[{"name": "a", "arguments": {}}, {"name": "b", "arguments": {"x": 42}}]',
+            [("a", {}), ("b", {"x": 42})],
+        ),
+        (
+            (
+                '[{"name": "a", "arguments": {}}, '
+                '{"name": "b", "arguments": {}}, '
+                '{"name": "c", "arguments": {"x": 1}}, '
+                '{"name": "d", "arguments": {}}, '
+                '{"name": "e", "arguments": {"y": 2}}]'
+            ),
+            [("a", {}), ("b", {}), ("c", {"x": 1}), ("d", {}), ("e", {"y": 2})],
+        ),
+        (
+            '[{"name": "a", "arguments": { }}, {"name": "a", "arguments": {"x": 1}}]',
+            [("a", {}), ("a", {"x": 1})],
+        ),
+    ],
+)
+def test_extract_tool_calls_streaming_with_empty_args(
+    xlam_tool_parser,
+    xlam_tokenizer,
+    model_output,
+    expected_tool_calls,
+):
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    reconstructor = StreamingToolReconstructor()
+    for delta in stream_delta_message_generator(
+        xlam_tool_parser, xlam_tokenizer, model_output, request
+    ):
+        reconstructor.append_delta(delta)
+
+    assert [
+        (tc.function.name, json.loads(tc.function.arguments))
+        for tc in reconstructor.tool_calls
+    ] == expected_tool_calls
+
+
+def test_extract_tool_calls_streaming_non_empty_then_empty_chunked(xlam_tool_parser):
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    deltas = [
+        '[{"name": "a", ',
+        '"arguments": {"x": 42}}, {"name": "b", "arguments": {}',
+        "}",
+        "]",
+        "\n",
+    ]
+    reconstructor = run_tool_extraction_streaming(xlam_tool_parser, deltas, request)
+
+    assert [
+        (tc.function.name, json.loads(tc.function.arguments))
+        for tc in reconstructor.tool_calls
+    ] == [("a", {"x": 42}), ("b", {})]
