@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_input_tensor_strategy_moe,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.mistral3 import Mistral3ForConditionalGeneration
 from vllm.platforms import current_platform
 
 DEVICE_TYPE = current_platform.device_type
@@ -1024,3 +1025,65 @@ def test_kv_cache_dtype_skip_layers(monkeypatch, dist_init, workspace_init):
     for i, layer in enumerate(model.model.decoder.layers):
         expected = "auto" if str(i) in ["0", "2"] else "fp8"
         assert layer.self_attn.attn.kv_cache_dtype == expected
+
+
+# HF FP8 exports of Ministral-3 and Devstral-Small-2 keep the vision tower and
+# projector in BF16 and list them by module name in `modules_to_not_convert`.
+MINISTRAL3_IGNORE = ["model.vision_tower", "model.multi_modal_projector", "lm_head"]
+
+
+def _ignore_config(ignored_layers: list[str]) -> Fp8Config:
+    config = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="static",
+        ignored_layers=ignored_layers,
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    return config
+
+
+def test_ignored_module_names_map_through_trailing_dot_prefix_rules():
+    config = _ignore_config(MINISTRAL3_IGNORE)
+    config.apply_vllm_mapper(Mistral3ForConditionalGeneration.hf_to_vllm_mapper)
+    assert {"vision_tower", "multi_modal_projector", "language_model.lm_head"} <= set(
+        config.ignored_layers
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix,expected",
+    [
+        ("vision_tower.transformer.layers.0.attention.qkv_proj", True),
+        ("vision_tower.transformer.layers.0.feed_forward.down_proj", True),
+        ("multi_modal_projector.linear_1", True),
+        ("multi_modal_projector.patch_merger.merging_layer", True),
+        ("language_model.lm_head", True),
+        ("language_model.model.layers.0.self_attn.qkv_proj", False),
+        ("language_model.model.layers.0.mlp.gate_up_proj", False),
+        # A name that only shares a prefix with an ignored module.
+        ("vision_tower_extra.linear", False),
+    ],
+)
+def test_layers_inside_ignored_modules_stay_unquantized(prefix, expected):
+    config = _ignore_config(MINISTRAL3_IGNORE)
+    config.apply_vllm_mapper(Mistral3ForConditionalGeneration.hf_to_vllm_mapper)
+    assert config.is_ignored(prefix) is expected
+
+
+def test_ignored_full_layer_names_still_match():
+    """Entries naming single layers, and fused shards, behave as before."""
+    config = _ignore_config(
+        [
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            "model.layers.1.mlp.down_proj",
+        ]
+    )
+    assert config.is_ignored("model.layers.0.self_attn.qkv_proj")
+    assert config.is_ignored("model.layers.1.mlp.down_proj")
+    assert not config.is_ignored("model.layers.1.mlp.gate_up_proj")
+    assert not config.is_ignored("model.layers.10.mlp.down_proj")

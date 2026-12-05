@@ -2393,6 +2393,8 @@ def test_store_dtype_fp8_shared_expert_fse_is_incompatible(store_dtype: str) -> 
         ["model.layers.0.mlp.experts"],
         ["model.layers.0.mlp.shared_experts.gate_up_proj"],
         ["model.layers.0.mlp.shared_experts.down_proj"],
+        # A whole module covers every layer under it.
+        ["model.layers.0.mlp.shared_experts"],
     ],
 )
 def test_fp8_shared_expert_fse_rejects_asymmetric_ignored_layers(
@@ -2411,16 +2413,23 @@ def test_fp8_shared_expert_fse_rejects_asymmetric_ignored_layers(
     )
 
 
-def test_fp8_shared_expert_fse_allows_symmetric_ignored_layers() -> None:
+@pytest.mark.parametrize(
+    "ignored_layers",
+    [
+        [
+            "model.layers.0.mlp.experts",
+            "model.layers.0.mlp.shared_experts.gate_up_proj",
+            "model.layers.0.mlp.shared_experts.down_proj",
+        ],
+        ["model.layers.0.mlp"],
+    ],
+)
+def test_fp8_shared_expert_fse_allows_symmetric_ignored_layers(
+    ignored_layers: list[str],
+) -> None:
     """Both sides unquantized is still a consistent scheme."""
     compatible, reason = is_shared_expert_quant_fse_compatible(
-        _fp8_config(
-            ignored_layers=[
-                "model.layers.0.mlp.experts",
-                "model.layers.0.mlp.shared_experts.gate_up_proj",
-                "model.layers.0.mlp.shared_experts.down_proj",
-            ]
-        ),
+        _fp8_config(ignored_layers=ignored_layers),
         "model.layers.0.mlp.experts",
         "model.layers.0.mlp.shared_experts",
     )
