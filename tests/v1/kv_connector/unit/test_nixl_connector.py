@@ -5063,6 +5063,19 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_kv_identity_in_compatibility_hash():
+    """Engines whose KV identities differ fail the handshake."""
+
+    def compat_hash(kv_identity: str) -> str:
+        config = create_vllm_config()
+        config.cache_config.kv_identity = kv_identity
+        return compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert compat_hash("a") != compat_hash("b")
+    assert compat_hash("a") == compat_hash("a")
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
 def test_mamba_checkpoint_backoff_compatibility_hash(mode):
     # Push mode registers D's blocks at the cut D mirrors before P computes, so
