@@ -60,6 +60,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
+from vllm.v1.core.sched.realized_tau import RealizedTauController, RealizedTauState
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -104,6 +105,7 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    realized_tau_controller: RealizedTauController | None = None
 
     def __init__(
         self,
@@ -383,6 +385,17 @@ class Scheduler(SchedulerInterface):
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
+        if (
+            speculative_config is not None
+            and speculative_config.enable_realized_tau_fallback
+        ):
+            self.realized_tau_controller = RealizedTauController(
+                trip_threshold=speculative_config.realized_tau_trip_threshold,
+                recovery_threshold=speculative_config.realized_tau_recovery_threshold,
+                min_sample_steps=speculative_config.realized_tau_min_sample_steps,
+                probe_interval=speculative_config.realized_tau_probe_interval,
+            )
+            self._draft_proposal_epochs: dict[str, int] = {}
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -1520,6 +1533,11 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and (
+                            self.realized_tau_controller is None
+                            or self.realized_tau_controller.state
+                            == RealizedTauState.ACTIVE
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1991,6 +2009,20 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        tau_controller = self.realized_tau_controller
+        if tau_controller is not None:
+            proposal_req_ids = []
+            if num_spec_tokens_to_schedule > 0 and drafts_needed:
+                for req_id, num_tokens in num_scheduled_tokens.items():
+                    request = self.requests[req_id]
+                    if not self._drafts_unused(
+                        request, request.num_computed_tokens, num_tokens
+                    ):
+                        proposal_req_ids.append(req_id)
+            num_spec_tokens_to_schedule = tau_controller.select_k(
+                num_spec_tokens_to_schedule,
+                drafts_needed=bool(proposal_req_ids),
+            )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2021,6 +2053,24 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+
+        if tau_controller is not None:
+            # Each request verifies drafts from its last scheduled step. Save
+            # that epoch with the in-flight output before tagging new proposals.
+            proposal_epochs = self._draft_proposal_epochs
+            for req_id in self.finished_req_ids | self.reset_preempted_req_ids:
+                proposal_epochs.pop(req_id, None)
+            verification_epochs = {}
+            for req_id in num_scheduled_tokens:
+                if (epoch := proposal_epochs.pop(req_id, None)) is not None:
+                    verification_epochs[req_id] = epoch
+            if num_spec_tokens_to_schedule > 0:
+                proposal_epochs.update(
+                    dict.fromkeys(proposal_req_ids, tau_controller.epoch)
+                )
+            scheduler_output.realized_tau_verification_epochs = (
+                verification_epochs or None
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -2698,6 +2748,10 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         num_drafted_tokens_per_req = model_runner_output.num_drafted_tokens_per_req
         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
+        tau_controller = self.realized_tau_controller
+        verification_epochs = scheduler_output.realized_tau_verification_epochs
+        tau_attempted = False
+        tau_drafts = tau_accepted = 0
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
@@ -2804,6 +2858,15 @@ class Scheduler(SchedulerInterface):
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
+            tau_attempt = (
+                verification_epochs is not None
+                and tau_controller is not None
+                and not output_is_stale
+                and bool(generated_token_ids)
+                and verification_epochs.get(req_id) == tau_controller.epoch
+            )
+            if tau_attempt:
+                tau_attempted = True
 
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
@@ -2825,6 +2888,14 @@ class Scheduler(SchedulerInterface):
                     num_draft_tokens = num_verified = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                if (
+                    tau_attempt
+                    and num_drafted_tokens_per_req is not None
+                    and num_draft_tokens > 0
+                    and num_verified > 0
+                ):
+                    tau_drafts += 1
+                    tau_accepted += num_accepted
                 num_rejected = len(scheduled_spec_token_ids) - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
@@ -3040,6 +3111,9 @@ class Scheduler(SchedulerInterface):
                     outputs[request.client_index].append(
                         EngineCoreOutput(req_id, [], remaining_prefill_tokens=remaining)
                     )
+
+        if tau_controller is not None and tau_attempted:
+            tau_controller.observe(tau_drafts, tau_accepted)
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
