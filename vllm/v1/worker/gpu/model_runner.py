@@ -2150,7 +2150,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
-        if self.uses_inputs_embeds and self.is_first_pp_rank:
+        if (
+            self.uses_inputs_embeds
+            and self.is_first_pp_rank
+            and not isinstance(intermediate_tensors, dict)
+        ):
             # Prepare inputs_embeds (MM encoder outputs and/or prompt_embeds
             # overlay). Only first PP rank prepares them.
             if dummy_run:

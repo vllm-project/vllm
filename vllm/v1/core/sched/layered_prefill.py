@@ -92,6 +92,16 @@ class LayeredPrefillScheduler(Scheduler):
             ),
             num_scheduled_tokens=tokens,
             total_num_scheduled_tokens=sum(tokens.values()),
+            scheduled_encoder_inputs={
+                req_id: inputs
+                for req_id, inputs in output.scheduled_encoder_inputs.items()
+                if req_id in req_ids
+            },
+            encoder_input_updates={
+                req_id: updates
+                for req_id, updates in output.encoder_input_updates.items()
+                if req_id in req_ids
+            },
         )
 
     def _enqueue_batch(self, output: SchedulerOutput) -> None:
@@ -110,6 +120,7 @@ class LayeredPrefillScheduler(Scheduler):
             preempted_req_ids=set(),
             new_block_ids_to_zero=None,
             kv_cache_block_copies=None,
+            free_encoder_mm_hashes=[],
         )
         self._pending.append(
             _PrefillBatch(
@@ -119,6 +130,8 @@ class LayeredPrefillScheduler(Scheduler):
                     first,
                     scheduled_new_reqs=[],
                     scheduled_cached_reqs=continuation,
+                    scheduled_encoder_inputs={},
+                    encoder_input_updates={},
                 ),
             )
         )
@@ -164,7 +177,12 @@ class LayeredPrefillScheduler(Scheduler):
         self.reset_preempted_req_ids = set()
         # Every rank applies housekeeping before either forward, even if its
         # local prefill stage is idle. Do not zero/copy the same KV blocks twice.
-        decode = replace(decode, new_block_ids_to_zero=None, kv_cache_block_copies=None)
+        decode = replace(
+            decode,
+            new_block_ids_to_zero=None,
+            kv_cache_block_copies=None,
+            free_encoder_mm_hashes=[],
+        )
         paused = self._pause_state == PauseState.PAUSED_ALL
         if not paused and self._stages[0] is None and self._pending:
             self._stages[0] = self._pending.popleft()
@@ -184,6 +202,7 @@ class LayeredPrefillScheduler(Scheduler):
                     preempted_req_ids=preempted,
                     new_block_ids_to_zero=housekeeping.new_block_ids_to_zero,
                     kv_cache_block_copies=housekeeping.kv_cache_block_copies,
+                    free_encoder_mm_hashes=housekeeping.free_encoder_mm_hashes,
                 )
             )
 
@@ -228,14 +247,9 @@ class LayeredPrefillScheduler(Scheduler):
             layered_decode_output=decode,
             layered_completion_output=completed,
         )
-        if self.skip_idle_steps and output.total_num_scheduled_tokens:
-            # The base schedule() latches an "idle step" when its own output has
-            # no tokens, and only clears it when update_from_output sees that
-            # same object. This schedule returns a derived output and hands the
-            # completion output to update_from_output, so the identity check
-            # never matches and a group tick (housekeeping has no tokens, the
-            # retained batch does) would latch the scheduler shut for good.
-            self._idle_step = None
+        if self._idle_step is housekeeping:
+            # Retirement sees the completion output after the local forwards.
+            self._idle_step = None if output.total_num_scheduled_tokens else completed
         return output
 
     def _schedule_available(

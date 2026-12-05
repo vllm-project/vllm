@@ -10560,17 +10560,64 @@ def test_layered_prefill_publishes_only_written_kv():
     assert request.num_computed_tokens >= 32
 
 
-def test_layered_prefill_pause_preserves_local_group():
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_layered_prefill_resumes_after_aborting_a_paused_batch_member(
+    async_scheduling,
+):
     scheduler = create_layered_scheduler(
-        model="Qwen/Qwen3-0.6B", pipeline_parallel_size=2, num_layer_groups=2
+        model="Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=2,
+        num_layer_groups=2,
+        async_scheduling=async_scheduling,
     )
-    (request,) = create_requests(num_requests=1)
-    scheduler.add_request(request)
-    scheduler.schedule()
+    aborted, retained = create_requests(num_requests=2)
+    scheduler.add_request(aborted)
+    scheduler.add_request(retained)
+    scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
+
     scheduler.set_pause_state(PauseState.PAUSED_ALL)
-    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    scheduler.finish_requests(aborted.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.should_schedule()
+    paused = scheduler.schedule()
+    assert paused.total_num_scheduled_tokens == 0
+    scheduler.update_from_output(paused, EMPTY_MODEL_RUNNER_OUTPUT)
+
     scheduler.set_pause_state(PauseState.UNPAUSED)
-    assert scheduler.schedule().layered_prefill_outputs[0].layer_group_idx == 1
+    assert scheduler.should_schedule()
+    local = scheduler.schedule().layered_prefill_outputs[0]
+    assert local.layer_group_idx == 1
+    assert list(local.num_scheduled_tokens) == [retained.request_id]
+
+
+def test_layered_prefill_encodes_multimodal_inputs_once():
+    scheduler = create_layered_scheduler(
+        model="Qwen/Qwen3.5-2B",
+        pipeline_parallel_size=2,
+        num_layer_groups=2,
+    )
+    image, text = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        mm_hashes_list=[["image"], []],
+        mm_positions=[[PlaceholderRange(offset=0, length=4)], []],
+    )
+    scheduler.add_request(image)
+    scheduler.add_request(text)
+    first = scheduler.schedule()
+    assert first.layered_prefill_outputs[0].scheduled_encoder_inputs == {
+        image.request_id: [0]
+    }
+    assert first.layered_decode_output.scheduled_encoder_inputs == {}
+    scheduler.update_from_output(first, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    continued = scheduler.schedule()
+    assert continued.layered_prefill_outputs[0].scheduled_encoder_inputs == {}
+    scheduler.update_from_output(continued, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler.finish_requests(image.request_id, RequestStatus.FINISHED_ABORTED)
+
+    downstream = scheduler.schedule().layered_prefill_outputs[1]
+    assert list(downstream.num_scheduled_tokens) == [text.request_id]
+    assert downstream.scheduled_encoder_inputs == {}
 
 
 def test_layered_prefill_commits_each_token_chunk_once():
