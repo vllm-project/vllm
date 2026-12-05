@@ -146,10 +146,6 @@ _BACKEND_SPECS = {
 assert frozenset(_BACKEND_SPECS) == FLASHINFER_MOE_EP_BACKENDS
 
 
-def is_flashinfer_moe_ep_backend(moe_backend: str) -> bool:
-    return moe_backend in _BACKEND_SPECS
-
-
 def flashinfer_moe_ep_backend_spec(
     moe_backend: str,
 ) -> FlashInferMoeEpBackendSpec:
