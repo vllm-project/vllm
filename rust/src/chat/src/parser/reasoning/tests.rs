@@ -111,6 +111,29 @@ fn factory_resolves_minimax_m3_before_generic_minimax() {
 }
 
 #[test]
+fn factory_routes_nemotron_v3_only_for_nemotron_models() {
+    let factory = ReasoningParserFactory::new();
+    for model in [
+        "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16",
+        "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
+    ] {
+        assert_eq!(
+            factory.resolve_name_for_model(model),
+            Some(names::NEMOTRON_V3),
+            "{model}"
+        );
+    }
+    // An automatic match that cannot build refuses startup, so `nano` alone
+    // must not select a parser for unrelated models.
+    assert_eq!(
+        factory.resolve_name_for_model("nanonets/Nanonets-OCR-s"),
+        None
+    );
+}
+
+#[test]
 fn factory_rejects_unknown_parser_names() {
     let tokenizer = Arc::new(TestTokenizer::new());
     let factory = ReasoningParserFactory::new();
