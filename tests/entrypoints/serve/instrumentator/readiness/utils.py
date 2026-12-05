@@ -10,23 +10,27 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+from .fault_injection import FAULT_DIR_ENV
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 
+STALL_TIMEOUT_S = 5.0
 PROBE_TIMEOUT_S = 5.0
-DETECT_DEADLINE_S = PROBE_TIMEOUT_S + 15.0
+DETECT_DEADLINE_S = STALL_TIMEOUT_S + PROBE_TIMEOUT_S + 15.0
 
 
 class ReadyProbeServer:
     """A vLLM server with fault injection hooks and readiness helpers."""
 
-    def __init__(self, server: RemoteOpenAIServer, model: str):
+    def __init__(self, server: RemoteOpenAIServer, model: str, fault_dir: Path | None):
         self.server = server
         self.model = model
+        self.fault_dir = fault_dir
 
     def _health_generate(self) -> requests.Response:
         return requests.get(
             self.server.url_for("health_generate"),
-            params={"timeout_s": PROBE_TIMEOUT_S},
+            params={"timeout_s": PROBE_TIMEOUT_S, "stall_timeout_s": STALL_TIMEOUT_S},
             timeout=30,
         )
 
@@ -55,6 +59,14 @@ class ReadyProbeServer:
                     return resp.json()
             time.sleep(0.5)
         return None
+
+    def wait_until_ready(self) -> bool:
+        start = time.monotonic()
+        while time.monotonic() - start < DETECT_DEADLINE_S:
+            if self.status() == 200:
+                return True
+            time.sleep(0.5)
+        return False
 
     def stays_ready(self, duration_s: float) -> bool:
         start = time.monotonic()
@@ -135,9 +147,24 @@ class ReadyProbeServer:
         else:
             call()
 
+    @contextmanager
+    def fault(self, name: str):
+        """Hold a scheduler fault flag; the server needs a `fault_dir`."""
+        assert self.fault_dir is not None
+        flag = self.fault_dir / name
+        flag.touch()
+        try:
+            yield
+        finally:
+            flag.unlink(missing_ok=True)
+
 
 @contextmanager
-def ready_probe_server(model: str, extra_args: list[str]):
+def ready_probe_server(
+    model: str, extra_args: list[str], fault_dir: Path | None = None
+):
+    """Start a server with fault injection hooks. With `fault_dir`, the
+    scheduler can be stalled through flag files there."""
     env = {
         "VLLM_SERVER_DEV_MODE": "1",
         # The engine processes import the fault injection classes by name.
@@ -164,5 +191,11 @@ def ready_probe_server(model: str, extra_args: list[str]):
         f"{__package__}.fault_injection.FaultInjectionWorkerExtension",
         *extra_args,
     ]
+    if fault_dir is not None:
+        env[FAULT_DIR_ENV] = str(fault_dir)
+        args += [
+            "--scheduler-cls",
+            f"{__package__}.fault_injection.FaultInjectionScheduler",
+        ]
     with RemoteOpenAIServer(model, args, env_dict=env) as server:
-        yield ReadyProbeServer(server, model)
+        yield ReadyProbeServer(server, model, fault_dir)

@@ -109,7 +109,11 @@ impl Llm for GrpcLlm {
         self.readiness.clone()
     }
 
-    async fn check_health_generate(&self, _timeout: Duration) -> std::result::Result<(), NotReady> {
+    async fn check_health_generate(
+        &self,
+        _timeout: Duration,
+        _stall_timeout: Option<Duration>,
+    ) -> std::result::Result<(), NotReady> {
         // The worker decides, and its `vllm.Inference` health, which this
         // client already watches, is what it publishes.
         match *self.readiness.borrow() {
@@ -406,11 +410,11 @@ mod tests {
         let timeout = Duration::from_secs(1);
 
         readiness.wait_for(|ready| *ready).await.unwrap();
-        assert_eq!(llm.check_health_generate(timeout).await, Ok(()));
+        assert_eq!(llm.check_health_generate(timeout, None).await, Ok(()));
         reporter.set_service_status("vllm.Inference", ServingStatus::NotServing).await;
         readiness.wait_for(|ready| !*ready).await.unwrap();
         assert_eq!(
-            llm.check_health_generate(timeout).await,
+            llm.check_health_generate(timeout, None).await,
             Err(NotReady::RemoteNotServing)
         );
         drop(server);

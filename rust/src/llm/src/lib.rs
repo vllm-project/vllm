@@ -106,10 +106,16 @@ pub trait Llm: Any + Send + Sync {
     }
 
     /// Check that this `Llm` can run the model now, for a generation
-    /// readiness probe, waiting at most `timeout` for an answer.
+    /// readiness probe, waiting at most `timeout` for an answer. A busy engine
+    /// with no progress for longer than `stall_timeout` is not ready; `None`
+    /// disables that check.
     // TODO: unify with `subscribe_readiness`: both report whether this `Llm`
     // can serve now, one pushed without a reason, one pulled from a fresh probe.
-    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
+    async fn check_health_generate(
+        &self,
+        timeout: Duration,
+        stall_timeout: Option<Duration>,
+    ) -> std::result::Result<(), NotReady>;
 
     /// Submit one tokenized request and stream its outputs. Dropping the
     /// stream before the terminal output aborts the request.
@@ -458,8 +464,12 @@ impl Llm for EngineCoreLlm {
         self.client.subscribe_readiness()
     }
 
-    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady> {
-        self.client.check_health_generate(timeout).await
+    async fn check_health_generate(
+        &self,
+        timeout: Duration,
+        stall_timeout: Option<Duration>,
+    ) -> std::result::Result<(), NotReady> {
+        self.client.check_health_generate(timeout, stall_timeout).await
     }
 
     async fn generate_n(

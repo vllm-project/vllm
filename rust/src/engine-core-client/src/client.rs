@@ -1053,12 +1053,15 @@ impl EngineCoreClient {
 
     /// Check that every engine can run the model now, as Python's
     /// `AsyncLLM.check_health_generate`, waiting at most `timeout` for their
-    /// answers: an idle engine runs a forward probe before it answers.
+    /// answers: an idle engine runs a forward probe before it answers. A busy
+    /// engine with no progress for longer than `stall_timeout` is stalled;
+    /// `None` disables the check.
     pub async fn check_health_generate(
         &self,
         timeout: Duration,
+        stall_timeout: Option<Duration>,
     ) -> std::result::Result<(), NotReady> {
-        self.inner.health_probes().check(&self.inner, timeout).await
+        self.inner.health_probes().check(&self.inner, timeout, stall_timeout).await
     }
 
     /// Return whether the engine is currently sleeping at any level.

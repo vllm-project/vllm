@@ -78,6 +78,7 @@ impl Llm for TestLlm {
     async fn check_health_generate(
         &self,
         _timeout: std::time::Duration,
+        _stall_timeout: Option<std::time::Duration>,
     ) -> Result<(), vllm_llm::NotReady> {
         Ok(())
     }

@@ -5,10 +5,12 @@
 //! Python's `AsyncLLM.check_health_generate`.
 //!
 //! Each engine answers a `check_health_generate` utility call between steps,
-//! running a forward probe when idle. A call sent to an engine cannot be taken
-//! back, and a wedged engine queues every call it is sent, so each engine has
-//! at most one probe in flight: callers share it, and a caller that stops
-//! waiting leaves it running for the next one.
+//! running a forward probe when idle; a busy engine also reports how long its
+//! steps have made no progress, and each caller applies its own stall timeout.
+//! A call sent to an engine cannot be taken back, and a wedged engine queues
+//! every call it is sent, so each engine has at most one probe in flight:
+//! callers share it, and a caller that stops waiting leaves it running for the
+//! next one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +23,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::client::imp::ClientInner;
-use crate::protocol::utility::EngineHealthState;
+use crate::protocol::utility::{EngineHealth, EngineHealthState};
 use crate::transport::{ConnectedEngine, EngineId};
 
 /// Why the engines are not ready to serve generation requests.
@@ -33,6 +35,12 @@ pub enum NotReady {
     /// Some engines are sleeping or paused.
     #[error("Engine is sleeping or paused (engine ranks: {engine_ranks:?})")]
     Sleeping { engine_ranks: Vec<u32> },
+    /// Some busy engines made no progress for longer than the stall timeout.
+    #[error("EngineCore made no progress for {}s (engine ranks: {engine_ranks:?})", stall_timeout.as_secs_f64())]
+    Stalled {
+        engine_ranks: Vec<u32>,
+        stall_timeout: Duration,
+    },
     /// Some engines did not answer the probe within the timeout.
     #[error("Health check timed out after {}s (engine ranks: {engine_ranks:?})", timeout.as_secs_f64())]
     ProbeTimeout {
@@ -51,7 +59,7 @@ pub enum NotReady {
     RemoteNotServing,
 }
 
-type ProbeOutput = Result<EngineHealthState, String>;
+type ProbeOutput = Result<EngineHealth, String>;
 
 /// One `check_health_generate` call to one engine. Its own task records the
 /// answer, so the probe finishes, and is seen as finished, whether or not
@@ -75,9 +83,7 @@ impl Probe {
             let output = call
                 .call_utility_on(&[engine_id], "check_health_generate", (), None)
                 .await
-                .map(|mut states: Vec<EngineHealthState>| {
-                    states.pop().expect("one result per engine")
-                })
+                .map(|mut states: Vec<EngineHealth>| states.pop().expect("one result per engine"))
                 .map_err(|error| error.to_report_string());
             output_tx.send_replace(Some(output));
         });
@@ -167,8 +173,15 @@ impl HealthProbes {
         }
     }
 
-    /// Probe every engine, waiting at most `timeout` in total.
-    pub async fn check(&self, inner: &Arc<ClientInner>, timeout: Duration) -> Result<(), NotReady> {
+    /// Probe every engine, waiting at most `timeout` in total. A busy engine
+    /// with no progress for longer than `stall_timeout` is stalled; `None`
+    /// disables the check.
+    pub async fn check(
+        &self,
+        inner: &Arc<ClientInner>,
+        timeout: Duration,
+        stall_timeout: Option<Duration>,
+    ) -> Result<(), NotReady> {
         if !inner.is_healthy() {
             return Err(NotReady::EngineDead);
         }
@@ -194,19 +207,40 @@ impl HealthProbes {
         }
 
         let mut sleeping = Vec::new();
+        let mut stalled = Vec::new();
         let mut timed_out = Vec::new();
         let mut failed = Vec::new();
         for (rank, answer) in self.ranks().into_iter().zip(answers) {
             match answer {
                 None => timed_out.push(rank),
-                Some(Ok(EngineHealthState::Sleeping)) => sleeping.push(rank),
-                Some(Ok(EngineHealthState::Ok | EngineHealthState::Busy)) => {}
+                Some(Ok(EngineHealth {
+                    state,
+                    seconds_since_progress,
+                })) => match state {
+                    EngineHealthState::Sleeping => sleeping.push(rank),
+                    EngineHealthState::Busy
+                        if stall_timeout
+                            .is_some_and(|stall| seconds_since_progress > stall.as_secs_f64()) =>
+                    {
+                        stalled.push(rank)
+                    }
+                    EngineHealthState::Ok | EngineHealthState::Busy => {}
+                },
                 Some(Err(error)) => failed.push((rank, error)),
             }
         }
+        // The same precedence as Python's.
         if !sleeping.is_empty() {
             return Err(NotReady::Sleeping {
                 engine_ranks: sleeping,
+            });
+        }
+        if let Some(stall_timeout) = stall_timeout
+            && !stalled.is_empty()
+        {
+            return Err(NotReady::Stalled {
+                engine_ranks: stalled,
+                stall_timeout,
             });
         }
         if !timed_out.is_empty() {
@@ -253,13 +287,16 @@ mod tests {
         payload[1].as_u64().expect("call id")
     }
 
-    /// Answer the probe `call_id` with `state`.
-    async fn answer(push: &mut PushSocket, call_id: u64, state: &str) {
+    /// Answer the probe `call_id` with `state` and the seconds since progress,
+    /// as Python's `(state, seconds_since_progress)` pair.
+    async fn answer(push: &mut PushSocket, call_id: u64, state: &str, seconds_since_progress: f64) {
         let output = EngineCoreOutputs::from(UtilityCallOutput {
             output: UtilityOutput {
                 call_id: call_id.into(),
                 failure_message: None,
-                result: Some(UtilityResultEnvelope::without_type_info(Value::from(state))),
+                result: Some(UtilityResultEnvelope::without_type_info(Value::Array(
+                    vec![Value::from(state), Value::from(seconds_since_progress)],
+                ))),
             },
             ..Default::default()
         });
@@ -321,14 +358,14 @@ mod tests {
                     move |dealer, push| {
                         Box::pin(async move {
                             let call_id = recv_probe(dealer).await;
-                            answer(push, call_id, state).await;
+                            answer(push, call_id, state, 0.0).await;
                         })
                     },
                 )
             });
         let client = connect(handshake, &ipc, 2).await;
 
-        let result = client.check_health_generate(Duration::from_secs(5)).await;
+        let result = client.check_health_generate(Duration::from_secs(5), None).await;
         assert_eq!(
             result,
             Err(NotReady::Sleeping {
@@ -336,6 +373,83 @@ mod tests {
             })
         );
 
+        for (shutdown, task) in engines {
+            let _ = shutdown.send(());
+            task.await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_caller_applies_its_own_stall_timeout() {
+        let ipc = IpcNamespace::new().unwrap();
+        let handshake = ipc.handshake_endpoint();
+        // A busy engine whose steps have made no progress for 61 s.
+        let (shutdown, task) =
+            spawn_mock_engine_task(handshake.clone(), b"\x00\x00", |dealer, push| {
+                Box::pin(async move {
+                    for _ in 0..3 {
+                        let call_id = recv_probe(dealer).await;
+                        answer(push, call_id, "busy", 61.0).await;
+                    }
+                })
+            });
+        let client = connect(handshake, &ipc, 1).await;
+        let timeout = Duration::from_secs(5);
+
+        assert_eq!(
+            client.check_health_generate(timeout, Some(Duration::from_secs(60))).await,
+            Err(NotReady::Stalled {
+                engine_ranks: vec![0],
+                stall_timeout: Duration::from_secs(60),
+            })
+        );
+        assert_eq!(
+            client.check_health_generate(timeout, Some(Duration::from_secs(120))).await,
+            Ok(())
+        );
+        assert_eq!(client.check_health_generate(timeout, None).await, Ok(()));
+
+        let _ = shutdown.send(());
+        task.await.unwrap();
+        client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_engine_is_reported_before_a_probe_timeout() {
+        let ipc = IpcNamespace::new().unwrap();
+        let handshake = ipc.handshake_endpoint();
+        // Rank 0 is busy without progress; rank 1 never answers.
+        let engines = [("engine-0", 0, true), ("engine-1", 1, false)].map(|(id, rank, answers)| {
+            let mut ready = default_ready_response();
+            ready.data_parallel_rank = rank;
+            spawn_mock_engine_task_with_ready(
+                handshake.clone(),
+                EngineId::from(id.as_bytes().to_vec()),
+                ready,
+                move |dealer, push| {
+                    Box::pin(async move {
+                        let call_id = recv_probe(dealer).await;
+                        if answers {
+                            answer(push, call_id, "busy", 61.0).await;
+                        }
+                    })
+                },
+            )
+        });
+        let client = connect(handshake, &ipc, 2).await;
+        let result = client
+            .check_health_generate(Duration::from_secs(2), Some(Duration::from_secs(60)))
+            .await;
+        // The same precedence as Python's: sleeping, stalled, probe_timeout,
+        // probe_failed.
+        assert_eq!(
+            result,
+            Err(NotReady::Stalled {
+                engine_ranks: vec![0],
+                stall_timeout: Duration::from_secs(60),
+            })
+        );
         for (shutdown, task) in engines {
             let _ = shutdown.send(());
             task.await.unwrap();
@@ -355,22 +469,22 @@ mod tests {
                     let call_id = recv_probe(dealer).await;
                     go_rx.await.unwrap();
                     quiet_tx.send(stays_quiet(dealer).await).unwrap();
-                    answer(push, call_id, "ok").await;
+                    answer(push, call_id, "ok", 0.0).await;
                 })
             });
         let client = connect(handshake, &ipc, 1).await;
 
         let timeout = Duration::from_millis(50);
         assert_eq!(
-            client.check_health_generate(timeout).await,
+            client.check_health_generate(timeout, None).await,
             timed_out(timeout)
         );
         assert_eq!(
-            client.check_health_generate(timeout).await,
+            client.check_health_generate(timeout, None).await,
             timed_out(timeout)
         );
         // A third caller joins the probe while the engine still holds it.
-        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5)));
+        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5), None));
         assert!(poll!(check.as_mut()).is_pending());
         go_tx.send(()).unwrap();
         // The one probe every caller shares is the one the engine answers.
@@ -393,16 +507,16 @@ mod tests {
                     // Answer the first probe late, as `ok`; the engine then sleeps.
                     let call_id = recv_probe(dealer).await;
                     go_rx.await.unwrap();
-                    answer(push, call_id, "ok").await;
+                    answer(push, call_id, "ok", 0.0).await;
                     let call_id = recv_probe(dealer).await;
-                    answer(push, call_id, "sleeping").await;
+                    answer(push, call_id, "sleeping", 0.0).await;
                 })
             });
         let client = connect(handshake, &ipc, 1).await;
 
         let timeout = Duration::from_millis(50);
         assert_eq!(
-            client.check_health_generate(timeout).await,
+            client.check_health_generate(timeout, None).await,
             timed_out(timeout)
         );
         go_tx.send(()).unwrap();
@@ -411,7 +525,7 @@ mod tests {
         first.wait().await;
         assert!(first.is_finished());
 
-        let result = client.check_health_generate(Duration::from_secs(5)).await;
+        let result = client.check_health_generate(Duration::from_secs(5), None).await;
         assert_eq!(
             result,
             Err(NotReady::Sleeping {
@@ -439,7 +553,7 @@ mod tests {
 
         // A pause on its way to the engine.
         let pause = client.inner.readiness().withdraw_until_recheck();
-        let result = client.check_health_generate(Duration::from_secs(5)).await;
+        let result = client.check_health_generate(Duration::from_secs(5), None).await;
         assert_eq!(
             result,
             Err(NotReady::Sleeping {
@@ -465,12 +579,12 @@ mod tests {
                     // The engine answers before the pause reaches it.
                     let call_id = recv_probe(dealer).await;
                     go_rx.await.unwrap();
-                    answer(push, call_id, "ok").await;
+                    answer(push, call_id, "ok", 0.0).await;
                 })
             });
         let client = connect(handshake, &ipc, 1).await;
 
-        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5)));
+        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5), None));
         assert!(poll!(check.as_mut()).is_pending());
         let pause = client.inner.readiness().withdraw_until_recheck();
         go_tx.send(()).unwrap();
@@ -501,22 +615,22 @@ mod tests {
                     let call_id = recv_probe(dealer).await;
                     go_rx.await.unwrap();
                     quiet_tx.send(stays_quiet(dealer).await).unwrap();
-                    answer(push, call_id, "ok").await;
+                    answer(push, call_id, "ok", 0.0).await;
                     let call_id = recv_probe(dealer).await;
-                    answer(push, call_id, "sleeping").await;
+                    answer(push, call_id, "sleeping", 0.0).await;
                 })
             });
         let client = connect(handshake, &ipc, 1).await;
 
         let timeout = Duration::from_millis(50);
         assert_eq!(
-            client.check_health_generate(timeout).await,
+            client.check_health_generate(timeout, None).await,
             timed_out(timeout)
         );
         // A control call ends while the probe is in flight.
         drop(client.inner.readiness().recheck_after_call());
         // The next caller finds the stale probe still in flight.
-        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5)));
+        let mut check = Box::pin(client.check_health_generate(Duration::from_secs(5), None));
         assert!(poll!(check.as_mut()).is_pending());
         go_tx.send(()).unwrap();
 

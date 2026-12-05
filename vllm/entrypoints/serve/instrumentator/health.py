@@ -42,18 +42,22 @@ async def health(raw_request: Request) -> Response:
     },
 )
 async def health_generate(
-    raw_request: Request, timeout_s: Annotated[float, Query(gt=0)] = 20.0
+    raw_request: Request,
+    timeout_s: Annotated[float, Query(gt=0)] = 20.0,
+    stall_timeout_s: Annotated[float, Query(ge=0)] = 60.0,
 ) -> Response:
-    """Generation readiness check: 503 when an engine rank cannot run the model.
+    """Generation readiness check: 503 when an engine rank cannot run the model
+    or is not making progress.
 
     `timeout_s` is how long to wait for each engine rank before reporting
-    `probe_timeout`.
+    `probe_timeout`. A busy engine rank with no progress for `stall_timeout_s`
+    is `stalled` (0 disables the check).
     """
     client = engine_client(raw_request)
     if client is None:
         return Response(status_code=200)
     try:
-        await client.check_health_generate(timeout_s)
+        await client.check_health_generate(timeout_s, stall_timeout_s)
         return Response(status_code=200)
     except EngineDeadError:
         content = {"status": "not_ready", "reason": "engine_dead"}

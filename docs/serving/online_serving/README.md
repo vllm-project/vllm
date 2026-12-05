@@ -109,10 +109,13 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 | `sleeping` | An engine rank is sleeping or paused, e.g. during a weight sync. |
 | `probe_timeout` | An engine rank did not answer in time. Its busy loop is blocked, e.g. in a hung collective, or a single step is taking longer than the timeout. |
 | `probe_failed` | The GPU probe on an idle engine rank raised an error. |
+| `stalled` | A busy engine rank has made no progress for `stall_timeout_s`, e.g. the scheduler holds requests but schedules nothing. |
 
-A busy engine rank is reported ready without extra GPU work. An idle rank runs one dummy forward pass on every worker. For MoE models with data parallelism, idle ranks only check that the engine answers, because a dummy batch outside a DP wave could deadlock.
+A busy engine rank that is making progress is reported ready without extra GPU work. An idle rank runs one dummy forward pass on every worker. For MoE models with data parallelism, idle ranks only check that the engine answers, because a dummy batch outside a DP wave could deadlock.
 
 The `timeout_s` query parameter sets how long to wait for each engine rank before reporting `probe_timeout` (default 20 s), e.g. `/health_generate?timeout_s=10`.
+
+The `stall_timeout_s` query parameter sets how long a busy engine rank may go without progress before it is reported as `stalled` (default 60 s, `0` disables the check). Progress means a step that runs the model (or, on an encoder-only instance, schedules tokens), or one that leaves no unfinished requests (e.g. only KV-connector cleanup is left). Requests that wait on something outside the engine for longer than `stall_timeout_s`, such as remote KV in a disaggregated prefill/decode setup or a long structured-output grammar compile, also count as a stall; raise or disable the timeout for such deployments.
 
 Use `/health_generate` for readiness checks and keep `/health` for liveness checks, so that a sleeping or temporarily slow server is taken out of rotation instead of restarted. `/health_generate` is not authenticated with `--api-key`, like `/health`.
 

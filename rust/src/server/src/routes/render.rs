@@ -58,7 +58,9 @@ async fn health() -> StatusCode {
 async fn health_generate(
     params: Result<Query<HealthGenerateParams>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
-    params?.0.timeout()?;
+    let params = params?.0;
+    params.timeout()?;
+    params.stall_timeout()?;
     Ok(StatusCode::OK)
 }
 

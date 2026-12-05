@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime fault injection for `/health_generate` end-to-end tests.
 
-Loaded into the server via `--worker-extension-cls`. Worker faults are
-triggered through the dev `/collective_rpc` endpoint, which only forwards
-strings.
+Loaded into the server via `--scheduler-cls` / `--worker-extension-cls`.
+Scheduler faults are toggled with flag files under `$VLLM_READY_FAULT_DIR`
+(the scheduler lives in the EngineCore process). Worker faults are triggered
+through the dev `/collective_rpc` endpoint, which only forwards strings.
 """
 
+import os
 from typing import Any
 
 import torch
 
 from vllm.config import VllmConfig
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+FAULT_DIR_ENV = "VLLM_READY_FAULT_DIR"
+SCHEDULER_STALL = "scheduler_stall"
 
 
 def _launch_illegal_memory_access() -> None:
@@ -24,6 +30,29 @@ def _launch_illegal_memory_access() -> None:
 
     buf = torch.empty(1, device="cuda", dtype=torch.float32)
     _oob_store[(1,)](buf, 1 << 42)
+
+
+class FaultInjectionScheduler(AsyncScheduler):
+    """While the `scheduler_stall` flag exists, schedule zero tokens.
+
+    Mimics #45388: requests stay waiting but no tokens are ever scheduled,
+    while the EngineCore busy loop keeps spinning.
+    """
+
+    max_num_scheduled_tokens: int
+
+    def schedule(self, *args, **kwargs):
+        fault_dir = os.environ.get(FAULT_DIR_ENV)
+        if fault_dir is None or not os.path.exists(
+            os.path.join(fault_dir, SCHEDULER_STALL)
+        ):
+            return super().schedule(*args, **kwargs)
+        saved = self.max_num_scheduled_tokens
+        self.max_num_scheduled_tokens = 0
+        try:
+            return super().schedule(*args, **kwargs)
+        finally:
+            self.max_num_scheduled_tokens = saved
 
 
 class FaultInjectionWorkerExtension:

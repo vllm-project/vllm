@@ -89,6 +89,9 @@ from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
 
+# An EngineCore's health state and, if busy, the seconds since its last progress.
+ProbeResult = tuple[EngineHealthState, float]
+
 
 class InputStreamError(Exception):
     """Wrapper for errors from the input stream generator.
@@ -213,7 +216,7 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
+        self._health_probe_tasks: dict[int, asyncio.Task[ProbeResult]] = {}
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
@@ -1178,15 +1181,19 @@ class AsyncLLM(EngineClient):
         if self.errored:
             raise self.dead_error
 
-    async def check_health_generate(self, timeout_s: float) -> None:
-        """Check that every EngineCore can run the model.
+    async def check_health_generate(
+        self, timeout_s: float, stall_timeout_s: float = 0.0
+    ) -> None:
+        """Check that every EngineCore can make progress.
 
-        Each EngineCore reports whether it is sleeping or busy; an idle one
-        runs a forward probe.
+        Each EngineCore reports whether it is sleeping, or busy and for how
+        long it has made no progress; an idle one runs a forward probe.
 
         Args:
             timeout_s: How long to wait for each EngineCore before reporting
                 `probe_timeout`.
+            stall_timeout_s: A busy EngineCore with no progress for this long
+                is `stalled`. 0 disables the check.
 
         Raises:
             EngineDeadError: If the EngineCore is dead.
@@ -1200,9 +1207,9 @@ class AsyncLLM(EngineClient):
         # asyncio.wait never cancels the probes, so a caller timing out or
         # disconnecting leaves them running for the next caller.
         await asyncio.wait(tasks.values(), timeout=timeout_s)
-        self._raise_if_unhealthy(tasks, timeout_s)
+        self._raise_if_unhealthy(tasks, timeout_s, stall_timeout_s)
 
-    def _health_probe_task(self, engine_rank: int) -> asyncio.Task[EngineHealthState]:
+    def _health_probe_task(self, engine_rank: int) -> asyncio.Task[ProbeResult]:
         """Concurrent `/health_generate` callers share one in-flight probe per
         engine."""
         task = self._health_probe_tasks.get(engine_rank)
@@ -1218,10 +1225,11 @@ class AsyncLLM(EngineClient):
 
     def _raise_if_unhealthy(
         self,
-        tasks: dict[int, asyncio.Task[EngineHealthState]],
+        tasks: dict[int, asyncio.Task[ProbeResult]],
         timeout: float,
+        stall_timeout_s: float,
     ) -> None:
-        states: dict[int, EngineHealthState] = {}
+        states: dict[int, ProbeResult] = {}
         timed_out: list[int] = []
         failed: dict[int, BaseException] = {}
         for rank, task in tasks.items():
@@ -1239,12 +1247,25 @@ class AsyncLLM(EngineClient):
                 states[rank] = task.result()
 
         def ranks_in(state: EngineHealthState) -> list[int]:
-            return [rank for rank, s in states.items() if s == state]
+            return [rank for rank, (s, _) in states.items() if s == state]
 
         if sleeping := ranks_in(EngineHealthState.SLEEPING):
             raise EngineSleepingError(
                 f"Engine is sleeping or paused (engine ranks: {sleeping})",
                 engine_ranks=sleeping,
+            )
+        stalled = [
+            rank
+            for rank in ranks_in(EngineHealthState.BUSY)
+            if 0 < stall_timeout_s < states[rank][1]
+        ]
+        if stalled:
+            raise EngineUnhealthyError(
+                f"EngineCore made no progress for {stall_timeout_s:g}s "
+                f"(engine ranks: {stalled})",
+                reason="stalled",
+                engine_ranks=stalled,
+                stall_timeout_s=stall_timeout_s,
             )
         if timed_out:
             raise EngineUnhealthyError(

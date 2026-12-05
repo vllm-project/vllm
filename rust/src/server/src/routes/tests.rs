@@ -8215,7 +8215,11 @@ async fn health_generate_returns_ok_when_the_engine_can_run_the_model() {
         boxed_test_future(async move {
             for state in ["ok", "busy"] {
                 let call_id = recv_health_generate_call(dealer).await;
-                send_outputs(push, utility_outputs(call_id, utility_result_value(state))).await;
+                send_outputs(
+                    push,
+                    utility_outputs(call_id, utility_result_value((state, 0.0))),
+                )
+                .await;
             }
         })
     })
@@ -8235,7 +8239,7 @@ async fn health_generate_reports_a_sleeping_engine() {
             let call_id = recv_health_generate_call(dealer).await;
             send_outputs(
                 push,
-                utility_outputs(call_id, utility_result_value("sleeping")),
+                utility_outputs(call_id, utility_result_value(("sleeping", 0.0))),
             )
             .await;
         })
@@ -8254,6 +8258,69 @@ async fn health_generate_reports_a_sleeping_engine() {
             }))
         )
     );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_stalled_engine() {
+    // A busy engine whose steps have made no progress for 61 s.
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for _ in 0..3 {
+                let call_id = recv_health_generate_call(dealer).await;
+                send_outputs(
+                    push,
+                    utility_outputs(call_id, utility_result_value(("busy", 61.0))),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    // The default stall timeout is 60 s, as Python's.
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "stalled",
+                "message": "EngineCore made no progress for 60s (engine ranks: [0])",
+                "engine_ranks": [0],
+                "stall_timeout_s": 60.0,
+            }))
+        )
+    );
+    assert_eq!(
+        health_generate(&app, "?stall_timeout_s=120").await,
+        (StatusCode::OK, None)
+    );
+    // 0 disables the stall check.
+    assert_eq!(
+        health_generate(&app, "?stall_timeout_s=0").await,
+        (StatusCode::OK, None)
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_rejects_a_negative_stall_timeout() {
+    let (app, engine_task) =
+        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
+
+    for stall_timeout in ["-1", "nan"] {
+        let (status, body) =
+            health_generate(&app, &format!("?stall_timeout_s={stall_timeout}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{stall_timeout}");
+        assert_eq!(
+            body.expect("json body")["error"]["param"],
+            "query.stall_timeout_s",
+            "{stall_timeout}"
+        );
+    }
     engine_task.await.expect("mock engine task");
 }
 
@@ -8342,12 +8409,14 @@ async fn render_server_health_generate_is_ready_and_validates_its_query() {
         health_generate(&app, "?timeout_s=1").await,
         (StatusCode::OK, None)
     );
-    let (status, body) = health_generate(&app, "?timeout_s=0").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body.expect("json body")["error"]["param"],
-        "query.timeout_s"
-    );
+    for (query, param) in [
+        ("?timeout_s=0", "query.timeout_s"),
+        ("?stall_timeout_s=-1", "query.stall_timeout_s"),
+    ] {
+        let (status, body) = health_generate(&app, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body.expect("json body")["error"]["param"], param, "{query}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13451,6 +13520,7 @@ impl Llm for UnavailableLlm {
     async fn check_health_generate(
         &self,
         _timeout: std::time::Duration,
+        _stall_timeout: Option<std::time::Duration>,
     ) -> Result<(), vllm_llm::NotReady> {
         Err(vllm_llm::NotReady::ProbeFailed {
             engine_ranks: vec![0],
@@ -13535,6 +13605,7 @@ impl Llm for StreamErrorLlm {
     async fn check_health_generate(
         &self,
         _timeout: std::time::Duration,
+        _stall_timeout: Option<std::time::Duration>,
     ) -> Result<(), vllm_llm::NotReady> {
         Ok(())
     }

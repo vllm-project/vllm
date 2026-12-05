@@ -410,6 +410,8 @@ readinessProbe:
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
 
+The probe also returns 503 when a busy engine makes no progress for `stall_timeout_s` (60 s by default). On a decode pod in a disaggregated prefill/decode deployment, where requests can wait longer than that on remote KV, raise it or disable it with `/health_generate?timeout_s=20&stall_timeout_s=0`.
+
 ## Serving with gRPC
 
 vLLM can serve models over gRPC instead of HTTP by passing the `--grpc` flag. This requires the optional gRPC dependencies:
