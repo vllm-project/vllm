@@ -67,7 +67,12 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, merge_kwargs
+from .params import (
+    DISABLED_REASONING_EFFORTS,
+    ChatParams,
+    TokenizeParams,
+    merge_kwargs,
+)
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -612,7 +617,9 @@ class BaseRenderer(ABC, Generic[_T]):
             kwargs = merge_kwargs(
                 chat_params.chat_template_kwargs, {"reasoning_effort": effort}
             )
-            kwargs.setdefault("enable_thinking", effort != "none")
+            kwargs.setdefault(
+                "enable_thinking", effort not in DISABLED_REASONING_EFFORTS
+            )
             chat_params = replace(
                 chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
             )

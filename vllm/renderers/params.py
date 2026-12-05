@@ -38,6 +38,89 @@ _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_special_tokens_mask",
 )
 
+DISABLED_REASONING_EFFORTS = ("none", "off")
+_THINKING_CONTROL_KEYS = ("thinking", "enable_thinking", "reasoning_effort")
+
+
+def _is_unset_value(value: object, unset_values: tuple[object, ...]) -> bool:
+    return any(
+        value is unset
+        or (isinstance(value, str) and isinstance(unset, str) and value == unset)
+        for unset in unset_values
+    )
+
+
+def _drop_conflicting_toggle(filtered: dict[str, Any], key: str, expected: Any) -> None:
+    """Remove a default thinking toggle unless it agrees with `expected`."""
+    if key in filtered and not (
+        isinstance(expected, bool) and filtered[key] is expected
+    ):
+        filtered.pop(key, None)
+
+
+def _filter_overridden_thinking_defaults(
+    defaults: dict[str, Any] | None,
+    overrides: dict[str, Any] | None,
+    *,
+    unset_values: tuple[object, ...] = (None, "auto"),
+) -> dict[str, Any] | None:
+    """Drop deployment-default thinking/effort controls overridden by a request.
+
+    Prevents stale deployment defaults from conflicting with per-request
+    overrides across aliases (`thinking` vs `enable_thinking`) or paired
+    controls (`enable_thinking`/`thinking` vs `reasoning_effort`), matching the
+    Rust frontend's per-source `ReasoningControl::fallback` precedence.
+    Agreeing default toggles are preserved so templates that only read one
+    alias (e.g. `thinking` in DeepSeek-V3.1 / Granite 3.2) keep their default
+    when a request injects an agreeing `enable_thinking` via `reasoning_effort`.
+    """
+    if not defaults or not overrides:
+        return defaults
+
+    active = {
+        k: overrides[k]
+        for k in _THINKING_CONTROL_KEYS
+        if k in overrides and not _is_unset_value(overrides[k], unset_values)
+    }
+    has_toggle = "thinking" in active or "enable_thinking" in active
+    has_effort = "reasoning_effort" in active
+    if not has_toggle and not has_effort:
+        return defaults
+
+    filtered = dict(defaults)
+    if "enable_thinking" in active and "thinking" not in overrides:
+        _drop_conflicting_toggle(filtered, "thinking", active["enable_thinking"])
+    if "thinking" in active and "enable_thinking" not in overrides:
+        _drop_conflicting_toggle(filtered, "enable_thinking", active["thinking"])
+
+    if has_effort and not has_toggle:
+        effort = active["reasoning_effort"]
+        effort_enabled = not (
+            isinstance(effort, str) and effort in DISABLED_REASONING_EFFORTS
+        )
+        if "thinking" not in overrides:
+            _drop_conflicting_toggle(filtered, "thinking", effort_enabled)
+        if "enable_thinking" not in overrides:
+            _drop_conflicting_toggle(filtered, "enable_thinking", effort_enabled)
+    elif has_toggle and not has_effort and "reasoning_effort" not in overrides:
+        override_toggle = active.get("thinking", active.get("enable_thinking"))
+        default_effort = defaults.get("reasoning_effort")
+        default_effort_disabled = (
+            isinstance(default_effort, str)
+            and default_effort in DISABLED_REASONING_EFFORTS
+        )
+        default_disabled = (
+            defaults.get("thinking") is False
+            or defaults.get("enable_thinking") is False
+            or default_effort_disabled
+        )
+        if (override_toggle is False and not default_effort_disabled) or (
+            override_toggle is True and default_disabled
+        ):
+            filtered.pop("reasoning_effort", None)
+
+    return filtered
+
 
 def merge_kwargs(
     defaults: dict[str, Any] | None,
@@ -57,11 +140,7 @@ def merge_kwargs(
         key: value
         for key, value in overrides.items()
         if (keep_unset_without_default and key not in defaults)
-        or not any(
-            value is unset
-            or (isinstance(value, str) and isinstance(unset, str) and value == unset)
-            for unset in unset_values
-        )
+        or not _is_unset_value(value, unset_values)
     }
 
 
@@ -171,7 +250,11 @@ class ChatParams:
         return replace(
             self,
             chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs, self.chat_template_kwargs
+                _filter_overridden_thinking_defaults(
+                    default_chat_template_kwargs,
+                    self.chat_template_kwargs,
+                ),
+                self.chat_template_kwargs,
             ),
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,
