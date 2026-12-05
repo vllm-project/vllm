@@ -1267,3 +1267,158 @@ def test_amd_group_selection_replays_under_cuda_graph():
             static[name].copy_(tensor)
         graph.replay()
         assert torch.equal(out, select(fresh))
+
+
+def test_compressed_indexer_aligned_logits_chunk():
+    """Chunk sizes keep sliced `int32` views 8-byte aligned for DeepGEMM."""
+    from vllm.models.hy_v4_flash.nvidia.compressed_indexer import _aligned_logits_chunk
+
+    default_budget = 512 * 1024 * 1024 // 4
+    # Reproduces odd raw `logits_budget // width` at >=64K / >=128K context
+    # (e.g. 512MB budget with width = 521 * 64 -> raw chunk = 4025).
+    for pages in (259, 521, 523, 527):
+        width = pages * 64
+        raw = default_budget // width
+        assert raw % 2 == 1
+        chunk = _aligned_logits_chunk(default_budget, width)
+        assert 16 <= chunk <= raw
+        assert chunk % 16 == 0
+
+    assert _aligned_logits_chunk(64, 64) == 1
+    assert _aligned_logits_chunk(128, 64) == 2
+    assert _aligned_logits_chunk(192, 64) == 2
+    assert _aligned_logits_chunk(960, 64) == 14
+    assert _aligned_logits_chunk(1024, 64) == 16
+    assert _aligned_logits_chunk(1088, 64) == 16
+
+
+@pytest.mark.parametrize(
+    ("logits_budget", "expected_chunks"),
+    [
+        # Raw budget // width == 3 (odd): rounded down to 2, zero-copy aligned.
+        (3 * 64, 4),
+        # Raw budget // width == 1: single-row fallback clones odd slices.
+        (64, 7),
+    ],
+    ids=["odd_multi_row", "single_row"],
+)
+def test_compressed_indexer_forward_chunks_keep_8byte_alignment(
+    monkeypatch, logits_budget: int, expected_chunks: int
+):
+    """Chunked `FlashCompressedIndexer.forward` passes 8-byte-aligned `int32`
+    `lengths`, `indices`, and `table` tensors to DeepGEMM on every chunk."""
+    from vllm.config import CUDAGraphMode
+    from vllm.models.hy_v4_flash.common.indexpool_cache import IndexPoolMetadata
+    from vllm.models.hy_v4_flash.nvidia import compressed_indexer as mod
+
+    tokens, num_heads, max_blocks = 7, 16, 3
+    idx = object.__new__(mod.FlashCompressedIndexer)
+    torch.nn.Module.__init__(idx)
+    idx.ratio = 4
+    idx.group_budget = 4
+    idx.topk = None
+    idx.num_heads = num_heads
+    idx.rope_parameters = {}
+    idx.eps = 1e-6
+    idx.topk_indices_buffer = torch.full((tokens, 8), -1, dtype=torch.int32)
+    idx.max_model_len = 256
+    idx.logits_budget = logits_budget
+    idx.num_sms = 16
+    idx.varlen = True
+    idx.k_cache = SimpleNamespace(
+        prefix="k_cache", kv_cache=torch.zeros((2, 64, 132), dtype=torch.uint8)
+    )
+    idx.tail_cache = SimpleNamespace(
+        prefix="tail_cache", kv_cache=torch.zeros((2, 8, 131), dtype=torch.float32)
+    )
+    idx.token_key_projection = lambda x: (torch.zeros((x.shape[0], 128)),)
+    idx.token_key_norm = lambda x: x
+    idx.query_projection = lambda x: (torch.zeros((x.shape[0], num_heads * 128)),)
+    idx.head_weight_projection = lambda x: (torch.ones((x.shape[0], num_heads)),)
+
+    km = IndexPoolMetadata(
+        num_actual_tokens=tokens,
+        max_seq_len=256,
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        seq_lens=torch.tensor([tokens], dtype=torch.int32),
+        block_table=torch.zeros((1, max_blocks), dtype=torch.int32),
+    )
+    tm = IndexPoolMetadata(
+        num_actual_tokens=tokens,
+        max_seq_len=256,
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        seq_lens=torch.tensor([tokens], dtype=torch.int32),
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={"k_cache": km, "tail_cache": tm},
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "prepare_groups",
+        lambda *args, **kwargs: (
+            torch.empty((0, 4, 128)),
+            torch.empty((0,)),
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((0,), dtype=torch.bool),
+            torch.arange(tokens, dtype=torch.int32),
+            torch.arange(tokens, dtype=torch.int32),
+            torch.ones(tokens, dtype=torch.int32),
+            torch.ones(tokens, dtype=torch.int32),
+            torch.zeros((tokens, max_blocks), dtype=torch.int32),
+            torch.ones(tokens, dtype=torch.bool),
+        ),
+    )
+    monkeypatch.setattr(mod, "write_tails", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        mod,
+        "quantize_query",
+        lambda *args, **kwargs: (
+            torch.zeros((tokens, num_heads, 128), dtype=torch.uint8),
+            torch.ones((tokens, num_heads), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "mqa_logits_mx_inputs",
+        lambda q, s, w, dtype: (None, w),
+    )
+
+    seen_chunks = 0
+
+    def fake_metadata(lengths, page_size, num_sms, indices=None):
+        assert lengths.data_ptr() % 8 == 0, (
+            f"lengths misaligned: {lengths.data_ptr() % 8}"
+        )
+        assert indices is not None
+        assert indices.data_ptr() % 8 == 0, (
+            f"indices misaligned: {indices.data_ptr() % 8}"
+        )
+        return torch.zeros((num_sms + 1, 2), dtype=torch.int32)
+
+    def fake_logits(
+        q, kv_cache, weights, lengths, table, schedule, max_model_len, indices=None
+    ):
+        nonlocal seen_chunks
+        seen_chunks += 1
+        assert lengths.data_ptr() % 8 == 0
+        assert table.data_ptr() % 8 == 0
+        assert indices is not None and indices.data_ptr() % 8 == 0
+        return torch.zeros((lengths.shape[0], max_model_len), dtype=torch.float32)
+
+    monkeypatch.setattr(mod, "get_paged_mqa_logits_metadata", fake_metadata)
+    monkeypatch.setattr(mod, "fp8_fp4_paged_mqa_logits", fake_logits)
+    monkeypatch.setattr(mod, "select_expand_groups", lambda *args, **kwargs: None)
+
+    hidden = torch.zeros((tokens, 16))
+    q_c = torch.zeros((tokens, 16))
+    positions = torch.arange(tokens, dtype=torch.int64)
+    idx.forward(hidden, q_c, positions)
+    assert seen_chunks == expected_chunks
