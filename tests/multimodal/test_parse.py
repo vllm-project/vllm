@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from io import BytesIO
+
 import numpy as np
 import pytest
 import torch
@@ -7,8 +9,10 @@ from PIL import Image
 
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import convert_image_mode
+from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     AudioProcessorItems,
+    ImageEmbeddingItems,
     ImageProcessorItems,
     MultiModalDataParser,
     VideoProcessorItems,
@@ -142,6 +146,96 @@ def test_parse_image_preserves_positive_stride_numpy_array():
     items = MultiModalDataParser().parse_mm_data({"image": view})["image"]
 
     assert items.get(0) is view
+
+
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.zeros((H, W, 1), dtype=np.uint8),
+        np.zeros((H, W, 2), dtype=np.uint8),
+        np.zeros((H, W, 4), dtype=np.uint8),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_parse_image_normalizes_array_to_rgb(array):
+    """In-memory arrays follow the same RGB rule as PIL inputs."""
+    items = MultiModalDataParser().parse_mm_data({"image": array})["image"]
+
+    assert items.get(0).shape == (H, W, 3)
+
+
+@pytest.mark.parametrize(
+    "tensor",
+    [
+        torch.zeros((H, W, 1), dtype=torch.uint8),
+        torch.zeros((H, W, 2), dtype=torch.uint8),
+        torch.zeros((H, W, 4), dtype=torch.uint8),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_parse_image_normalizes_tensor_to_rgb(tensor):
+    """Tensor inputs follow the same RGB rule as arrays and PIL."""
+    items = MultiModalDataParser().parse_mm_data({"image": tensor})["image"]
+
+    parsed = items.get(0)
+    assert isinstance(parsed, torch.Tensor)
+    assert tuple(parsed.shape) == (H, W, 3)
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_image_preserves_rgb_tensor():
+    """Three-channel uint8 tensors stay zero-copy."""
+    image = torch.zeros((H, W, 3), dtype=torch.uint8)
+
+    items = MultiModalDataParser().parse_mm_data({"image": image})["image"]
+
+    assert items.get(0) is image
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_image_tensor_dispatch():
+    """uint8 HWC tensors are images; float 3-D tensors stay embeddings."""
+    image = torch.zeros((H, W, 3), dtype=torch.uint8)
+    items = MultiModalDataParser().parse_mm_data({"image": image})["image"]
+    assert isinstance(items, ImageProcessorItems)
+
+    embeds = torch.zeros((2, 4, 8), dtype=torch.float32)
+    items = MultiModalDataParser().parse_mm_data({"image": embeds})["image"]
+    assert isinstance(items, ImageEmbeddingItems)
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_image_forms_agree_on_rgba():
+    """PIL, ndarray and MediaIO yield identical pixels for the same image."""
+    image = Image.new("RGBA", (W, H), (10, 20, 30, 0))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+
+    forms = {
+        "pil": image,
+        "ndarray": np.asarray(image),
+        "tensor": torch.from_numpy(np.asarray(image)),
+        "media_io": ImageMediaIO().load_bytes(buffer.getvalue()),
+    }
+    parsed = {
+        name: np.asarray(
+            MultiModalDataParser().parse_mm_data({"image": value})["image"].get(0)
+        )
+        for name, value in forms.items()
+    }
+
+    for name, result in parsed.items():
+        np.testing.assert_array_equal(result, parsed["media_io"], err_msg=name)
+
+
+@pytest.mark.skip_global_cleanup
+def test_parse_image_leaves_non_uint8_arrays_unchanged():
+    """Arrays that MediaIO could not have produced pass through untouched."""
+    image = np.zeros((H, W, 3), dtype=np.float32)
+
+    items = MultiModalDataParser().parse_mm_data({"image": image})["image"]
+
+    assert items.get(0) is image
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2, 3])

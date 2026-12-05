@@ -36,6 +36,7 @@ static SPECS: &[&dyn ModelProcessorSpec] = &[
 /// model's own metadata.
 const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
     ("kimi_k31", "kimi_k3"), // Kimi K3.1 ships K3's vision tower and preprocessing unchanged.
+    ("qwen4_moe", "qwen4_exp"), // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
 ];
 
 /// `(model_type, modality, item count)` caps per prompt for a modality that
@@ -51,6 +52,7 @@ const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
     ("qwen3_5", MmModality::Video, 32),
     ("qwen3_5_moe", MmModality::Video, 32),
     ("qwen4_exp", MmModality::Video, 32),
+    ("qwen4_moe", MmModality::Video, 32),
 ];
 
 /// The default item cap per prompt for `modality` of a loaded model, if its

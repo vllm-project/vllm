@@ -87,6 +87,17 @@ class TieringMetricsTracker:
         result: LookupResult,
         lookup_duration: float,
     ) -> None:
+        # Every sync lookup call counts, whatever its result.
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+            lookup_duration,
+            labelvalues=tier_label,
+        )
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+            labelvalues=tier_label,
+        )
+
         state = self._request_states.get(req_context.req_id)
         if state is None:
             state = _RequestMetricsState()

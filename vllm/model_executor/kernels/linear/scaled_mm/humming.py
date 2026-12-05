@@ -3,7 +3,6 @@
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.humming import (
     apply_humming_linear,
     convert_linear_layer_to_humming_standard,
@@ -21,8 +20,6 @@ from .ScaledMMLinearKernel import (
     Int8ScaledMMLinearKernel,
     Int8ScaledMMLinearLayerConfig,
 )
-
-logger = init_logger(__name__)
 
 
 class HummingFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):

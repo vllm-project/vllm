@@ -113,6 +113,7 @@ impl ChatEventStream {
                 ChatEvent::Start {
                     prompt_logprobs: start_prompt_logprobs,
                     prompt_token_ids: start_prompt_token_ids,
+                    ..
                 } => {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
@@ -219,6 +220,7 @@ mod tests {
             test_sampling(),
             stream::iter([Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             })]),
         );
@@ -239,6 +241,7 @@ mod tests {
             stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![10, 11].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),

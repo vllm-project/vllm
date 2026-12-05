@@ -99,6 +99,7 @@ fn factory_distinguishes_qwen_tool_formats() {
         ("Qwen/QwQ-32B", Some(names::QWEN3_JSON)),
         ("Qwen/Qwen2.5-0.5B-Instruct", Some(names::QWEN3_JSON)),
         ("Qwen/Qwen2-1.5B-Instruct", None),
+        ("Qwen/Qwen4-35B-A3B", Some(names::QWEN4)),
     ] {
         assert_eq!(factory.resolve_name_for_model(model), expected, "{model}");
     }

@@ -686,7 +686,13 @@ class Attention(nn.Module, AttentionLayerBase):
             # B/token MLA target: 1728 vs 1536 gives LCM 13824). Backends that
             # cannot run the primary block start from their smallest block and
             # ``unify`` scales it up by an integer ratio.
-            shared_page = vllm_config.cache_config.skip_page_size_padded
+            # ``skip_page_size_padded`` is sized from the target model alone;
+            # draft layers reconcile with target pages in ``unify`` instead.
+            shared_page = (
+                None
+                if self.is_draft_layer
+                else vllm_config.cache_config.skip_page_size_padded
+            )
             # The backend owns its packing
             kv_cache_spec = self.attn_backend.customize_spec(
                 AttentionSpec(
@@ -719,7 +725,9 @@ class Attention(nn.Module, AttentionLayerBase):
                 head_size_v=self.head_size_v,
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
-                page_size_padded=shared_page,
+                page_size_padded=(
+                    None if shared_page == sw_block_size * sw_per_token else shared_page
+                ),
             )
             spec_config = vllm_config.speculative_config
             if (

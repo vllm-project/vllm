@@ -96,7 +96,7 @@ denial of service:
 | `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` | `256` | Maximum size in MB for a single remote media response. Oversized responses are rejected while streaming before the full body is materialized in memory. |
 | `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB` | `256` | Maximum total HTTP media bytes downloaded for one request, including concurrent downloads and retried attempts. Enforced while streaming. |
 | `VLLM_MAX_IMAGE_PIXELS` | `178956970` (~179M pixels) | Maximum decoded image size in pixels. Images exceeding this are rejected before raster memory is allocated. Default matches PIL's built-in 2x decompression-bomb threshold (~680 MB for RGB). |
-| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding. |
+| `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding, and a `video/jpeg` frame sequence is additionally charged for the stacked output array at three bytes per pixel per frame before that array is allocated. |
 | `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` | `715827880` (~683 MiB) | Maximum estimated preprocessing bytes per prompt in the supported Python processors below. This setting is independent of the request decode budget. |
 | `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `25` | Maximum compressed filesize in MB for a single audio file. Enforced on all audio inputs (multimodal chat URLs, speech-to-text uploads, data: URLs, and local file paths) before decoding begins. |
 | `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `600` | Maximum decoded audio duration in seconds. Prevents compressed audio from expanding into gigabytes of float32 PCM. |
@@ -105,6 +105,11 @@ denial of service:
 
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
+
+Per-modality compressed file size limits can also be configured via
+`--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`
+MiB for images, or `{"audio": {"max_filesize_mb": ...}}` to override
+`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`).
 
 Setting any of these to `0` disables the corresponding limit. This is **not
 recommended** for deployments exposed to untrusted users, as it removes the
@@ -242,19 +247,12 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **Operational control endpoints (only when `"generate"` task is supported):**
 
-- `/pause` - Pause generation (causes denial of service)
-- `/resume` - Resume generation
-- `/is_paused` - Check if generation is paused
-- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work)
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 - `/checkpoint/prepare` - Prepare for a process checkpoint (stops serving, needs `--enable-sleep-mode`)
 - `/checkpoint/restore` - Restore after a process checkpoint (needs `--enable-sleep-mode`)
 - `/checkpoint/status` - Check if the server is prepared for a checkpoint (needs `--enable-sleep-mode`)
-- `/init_weight_transfer_engine` - Initialize weight transfer engine for RLHF
-- `/update_weights` - Update model weights (can alter model behavior)
-- `/get_world_size` - Get distributed world size
-- `/abort_requests` - Abort in-flight requests (available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
+- `/abort_requests` - Abort in-flight requests (causes loss of in-flight work; available with `--tokens-only`. Use the authenticated `/inference/v1/abort_requests` otherwise)
 - `/fault_tolerance/apply` - Trigger fault-recovery operations across ranks (available when fault tolerance is enabled)
 - `/fault_tolerance/status` - Query fault-recovery status (available when fault tolerance is enabled)
 
@@ -278,7 +276,7 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 
 **Development endpoints (only when `VLLM_SERVER_DEV_MODE=1`):**
 
-These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in production:
+These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in general production serving. The RL endpoints in this list (from `/pause` to `/get_world_size`) are registered only in this mode, so [RL training](../training/README.md) deployments must set it. See [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints) for how to run those deployments:
 
 - `/server_info` - Get detailed server configuration
 - `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
@@ -288,6 +286,20 @@ These endpoints are **only available when the environment variable `VLLM_SERVER_
 - `/wake_up` - Wake engine from sleep
 - `/is_sleeping` - Check if engine is sleeping
 - `/collective_rpc` - Execute arbitrary RPC methods on the engine (extremely dangerous)
+- `/pause` - Pause generation (causes denial of service)
+- `/resume` - Resume generation
+- `/is_paused` - Check if generation is paused
+- `/abort_requests` - Abort in-flight requests; an empty `request_ids` aborts all of them (takes the place of the `--tokens-only` variant)
+- `/init_weight_transfer_engine` - Initialize the weight transfer engine
+- `/shutdown_weight_transfer_engine` - Shut down the weight transfer engine
+- `/start_weight_update` - Start a weight update
+- `/start_draft_weight_update` - Start a draft model weight update
+- `/update_weights` - Update model weights (can alter model behavior)
+- `/finish_weight_update` - Finish a weight update
+- `/update_weight_version` - Set the reported weight version
+- `/weight_info` - Get the current weight version
+- `/weight_checker` - Checksum or compare model weights, or reset them to zero (can alter model behavior)
+- `/get_world_size` - Get distributed world size
 
 **Profiler endpoints (only when profiling is enabled via `--profiler-config`):**
 
@@ -303,20 +315,22 @@ These endpoints are only available when profiling is enabled and should only be 
 An attacker who can reach the vLLM HTTP server can:
 
 1. **Bypass authentication** by using endpoints outside the protected path prefixes, such as `/invocations`, `/generative_scoring`, `/pooling`, `/classify`, `/score`, or `/rerank`, to run arbitrary inference without credentials
-2. **Cause denial of service** by calling `/pause`, `/scale_elastic_ep`, or `/abort_requests` without a token
-3. **Access operational controls** to manipulate server state (e.g., pausing generation, updating model weights via `/update_weights`)
+2. **Cause denial of service** by calling `/scale_elastic_ep`, or `/abort_requests` with `--tokens-only`, without a token
+3. **Access operational controls** to manipulate server state (e.g., triggering scaling via `/scale_elastic_ep`)
 4. **If `--enable-tokenizer-info-endpoint` is set:** Access sensitive tokenizer configuration including chat templates, which may reveal prompt engineering strategies or other implementation details
-5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, and access detailed server configuration
+5. **If `VLLM_SERVER_DEV_MODE=1` is set:** Execute arbitrary RPC commands via `/collective_rpc`, reset caches, put the engine to sleep, pause generation, abort all in-flight requests, change model weights via the RL endpoints, and access detailed server configuration
 
 ### Recommended Security Practices
 
 #### 1. Minimize Exposed Endpoints
 
-**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments. Development endpoints expose extremely dangerous functionality including:
+**CRITICAL:** Never set `VLLM_SERVER_DEV_MODE=1` in production environments that serve general traffic. Development endpoints expose extremely dangerous functionality including:
 
 - Arbitrary RPC execution via `/collective_rpc`
 - Cache manipulation that can disrupt service
 - Detailed server configuration disclosure
+
+[RL training](../training/README.md) with a vLLM HTTP server is the exception: it requires `VLLM_SERVER_DEV_MODE=1`. In that case, do not expose the server port beyond the trainer and its trusted private network. Do not reuse the same server to serve untrusted clients.
 
 Similarly, never enable profiler endpoints in production.
 
@@ -450,7 +464,7 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 
 ## gRPC Interface
 
-vLLM provides optional gRPC `Inference`, `Control`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
+vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
 
 **Warning:** The gRPC interface is **insecure by default** — it does not implement authentication, authorization, or encryption. It should be considered a private, internal interface intended for use only between co-located services within a trusted network. Do not expose the gRPC port to the public internet or untrusted clients. If you enable the gRPC interface, protect it via network-level access controls such as firewall rules, network segmentation, or deployment on an isolated private network.
 
@@ -462,6 +476,7 @@ An attacker who can reach the gRPC port can:
 2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.
+5. **Read other users' prompt and output tokens** through `KvEvents.SubscribeKvEvents` when KV cache events are enabled, because the events carry the token IDs of every cached block
 
 ### Recommendations
 
@@ -469,6 +484,7 @@ An attacker who can reach the gRPC port can:
 - Ensure the gRPC port is only accessible from trusted hosts or services
 - Use firewall rules to block external access to the gRPC port
 - Consider deploying the gRPC interface on a dedicated internal network interface
+- With KV cache events and `--grpc-port` both enabled, the Rust frontend also has each engine publish them on private addresses: IPC sockets when every engine it connects to runs on its node, and otherwise a TCP port on each engine's node IP (under `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes). Restrict those ports like the gRPC port; they carry the same token IDs
 
 ## Cache Directory Security
 

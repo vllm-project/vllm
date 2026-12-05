@@ -25,13 +25,39 @@ pub use tekken::TekkenTokenizer;
 pub use tiktoken::TiktokenTokenizer;
 pub use unavailable::UnavailableTokenizer;
 
+/// Which added-vocabulary entries an encode call matches in its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddedTokens {
+    /// Every added token. What [`Tokenizer::encode`] matches.
+    All,
+    /// Only added tokens not flagged `special`; special spellings encode as
+    /// text, like transformers' `split_special_tokens=True`.
+    NonSpecial,
+    /// None: the base vocabulary only. What [`Tokenizer::encode_ordinary`]
+    /// matches.
+    None,
+}
+
 pub trait Tokenizer: Send + Sync {
+    /// Encode one prompt string into token IDs, matching only the
+    /// `added_tokens` entries of the added vocabulary.
+    fn encode_with(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>>;
+
     /// Encode one prompt string into token IDs.
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>>;
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+        self.encode_with(text, add_special_tokens, AddedTokens::All)
+    }
 
     /// Equivalent to `encode(text, false)`, except that every added,
     /// special, and control-token matcher is bypassed.
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>>;
+    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with(text, false, AddedTokens::None)
+    }
 
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;

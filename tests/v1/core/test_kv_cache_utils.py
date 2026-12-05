@@ -3,11 +3,14 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -1216,6 +1225,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys([extra_keys, None]) == [event_keys, None]
     assert to_event_extra_keys([]) is None
     assert to_event_extra_keys(None) is None
+
+
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

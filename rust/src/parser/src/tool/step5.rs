@@ -2,19 +2,21 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::Model;
+use xgrammar_structural_tag::format::Format;
 
 use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
-use super::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
-
-mod structural_tag;
+use super::{Result, Tool, ToolParser, ToolParserOutput};
+use crate::output_grammar::{self, OutputGrammarContext};
 
 const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "Step-5",
     tool_call_start: "<tool_call>",
-    first_tool_call_start: "<tool_call>",
-    next_tool_call_start: "<tool_call>",
+    first_tool_call_framing: "",
+    next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
+    structural_tag_builder: Some(&Model::Qwen3Coder),
 };
 
 /// Step-5 uses Qwen Coder's inner XML grammar with bare tool-call boundaries.
@@ -24,14 +26,17 @@ pub struct Step5ToolParser {
 }
 
 impl ToolParser for Step5ToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
+    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
-            inner: Qwen3CoderToolParser::with_config(tools, STEP5_CONFIG),
+            inner: Qwen3CoderToolParser::with_config(tools, STEP5_CONFIG, tokenizer.as_ref()),
         }))
     }
 
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(&structural_tag::Step5StructuralTagBuilder)
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        self.inner.build_call_format(ctx)
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {

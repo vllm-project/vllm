@@ -10,10 +10,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
 
-from vllm.logger import init_logger
 from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
-
-logger = init_logger(__name__)
 
 try:
     from opentelemetry import trace

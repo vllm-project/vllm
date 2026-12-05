@@ -174,6 +174,9 @@ class EngineCoreReadyResponse:
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.
     allow_missing_mm_embeddings: bool = False
+    # Whether this engine receives KV cache transferred from another instance
+    # (`kv_role` is `kv_consumer` or `kv_both`).
+    is_kv_consumer: bool = False
     # Encoder cache tokens a request's distinct multimodal items may need in
     # total, for frontends without a VllmConfig (the Rust frontend). Set
     # without chunked prefill, when they are all encoded in one step.
@@ -292,7 +295,6 @@ class EngineCoreOutput(
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -333,6 +335,8 @@ class EngineCoreOutput(
     # Sent once, on the first output, when watermark_config is set. Appended last
     # for array_like compatibility.
     watermarking: bool | None = None
+
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     @property
     def finished(self) -> bool:
@@ -379,6 +383,11 @@ class EngineCoreOutputs(
 
     # Weight version used for this step.
     weight_version: str | None = None
+
+    # The outputs' sample logprobs, gathered into one batch by the scheduler:
+    # each output's rows in output order, with its first row in
+    # cu_num_generated_tokens; slice_request(i) gives output i's rows.
+    packed_logprobs: LogprobsLists | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:

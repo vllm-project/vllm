@@ -1157,6 +1157,18 @@ class BaseHfRenderer(BaseRenderer[_T]):
 class HfRenderer(BaseHfRenderer[HfTokenizer]):
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 
+    def resolve_chat_template(
+        self, tools: list[dict[str, Any]] | None = None
+    ) -> str | None:
+        """Resolve the configured HF template for the given tool definitions."""
+        config = self.chat_template_config
+        return resolve_chat_template(
+            self.get_tokenizer(),
+            config.chat_template if config is not None else None,
+            tools,
+            model_config=self.model_config,
+        )
+
     def __init__(
         self,
         config: VllmConfig,

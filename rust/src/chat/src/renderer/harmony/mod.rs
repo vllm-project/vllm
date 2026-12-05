@@ -2,22 +2,24 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! Native Harmony chat renderer for `gpt_oss`.
+//!
+//! The renderer writes a chat request straight into token IDs with the model
+//! tokenizer, matching Python vLLM's Harmony path (`harmony_utils.py`, which
+//! renders through oss-harmony) token for token: formatting tokens are their
+//! added-vocabulary IDs, and each text piece is encoded on its own with the
+//! base vocabulary, so special-token spellings in client text stay plain text.
 
-pub(crate) mod encoding;
+mod format;
 
 use std::collections::HashMap;
 
-use openai_harmony::HarmonyEncoding;
-use openai_harmony::chat::{
-    Author, Conversation, DeveloperContent, Message, ReasoningEffort as HarmonyReasoningEffort,
-    Role, SystemContent, ToolDescription,
-};
 use serde_json::Value;
-use thiserror_ext::AsReport as _;
 use time::macros::format_description;
 use vllm_text::Prompt;
+use vllm_text::tokenizer::DynTokenizer;
+use vllm_tokenizer::Tokenizer;
 
-use self::encoding::harmony_encoding;
+use self::format::{DEFAULT_MODEL_IDENTITY, developer_text, system_text};
 use super::{ChatRenderer, RenderedPrompt};
 use crate::AssistantMessageExt as _;
 use crate::EffortValue;
@@ -29,9 +31,10 @@ use crate::request::{ChatContent, ChatMessage, ChatRequest, ChatTool, Generation
 const SYSTEM_START_DATE_ENV: &str = "VLLM_SYSTEM_START_DATE";
 const HARMONY_SYSTEM_INSTRUCTIONS_ENV: &str = "VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS";
 
-/// GPT-OSS renderer backed by the official Harmony encoding.
+/// GPT-OSS renderer writing the Harmony format with the model tokenizer.
 pub struct HarmonyChatRenderer {
-    encoding: &'static HarmonyEncoding,
+    tokenizer: DynTokenizer,
+    tokens: FormattingTokens,
     options: Options,
     default_template_kwargs: HashMap<String, Value>,
 }
@@ -39,6 +42,34 @@ pub struct HarmonyChatRenderer {
 struct Options {
     system_start_date: String,
     use_system_instructions: bool,
+}
+
+/// Added-vocabulary IDs of the Harmony formatting tokens the renderer writes.
+struct FormattingTokens {
+    start: u32,
+    channel: u32,
+    message: u32,
+    end: u32,
+    call: u32,
+}
+
+impl FormattingTokens {
+    fn resolve(tokenizer: &dyn Tokenizer) -> Result<Self> {
+        let resolve = |token: &str| {
+            tokenizer.token_to_id(token).ok_or_else(|| {
+                Error::ChatTemplate(format!(
+                    "Harmony tokenizer is missing special token `{token}`"
+                ))
+            })
+        };
+        Ok(Self {
+            start: resolve("<|start|>")?,
+            channel: resolve("<|channel|>")?,
+            message: resolve("<|message|>")?,
+            end: resolve("<|end|>")?,
+            call: resolve("<|call|>")?,
+        })
+    }
 }
 
 impl HarmonyChatRenderer {
@@ -50,8 +81,12 @@ impl HarmonyChatRenderer {
     ///   unset, the renderer uses the current local date with a UTC fallback.
     /// - `VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS` moves leading instructions
     ///   into the system model identity when set to a non-zero integer.
-    pub fn new(default_template_kwargs: HashMap<String, Value>) -> Result<Self> {
+    pub fn new(
+        tokenizer: DynTokenizer,
+        default_template_kwargs: HashMap<String, Value>,
+    ) -> Result<Self> {
         Self::with_options(
+            tokenizer,
             default_template_kwargs,
             env_system_start_date(),
             env_use_harmony_system_instructions(),
@@ -64,12 +99,14 @@ impl HarmonyChatRenderer {
     /// Production code should call [`Self::new`] so the renderer observes the
     /// same environment contract as the Python Harmony path.
     pub fn with_options(
+        tokenizer: DynTokenizer,
         default_template_kwargs: HashMap<String, Value>,
         system_start_date: impl Into<String>,
         use_system_instructions: bool,
     ) -> Result<Self> {
         Ok(Self {
-            encoding: harmony_encoding()?,
+            tokens: FormattingTokens::resolve(tokenizer.as_ref())?,
+            tokenizer,
             default_template_kwargs,
             options: Options {
                 system_start_date: system_start_date.into(),
@@ -80,13 +117,12 @@ impl HarmonyChatRenderer {
 
     /// Render a chat request directly to Harmony token IDs.
     ///
-    /// Harmony owns both prompt formatting and tokenization, so the Rust
-    /// frontend bypasses the generic HF tokenizer path for GPT-OSS input.
-    fn render_token_ids(
-        &self,
-        request: &ChatRequest,
-        effort: HarmonyReasoningEffort,
-    ) -> Result<Vec<u32>> {
+    /// The request is lowered as Python's `build_harmony_preamble` plus
+    /// `parse_chat_inputs_to_harmony_messages` lower it: the Harmony
+    /// system/developer preamble, at most one peeled leading system/developer
+    /// instruction message, and then the remaining chat history
+    /// message-by-message.
+    fn render_token_ids(&self, request: &ChatRequest, reasoning_effort: &str) -> Result<Vec<u32>> {
         if request.has_multimodal() {
             return Err(Error::UnsupportedMultimodalContent("image_url"));
         }
@@ -99,28 +135,185 @@ impl HarmonyChatRenderer {
             });
         }
 
-        let messages =
-            auto_drop_analysis_messages(to_harmony_messages(request, &self.options, effort)?);
-        let conversation = Conversation::from_messages(messages);
-        // Pass `None` so oss-harmony does not apply its narrower built-in
-        // analysis-drop policy after the Rust-side Python-parity cleanup above.
-        let token_ids = match request.chat_options.generation_prompt_mode {
-            GenerationPromptMode::StartNewAssistant => self
-                .encoding
-                .render_conversation_for_completion(&conversation, Role::Assistant, None),
-            GenerationPromptMode::NoGenerationPrompt => {
-                self.encoding.render_conversation(&conversation, None)
-            }
+        let (instructions, leading_developer_tools, remaining_messages) =
+            peel_leading_instructions(&request.messages)?;
+        let conversation = Conversation {
+            tool_call_names: tool_call_names(&request.messages),
+            // oss-harmony adds the function-call line to every system message
+            // when any developer message declares function tools.
+            has_function_tools: !request.initial_tools().is_empty()
+                || request.messages.iter().any(|message| message.declared_tools().is_some()),
+            analysis_cutoff: last_final_assistant_index(remaining_messages),
+        };
+        let mut out = HarmonyWriter {
+            tokenizer: self.tokenizer.as_ref(),
+            tokens: &self.tokens,
+            token_ids: Vec::new(),
+        };
+
+        self.write_preamble(
+            &mut out,
+            request,
+            instructions.as_deref(),
+            leading_developer_tools,
+            reasoning_effort,
+            &conversation,
+        )?;
+        for (index, message) in remaining_messages.iter().enumerate() {
+            self.write_chat_message(&mut out, index, message, &conversation)?;
+        }
+
+        match request.chat_options.generation_prompt_mode {
+            GenerationPromptMode::StartNewAssistant => out.generation_prompt()?,
+            GenerationPromptMode::NoGenerationPrompt => {}
             GenerationPromptMode::ContinueFinalAssistant => unreachable!("checked above"),
         }
-        .map_err(|error| {
-            Error::ChatTemplate(format!(
-                "failed to render Harmony prompt: {}",
-                error.as_report()
-            ))
-        })?;
+        Ok(out.token_ids)
+    }
 
-        Ok(token_ids)
+    /// Write the Harmony preamble for one request.
+    ///
+    /// The preamble always contains a system message with date and reasoning-effort
+    /// metadata. Leading instructions live either in the system model identity or in
+    /// a developer message depending on `use_system_instructions`; request-level and
+    /// leading developer tools are attached to the developer message.
+    fn write_preamble(
+        &self,
+        out: &mut HarmonyWriter<'_>,
+        request: &ChatRequest,
+        instructions: Option<&str>,
+        leading_developer_tools: Option<&[ChatTool]>,
+        reasoning_effort: &str,
+        conversation: &Conversation,
+    ) -> Result<()> {
+        let use_system_instructions = self.options.use_system_instructions;
+        let system_instructions = instructions.filter(|_| use_system_instructions);
+        let developer_instructions = instructions.filter(|_| !use_system_instructions);
+
+        out.message(
+            Header::Role("system"),
+            [self
+                .system_message_text(system_instructions, reasoning_effort, conversation)
+                .as_str()],
+        )?;
+
+        let tools = request
+            .initial_tools()
+            .iter()
+            .chain(leading_developer_tools.unwrap_or_default())
+            .collect::<Vec<_>>();
+        // Python checks the instructions for truthiness here but writes them
+        // whenever they are present, even when empty.
+        if developer_instructions.is_some_and(|text| !text.is_empty()) || !tools.is_empty() {
+            out.message(
+                Header::Role("developer"),
+                [developer_text(developer_instructions, &tools).as_str()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Text of a system message. In system-instructions mode, `instructions`
+    /// extend the default model identity.
+    fn system_message_text(
+        &self,
+        instructions: Option<&str>,
+        reasoning_effort: &str,
+        conversation: &Conversation,
+    ) -> String {
+        let model_identity = match instructions {
+            Some(instructions) => format!("{DEFAULT_MODEL_IDENTITY}\n{instructions}"),
+            None => DEFAULT_MODEL_IDENTITY.to_string(),
+        };
+        system_text(
+            &model_identity,
+            reasoning_effort,
+            &self.options.system_start_date,
+            conversation.has_function_tools,
+        )
+    }
+
+    /// Write a single non-leading vLLM chat message as one or more Harmony
+    /// messages.
+    ///
+    /// Assistant messages can split into separate analysis, final, commentary, and
+    /// tool-call messages. Tool responses require the earlier assistant tool-call ID
+    /// map so the Harmony tool author can include `functions.{name}`.
+    fn write_chat_message(
+        &self,
+        out: &mut HarmonyWriter<'_>,
+        index: usize,
+        message: &ChatMessage,
+        conversation: &Conversation,
+    ) -> Result<()> {
+        match message {
+            // Harmony treats most extra system/developer messages as developer
+            // instructions. When system-instructions mode is enabled, system messages are
+            // rendered as system model-identity additions to match Python. Later
+            // system messages use Harmony's default reasoning effort.
+            // Like Python, a message without instruction text writes nothing.
+            ChatMessage::System { content } => {
+                let Some(instructions) = instruction_text(content)? else {
+                    return Ok(());
+                };
+                if self.options.use_system_instructions {
+                    out.message(
+                        Header::Role("system"),
+                        [self
+                            .system_message_text(Some(&instructions), "medium", conversation)
+                            .as_str()],
+                    )
+                } else {
+                    out.message(
+                        Header::Role("developer"),
+                        [developer_text(Some(&instructions), &[]).as_str()],
+                    )
+                }
+            }
+            // Python keeps the instructions of a later developer message only
+            // outside system-instructions mode and drops its tools; Rust keeps both.
+            ChatMessage::Developer { content, tools } => {
+                let instructions = instruction_text(content)?;
+                let tools = tools.iter().flatten().collect::<Vec<_>>();
+                if instructions.is_none() && tools.is_empty() {
+                    return Ok(());
+                }
+                out.message(
+                    Header::Role("developer"),
+                    [developer_text(instructions.as_deref(), &tools).as_str()],
+                )
+            }
+            // Python renders each text part as its own text content.
+            ChatMessage::User { content } => match content {
+                ChatContent::Text(text) => out.message(Header::Role("user"), [text.as_str()]),
+                ChatContent::Parts(parts) => out.message(
+                    Header::Role("user"),
+                    parts.iter().map(|part| part.as_text()).collect::<Result<Vec<_>>>()?,
+                ),
+            },
+            ChatMessage::Assistant { content } => write_assistant(
+                out,
+                content,
+                conversation.analysis_cutoff.is_none_or(|cutoff| index > cutoff),
+            ),
+            ChatMessage::ToolResponse {
+                content,
+                tool_call_id,
+            } => {
+                let name = conversation.tool_call_names.get(tool_call_id).ok_or_else(|| {
+                    invalid_messages!(
+                        "invalid Harmony tool message: unknown tool_call_id `{tool_call_id}`"
+                    )
+                })?;
+                out.message(
+                    Header::ToolResult { name },
+                    [content.try_flatten_to_text()?.as_str()],
+                )
+            }
+            ChatMessage::Custom { role, .. } => {
+                Err(Error::UnsupportedChatRole { role: role.clone() })
+            }
+        }
     }
 }
 
@@ -130,41 +323,110 @@ impl ChatRenderer for HarmonyChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
             .fallback(ReasoningControl::enabled("medium"));
-        let effort = to_harmony_reasoning_effort(reasoning.effort())?;
+        let reasoning_effort = harmony_reasoning_effort(reasoning.effort())?;
         Ok(RenderedPrompt {
-            prompt: Prompt::TokenIds(self.render_token_ids(request, effort)?),
+            prompt: Prompt::TokenIds(self.render_token_ids(request, reasoning_effort)?),
             media_order: None,
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
     }
 }
 
-/// Convert a vLLM chat request into a full Harmony conversation.
-///
-/// This adds the Harmony system/developer preamble, peels at most one leading
-/// system/developer instruction message, and then lowers the remaining chat
-/// history message-by-message.
-fn to_harmony_messages(
-    request: &ChatRequest,
-    options: &Options,
-    effort: HarmonyReasoningEffort,
-) -> Result<Vec<Message>> {
-    let (instructions, leading_developer_tools, remaining_messages) =
-        peel_leading_instructions(&request.messages)?;
-    let tool_call_names = tool_call_names(&request.messages);
-    let mut messages = build_harmony_preamble(
-        request,
-        instructions,
-        leading_developer_tools,
-        options,
-        effort,
-    )?;
+/// Facts about the whole conversation that individual messages depend on.
+struct Conversation {
+    /// Tool-call ID to function name, for the authors of later tool responses.
+    tool_call_names: HashMap<String, String>,
+    /// Whether any developer message declares function tools.
+    has_function_tools: bool,
+    /// Index of the last assistant message with a `final` answer; see
+    /// [`last_final_assistant_index`].
+    analysis_cutoff: Option<usize>,
+}
 
-    for message in remaining_messages {
-        messages.extend(to_harmony_message(message, &tool_call_names, options)?);
+/// Header of one Harmony message, in the shapes the renderer writes.
+///
+/// Each text piece is encoded on its own, as oss-harmony encodes the role, the
+/// channel and ` to={recipient}` separately. The tool-call header instead
+/// follows Python's `_use_legacy_tool_call_headers` rewrite, which encodes
+/// `assistant to={recipient}` and `{channel} {content_type}` as joined pieces.
+#[derive(Clone, Copy)]
+enum Header<'a> {
+    /// `<|start|>{role}<|message|>`.
+    Role(&'a str),
+    /// `<|start|>assistant<|channel|>{channel}<|message|>`.
+    Assistant { channel: &'a str },
+    /// `<|start|>assistant to=functions.{name}<|channel|>commentary json<|message|>`,
+    /// ended by `<|call|>`.
+    ///
+    /// oss-harmony 0.0.10 moved the recipient after the channel
+    /// (`<|channel|>commentary to=functions.{name} <|constrain|>json`); Python
+    /// rewrites it back to this legacy shape, which matches the checkpoint's
+    /// chat template, because GPT-OSS can echo the newer shape as a malformed
+    /// header.
+    ToolCall { name: &'a str },
+    /// `<|start|>functions.{name}<|channel|>commentary to=assistant<|message|>`.
+    ToolResult { name: &'a str },
+}
+
+/// Token writer for Harmony messages.
+struct HarmonyWriter<'a> {
+    tokenizer: &'a dyn Tokenizer,
+    tokens: &'a FormattingTokens,
+    token_ids: Vec<u32>,
+}
+
+impl HarmonyWriter<'_> {
+    /// Encode one text piece with the base vocabulary only.
+    fn text(&mut self, text: &str) -> Result<()> {
+        if !text.is_empty() {
+            self.token_ids.extend(self.tokenizer.encode_ordinary(text)?);
+        }
+        Ok(())
     }
 
-    Ok(messages)
+    /// Write one message whose body is the given text pieces.
+    fn message<'t>(
+        &mut self,
+        header: Header<'_>,
+        body: impl IntoIterator<Item = &'t str>,
+    ) -> Result<()> {
+        let tokens = self.tokens;
+        self.token_ids.push(tokens.start);
+        match header {
+            Header::Role(role) => self.text(role)?,
+            Header::Assistant { channel } => {
+                self.text("assistant")?;
+                self.token_ids.push(tokens.channel);
+                self.text(channel)?;
+            }
+            Header::ToolCall { name } => {
+                self.text(&format!("assistant to=functions.{name}"))?;
+                self.token_ids.push(tokens.channel);
+                self.text("commentary json")?;
+            }
+            Header::ToolResult { name } => {
+                self.text(&format!("functions.{name}"))?;
+                self.token_ids.push(tokens.channel);
+                self.text("commentary")?;
+                self.text(" to=assistant")?;
+            }
+        }
+        self.token_ids.push(tokens.message);
+        for piece in body {
+            self.text(piece)?;
+        }
+        self.token_ids.push(match header {
+            Header::ToolCall { .. } => tokens.call,
+            Header::Role(_) | Header::Assistant { .. } | Header::ToolResult { .. } => tokens.end,
+        });
+        Ok(())
+    }
+
+    /// Open the assistant turn to be generated.
+    fn generation_prompt(&mut self) -> Result<()> {
+        self.token_ids.push(self.tokens.start);
+        self.text("assistant")
+    }
 }
 
 /// Extract the optional leading instruction message used by the Harmony preamble.
@@ -180,12 +442,10 @@ fn peel_leading_instructions(
     };
 
     match first {
-        ChatMessage::System { content } => Ok((Some(flatten_text(content)?), None, &messages[1..])),
-        ChatMessage::Developer { content, tools } => Ok((
-            Some(flatten_text(content)?),
-            tools.as_deref(),
-            &messages[1..],
-        )),
+        ChatMessage::System { content } => Ok((instruction_text(content)?, None, &messages[1..])),
+        ChatMessage::Developer { content, tools } => {
+            Ok((instruction_text(content)?, tools.as_deref(), &messages[1..]))
+        }
         ChatMessage::User { .. }
         | ChatMessage::Assistant { .. }
         | ChatMessage::ToolResponse { .. }
@@ -193,230 +453,102 @@ fn peel_leading_instructions(
     }
 }
 
-/// Build the Harmony preamble for one request.
-///
-/// The preamble always contains a system message with date and reasoning-effort
-/// metadata. Leading instructions live either in the system model identity or in
-/// a developer message depending on `use_system_instructions`; request-level and
-/// leading developer tools are attached to the developer message.
-fn build_harmony_preamble(
-    request: &ChatRequest,
-    instructions: Option<String>,
-    leading_developer_tools: Option<&[ChatTool]>,
-    options: &Options,
-    effort: HarmonyReasoningEffort,
-) -> Result<Vec<Message>> {
-    let mut messages = vec![Message::from_role_and_content(
-        Role::System,
-        system_content(
-            instructions.as_deref().filter(|_| options.use_system_instructions),
-            Some(effort),
-            &options.system_start_date,
-        )?,
-    )];
-
-    let mut developer = DeveloperContent::new();
-    let mut has_developer_content = false;
-
-    if !options.use_system_instructions
-        && let Some(instructions) = instructions.as_deref().filter(|text| !text.is_empty())
-    {
-        developer = developer.with_instructions(instructions);
-        has_developer_content = true;
-    }
-
-    let tool_descriptions = preamble_tool_descriptions(request, leading_developer_tools);
-    if !tool_descriptions.is_empty() {
-        developer = developer.with_function_tools(tool_descriptions);
-        has_developer_content = true;
-    }
-
-    if has_developer_content {
-        messages.push(Message::from_role_and_content(Role::Developer, developer));
-    }
-
-    Ok(messages)
-}
-
-/// Collect request-level and leading developer function tools for the preamble.
-fn preamble_tool_descriptions(
-    request: &ChatRequest,
-    leading_developer_tools: Option<&[ChatTool]>,
-) -> Vec<ToolDescription> {
-    let mut tools = Vec::new();
-    tools.extend(to_tool_descriptions(request.initial_tools()));
-    if let Some(leading_developer_tools) = leading_developer_tools {
-        tools.extend(to_tool_descriptions(leading_developer_tools));
-    }
-    tools
-}
-
-/// Construct the Harmony system content for the request preamble.
-///
-/// The preamble receives normalized effort; later system messages use Harmony's
-/// own default when their effort is omitted.
-fn system_content(
-    instructions: Option<&str>,
-    reasoning_effort: Option<HarmonyReasoningEffort>,
-    system_start_date: &str,
-) -> Result<SystemContent> {
-    let mut content =
-        SystemContent::new().with_conversation_start_date(system_start_date.to_string());
-
-    if let Some(reasoning_effort) = reasoning_effort {
-        content = content.with_reasoning_effort(reasoning_effort);
-    }
-
-    if let Some(instructions) = instructions.filter(|text| !text.is_empty()) {
-        let model_identity = match content.model_identity.as_deref() {
-            Some(identity) if !identity.is_empty() => format!("{identity}\n{instructions}"),
-            _ => instructions.to_string(),
-        };
-        content = content.with_model_identity(model_identity);
-    }
-
-    Ok(content)
-}
-
-/// Lower a single vLLM chat message into one or more Harmony messages.
-///
-/// Assistant messages can split into separate analysis, final, commentary, and
-/// tool-call messages. Tool responses require the earlier assistant tool-call ID
-/// map so the Harmony tool author can include `functions.{name}`.
-fn to_harmony_message(
-    message: &ChatMessage,
-    tool_call_names: &std::collections::HashMap<String, String>,
-    options: &Options,
-) -> Result<Vec<Message>> {
-    Ok(match message {
-        ChatMessage::System { content } => {
-            let instructions = flatten_text(content)?;
-            vec![system_or_developer_message(
-                "system",
-                instructions,
-                None,
-                options,
-            )?]
-        }
-        ChatMessage::Developer { content, tools } => {
-            let instructions = flatten_text(content)?;
-            vec![developer_message(Some(instructions), tools.as_deref())]
-        }
-        ChatMessage::User { content } => {
-            vec![Message::from_role_and_content(
-                Role::User,
-                flatten_text(content)?,
-            )]
-        }
-        ChatMessage::Assistant { content } => assistant_messages(content),
-        ChatMessage::ToolResponse {
-            content,
-            tool_call_id,
-        } => {
-            let name = tool_call_names.get(tool_call_id).ok_or_else(|| {
-                invalid_messages!(
-                    "invalid Harmony tool message: unknown tool_call_id `{tool_call_id}`"
-                )
-            })?;
-            vec![
-                Message::from_author_and_content(
-                    Author::new(Role::Tool, format!("functions.{name}")),
-                    flatten_text(content)?,
-                )
-                .with_channel("commentary")
-                .with_recipient("assistant"),
-            ]
-        }
-        ChatMessage::Custom { role, .. } => {
-            return Err(Error::UnsupportedChatRole { role: role.clone() });
-        }
-    })
-}
-
-/// Lower a non-leading system/developer message.
-///
-/// Harmony treats most extra system/developer messages as developer
-/// instructions. When system-instructions mode is enabled, system messages are
-/// rendered as system model-identity additions to match Python.
-fn system_or_developer_message(
-    role: &str,
-    instructions: String,
-    tools: Option<&[ChatTool]>,
-    options: &Options,
-) -> Result<Message> {
-    if role == "system" && options.use_system_instructions {
-        return Ok(Message::from_role_and_content(
-            Role::System,
-            system_content(Some(&instructions), None, &options.system_start_date)?,
-        ));
-    }
-
-    Ok(developer_message(Some(instructions), tools))
-}
-
-/// Build a Harmony developer message with optional instructions and function tools.
-fn developer_message(instructions: Option<String>, tools: Option<&[ChatTool]>) -> Message {
-    let mut content = DeveloperContent::new();
-    if let Some(instructions) = instructions.filter(|text| !text.is_empty()) {
-        content = content.with_instructions(instructions);
-    }
-    if let Some(tools) = tools {
-        let tools = to_tool_descriptions(tools);
-        if !tools.is_empty() {
-            content = content.with_function_tools(tools);
-        }
-    }
-    Message::from_role_and_content(Role::Developer, content)
-}
-
-/// Lower assistant history into Harmony channels.
+/// Write assistant history as Harmony channels.
 ///
 /// Plain assistant text goes to `final`. When the assistant has tool calls,
 /// visible text goes to `commentary`, reasoning goes to `analysis`, and each
 /// function call becomes a `commentary` message to `functions.{name}` with JSON
-/// constrained content.
-fn assistant_messages(content: &[AssistantContentBlock]) -> Vec<Message> {
-    let mut messages = Vec::new();
+/// content.
+fn write_assistant(
+    out: &mut HarmonyWriter<'_>,
+    content: &[AssistantContentBlock],
+    keep_analysis: bool,
+) -> Result<()> {
     let has_tool_calls = content.has_tool_calls();
 
     if has_tool_calls {
         let text = content.text();
         if !text.is_empty() {
-            messages.push(
-                Message::from_role_and_content(Role::Assistant, text).with_channel("commentary"),
-            );
+            out.message(
+                Header::Assistant {
+                    channel: "commentary",
+                },
+                [text.as_str()],
+            )?;
         }
     }
 
-    if let Some(reasoning) = content.reasoning() {
-        messages.push(
-            Message::from_role_and_content(Role::Assistant, reasoning).with_channel("analysis"),
-        );
+    if keep_analysis && let Some(reasoning) = content.reasoning() {
+        out.message(
+            Header::Assistant {
+                channel: "analysis",
+            },
+            [reasoning.as_str()],
+        )?;
     }
 
     if has_tool_calls {
         for tool_call in content.tool_calls() {
-            messages.push(
-                Message::from_role_and_content(Role::Assistant, tool_call.arguments.clone())
-                    .with_channel("commentary")
-                    .with_recipient(format!("functions.{}", tool_call.name))
-                    .with_content_type("<|constrain|>json"),
-            );
+            out.message(
+                Header::ToolCall {
+                    name: &tool_call.name,
+                },
+                [tool_call.arguments.as_str()],
+            )?;
         }
-    } else {
-        let text = content.text();
-        if !text.is_empty() {
-            messages
-                .push(Message::from_role_and_content(Role::Assistant, text).with_channel("final"));
-        }
+    } else if let Some(parts) = final_parts(content) {
+        out.message(Header::Assistant { channel: "final" }, parts)?;
     }
+    Ok(())
+}
 
-    messages
+/// Text parts of the `final` answer of an assistant message, if it has one:
+/// an assistant message without tool calls that has any non-empty text part.
+///
+/// Each part is encoded on its own, as Python does. Python checks only the
+/// first part (`contents[0].text`), so it drops an answer behind an empty first
+/// part; we keep it.
+fn final_parts(content: &[AssistantContentBlock]) -> Option<Vec<&str>> {
+    if content.has_tool_calls() {
+        return None;
+    }
+    let parts = content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    parts.iter().any(|text| !text.is_empty()).then_some(parts)
+}
+
+/// Instruction text of a system or developer message, or `None` for an empty
+/// part list, for which Python's `flatten_input_text_content` finds no text.
+fn instruction_text(content: &ChatContent) -> Result<Option<String>> {
+    match content {
+        ChatContent::Parts(parts) if parts.is_empty() => Ok(None),
+        ChatContent::Text(_) | ChatContent::Parts(_) => content.try_flatten_to_text().map(Some),
+    }
+}
+
+/// Index of the last assistant message with a `final` answer, under vLLM
+/// Python's analysis-drop policy.
+///
+/// Once an assistant final message exists, earlier analysis messages represent
+/// chain-of-thought for completed turns and should not be replayed to the model.
+/// Python drops every analysis message before the last final one, including the
+/// analysis of the final message's own assistant turn, so the reasoning of
+/// assistant messages up to and including this index is dropped.
+fn last_final_assistant_index(messages: &[ChatMessage]) -> Option<usize> {
+    messages.iter().rposition(|message| match message {
+        ChatMessage::Assistant { content } => final_parts(content).is_some(),
+        _ => false,
+    })
 }
 
 /// Build the tool-call ID to function-name map used by later tool responses.
-fn tool_call_names(messages: &[ChatMessage]) -> std::collections::HashMap<String, String> {
-    let mut names = std::collections::HashMap::new();
+fn tool_call_names(messages: &[ChatMessage]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
     for message in messages {
         let ChatMessage::Assistant { content } = message else {
             continue;
@@ -428,60 +560,12 @@ fn tool_call_names(messages: &[ChatMessage]) -> std::collections::HashMap<String
     names
 }
 
-/// Drop stale assistant analysis messages using vLLM Python's policy.
-///
-/// Once an assistant final message exists, earlier analysis messages represent
-/// chain-of-thought for completed turns and should not be replayed to the model.
-fn auto_drop_analysis_messages(messages: Vec<Message>) -> Vec<Message> {
-    // Match vLLM Python's Harmony cleanup: once an assistant final message exists,
-    // previous assistant analysis messages are stale chain-of-thought and should
-    // be removed. oss-harmony can also drop analysis with `Some(Default::default())`,
-    // but that built-in path only triggers when the last assistant message is final
-    // and drops relative to the first final message, which misses longer multi-turn
-    // histories with later user/tool turns.
-    let Some(last_assistant_final_index) = messages.iter().rposition(|message| {
-        message.author.role == Role::Assistant && message.channel.as_deref() == Some("final")
-    }) else {
-        return messages;
-    };
-
-    messages
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            (index >= last_assistant_final_index || message.channel.as_deref() != Some("analysis"))
-                .then_some(message)
-        })
-        .collect()
-}
-
-/// Flatten vLLM text content and reject unsupported multimodal parts.
-fn flatten_text(content: &ChatContent) -> Result<String> {
-    content.try_flatten_to_text()
-}
-
-/// Convert vLLM function tool definitions to Harmony tool descriptions.
-fn to_tool_descriptions(tools: &[ChatTool]) -> Vec<ToolDescription> {
-    tools
-        .iter()
-        .map(|tool| {
-            ToolDescription::new(
-                tool.name.clone(),
-                tool.description.clone().unwrap_or_default(),
-                Some(tool.parameters.clone()),
-            )
-        })
-        .collect()
-}
-
-/// Map supported reasoning-effort values onto Harmony's enum.
-fn to_harmony_reasoning_effort(
-    reasoning_effort: Option<&EffortValue>,
-) -> Result<HarmonyReasoningEffort> {
+/// Map supported reasoning-effort values onto Harmony's efforts.
+fn harmony_reasoning_effort(reasoning_effort: Option<&EffortValue>) -> Result<&'static str> {
     match reasoning_effort.and_then(EffortValue::as_str) {
-        Some("low") => Ok(HarmonyReasoningEffort::Low),
-        Some("medium") => Ok(HarmonyReasoningEffort::Medium),
-        Some("high") => Ok(HarmonyReasoningEffort::High),
+        Some("low") => Ok("low"),
+        Some("medium") => Ok("medium"),
+        Some("high") => Ok("high"),
         _ => Err(Error::InvalidReasoningEffort(format!(
             "reasoning_effort={} is not supported by Harmony. Supported values are: low, medium, high.",
             reasoning_effort.unwrap_or(&EffortValue::from("none"))

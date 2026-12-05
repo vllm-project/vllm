@@ -153,6 +153,7 @@ def build_weight_cache_key(
         expert_placement_strategy=parallel_config.expert_placement_strategy,
         kernel_config=vllm_config.kernel_config,
         engram_cpu_offload=bool(engram_config and engram_config.cpu_offload),
+        engram_dp_shared_memory=bool(engram_config and engram_config.dp_shared_memory),
         engram_embedding_across_dp=bool(
             engram_config and engram_config.embedding_across_dp
         ),

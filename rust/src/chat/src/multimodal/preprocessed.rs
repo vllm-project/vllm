@@ -19,7 +19,7 @@ const MAX_DEPTH: usize = 32;
 /// then stably sort features by their prompt offsets.
 /// Encoder cache identifiers are supplied by the producer, which must bind
 /// them to the feature content.
-pub(super) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usize) -> Result<()> {
+pub(crate) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usize) -> Result<()> {
     for feature in features.iter() {
         if feature.identifier.is_empty() {
             bail_invalid_preprocessed_multimodal!("feature identifier must be nonempty");
@@ -216,6 +216,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: Some("processor-hash".to_owned()),
+            is_metadata_only: false,
         }
     }
 

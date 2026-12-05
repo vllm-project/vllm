@@ -202,16 +202,30 @@ mod tests {
     }
 
     fn tokenizer() -> Arc<TestTokenizer> {
+        let ergo = [
+            "<ctrl0>",
+            "<ctrl1>",
+            "<ctrl2>",
+            "<ctrl3>",
+            "<ctrl4>",
+            "<ctrl100>",
+            "<eos>",
+        ];
         Arc::new(
-            TestTokenizer::new()
-                .with_regular_token("<|channel>", 256)
-                .with_regular_token("<channel|>", 257),
+            ergo.into_iter().zip(258..).fold(
+                TestTokenizer::new()
+                    .with_regular_token("<|channel>", 256)
+                    .with_regular_token("<channel|>", 257),
+                |tokenizer, (token, id)| tokenizer.with_special_token(token, id),
+            ),
         )
     }
 
-    /// The output grammar for one `search` tool with `strict` under `parser`.
+    /// The output grammar for one `search` tool with `strict` under the tool
+    /// parser `parser` and `reasoning_parser`.
     fn search_grammar(
         parser: &str,
+        reasoning_parser: &ParserSelection,
         level: Option<ToolStrictLevel>,
         strict: Option<bool>,
         choice: ChatToolChoice,
@@ -236,7 +250,7 @@ mod tests {
             "other-model",
             tokenizer(),
             &ParserSelection::Explicit(parser.to_string()),
-            &ParserSelection::None,
+            reasoning_parser,
             level,
         )
         .unwrap();
@@ -246,8 +260,15 @@ mod tests {
 
     #[test]
     fn output_grammar_preserves_tool_strict_level() {
-        let build =
-            |level, strict, choice| search_grammar("qwen3_coder", Some(level), strict, choice);
+        let build = |level, strict, choice| {
+            search_grammar(
+                "qwen3_coder",
+                &ParserSelection::None,
+                Some(level),
+                strict,
+                choice,
+            )
+        };
 
         assert!(build(ToolStrictLevel::Auto, None, ChatToolChoice::Auto).is_none());
         let envelope = build(ToolStrictLevel::Function, None, ChatToolChoice::Auto).unwrap();
@@ -363,15 +384,24 @@ mod tests {
 
     #[test]
     fn unset_tool_strict_level_falls_back_to_the_parser_default() {
-        let build = |parser, level| search_grammar(parser, level, None, ChatToolChoice::Auto);
+        let build = |parser, reasoning_parser, level| {
+            search_grammar(parser, reasoning_parser, level, None, ChatToolChoice::Auto)
+        };
 
-        // GLM-4.7 constrains auto tool calls unless the level is set explicitly.
-        let function = build("glm47", Some(ToolStrictLevel::Function));
-        assert_eq!(build("glm47", None), function);
-        assert!(function.is_some());
-        assert!(build("glm47", Some(ToolStrictLevel::Auto)).is_none());
+        // GLM-4.7 and Ergo constrain auto tool calls unless the level is set
+        // explicitly; Ergo's unified parser serves both selections.
+        let ergo = ParserSelection::Explicit("ergo".to_string());
+        for (parser, reasoning_parser) in [("glm47", &ParserSelection::None), ("ergo", &ergo)] {
+            let function = build(parser, reasoning_parser, Some(ToolStrictLevel::Function));
+            assert_eq!(build(parser, reasoning_parser, None), function, "{parser}");
+            assert!(function.is_some(), "{parser}");
+            assert!(
+                build(parser, reasoning_parser, Some(ToolStrictLevel::Auto)).is_none(),
+                "{parser}"
+            );
+        }
         // Other parsers default to `auto`.
-        assert!(build("qwen3_coder", None).is_none());
+        assert!(build("qwen3_coder", &ParserSelection::None, None).is_none());
     }
 
     #[test]
@@ -617,6 +647,55 @@ mod tests {
         // An unusable template is not consulted unless `hf` is selected.
         assert!(!keeps_special_tokens("other-model", &invalid_template(), &auto, &auto).unwrap());
         keeps_special_tokens("google/gemma-4-27b-it", &invalid_template(), &auto, &auto).unwrap();
+    }
+
+    #[test]
+    fn qwen4_reasoning_keeps_special_tokens() {
+        // Qwen4 marks `<think>` / `</think>` special; skipping them would hide
+        // the end of reasoning from the parser.
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[test]
+    fn auto_selects_qwen4_parsers() {
+        let auto = ParserSelection::Auto;
+        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-35B-A3B"), Some("qwen4"));
+        assert_eq!(
+            auto.resolve_reasoning_name("Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-35B-A3B",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &auto,
+            &auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
     }
 
     #[test]

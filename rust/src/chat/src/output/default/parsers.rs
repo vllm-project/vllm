@@ -105,6 +105,7 @@ impl ResolvedParsers {
             .chain(reasoning_name)
             .find(|name| unified_factory.contains(name))
         {
+            let unified_name = unified_factory.canonical_name(unified_name);
             // Another name of a parser is the same parser.
             let tool_canonical = tool_name.map(|name| unified_factory.canonical_name(name));
             let reasoning_canonical =

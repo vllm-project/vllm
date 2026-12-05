@@ -19,6 +19,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (
+    fused_post_conv_gating,
     fused_post_conv_prep,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
@@ -358,6 +359,15 @@ def test_fused_post_conv_int64_token_offset():
             torch.bfloat16,
             id="16reqs-t16-bf16",
         ),
+        # >= 3 waves: exercises the 16-bit L2 prefetch path.
+        pytest.param(
+            2,
+            1,
+            (4,) * 64,
+            torch.bfloat16,
+            torch.bfloat16,
+            id="ratio2-64reqs-bf16",
+        ),
     ],
 )
 @pytest.mark.parametrize("output_gate_activation", ["silu", "sigmoid"])
@@ -536,3 +546,38 @@ def test_fused_post_conv_prep_strided_ba_bitwise() -> None:
     )
     for r, g in zip(ref, got, strict=True):
         torch.testing.assert_close(g, r, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("beta_scale", [1.0, 2.0])
+def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
+    """The gating-only kernel, used by prefill kernels that read q/k/v from
+    the conv output, must give the g and beta of `fused_post_conv_prep`."""
+    torch.manual_seed(0)
+    device = "cuda"
+    num_tokens = 200
+    H, HV, K, V = 2, 6, 128, 128
+
+    conv_output = torch.randn(
+        num_tokens, 2 * H * K + HV * V, dtype=torch.bfloat16, device=device
+    )
+    ba = torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
+    b, a = ba.chunk(2, dim=-1)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device)
+
+    *_, g_ref, beta_ref = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        beta_scale=beta_scale,
+    )
+    g, beta = fused_post_conv_gating(a, b, A_log, dt_bias, beta_scale=beta_scale)
+
+    torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
+    torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)

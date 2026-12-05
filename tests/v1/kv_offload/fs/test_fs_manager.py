@@ -10,15 +10,19 @@ from collections.abc import Iterator
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LookupResult,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 _CTX = ReqContext(req_id="r1")
 _STEP_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
@@ -152,6 +156,19 @@ def test_index_evicts_least_recently_used(manager):
     assert _resolve(manager, k2) is LookupResult.MISS
 
 
+def test_commit_accepts_keys_the_index_dropped(manager, mapper):
+    """A request with more keys than the index holds evicts its own earliest
+    keys during the lookup; the commit must still accept the whole load."""
+    keys = [_key(i) for i in range(3)]
+    for key in keys:
+        _write_file(mapper, key)
+        assert _resolve(manager, key) is LookupResult.HIT
+
+    sources = manager.commit_hits(keys, _CTX)
+
+    assert sources == dict.fromkeys(keys, CacheHitSource.DISK)
+
+
 def test_reset_cache_drops_index_and_in_flight_stores(manager):
     """After reset_cache, neither indexed nor in-flight keys are remembered,
     so both can be stored again."""
@@ -164,3 +181,22 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     output = manager.prepare_store([stored, in_flight], _CTX, trigger=_TRIGGER)
     assert output is not None
     assert output.keys_to_store == [stored, in_flight]
+
+
+def test_on_step_end_completes_stores_and_ignores_loads(manager):
+    stored, failed, loaded = _key(1), _key(2), _key(3)
+    manager.prepare_store([stored, failed], _CTX, trigger=_TRIGGER)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            transfers=[
+                CompletedTransfer([loaded], _CTX, trigger=None),
+                CompletedTransfer([stored], _CTX, trigger=_TRIGGER, success=True),
+                CompletedTransfer([failed], _CTX, trigger=_TRIGGER, success=False),
+            ]
+        )
+    )
+
+    assert result == StepResult()
+    assert manager.lookup(stored, _CTX) is LookupResult.HIT
+    assert _resolve(manager, failed) is LookupResult.MISS

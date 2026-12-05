@@ -47,7 +47,7 @@ mod image;
 mod input;
 mod item;
 mod models;
-mod preprocessed;
+pub(crate) mod preprocessed;
 mod tensor;
 mod timing;
 mod video;
@@ -667,13 +667,7 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(MediaConnector::new(
-            // The connector finishes the build (forcing its redirect policy
-            // and DNS resolver). llm-multimodal enables no reqwest TLS
-            // backend; this workspace's `native-tls` feature provides it.
-            reqwest_0_13::Client::builder(),
-            MediaConnectorConfig::default(),
-        )?);
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -873,6 +867,34 @@ impl MultimodalModelInfo {
         prompt
     }
 
+    fn rewrite_tokenized_markers(
+        &self,
+        token_ids: &mut Vec<u32>,
+        media_parts: &[MediaContentPart],
+    ) -> Result<()> {
+        let specs = [
+            self.image.as_ref().map(|support| &support.spec),
+            self.video.as_ref().map(|support| &support.spec),
+            self.audio.as_ref().map(|support| &support.spec),
+        ];
+        if !specs
+            .into_iter()
+            .flatten()
+            .any(|spec| spec.raw.rendered_marker_for(spec.modality).is_some())
+        {
+            return Ok(());
+        }
+
+        let tokenizer = self.context.tokenizer();
+        let prompt = tokenizer.decode(token_ids, false).map_err(|error| multimodal!("{error}"))?;
+        let rewritten = self.rewrite_rendered_markers(prompt.clone(), media_parts);
+        if rewritten != prompt {
+            *token_ids =
+                tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))?;
+        }
+        Ok(())
+    }
+
     fn vision_preprocessing_context(
         &self,
         prompt_token_ids: &[u32],
@@ -1031,6 +1053,16 @@ pub enum InputAudioFormat {
     Mp3,
 }
 
+fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
+    Ok(MediaConnector::new(
+        // The connector finishes the build (forcing its redirect policy
+        // and DNS resolver). llm-multimodal enables no reqwest TLS
+        // backend; this workspace's `native-tls` feature provides it.
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        config,
+    )?)
+}
+
 /// Wrap OpenAI base64 audio in a data URL consumed by `MediaConnector`.
 fn input_audio_data_url(data: &str, format: Option<InputAudioFormat>) -> String {
     let mime_type = match format {
@@ -1153,15 +1185,18 @@ impl MultimodalModelInfo {
 
         let mut tail = prompt_token_ids.split_off(start);
         // The expanded prefix takes up context the new media cannot use.
-        let prepared = self
-            .prepare_multimodal(
+        let prepared = async {
+            self.rewrite_tokenized_markers(&mut tail, &media_parts)?;
+            self.prepare_multimodal(
                 media_parts,
                 &mut tail,
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
             )
-            .await;
+            .await
+        }
+        .await;
         prompt_token_ids.append(&mut tail);
         let appended = prepared.map_err(|source| match start {
             0 => source,
@@ -1285,6 +1320,7 @@ impl MultimodalModelInfo {
                     identifier: item.mm_hash.clone(),
                     mm_position: range,
                     mm_hash: Some(item.mm_hash),
+                    is_metadata_only: false,
                 });
             }
         }
@@ -2125,13 +2161,29 @@ mod tests {
     /// before tokenizing, once per video in the request.
     #[test]
     fn rewrites_one_rendered_marker_per_media_item() {
-        let info = nemotron_omni_info();
+        let mut info = nemotron_omni_info();
+        info.context.tokenizer = TokenizerResolver(Arc::new(
+            TestTokenizer::new()
+                .with_regular_token("<SPECIAL_30>", 1030)
+                .with_regular_token("prefix <video>", 1040),
+        ));
         let video = MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
         };
+        let tokenizer = info.context.tokenizer();
+        for (prompt, expected) in [
+            ("prefix <video>\n", "prefix <SPECIAL_30>\n"),
+            ("<video> <SPECIAL_30>", "<SPECIAL_30> <SPECIAL_30>"),
+        ] {
+            let mut tokens = tokenizer.encode(prompt, false).unwrap();
+            info.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
+                .unwrap();
+            assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
+        }
+
         let prompt = "<image> <video>\nwhat is a <video> tag?".to_string();
         assert_eq!(
             info.rewrite_rendered_markers(prompt.clone(), &[video]),
@@ -3351,5 +3403,46 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// Some media hosts (e.g. Wikimedia Commons) reject requests without a
+    /// `User-Agent`; Python sends `vLLM/<version>`.
+    #[tokio::test]
+    async fn media_fetch_sends_vllm_user_agent() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut user_agent = None;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > "\r\n".len() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("user-agent")
+                {
+                    user_agent = Some(value.trim().to_owned());
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .unwrap();
+            user_agent
+        });
+
+        let connector = new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: true,
+            ..MediaConnectorConfig::default()
+        })
+        .unwrap();
+        connector
+            .fetch_image_bytes(llm_multimodal::MediaSource::Url(Arc::new(url)))
+            .await
+            .unwrap();
+
+        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }

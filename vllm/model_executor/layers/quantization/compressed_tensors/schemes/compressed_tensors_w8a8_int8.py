@@ -6,7 +6,6 @@ from collections.abc import Callable
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     CutlassInt8ScaledMMLinearKernel,
     TritonInt8ScaledMMLinearKernel,
@@ -22,8 +21,6 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import is_weights_pre_processed
-
-logger = init_logger(__name__)
 
 
 class CompressedTensorsW8A8Int8(CompressedTensorsScheme):

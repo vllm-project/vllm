@@ -108,6 +108,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "DeepseekV41ForCausalLM",
         "Dots3NoteForCausalLM",
         "Dots3NoteMTPModel",
+        "ErgoForCausalLM",
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
@@ -133,6 +134,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
@@ -884,7 +886,11 @@ class VllmConfig:
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
         """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
         Breakable graphs look up tuned bf16, unquantized qkv/o/gate_up/down tiles
-        at capture; lm_head runs outside compiled forward and does not benefit."""
+        at capture; lm_head runs outside compiled forward and does not benefit.
+        gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
+        bf16. Plain "mxfp4" is excluded: as an online shorthand it also
+        quantizes Linear layers. An online quantization_config that quantizes
+        Linear layers (linear or targets) is excluded; a moe-only one is not."""
         from vllm.model_executor.determinism import batch_invariant_configs as bi
 
         model = self.model_config
@@ -893,9 +899,17 @@ class VllmConfig:
             or model is None
             or model.enforce_eager
             or model.dtype != torch.bfloat16
-            or model.quantization is not None
+            or model.quantization not in (None, "gpt_oss_mxfp4")
             or not current_platform.is_cuda()
         ):
+            return False
+        quant_cfg = getattr(model, "quantization_config", None)
+        if isinstance(quant_cfg, dict):
+            linear, targets = quant_cfg.get("linear"), quant_cfg.get("targets")
+        else:
+            linear = getattr(quant_cfg, "linear", None)
+            targets = getattr(quant_cfg, "targets", None)
+        if linear is not None or targets:
             return False
         family = bi._get_tuned_matmul_arch_family(
             current_platform.get_device_capability()
@@ -1312,25 +1326,42 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
+        # DCP shards only the KV cache: every DCP rank routes the full batch, and
+        # rows are keyed by logical token position and DCP-scaled block hashes.
+        # PCP shards the tokens themselves, which the capturer cannot restore.
+        if self.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
-                "context parallelism (DCP/PCP > 1)."
+                "prefill context parallelism (PCP > 1): routed-expert capture "
+                "does not gather PCP-sharded token rows."
             )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
-        # imported only in direct mode: it loads the model loaders
-        if envs.VLLM_RELOAD_MODE != "direct":
+        transfer = self.weight_transfer_config
+        needs_direct = transfer is not None and transfer.backend == "sharded_rdt"
+        mode = envs.VLLM_RELOAD_MODE
+        if needs_direct and mode == "layerwise":
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct reload "
+                "(VLLM_RELOAD_MODE=auto or direct)."
+            )
+        # imported only when needed: it loads the model loaders
+        if mode != "direct" and not needs_direct:
             return
         from vllm.model_executor.model_loader.reload.direct import (
             direct_reload_refusal,
         )
 
-        if reason := direct_reload_refusal(self):
+        reason = direct_reload_refusal(self)
+        if reason is None and mode == "auto" and self.lora_config is not None:
+            reason = "LoRA"  # `auto` reloads LoRA models layerwise
+        if reason and needs_direct:
+            raise ValueError(
+                "The sharded_rdt weight-transfer backend requires direct "
+                f"reload, which does not support {reason}."
+            )
+        if reason:
             raise ValueError(
                 f"Direct reload does not support {reason}. Use "
                 "VLLM_RELOAD_MODE=auto or layerwise."
@@ -1427,6 +1458,32 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_trace_replay:
             return
+
+    def _verify_prefill_hold(self) -> None:
+        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size == 1 or (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold requires data parallelism "
+                "(data_parallel_size > 1) on a MoE model."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
 
     def _check_supports_watermarking(
         self,
@@ -1574,6 +1631,7 @@ class VllmConfig:
             in (
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
         ):
             if self.parallel_config.use_ubatching:
@@ -1691,6 +1749,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (

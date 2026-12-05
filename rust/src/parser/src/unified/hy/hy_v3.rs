@@ -206,14 +206,23 @@ mod tests {
             let root = &value["elements"][0];
             match state {
                 "inside" => {
-                    assert_eq!(root["begin"], "");
-                    assert_eq!(root["end"], "</think:opensource>");
+                    assert_eq!(
+                        root["elements"][0]["exclude_tokens"],
+                        serde_json::json!(["</think:opensource>"])
+                    );
+                    assert_eq!(
+                        root["elements"][1],
+                        serde_json::json!({"type": "token", "token": "</think:opensource>"})
+                    );
                 }
                 // A prompt that closed reasoning starts with the tool calls.
                 "closed" => assert_eq!(root["value"], "<tool_calls:opensource>\n"),
                 _ => {
                     assert_eq!(root["type"], "optional");
-                    assert_eq!(root["content"]["begin"], "<think:opensource>");
+                    assert_eq!(
+                        root["content"]["elements"][0],
+                        serde_json::json!({"type": "token", "token": "<think:opensource>"})
+                    );
                 }
             }
         }

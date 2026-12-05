@@ -5,8 +5,13 @@
 import pytest
 import torch
 
-from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.exceptions import VLLMValidationError
+from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+from vllm.model_executor.layers.mamba.gdn.gated_delta_product import (
+    GatedDeltaProductAttention,
+)
 from vllm.model_executor.models.dory2 import (
     Dory2LoopConditioning,
     Dory2LoopSeam,
@@ -31,7 +36,7 @@ def test_loop_table_reload_preserves_captured_storage(seam):
         )
     steps = [0, 1, 0, 1, 2]
     conds = [torch.randn(4) for _ in steps]
-    if seam:
+    if isinstance(module, Dory2LoopSeam):
         module.update(conds, steps)
     else:
         module.update(conds)
@@ -40,7 +45,7 @@ def test_loop_table_reload_preserves_captured_storage(seam):
     pointer = captured_table.data_ptr()
     head = module.entry_beta if seam else module.beta_head
     head.bias.add_(1)
-    if seam:
+    if isinstance(module, Dory2LoopSeam):
         module.update(conds, steps)
     else:
         module.update(conds)
@@ -48,6 +53,38 @@ def test_loop_table_reload_preserves_captured_storage(seam):
     torch.testing.assert_close(captured_table, module.table)
     torch.testing.assert_close(captured_table[:, 8:16], before[:, 8:16] + 1)
     assert "table" not in module.state_dict()
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_gdp_loop_caches_share_layout_and_checkpoint_alignment(tmp_path):
+    config = Dory2Config(
+        architectures=["Dory2ForCausalLM"],
+        hidden_size=128,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    vllm_config.cache_config.mamba_block_size = 128
+    with set_current_vllm_config(vllm_config):
+        layer = GatedDeltaProductAttention(
+            config,
+            vllm_config,
+            cache_prefixes=["model.layers.0.mixer", "model.layers.0.loop1"],
+        )
+    caches = list(vllm_config.compilation_config.static_forward_context.values())
+    assert len(caches) == 2
+    assert get_kv_cache_checkpoint_alignment(vllm_config) == 128
+    spec = layer.get_kv_cache_spec(vllm_config)
+    for cache in caches:
+        assert cache.get_cache_checkpoint_alignment() == 64
+        assert cache.get_kv_cache_spec(vllm_config) == spec
+        assert cache.get_state_shape() == ((3, 896), (4, 32, 64))
 
 
 def _cache_layout(model):

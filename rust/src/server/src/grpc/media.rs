@@ -94,6 +94,7 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             length,
             is_embed,
         },
+        is_metadata_only: false,
     })
 }
 

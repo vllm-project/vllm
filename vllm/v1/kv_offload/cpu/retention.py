@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
+import time
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from vllm.logger import init_logger
+from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+
+logger = init_logger(__name__)
+
+MAX_LEASES = 64_000
+
+
+@dataclass(slots=True)
+class _Lease:
+    # Keys granted to this lease; some may have been evicted since.
+    keys: set[OffloadKey]
+    expires_at: float
+
+
+class RetentionLeases:
+    """Applies `cpu.retain` / `cpu.release` KV hints as best-effort leases.
+
+    A lease raises `lease_cnt` on its resident chunks; the policy only learns
+    about 0<->1 transitions. Evicted keys stay in their lease until it is
+    refreshed, so a re-store while the lease is live is retained again.
+    """
+
+    def __init__(self, policy: CachePolicy) -> None:
+        self._policy = policy
+        self._leases: dict[str, _Lease] = {}
+        self._key_to_leases: dict[OffloadKey, set[str]] = {}
+        # (expires_at, lease_id); entries older than the lease are skipped.
+        self._expiry_heap: list[tuple[float, str]] = []
+        # req_id -> (envelope message_id, lease_id -> ttl_s) for active
+        # requests, granted on finish.
+        self._pending_retains: dict[str, tuple[str, dict[str, float]]] = {}
+        # Keys whose resident chunk carries a lease. A set rather than a count:
+        # every edge is then idempotent, so a repeated insert or a chunk that
+        # leaves twice cannot skew it, and a gauge read never walks the leases.
+        self._retained_resident: set[OffloadKey] = set()
+
+    def _unlink(self, key: OffloadKey, lease_id: str) -> None:
+        lease_ids = self._key_to_leases[key]
+        lease_ids.remove(lease_id)
+        if not lease_ids:
+            del self._key_to_leases[key]
+
+    def _compact_expiry_heap(self) -> None:
+        # Refreshes and releases leave stale entries behind until they expire.
+        if len(self._expiry_heap) >= max(64, 2 * len(self._leases)):
+            self._expiry_heap = [
+                (lease.expires_at, lease_id) for lease_id, lease in self._leases.items()
+            ]
+            heapq.heapify(self._expiry_heap)
+
+    def _remove_lease(self, lease_id: str) -> None:
+        for key in self._leases.pop(lease_id).keys:
+            self._unlink(key, lease_id)
+            if (chunk := self._policy.get(key)) is not None:
+                # Update lease_cnt first: policies read chunk.retained in the hook.
+                chunk.lease_cnt -= 1
+                if chunk.lease_cnt == 0:
+                    self._retained_resident.discard(key)
+                    self._policy.on_retention_changed(key, False)
+
+    def _release(self, lease_id: str, message_id: str) -> None:
+        # A release also cancels retains pending on active requests, except
+        # those from its own envelope: n>1 children share one and each applies it.
+        for req_id, (pending_message_id, retains) in list(
+            self._pending_retains.items()
+        ):
+            if pending_message_id == message_id:
+                continue
+            if retains.pop(lease_id, None) is not None and not retains:
+                del self._pending_retains[req_id]
+        if lease_id in self._leases:
+            self._remove_lease(lease_id)
+            self._compact_expiry_heap()
+
+    def _grant(
+        self,
+        lease_id: str,
+        resident: Sequence[tuple[OffloadKey, ChunkStatus]],
+        expires_at: float,
+    ) -> None:
+        lease = self._leases.get(lease_id)
+        if lease is None:
+            if len(self._leases) >= MAX_LEASES:
+                logger.debug("Rejecting cpu.retain: %d leases tracked", MAX_LEASES)
+                return
+            if not resident:
+                return
+            lease = self._leases[lease_id] = _Lease(set(), expires_at)
+            heapq.heappush(self._expiry_heap, (expires_at, lease_id))
+        else:
+            # Drop keys evicted since the last grant, which bounds a refreshed
+            # lease by the cache size.
+            evicted = [key for key in lease.keys if self._policy.get(key) is None]
+            for key in evicted:
+                lease.keys.remove(key)
+                self._unlink(key, lease_id)
+            # Refresh extends but never shortens the lease.
+            if expires_at > lease.expires_at:
+                lease.expires_at = expires_at
+                heapq.heappush(self._expiry_heap, (expires_at, lease_id))
+                self._compact_expiry_heap()
+        # A refresh also covers keys this turn added to the session.
+        for key, chunk in resident:
+            if key not in lease.keys:
+                lease.keys.add(key)
+                self._key_to_leases.setdefault(key, set()).add(lease_id)
+                chunk.lease_cnt += 1
+                if chunk.lease_cnt == 1:
+                    self._retained_resident.add(key)
+                    self._policy.on_retention_changed(key, True)
+
+    def sweep_expired(self, now: float | None = None) -> None:
+        if not self._expiry_heap:
+            return
+        if now is None:
+            now = time.monotonic()
+        while self._expiry_heap and self._expiry_heap[0][0] <= now:
+            expires_at, lease_id = heapq.heappop(self._expiry_heap)
+            lease = self._leases.get(lease_id)
+            if lease is not None and lease.expires_at == expires_at:
+                self._remove_lease(lease_id)
+
+    def on_new_request(self, req_context: ReqContext) -> None:
+        """Apply the request's releases now and defer its retains."""
+        hints = req_context.kv_hints
+        if hints is None:
+            return
+        releases, retains = parse_cpu_actions(hints)
+        for lease_id in releases:
+            self._release(lease_id, hints.message_id)
+        if retains:
+            self._pending_retains[req_context.req_id] = (hints.message_id, retains)
+
+    def on_request_finished(
+        self, req_context: ReqContext, keys: Iterable[OffloadKey]
+    ) -> None:
+        """Grant the request's deferred retains over its resident `keys`."""
+        pending = self._pending_retains.pop(req_context.req_id, None)
+        if pending is None:
+            return
+        _, retains = pending
+        now = time.monotonic()
+        self.sweep_expired(now)
+        resident = [
+            (key, chunk) for key in keys if (chunk := self._policy.get(key)) is not None
+        ]
+        for lease_id, ttl_s in retains.items():
+            self._grant(lease_id, resident, now + ttl_s)
+
+    def on_key_inserted(self, key: OffloadKey, chunk: ChunkStatus) -> None:
+        """Restore `lease_cnt` on a re-stored key of a live lease.
+
+        `chunk` is still write-pending and not yet in the policy; policies read
+        `chunk.retained` once it becomes evictable.
+        """
+        if (lease_ids := self._key_to_leases.get(key)) is not None:
+            self._retained_resident.add(key)
+            chunk.lease_cnt = len(lease_ids)
+
+    def on_chunk_evicted(self, key: OffloadKey) -> None:
+        """Drop a chunk that left the cache from the retained set.
+
+        The policy removes chunks without touching `lease_cnt`, and the lease
+        keeps the key until it is refreshed, so this is the only place that
+        sees the resident retained set shrink.
+        """
+        self._retained_resident.discard(key)
+
+    @property
+    def resident_retained(self) -> int:
+        """Number of resident chunks covered by a live lease."""
+        return len(self._retained_resident)
+
+    def reset_cache(self) -> None:
+        self._leases.clear()
+        self._retained_resident.clear()
+        self._key_to_leases.clear()
+        self._expiry_heap.clear()
+        self._pending_retains.clear()

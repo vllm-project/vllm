@@ -214,7 +214,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Map, Value};
-    use vllm_tokenizer::Tokenizer;
+    use vllm_tokenizer::{AddedTokens, Tokenizer};
 
     use super::{
         GenerationConfig, GenerationConfigMode, HfTextBackend, HfTokenizerConfig, ModelConfig,
@@ -226,16 +226,13 @@ mod tests {
     struct FakeTokenizer;
 
     impl Tokenizer for FakeTokenizer {
-        fn encode(
+        fn encode_with(
             &self,
             _text: &str,
             _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
         ) -> vllm_tokenizer::Result<Vec<u32>> {
             Ok(vec![])
-        }
-
-        fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-            self.encode(text, false)
         }
 
         fn decode(

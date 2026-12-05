@@ -230,15 +230,29 @@ vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
     --mm-tensor-refs-config '{"s3_allowed_uri_prefix": "s3://mm-tensors/rollouts"}'
 ```
 
+To load referenced tensors from Azure Blob Storage instead (or alongside S3), set `azure_allowed_uri_prefix` and pass `az://container/blob` URIs in `kwargs_refs`:
+
+```bash
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+vllm serve Qwen/Qwen3-VL-2B-Instruct --enable-scale-out \
+    --mm-tensor-refs-config '{"azure_allowed_uri_prefix": "az://mm-tensors/rollouts"}'
+```
+
 The config's fields are:
 
-- `s3_allowed_uri_prefix`: the `s3://bucket/prefix` that every reference must be under. Required.
+- `s3_allowed_uri_prefix`: the `s3://bucket/prefix` that every S3 reference must be under.
+- `azure_allowed_uri_prefix`: the `az://container/prefix` that every Azure Blob reference must be under. At least one of `s3_allowed_uri_prefix` or `azure_allowed_uri_prefix` is required.
 - `max_object_bytes`: the largest object the server downloads. Default: 1 GiB.
 - `max_request_bytes`: the largest total size of the objects one request references. A request over it fails with a 400 before anything is downloaded. Default: 1 GiB.
 - `max_reserved_bytes`: the memory one API server reserves for referenced tensors. Each request reserves twice the declared size of its objects, for the downloaded bytes and the decoded tensors, and keeps the reservation until it finishes, even if the client disconnects. Requests wait in arrival order until their reservation fits. It must be at least twice `max_request_bytes`. Default: 8 GiB.
 - `max_concurrent_reads`: how many requests per API server can download references at once. Default: 32.
 
-The endpoint and credentials come from the server's environment, never from the request: `S3_ENDPOINT_URL` if set, otherwise the standard boto3 configuration (for example `AWS_ENDPOINT_URL_S3`, or `addressing_style` in the AWS config file). The server needs `boto3` installed, creates its S3 client at startup, and never deletes objects, so expire them on the client side, for example with a bucket lifecycle rule. Only the Python frontend accepts `kwargs_refs`.
+The endpoint and credentials come from the server's environment, never from the request:
+
+- **S3**: `S3_ENDPOINT_URL` if set, otherwise the standard boto3 configuration (for example `AWS_ENDPOINT_URL_S3`, or `addressing_style` in the AWS config file). Needs `boto3` installed.
+- **Azure Blob Storage**: `AZURE_STORAGE_CONNECTION_STRING`, or `AZURE_STORAGE_ACCOUNT_NAME` (with optional `AZURE_STORAGE_ENDPOINT_SUFFIX`) paired with `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_ACCOUNT_KEY`, or `DefaultAzureCredential` (managed identity, workload identity, `az login`, or service principal env vars). Needs `azure-storage-blob` and `azure-identity` installed.
+
+The server creates its object-storage client(s) at startup and never deletes objects, so expire them on the client side, for example with a bucket/container lifecycle rule. Only the Python frontend accepts `kwargs_refs`.
 
 Like `kwargs_data`, `kwargs_refs` is meant for clients in one trust domain:
 

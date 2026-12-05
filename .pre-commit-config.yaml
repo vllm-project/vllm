@@ -4,7 +4,8 @@ default_install_hook_types:
 default_stages:
   - pre-commit # Run locally
   - manual # Run in CI
-exclude: 'vllm/third_party/.*|vllm/models/kimi_k3/nvidia/ops/third_party/.*|vllm/models/kimi_k3/amd/ops/third_party/.*'
+# CLAUDE.md files are `@AGENTS.md` stubs, checked by check_agent_files.py in CI's --all-files run
+exclude: '(^|/)third_party/|(^|/)CLAUDE\.md$'
 # Revs are frozen to commit SHAs, bump them with `pre-commit autoupdate --freeze [--repo <url>]`
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -23,7 +24,7 @@ repos:
   rev: 98ad4ddb9c057de2f5b9e93e44e6db959807d68c  # frozen: v23.1.3
   hooks:
   - id: clang-format
-    exclude: 'csrc/moe/topk_softmax_kernels.cu|vllm/third_party/.*'
+    exclude: 'csrc/moe/topk_softmax_kernels.cu'
     types_or: [c++, cuda]
     args: [--style=file, --verbose]
 - repo: https://github.com/DavidAnson/markdownlint-cli2
@@ -41,6 +42,14 @@ repos:
   hooks:
   - id: shellcheck
     args: ["-s", "bash", "--format=gcc", "--rcfile=tools/pre_commit/.shellcheckrc"]
+- repo: https://github.com/pre-commit/mirrors-mypy
+  rev: fc0f09a29bb495f4a91f00266155d6282d52485d  # frozen: v1.20.2
+  hooks:
+  - id: mypy
+    name: Run mypy for the oldest supported Python version
+    args: [--python-version, "3.11"]
+    files: ^(vllm|tests)/
+    additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, types-torch, "pydantic==2.13.5"]
 - repo: https://github.com/astral-sh/uv-pre-commit
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6
   hooks:
@@ -274,13 +283,6 @@ repos:
     additional_dependencies: [PyYAML, regex]
     verbose: true # full-scan `note:` lines are advisory, so the hook passes
     require_serial: true # one full scan, not one per pre-commit file batch
-  - id: mypy # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup is less awkward
-    name: Run mypy for the oldest supported Python version
-    entry: python tools/pre_commit/mypy.py "3.11"
-    language: python
-    types_or: [python, pyi]
-    require_serial: true
-    additional_dependencies: ["mypy==1.20.2", regex, types-cachetools, types-setuptools, types-PyYAML, types-requests, types-torch, "pydantic==2.13.5"]
   - id: png-lint
     name: Lint PNG exports from excalidraw
     entry: tools/pre_commit/png-lint.sh
@@ -377,6 +379,15 @@ repos:
     language: python
     types: [python]
     files: ^vllm/
+  - id: check-dead-code
+    name: Check for unused Python code (unref)
+    entry: python tools/pre_commit/check_dead_code.py
+    language: python
+    files: (\.py$|^tools/pre_commit/dead_code_allowlist\.txt$)
+    pass_filenames: false
+    require_serial: true
+    verbose: true # `note:` lines for stale allowlist entries are advisory
+    additional_dependencies: ["unref==0.6.2", regex]
   # Rust hooks. These shell out to `cargo`; tools/pre_commit/rust-check.sh
   # skips with a warning when cargo is not installed.
   - id: rust-cargo-autoinherit

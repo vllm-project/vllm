@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import json
 from functools import lru_cache
 
 import torch
@@ -55,11 +54,6 @@ class Dots3NoteAudioConfig:
                 "rope_type": "default",
             },
         )
-
-    @classmethod
-    def from_json(cls, path):
-        with open(path) as f:
-            return cls(**json.load(f))
 
     @property
     def conv_temporal_stride(self) -> int:

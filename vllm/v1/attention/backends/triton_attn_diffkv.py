@@ -13,7 +13,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.triton_attn import (
@@ -29,8 +28,6 @@ from vllm.v1.attention.ops.triton_unified_attention_diffkv import (
     unified_attention_diffkv,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
-
-logger = init_logger(__name__)
 
 
 class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):

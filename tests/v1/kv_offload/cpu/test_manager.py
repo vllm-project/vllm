@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LoadStoreSpec,
     LookupResult,
     Medium,
@@ -16,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -26,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def make_req_context(
@@ -172,6 +175,54 @@ def test_cpu_stored_event_carries_request_context():
     assert event.req_context is req_context
 
 
+def test_on_step_end_reports_the_stored_events_and_stats():
+    manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    req_context = make_req_context("writer")
+    keys = to_keys([1])
+    manager.prepare_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            [CompletedTransfer(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)]
+        )
+    )
+
+    assert manager.lookup(keys[0], req_context) == LookupResult.HIT
+    [event] = result.events
+    assert event.keys == keys
+    assert not event.removed
+    assert result.stats is not None
+    assert not result.pending
+    assert manager.on_step_end(StepEndContext()).events == []
+
+
+def test_on_step_end_completes_loads_and_failed_stores():
+    manager = make_cpu_manager(num_chunks=4)
+    loaded, failed = to_keys([1]), to_keys([2])
+    manager.prepare_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(loaded, _EMPTY_REQ_CTX)
+    manager.prepare_store(failed, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    check_split_usage_stats(manager, write=0.25, read=0.25, total=0.5)
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(loaded, _EMPTY_REQ_CTX, trigger=None),
+                CompletedTransfer(
+                    failed,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                ),
+            ]
+        )
+    )
+
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
+    assert manager.lookup(failed[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+
+
 def test_cpu_eviction_removed_precedes_stored():
     """An eviction is announced before the store that reuses its capacity."""
     manager = make_cpu_manager(num_chunks=2, enable_events=True)
@@ -252,6 +303,21 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
     # chunk 2 must still be present in the cache
     assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
+
+
+def test_commit_hits_refuses_a_missing_key_and_reports_host():
+    """The CPU manager reserves nothing: it refuses a set with a missing key
+    and reports every committed key as a host hit."""
+    manager = make_cpu_manager()
+    stored, missing = to_keys([1, 2])
+    manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+        stored: CacheHitSource.HOST
+    }
+    assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():

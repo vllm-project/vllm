@@ -26,6 +26,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
+from typing import BinaryIO
 
 import numpy as np
 import torch
@@ -831,16 +832,18 @@ class DPSharedEngramStorage:
         self._views = split_table(gpu)
 
     @staticmethod
-    def share_shm_table(
+    def share_shm_file(
         num_bytes: int, group: GroupCoordinator
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, BinaryIO]:
         """Map and register one /dev/shm file across a node-local DP group.
 
-        Returns CPU and GPU views of the file. Raises on every rank, leaving
-        nothing mapped, if any rank fails.
+        Returns CPU and GPU views plus the open backing file handle (whose
+        inode survives unlink). Raises on every rank, leaving nothing mapped
+        or open, if any rank fails.
         """
         with ExitStack() as stack:
             path = error = None
+            backing_file = None
             if group.rank_in_group == 0 and not (error := _shm_shortfall(num_bytes)):
                 try:
                     backing_file = stack.enter_context(
@@ -857,9 +860,10 @@ class DPSharedEngramStorage:
                 )
 
             mapping = None
+            file: BinaryIO | None = None
             try:
-                with open(path, "r+b") as file:
-                    mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+                file = stack.enter_context(open(path, "r+b"))
+                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
             except Exception as exc:
                 error = describe_error(exc)
             if failures := gather_errors(group, error):
@@ -869,8 +873,9 @@ class DPSharedEngramStorage:
                 )
             # Unlink while the file is still sparse, so a crash during the slow
             # registration below cannot orphan the table.
-            stack.close()
-            assert mapping is not None
+            if backing_file is not None:
+                backing_file.close()
+            assert mapping is not None and file is not None
 
             owner = tensor = None
             try:
@@ -900,7 +905,22 @@ class DPSharedEngramStorage:
                     "Engram shared-memory initialization failed: " + failures
                 )
             assert tensor is not None
-            return tensor, get_accelerator_view_from_cpu_tensor(tensor)
+            gpu_view = get_accelerator_view_from_cpu_tensor(tensor)
+            stack.pop_all()
+            return tensor, gpu_view, file
+
+    @staticmethod
+    def share_shm_table(
+        num_bytes: int, group: GroupCoordinator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map and register one /dev/shm file across a node-local DP group.
+
+        Returns CPU and GPU views of the file. Raises on every rank, leaving
+        nothing mapped, if any rank fails.
+        """
+        host, gpu, backing = DPSharedEngramStorage.share_shm_file(num_bytes, group)
+        backing.close()
+        return host, gpu
 
     @staticmethod
     def _unregister(mapping: mmap.mmap, pointer: int) -> None:

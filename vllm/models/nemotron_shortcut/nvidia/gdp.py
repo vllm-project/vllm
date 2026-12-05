@@ -589,15 +589,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # windows ragged, while the MTP kernel wants a rectangular
             # [batch, width] block.
             dst = None
-            if mixed_vkq.size(0) != batch * width:
+            num_tokens = mixed_vkq.size(0)
+            if num_tokens != batch * width:
                 starts = query_start_loc[:batch].long()
                 lens = query_start_loc[1 : batch + 1].long() - starts
+                # Without output_size, repeat_interleave reads lens.sum() back
+                # from the GPU, which syncs and fails under graph capture.
+                num_spec_tokens = attn_metadata.num_spec_decode_tokens
                 rows = torch.repeat_interleave(
-                    torch.arange(batch, device=lens.device), lens
+                    torch.arange(batch, device=lens.device),
+                    lens,
+                    output_size=num_spec_tokens,
                 )
                 offsets = torch.arange(
-                    mixed_vkq.size(0), device=lens.device
-                ) - torch.repeat_interleave(starts, lens)
+                    num_tokens, device=lens.device
+                ) - torch.repeat_interleave(starts, lens, output_size=num_spec_tokens)
                 dst = rows * width + offsets
 
             # Resume from the snapshot taken after the last accepted token; that
@@ -618,7 +624,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 # Padded steps must neither snapshot nor write the end state; -1
                 # also lands in slots[:, -1] for short rows, skipping that write.
                 padded = torch.ones(batch * width, dtype=torch.bool, device=dst.device)
-                padded[dst] = False
+                # index_fill_ takes the value as a kernel argument; assigning
+                # through padded[dst] copies it from host memory and syncs.
+                padded.index_fill_(0, dst, False)
                 slots = slots.masked_fill(padded.view(batch, width), -1)
             spec_slots = (cache_key, (dst, slots, read))
             attn_metadata._gdp_spec_slots = spec_slots  # type: ignore[attr-defined]

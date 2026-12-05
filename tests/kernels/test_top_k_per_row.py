@@ -799,6 +799,7 @@ def test_aiter_decode_topk_matches_per_row_under_mtp() -> None:
     launching, so next_n > 1 must agree with the in-tree kernel, including
     the rows that clamp to a zero-length prefix.
     """
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 
     next_n = 4
@@ -806,6 +807,11 @@ def test_aiter_decode_topk_matches_per_row_under_mtp() -> None:
     num_columns = 1024
     seq_lens = torch.tensor([[2], [513], [700]], dtype=torch.int32, device="cuda")
     num_rows = seq_lens.shape[0] * next_n
+
+    # An explicit backend request raises instead of falling back, so the guard
+    # has to be resolve_backend's, not the is_indexer_top_k_supported heuristic.
+    if not (rocm_aiter_ops.is_enabled() and rocm_aiter_ops.is_indexer_top_k_enabled()):
+        pytest.skip("AITER top-k is unavailable")
 
     torch.manual_seed(0)
     logits = torch.randn(num_rows, num_columns, dtype=torch.float32, device="cuda")
@@ -2735,10 +2741,11 @@ def test_sparse_indexer_decode_topk_explicit_backends(
     ), f"{backend} results don't match torch.topk"
 
 
+@pytest.mark.parametrize("seq_lens_rank", [1, 2])
 @pytest.mark.parametrize("backend", SPARSE_INDEXER_EXPLICIT_BACKENDS)
 @torch.inference_mode()
 def test_sparse_indexer_decode_topk_short_seq_lens(
-    backend: str, workspace_init
+    backend: str, seq_lens_rank: int, workspace_init
 ) -> None:
     """seq_len < next_n: derived per-row ends must clamp at 0 (the reference
     kernels do max(0, ...)); negative ends are OOB for the ragged kernels."""
@@ -2749,9 +2756,11 @@ def test_sparse_indexer_decode_topk_short_seq_lens(
     next_n = 4
     top_k = 512
     vocab = 8192  # 1024B-aligned rows for DeepSelect
-    # 1D (B,) seq_lens: rows of a request share its len and each kernel
-    # derives per-row ends (with clamping) itself.
+    # Per-request seq_lens, in both ranks it comes in: rows of a request share
+    # its len and each kernel derives per-row ends (with clamping) itself.
     seq_lens = torch.tensor([2, 6], dtype=torch.int32, device="cuda")
+    if seq_lens_rank == 2:
+        seq_lens = seq_lens.reshape(-1, 1)
     num_rows = 2 * next_n
     logits = torch.randn(num_rows, vocab, dtype=torch.float32, device="cuda")
     indices = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")

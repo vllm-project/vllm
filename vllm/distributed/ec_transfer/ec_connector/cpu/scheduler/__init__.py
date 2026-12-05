@@ -33,6 +33,7 @@ from vllm.logger import init_logger
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
+    from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
@@ -61,7 +62,12 @@ class ECCPUScheduler:
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
-        self._cache = EmbeddingCache(self._region.num_blocks)
+        ec_events_config = vllm_config.ec_events_config
+        self._cache = EmbeddingCache(
+            self._region.num_blocks,
+            enable_events=ec_events_config is not None
+            and ec_events_config.enable_ec_cache_events,
+        )
         self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
 
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
@@ -610,9 +616,14 @@ class ECCPUScheduler:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
-        feature = request.mm_features[index]
-        self._prepare_save(feature)
-        mm_hash = feature.identifier
+        self.prepare_local_save(request, index)
+        self.reserve_load(request, index)
+
+    def prepare_local_save(self, request: "Request", index: int) -> None:
+        self._prepare_save(request.mm_features[index])
+
+    def reserve_load(self, request: "Request", index: int) -> None:
+        mm_hash = request.mm_features[index].identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -626,6 +637,15 @@ class ECCPUScheduler:
                     entry.shape,
                 )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        load = self._pending_loads.pop(identifier, None)
+        if load is None:
+            return False
+        transfer_id, _, _ = load
+        del self._load_acks[transfer_id]
+        self._cache.unpin(identifier)
+        return True
 
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
         freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
@@ -709,6 +729,9 @@ class ECCPUScheduler:
             self._cache.unpin(mm_hash)
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
+    def take_events(self) -> list["ECCacheEvent"]:
+        return self._cache.take_events()
+
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping so this connector's polls keep running.
 
@@ -735,15 +758,12 @@ class ECCPUScheduler:
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
-            if entry is None:
-                # Never saved, or evicted since. Publishing placeholder
-                # metadata without an address invites an orchestrator to
-                # rewrite the media into a reference to an encoding no
-                # consumer can fetch, leaving the decoder nothing to embed.
-                # Publish neither, so the media stays on the request.
+            if entry is None or entry.stale:
+                # Keep the original media when the consumer cannot fetch
+                # the encoding, including if a reset invalidated it.
                 items[mm_hash]["metadata"] = {}
                 logger.debug(
-                    "EC producer: mm_hash=%s absent at request_finished; "
+                    "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
                     mm_hash,
                 )
@@ -768,6 +788,14 @@ class ECCPUScheduler:
             items,
         )
         return False, items
+
+    def reset(self) -> None:
+        """Stop serving encodings computed before a model weight update.
+
+        Entries a load, save or remote read still holds stay allocated until
+        released, but are never served again (see `EmbeddingCache.reset`).
+        """
+        self._cache.reset()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()

@@ -33,11 +33,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.mamba.abstract import (
-    MambaBase,
-    get_mamba_prefill_checkpoint_alignment,
-    get_mamba_prefill_checkpoint_grid,
-)
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
 )
@@ -80,6 +76,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 logger = init_logger(__name__)
 
@@ -142,6 +139,8 @@ class GatedDeltaProductCache(nn.Module, MambaBase):
     it, and runs the owning layer's core on that state. Holds no weights.
     """
 
+    requires_grid_checkpoint_alignment = True
+
     def __init__(self, owner: "GatedDeltaProductAttention", prefix: str) -> None:
         super().__init__()
         object.__setattr__(self, "_owner_ref", weakref.ref(owner))
@@ -168,11 +167,8 @@ class GatedDeltaProductCache(nn.Module, MambaBase):
     def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return self.owner.get_state_shape()
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return self.owner.get_prefill_checkpoint_alignment()
-
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        return self.owner.get_kv_cache_checkpoint_alignment(vllm_config)
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self.owner.get_cache_checkpoint_alignment()
 
     def _forward_core(self, **kwargs) -> None:
         self.owner._forward_core_on(self, **kwargs)
@@ -189,6 +185,8 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
     (grouped by key group) and the output projection.
 
     """
+
+    requires_grid_checkpoint_alignment = True
 
     def __init__(
         self,
@@ -277,8 +275,11 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
         if self.prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {self.prefix}")
         compilation_config.static_forward_context[self.prefix] = self
-        self.extra_caches = nn.ModuleList(
-            [GatedDeltaProductCache(self, p) for p in self.cache_prefixes[1:]]
+        self.add_module(
+            "extra_caches",
+            nn.ModuleList(
+                [GatedDeltaProductCache(self, p) for p in self.cache_prefixes[1:]]
+            ),
         )
         self.fast_prefill = gdp_chunk_prefill_supported(
             m, self.head_k_dim, self.head_v_dim
@@ -291,16 +292,12 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
             state_len=self.conv_kernel_size - 1
         )
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
+    def get_cache_checkpoint_alignment(self) -> int | None:
         return self._checkpoint_alignment
 
-    def get_kv_cache_checkpoint_alignment(self, vllm_config: VllmConfig) -> int | None:
-        if (
-            self._checkpoint_alignment is None
-            or get_mamba_prefill_checkpoint_alignment(vllm_config) is None
-        ):
-            return None
-        return get_mamba_prefill_checkpoint_grid(vllm_config)
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        # GDP's repeated K/V projections do not have GDN's Q|K|V layout.
+        return MambaBase.get_kv_cache_spec(self, vllm_config)
 
     def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return MambaStateShapeCalculator.gated_delta_product_state_shape(
