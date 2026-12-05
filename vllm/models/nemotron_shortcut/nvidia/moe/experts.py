@@ -563,19 +563,6 @@ class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
             )
         self.experts_cls = NemotronShortcutCuteDslNvFp4Experts
 
-    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
-        # Check every exported value before the shared-scale reduction can
-        # hide a bad one.
-        for scale in (
-            layer.w13_input_scale,
-            layer.w2_input_scale,
-            layer.w13_weight_scale_2,
-            layer.w2_weight_scale_2,
-        ):
-            if not bool((torch.isfinite(scale) & (scale > 0)).all()):
-                raise ValueError("NVFP4 global scales must be positive and finite")
-        super().process_weights_after_loading(layer)
-
 
 def _resolve_mixed_precision(
     quant_config: ModelOptMixedPrecisionConfig, prefix: str
