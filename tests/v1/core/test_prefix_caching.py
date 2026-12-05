@@ -1517,6 +1517,32 @@ def test_hisparse_import_reservation_does_not_gate_local_admissions(tmp_path):
     assert local in scheduler.running
 
 
+def test_hisparse_ignores_reserve_running_prefills(tmp_path):
+    """A HiSparse estimate can be an admission sentinel rather than a block count,
+    so `scheduler_reserve_running_prefills` is not applied: the second prompt
+    starts beside the first, as it does without the flag."""
+    scheduler, _ = _make_hisparse_scheduler(
+        tmp_path,
+        64,
+        HISPARSE_BLOCK_SIZE,
+        num_gpu_blocks=20,
+        long_prefill_token_threshold=HISPARSE_BLOCK_SIZE,
+        max_num_batched_tokens=64,
+        scheduler_reserve_running_prefills=True,
+    )
+    params = SamplingParams(max_tokens=2, skip_reading_prefix_cache=True)
+    for request_id, offset in (("a", 0), ("b", 1000)):
+        prompt = list(range(offset, offset + 8 * HISPARSE_BLOCK_SIZE))
+        scheduler.add_request(
+            make_request(
+                request_id, prompt, HISPARSE_BLOCK_SIZE, sha256, sampling_params=params
+            )
+        )
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"a": 16, "b": 16}
+
+
 @pytest.mark.parametrize(
     "evictable,local_tokens,free_blocks,admitted",
     [

@@ -439,6 +439,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        full_sequence_reserved_blocks: int = 0,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -473,6 +474,9 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            full_sequence_reserved_blocks: Number of free blocks that the
+                `full_sequence_must_fit` check must leave for other requests, such
+                as the rest of running prefills.
 
         Blocks layout:
         ```
@@ -595,7 +599,9 @@ class KVCacheManager:
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
+                required_blocks
+                + full_sequence_reserved_blocks
+                - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
