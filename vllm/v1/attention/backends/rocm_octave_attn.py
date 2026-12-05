@@ -491,7 +491,8 @@ class RocmOctaveAttentionImpl(AttentionImpl):
         syncs: one call covers them all, reading the cached prefixes straight
         from the packed cache and the chunks' own K/V unquantized."""
         nd, ndt, n = md.num_decodes, md.num_decode_tokens, md.num_actual_tokens
-        num_reqs = md.query_start_loc.shape[0] - 1
+        # The count seq_lens has: query_start_loc is padded for graph slots.
+        num_reqs = min(md.query_start_loc.shape[0] - 1, md.seq_lens.numel())
         if num_reqs - nd <= 0 or ndt >= n:
             return
         k_signs, v_signs = self._signs(q.device)
@@ -511,7 +512,7 @@ class RocmOctaveAttentionImpl(AttentionImpl):
             v_rot,
             kv_cache,
             md.block_table[nd:num_reqs],
-            (md.query_start_loc[nd:] - ndt).to(torch.int32),
+            (md.query_start_loc[nd : num_reqs + 1] - ndt).to(torch.int32),
             md.seq_lens[nd:num_reqs].to(torch.int32),
             md.max_query_len,
             self.scale,

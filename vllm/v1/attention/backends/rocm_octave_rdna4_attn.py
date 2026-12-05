@@ -312,13 +312,14 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
             )
         if ndt < n:
             nd = md.num_decodes
-            reqs = md.query_start_loc.numel() - 1
+            # seq_lens is sliced to the served count. query_start_loc is padded.
+            reqs = min(md.query_start_loc.numel() - 1, md.seq_lens.numel())
             self._run(
                 out[ndt:],
                 q[ndt:],
                 kv_cache,
                 md.block_table[nd:reqs],
-                md.query_start_loc[nd:] - ndt,
+                md.query_start_loc[nd : reqs + 1] - ndt,
                 md.seq_lens[nd:reqs],
                 key=key[ndt:n].view(n - ndt, self.num_kv_heads, self.head_size),
                 value=value[ndt:n].view(n - ndt, self.num_kv_heads, self.head_size),
