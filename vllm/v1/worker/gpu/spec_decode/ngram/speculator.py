@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["L"])
 def _ngram_scan_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -29,7 +29,6 @@ def _ngram_scan_kernel(
     L,  # int64 scalar (= max_model_len)
     MIN_N: tl.constexpr,
     MAX_N: tl.constexpr,
-    MAX_N_PO2: tl.constexpr,
     BLOCK_L: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -39,55 +38,62 @@ def _ngram_scan_kernel(
     req_state_idx = tl.load(idx_mapping_ptr + b).to(tl.int64)
     seq_len = tl.load(total_len_ptr + req_state_idx).to(tl.int64)
     num_sampled = tl.load(num_sampled_ptr + b)
-    eligible_row = (num_sampled > 0) & (seq_len >= MIN_N)
+    # Candidate match end positions lie in [MIN_N - 1, seq_len - 2].
+    eligible_row = (num_sampled > 0) & (seq_len > MIN_N)
 
     scratch_off = b * scratch_stride + blk
 
-    # Ineligible rows, and blocks fully past the last candidate match
+    # Ineligible rows, and blocks fully past the last candidate match end
     # position, write 0 and exit.
-    if not (eligible_row & (blk * BLOCK_L <= seq_len - MIN_N - 1)):
+    if not (eligible_row & (blk * BLOCK_L <= seq_len - 2)):
         tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
         return
 
     row_off = req_state_idx * token_ids_stride
 
-    # Load the length-MAX_N suffix once into registers.
-    suf_iota = tl.arange(0, MAX_N_PO2).to(tl.int64)
-    suf_pos = seq_len - MAX_N + suf_iota
-    suf_in_range = (suf_iota < MAX_N) & (suf_pos >= 0) & (suf_pos < seq_len)
-    suffix = tl.load(
-        token_ids_ptr + row_off + suf_pos,
-        mask=suf_in_range,
-        other=-1,
+    # Match right-to-left from the end of the suffix (end_pos = pos + n - 1).
+    # Any length-n match extends a length-(n-1) match at the same end_pos, so
+    # this reduces O(MAX_N^2) loads to O(MAX_N) worst-case and ~1-2 loads in
+    # practice via block-wide early exit once no lane matches.
+    end_pos = blk * BLOCK_L + tl.arange(0, BLOCK_L).to(tl.int64)
+    match = end_pos <= seq_len - 2
+
+    suf_val = tl.load(token_ids_ptr + row_off + seq_len - 1).to(tl.int32)
+    tok = tl.load(
+        token_ids_ptr + row_off + end_pos,
+        mask=match,
+        other=0,
     ).to(tl.int32)
+    match = match & (tok == suf_val)
+    match_len = match.to(tl.int64)
 
-    pos_iota = tl.arange(0, BLOCK_L).to(tl.int64)
-    pos = blk * BLOCK_L + pos_iota  # ascending
+    k = 1
+    while (k < MAX_N) and (tl.max(match.to(tl.int32), axis=0) != 0):
+        tail_pos = seq_len - 1 - k
+        src_pos = end_pos - k
+        can_check = match & (src_pos >= 0) & (tail_pos >= 0)
+        suf_val = tl.load(
+            token_ids_ptr + row_off + tail_pos,
+            mask=tail_pos >= 0,
+            other=-1,
+        ).to(tl.int32)
+        tok = tl.load(
+            token_ids_ptr + row_off + src_pos,
+            mask=can_check,
+            other=0,
+        ).to(tl.int32)
+        match = can_check & (tok == suf_val)
+        match_len = tl.where(match, tl.cast(k + 1, tl.int64), match_len)
+        k += 1
 
-    best_score = tl.zeros([BLOCK_L], dtype=tl.int64)
-
-    for n_iter in tl.static_range(MIN_N, MAX_N + 1):
-        max_pos_n = seq_len - n_iter - 1
-        match = (pos >= 0) & (pos <= max_pos_n)
-        for j in tl.static_range(0, n_iter):
-            tok = tl.load(
-                token_ids_ptr + row_off + (pos + j),
-                mask=match,
-                other=0,
-            ).to(tl.int32)
-            suf_idx = (MAX_N - n_iter) + j
-            suf_val = tl.sum(tl.where(suf_iota == suf_idx, suffix, 0))
-            match = match & (tok == suf_val)
-
-        # Pack (n, pos) so a single max yields longest-n, rightmost-pos.
-        cand = n_iter * Lp1 + pos + 1
-        best_score = tl.where(match, cand, best_score)
-
+    # Pack (n, pos) so a single max yields longest-n, rightmost-pos.
+    pos = end_pos - match_len + 1
+    best_score = tl.where(match_len >= MIN_N, match_len * Lp1 + pos + 1, 0)
     block_best = tl.max(best_score, axis=0)
     tl.store(scratch_ptr + scratch_off, block_best)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["L", "N_BLOCKS"])
 def _ngram_finalize_kernel(
     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
     token_ids_stride,
@@ -102,7 +108,7 @@ def _ngram_finalize_kernel(
     N_BLOCKS,
     K: tl.constexpr,
     K_PO2: tl.constexpr,
-    N_BLOCKS_PO2: tl.constexpr,
+    REDUCE_BLOCK: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     Lp1 = tl.cast(L, tl.int64) + 1
@@ -110,14 +116,16 @@ def _ngram_finalize_kernel(
 
     req_state_idx = tl.load(idx_mapping_ptr + b).to(tl.int64)
 
-    nb_iota = tl.arange(0, N_BLOCKS_PO2).to(tl.int64)
-    nb_in_range = nb_iota < NB
-    block_scores = tl.load(
-        scratch_ptr + b * scratch_stride + nb_iota,
-        mask=nb_in_range,
-        other=0,
-    )
-    score = tl.max(block_scores, axis=0)
+    score = tl.zeros((), dtype=tl.int64)
+    nb_iota = tl.arange(0, REDUCE_BLOCK).to(tl.int64)
+    for off in range(0, N_BLOCKS, REDUCE_BLOCK):
+        idx = off + nb_iota
+        block_scores = tl.load(
+            scratch_ptr + b * scratch_stride + idx,
+            mask=idx < NB,
+            other=0,
+        )
+        score = tl.maximum(score, tl.max(block_scores, axis=0))
 
     seq_len = tl.load(total_len_ptr + req_state_idx).to(tl.int64)
     num_sampled = tl.load(num_sampled_ptr + b)
@@ -191,6 +199,7 @@ class NgramGPUSpeculator(BaseSpeculator):
         else:
             self.block_l = max(16, triton.next_power_of_2(max(L, 1)))
         self.n_blocks = triton.cdiv(L, self.block_l)
+        self.reduce_block = min(256, max(16, triton.next_power_of_2(self.n_blocks)))
 
         self.scratch = torch.zeros(
             (self.max_num_reqs, self.n_blocks), dtype=torch.int64, device=device
@@ -231,14 +240,30 @@ class NgramGPUSpeculator(BaseSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
-        if dummy_run:
+        if dummy_run or num_reqs == 0:
             return self.drafts[:num_reqs]
 
         req_states = self.req_states
         token_ids = req_states.all_token_ids.gpu
         idx_mapping = input_batch.idx_mapping
 
-        _ngram_scan_kernel[(num_reqs, self.n_blocks)](
+        # Bound the scan grid to the batch's CPU sequence-length upper bound so
+        # short/medium sequences do not launch full max_model_len grids.
+        # After post_update, total_len <= seq_lens_cpu_upper_bound + 1, so the
+        # rightmost candidate end_pos (total_len - 2) is < seq_lens_cpu_upper_bound.
+        seq_lens_ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if seq_lens_ub is not None:
+            max_cand_len = int(seq_lens_ub[:num_reqs].max())
+            prefill_len_np = getattr(input_batch, "prefill_len_np", None)
+            if prefill_len_np is not None:
+                max_cand_len = max(max_cand_len, int(prefill_len_np[:num_reqs].max()))
+            active_blocks = min(
+                self.n_blocks, max(1, triton.cdiv(max_cand_len, self.block_l))
+            )
+        else:
+            active_blocks = self.n_blocks
+
+        _ngram_scan_kernel[(num_reqs, active_blocks)](
             token_ids,
             token_ids.stride(0),
             idx_mapping,
@@ -249,7 +274,6 @@ class NgramGPUSpeculator(BaseSpeculator):
             self.max_model_len,
             self.min_n,
             self.max_n,
-            max(1, triton.next_power_of_2(self.max_n)),
             self.block_l,
             num_warps=4,
             num_stages=2,
@@ -266,10 +290,10 @@ class NgramGPUSpeculator(BaseSpeculator):
             self.scratch.stride(0),
             self.drafts,
             self.max_model_len,
-            self.n_blocks,
+            active_blocks,
             self.num_speculative_steps,
             max(1, triton.next_power_of_2(self.num_speculative_steps)),
-            max(1, triton.next_power_of_2(self.n_blocks)),
+            self.reduce_block,
             num_warps=2,
             num_stages=1,
         )
