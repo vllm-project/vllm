@@ -52,9 +52,11 @@ POST /v1/task
 ```
 
 Gate : réponse = JSON avec **exactement** ces clés ; chaque valeur chaîne est
-**sous-chaîne de la source** (porte verbatim FrogNano — 0 fabrication prouvable
-mécaniquement). `verbatim:false` pour les valeurs reconstruites (nombres,
-booléens).
+**sous-chaîne de la source** et chaque **nombre doit figurer dans la source**
+(même règle de bornes que le contrat `numbers` ; « . » et « , » décimaux
+acceptés) — porte verbatim FrogNano, 0 fabrication prouvable mécaniquement.
+`verbatim:false` pour les valeurs reconstruites (nombres, booléens) : il
+dispense de ces deux contrôles. Les booléens restent hors contrôle.
 
 #### Spec par champ — `spec` (04/12)
 
@@ -82,6 +84,16 @@ troisième modèle : c'est un gate déterministe, pas un juge. Les trois formes
 couvrent les cas du pack réel (`classify` → `enum`, champs numériques →
 `type`, formats fermés → `pattern`). Absent ⇒ comportement inchangé (le test
 `test_sans_spec_rien_ne_change` le pin).
+
+**Un `enum` doit contenir la valeur de la source** (#694, 05/12) : sous
+`verbatim`, un nombre absent des Données est refusé **même si l'enum
+l'autorise**. Sans ce contrôle, un `enum` qui exclut la vraie valeur faisait
+fabriquer une valeur fausse et le gate l'acceptait — mesuré 04/12 :
+`spec = {montant: {enum: [999]}}` sur une source qui dit 1250 → le modèle
+extrait 1250, le gate le refuse (hors enum), le feedback porte l'enum, le tour
+suivant écrit **999**, absent de la source, et `ok:true`. Le gate rend
+désormais `ok:false` avec `valeurs numériques absentes des Données (inventées ?):
+{"montant": 999}` ; `verbatim:false` en dispense (valeurs reconstruites).
 
 #### Mesure du 04/12 — ce que `spec` change, et ce qu'il ne change pas
 

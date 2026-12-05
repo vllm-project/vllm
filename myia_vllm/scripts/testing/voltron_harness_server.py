@@ -502,6 +502,17 @@ def _spec_ok(s, val):
     return True
 
 
+def _number_in_data(v, data):
+    """Un nombre extrait figure-t-il dans les Données ? Même règle de bornes
+    que le contrat `numbers` (aucun chiffre ni caractère d'identifiant accolé) ;
+    « . » et « , » sont acceptés comme séparateur décimal. `1250.0` = `1250`
+    (le JSON n'a qu'un type nombre)."""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    motif = re.escape(str(v)).replace(r"\.", "[.,]")
+    return re.search(rf"(?<![A-Za-z0-9_]){motif}(?![A-Za-z0-9_])", data) is not None
+
+
 def build_contract(t):
     """Valide la tâche entrante → (contract, prompt, gate_fn, feedback_fn, max_tokens)."""
     ty = t.get("type")
@@ -534,6 +545,19 @@ def build_contract(t):
                        if isinstance(v, str) and str(v) not in data]
                 if bad:
                     return False, f"valeurs non verbatim (reformulées): {bad}"
+                # Nombres (#694) : le verbatim ne couvrait que les chaînes, donc
+                # un `enum` qui exclut la vraie valeur faisait écrire au modèle
+                # un nombre absent de la source — et le gate l'acceptait (mesuré
+                # 04/12 : enum [999] sur une source à 1250 → {"montant": 999},
+                # ok:true, en 2 tours). Une valeur numérique doit figurer dans
+                # les Données. `verbatim:false` en dispense : c'est son sens
+                # (valeurs reconstruites). Les booléens restent hors contrôle.
+                inv = {k: v for k, v in obj.items()
+                       if isinstance(v, (int, float)) and not isinstance(v, bool)
+                       and not _number_in_data(v, data)}
+                if inv:
+                    return False, ("valeurs numériques absentes des Données "
+                                   f"(inventées ?): {inv}")
             if contract["spec"]:
                 bad = [f for f in fields if not _spec_ok(contract["spec"].get(f), obj[f])]
                 if bad:
@@ -1445,7 +1469,8 @@ CAPABILITIES = {
                               "à la PLUS BASSE accuracy » — mesuré : sans elle, valeurs "
                               "verbatim mais hors-sujet)",
                     "gate": "JSON exact à ces clés ; verbatim=true exige en plus des "
-                            "valeurs chaînes recopiées de la source"},
+                            "valeurs chaînes recopiées de la source ET des nombres présents "
+                            "dans la source (aucun nombre inventé, même permis par un enum)"},
         "classify": {"champs": "data, classes [str] ; class_definitions {classe: definition} "
                                "OPTIONNEL (désambiguïsation fine — axe consommateur 20/11)",
                      "gate": "classe dans la taxonomie ; ligne_cle verbatim ≥8 chars"},
@@ -1479,7 +1504,10 @@ _TASK_SCHEMA = {
                    "description": "extract : clés EXACTES du JSON attendu."},
         "verbatim": {"type": "boolean", "default": True,
                      "description": "extract : chaque valeur chaîne doit être une "
-                                    "sous-chaîne de data (false pour les nombres, booléens)."},
+                                    "sous-chaîne de data, et chaque nombre doit figurer dans "
+                                    "data (bornes digits ; « . » et « , » décimaux). false "
+                                    "dispense (valeurs reconstruites) ; les booléens sont "
+                                    "hors de ce contrôle."},
         "instruction": {"type": "string",
                         "description": "extract : ce qu'il faut extraire (la sémantique)."},
         "spec": {"type": "object", "additionalProperties": {"type": "object"},
@@ -1487,7 +1515,10 @@ _TASK_SCHEMA = {
                                 "DÉTERMINISTE de la valeur (type exact string|number|integer|"
                                 "boolean, enum = valeurs permises, pattern = regex en "
                                 "correspondance totale). Sans spec ni verbatim, seules les clés "
-                                "sont vérifiées."},
+                                "sont vérifiées. Un enum DOIT contenir la valeur de la source : "
+                                "sous verbatim, une valeur numérique hors source est refusée "
+                                "même si l'enum l'autorise (la tâche rend ok:false, jamais une "
+                                "valeur fabriquée)."},
         "classes": {"type": "array", "items": {"type": "string"},
                     "description": "classify : taxonomie fermée."},
         "class_definitions": {"type": "object", "additionalProperties": {"type": "string"},
