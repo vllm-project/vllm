@@ -494,14 +494,26 @@ class BenchmarkSession:
         for i, spec in enumerate(self.specs, 1):
             spec.describe()
             print(f"\n[{i}/{len(self.specs)}]")
-            result = BenchmarkRun(
-                spec,
-                self.mode,
-                self.session_dir,
-                self.port,
-                self.max_seconds,
-                self.fs_options,
-            ).execute()
+            try:
+                result = BenchmarkRun(
+                    spec,
+                    self.mode,
+                    self.session_dir,
+                    self.port,
+                    self.max_seconds,
+                    self.fs_options,
+                ).execute()
+            except Exception as exc:
+                self.results.append(
+                    {
+                        "name": spec.name,
+                        "spec": asdict(spec),
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
+                self._checkpoint()
+                raise
             self.results.append(result)
             self._checkpoint()
             print(f"{spec.name}: {result['status']}")
