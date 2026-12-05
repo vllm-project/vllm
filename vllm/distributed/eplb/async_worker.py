@@ -14,12 +14,122 @@ from vllm.logger import init_logger
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbCycleComplete,
+    AsyncEplbLayerResult,
+    AsyncEplbResult,
+    transfer_layer,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
 
 logger = init_logger(__name__)
+
+
+def _publish_result_and_wait(
+    state: "EplbState",
+    model_state: "EplbModelState",
+    result: AsyncEplbResult,
+    stream: torch.Stream | None,
+    reset_epoch: int,
+    progress: int,
+) -> bool:
+    """Hand `result` to the main thread and block until it is consumed.
+
+    `progress` is the `worker_progress` reported while `result` is pending. After
+    a fault recovery the main thread never consumes `result`, so it is dropped and
+    the next collective stops every rank together.
+
+    Returns:
+        False if the worker was asked to stop, so the cycle must be abandoned.
+
+    """
+    if state.async_worker_stop.is_set():
+        return False
+    if state.ft_reset_epoch != reset_epoch:
+        return True
+    model_state.worker_progress = progress
+    model_state.pending_result = result
+    if state.ft_reset_epoch != reset_epoch:
+        model_state.pending_result = None
+        return True
+    while not result.consumed_event.wait(stream=stream, timeout=0.1):
+        if state.async_worker_stop.is_set():
+            return False
+    # Host-issued writes into expert_buffer (e.g. NIXL RDMA reads) are not
+    # stream-ordered, so wait until move_from_buffer has run on the GPU.
+    if stream is not None:
+        stream.synchronize()
+    assert model_state.pending_result is None
+    return True
+
+
+def _all_ranks_rebalancing(
+    state: "EplbState",
+    model_state: "EplbModelState",
+    eplb_cpu_group: torch.distributed.ProcessGroup,
+    ep_rank: int,
+    reset_epoch: int,
+    stage: str,
+    policy_error: EplbPolicyProcessError | None = None,
+) -> bool:
+    """All-reduce whether the cycle goes on, so every EPLB rank continues or stops
+    together.
+
+    `stage` names where the worker is, for the log of a coordinated stop.
+    `policy_error` is this rank's planner failure, which every rank then raises.
+
+    Returns:
+        False if the cycle must stop: a rank is stopping, was reset by a fault
+        recovery, or no longer has `rebalanced` set. `rebalanced` is then cleared
+        on every model, so none publishes a result that another rank's main
+        thread will never consume.
+
+    Raises:
+        EplbPolicyProcessError: If the policy process failed on any rank.
+
+    """
+    if (
+        state.ft_reset_epoch != reset_epoch
+        and eplb_cpu_group is not get_eplb_group().cpu_group
+    ):
+        # The fault recovery retired the group, so no peer can join it.
+        return False
+    stopping = state.async_worker_stop.is_set()
+    flag = torch.tensor(
+        [
+            int(
+                model_state.rebalanced
+                and state.ft_reset_epoch == reset_epoch
+                and not stopping
+                and policy_error is None
+            ),
+            int(policy_error is not None and not stopping),
+        ],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    torch.distributed.all_reduce(flag, group=eplb_cpu_group)
+    if int(flag[1].item()):
+        raise EplbPolicyProcessError(
+            "EPLB policy process failed on at least one rank"
+        ) from policy_error
+    flag_sum = int(flag[0].item())
+    if flag_sum == eplb_cpu_group.size():
+        return True
+    log = logger.debug if state.async_worker_stop.is_set() else logger.warning
+    log(
+        "async worker (rank=%d): %s coordinated stop (flag_sum=%d, group_size=%d)",
+        ep_rank,
+        stage,
+        flag_sum,
+        eplb_cpu_group.size(),
+    )
+    if state.ft_reset_epoch == reset_epoch:
+        for cancelled_model in state.model_states.values():
+            cancelled_model.rebalanced = False
+    return False
 
 
 def start_async_worker(
@@ -82,6 +192,11 @@ def run_rebalance_experts(
         physical_to_logical_map_cpu,
     )
     assert new_physical_to_logical_map.device == torch.device("cpu")
+    assert new_physical_to_logical_map.shape == physical_to_logical_map_cpu.shape, (
+        f"EPLB policy returned a placement of shape "
+        f"{tuple(new_physical_to_logical_map.shape)}, expected "
+        f"{tuple(physical_to_logical_map_cpu.shape)}"
+    )
 
     return new_physical_to_logical_map
 
@@ -129,7 +244,6 @@ def _transfer_cycle(
 
     assert state.is_async
     for model_state in state.model_states.values():
-        layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
         model_state.communicator.set_stream(stream)
         num_layers = model_state.model.num_moe_layers
@@ -150,76 +264,86 @@ def _transfer_cycle(
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 
+        changed_layers: list[int] = []
+        if (
+            physical_to_logical_map_cpu is not None
+            and new_physical_to_logical_map is not None
+        ):
+            changed_layers = (
+                (physical_to_logical_map_cpu != new_physical_to_logical_map)
+                .any(dim=1)
+                .nonzero()
+                .flatten()
+                .tolist()
+            )
+        if not changed_layers:
+            # A rank without a new placement (planner failure, stop or fault
+            # recovery) also joins this collective, which cancels the cycle on
+            # every rank.
+            if not _all_ranks_rebalancing(
+                state,
+                model_state,
+                eplb_cpu_group,
+                ep_rank,
+                reset_epoch,
+                "empty cycle",
+                policy_error,
+            ):
+                return
+            # Nothing to transfer, but the main thread still has to clear
+            # model_state.rebalanced.
+            empty_cycle = AsyncEplbCycleComplete(consumed_event=CpuGpuEvent())
+            if not _publish_result_and_wait(
+                state, model_state, empty_cycle, stream, reset_epoch, 2 * num_layers
+            ):
+                return
+
         migration_batches_by_layer = None
         if (
-            policy_error is None
-            and new_physical_to_logical_map is not None
+            changed_layers
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
             and state.parallel_config.eplb_config.migration_batching_enabled
         ):
             assert physical_to_logical_map_cpu is not None
+            assert new_physical_to_logical_map is not None
             profile_name = "eplb: schedule migration batches"
             num_local_experts = model_state.model.expert_weights[0][0].shape[0]
             # The placement snapshots stay fixed for this rebalance cycle.
-            # Precompute all layer schedules once, but execute transfers one
-            # layer at a time below to preserve the migration lifecycle. This
-            # profiling range therefore covers scheduling for every MoE layer.
+            # Precompute the changed layers' schedules once, but execute
+            # transfers one layer at a time below to preserve the migration
+            # lifecycle. This profiling range therefore covers scheduling for
+            # every changed layer.
             with torch.profiler.record_function(profile_name):
-                migration_batches_by_layer = schedule_migration_batches_for_layers(
-                    num_local_experts,
-                    physical_to_logical_map_cpu.numpy(),
-                    new_physical_to_logical_map.numpy(),
+                migration_batches_by_layer = dict(
+                    zip(
+                        changed_layers,
+                        schedule_migration_batches_for_layers(
+                            num_local_experts,
+                            physical_to_logical_map_cpu[changed_layers].numpy(),
+                            new_physical_to_logical_map[changed_layers].numpy(),
+                        ),
+                    )
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
+        # Execute one changed EPLB layer transfer per model forward pass. Each
+        # iteration of this loop will copy the new set of expert weights into
         # model_state.expert_buffer, which will be consumed by the main thread in
         # move_to_workspace.
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
-        while layer_idx < num_layers:
-            if (
-                state.ft_reset_epoch != reset_epoch
-                and eplb_cpu_group is not get_eplb_group().cpu_group
-            ):
-                return
+        num_transferred = 0
+        for changed_idx, layer_idx in enumerate(changed_layers):
             if state.ft_reset_epoch == reset_epoch:
                 model_state.worker_progress = 2 * layer_idx
-            stopping = state.async_worker_stop.is_set()
-            flag = torch.tensor(
-                [
-                    int(
-                        model_state.rebalanced
-                        and state.ft_reset_epoch == reset_epoch
-                        and not stopping
-                        and policy_error is None
-                    ),
-                    int(policy_error is not None and not stopping),
-                ],
-                dtype=torch.int32,
-                device="cpu",
-            )
-            torch.distributed.all_reduce(flag, group=eplb_cpu_group)
-            if int(flag[1].item()):
-                raise EplbPolicyProcessError(
-                    "EPLB policy process failed on at least one rank"
-                ) from policy_error
-            if int(flag[0].item()) != eplb_cpu_group.size():
-                log = (
-                    logger.debug if state.async_worker_stop.is_set() else logger.warning
-                )
-                log(
-                    "async worker (rank=%d): layer %d coordinated stop "
-                    "(flag_sum=%d, group_size=%d)",
-                    ep_rank,
-                    layer_idx,
-                    int(flag[0].item()),
-                    eplb_cpu_group.size(),
-                )
-                if state.ft_reset_epoch == reset_epoch:
-                    for cancelled_model in state.model_states.values():
-                        cancelled_model.rebalanced = False
+            if not _all_ranks_rebalancing(
+                state,
+                model_state,
+                eplb_cpu_group,
+                ep_rank,
+                reset_epoch,
+                f"layer {layer_idx}",
+            ):
                 return
 
             assert physical_to_logical_map_cpu is not None
@@ -251,34 +375,26 @@ def _transfer_cycle(
             if stream is not None:
                 stream.synchronize()
 
-            # Do not publish a stale transfer. The next layer's collective
-            # coordinates cancellation with peers still finishing this layer.
-            if state.async_worker_stop.is_set():
+            # This event guarantees that expert_buffer will not be overwritten by
+            # subsequent iterations of this loop until the main thread has consumed
+            # it. Record is called by the main thread after move_from_buffer().
+            consumed_event = CpuGpuEvent()
+
+            result = AsyncEplbLayerResult(
+                layer_idx=layer_idx,
+                new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
+                transfer_metadata=transfer_metadata,
+                completes_cycle=changed_idx == len(changed_layers) - 1,
+                consumed_event=consumed_event,
+            )
+            # Block this thread until the main thread and main stream
+            # finish copying model_state.expert_buffer into
+            # model_state.model.expert_weights[layer_idx]
+            if not _publish_result_and_wait(
+                state, model_state, result, stream, reset_epoch, 2 * layer_idx + 1
+            ):
                 return
-            if state.ft_reset_epoch == reset_epoch:
-                # This event guarantees that expert_buffer will not be overwritten by
-                # subsequent iterations of this loop until the main thread has consumed
-                # it. Record is called by the main thread after move_from_buffer().
-                consumed_event = CpuGpuEvent()
-                model_state.pending_result = AsyncEplbLayerResult(
-                    layer_idx=layer_idx,
-                    new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
-                    transfer_metadata=transfer_metadata,
-                    consumed_event=consumed_event,
-                )
-                model_state.worker_progress = 2 * layer_idx + 1
-                if state.ft_reset_epoch != reset_epoch:
-                    model_state.pending_result = None
-                else:
-                    # Wait for the main thread to consume or discard the buffer.
-                    while not consumed_event.wait(stream=stream, timeout=0.1):
-                        if state.async_worker_stop.is_set():
-                            return
-                    # Host-issued writes (e.g. RDMA reads) are not stream-ordered.
-                    if stream is not None:
-                        stream.synchronize()
-                    assert model_state.pending_result is None
-            layer_idx += 1
+            num_transferred += 1
         if (
             ep_rank == 0
             and state.ft_reset_epoch == reset_epoch
@@ -286,7 +402,7 @@ def _transfer_cycle(
         ):
             logger.info(
                 "Async EPLB rearranged %d/%d layers of %s in %.2f s.",
-                layer_idx,
+                num_transferred,
                 num_layers,
                 model_state.model_name,
                 time.perf_counter() - t_start,
