@@ -209,6 +209,14 @@ steps:
           - "docker tag public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m) public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT"
           - "docker push public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "$$BUILDKITE_LABEL" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)" release-images'
+          # The frontend packaging job fails if this artifact is missing.
+          - &upload_rust_frontend |
+            dir=artifacts/rust-frontend/$(uname -m)
+            image=public.ecr.aws/q9t5s3a7/vllm-release-repo:$$BUILDKITE_COMMIT-$(uname -m)
+            mkdir -p "$$dir" &&
+              docker run --rm --entrypoint cat "$$image" /usr/local/bin/vllm-rs > "$$dir/vllm-rs" &&
+              buildkite-agent artifact upload "$$dir/vllm-rs" ||
+              echo "Warning: failed to upload vllm-rs for frontend packaging" >&2
 
       - label: "Build release image - aarch64 - CUDA 13.0"
         depends_on: ~
@@ -232,6 +240,36 @@ steps:
               -f docker/Dockerfile .
           - "docker push public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "$$BUILDKITE_LABEL" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-$(uname -m)" release-images'
+          - *upload_rust_frontend
+
+      - label: "Package Rust frontend - x86_64"
+        key: package-rust-frontend-x86
+        depends_on: build-release-image-x86
+        agents: {queue: small_cpu_queue_release}
+        commands: &package_rust_frontend
+          - |
+            set -euo pipefail
+            arch=$(uname -m)
+            workdir=$$(mktemp -d)
+            trap 'rm -rf "$$workdir"' EXIT
+            artifact_dir=artifacts/rust-frontend/$$arch
+            buildkite-agent artifact download "$$artifact_dir/vllm-rs" "$$workdir"
+            test -s "$$workdir/$$artifact_dir/vllm-rs"
+            cp LICENSE "$$workdir/"
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            # BuildKit resolves the build base even when the artifact supplies the binary.
+            docker buildx build -f docker/Dockerfile --target vllm-rust-frontend \
+              --build-arg BUILD_BASE_IMAGE=scratch --build-context "rust-frontend-binary=$$workdir/$$artifact_dir" \
+              $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
+              --provenance=false --push "$$workdir"
+            docker run --rm --pull=always "$$staging_repo:$$BUILDKITE_COMMIT-$$arch-rust-frontend" --version
+
+      - label: "Package Rust frontend - aarch64"
+        key: package-rust-frontend-arm64
+        depends_on: build-release-image-arm64
+        agents: {queue: arm64_cpu_queue_release}
+        commands: *package_rust_frontend
 
       # CUDA_VERSION must match FINAL_BASE_IMAGE.
       - label: "Build release image - x86_64 - Rubin CUDA 13.5"
@@ -499,6 +537,42 @@ steps:
           - "bash .buildkite/scripts/xpu/create-xpu-ecr-manifest.sh"
           - 'bash .buildkite/scripts/annotate-build-artifact.sh "Manifest: XPU" "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-xpu" release-manifests'
 
+      - label: "Create multi-arch manifest - Rust frontend"
+        key: create-rust-frontend-manifest
+        depends_on: [package-rust-frontend-x86, package-rust-frontend-arm64]
+        agents: {queue: small_cpu_queue_release}
+        commands:
+          - |
+            set -euo pipefail
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            build_ref="$$staging_repo:$$BUILDKITE_COMMIT"
+            docker buildx imagetools create -t "$$build_ref-rust-frontend" \
+              "$$build_ref-x86_64-rust-frontend" "$$build_ref-aarch64-rust-frontend"
+
+      - label: "Publish nightly Rust frontend to Docker Hub"
+        key: publish-nightly-rust-frontend
+        depends_on: create-rust-frontend-manifest
+        if: build.env("NIGHTLY") == "1"
+        agents: {queue: small_cpu_queue_release}
+        concurrency: 1
+        concurrency_group: rust-frontend-nightly-publish
+        commands:
+          - |
+            set -euo pipefail
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            hub=vllm/vllm-rust-frontend
+            docker buildx imagetools create -t "$$hub:nightly-$$BUILDKITE_COMMIT" \
+              -t "$$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$$staging_repo:$$BUILDKITE_COMMIT-rust-frontend"
+          - bash .buildkite/scripts/cleanup-nightly-builds.sh nightly- vllm/vllm-rust-frontend
+        secrets: &rust_frontend_publish_secrets {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
+        plugins: &rust_frontend_publish_plugins
+          - docker-login#v3.0.0:
+              username: vllm
+              password-env: RELEASE_DOCKERHUB_TOKEN
+        env: {DOCKERHUB_USERNAME: vllm}
+
       - label: "Publish nightly multi-arch image to DockerHub"
         depends_on:
           - create-multi-arch-manifest
@@ -755,6 +829,17 @@ steps:
     env:
       DOCKER_BUILDKIT: "1"
       DOCKERHUB_USERNAME: "vllm"
+
+  - label: "Publish Rust frontend release image to Docker Hub"
+    key: publish-release-rust-frontend
+    depends_on:
+      - block-publish-release-images
+      - create-rust-frontend-manifest
+    agents: {queue: small_cpu_queue_release}
+    commands:
+      - bash .buildkite/scripts/publish-release-images.sh rust-frontend
+    secrets: *rust_frontend_publish_secrets
+    plugins: *rust_frontend_publish_plugins
 
   - group: "Publish wheels"
     key: "publish-wheels"

@@ -367,6 +367,32 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
 #################### RUST BUILD IMAGE ####################
 
+FROM scratch AS rust-frontend-binary
+COPY --from=rust-build /workspace/vllm/vllm-rs /vllm-rs
+
+FROM ubuntu:${UBUNTU_VERSION} AS vllm-rust-frontend
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates ffmpeg libstdc++6 libturbojpeg libwebp7 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 2000 --gid 0 --create-home vllm \
+    && install -d -o vllm -g root -m 0775 /home/vllm/.cache/huggingface \
+    && chmod -R g+rwX /home/vllm
+COPY --chmod=0755 --from=rust-frontend-binary /vllm-rs /usr/local/bin/vllm-rs
+COPY LICENSE /usr/share/doc/vllm/LICENSE
+ARG VLLM_BUILD_COMMIT
+ARG VLLM_BUILD_PIPELINE
+ARG VLLM_BUILD_URL
+LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
+      org.opencontainers.image.revision="${VLLM_BUILD_COMMIT:-unknown}" \
+      ai.vllm.build.pipeline="${VLLM_BUILD_PIPELINE:-local}" \
+      ai.vllm.build.url="${VLLM_BUILD_URL}"
+ENV HOME=/home/vllm
+USER 2000:0
+WORKDIR /home/vllm
+EXPOSE 8000
+ENTRYPOINT ["vllm-rs"]
+CMD ["--help"]
+
 #################### CSRC BUILD IMAGE ####################
 FROM base AS csrc-build
 

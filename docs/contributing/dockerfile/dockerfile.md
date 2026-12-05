@@ -20,6 +20,9 @@ The edges of the build graph represent:
 The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
 requirements remain cached independently of per-commit vLLM wheels and source.
 
+In release CI, the standalone image uses the `vllm-rs` artifact from the
+OpenAI image built for the same architecture.
+
 Mount only the requirement files a dependency stage reads. Mounting the entire
 `requirements/` directory makes unrelated changes, such as ROCm test pins,
 invalidate CUDA dependency layers and their downstream native builds.

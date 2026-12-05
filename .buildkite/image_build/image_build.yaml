@@ -67,6 +67,22 @@ steps:
         - exit_status: -10  # Agent was lost
           limit: 2
 
+  - label: ":docker: Standalone Rust frontend image"
+    key: rust-frontend-image
+    depends_on: []
+    device: cpu-medium
+    timeout_in_minutes: 60
+    no_plugin: true
+    source_file_dependencies:
+    - docker/Dockerfile
+    - docker/docker-bake.hcl
+    - .dockerignore
+    - LICENSE
+    - .buildkite/image_build/image_build.yaml
+    commands:
+    - docker buildx bake -f docker/docker-bake.hcl rust-frontend --set "rust-frontend.tags=local/vllm-rust-frontend:$$BUILDKITE_JOB_ID"
+    - docker run --rm "local/vllm-rust-frontend:$$BUILDKITE_JOB_ID" --version
+
   - label: ":docker: Build CPU image"
     key: image-build-cpu
     depends_on: []

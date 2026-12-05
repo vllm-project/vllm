@@ -50,7 +50,7 @@ group "default" {
 }
 
 group "all" {
-  targets = ["openai", "openai-ubuntu2404"]
+  targets = ["openai", "openai-ubuntu2404", "rust-frontend"]
 }
 
 # Base targets
@@ -102,6 +102,13 @@ target "openai" {
   inherits = ["_common", "_labels"]
   target   = "vllm-openai"
   tags     = ["vllm:openai"]
+  output   = ["type=docker"]
+}
+
+target "rust-frontend" {
+  inherits = ["_common"]
+  target   = "vllm-rust-frontend"
+  tags     = ["local/vllm-rust-frontend:dev"]
   output   = ["type=docker"]
 }
 
