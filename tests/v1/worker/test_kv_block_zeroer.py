@@ -429,7 +429,7 @@ def test_private_pool_groups_are_not_zeroed(monkeypatch):
         num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
-        pool_num_blocks={1: 5},
+        private_pool_num_blocks={1: 5},
     )
     assert config.needs_kv_cache_zeroing
     assert not config.has_mixed_precision_kv_cache

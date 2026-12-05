@@ -617,6 +617,9 @@ def allocate_kv_cache(
     sizes: dict[int, set[int]] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
         sizes.setdefault(kv_cache_config.backing_of(tensor), set()).add(tensor.size)
+    # Create the wvSplitKrc workspaces before the backing allocation and any capture.
+    if current_platform.is_rocm():
+        warmup_rocm_skinny_gemm_workspaces(device)
     bufs: dict[int, torch.Tensor] = {}
     for backing, backing_sizes in sorted(sizes.items()):
         assert len(backing_sizes) == 1, (

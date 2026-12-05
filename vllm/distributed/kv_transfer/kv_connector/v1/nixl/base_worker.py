@@ -1267,7 +1267,7 @@ class NixlBaseConnectorWorker:
         )
         # Private block pools (--draft-kv-pool) have their own block counts,
         # which each region carries.
-        self._has_private_pools = bool(kv_cache_config.pool_num_blocks)
+        self._has_private_pools = bool(kv_cache_config.private_pool_num_blocks)
         if self._has_private_pools and self.use_host_buffer:
             raise NotImplementedError(
                 "NIXL with --draft-kv-pool does not support a host transfer buffer."
@@ -1855,9 +1855,7 @@ class NixlBaseConnectorWorker:
                 logical_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
                 assert logical_num_blocks is not None
             else:
-                logical_num_blocks = self.kv_cache_config.num_blocks_of_pool(
-                    group.pool_id
-                )
+                logical_num_blocks = self.kv_cache_config.pool_num_blocks(group.pool_id)
             group_id = group_index
             num_blocks = (
                 logical_num_blocks

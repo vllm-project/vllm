@@ -902,7 +902,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         again when an extensible KV cache remaps the shared pool's views.
         Without private pools, block copies use the current `kv_caches`."""
         self.kv_caches_by_pool: dict[int, list[torch.Tensor]] = {}
-        if not self.kv_cache_config.pool_num_blocks:
+        if not self.kv_cache_config.private_pool_num_blocks:
             return
         pool_of_layer = {
             layer_name: group.pool_id
@@ -1430,11 +1430,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if scheduler_output.kv_cache_block_copies:
             kv_caches_by_pool = self.kv_caches_by_pool or {0: self.kv_caches}
             for pool_id, kv_caches in kv_caches_by_pool.items():
-                if not pool_id:
-                    kv_caches = [*kv_caches, *self.replayssm_block_copy_tensors]
                 copy_kv_cache_blocks_inplace(
                     kv_caches,
-                    self.kv_cache_config.num_blocks_of_pool(pool_id),
+                    self.kv_cache_config.pool_num_blocks(pool_id),
                     scheduler_output.kv_cache_block_copies,
                     pool_id,
                 )
@@ -2064,16 +2062,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch, valid_dummy_state_slots
                 )
                 if context_len:
-                    # An extensible cache addresses its committed shared
-                    # blocks; private pools are allocated in full.
-                    num_blocks = [
-                        self.extensible_kv_cache.num_committed_blocks
-                        if self.extensible_kv_cache is not None and not group.pool_id
-                        else self.kv_cache_config.num_blocks_of_group(group_id)
-                        for group_id, group in enumerate(
-                            self.kv_cache_config.kv_cache_groups
-                        )
-                    ]
+                    if self.extensible_kv_cache is not None:
+                        num_blocks = self.extensible_kv_cache.num_committed_blocks
+                    else:
+                        num_blocks = self.kv_cache_config.num_blocks
                     set_dummy_context(
                         input_batch,
                         self.block_tables,

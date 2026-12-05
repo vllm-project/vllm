@@ -1242,7 +1242,7 @@ def test_hisparse_inflight_host_import_reserves_remaining_gpu_pages():
         apply_admission_cap=True,
     )
 
-    assert required == 4
+    assert required == [4]
 
 
 def _make_hisparse_scheduler(
@@ -1318,9 +1318,9 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.block_pool.get_num_free_blocks() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
-    assert scheduler._request_remaining_blocks(first) == 14
+    assert scheduler._request_remaining_blocks(first) == [14]
     assert manager.block_pool.get_num_free_blocks() == 13
-    assert manager.allocate_slots(first, 2 * block, reserved_blocks=8) is None
+    assert manager.allocate_slots(first, 2 * block, reserved_blocks=[8]) is None
     assert manager.block_pool.get_num_free_blocks() == 13
     assert manager.allocate_slots(first, 2 * block) is not None
 
@@ -5380,7 +5380,7 @@ def test_draft_kv_pool_allocates_drafter_blocks_from_its_own_pool():
             ),
         ],
         # The null block plus one 40-token prefill's 3-block tail.
-        pool_num_blocks={1: 4},
+        private_pool_num_blocks={1: 4},
     )
     manager = make_kv_cache_manager(
         kv_cache_config=kv_cache_config,
@@ -5396,7 +5396,7 @@ def test_draft_kv_pool_allocates_drafter_blocks_from_its_own_pool():
     _, draft_ids = blocks.get_block_ids()
     assert draft_ids == [0] * 7 + [1, 2, 3]
     assert draft_pool.get_num_free_blocks() == 0
-    assert manager.pool_usages == [shared_pool.get_usage(), 1.0]
+    assert manager.usage == 1.0
 
     req1 = make_request("1", list(range(100, 140)), block_size, sha256)
     assert shared_pool.get_num_free_blocks() > 10
@@ -6096,7 +6096,7 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
+@pytest.mark.parametrize(("reserved_blocks", "fits"), [([4], True), ([10], False)])
 def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
     reserved_blocks, fits
 ):

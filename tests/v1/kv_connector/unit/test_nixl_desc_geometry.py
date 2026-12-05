@@ -470,7 +470,7 @@ def test_private_pool_regions_hold_their_pools_blocks(layout):
                 pool_id=1,
             ),
         ],
-        pool_num_blocks={1: num_pool_blocks},
+        private_pool_num_blocks={1: num_pool_blocks},
     )
     caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), layout)
     config = create_vllm_config(block_size=block_size)
@@ -720,7 +720,7 @@ def _make_mla_hybrid_worker(
     kda_only_tensor=False,
     mamba=True,
     num_draft_pool_blocks=0,
-):
+) -> _MlaHybridWorkerFixture:
     """Build a real worker (pull by default) with a hybrid MLA + 2xKDA HMA
     layout, or a pure MLA one without `mamba`.
 
@@ -808,7 +808,7 @@ def _make_mla_hybrid_worker(
                 pool_id=1,
             )
         )
-        kv_cache_config.pool_num_blocks = {1: num_draft_pool_blocks}
+        kv_cache_config.private_pool_num_blocks = {1: num_draft_pool_blocks}
 
     vllm_config = create_vllm_config(block_size=local_block_size)
     vllm_config.cache_config.enable_prefix_caching = False
@@ -905,7 +905,7 @@ def test_mamba_hybrid_keeps_the_private_pools_block_count():
         kernel_block_size=16,
         num_logical_blocks=num_logical_blocks,
         num_draft_pool_blocks=num_pool_blocks,
-    )
+    ).worker
 
     counts = dict(zip(worker.region_names, worker.region_num_blocks))
     assert counts.pop("draft.0") == num_pool_blocks * ppl

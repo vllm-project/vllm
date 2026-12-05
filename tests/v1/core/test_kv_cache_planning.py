@@ -2444,7 +2444,6 @@ def _draft_kv_pool_config(method="dspark") -> VllmConfig:
             hf_config=SimpleNamespace(), architectures=[]
         ),
         use_eagle=lambda: True,
-        use_eagle_block_drop=lambda: method == "eagle",
         use_dflash=lambda: method == "dflash",
         use_dspark=lambda: method == "dspark",
         use_multi_module_mtp=lambda: False,
@@ -2454,10 +2453,11 @@ def _draft_kv_pool_config(method="dspark") -> VllmConfig:
 
 
 def _draft_kv_pool_layers() -> dict[str, KVCacheLayerConfig]:
-    draft = _as_draft(
+    draft = replace(
         DFlashSlidingWindowManager.layer_config(
             new_kv_cache_spec(), sliding_window=64, num_speculative_tokens=3
-        )
+        ),
+        is_draft=True,
     )
     return {
         "layers.0": new_kv_cache_layer(),
@@ -2506,7 +2506,7 @@ def test_draft_kv_pool_places_the_drafter_after_the_shared_pool(max_loads):
     assert not any(group.pool_id for group in shared_groups)
 
     num_pool_blocks = _expected_draft_pool_blocks(config, draft_group)
-    assert kv_cache_config.pool_num_blocks == {1: num_pool_blocks}
+    assert kv_cache_config.private_pool_num_blocks == {1: num_pool_blocks}
 
     shared_bytes_per_block = kv_cache_planning._pool_bytes_per_block(
         config, kv_cache_config.kv_cache_groups
@@ -2534,6 +2534,7 @@ def test_draft_kv_pool_tail_is_the_window_plus_in_flight_drafts():
     )
     *_, draft_group = kv_cache_config.kv_cache_groups
     params = draft_group.manager_config.params
+    assert isinstance(params, DFlashSlidingWindowManager.Params)
     tail = DFlashSlidingWindowManager.tail_blocks(
         draft_group.manager_config, draft_group.block_size
     )
@@ -2563,7 +2564,7 @@ def test_draft_kv_pool_is_sized_for_in_flight_tails_not_every_cap():
     *_, draft_group = kv_cache_config.kv_cache_groups
     cap = draft_group.max_allocated_blocks_per_request(config)
     every_cap = 1 + math.ceil(64 * cap * 1.5)
-    num_pool_blocks = kv_cache_config.pool_num_blocks[1]
+    num_pool_blocks = kv_cache_config.private_pool_num_blocks[1]
     assert num_pool_blocks == _expected_draft_pool_blocks(config, draft_group)
     assert num_pool_blocks < every_cap
 
@@ -2581,7 +2582,9 @@ def test_draft_kv_pool_never_exceeds_every_request_at_its_cap():
     tail = DFlashSlidingWindowManager.tail_blocks(
         draft_group.manager_config, draft_group.block_size
     )
-    assert kv_cache_config.pool_num_blocks == {1: 1 + cap + math.ceil(tail * 0.5)}
+    assert kv_cache_config.private_pool_num_blocks == {
+        1: 1 + cap + math.ceil(tail * 0.5)
+    }
 
 
 def test_draft_kv_pool_sizes_agree_across_pp_stages():
@@ -2595,7 +2598,7 @@ def test_draft_kv_pool_sizes_agree_across_pp_stages():
     ]
     first, last = get_kv_cache_configs(config, stages, [2**30, 2**30])
 
-    assert first.pool_num_blocks == last.pool_num_blocks
+    assert first.private_pool_num_blocks == last.private_pool_num_blocks
     assert first.num_blocks == last.num_blocks
     assert not any(t.pool_id for t in first.kv_cache_tensors)
     assert any(t.pool_id for t in last.kv_cache_tensors)
@@ -2617,7 +2620,9 @@ def test_draft_kv_pool_has_its_own_allocation_under_extensible_kv_cache():
     shared = [t for t in kv_cache_config.kv_cache_tensors if not t.pool_id]
     (pool_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.pool_id]
     *_, draft_group = kv_cache_config.kv_cache_groups
-    pool_bytes = kv_cache_config.pool_num_blocks[1] * draft_group.page_size_bytes
+    pool_bytes = (
+        kv_cache_config.private_pool_num_blocks[1] * draft_group.page_size_bytes
+    )
     shared_bytes = kv_cache_config.num_blocks * kv_cache_planning._pool_bytes_per_block(
         config, kv_cache_config.kv_cache_groups
     )
@@ -2630,12 +2635,12 @@ def test_draft_kv_pool_has_its_own_allocation_under_extensible_kv_cache():
         shared_bytes // kv_cache_config.num_blocks
     )
 
-    pool_num_blocks = dict(kv_cache_config.pool_num_blocks)
+    pool_num_blocks = dict(kv_cache_config.private_pool_num_blocks)
     capacity = kv_cache_config.num_blocks
     num_blocks = capacity // 2
     kv_cache_planning.shrink_kv_cache_configs(config, [kv_cache_config], num_blocks)
     assert kv_cache_config.num_blocks == num_blocks
-    assert kv_cache_config.pool_num_blocks == pool_num_blocks
+    assert kv_cache_config.private_pool_num_blocks == pool_num_blocks
     (shrunk_pool,) = [t for t in kv_cache_config.kv_cache_tensors if t.pool_id]
     assert shrunk_pool == pool_tensor
     assert {t.size for t in kv_cache_config.kv_cache_tensors if not t.pool_id} == {
@@ -2723,7 +2728,7 @@ def test_draft_kv_pool_profiling_cache_holds_the_drafter_in_its_pool(extensible)
         name.startswith("draft") for g in shared_groups for name in g.layer_names
     )
     assert minimal.num_blocks == 4
-    assert minimal.pool_num_blocks == {1: 4}
+    assert minimal.private_pool_num_blocks == {1: 4}
     assert minimal.separate_pool_backings is extensible
 
     # A PP stage without the drafter's layers has no pool.
@@ -2732,7 +2737,7 @@ def test_draft_kv_pool_profiling_cache_holds_the_drafter_in_its_pool(extensible)
     minimal = kv_cache_planning.get_profiling_kv_cache_config(
         builder, config, first_stage, num_blocks=4
     )
-    assert not minimal.pool_num_blocks
+    assert not minimal.private_pool_num_blocks
     assert not any(g.pool_id for g in minimal.kv_cache_groups)
 
 
