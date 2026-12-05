@@ -715,6 +715,23 @@ def argv_to_config(argv: list[Any]) -> dict[str, Any]:
                 "The converter accepts vLLM serve long options and known short aliases."
             )
 
+        # Long dotted list append accepted by FlexibleArgumentParser:
+        #   --compilation-config.custom_ops+ none
+        #   --compilation-config.custom_ops+=none,+silu_mul
+        # Mirror the short dotted-alias branch: strip the trailing "+", split
+        # on commas, and consume exactly one value (which may start with "-").
+        long_name, separator, raw_value = token[2:].partition("=")
+        if "." in long_name and long_name.endswith("+"):
+            if not separator:
+                if i + 1 >= len(argv):
+                    raise ValueError(f"{token} is missing its value")
+                raw_value = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+            merge_value(config, normalize_key(long_name[:-1]), raw_value.split(","))
+            continue
+
         # --key=value
         if "=" in token:
             key, raw_value = token[2:].split("=", 1)

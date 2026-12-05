@@ -4,10 +4,13 @@
 
 import json
 import os
+import subprocess
 import sys
 from argparse import BooleanOptionalAction
+from pathlib import Path
 
 import pytest
+import requests
 import yaml
 from transformers import AutoTokenizer
 from pydantic import ValidationError
@@ -611,3 +614,167 @@ def test_group_description_is_summary_only():
     parser._search_keyword = "myconfig"
     assert "Summary line." in parser.format_help()
     assert "only belong in the docs" not in parser.format_help()
+
+
+RECIPE_CONVERTER = (
+    Path(__file__).resolve().parents[2] / "tools/recipes/recipe_json_to_vllm_config.py"
+)
+
+
+def run_recipe_converter(tmp_path, extra_argv):
+    """Run the real converter on a recipe carrying the given extra serve argv."""
+    recipe = {
+        "deploy_type": "single_node",
+        "argv": ["vllm", "serve", "Qwen/Qwen3-0.6B", *extra_argv],
+    }
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe))
+    config_path = tmp_path / "config.yml"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(RECIPE_CONVERTER),
+            str(recipe_path),
+            "--config-out",
+            str(config_path),
+            "--env-out",
+            str(tmp_path / "env.sh"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return result, config_path
+
+
+@pytest.fixture(scope="module")
+def serve_parser():
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+
+    parser = FlexibleArgumentParser()
+    subparsers = parser.add_subparsers(dest="subparser")
+    make_arg_parser(subparsers.add_parser("serve"))
+    return parser
+
+
+def parse_serve_field(parser, argv, field):
+    args = parser.parse_args(argv)
+    value = getattr(args, field[0])
+    for key in field[1:]:
+        value = value[key] if isinstance(value, dict) else getattr(value, key)
+    return value
+
+
+# (extra serve argv, dotted config field path, expected value)
+RECIPE_APPEND_CASES = [
+    (
+        ["--compilation-config.custom_ops+", "none"],
+        ("compilation_config", "custom_ops"),
+        ["none"],
+    ),
+    (
+        ["--compilation-config.custom_ops+=none,+silu_mul,-rms_norm"],
+        ("compilation_config", "custom_ops"),
+        ["none", "+silu_mul", "-rms_norm"],
+    ),
+    (
+        [
+            "--compilation-config.custom_ops+",
+            "none",
+            "--compilation-config.custom_ops+=+silu_mul,-rms_norm",
+        ],
+        ("compilation_config", "custom_ops"),
+        ["none", "+silu_mul", "-rms_norm"],
+    ),
+    (
+        ["--compilation-config.custom_ops+", "-quant_fp8"],
+        ("compilation_config", "custom_ops"),
+        ["-quant_fp8"],
+    ),
+    (
+        [
+            "--hf-overrides.metadata.labels+",
+            "a,,b",
+            "--hf-overrides.metadata.labels+=c",
+        ],
+        ("hf_overrides", "metadata", "labels"),
+        ["a", "", "b", "c"],
+    ),
+    (
+        ["-cc.custom_ops+", "none", "-cc.custom_ops+=+silu_mul,-rms_norm"],
+        ("compilation_config", "custom_ops"),
+        ["none", "+silu_mul", "-rms_norm"],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "extra_argv,field,expected",
+    RECIPE_APPEND_CASES,
+    ids=[c[0][0] for c in RECIPE_APPEND_CASES],
+)
+def test_recipe_json_to_vllm_config_list_append(
+    serve_parser, tmp_path, extra_argv, field, expected
+):
+    """The Recipes converter must turn legal long dotted `+` appends into a
+    native serve config that the real parser accepts with the same value as
+    the equivalent CLI arguments."""
+    result, config_path = run_recipe_converter(tmp_path, extra_argv)
+    assert result.returncode == 0, result.stderr
+
+    assert (
+        parse_serve_field(
+            serve_parser, ["serve", "Qwen/Qwen3-0.6B", *extra_argv], field
+        )
+        == expected
+    )
+    assert (
+        parse_serve_field(serve_parser, ["serve", "--config", str(config_path)], field)
+        == expected
+    )
+
+
+def test_recipe_json_to_vllm_config_list_append_missing_value(tmp_path):
+    """A long dotted `+` append without its value is a recipe error, not a
+    flag that silently becomes `true` in the generated config."""
+    result, config_path = run_recipe_converter(
+        tmp_path, ["--compilation-config.custom_ops+"]
+    )
+    assert result.returncode != 0
+    assert not config_path.exists()
+
+
+def test_recipe_json_to_vllm_config_serve_tokenize(tmp_path):
+    """A serve config generated from a recipe with a long dotted list append
+    must be accepted by a real `vllm serve` and /tokenize must match the
+    standalone tokenizer for the same model."""
+    from ..utils import RemoteOpenAIServer
+
+    model = "Qwen/Qwen3-0.6B"
+    prompt = "The capital of France is"
+    result, config_path = run_recipe_converter(
+        tmp_path, ["--compilation-config.custom_ops+", "none"]
+    )
+    assert result.returncode == 0, result.stderr
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    expected_ids = tokenizer.encode(prompt)
+
+    with RemoteOpenAIServer(
+        model,
+        [
+            "--config",
+            str(config_path),
+            "--max-model-len",
+            "1024",
+            "--max-num-seqs",
+            "4",
+            "--enforce-eager",
+        ],
+        env_dict={"VLLM_CPU_KVCACHE_SPACE": "1"},
+    ) as server:
+        response = requests.post(
+            server.url_for("/tokenize"),
+            json={"model": model, "prompt": prompt},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["tokens"] == expected_ids
