@@ -57,6 +57,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "swmmacGEMM(Tensor in_a, Tensor in_b, "
       "Tensor? in_bias, int logical_M, int CuCount) -> Tensor");
   rocm_ops.impl("swmmacGEMM", torch::kCUDA, &swmmacGEMM);
+
+  rocm_ops.def(
+      "wvSplitKQBlockScale(Tensor weight, Tensor activation, "
+      "Tensor activation_scale, Tensor weight_scale, Tensor! out, "
+      "int CuCount) -> ()");
+  rocm_ops.impl("wvSplitKQBlockScale", torch::kCUDA, &wvSplitKQBlockScale);
+
+  rocm_ops.def(
+      "wvSplitKQBlockScaleConfigured(Tensor weight, Tensor activation, "
+      "Tensor activation_scale, Tensor weight_scale, Tensor! out, "
+      "int CuCount, int waves, int y_tile, int k_waves, int grid_size, "
+      "int staging_code, bool pipeline) -> ()");
+  rocm_ops.impl("wvSplitKQBlockScaleConfigured", torch::kCUDA,
+                &wvSplitKQBlockScaleConfigured);
 #endif  // VLLM_SKIP_SKINNY_GEMMS
 
 #ifdef VLLM_ROCM_GFX1100

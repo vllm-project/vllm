@@ -18,6 +18,7 @@ from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    AiterFp8BlockScaledMMKernel,
     AiterInt8ScaledMMLinearKernel,
     CPUInt8ScaledMMLinearKernel,
     Fp8BlockScaledMMLinearKernel,
@@ -25,7 +26,9 @@ from vllm.model_executor.kernels.linear import (
     HummingFP8ScaledMMLinearKernel,
     Int8ScaledMMLinearKernel,
     Int8ScaledMMLinearLayerConfig,
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
     ScaledMMLinearKernel,
+    TritonFp8BlockScaledMMKernel,
     TritonInt8ScaledMMLinearKernel,
     XPUFp8BlockScaledMMKernel,
     XPUFp8W8A16BlockScaledMMKernel,
@@ -118,6 +121,45 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFP8ScaledMMLinearKernel
+
+
+@patch.object(
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+    "is_supported",
+    return_value=(True, None),
+)
+@patch.object(AiterFp8BlockScaledMMKernel, "is_supported", return_value=(True, None))
+@patch.object(TritonFp8BlockScaledMMKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+@pytest.mark.parametrize(
+    ("backend", "expected_kernel"),
+    [
+        ("auto", RocmGfx1151SkinnyFp8BlockScaledMMKernel),
+        ("aiter", AiterFp8BlockScaledMMKernel),
+        ("triton", TritonFp8BlockScaledMMKernel),
+    ],
+)
+def test_fp8_block_linear_backend_override_controls_generic_selector(
+    platform_mock,
+    _triton_supported,
+    _aiter_supported,
+    _skinny_supported,
+    backend,
+    expected_kernel,
+):
+    platform_mock._enum = PlatformEnum.ROCM
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=kFp8Dynamic128Sym,
+            weight_quant_key=kFp8Static128BlockSym,
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=(1536, 4096),
+        )
+
+    assert type(kernel) is expected_kernel
 
 
 def test_is_supported_is_abstract():

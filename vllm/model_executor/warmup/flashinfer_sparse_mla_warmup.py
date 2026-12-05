@@ -48,7 +48,7 @@ _FLASHINFER_SM120_SPARSE_MLA_DECODE_LABELS = {
     "FLASHINFER_MLA_SPARSE_DSV41": "DSv4.1",
 }
 
-_SPARSE_MLA_MIXED_WARMUP_TOKENS = 16
+_SPARSE_MLA_MIXED_WARMUP_TOKENS = (16, 1024, 8192)
 
 
 def autotune_hisparse_flashinfer_attention(runner: "GPUModelRunner") -> None:
@@ -116,6 +116,21 @@ def _flashinfer_sparse_mla_decode_label(
 
 def _clamp_warmup_tokens(num_tokens: int, max_tokens: int) -> int:
     return max(0, min(num_tokens, max_tokens))
+
+
+def _iter_warmup_tokens(
+    requested: tuple[int, ...], max_tokens: int
+) -> tuple[int, ...]:
+    return tuple(
+        dict.fromkeys(
+            token
+            for token in (
+                _clamp_warmup_tokens(num_tokens, max_tokens)
+                for num_tokens in requested
+            )
+            if token > 0
+        )
+    )
 
 
 def _run_flashinfer_sparse_mla_decode_autotune(
@@ -298,10 +313,11 @@ def flashinfer_sparse_mla_decode_autotune_warmup(worker: "Worker") -> None:
         return
 
     max_tokens = worker.scheduler_config.max_num_batched_tokens
-    mixed_tokens = _clamp_warmup_tokens(_SPARSE_MLA_MIXED_WARMUP_TOKENS, max_tokens)
-    if mixed_tokens <= 0:
+    warmup_tokens = _iter_warmup_tokens(_SPARSE_MLA_MIXED_WARMUP_TOKENS, max_tokens)
+    if not warmup_tokens:
         return
-    _flashinfer_sparse_mla_decode_autotune(worker, mixed_tokens)
+    for mixed_tokens in warmup_tokens:
+        _flashinfer_sparse_mla_decode_autotune(worker, mixed_tokens)
 
 
 def deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
@@ -311,23 +327,28 @@ def deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
         return
 
     max_tokens = worker.scheduler_config.max_num_batched_tokens
-    mixed_tokens = _clamp_warmup_tokens(_SPARSE_MLA_MIXED_WARMUP_TOKENS, max_tokens)
-    if mixed_tokens <= 0:
+    warmup_tokens = _iter_warmup_tokens(_SPARSE_MLA_MIXED_WARMUP_TOKENS, max_tokens)
+    if not warmup_tokens:
         return
 
-    logger.info(
-        "Warming up DeepSeek V4 sparse MLA attention for mixed tokens=%s.",
-        mixed_tokens,
-    )
-    mixed_warmup_done = _deepseek_v4_sparse_mla_decode_autotune(worker, mixed_tokens)
-    if not mixed_warmup_done:
-        if runner.max_num_reqs >= 2:
-            run_mixed_prefill_decode_warmup(
-                runner,
-                worker.execute_model,
-                worker.sample_tokens,
-                mixed_tokens,
-                req_id_prefix="_sparse_mla_v2_warmup",
-            )
-        else:
-            runner._dummy_run(num_tokens=mixed_tokens, skip_eplb=True, is_profile=True)
+    for mixed_tokens in warmup_tokens:
+        logger.info(
+            "Warming up DeepSeek V4 sparse MLA attention for mixed tokens=%s.",
+            mixed_tokens,
+        )
+        mixed_warmup_done = _deepseek_v4_sparse_mla_decode_autotune(
+            worker, mixed_tokens
+        )
+        if not mixed_warmup_done:
+            if runner.max_num_reqs >= 2:
+                run_mixed_prefill_decode_warmup(
+                    runner,
+                    worker.execute_model,
+                    worker.sample_tokens,
+                    mixed_tokens,
+                    req_id_prefix="_sparse_mla_v2_warmup",
+                )
+            else:
+                runner._dummy_run(
+                    num_tokens=mixed_tokens, skip_eplb=True, is_profile=True
+                )

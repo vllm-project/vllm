@@ -113,6 +113,7 @@ from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 logger = init_logger(__name__)
 
+_GFX1151_FP8_BLOCKSCALE_WARMUP_MS = (1, 2, 3, 4, 5, 6, 7, 16, 8192)
 _MXFP8_INPUT_ATTR = "_rocm_mxfp8_input"
 
 
@@ -1708,6 +1709,81 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
+    def _warmup_gfx1151_fp8_blockscale_decode(self) -> None:
+        if (
+            not current_platform.is_rocm()
+            or not rocm_aiter_ops.is_rdna_linear_enabled()
+        ):
+            return
+
+        from vllm.model_executor.kernels.linear import (
+            RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+        )
+        from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
+            AiterFp8BlockScaledMMKernel,
+        )
+        from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+
+        candidates: dict[
+            tuple[type[object], tuple[int, int], tuple[int, int]],
+            tuple[torch.nn.Module, Fp8LinearMethod],
+        ] = {}
+        for module in self.modules():
+            method = getattr(module, "quant_method", None)
+            if method is None:
+                method = getattr(module, "scheme", None)
+            if not isinstance(method, Fp8LinearMethod):
+                continue
+            kernel = getattr(method, "fp8_linear", None)
+            if not isinstance(
+                kernel,
+                (
+                    AiterFp8BlockScaledMMKernel,
+                    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
+                ),
+            ):
+                continue
+            weight = getattr(module, "weight", None)
+            if weight is None or weight.ndim != 2:
+                continue
+            key = (type(kernel), tuple(weight.shape), tuple(weight.stride()))
+            candidates.setdefault(key, (module, method))
+
+        if not candidates:
+            return
+
+        logger.info(
+            "Warming gfx1151 FP8 blockscale decode kernels for %d unique linears",
+            len(candidates),
+        )
+        with torch.inference_mode():
+            for (kernel_type, weight_shape, weight_stride), (
+                module,
+                method,
+            ) in candidates.items():
+                for m in _GFX1151_FP8_BLOCKSCALE_WARMUP_MS:
+                    hidden = torch.zeros(
+                        (m, weight_shape[1]),
+                        dtype=torch.bfloat16,
+                        device=module.weight.device,
+                    )
+                    try:
+                        output = method.apply(module, hidden, None)
+                        del output
+                        torch.cuda.synchronize(module.weight.device)
+                    except Exception as exc:
+                        logger.warning(
+                            "gfx1151 FP8 blockscale decode warmup failed for %s "
+                            "shape=%s stride=%s m=%d: %s",
+                            kernel_type.__name__,
+                            weight_shape,
+                            weight_stride,
+                            m,
+                            exc,
+                        )
+                        break
+            torch.cuda.synchronize()
+
     def process_weights_after_loading(self) -> None:
         # Must precede the gate_up preshuffle of the fused shared experts.
         finalize_mega_moe_weights(self)
@@ -1719,6 +1795,7 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 module.prepare_attn_preshuffle()
             elif isinstance(module, DeepseekV4MLP):
                 module.prepare_gateup_preshuffle()
+        self._warmup_gfx1151_fp8_blockscale_decode()
         for module in self.modules():
             if isinstance(module, DeepseekV4DecoderLayer) and module.mono is not None:
                 module.mono.prepare(module)

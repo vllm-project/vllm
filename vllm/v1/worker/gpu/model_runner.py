@@ -1039,6 +1039,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            dummy_num_spec_tokens = None
+            if (
+                current_platform.is_rocm()
+                and self.speculative_config is not None
+                and self.speculative_config.use_dspark()
+            ):
+                # Startup dummy runs need target/draft buffers to be shaped and
+                # synchronized, but on gfx1151 the draft-logits all-gather can
+                # remain stuck across the long startup surface. Keep the
+                # context-KV preparation and skip dummy draft generation here;
+                # real serving and speculator capture still use the full path.
+                dummy_num_spec_tokens = 0
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
@@ -1061,6 +1073,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     skip_attn_for_dummy_run=skip_attn,
                     mm_inputs=mm_inputs,
                     is_profile=is_profile,
+                    num_speculative_tokens=dummy_num_spec_tokens,
                 )
             self.step_timing.drafter_end()
 

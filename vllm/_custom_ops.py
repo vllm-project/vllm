@@ -2108,6 +2108,81 @@ def wvSplitKQ(
     return out
 
 
+def wvSplitKQBlockScale(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    cu_count: int,
+) -> torch.Tensor:
+    """gfx1151 W8A8 skinny GEMM over the normal blockscale layout.
+
+    Contract:
+      weight:           native FP8 [N,K], unit K stride; padded rows allowed;
+                        never AITER bpreshuffled or copied
+      activation:       contiguous FP8 [M,K]
+      activation_scale: contiguous FP32 [M,K/128]
+      weight_scale:     contiguous FP32 [N/128,K/128]
+    """
+    out = torch.empty(
+        (activation.shape[0], weight.shape[0]),
+        dtype=torch.bfloat16,
+        device=activation.device,
+    )
+    torch.ops._rocm_C.wvSplitKQBlockScale(
+        weight, activation, activation_scale, weight_scale, out, cu_count
+    )
+    return out
+
+
+def wvSplitKQBlockScaleConfigured(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    cu_count: int,
+    *,
+    waves: int,
+    y_tile: int,
+    k_waves: int,
+    grid_size: int,
+    staging: str,
+    pipeline: bool,
+) -> torch.Tensor:
+    """gfx1151 W8A8 skinny GEMM with an explicit launch configuration.
+
+    This is intended for focused benchmark, test, and selector-driven provider
+    coverage. The plain `wvSplitKQBlockScale()` path still owns the native
+    kernel's internal auto-launch policy, while the provider path may call this
+    entrypoint after choosing a validated shape-aware launch configuration.
+    """
+    staging_code = {
+        "direct": 0,
+        "packed-fp8": 1,
+        "preconverted-bf16": 2,
+    }[staging]
+    out = torch.empty(
+        (activation.shape[0], weight.shape[0]),
+        dtype=torch.bfloat16,
+        device=activation.device,
+    )
+    torch.ops._rocm_C.wvSplitKQBlockScaleConfigured(
+        weight,
+        activation,
+        activation_scale,
+        weight_scale,
+        out,
+        cu_count,
+        waves,
+        y_tile,
+        k_waves,
+        grid_size,
+        staging_code,
+        pipeline,
+    )
+    return out
+
+
 def swmmac_gemm(
     a: torch.Tensor,
     b: torch.Tensor,

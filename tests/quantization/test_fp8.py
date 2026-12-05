@@ -7,6 +7,7 @@ Run `pytest tests/quantization/test_fp8.py --forked`.
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import (
     Fp8Config,
@@ -873,6 +875,108 @@ def test_scaled_fp8_quant(dtype) -> None:
             torch.narrow(y_nc_pad, 0, 0, x_nc.shape[0]), inv_scale_nc, dtype
         ),
     )
+
+
+@pytest.mark.parametrize("backend", ["auto", "aiter"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "model.layers.0.self_attn.fused_wqa_wkv",
+        "model.layers.0.self_attn.wo_b",
+        "model.main_proj",
+    ],
+)
+def test_deepseek_v4_target_projections_do_not_force_kernel(
+    default_vllm_config, backend, prefix
+):
+    from vllm.models.deepseek_v4 import quant_config as quant_module
+
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.kernel_config = KernelConfig(linear_backend=backend)
+
+    config = quant_module.DeepseekV4FP8Config(
+        is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+    )
+    with set_current_vllm_config(default_vllm_config):
+        method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
+
+    assert type(method) is Fp8LinearMethod
+    assert method.force_kernel is None
+
+
+@pytest.mark.parametrize(
+    "prefix,backend",
+    [
+        ("model.layers.0.self_attn.q_proj", "auto"),
+        ("model.layers.0.self_attn.fused_wqa_wkv", "triton"),
+        ("model.layers.0.self_attn.wo_b", "auto"),
+        ("model.main_proj", "auto"),
+    ],
+)
+def test_deepseek_v4_uses_generic_fp8_linear_method_without_force_kernel(
+    default_vllm_config, prefix, backend
+):
+    from vllm.models.deepseek_v4 import quant_config as quant_module
+
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.kernel_config = KernelConfig(linear_backend=backend)
+
+    config = quant_module.DeepseekV4FP8Config(
+        is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+    )
+    with set_current_vllm_config(default_vllm_config):
+        method = config.get_quant_method(MagicMock(spec=LinearBase), prefix)
+
+    assert type(method) is Fp8LinearMethod
+    assert method.force_kernel is None
+
+
+@pytest.mark.parametrize(
+    "prefix", ["model.layers.0.attn.fused_wqa_wkv", "model.layers.0.attn.wo_b"]
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_fp8_linear_method_does_not_implicitly_force_gfx1151_skinny(
+    default_vllm_config, monkeypatch, prefix
+):
+    from vllm.model_executor.layers.quantization import fp8 as fp8_module
+
+    default_vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(model_type="deepseek_v4"),
+    )
+    default_vllm_config.kernel_config = KernelConfig(linear_backend="auto")
+    monkeypatch.setattr(fp8_module, "validate_fp8_block_shape", lambda *args: None)
+    seen: dict[str, object] = {}
+
+    def fake_init_fp8_linear_kernel(**kwargs):
+        seen["force_kernel"] = kwargs.get("force_kernel")
+        return MagicMock()
+
+    monkeypatch.setattr(
+        fp8_module, "init_fp8_linear_kernel", fake_init_fp8_linear_kernel
+    )
+
+    layer = torch.nn.Module()
+    layer.prefix = prefix
+    with set_current_vllm_config(default_vllm_config):
+        method = Fp8LinearMethod(
+            Fp8Config(
+                is_checkpoint_fp8_serialized=True,
+                activation_scheme="dynamic",
+                weight_block_size=[128, 128],
+            )
+        )
+        method.create_weights(
+            layer=layer,
+            input_size_per_partition=4096,
+            output_partition_sizes=[1536],
+            input_size=4096,
+            output_size=1536,
+            params_dtype=torch.bfloat16,
+        )
+
+    assert seen["force_kernel"] is None
 
 
 @pytest.mark.parametrize(
