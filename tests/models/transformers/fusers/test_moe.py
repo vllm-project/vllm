@@ -364,7 +364,7 @@ class MoEBlockExpertsExtraArg(MoEBlock):
 
 
 class MoEBlockSharedUnflattened(MoEBlockSharedNoGate):
-    """Gate and shared expert read the unflattened input (Kolibri-1)."""
+    """Gate and shared expert read the unflattened input."""
 
     def forward(self, hidden_states):
         _, weights, index = self.gate(hidden_states)

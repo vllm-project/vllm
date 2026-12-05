@@ -813,7 +813,6 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "InternLM3ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "IQuestCoderForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Jais2ForCausalLM": ("transformers", "TransformersForCausalLM"),
-    "Kolibri1ForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "LlamaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "MellumForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "ModernBertDecoderForCausalLM": ("transformers", "TransformersForCausalLM"),
