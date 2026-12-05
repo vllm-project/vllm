@@ -519,6 +519,13 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     Currently, the ROCm version of vLLM supports Mistral and Mixtral only for context lengths up to 4096.
 
 !!! note
+    For LongRoPE checkpoints such as `microsoft/Phi-4-mini-instruct`, vLLM uses the long RoPE factors for every
+    request once `max_model_len` exceeds `original_max_position_embeddings` (4096), which lowers accuracy on short
+    prompts. To scale the long factors to the `max_model_len` you serve instead of the model's full context, add
+    `"longrope_scale_to_max_model_len": true` to the `rope_scaling` section of the model's `config.json`. It is off
+    by default, and does nothing at `max_model_len` <= 4096.
+
+!!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
 !!! note
