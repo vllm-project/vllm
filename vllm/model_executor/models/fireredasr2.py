@@ -89,6 +89,7 @@ class FireRedASR2Adapter(nn.Module):
     def __init__(self, encoder_dim: int, llm_dim: int, downsample_rate: int = 2):
         super().__init__()
         self.ds = downsample_rate
+        self.llm_dim = llm_dim
         self.linear1 = ReplicatedLinear(
             input_size=encoder_dim * downsample_rate,
             output_size=llm_dim,
@@ -101,22 +102,25 @@ class FireRedASR2Adapter(nn.Module):
             bias=True,
         )
 
-    def forward(self, x, x_lens):
-        batch_size, seq_len, feat_dim = x.size()
-        num_frames_to_discard = seq_len % self.ds
-        if num_frames_to_discard > 0:
-            x = x[:, :-num_frames_to_discard, :]
-        seq_len = x.size(1)
-
-        x = x.contiguous()
-        x = x.view(batch_size, seq_len // self.ds, feat_dim * self.ds)
-
-        x, _ = self.linear1(x)
-        x = self.relu(x)
-        x, _ = self.linear2(x)
-
-        new_x_lens = torch.clamp(x_lens, max=seq_len) // self.ds
-        return x, new_x_lens
+    def forward(
+        self, x: torch.Tensor, x_lens: Sequence[int]
+    ) -> tuple[torch.Tensor, ...]:
+        """Stack pairs of packed tokens per item, then project them."""
+        outs: list[torch.Tensor] = []
+        offset = 0
+        for length in x_lens:
+            seg = x[offset : offset + length]
+            offset += length
+            even = (length // self.ds) * self.ds
+            if even == 0:
+                outs.append(seg.new_empty((0, self.llm_dim)))
+                continue
+            seg = seg[:even].view(even // self.ds, -1)
+            seg, _ = self.linear1(seg)
+            seg = self.relu(seg)
+            seg, _ = self.linear2(seg)
+            outs.append(seg)
+        return tuple(outs)
 
 
 class FireRedASR2Encoder(nn.Module):
@@ -168,12 +172,13 @@ class FireRedASR2Model(nn.Module):
         self,
         speech: torch.Tensor | list[torch.Tensor] | None,
         speech_lengths: torch.Tensor | list[torch.Tensor] | None,
-    ) -> torch.Tensor | None:
-        encoder_outs, enc_lengths, enc_mask = self.encoder.audio_encoder(
+    ) -> tuple[torch.Tensor, ...] | None:
+        if speech is None:
+            return None
+        packed, token_lengths = self.encoder.audio_encoder(
             speech, speech_lengths
         )
-        speech_features, speech_lens = self.encoder_projector(encoder_outs, enc_lengths)
-        return speech_features
+        return self.encoder_projector(packed, token_lengths)
 
 
 class FireRedASR2ProcessingInfo(BaseProcessingInfo):
@@ -255,7 +260,7 @@ class FireRedASR2MultiModalProcessor(
     ) -> Mapping[str, MultiModalFieldConfig]:
         return dict(
             input_features=MultiModalFieldConfig.batched("audio"),
-            speech_lengths=MultiModalFieldConfig.batched("audio"),
+            speech_lengths=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
             fake_token_lengths=MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         )
 
@@ -457,6 +462,8 @@ class FireRedASR2ForConditionalGeneration(
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
         inputs_embeds = self.model.decoder.embed_input_ids(input_ids)
+        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            return inputs_embeds
 
         ret = _merge_multimodal_embeddings(
             inputs_embeds=inputs_embeds,
