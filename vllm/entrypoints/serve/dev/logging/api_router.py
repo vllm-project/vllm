@@ -24,16 +24,13 @@ async def set_log_level(
     level: Annotated[str, Query()],
     logger_name: Annotated[str | None, Query(alias="logger")] = None,
 ) -> JSONResponse:
-    """Set a logger level in the receiving API process and its engines/workers.
+    """Set a logger level in every process of this serving deployment.
 
-    Updates this frontend process, every EngineCore managed by this client,
-    and every worker of those EngineCores. With ``--api-server-count > 1``,
-    peer API-server frontends are not notified.
-
+    Updates the receiving frontend, its peer API-server frontends
+    (``--api-server-count > 1``), every EngineCore, and every worker.
     Omit ``logger`` (or pass ``root`` / ``vllm``) to update the ``vllm`` root
     logger and its handlers. Pass a module logger name to update only that
-    logger. This route is always registered and does not require
-    ``VLLM_SERVER_DEV_MODE``.
+    logger. Requires ``VLLM_SERVER_DEV_MODE=1``.
     """
     try:
         parse_log_level(level)
