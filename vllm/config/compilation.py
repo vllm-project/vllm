@@ -294,6 +294,9 @@ class PassConfig:
     kernel. Supersedes both enable_qk_norm_rope_fusion and fuse_rope_kvcache
     for layers that support it. Auto-enabled at O2+ on ROCm for models
     with QK-norm (e.g. Qwen3-MoE and Qwen3-VL-class architectures)."""
+    fuse_norm_mxfp4_quant: bool = False
+    """Also fuse the custom RMSNorm + MXFP4 GEMM activation quant ops when
+    fuse_norm_quant is on. Off by default: not bit-exact with the unfused path."""
 
     rope_kvcache_fusion_max_token_num: int = 256
     """The threshold for ROCm AITER RoPE+KVCache fusion e.g. for small batch decode.
