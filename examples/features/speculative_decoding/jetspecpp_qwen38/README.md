@@ -122,9 +122,22 @@ For FP8 TP1, expose two GPUs, set `--tensor-parallel-size 1` and keep
 `--distributed-executor-backend mp`. Logical GPU 0 runs the verifier and
 logical GPU 1 runs the drafter. The verifier and the context must fit on GPU 0.
 
+### Use two GPUs for FP8 TP2 with serial drafting
+
+Expose only the two verifier GPUs and keep `--tensor-parallel-size 2`.
+In `speculator_options`, set `"device": "cuda:0"`, `"overlap": false`, and
+`"publish_first": false`, with `draft_decoder_root` still pointing to the
+pinned BF16 checkpoint. The first verifier GPU also runs the draft model
+after verification returns. This mode saves the dedicated GPU and places
+draft work on the request's critical path.
+
+Keep automatic KV cache sizing and `--max-model-len` at most 4096. vLLM
+profiles the co-located draft before sizing the KV cache on both ranks.
+The usable KV capacity depends on the free memory on the first rank.
+
 For an A/B run, use the same tokenized prompts and output budget in both arms.
-Set `"overlap": false` and omit `batch_rows` and `publish_first` for a serial
-JetSpec++ run on the same GPUs.
+With a dedicated draft GPU, set `"overlap": false` and omit `batch_rows` and
+`publish_first` to compare serial drafting on the same GPU allocation.
 Warm up the draft weights and inspect `vllm:spec_decode_num_draft_tokens` and
 `vllm:spec_decode_num_accepted_tokens` to confirm the draft path ran. Compare
 output token IDs before interpreting timing.

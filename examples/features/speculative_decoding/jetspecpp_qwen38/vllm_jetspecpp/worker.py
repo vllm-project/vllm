@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Asynchronous draft worker with a local verifier and a dedicated draft GPU."""
+"""JetSpec++ draft worker for a local verifier."""
 
 from __future__ import annotations
 
@@ -136,6 +136,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         self.tp = get_tp_group()
         self.device = device
         self.draft_device = torch.device(self.options.device or f"cuda:{tp_size}")
+        self.colocated = self.draft_device.index == 0
         self.requests: dict[int, DraftRequest] = {}
         self.request_serial = 0
         self.runtime: DraftRuntime | None = None
@@ -145,22 +146,41 @@ class JetSpecPPSpeculator(BaseSpeculator):
         self.pending: PendingForecast | None = None
         self.deferred_step: DeferredStep | None = None
         self.draft_control: ThreadPoolExecutor | None = None
-        if (
+        self.tap_send: torch.cuda.Stream | None = None
+        self.tap_receive: torch.cuda.Stream | None = None
+        self.proposal_receive: torch.cuda.Stream | None = None
+        if self.colocated:
+            if (
+                not fp8
+                or tp_size != 2
+                or vllm_config.cache_config.kv_cache_memory_bytes is not None
+                or not SPEC_TOKENS + 1 < req_states.max_model_len <= 4096
+            ):
+                raise ValueError(
+                    "Co-located JetSpec++ requires FP8 TP2, automatic KV cache "
+                    "sizing and a model length between 17 and 4096"
+                )
+        elif (
             self.draft_device.index != tp_size
             or torch.accelerator.device_count() <= tp_size
             or self.device == self.draft_device
         ):
             raise ValueError(f"JetSpec++ requires dedicated visible cuda:{tp_size}")
         if self.tp.rank_in_group == 0:
-            if not torch.cuda.can_device_access_peer(
-                self.device.index, self.draft_device.index
-            ) or not torch.cuda.can_device_access_peer(
-                self.draft_device.index, self.device.index
-            ):
-                raise ValueError("Deferred JetSpec++ requires bidirectional CUDA P2P")
+            if self.colocated and self.device != self.draft_device:
+                raise ValueError("Co-located JetSpec++ requires rank zero on cuda:0")
+            if not self.colocated:
+                if not torch.cuda.can_device_access_peer(
+                    self.device.index, self.draft_device.index
+                ) or not torch.cuda.can_device_access_peer(
+                    self.draft_device.index, self.device.index
+                ):
+                    raise ValueError(
+                        "Deferred JetSpec++ requires bidirectional CUDA P2P"
+                    )
+                self.tap_receive = torch.cuda.Stream(device=self.draft_device)
+                self.proposal_receive = torch.cuda.Stream(device=self.device)
             self.tap_send = torch.cuda.Stream(device=self.device)
-            self.tap_receive = torch.cuda.Stream(device=self.draft_device)
-            self.proposal_receive = torch.cuda.Stream(device=self.device)
             self.draft_control = ThreadPoolExecutor(max_workers=1)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -188,6 +208,24 @@ class JetSpecPPSpeculator(BaseSpeculator):
         if self.options.overlap:
             self.forecast_stream = torch.cuda.Stream(device=self.draft_device)
             self.executor = ThreadPoolExecutor(max_workers=1)
+
+    def _profile_colocated_runtime(self) -> None:
+        """Charge the draft weights and serial proposal workspace to rank zero."""
+        self._start_runtime()
+        assert self.runtime is not None and self.control_stream is not None
+        rows = max(1, self.req_states.max_model_len - SPEC_TOKENS - 2)
+        with torch.cuda.stream(self.control_stream):
+            prompt = torch.zeros(rows, device=self.device, dtype=torch.int64)
+            taps = torch.zeros(
+                (rows, len(TAP_LAYERS) * self.hidden_size),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            sequence = self.runtime.start(prompt, taps, 0)
+            try:
+                self.runtime.propose(sequence)
+            finally:
+                self.runtime.close(sequence)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.tp.rank_in_group != 0:
@@ -348,15 +386,20 @@ class JetSpecPPSpeculator(BaseSpeculator):
             return None
 
         current = torch.cuda.current_stream(self.device)
+        assert self.tap_send is not None
         with torch.cuda.stream(self.tap_send):
             self.tap_send.wait_stream(current)
             taps = self._collect_taps(aux_hidden_states, rows)
             assert aux_hidden_states is not None
             for layer in aux_hidden_states:
                 layer.record_stream(self.tap_send)
-            with torch.cuda.stream(self.tap_receive):
-                draft_taps = taps.to(self.draft_device, non_blocking=True)
-                ready = self.tap_receive.record_event()
+            if self.tap_receive is None:
+                draft_taps = taps
+                ready = self.tap_send.record_event()
+            else:
+                with torch.cuda.stream(self.tap_receive):
+                    draft_taps = taps.to(self.draft_device, non_blocking=True)
+                    ready = self.tap_receive.record_event()
 
         executor = self.draft_control
         pending.expects_verdict = True
@@ -406,6 +449,8 @@ class JetSpecPPSpeculator(BaseSpeculator):
             return None
         ready, attempted = self._match_forecast(request)
         if self.runtime is None:
+            if self.colocated:
+                raise RuntimeError("Co-located JetSpec++ draft was not memory-profiled")
             self._start_runtime()
         assert self.control_stream is not None
         with torch.cuda.stream(self.control_stream):
@@ -420,6 +465,8 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 ready,
                 attempted or self.options.overlap,
             )
+            if self.proposal_receive is None:
+                return tokens, self.control_stream.record_event()
             with torch.cuda.stream(self.proposal_receive):
                 proposal = tokens.to(self.device, non_blocking=True)
                 return proposal, self.proposal_receive.record_event()
@@ -542,11 +589,14 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 self.pending.retire()
             if self.executor is not None:
                 self.executor.shutdown(wait=True, cancel_futures=True)
-            for stream in (self.forecast_stream, self.control_stream):
+            for stream in (
+                self.forecast_stream,
+                self.control_stream,
+                self.tap_send,
+                self.tap_receive,
+                self.proposal_receive,
+            ):
                 if stream is not None:
-                    stream.synchronize()
-            if self.draft_control is not None:
-                for stream in (self.tap_send, self.tap_receive, self.proposal_receive):
                     stream.synchronize()
             self.pending = None
             self.deferred_step = None
@@ -577,6 +627,13 @@ class JetSpecPPSpeculator(BaseSpeculator):
     ) -> torch.Tensor:
         if not (dummy_run or is_profile):
             raise RuntimeError("JetSpec++ proposals must use the deferred path")
+        if (
+            is_profile
+            and self.colocated
+            and self.tp.rank_in_group == 0
+            and self.runtime is None
+        ):
+            self._profile_colocated_runtime()
         return torch.full(
             (input_batch.num_reqs, SPEC_TOKENS),
             -1,

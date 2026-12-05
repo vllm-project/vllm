@@ -58,7 +58,7 @@ class DraftOptions:
         if path is not None and (not isinstance(path, str) or not path):
             raise ValueError("JetSpec++ draft_decoder_root must be a local path")
         if (
-            result.device not in (None, "cuda:1", "cuda:2")
+            result.device not in (None, "cuda:0", "cuda:1", "cuda:2")
             or type(result.overlap) is not bool
             or result.schedule not in ("J0-R0", "J1-R1", "J3-R3")
             or not isinstance(result.dataset, str)
@@ -72,6 +72,8 @@ class DraftOptions:
             or (result.batch_rows and result.schedule != "J1-R1")
         ):
             raise ValueError("invalid JetSpec++ device, schedule or forecast options")
+        if result.device == "cuda:0" and result.overlap:
+            raise ValueError("JetSpec++ co-located drafting requires overlap=false")
         if result.publish_first and not (result.overlap and result.batch_rows):
             raise ValueError(
                 "JetSpec++ publish_first requires overlap and batched J1-R1"
