@@ -4,6 +4,7 @@ import copy
 import math
 from typing import Any
 
+import regex as re
 from transformers import PreTrainedConfig, WhisperConfig
 
 from vllm.logger import init_logger
@@ -474,6 +475,32 @@ def _parse_dspark_window(serialized: str | None) -> int | None:
     return window
 
 
+_DSPARK_ONLY_MODULES = ("model.joint_proj", "model.target_projection")
+
+
+def _targets_dspark_draft(quantization_config: dict[str, Any] | None) -> bool:
+    """Whether a compressed-tensors config quantizes the in-checkpoint draft.
+
+    A target must name a draft module: a checkpoint name (`mtp_dspark.*`) or a
+    module only the draft has. Class-name targets such as `Linear` also match a
+    BF16 draft, so they do not count.
+    """
+    quantization_config = quantization_config or {}
+    if quantization_config.get("quant_method") != "compressed-tensors":
+        return False
+    for group in quantization_config.get("config_groups", {}).values():
+        for target in group.get("targets", []):
+            if target.startswith("re:"):
+                pattern = target.removeprefix("re:")
+                if pattern.removeprefix("^").startswith("mtp_dspark") or any(
+                    re.match(pattern, module) for module in _DSPARK_ONLY_MODULES
+                ):
+                    return True
+            elif target.startswith("mtp_dspark.") or target in _DSPARK_ONLY_MODULES:
+                return True
+    return False
+
+
 def get_mistral_large_4_dspark_config(
     text_config: PreTrainedConfig,
 ) -> PreTrainedConfig:
@@ -486,7 +513,9 @@ def get_mistral_large_4_dspark_config(
                 "dspark": {"markov_rank": r, "head_type": "vanilla" | "rnn",
                            "draft_input": "shared_mask" | "position_specific"}}
 
-    and ship its BF16 weights in the target checkpoint (`mtp_dspark.*`).
+    and ship its weights in the target checkpoint (`mtp_dspark.*`), in BF16
+    unless a compressed-tensors config targets a draft module (see
+    `_targets_dspark_draft`).
     Draft layers are dense MLA blocks with the target's attention geometry,
     FFN width and RoPE (YaRN, without the target's LeRoPE alpha).
     """
@@ -514,7 +543,10 @@ def get_mistral_large_4_dspark_config(
 
     config = copy.deepcopy(text_config)
     del config.mtp_config
-    config.quantization_config = None
+    # Other configs describe the target only. A kept config is matched against
+    # the draft module names, after its `mtp_dspark.*` names are mapped to them.
+    if not _targets_dspark_draft(getattr(config, "quantization_config", None)):
+        config.quantization_config = None
     vocab_size = config.vocab_size
     config.update(
         {

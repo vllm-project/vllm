@@ -498,8 +498,8 @@ class SpeculativeConfig:
     # Draft model configuration
     quantization: me_quant.QuantizationMethods | str | None = None
     """Quantization method that was used to quantize the draft model weights.
-    If `None`, we assume the model weights are not quantized. Note that it only
-    takes effect when using the draft model-based speculative method."""
+    If `None`, the method in the draft model config is used, if any. Note that it
+    only takes effect when using the draft model-based speculative method."""
     moe_backend: MoEBackend | None = None
     """MoE backend to use for the draft model. When `None`, the draft model
     inherits the target model's `--moe-backend` setting. Useful when the
