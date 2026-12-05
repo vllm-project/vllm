@@ -70,6 +70,27 @@ other dispatch paths retain their backend-specific behavior.
 Set `VLLM_MOE_SKIP_PADDING=0` before starting the engine to disable this
 optimization for comparisons.
 
+## Localized NVFP4 loading
+
+Cold loading with CuMem retires checkpoint and per-layer conversion pools when
+using `--moe-backend flashinfer_cutedsl`, `VLLM_USE_LOCALITY_DOMAINS=1`, and
+`VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS=1`. This lets PyTorch
+reclaim released original weights during conversion. Surviving weights retain
+their addresses, and localized shards remain in their domain-specific pools.
+Pool retirement adds synchronization and cache reclamation during loading;
+it does not change the serving execution path.
+
+This path requires `--enable-cumem-allocator` and the default checkpoint loader.
+Localization also requires PyTorch's `LocalizedAllocator`, green-context
+locality APIs, and `torch.cuda.execute_on_streams` (available in 2.16 nightlies),
+plus FlashInfer's `localized_*` MoE arguments. The default PyTorch 2.14 does not
+provide all of these APIs; when localization is unavailable, the existing
+allocation path is used.
+Sleep mode, explicit reload modes, weight transfer, speculative decoding, LoRA,
+EPLB, custom allocators, and dummy loading retain the existing allocation path.
+Loading with lower peak memory does not guarantee space for KV cache or serving
+workspaces.
+
 ## Benchmarking with dummy weights
 
 For performance experiments with random weights, use `--load-format dummy`.

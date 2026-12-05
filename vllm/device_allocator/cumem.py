@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 
 # cumem-based pytorch pluggable allocator to implement sleep mode.
 # other approaches tried but failed:
@@ -21,6 +22,7 @@ from vllm.device_allocator import (
     DEFERRABLE_TAGS,
     AllocationData,
     HandleType,
+    _weight_loading_session,
     discardable_allocations,
 )
 from vllm.device_allocator.alloc_conf import (
@@ -57,6 +59,53 @@ except ModuleNotFoundError:
     python_create_and_map = None
     python_unmap_and_release = None
     lib_name = None
+
+
+class _WeightLoadingSession:
+    """Retire load pools without changing live allocations or localized pools."""
+
+    def __init__(self, allocator: "CuMemAllocator"):
+        self.allocator = allocator
+        self.context: Any = None
+        self.pool: Any = None
+
+    def start(self) -> None:
+        assert self.context is None
+        self.context = self.allocator._use_memory_pool_with_allocator()
+        self.pool, owner = self.context.__enter__()
+        self.allocator._retired_allocator_owners.append(owner)
+
+    def finish(self, *, unwinding: bool = False) -> None:
+        context, self.context = self.context, None
+        if context is None:
+            return
+        try:
+            # Do not inject the load exception into generator frames holding pools.
+            context.__exit__(None, None, None)
+            torch.accelerator.synchronize()
+            self.pool = None
+            gc.collect()
+            torch.accelerator.empty_cache()
+        except BaseException:
+            if self.pool is not None:
+                self.allocator._failed_weight_pools.append(self.pool)
+                self.pool = None
+            if not unwinding:
+                raise
+            logger.exception("Failed to retire a weights pool during load cleanup")
+
+    @contextmanager
+    def phase(self):
+        self.finish()
+        self.start()
+        unwinding = True
+        try:
+            yield
+            unwinding = False
+        finally:
+            self.finish(unwinding=unwinding)
+            if not unwinding:
+                self.start()
 
 
 class CuMemAllocator:
@@ -121,6 +170,8 @@ class CuMemAllocator:
         self.pointer_to_data: dict[int, AllocationData] = {}
         self.current_tag: str = CuMemAllocator.default_tag
         self.allocator_and_pools: dict[str, list[Any]] = {}
+        self._retired_allocator_owners: list[Any] = []
+        self._failed_weight_pools: list[Any] = []
         # Creating strong references to the two callbacks here to prevent
         # these ephemeral bound-method objects being garbage collected.
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
@@ -196,7 +247,11 @@ class CuMemAllocator:
         the pluggable allocator wrappers alive while MemPool destructors run.
         This is safe to call more than once.
         """
-        if not self.allocator_and_pools:
+        if not (
+            self.allocator_and_pools
+            or self._retired_allocator_owners
+            or self._failed_weight_pools
+        ):
             return
 
         pool_entries = [e for es in self.allocator_and_pools.values() for e in es]
@@ -204,6 +259,10 @@ class CuMemAllocator:
 
         mem_pools = [entry[0] for entry in pool_entries]
         allocators = [entry[1] for entry in pool_entries]
+        allocators.extend(self._retired_allocator_owners)
+        self._retired_allocator_owners.clear()
+        mem_pools.extend(self._failed_weight_pools)
+        self._failed_weight_pools.clear()
         pool_entries.clear()
 
         # Phase 1: drop MemPool refs while allocators are still strongly held.
@@ -394,6 +453,32 @@ class CuMemAllocator:
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
                     torch.accelerator.synchronize()
+
+    @contextmanager
+    def use_weight_loading_pools(self):
+        """Cold-load weights in pools reclaimable after each conversion phase."""
+        assert _weight_loading_session.get() is None
+        previous_tag = self.current_tag
+        previous_conf = current_alloc_conf()
+        expandable = conf_flag_enabled(previous_conf, EXPANDABLE_SEGMENTS)
+        if expandable:
+            set_alloc_conf(with_conf_flag(previous_conf, EXPANDABLE_SEGMENTS, False))
+        self.current_tag = "weights"
+        session = _WeightLoadingSession(self)
+        token = _weight_loading_session.set(session)
+        unwinding = True
+        try:
+            session.start()
+            yield
+            unwinding = False
+        finally:
+            try:
+                session.finish(unwinding=unwinding)
+            finally:
+                _weight_loading_session.reset(token)
+                self.current_tag = previous_tag
+                if expandable:
+                    set_alloc_conf(previous_conf)
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):

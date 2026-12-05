@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -1175,10 +1176,18 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             csf_scales=self.csf_scales,
         )
 
-        replace_parameter(layer, "w13_weight", w13)
+        # Freed full-width weights retain metadata only; do not copy their bytes.
+        freed_weights = getattr(layer, "localized_freed_full_weight_names", ())
+        if "w13_weight" in freed_weights:
+            layer.w13_weight.data = w13
+        else:
+            replace_parameter(layer, "w13_weight", w13)
         replace_parameter(layer, "w13_weight_scale", w13_scale)
         replace_parameter(layer, "w13_weight_scale_2", w13_scale_2)
-        replace_parameter(layer, "w2_weight", w2)
+        if "w2_weight" in freed_weights:
+            layer.w2_weight.data = w2
+        else:
+            replace_parameter(layer, "w2_weight", w2)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
         # Weight-only backends (Marlin, Humming) return no input scales: the
