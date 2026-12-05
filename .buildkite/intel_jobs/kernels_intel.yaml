@@ -73,6 +73,62 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/kernels/core/test_uva.py'
 
+- label: ":intel: (BMG) Mistral Large 4 XPU Tests"
+  key: mistral-large-4-xpu-tests
+  timeout_in_minutes: 20
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/mistral/common/
+    - vllm/models/mistral/nvidia/
+    - vllm/models/mistral/xpu/
+    - vllm/models/common/ops/
+    - vllm/models/deepseek_v32/common/kernels.py
+    - vllm/models/mistral/mistral_large4/__init__.py
+    - vllm/models/mistral/mistral_large4/xpu/
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/qwen3_dspark.py
+    - vllm/model_executor/kernels/linear/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/model_executor/layers/layernorm.py
+    - vllm/model_executor/layers/quantization/kv_cache.py
+    - vllm/model_executor/layers/quantization/modelopt.py
+    - vllm/model_executor/layers/quantization/online/requantization.py
+    - vllm/model_executor/layers/quantization/utils/fp8_utils.py
+    - vllm/model_executor/layers/quantization/utils/quant_utils.py
+    - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+    - vllm/model_executor/layers/rotary_embedding/
+    - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/platforms/xpu.py
+    - vllm/triton_utils/
+    - vllm/utils/deep_gemm.py
+    - vllm/v1/attention/backends/mla/
+    - vllm/v1/kv_cache_interface.py
+    - vllm/v1/worker/gpu/spec_decode/dspark/
+    - vllm/config/multimodal.py
+    - vllm/_custom_ops.py
+    - vllm/envs.py
+    - tests/models/mistral/test_fused_ops.py
+    - tests/models/mistral/ml4_checkpoint_utils.py
+    - tests/v1/e2e/spec_decode/utils.py
+    - tests/models/mistral/xpu/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'cd tests &&
+      pytest -v -s
+      models/mistral/test_fused_ops.py
+      models/mistral/xpu'
+
 - label: ":intel: (BMG) XPU Sparse MLA Tests"
   key: xpu-sparse-mla-tests
   timeout_in_minutes: 20

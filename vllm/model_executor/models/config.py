@@ -164,10 +164,58 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
         # `--kv-cache-dtype bfloat16` opts out of FP8.
         cache_config = vllm_config.cache_config
         text_config = vllm_config.model_config.hf_text_config
+        if current_platform.is_xpu():
+            from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+            if is_quantized_kv_cache(cache_config.cache_dtype):
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support --kv-cache-dtype "
+                    f"{cache_config.cache_dtype} yet (XPU_MLA_SPARSE reads a "
+                    "bfloat16 latent cache); use --kv-cache-dtype auto or bfloat16."
+                )
+            # The Pixtral vision encoder output does not match CUDA on XPU yet.
+            mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
+            if mm_config is not None and mm_config.get_limit_per_prompt("image") > 0:
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support image inputs yet; "
+                    "pass --language-model-only or "
+                    "--limit-mm-per-prompt '{\"image\": 0}'."
+                )
+            spec_config = vllm_config.speculative_config
+            if (
+                spec_config is not None
+                and spec_config.kv_cache_dtype is not None
+                and is_quantized_kv_cache(spec_config.kv_cache_dtype)
+            ):
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support a draft kv_cache_dtype "
+                    f"{spec_config.kv_cache_dtype} yet (XPU_MLA_SPARSE reads a "
+                    "bfloat16 latent cache); leave speculative_config.kv_cache_dtype "
+                    "unset or use auto or bfloat16."
+                )
+            # The compressed-tensors (MXFP4xFP8) checkpoint quantizes the DSpark
+            # draft weights, while the Mistral Large 4 draft is built in bfloat16.
+            if (
+                spec_config is not None
+                and spec_config.method == "dspark"
+                and vllm_config.model_config.quantization == "compressed-tensors"
+            ):
+                raise ValueError(
+                    "Mistral Large 4 DSpark on XPU does not support "
+                    "compressed-tensors checkpoints yet (their draft weights are "
+                    "quantized; the DSpark draft is built in bfloat16)."
+                )
         if cache_config.cache_dtype == "auto" and getattr(
             text_config, "fp8_kv_cache", False
         ):
-            if current_platform.is_rocm():
+            if current_platform.is_xpu():
+                # XPU sparse MLA has no fp8_ds_mla layout yet: keep the
+                # latent cache in bfloat16.
+                logger.info(
+                    "Using bfloat16 kv-cache for Mistral Large 4 on XPU "
+                    "(fp8_ds_mla is not supported by XPU_MLA_SPARSE yet)"
+                )
+            elif current_platform.is_rocm():
                 # ROCm sparse MLA has no fp8_ds_mla layout; honor the flag
                 # with the plain e4m3 latent cache of the AITER sparse kernel.
                 cache_config.cache_dtype = "fp8"
