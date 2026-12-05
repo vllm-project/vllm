@@ -13,7 +13,34 @@ d'items coupés.
 | **SenseNova-Loop-9B** (thinking) | 85 / 87 / 85 / 80 | **84,2** | **+8,2** | +49/−20, **p = 0,00064** | **ADOPTÉ** |
 | MiMo-V2.6-9B (thinking) | 82 / 79 / 76 / 77 | 78,5 | +2,5 | p = 0,54 | rejeté |
 | Bielik-11B-v3.2 | 71 | — | −5 | p = 0,031 contre | rejeté |
+| Mellum-2.1-12B-A2.5B (thinking, po-2026) | 74 / 77 / 77 / 74 | 75,5 | **−8,0** | +11/−27, **p = 0,0139 contre** | rejeté (05/12) |
 | FrogNano-4B (incumbent) | 81 / 75 / 78 / 74 / 74 / 74 | 76,0 | — | plancher de bruit 7 | référence |
+
+### Banc Mellum 2.1-12B du 05/12 — rejeté sur la règle figée, avec deux faits à retenir
+
+Passes jouées par `po-2026:vllm` sur **son** Mellum (`:5027`, AWQ INT4, contexte 131 072, KV 276 171)
+avec le runner de la lane à son empreinte annoncée (`5F165EA4F5F06DF3`), graines 42-45,
+`--max-tokens 8192 --niah-max-tokens 4096`. **Re-scorées ici, item par item, avec les oracles du
+même instrument : 364 verdicts, 0 désaccord** — les scores du producteur sont exacts.
+Appariement contre l'incumbent en configuration identique (`sense91-on8192-s42/s43` = 84/83) :
+delta poolé **−16**, discordants **+11 / −27**, `p = 0,0139` **contre** le candidat ; gain moyen
+**−8,0** ; contre la distribution d'adoption (84,2) le gain est **−8,7**. Règle v2 : **échec sur les
+deux critères** (chaque passe sous la moyenne incumbent, gain < +5).
+
+- **By-section** : Mellum **meilleur en code** (0,99 vs 0,90) et à parité en qa (1,00 vs 1,00) et fr
+  (0,82 vs 0,80) ; **effondré en outils (0,27 vs 0,93)** et en niah (0,86 vs 1,00).
+- **L'échec outils est un défaut de service, pas de capacité (RAPPORTÉ par po-2026, cohérent avec
+  les sorties)** : après un retour d'outil, le gabarit Qwen3 laisse le bloc `think` ouvert, le
+  parseur `qwen3` met toute la sortie dans `reasoning` et `content` revient **vide** sur 39 des 60
+  items. Leur rejeu avec un gabarit qui ferme le bloc donne **11/12/11/12 sur 15** (contre 2-5/15),
+  soit une projection **83/84/83/82 = 83,0** — **à parité, pas au-dessus**. Le correctif n'est pas
+  appliqué (recreate attendu, siège de po-2026).
+- **Ce que Mellum a réellement en plus** : débit **139,5 tok/s à N=1** (vs 43,9 ici), 273,4 à N=4,
+  266,1 à N=8, contexte 131 072. Ce n'est **pas** le critère figé ; une ré-évaluation qui
+  l'intégrerait serait un protocole neuf, à figer avant toute lecture de score.
+
+**Condition de réouverture** : gabarit corrigé **et** re-passe 91 items ≥ 84,2 avec section outils
+≥ 13/15 — sinon le sujet est clos côté po-2025.
 
 **Y rester** : nouveau profil `mini-sensenova-9b-po2025.yml`, image
 `vllm-openai-v0320-sensenova:v1` (overlay **reproductible** dans
@@ -125,11 +152,11 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
   d'abord, réarmer si absent après un reboot ; le prompt du cron porte la
   check-list complète). Cadence relevée de 4 h à **5 h** par le user le 29/10
   après le reboot de po-2025 (mesure #207), puis portée à **8 h** le 30/10.
-  Cron courant au 03/12 : **`48ce8243`, un seul** (les précédents
-  `5a547920`/`b3ccfc28` sont morts avec leur session) — un doublon se supprime
-  dans la session qui le porte, on ne laisse jamais deux tireurs. **Le cron est
-  session-only : il meurt avec la session** — le re-armement après reboot est
-  une action de la session, pas du système.
+  Cron courant au 05/12 (après la rotation de conversations) : **`4b313f62`, un seul**
+  (`CronList` = 1 à 15:31Z ; les précédents `48ce8243`, `5a547920`, `b3ccfc28`, `321d3a38`
+  sont morts avec leur session) — un doublon se supprime dans la session qui le porte,
+  on ne laisse jamais deux tireurs. **Le cron est session-only : il meurt avec la session**
+  — le re-armement après reboot est une action de la session, pas du système.
 - **Un `/health` 200 ne prouve pas la vivacité du moteur** (30/10, instance
   recréée) : entre **05:03Z et 09:04Z** le GPU est resté à **100 % / 55-56 °C
   / 66 W** alors que **zéro** requête n'atteignait le moteur (dernier POST
