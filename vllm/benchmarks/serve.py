@@ -404,6 +404,7 @@ class EmbedBenchmarkMetrics:
     total_input: int
     total_input_sequences: int
     request_throughput: float
+    request_goodput: float
     input_sequence_throughput: float
     total_token_throughput: float
     mean_e2el_ms: float
@@ -573,6 +574,7 @@ def calculate_metrics_for_embeddings(
     outputs: list[RequestFuncOutput],
     dur_s: float,
     selected_percentiles: list[float],
+    goodput_config_dict: dict[str, float],
 ) -> EmbedBenchmarkMetrics:
     """Calculate the metrics for the embedding requests.
 
@@ -580,6 +582,7 @@ def calculate_metrics_for_embeddings(
         outputs: The outputs of the requests.
         dur_s: The duration of the benchmark.
         selected_percentiles: The percentiles to select.
+        goodput_config_dict: The goodput configuration.
 
     Returns:
         The calculated benchmark metrics.
@@ -588,6 +591,7 @@ def calculate_metrics_for_embeddings(
     total_input = 0
     total_input_sequences = 0
     completed = 0
+    good_completed = 0
     failed = 0
     e2els: list[float] = []
     for i in range(len(outputs)):
@@ -598,6 +602,12 @@ def calculate_metrics_for_embeddings(
             total_input_sequences += outputs[i].num_input_sequences
         else:
             failed += 1
+
+    if "e2el" in goodput_config_dict:
+        e2el_slo_s = goodput_config_dict["e2el"] / MILLISECONDS_TO_SECONDS_CONVERSION
+        for latency in e2els:
+            if e2el_slo_s >= latency:
+                good_completed += 1
 
     if completed == 0:
         warnings.warn(
@@ -611,6 +621,7 @@ def calculate_metrics_for_embeddings(
         total_input=total_input,
         total_input_sequences=total_input_sequences,
         request_throughput=completed / dur_s,
+        request_goodput=good_completed / dur_s,
         input_sequence_throughput=total_input_sequences / dur_s,
         total_token_throughput=total_input / dur_s,
         mean_e2el_ms=np.mean(e2els or 0) * 1000,
@@ -621,6 +632,28 @@ def calculate_metrics_for_embeddings(
         ],
     )
     return metrics
+
+
+def _pooling_result(
+    metrics: EmbedBenchmarkMetrics,
+    outputs: list[RequestFuncOutput],
+    dur_s: float,
+    goodput_config_dict: dict[str, float],
+) -> dict[str, Any]:
+    return {
+        "duration": dur_s,
+        "completed": metrics.completed,
+        "total_input_tokens": metrics.total_input,
+        "total_input_sequences": metrics.total_input_sequences,
+        "request_throughput": metrics.request_throughput,
+        "request_goodput": metrics.request_goodput if goodput_config_dict else None,
+        "input_sequence_throughput": metrics.input_sequence_throughput,
+        "total_token_throughput": metrics.total_token_throughput,
+        "input_lens": [output.prompt_len for output in outputs],
+        "latencies": [output.latency for output in outputs],
+        "queue_times": [output.client_queue_time for output in outputs],
+        "errors": [output.error for output in outputs],
+    }
 
 
 def calculate_metrics(
@@ -1288,6 +1321,7 @@ async def benchmark(
             outputs=outputs,
             dur_s=benchmark_duration,
             selected_percentiles=selected_percentiles,
+            goodput_config_dict=goodput_config_dict,
         )
         actual_output_lens = 0
 
@@ -1313,7 +1347,7 @@ async def benchmark(
                 "Input throughput (inputs/s):", metrics.input_sequence_throughput
             )
         )
-    if goodput_config_dict and isinstance(metrics, BenchmarkMetrics):
+    if goodput_config_dict:
         print(
             "{:<40} {:<10.2f}".format(
                 "Request goodput (req/s):", metrics.request_goodput
@@ -1414,19 +1448,9 @@ async def benchmark(
             "rtfx": metrics.rtfx,
         }
     else:
-        result = {
-            "duration": benchmark_duration,
-            "completed": metrics.completed,
-            "total_input_tokens": metrics.total_input,
-            "total_input_sequences": metrics.total_input_sequences,
-            "request_throughput": metrics.request_throughput,
-            "input_sequence_throughput": metrics.input_sequence_throughput,
-            "total_token_throughput": metrics.total_token_throughput,
-            "input_lens": [output.prompt_len for output in outputs],
-            "latencies": [output.latency for output in outputs],
-            "queue_times": [output.client_queue_time for output in outputs],
-            "errors": [output.error for output in outputs],
-        }
+        result = _pooling_result(
+            metrics, outputs, benchmark_duration, goodput_config_dict
+        )
 
     result.update(_get_server_metrics_results(outputs))
 
@@ -1593,7 +1617,7 @@ async def benchmark(
     return result
 
 
-def check_goodput_args(args):
+def check_goodput_args(args, *, pooling: bool = False):
     # Check and parse goodput arguments
     goodput_config_dict = {}
     VALID_NAMES = ["ttft", "tpot", "e2el"]
@@ -1605,6 +1629,11 @@ def check_goodput_args(args):
                     f"Invalid metric name found, {slo_name}: {slo_val}. "
                     "The service level objective name should be one of "
                     f"{str(VALID_NAMES)}. "
+                )
+            if pooling and slo_name != "e2el":
+                raise ValueError(
+                    f"Invalid metric name found, {slo_name}: {slo_val}. "
+                    "Pooling benchmarks only support e2el."
                 )
             if slo_val < 0:
                 raise ValueError(
@@ -1957,7 +1986,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "pairs, where the key is a metric name, and the value is in "
         'milliseconds. Multiple "KEY:VALUE" pairs can be provided, '
         "separated by spaces. Allowed request level metric names are "
-        '"ttft", "tpot", "e2el". For more context on the definition of '
+        '"ttft", "tpot", "e2el". Pooling benchmarks only support "e2el". '
+        "For more context on the definition of "
         "goodput, refer to DistServe paper: https://arxiv.org/pdf/2401.09670 "
         "and the blog: https://hao-ai-lab.github.io/blogs/distserve",
     )
@@ -2305,10 +2335,11 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
             base_url, model_id, input_requests, ssl_context
         )
 
-    goodput_config_dict = check_goodput_args(args)
-
     backend = args.backend
     task_type = TaskType.POOLING if backend in POOLING_BACKENDS else TaskType.GENERATION
+    goodput_config_dict = check_goodput_args(
+        args, pooling=task_type == TaskType.POOLING
+    )
 
     # Collect the sampling parameters.
     if task_type == TaskType.GENERATION:
