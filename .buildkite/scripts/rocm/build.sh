@@ -20,6 +20,8 @@
 #
 # Stack: rocm (TheRock ROCm 10). Force a stack rebuild: bump ARG REFRESH
 #        in docker/Dockerfile.rocm_base
+# ROCm tip-of-tree (ROCM_TOT=1, an untrusted scheduled build of main): base builds the stack from
+#   TheRock's newest complete nightly (select_rocm_nightly.py; ROCM_TOT_DATE=YYYYMMDD pins one).
 #
 # Trust: ROCM_CI_REPO is set by ci-infra (CI) or release-pipeline.yaml (release).
 #   Trusted main builds: rocm/vllm-ci
@@ -45,6 +47,12 @@ STACK=$1
 MODE=$2
 REPO=${ROCM_CI_REPO:?ROCM_CI_REPO must be set (by ci-infra or release-pipeline.yaml)}
 TRUSTED=${ROCM_CI_TRUSTED_REPO:-rocm/vllm-ci}
+if [[ ${ROCM_TOT:-0} == 1 ]]; then   # a stack no trusted or release image may hold
+  [[ $MODE != release* && $REPO != "$TRUSTED" ]] \
+    || { echo "ROCM_TOT=1 builds only untrusted CI images, not $MODE into $REPO" >&2; exit 2; }
+  [[ ${AITER_NIGHTLY:-0} != 1 && -z ${AITER_SPEC:-} ]] \
+    || { echo "ROCM_TOT=1 cannot be combined with the AITER nightly (AITER_NIGHTLY, AITER_SPEC)" >&2; exit 2; }
+fi
 
 # promote and check run in every nightly, as optional steps: without a request (promote) or a PR
 # to main (check), leave before the builder, the build context and the tag fetch.
@@ -229,6 +237,21 @@ keys_at() {
 }
 keys=$(keys_at HEAD) || { echo "cannot compute the image keys of HEAD" >&2; exit 1; }
 read -r Ks Kr <<<"$keys"
+# ROCm tip-of-tree: the nightly's build args, and keys that are never main's, so the build neither
+# reuses nor waits for main's images (MAIN_TAGS keeps main's keys).
+export ROCM_STACK_ARGS='{}'
+if [[ ${ROCM_TOT:-0} == 1 && ( $MODE == base || $MODE == keys ) ]]; then
+  tot_note=$(mktemp)
+  ROCM_STACK_ARGS=$(python3 -I .buildkite/scripts/rocm/select_rocm_nightly.py \
+    --annotation-file "$tot_note" ${ROCM_TOT_DATE:+--date "$ROCM_TOT_DATE"}) \
+    || { rc=$?; rm -f "$tot_note"; exit $rc; }
+  [[ $ROCM_STACK_ARGS =~ \"ROCM_SDK_VERSION\":\ \"[0-9.]+a([0-9]{8})\" ]] \
+    || { echo "no nightly ROCM_SDK_VERSION in '$ROCM_STACK_ARGS'" >&2; rm -f "$tot_note"; exit 1; }
+  Ks+=-tot${BASH_REMATCH[1]} Kr+=-tot${BASH_REMATCH[1]}
+  [[ $MODE != base ]] \
+    || buildkite-agent annotate --style info --context rocm-tot <"$tot_note" || true
+  rm -f "$tot_note"
+fi
 
 # An untrusted base build whose keys are those of its merge base with main shares main's images.
 # Main's own CI build makes them (main's base builds run one at a time: see the concurrency group
@@ -403,8 +426,10 @@ case $MODE in
 
   keys)
     # Print current content keys and registry status (useful for on-call triage).
+    at=$TRUSTED:
+    [[ ${ROCM_TOT:-0} != 1 ]] || at=$REPO:$PFX
     for t in "stack-$STACK-$Ks" "runtime-$STACK-$Kr" "test-deps-$STACK-$Kr"; do
-      d=$(digest "$TRUSTED:$t") || { (($? == 1)) || exit 75; d=MISSING; }
+      d=$(digest "$at$t") || { (($? == 1)) || exit 75; d=MISSING; }
       echo "$t  $d"
     done
     ;;

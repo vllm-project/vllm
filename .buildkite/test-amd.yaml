@@ -126,6 +126,7 @@ steps:
   - docker/docker-bake.hcl
   - docker/docker-bake-rocm.hcl
   - .buildkite/scripts/rocm/build.sh
+  - .buildkite/scripts/rocm/select_rocm_nightly.py
   - .buildkite/scripts/rocm/publish.sh
   - tools/vllm-rocm/therock_wheels.py
   - tools/vllm-rocm/amdsmi/
