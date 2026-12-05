@@ -16,6 +16,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
 
@@ -28,9 +29,11 @@ class ErgoAttention(nn.Module):
         cache_config: CacheConfig | None,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = config.head_dim
+        self.sequence_parallel = sequence_parallel
         self.eps = config.rms_norm_eps
         is_local = config.is_local_layer(layer_id)
         self.wqkv = QKVParallelLinear(
@@ -46,6 +49,7 @@ class ErgoAttention(nn.Module):
             config.num_attention_heads * config.head_dim,
             config.hidden_size,
             bias=False,
+            reduce_results=not sequence_parallel,
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
@@ -86,6 +90,9 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Under sequence parallelism `x` and the output are token shards."""
+        if self.sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
@@ -103,4 +110,4 @@ class ErgoAttention(nn.Module):
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         output, _ = self.wo(self.attn(q, k, v))
-        return output
+        return sp_reduce_scatter(output) if self.sequence_parallel else output
