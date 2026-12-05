@@ -115,7 +115,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, replace
+from vllm.config.utils import get_field, get_from_deprecated_env_if_set, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -461,6 +461,26 @@ _IR_OP_PRIORITY_DEPRECATION_MESSAGE = (
 )
 
 
+def resolve_log_stats_interval(value: float | None) -> float:
+    """Resolve a `--log-stats-interval` value, including the deprecated env.
+
+    Applies `VLLM_LOG_STATS_INTERVAL` when the flag is unset (`None`), so an
+    explicit `--log-stats-interval 10` wins over the env var. Falls back to
+    the default for non-positive values (including NaN), matching the env
+    var's resolution and the Rust frontend.
+    """
+    if value is None and (
+        get_from_deprecated_env_if_set(
+            "VLLM_LOG_STATS_INTERVAL",
+            removal_version="v0.36.0",
+            field_name="--log-stats-interval",
+        )
+        is not None
+    ):
+        value = envs.VLLM_LOG_STATS_INTERVAL
+    return value if value is not None and value > 0.0 else 10.0
+
+
 @dataclass
 class EngineArgs:
     """Arguments for vLLM engine."""
@@ -613,6 +633,11 @@ class EngineArgs:
     use_fp64_gumbel: bool = ModelConfig.use_fp64_gumbel
     enable_trace_replay: bool = ModelConfig.enable_trace_replay
     disable_log_stats: bool = False
+    log_stats_interval: float | None = None
+    """Seconds between periodic engine statistics logs. Unset by default, in
+    which case the deprecated `VLLM_LOG_STATS_INTERVAL` environment variable
+    applies before the default of 10. Non-positive values fall back to the
+    default."""
     aggregate_engine_logging: bool = False
     revision: str | None = ModelConfig.revision
     code_revision: str | None = ModelConfig.code_revision
@@ -927,6 +952,8 @@ class EngineArgs:
         self.quantization_config = resolve_quantization_config(
             self.quantization, self.quantization_config
         )
+
+        self.log_stats_interval = resolve_log_stats_interval(self.log_stats_interval)
 
         # Setup plugins
         from vllm.plugins import load_general_plugins
@@ -1975,6 +2002,15 @@ class EngineArgs:
             "--disable-log-stats",
             action="store_true",
             help="Disable logging statistics.",
+        )
+        parser.add_argument(
+            "--log-stats-interval",
+            type=float,
+            default=None,
+            help="Seconds between periodic engine statistics logs. "
+            "Non-positive values fall back to the default. The deprecated "
+            "VLLM_LOG_STATS_INTERVAL environment variable applies when the "
+            "flag is not given.",
         )
 
         parser.add_argument(

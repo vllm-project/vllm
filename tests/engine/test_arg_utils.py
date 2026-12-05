@@ -29,6 +29,7 @@ from vllm.engine.arg_utils import (
     literal_to_kwargs,
     optional_type,
     parse_type,
+    resolve_log_stats_interval,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -133,6 +134,79 @@ def test_memory_utilization_cli_aliases(option):
     args = EngineArgs.from_cli_args(parser.parse_args([option, "0.8"]))
 
     assert args.gpu_memory_utilization == 0.8
+
+
+def test_log_stats_interval_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args(["--log-stats-interval", "5"]))
+
+    assert args.log_stats_interval == 5.0
+
+
+def test_log_stats_interval_env_fallback(monkeypatch, caplog_vllm):
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
+
+    args = EngineArgs(model="dummy")
+
+    assert args.log_stats_interval == 30.0
+    assert any("VLLM_LOG_STATS_INTERVAL" in message for message in caplog_vllm.messages)
+
+
+def test_log_stats_interval_flag_wins_over_deprecated_env(monkeypatch):
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args(["--log-stats-interval", "5"]))
+
+    assert args.log_stats_interval == 5.0
+
+
+def test_log_stats_interval_explicit_default_flag_wins_over_env(monkeypatch):
+    """An explicit `--log-stats-interval 10` must not be treated as unset."""
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args(["--log-stats-interval", "10"]))
+
+    assert args.log_stats_interval == 10.0
+
+
+def test_log_stats_interval_unset_defaults_without_env(monkeypatch):
+    monkeypatch.delenv("VLLM_LOG_STATS_INTERVAL", raising=False)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args([]))
+
+    assert args.log_stats_interval == 10.0
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
+def test_log_stats_interval_non_positive_falls_back_to_default(value):
+    args = EngineArgs(model="dummy", log_stats_interval=value)
+
+    assert args.log_stats_interval == 10.0
+
+
+def test_resolve_log_stats_interval_applies_env_to_raw_namespace_value(
+    monkeypatch,
+):
+    """Readers holding only the CLI namespace (HTTP lifespan state) resolve
+    the deprecated env var the same way EngineArgs does."""
+    monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
+
+    assert resolve_log_stats_interval(None) == 30.0
+    assert resolve_log_stats_interval(5.0) == 5.0
+    assert resolve_log_stats_interval(10.0) == 10.0
+
+
+def test_resolve_log_stats_interval_unset_without_env(monkeypatch):
+    monkeypatch.delenv("VLLM_LOG_STATS_INTERVAL", raising=False)
+
+    assert resolve_log_stats_interval(None) == 10.0
+
+
+def test_resolve_log_stats_interval_non_positive_falls_back(monkeypatch):
+    monkeypatch.delenv("VLLM_LOG_STATS_INTERVAL", raising=False)
+
+    assert resolve_log_stats_interval(0.0) == 10.0
+    assert resolve_log_stats_interval(float("nan")) == 10.0
 
 
 def test_device_memory_utilization_property():
