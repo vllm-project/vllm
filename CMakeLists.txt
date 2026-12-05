@@ -661,6 +661,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         SRCS ${MARLIN_BF16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
+      optional_cuda_sources(marlin_grouped_nvfp4
+        ARCHS 12.0+PTX
+        SRCS "csrc/quantization/marlin/grouped_nvfp4_bfloat16.cu"
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        DEFINES VLLM_MARLIN_GROUPED_NVFP4
+      )
       file(GLOB MARLIN_SM75_SRCS "csrc/quantization/marlin/sm75_kernel_*.cu")
       optional_cuda_sources(marlin_sm75
         ARCHS 7.5
