@@ -66,6 +66,29 @@ def _strip_partial_delim(value: str) -> str:
     return value
 
 
+_BARE_VALUE_STOPS = frozenset(":,[]{}")
+
+
+def _skip_string(text: str, i: int) -> int:
+    """Return the index after the string that the `STRING_DELIM` at *i* opens.
+
+    After bare value text, even with intervening whitespace, the delimiter
+    closes a string whose opener was dropped. Skip it on its own.
+    """
+    end = i + _DELIM_LEN
+    prev_end = i
+    while prev_end and text[prev_end - 1].isspace():
+        prev_end -= 1
+    if (
+        prev_end
+        and text[prev_end - 1] not in _BARE_VALUE_STOPS
+        and not text.endswith(STRING_DELIM, 0, prev_end)
+    ):
+        return end
+    close = text.find(STRING_DELIM, end)
+    return len(text) if close == -1 else close + _DELIM_LEN
+
+
 def _parse_gemma4_args(args_str: str, *, partial: bool = False) -> dict:
     return _parse_gemma4_fields(args_str, partial=partial)[0]
 
@@ -151,9 +174,7 @@ def _parse_gemma4_fields(
             while i < n and depth > 0:
                 if args_str.startswith(STRING_DELIM, i):
                     # Skip over string contents to avoid counting { inside strings
-                    i += _DELIM_LEN
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    i = n if next_delim == -1 else next_delim + _DELIM_LEN
+                    i = _skip_string(args_str, i)
                     continue
                 if args_str[i] == "{":
                     depth += 1
@@ -173,9 +194,7 @@ def _parse_gemma4_fields(
             i += 1
             while i < n and depth > 0:
                 if args_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    next_delim = args_str.find(STRING_DELIM, i)
-                    i = n if next_delim == -1 else next_delim + _DELIM_LEN
+                    i = _skip_string(args_str, i)
                     continue
                 if args_str[i] == "[":
                     depth += 1
@@ -202,7 +221,7 @@ def _parse_gemma4_fields(
                     i,
                 )
                 break
-            raw_val = args_str[val_start:i].strip()
+            raw_val = args_str[val_start:i].strip().removesuffix(STRING_DELIM).rstrip()
             if partial and raw_val.endswith("."):
                 # Digits may still arrive (e.g. "108." -> "108.2");
                 # withhold to avoid corrupting the streaming diff.
@@ -238,9 +257,7 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
             i += 1
             while i < n and depth > 0:
                 if arr_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    nd = arr_str.find(STRING_DELIM, i)
-                    i = nd + _DELIM_LEN if nd != -1 else n
+                    i = _skip_string(arr_str, i)
                     continue
                 if arr_str[i] == "{":
                     depth += 1
@@ -258,9 +275,7 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
             i += 1
             while i < n and depth > 0:
                 if arr_str.startswith(STRING_DELIM, i):
-                    i += _DELIM_LEN
-                    nd = arr_str.find(STRING_DELIM, i)
-                    i = nd + _DELIM_LEN if nd != -1 else n
+                    i = _skip_string(arr_str, i)
                     continue
                 if arr_str[i] == "[":
                     depth += 1
@@ -285,7 +300,7 @@ def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
                     i,
                 )
                 break
-            raw_val = arr_str[val_start:i].strip()
+            raw_val = arr_str[val_start:i].strip().removesuffix(STRING_DELIM).rstrip()
             if partial and raw_val.endswith("."):
                 break
             items.append(raw_val)
