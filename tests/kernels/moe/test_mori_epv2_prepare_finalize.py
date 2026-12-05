@@ -145,7 +145,9 @@ def test_padding_tokens_are_routed_to_local_experts(monkeypatch):
 
 
 @pytest.mark.parametrize("world_size,lsa_size", [(8, 8), (8, 4)])
-def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
+def test_manager_requires_one_lsa_team(
+    monkeypatch, default_vllm_config, world_size, lsa_size
+):
     from vllm.distributed.device_communicators import all2all
     from vllm.distributed.device_communicators.base_device_communicator import (
         All2AllManagerBase,
@@ -213,6 +215,7 @@ def test_manager_requires_one_lsa_team(monkeypatch, world_size, lsa_size):
 
 
 def _unique_id_worker(rank, init_method):
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed.device_communicators import all2all
     from vllm.distributed.device_communicators.base_device_communicator import (
         All2AllManagerBase,
@@ -242,7 +245,8 @@ def _unique_id_worker(rank, init_method):
         CCODevCommRequirements=SimpleNamespace,
         GDA_CONNECTION_NONE=0,
     )
-    all2all.MoriEPv2All2AllManager(group)
+    with set_current_vllm_config(VllmConfig()):
+        all2all.MoriEPv2All2AllManager(group)
     # Every rank joins the communicator with the ID its group's first rank made.
     assert communicator.init.call_args.args[2] == f"uid-of-rank-{rank % 2}"
     dist.destroy_process_group()
@@ -469,3 +473,99 @@ def test_mori_epv1_kernel_choice(monkeypatch, backend, internode, max_tokens, ke
         num_experts_per_token=8,
     )
     assert kwargs["kernel_type"] == kernel
+
+
+class _FakeFaultOp:
+    """MoRI op that keeps a per-op fault mask, as the EPv1 and EPv2 ops do."""
+
+    def __init__(self, world_size):
+        self.mask = torch.zeros(world_size, dtype=torch.int32)
+        self.recovered = 0
+
+    def query_mask_buffer(self, out):
+        out.copy_(self.mask)
+
+    def update_mask_buffer(self, rank, masked=True):
+        self.mask[rank] = int(masked)
+
+    def clean_mask_buffer(self):
+        self.mask.zero_()
+
+    def recover(self):
+        self.recovered += 1
+
+
+@pytest.mark.parametrize(
+    "manager_cls", ["MoriAll2AllManager", "MoriEPv2All2AllManager"]
+)
+def test_mori_fault_tolerance_hooks(monkeypatch, manager_cls):
+    from vllm.distributed.device_communicators import all2all
+
+    world_size = 4
+    cls = getattr(all2all, manager_cls)
+    monkeypatch.setattr(
+        cls, "_zero_mask", lambda self: torch.zeros(world_size, dtype=torch.int32)
+    )
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    parallel_config = SimpleNamespace(
+        enable_fault_tolerance=True, cpu_distributed_timeout_seconds=5
+    )
+    monkeypatch.setattr(
+        all2all,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(parallel_config=parallel_config),
+    )
+    manager = object.__new__(cls)
+    manager.world_size = world_size
+    manager.handle_cache = all2all.Cache()
+
+    # An older MoRI has no peer-wait timeout; inter-node kernels do not bound it.
+    manager.internode = False
+    monkeypatch.setattr(all2all, "has_mori_fault_tolerance", lambda: False)
+    with pytest.raises(ValueError, match="peer-wait timeout"):
+        manager._init_fault_tolerance()
+    monkeypatch.setattr(all2all, "has_mori_fault_tolerance", lambda: True)
+    manager.internode = True
+    with pytest.raises(ValueError, match="one node"):
+        manager._init_fault_tolerance()
+    manager.internode = False
+    manager._init_fault_tolerance()
+    assert manager.support_fault_tolerance
+    assert manager._peer_wait_timeout_ms == 5000
+
+    ops = [_FakeFaultOp(world_size), _FakeFaultOp(world_size)]
+    for i, op in enumerate(ops):
+        manager.handle_cache.get_or_create({"layer": i}, lambda layer, op=op: op)
+    assert not manager.query_fault()
+
+    # One op timing out on a rank is a fault, and masks that rank.
+    ops[1].mask[2] = 1
+    assert manager.query_fault()
+    assert manager.query_active_mask().tolist() == [0, 0, 1, 0]
+
+    # Recovery resets every op and clears its mask.
+    manager.clean_buffers()
+    assert [op.recovered for op in ops] == [1, 1]
+    assert manager.query_active_mask().tolist() == [0, 0, 0, 0]
+
+    # A rank masked for scale-down is masked on every op, and is not a fault.
+    manager.update_mask(3)
+    assert all(op.mask.tolist() == [0, 0, 0, 1] for op in ops)
+    assert not manager.query_fault()
+    ops[0].mask[1] = 1
+    assert manager.query_fault()
+
+
+def test_mori_fault_tolerance_off_by_default(monkeypatch):
+    from vllm.distributed.device_communicators import all2all
+
+    monkeypatch.setattr(
+        all2all,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+        ),
+    )
+    manager = object.__new__(all2all.MoriAll2AllManager)
+    manager._init_fault_tolerance()
+    assert not manager.support_fault_tolerance
