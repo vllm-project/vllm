@@ -1559,6 +1559,30 @@ def test_mixed_page_size_groups_use_spec_compatibility():
     assert sorted(len(group.layer_names) for group in groups) == [2, 3, 6]
 
 
+@pytest.mark.parametrize("layout", ["BLHNC", "BLNHC"])
+def test_packed_groups_keep_uneven_sliding_window_layers(layout):
+    config = VllmConfig()
+    config.cache_config.kv_cache_layout = layout
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    small = new_swa_mla_layer(head_size=128)
+    wide = new_swa_mla_layer(head_size=256)
+    specs = {"full": full_layer(replace(small.spec, head_size=384))}
+    specs.update({f"swa_small.{i}": small for i in range(3)})
+    specs.update({f"swa_wide.{i}": wide for i in range(2)})
+
+    groups = get_kv_cache_groups(config, specs)
+    plan = kv_cache_planning.get_kv_cache_config_from_groups(
+        config, groups, num_blocks=16
+    )
+
+    assert sorted(name for group in groups for name in group.layer_names) == sorted(
+        specs
+    )
+    assert sorted(
+        name for tensor in plan.kv_cache_tensors for name in tensor.layers
+    ) == sorted(specs)
+
+
 def _grouping_config():
     cache_config = CacheConfig()
     cache_config.kv_cache_layout = "LBNHC"

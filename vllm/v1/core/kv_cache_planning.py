@@ -844,10 +844,11 @@ def _get_packed_kv_cache_groups(
             cdiv(len(names), n) * page for page, names in page_size_layers.items()
         )
 
-    # Bytes a block must hold however the state buckets end up split: mamba,
-    # circular-buffer and unsplit sliding-window buckets can go down to one
-    # state per group, every other bucket's split is fixed by the repeat pattern.
-    def is_state_bucket(spec: KVCacheGroup) -> bool:
+    # State buckets with a single page size can split down to one layer per
+    # group. Mixed-page buckets use the repeat pattern for grouping.
+    def can_split_state_bucket(spec: KVCacheGroup, num_page_sizes: int) -> bool:
+        if num_page_sizes != 1:
+            return False
         if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
             return True
         return repeats_per_group is None and issubclass(
@@ -859,7 +860,7 @@ def _get_packed_kv_cache_groups(
             widest_group_bytes(
                 page_size_layers,
                 len(spec.kv_cache_specs)
-                if is_state_bucket(spec)
+                if can_split_state_bucket(spec, len(page_size_layers))
                 else num_groups_for(page_size_layers, balanced),
             )
             for spec, page_size_layers, balanced in bucketed
@@ -872,8 +873,8 @@ def _get_packed_kv_cache_groups(
         num_groups = num_groups_for(page_size_layers, balanced)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
-        if anchor_bytes and is_state_bucket(spec):
-            state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
+        if anchor_bytes and can_split_state_bucket(spec, len(page_size_layers)):
+            (state_page,) = page_size_layers
             states_per_block = max(anchor_bytes // state_page, 1)
             num_groups = max(
                 num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
@@ -882,7 +883,7 @@ def _get_packed_kv_cache_groups(
             groups.append(spec)
             continue
 
-        pattern_repeats = list(zip(*page_size_layers.values()))
+        pattern_repeats = list(zip(*page_size_layers.values(), strict=True))
         for i in range(num_groups):
             group_layer_names = [
                 name for repeat in pattern_repeats[i::num_groups] for name in repeat
