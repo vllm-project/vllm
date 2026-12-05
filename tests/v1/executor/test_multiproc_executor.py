@@ -98,7 +98,10 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
     executor.response_mqs = [None, SimpleNamespace(dequeue=dequeue)]
 
     if stalled:
-        with pytest.raises(TimeoutError, match=f"{method} timed out"):
+        with pytest.raises(
+            TimeoutError,
+            match=f"{method} timed out waiting for a reply from worker rank 1",
+        ):
             getattr(executor, method)()
     else:
         assert getattr(executor, method)() is result

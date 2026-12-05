@@ -66,7 +66,7 @@ from vllm.utils.torch_utils import (
     set_torch_threads_for_runtime,
     startup_omp_num_threads,
 )
-from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
+from vllm.utils.watch_dog import ThreadedWatchDog, get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
@@ -537,7 +537,13 @@ class MultiprocExecutor(Executor):
                 try:
                     status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
-                    raise TimeoutError(f"RPC call to {method} timed out.") from e
+                    reply_rank = (
+                        response_mqs.index(mq) if output_rank is None else output_rank
+                    )
+                    raise TimeoutError(
+                        f"RPC call to {method} timed out waiting for a reply "
+                        f"from worker rank {reply_rank}."
+                    ) from e
 
                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
                     if (
@@ -1087,7 +1093,12 @@ class WorkerProc:
             ready_writer.close()
             ready_writer = None
 
-            start_watch_dog(f"worker_{rank}", vllm_config.watchdog_config, logger)
+            watchdog_name = f"worker_{rank}"
+            if vllm_config.watchdog_config.dump_dir and model_parallel_is_initialized():
+                watchdog_name += f"_dp{get_dp_group().rank_in_group}"
+                if vllm_config.parallel_config.enable_expert_parallel:
+                    watchdog_name += f"_ep{get_ep_group().rank_in_group}"
+            start_watch_dog(watchdog_name, vllm_config.watchdog_config, logger)
             worker.worker_busy_loop()
 
         except Exception:
@@ -1192,7 +1203,12 @@ class WorkerProc:
 
         while True:
             output = self.async_output_queue.get()
-            self.enqueue_output(output)
+            watchdog = get_watch_dog()
+            if isinstance(watchdog, ThreadedWatchDog):
+                with watchdog.watch_async_output():
+                    self.enqueue_output(output)
+            else:
+                self.enqueue_output(output)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
@@ -1225,6 +1241,10 @@ class WorkerProc:
                 func = partial(cloudpickle.loads(method), self.worker)
 
             watchdog = get_watch_dog()
+            if isinstance(watchdog, ThreadedWatchDog):
+                watchdog.mark_worker_rpc(
+                    method if isinstance(method, str) else "<callable>"
+                )
             watchdog.feed()
             output = func(*args, **kwargs)
             # Feed again: the RPC itself may run close to the watchdog
