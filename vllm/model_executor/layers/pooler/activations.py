@@ -111,9 +111,9 @@ class PoolerNormalize(PoolerActivation):
         if envs.VLLM_BATCH_INVARIANT:
             # vector_norm's reduction order depends on the row count on GPUs;
             # mean.dim is batch invariant under the flag.
-            sq_mean = pooled_data.square().mean(dim=-1, keepdim=True)
-            norm = (sq_mean * pooled_data.shape[-1]).sqrt()
-            return pooled_data / norm.clamp_min(1e-12)
+            x = pooled_data.float()
+            norm = (x.square().mean(dim=-1, keepdim=True) * x.shape[-1]).sqrt()
+            return (x / norm.clamp_min(1e-12)).to(pooled_data.dtype)
         return F.normalize(pooled_data, p=2, dim=-1)
 
 
