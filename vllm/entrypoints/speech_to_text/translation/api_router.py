@@ -8,18 +8,15 @@ from typing import Annotated
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from vllm.entrypoints.openai.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
     with_cancellation,
 )
 from vllm.entrypoints.speech_to_text.base.utils import read_upload_with_limit
-from vllm.logger import init_logger
 
 from .protocol import TranslationRequest, TranslationResponseVariant
 from .serving import OpenAIServingTranslation
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 

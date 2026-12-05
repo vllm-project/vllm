@@ -2,38 +2,56 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Base worker-side logic for the NIXL connector."""
 
+import contextlib
 import itertools
 import logging
+import math
 import os
 import queue
 import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import cached_property
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import numpy as np
+import regex as re
 import torch
 import zmq
 
+from vllm.config import get_layers_from_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     EngineTransferInfo,
     TransferTopology,
+    byte_view,
+    check_compressed_kernel_split,
+    coalesce_byte_ranges,
+    contiguous_byte_ranges,
+    deserialize_layer_meta_tensors,
+    expand_block_ids,
     get_current_attn_backends,
+    get_current_attn_backends_and_specs,
     kv_postprocess_blksize_and_layout_on_receive,
     kv_postprocess_blksize_on_receive,
-    kv_postprocess_layout_on_receive,
+    pair_shards,
+    serialize_layer_meta_tensors,
+    transfer_block_positions,
+    view_block_size_ratio,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import CopyBlocksOp
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    CopyBlocksOp,
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
+    HB_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -45,39 +63,54 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-    TPMapping,
-    _is_attention_spec,
-    _is_ssm_spec,
-    compute_tp_mapping,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
+    _is_ssm_spec,
+    get_dcp_replicated_group_ids,
     get_representative_spec_type,
+    kv_lease_extension,
     zmq_ctx,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
-    MambaConvSplitInfo,
-    derive_mamba_conv_split,
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
+    check_remote_pp_supported,
+    validate_csa_linear_tp_layout,
+    validate_push_block_sizes,
+    validate_remote_agent_handshake,
+    validate_remote_parallel_config,
 )
-from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
+from vllm.distributed.nixl_utils import (
+    NixlWrapper,
+    check_nixl_version,
+    nixl_agent_config,
+    nixl_thread_sync_t,
+    nixlRemoteDisconnectError,
+)
 from vllm.distributed.parallel_state import (
+    get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.network_utils import make_zmq_path
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.utils import get_kv_cache_layout
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
+from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
+    KVCacheLayout,
+    KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
+    SparseCacheRole,
+    compute_layer_kv_cache_shape_bytes,
 )
-from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
@@ -87,163 +120,456 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# Re-handshake delay bounds for a pull peer whose local metadata keeps getting
+# invalidated, eg due to a persistent RDMA fault.
+_INVALID_PEER_MIN_BACKOFF_S = 1.0
+_INVALID_PEER_MAX_BACKOFF_S = 60.0
+_MAX_HYBRID_BLOCK_SPLIT = 128
+
+
+def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
+    """Sort transfer regions in model-layer order, then by cache name."""
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in re.split(r"(\d+)", layer_name)
+    )
+
+
+# (remote region, local region, local cache group) of a pair of regions holding
+# the same layers. A region shared by several cache groups pairs once per group.
+RegionPair = tuple[int, int, int]
+
+
+# Max slack (s) kept before a remote lease deadline when heartbeating or reading:
+# absorbs clock-offset estimation error and notification/read latency.
+_KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
+
+
+@dataclass(slots=True)
+class _LocalDescs:
+    """A prepared local desc list and the first desc id of each byte range."""
+
+    handle: int
+    starts: dict[tuple[int, int, int, int], int]
+    # Mixed device/host regions: the host part, and per desc whether it is
+    # host memory and its position in its own list.
+    dram_handle: int | None = None
+    desc_is_dram: np.ndarray | None = None
+    desc_pos: np.ndarray | None = None
+
+
+@dataclass(slots=True)
+class _RemoteStage:
+    """The KV regions of one PP stage of a remote engine, paired with this
+    worker's regions, and what moves between them. An engine that runs PP=1
+    is one stage."""
+
+    pp_rank: int
+    # The regions of both sides holding the same layers.
+    pairs: list[RegionPair]
+    # The local layers that transfers with the stage cover.
+    layers: list[str]
+    # Number of blocks of each of the stage's regions.
+    region_num_blocks: list[int]
+    # Remote TP rank -> prepped descriptor list of that rank's paired regions.
+    xfer_side_handles: dict[int, int] = field(default_factory=dict)
+    # What each pair of regions moves with each remote TP rank:
+    #   byte_ranges[k][remote_rank] = [(local_offset, remote_offset, num_bytes)]
+    # for the k-th pair of `pairs`, in bytes from the start of a transfer
+    # block on each side. A rank that moves none of the pair is left out.
+    byte_ranges: list[dict[int, list[tuple[int, int, int]]]] = field(
+        default_factory=list
+    )
+    # Per remote TP rank and cache group, the local and remote first desc id of each
+    # range moved at the group's blocks: e.g. FA group 0 over 2 layers of 1000 blocks
+    # + SSM group 1 over 1 layer's conv and ssm views of 100 state blocks:
+    #   descs: | L0 0..999 | L1 0..999 | conv 0..99 | ssm 0..99 |
+    #   desc_starts[rank] = {0: [0, 1000], 1: [2000, 2100]}
+    # so a request's block_ids [[7, 8], [4]] read descs
+    #   group 0: [0, 1000][:, None] + [7, 8] -> [7, 8, 1007, 1008]
+    #   group 1: [2000, 2100][:, None] + [4] -> [2004, 2104]
+    # in one add per group, with nothing computed per request.
+    desc_starts: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(
+        default_factory=dict
+    )
+    # Local desc list covering this stage's byte ranges (shared via
+    # `_local_desc_lists` when another stage moves the same ranges).
+    local_descs: _LocalDescs | None = None
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
 
-    def _compute_desc_ids(
+    # Transfer mode included in the NIXL compatibility hash so that a push
+    # (WRITE) connector and a pull (READ) connector never handshake together.
+    # Overridden by NixlPushConnectorWorker.
+    _TRANSFER_MODE: str = "pull"
+
+    # Default UCX `num_threads` (kv_connector_extra_config can override it).
+    _DEFAULT_NUM_THREADS: int = 4
+
+    # Push additionally supports MLA HMA and packed PP; attention-only HMA
+    # pull uses the shared layer pairing without these paths.
+    _supports_pp_hma = False
+
+    # Declared for methods defined before __init__ (mypy has-type).
+    transfer_tp_size: int
+    transfer_tp_rank: int
+    _group_spec_types: tuple[type[KVCacheSpec], ...]
+    block_len_per_layer: list[int]
+    _physical_blocks_per_group: list[int]
+    model_config: Any
+    attn_backends: list[Any]
+    block_size: int
+    num_blocks: int
+    pp_size: int
+    _has_mamba: bool
+    vllm_config: "VllmConfig"
+    kv_cache_config: "KVCacheConfig"
+    region_members: list[list[str]]
+    _layer_specs: dict[str, KVCacheSpec]
+    _remote_block_splits: dict[EngineId, int]
+    _physical_blocks_per_logical_kv_block: int
+    _logical_num_blocks: int
+
+    @property
+    def transfer_kv_cache_layout(self) -> str:
+        """The layout of the blocks that transfer: the host buffer's, if any."""
+        if self.use_host_buffer:
+            return self.host_buffer_kv_cache_layout
+        return self.kv_cache_layout
+
+    def _transfer_block(
         self,
-        block_ids: BlockIds,
-        dst_num_blocks: int,
-        block_size_ratio: float | None,
-        physical_blocks_per_logical: int,
-    ) -> np.ndarray:
-        """Compute NIXL descriptor IDs for given block IDs."""
-        num_ssm_regions = 0
-        if self._has_mamba:
-            assert self._conv_decomp is not None
-            # NIXL regions per SSM layer = conv sub-projections + 1 SSM temporal
-            # (Mamba2/GDN: 3+1=4; Mamba1: 1+1=2).
-            ssm_regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
-            num_ssm_regions = len(self.block_len_per_layer) * ssm_regions_per_layer
-
-        num_blocks = dst_num_blocks
-        if block_size_ratio is not None:
-            num_blocks = int(num_blocks * block_size_ratio)
-        num_fa_descs = self.num_regions * num_blocks
-
-        # All-attention fast path: single vectorized broadcast.
-        if num_ssm_regions == 0:
-            # NOTE (NickLucche) With HMA, every kv group has the same number of layers
-            # and layers from different groups share the same kv tensor.
-            # eg block_ids=[[1, 2], [3]]->blocks [1, 2] need to be
-            # read across all regions, same for [3], but group0-group1 blocks will
-            # always differ (different areas). Therefore we can just flatten the
-            # block_ids and compute the descs ids for all groups at once.
-            block_arr = np.concatenate(block_ids)[None, :]
-            region_ids = np.arange(self.num_regions)[:, None]
-            return (region_ids * num_blocks + block_arr).flatten()
-
-        # Compute desc ids per group using the right stride: FA descs have
-        # num_blocks entries per region (kernel granularity, expanded by
-        # block_size_ratio for heterogeneous block sizes), SSM descs have
-        # logical_blocks entries per region (no kernel splitting, and never
-        # ratio-expanded since state blocks are indivisible).
-        logical_blocks = dst_num_blocks // physical_blocks_per_logical
-        all_descs: list[np.ndarray] = []
-        for i, group in enumerate(block_ids):
-            group_arr = np.asarray(group)
-            if _is_attention_spec(self._group_spec_types[i]):
-                fa_region_ids = np.arange(self.num_regions)[:, None]
-                all_descs.append(
-                    (fa_region_ids * num_blocks + group_arr[None, :]).flatten()
-                )
-            elif _is_ssm_spec(self._group_spec_types[i]):
-                # NOTE (NickLucche) SSM and Attention block regions can
-                # be exchanged arbitrarily by manager.  Therefore, descs
-                # are laid out as:
-                #   [descs_fa (all regions) | descs_ssm (all regions)].
-                # num_fa_descs offset must be computed per-engine since
-                # P and D can have different num_blocks (and thus
-                # different FA desc counts).
-                ssm_region_ids = np.arange(num_ssm_regions)[:, None]
-                all_descs.append(
-                    (
-                        ssm_region_ids * logical_blocks
-                        + group_arr[None, :]
-                        + num_fa_descs
-                    ).flatten()
-                )
-            else:
-                raise ValueError(
-                    f"Unknown spec type {self._group_spec_types[i]} at index {i}"
-                )
-
-        return np.concatenate(all_descs)
-
-    def _build_local_splits_from_plan(
-        self,
-        plan: TPMapping,
-        src_blocks_data: np.ndarray,
-        num_fa_descs: int,
+        spec: KVCacheSpec,
+        group: int,
+        block_len: int,
+        layout: Sequence[int],
         block_size_ratio: int = 1,
-    ) -> Iterator[list[tuple[int, int, int]]]:
-        """Build split handle data for P_TP > D_TP scenario.
+    ) -> torch.Tensor:
+        """One `[1, H, N, C]` block of bytes of a layer on the meta device, or
+        `block_len` opaque bytes. A block in the layout of a remote with
+        blocks `block_size_ratio` times smaller is one of its blocks."""
+        if not spec.has_layer_views:
+            shape: tuple[int, ...] = (1, 1, 1, block_len)
+        else:
+            tokens = spec.block_size // (
+                self._physical_blocks_per_group[group] * block_size_ratio
+            )
+            shape = (1, *compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:])
+        block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
+        return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
-        num_fa_descs is the boundary between FA and SSM descriptors.
-        Split counts are derived from source_ranks_per_group lengths.
-        FA uses rank_to_attention_slot for the slot offset;
-        SSM uses the rank's positional index.
-        """
-        fa_idx = next(
-            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
-        )
-        fa_num_splits = len(plan.source_ranks_per_group[fa_idx])
+    def _tp_byte_ranges(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        regions: list[tuple[int, int]],
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        receiving: bool,
+    ) -> list[dict[int, list[tuple[int, int, int]]]]:
+        """What each `(local region, cache group)` moves with each remote
+        rank, from both sides' `slice_for_tp_transfer` views:
 
-        has_ssm_descs = num_fa_descs < len(src_blocks_data)
-        ssm_idx = next(
-            (i for i, t in enumerate(self._group_spec_types) if _is_ssm_spec(t)),
-            None,
-        )
-        ssm_num_splits = (
-            len(plan.source_ranks_per_group[ssm_idx])
-            if has_ssm_descs and ssm_idx is not None
-            else 0
-        )
+            ranges[k][remote_rank] = [(local_offset, remote_offset, num_bytes)]
 
-        # Per-FA-descriptor replicate flag, in _build_fa_local emission order.
-        fa_desc_replicated = self._fa_desc_replicated(num_fa_descs)
-
-        assert block_size_ratio == 1 or fa_num_splits == 1 or all(fa_desc_replicated), (
-            "Head-sharded attention reads with P_TP > D_TP and heterogeneous "
-            "block sizes are not supported"
-        )
-        src_blocks_list = src_blocks_data.tolist()
-
-        for p_idx, p_rank in enumerate(plan.all_source_ranks):
-            fa_slot = plan.rank_to_attention_slot.get(p_rank, 0)
-
-            handle: list[tuple[int, int, int]] = []
-            for j, (addr, local_len, dev) in enumerate(src_blocks_list):
-                if j < num_fa_descs:
-                    if fa_desc_replicated[j]:
-                        # REPLICATE (MLA): whole block written on every rank.
-                        handle.append((addr, local_len, dev))
-                    else:
-                        # SPLIT (full-attn): this rank's head slice.
-                        chunk = local_len // fa_num_splits
-                        handle.append((addr + fa_slot * chunk, chunk, dev))
-                else:
-                    chunk = local_len // ssm_num_splits
-                    handle.append((addr + p_idx * chunk, chunk, dev))
-            yield handle
-
-    def _fa_desc_replicated(self, num_fa_descs: int) -> list[bool]:
-        """Per-FA-descriptor replicate flag, in _build_fa_local emission order
-        (region-major; one desc per block, with K/V packed). Length ``num_fa_descs``.
+        in bytes from the start of a transfer block on each side. A rank that
+        moves none of a region is left out.
         """
         assert self.transfer_topo is not None
-        n_regions = len(self.block_len_per_layer)
-        if n_regions == 0 or self.num_regions == 0:
-            return [False] * num_fa_descs
-        nblk = num_fa_descs // self.num_regions
-        flags: list[bool] = []
-        for i in range(n_regions):
-            replicated = self._is_region_replicated(i)
-            flags.extend([replicated] * nblk)
-        assert len(flags) == num_fa_descs, (
-            f"FA desc flags {len(flags)} != num_fa_descs {num_fa_descs}"
-        )
-        return flags
+        topo = self.transfer_topo
+        tp_size, tp_rank = self.transfer_tp_size, self.transfer_tp_rank
+        remote_views_by_layer = {
+            name: deserialize_layer_meta_tensors(views)
+            for name, views in nixl_agent_meta.layer_meta_tensors.items()
+        }
+        all_ranges = []
+        for local, group in regions:
+            # A region's layers view the same blocks: any one stands for all.
+            name = self.region_members[local][0]
+            spec = self._layer_specs[name]
+            if name not in remote_views_by_layer:
+                raise ValueError(f"The remote advertised no views of {name!r}.")
+            views, contiguous = self._layer_views[name]
+            remote_views = remote_views_by_layer[name]
 
-    def _is_region_replicated(self, region_idx: int) -> bool:
-        """Whether region ``region_idx`` is transferred REPLICATE vs SPLIT.
+            # Block size and layout: the transfer block. The receiver decides
+            # where bytes land; a sender pairs the views of its cache with the
+            # receiver's. Blocks of our layout and block size land where they
+            # belong. Others land as the remote stores them, `ratio` to a
+            # contiguous block of ours, and are reordered after the transfer.
+            ratio = view_block_size_ratio(views, remote_views)
+            block_len = self.block_len_per_layer[local] // ratio
+            layout = nixl_agent_meta.kv_cache_layout
+            if ratio != 1 or layout != self.transfer_kv_cache_layout:
+                if not receiving:
+                    raise NotImplementedError(
+                        f"Sending {name!r} to a remote of another KV cache "
+                        "layout or block size is not supported."
+                    )
+                if not contiguous:
+                    raise NotImplementedError(
+                        f"The blocks of {name!r} are not contiguous, so the "
+                        "remote's cannot land in them: use the same KV cache "
+                        "layout and block size on both sides."
+                    )
+                order = KVCacheLayout[layout].layer_view_order
+                views = spec.slice_for_tp_transfer(
+                    self._transfer_block(spec, group, block_len, order, ratio)
+                )
+            # Both sides lay out every block alike: pair the first of each.
+            views = {component: view[:1] for component, view in views.items()}
+            remote_views = {
+                component: view[:1] for component, view in remote_views.items()
+            }
 
-        REPLICATE (MLA): identical on every rank, whole block read from one
-        rank at offset 0, key-only. SPLIT (full-attn): head-sharded across TP.
-        Defaults to SPLIT when the per-region map is unset (e.g. tests that set
-        block_len_per_layer without register_kv_caches).
+            # TP: pair our shards with those of the remote. DCP shares out a
+            # request's blocks among ranks that hold the same shards, so a
+            # sender's ranks count by DCP group. It leaves recurrent state
+            # alone.
+            dcp_size, remote_dcp = (
+                (topo.dcp_size, remote_dcp_size)
+                if isinstance(spec, AttentionSpec)
+                else (1, 1)
+            )
+            if not receiving and dcp_size != remote_dcp:
+                # A push pairs the two ranks' blocks of a request in order.
+                raise NotImplementedError(
+                    f"Sending {name!r} to a remote of another DCP size is not "
+                    "supported."
+                )
+            group_size, remote_group_size = (
+                (1, remote_dcp) if receiving else (dcp_size, 1)
+            )
+            pairs_by_group = pair_shards(
+                views,
+                tp_size // group_size,
+                tp_rank // group_size,
+                remote_views,
+                remote_tp_size // remote_group_size,
+                receiving=receiving,
+            )
+            # DCP: of a paired group, the ranks that hold blocks of a request
+            # in common with this rank.
+            pairs_by_rank = {
+                rank: pairs_by_group[rank // remote_group_size]
+                for rank in range(remote_tp_size)
+                if rank // remote_group_size in pairs_by_group
+                and topo.shares_blocks(rank, remote_dcp)
+            }
+
+            # Bytes: the runs of each pair that are contiguous on both sides,
+            # in the order of ours. A block the two sides hold with the same
+            # views needs no pairing and moves whole, with the padding that
+            # its views do not cover; as on main, recurrent state sharded
+            # across TP leaves its padding behind.
+            sharded_state = isinstance(spec, MambaSpec) and not spec.tp_replicated
+            ours, theirs = map(serialize_layer_meta_tensors, (views, remote_views))
+            whole = contiguous and not sharded_state and ours == theirs
+            all_ranges.append(
+                {
+                    rank: [(0, 0, block_len)]
+                    if whole
+                    else sorted(contiguous_byte_ranges(pairs))
+                    for rank, pairs in pairs_by_rank.items()
+                }
+            )
+        return all_ranges
+
+    @classmethod
+    def _byte_range_descs(
+        cls,
+        byte_ranges: list[tuple[int, int, int, int]],
+        regions: Sequence[tuple[int, int, int, int]],
+        device_id: int,
+    ) -> tuple[np.ndarray, dict[tuple[int, int, int, int], int], list[int]]:
+        """Nx5 strided descs of each distinct `(region, offset, num_bytes,
+        block_size_ratio)` byte range of a region's blocks, the first desc id
+        of each, and the region of each desc row.
+
+        `regions[i]` is `(base_addr, block_len, block_stride, num_blocks)`; a
+        range moves `num_bytes` from `offset` of each of the
+        `block_size_ratio` units of every block.
         """
-        return region_idx < len(self._region_is_mla) and self._region_is_mla[region_idx]
+        starts: dict[tuple[int, int, int, int], int] = {}
+        parts = [np.empty((0, 5), dtype=np.uint64)]
+        row_regions: list[int] = []
+        num_descs = 0
+        for byte_range in byte_ranges:
+            if byte_range in starts:
+                continue
+            region, offset, num_bytes, ratio = byte_range
+            base_addr, block_len, stride, num_blocks = regions[region]
+            descs = cls._block_strided_descs(
+                base_addr + offset,
+                num_bytes,
+                block_len // ratio,
+                stride,
+                num_blocks,
+                ratio,
+                device_id,
+            )
+            starts[byte_range] = num_descs
+            num_descs += int(descs[:, 4].sum())
+            parts.append(descs)
+            row_regions += [region] * len(descs)
+        return np.concatenate(parts), starts, row_regions
+
+    @staticmethod
+    def _compute_desc_ids(
+        stage: _RemoteStage,
+        remote_rank: int,
+        local_block_ids: BlockIds,
+        remote_block_ids: BlockIds,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Local and remote desc ids moving the block ids, both listed per
+        local cache group.
+
+        Each byte range moved with the remote rank moves its cache group's
+        blocks, one desc per block, from the start fixed at handshake: one
+        broadcast add per group.
+        """
+        starts = stage.desc_starts[remote_rank]
+        local_ids: list[np.ndarray] = []
+        remote_ids: list[np.ndarray] = []
+        for group, local_blocks in enumerate(local_block_ids):
+            if not len(local_blocks) or group not in starts:
+                continue
+            local_starts, remote_starts = starts[group]
+            # NIXL takes int32 ids without a conversion copy.
+            local_blocks = np.asarray(local_blocks, dtype=np.int32)
+            remote_blocks = np.asarray(remote_block_ids[group], dtype=np.int32)
+            local_ids.append((local_starts[:, None] + local_blocks).ravel())
+            remote_ids.append((remote_starts[:, None] + remote_blocks).ravel())
+        if len(local_ids) == 1:
+            return local_ids[0], remote_ids[0]
+        if not local_ids:
+            empty = np.array([], dtype=np.int32)
+            return empty, empty
+        return np.concatenate(local_ids), np.concatenate(remote_ids)
+
+    def _compat_backend_name(self) -> str:
+        """Attention backend name folded into the compatibility hash.
+
+        Backends of indexer caches do not count: a model may build indexers on
+        some layers only, so a PP stage may start on, or hold only, layers
+        without one.
+        """
+        indexer_layers = [
+            name
+            for group in self.kv_cache_config.kv_cache_groups
+            for name, spec in group.kv_cache_specs.items()
+            if isinstance(spec, AttentionSpec)
+            and spec.cache_role is SparseCacheRole.INDEXER
+        ]
+        layer_type = cast(type[Any], AttentionLayerBase)
+        indexer_backends = {
+            layer.get_attn_backend()
+            for layer in get_layers_from_vllm_config(
+                self.vllm_config, layer_type, indexer_layers
+            ).values()
+        }
+        backends = [b for b in self.attn_backends if b not in indexer_backends]
+        if self._supports_pp_hma and self._has_packed_cache:
+            # PP can reorder the same backends across stages of a packed model.
+            return ",".join(sorted({backend.get_name() for backend in backends}))
+        return backends[0].get_name()
+
+    def _set_region_layers(self, region_layers: list[list[str]]) -> None:
+        self.region_members: list[list[str]] = region_layers
+        self._region_by_layer: dict[str, int] = {
+            layer_name: region
+            for region, layer_names in enumerate(region_layers)
+            for layer_name in layer_names
+        }
+
+    def _pair_regions(
+        self, nixl_agent_meta: NixlAgentMetadata, remote_pp_stage: bool = False
+    ) -> tuple[list[RegionPair], dict[int, int]]:
+        """Pair a peer's regions with the local ones through the layers both
+        hold: the `(remote, local, group)` region pairs, and the peer's cache
+        group each local group pairs with.
+
+        The peer must hold every local layer; layers only the peer holds are
+        skipped on a PP stage, which holds a slice of them.
+        """
+        engine_id = nixl_agent_meta.engine_id
+        num_regions = len(nixl_agent_meta.kv_caches_base_addr)
+        if any(
+            values is not None and len(values) != num_regions
+            for values in (
+                nixl_agent_meta.block_lens,
+                nixl_agent_meta.block_strides,
+                nixl_agent_meta.region_num_blocks,
+                nixl_agent_meta.region_group_ids,
+                nixl_agent_meta.region_mem_types,
+            )
+        ):
+            raise RuntimeError(
+                f"Engine {engine_id} advertised KV region metadata of different "
+                "lengths."
+            )
+        if len(nixl_agent_meta.region_members) != num_regions:
+            raise RuntimeError(
+                f"Engine {engine_id} did not advertise the layers of its KV regions."
+            )
+        remote_groups = nixl_agent_meta.region_group_ids
+        remote_layer_groups = nixl_agent_meta.layer_group_ids
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+
+        pairs: dict[RegionPair, None] = {}
+        remote_group_by_group: dict[int, int] = {}
+        layers: set[str] = set()
+        for remote, layer_names in enumerate(nixl_agent_meta.region_members):
+            for layer_name in layer_names:
+                local = self._region_by_layer.get(layer_name)
+                if local is None:
+                    if self.pp_size > 1:
+                        # This PP stage holds a slice of the peer's layers.
+                        continue
+                    raise RuntimeError(
+                        f"Engine {engine_id} holds KV layer {layer_name!r}, which "
+                        "has no counterpart here."
+                    )
+                group = group_by_layer[layer_name]
+                layers.add(layer_name)
+                # Block ids are listed per group: the peer's group of the layer
+                # says which of its lists the layer's blocks are in.
+                remote_group = remote_layer_groups.get(layer_name)
+                if remote_group is None:
+                    remote_group = remote_groups[remote] if remote_groups else group
+                # A cache group's blocks pair with those of a single peer group.
+                paired_group = remote_group_by_group.setdefault(group, remote_group)
+                if paired_group != remote_group:
+                    raise NotImplementedError(
+                        f"Engine {engine_id} splits the layers of a local KV "
+                        "cache group across several of its cache groups."
+                    )
+                pairs[(remote, local, group)] = None
+        missing = self._region_by_layer.keys() - layers
+        if missing and not remote_pp_stage:
+            raise RuntimeError(
+                f"Engine {engine_id} does not hold the KV layers "
+                f"{sorted(missing, key=_region_sort_key)}."
+            )
+        if self._has_mamba and any(
+            group != remote_group
+            for group, remote_group in remote_group_by_group.items()
+        ):
+            raise NotImplementedError(
+                f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
+                "cache groups than this worker; use the same KV cache plan on P "
+                "and D."
+            )
+        return list(pairs), remote_group_by_group
+
+    def _groups_match(self, engine_id: EngineId) -> bool:
+        """Whether every paired layer is in the same cache group on both
+        sides."""
+        return all(
+            group == remote_group
+            for group, remote_group in enumerate(self.remote_group_ids[engine_id])
+        )
 
     def __init__(
         self,
@@ -255,13 +581,13 @@ class NixlBaseConnectorWorker:
         if nixl_wrapper_cls is None:
             logger.error("NIXL is not available")
             raise RuntimeError("NIXL is not available")
+        # Descriptor lists are prepared in NIXL's strided (Nx5) form.
+        check_nixl_version("1.5.0")
         logger.info("Initializing NIXL wrapper")
         logger.info("Initializing NIXL worker %s", engine_id)
 
         # Config.
         self.vllm_config = vllm_config
-        # mypy will complain on re-assignment otherwise.
-        self.block_size: int = cast(int, vllm_config.cache_config.block_size)
 
         if vllm_config.kv_transfer_config is None:
             raise ValueError("kv_transfer_config must be set for NixlConnector")
@@ -274,7 +600,12 @@ class NixlBaseConnectorWorker:
             "kv_lease_duration", 30
         )
         # NOTE (NickLucche): For now we use a hardcoded value for a simpler interface.
-        self._lease_extension = kv_lease_duration * 2 // 3
+        self._lease_extension = kv_lease_extension(kv_lease_duration)
+        # At most the heartbeat interval so heartbeats can keep a short lease
+        # alive (assumes both sides share kv_lease_duration, like the interval).
+        self._lease_safety_margin = min(
+            _KV_BLOCKS_EXPIRY_SAFETY_MARGIN, kv_lease_duration / 6
+        )
 
         self._bidirectional_kv_xfer_enabled: bool = (
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -282,52 +613,48 @@ class NixlBaseConnectorWorker:
             )
         )
 
+        self.kv_cache_config = kv_cache_config
+        transfer_block_sizes = [
+            group.block_size
+            for group in kv_cache_config.transfer_groups
+            if not _is_ssm_spec(get_representative_spec_type(group))
+            and not issubclass(group.manager_cls, CircularBufferManager)
+        ]
+        self.block_size = (
+            math.lcm(*transfer_block_sizes)
+            if transfer_block_sizes
+            else cast(int, vllm_config.cache_config.block_size)
+        )
+        self._layer_specs: dict[str, KVCacheSpec] = {
+            name: spec
+            for group in kv_cache_config.transfer_groups
+            for name, spec in group.kv_cache_specs.items()
+        }
         self._is_hma_required = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(
-                not isinstance(g.kv_cache_spec, FullAttentionSpec)
-                for g in kv_cache_config.kv_cache_groups
+                not issubclass(g.manager_cls, FullAttentionManager)
+                for g in kv_cache_config.transfer_groups
             )
         )
-        self.kv_cache_config = kv_cache_config
-        self._layer_specs = {
-            layer: group.kv_cache_spec
-            for group in kv_cache_config.kv_cache_groups
-            for layer in group.layer_names
-        }
-        self.hma_group_size = len(kv_cache_config.kv_cache_tensors)
+        # A failed load also reports the request's blocks only when the
+        # scheduler can map them back to requests: one KV cache group, counting
+        # groups outside the transfer (e.g. HiSparse). Otherwise the scheduler
+        # raises on invalid_block_ids, so failures go through failed_recving.
+        # TODO: Drop this once _handle_invalid_blocks supports several groups.
+        self._report_invalid_block_ids = (
+            not self._is_hma_required and len(kv_cache_config.kv_cache_groups) == 1
+        )
 
         # ---- Model state (derived from model config) ----
-        mamba_ssm_size = (0, 0)
-        # Conv state sub-projection decomposition (None when no Mamba).
-        # The transfer requires DS (dim, state_len) conv layout so that
-        # conv sub-projections are contiguous in memory.
-        self._conv_decomp: MambaConvSplitInfo | None = None
         self._has_mamba = any(
-            isinstance(g.kv_cache_spec, MambaSpec)
-            for g in kv_cache_config.kv_cache_groups
+            isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
         )
-        if self._has_mamba:
-            assert self._is_hma_required
-            from vllm.model_executor.layers.mamba.mamba_utils import (
-                is_conv_state_dim_first,
-            )
-
-            assert is_conv_state_dim_first(), (
-                "3-read Mamba conv transfer requires DS conv state layout. "
-                "Set VLLM_SSM_CONV_STATE_LAYOUT=DS"
-            )
-            mamba_spec = next(
-                spec
-                for spec in self._layer_specs.values()
-                if isinstance(spec, MambaSpec)
-            )
-            self._conv_decomp = derive_mamba_conv_split(
-                mamba_spec,
-                vllm_config.parallel_config.tensor_parallel_size,
-            )
-            mamba_ssm_size = self._conv_decomp.ssm_sizes
-        self._mamba_ssm_size = mamba_ssm_size
+        assert not self._has_mamba or self._is_hma_required
+        self._is_csa_linear = any(
+            issubclass(group.manager_cls, CircularBufferManager)
+            for group in kv_cache_config.kv_cache_groups
+        )
 
         # Agent.
         non_ucx_backends = [b for b in self.nixl_backends if b != "UCX"]
@@ -338,7 +665,7 @@ class NixlBaseConnectorWorker:
         # initialization with "mlx5dv_devx_alloc_uar" errors.
         # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
-            "num_threads", 4
+            "num_threads", self._DEFAULT_NUM_THREADS
         )
         if nixl_agent_config is None:
             config = None
@@ -350,19 +677,85 @@ class NixlBaseConnectorWorker:
                 else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
             )
 
-        self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
+        # Extra UCX backend init params, e.g. {"ucx_error_handling_mode": "none"}.
+        params = self.kv_transfer_config.get_from_extra_config("ucx_backend_params", {})
+        ucx_backend_params = {k: str(v) for k, v in params.items()}
+        sleep_mode = vllm_config.model_config.enable_sleep_mode and config is not None
+        # With UCX params, create every backend here, in the configured order.
+        explicit_backends = (config is not None and not sleep_mode) and (
+            bool(ucx_backend_params) and "UCX" in self.nixl_backends
+        )
+        # Backends to create on each agent, with their params.
+        self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
+        if sleep_mode or explicit_backends:
+            config = nixl_agent_config(backends=[], capture_telemetry=True)
+        if config is not None and nixl_thread_sync_t is not None:
+            # Handshake threads load remote agents while others post, and NIXL
+            # only locks the agent given a sync mode. RW keeps posting concurrent.
+            config.sync_mode = nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
+        if sleep_mode:
+            # Keep slept pages unpinned, for this agent only; UCX_* env vars win.
+            self._nixl_backend_params.append(
+                (
+                    "UCX",
+                    {
+                        "num_threads": str(num_threads),
+                        "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
+                        **ucx_backend_params,
+                    },
+                )
+            )
+        elif explicit_backends:
+            for backend in self.nixl_backends:
+                nixl_params: dict[str, str] = {}
+                if backend == "UCX":
+                    if not non_ucx_backends:
+                        nixl_params["num_threads"] = str(num_threads)
+                    nixl_params.update(ucx_backend_params)
+                self._nixl_backend_params.append((backend, nixl_params))
+        self._nixl_wrapper_cls = nixl_wrapper_cls
+        self._nixl_agent_config = config
+        # UCX caches routes for the life of the process, so an engine that
+        # prepares at startup creates its agent at checkpoint restore.
+        self._has_agent = not vllm_config.model_config.checkpoint_prepare_on_startup
+        if self._has_agent:
+            self.nixl_wrapper = self._create_nixl_wrapper()
         # Map of engine_id -> {(pp_rank, tp_rank): agent_name, ...}.
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
             dict
         )
+        # Failed reads need a local metadata probe; invalid peers wait for drain.
+        self._failed_remote_engines: set[EngineId] = set()
+        # Failed reads that NIXL reported as a lost connection. Their metadata
+        # can still be loaded, so they are invalidated without the probe.
+        self._disconnected_remote_engines: set[EngineId] = set()
+        self._invalid_remote_engines: set[EngineId] = set()
+        # Invalid engine -> (backoff, earliest release time). Kept across release
+        # so that repeat invalidations back off.
+        self._invalid_engine_backoff: dict[EngineId, tuple[float, float]] = {}
         # Map of engine_id -> clock offset.
         self._engine_clock_offset: dict[EngineId, float] = {}
+        # (remote engine, remote req id) -> lease deadline renewed by our heartbeats.
+        self._remote_leases: dict[tuple[EngineId, str], float] = {}
 
         # Metadata.
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
         self.world_size = get_tensor_model_parallel_world_size()
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+
+        # TP1 PCP+DCP owns distinct KV shards; replicated PCP uses rank zero.
+        self.pcp_dcp_sharded = self.pcp_size > 1 and self.dcp_size > 1
+        self.transfer_tp_size = (
+            self.pcp_size if self.pcp_dcp_sharded else self.world_size
+        )
+        self.transfer_tp_rank = self.pcp_rank if self.pcp_dcp_sharded else self.tp_rank
+
+        # MLA is either fully replicated or fully sharded across transfer ranks.
+        self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
         self.num_blocks = kv_cache_config.num_blocks
         self.enable_permute_local_kv = False
@@ -427,44 +820,80 @@ class NixlBaseConnectorWorker:
         # EngineId, dict[int, list[int]] -> engine_id, tp_rank, base_addr_for_layer
         self.kv_caches_base_addr = defaultdict[EngineId, dict[int, list[int]]](dict)
 
-        # Number of NIXL regions. Currently one region per cache
-        # (so 1 per layer for MLA, otherwise 2 per layer)
+        # Number of NIXL regions: one per layer, or per set of layers viewing
+        # the same blocks.
         self.num_regions = 0
+        self.region_mem_types: list[str] = []
+        self.region_group_ids: list[int] = []
+        self.region_num_blocks: list[int] = []
+        self._mixed_mem_types = False
+        # True on TP ranks that share a HiSparse host pool with their node's
+        # host leader and leave its NIXL registration and DRAM reads to it.
+        self._skip_dram_xfer = False
 
-        # PP>1 (push mode): this worker holds a contiguous layer slice and
-        # transfers into the matching sub-range of a PP=1 remote's regions.
+        # PP>1: this worker holds a contiguous layer slice. Push transfers it
+        # into the PP=1 remote's regions that hold its layers; a PP=1 puller
+        # reads each stage's regions into the local ones holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
-        self._remote_region_offset = 0
-        # PP push slices regions per layer (uniform count); HMA breaks that.
-        if self.pp_size > 1 and self._is_hma_required:
-            raise NotImplementedError(
-                "NixlPushConnector does not support pipeline_parallel_size > 1 "
-                "with hybrid KV cache layouts (HMA) yet."
-            )
-        # Decode-side PP is unsupported (completions counted per consumer rank).
-        if vllm_config.kv_transfer_config.kv_role == "kv_consumer" and self.pp_size > 1:
-            raise NotImplementedError(
-                "NixlPushConnector consumer (decode) does not support "
-                "pipeline_parallel_size > 1."
-            )
-        # Keep heartbeat handshakes to a PP-sharded producer notif-only.
+        if self.pp_size > 1:
+            if (
+                self._is_hma_required
+                and not self._supports_pp_hma
+                and (vllm_config.model_config.use_mla or self._is_csa_linear)
+            ):
+                raise NotImplementedError(
+                    "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
+                    "hybrid KV cache layouts (HMA) only for attention KV without "
+                    "MLA or CSA-linear caches; use NixlPushConnector for those."
+                )
+            if self._has_mamba and self._TRANSFER_MODE != "push":
+                raise NotImplementedError(
+                    "NixlConnector (pull) does not support pipeline_parallel_size "
+                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
+                    "NixlPushConnector for those."
+                )
+            # A stage of SSM layers alone has no kernel blocks, so its block
+            # geometry cannot match a decoder that also holds attention.
+            if self._has_mamba and all(
+                isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
+            ):
+                raise NotImplementedError(
+                    "NixlPushConnector requires every pipeline stage of a "
+                    "Mamba/SSM hybrid to hold an attention layer."
+                )
+            # Decode-side PP is unsupported for push (completions counted per
+            # consumer rank). Pull producers may be PP-sharded.
+            if (
+                self._supports_pp_hma
+                and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+            ):
+                raise NotImplementedError(
+                    "NixlPushConnector consumer (decode) does not support "
+                    "pipeline_parallel_size > 1."
+                )
+        # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
 
-        # nixl_prepped_dlist_handle.
-        self.src_xfer_handles_by_block_size: dict[int, int] = {}
-        # Local descriptor arrays per remote block size (block_size_ratio>1),
-        # kept for building per-tp-ratio splits at the same granularity.
-        self.src_blocks_data_by_block_size: dict[int, np.ndarray] = {}
-        # Populated dynamically during handshake based on remote configuration.
-        # Per-source split handles, keyed by (tp_ratio, remote_block_size).
-        self.src_xfer_handles_by_tp_ratio: dict[tuple[int, int], list[int]] = {}
-        # Map of engine_id -> {tp_rank: nixl_prepped_dlist_handle (int)}.
-        self.dst_xfer_side_handles = defaultdict[EngineId, dict[int, int]](dict)
+        # Local desc lists, keyed by the byte ranges they hold so stages
+        # moving the same ranges share one.
+        self._local_desc_lists: dict[tuple, _LocalDescs] = {}
+        # Push decode side: per engine and PP stage, the ranks pushing here.
+        self._push_senders = defaultdict[EngineId, dict[int, int]](dict)
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
         self.dst_num_blocks: dict[EngineId, int] = {}
+        # engine_id -> pp_rank -> that stage of the engine. A PP=1 remote is
+        # a single stage 0.
+        self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
+        # Engine -> physical blocks per logical block of each of its cache
+        # groups, and how many smaller blocks each of its token blocks moves as.
+        self._remote_physical_blocks_per_group: dict[EngineId, list[int]] = {}
+        self._remote_block_splits: dict[EngineId, int] = {}
         self._registered_descs: list[Any] = []
+        # Memory type -> (address, length, device, "") ranges to register.
+        self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
+        self._kv_unregistered = False
 
         # In progress transfers.
         # [req_id -> list[handle]]
@@ -472,6 +901,12 @@ class NixlBaseConnectorWorker:
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
+        # to send are reported finished immediately (see get_finished).
+        self._replicated_pcp_done_sending: set[ReqId] = set()
+        # Requests whose send lease expired, reaped once per step in
+        # start_load_kv() and reported by the next get_transfer_results().
+        self._expired_send_reqs: set[ReqId] = set()
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -481,6 +916,8 @@ class NixlBaseConnectorWorker:
         # Uses Queue for thread-safe cross-thread coordination with the
         # background handshake thread, matching the _ready_requests pattern.
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
+        self._recv_failures: set[ReqId] = set()
+        self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -502,8 +939,9 @@ class NixlBaseConnectorWorker:
         self._engine_ttl: float = vllm_config.kv_transfer_config.get_from_extra_config(
             "engine_ttl", 3600.0
         )
+        # Map of pull peer (host, port) -> engine_id currently serving it.
+        self._engine_by_address: dict[tuple[str, int], EngineId] = {}
 
-        self.block_size = vllm_config.cache_config.block_size
         self.model_config = vllm_config.model_config
 
         self.use_mla = self.model_config.use_mla
@@ -513,7 +951,9 @@ class NixlBaseConnectorWorker:
         self.attn_backends = get_current_attn_backends(vllm_config)
         self.backend_name = self.attn_backends[0].get_name()
 
-        self.kv_cache_layout = get_kv_cache_layout()
+        self.kv_cache_layout = (
+            vllm_config.cache_config.get_resolved_kv_cache_layout().name
+        )
         self.host_buffer_kv_cache_layout = self.kv_cache_layout
         logger.info(
             "Detected attention backend(s) %s",
@@ -525,40 +965,73 @@ class NixlBaseConnectorWorker:
         self.compat_hash: str | None = None
         self.transfer_topo: TransferTopology | None = None
 
-        # With heterogeneous TP, P must wait for all assigned D TP workers to
-        # finish reading before safely freeing the blocks.
+        # With heterogeneous TP (or DCP), P must wait for all assigned D
+        # workers to finish reading before safely freeing the blocks.
         self.consumer_notification_counts_by_req = defaultdict[ReqId, int](int)
+        self.expected_consumer_notifications_by_req: dict[ReqId, int] = {}
         self.xfer_stats = NixlKVConnectorStats()
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
+        self._physical_blocks_per_group = [1] * len(kv_cache_config.transfer_groups)
+        self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
-        # Unwrap UniformTypeKVCacheSpecs to get the representative spec type
         self._group_spec_types = tuple(
-            get_representative_spec_type(g.kv_cache_spec)
-            for g in self.kv_cache_config.kv_cache_groups
+            get_representative_spec_type(g)
+            for g in self.kv_cache_config.transfer_groups
         )
-
-        # Per-region MLA flag, 1:1 with block_len_per_layer. True -> REPLICATE
-        # (MLA), False -> SPLIT (head-sharded full-attn). Mixed only for models
-        # combining both (e.g. GQA main + MLA Eagle-3 draft).
-        self._region_is_mla = list[bool]()
-
-        # Enable different block lengths for different layers *only* when MLA is used.
-        # This is not used for SSM layers, which use the counterpart `mamba_ssm_size`.
+        # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
+        # them in full on every rank.
+        self._dcp_replicated_groups = get_dcp_replicated_group_ids(
+            self.kv_cache_config.transfer_groups
+        )
+        # Per region, the length of its blocks.
         self.block_len_per_layer = list[int]()
 
-        # Per-engine TP mappings. Generated during handshake.
-        self.tp_mappings: dict[EngineId, TPMapping] = {}
+        # Per-region block stride in bytes. Taken from the registered tensor's
+        # stride(0) so it stays correct under layouts that interleave layers
+        # within a block (BLHNC/BHLNC), where stride > block_len.
+        self.block_stride_per_layer = list[int]()
+
+        # Block-outermost layouts (BLHNC/BHLNC) interleave every layer's page of
+        # a block in one allocation.
+        self._has_packed_cache = KVCacheLayout[self.kv_cache_layout].is_block_outermost
+        if (
+            self._TRANSFER_MODE == "pull"
+            and self.pp_size > 1
+            and self._has_packed_cache
+        ):
+            raise NotImplementedError(
+                "NixlConnector (pull) does not support PP with packed KV cache layout "
+                f"{self.kv_cache_layout}. Use a supported non-packed layout; "
+                "NixlPushConnector has separate packed PP restrictions."
+            )
+        # The layers of each region, which pair regions with a peer's.
+        self.region_members = []
+        self._region_by_layer = {}
+        # Layer -> its `slice_for_tp_transfer` views, in bytes from its first
+        # block, and whether each of its blocks is contiguous.
+        self._layer_views: dict[str, tuple[dict[str, torch.Tensor], bool]] = {}
+        # Per engine and cache group, the remote ranks its blocks move with.
+        self.source_ranks: dict[EngineId, list[tuple[int, ...]]] = {}
+        # Per engine and cache group, the remote cache group its blocks pair
+        # with (`_pair_regions`).
+        self.remote_group_ids: dict[EngineId, list[int]] = {}
 
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
 
     def _sync_block_size_with_kernel(self) -> None:
-        backends = get_current_attn_backends(self.vllm_config)
-        kernel_block_size = select_common_block_size(self.block_size, backends)
-        # Number of blocks not accounting for kernel block mismatches
+        backends, specs, layer_names = get_current_attn_backends_and_specs(
+            self.vllm_config, self.kv_cache_config, self.attn_backends
+        )
+        kernel_block_size = select_common_block_size(
+            self.block_size, backends, specs, layer_names
+        )
+        check_compressed_kernel_split(
+            self.vllm_config, self.kv_cache_config, kernel_block_size
+        )
         self._logical_num_blocks = self.num_blocks
         if self.block_size != kernel_block_size:
             logger.info_once(
@@ -580,10 +1053,16 @@ class NixlBaseConnectorWorker:
         port: int,
         remote_tp_size: int,
         expected_engine_id: str,
+        remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
+        if self._is_csa_linear:
+            assert self.transfer_topo is not None
+            validate_csa_linear_tp_layout(
+                self.world_size, remote_tp_size, self.transfer_topo.total_num_kv_heads
+            )
 
         # the first time we connect to a remote agent.
         # be careful, the handshake happens in a background thread.
@@ -603,7 +1082,9 @@ class NixlBaseConnectorWorker:
         # local rank will read from. Note that With homogeneous TP,
         # this happens to be the same single rank_i.
         assert self.transfer_topo is not None
-        p_remote_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
+        p_remote_ranks = self.transfer_topo.handshake_target_ranks(
+            remote_tp_size, remote_dcp_size
+        )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -694,6 +1175,10 @@ class NixlBaseConnectorWorker:
                         f"Failed to decode NixlAgentMetadata. Error: {e}"
                     ) from e
 
+                validate_remote_parallel_config(self.pcp_size, self.dcp_size, metadata)
+                if self._TRANSFER_MODE == "push":
+                    validate_push_block_sizes(self, metadata)
+
                 # Ensure engine id matches.
                 if metadata.engine_id != expected_engine_id:
                     raise RuntimeError(
@@ -705,11 +1190,16 @@ class NixlBaseConnectorWorker:
                 # Register Remote agent.
                 if notif_agents_only:
                     remote_agent_name = self._add_notif_only_remote_agent(
-                        metadata, remote_tp_size
+                        metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
                     )
                 else:
                     remote_agent_name = self.add_remote_agent(
-                        metadata, remote_rank, remote_tp_size
+                        metadata,
+                        remote_rank,
+                        remote_tp_size,
+                        metadata.dcp_size,
+                        remote_pp_rank=remote_pp_rank,
+                        remote_pp_size=remote_pp_size,
                     )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
@@ -724,29 +1214,47 @@ class NixlBaseConnectorWorker:
         return remote_rank_to_agent_name, best_offset
 
     def _add_notif_only_remote_agent(
-        self, metadata: NixlAgentMetadata, remote_tp_size: int
+        self,
+        metadata: NixlAgentMetadata,
+        remote_pp_rank: int,
+        remote_tp_size: int,
+        remote_dcp_size: int = 1,
     ) -> str:
         """Load a remote agent for notifs only on the push-mode decode side.
 
-        Skips descriptor setup but records engine info for block accounting.
+        Skips descriptor setup but records engine info for block accounting,
+        and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        regions = {
+            (self._region_by_layer[name], group_by_layer[name])
+            for layer_names in metadata.region_members
+            for name in layer_names
+            if name in self._region_by_layer
+        }
+        senders = set[int]().union(
+            *self._tp_byte_ranges(
+                metadata, list(regions), remote_tp_size, 1, receiving=True
+            )
+        )
+        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
         self.transfer_topo.register_remote_engine(
             metadata.engine_id,
             EngineTransferInfo(
                 remote_tp_size=remote_tp_size,
                 remote_block_size=metadata.block_size,
                 remote_block_len=metadata.block_lens[0],
-                remote_physical_blocks_per_logical=(
-                    metadata.physical_blocks_per_logical_kv_block
+                remote_physical_blocks_per_logical=max(
+                    metadata.physical_blocks_per_group, default=1
                 ),
+                remote_dcp_size=remote_dcp_size,
             ),
         )
         return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        """
-        Initialize transfer buffer in CPU mem for accelerators
+        """Initialize transfer buffer in CPU mem for accelerators
         NOT directly supported by NIXL (e.g., tpu)
         """
         xfer_buffers: dict[str, torch.Tensor] = {}
@@ -759,16 +1267,16 @@ class NixlBaseConnectorWorker:
                 if not self.use_mla:
                     assert kv_cache.ndim == 4
 
-                    if self.kv_cache_layout == "NHD":
+                    if self.kv_cache_layout == "LBNHC":
                         if self.kv_transfer_config.enable_permute_local_kv:
                             logger.info_once(
                                 "'enable_permute_local_kv' flag is enabled while "
-                                "device KV Layout is NHD. Init host buffer with"
-                                " HND to better support Decode/Prefill TP_ratio > 1."
+                                "device KV Layout is LBNHC. Init host buffer with"
+                                " LBHNC to better support Decode/Prefill TP_ratio > 1."
                             )
-                            # Since NHD will not support Decode/Prefill TP_ratio > 1,
+                            # Since LBNHC will not support Decode/Prefill TP_ratio > 1,
                             # we can leverage host_buffer for permute.
-                            self.host_buffer_kv_cache_layout = "HND"
+                            self.host_buffer_kv_cache_layout = "LBHNC"
                         else:
                             # Packed KV layout is logical (B, H, N, 2*D). Allocate
                             # (B, N, H, 2*D) and view it as logical (B, H, N, 2*D)
@@ -856,14 +1364,14 @@ class NixlBaseConnectorWorker:
         host: str,
         port: int,
         tp_size: int,
+        dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
     ) -> Future[tuple[dict[tuple[int, int], str], float]] | None:
-        """
-        Ensure a handshake is in-flight (or already done) for *engine_id*.
+        """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
-        Returns the ``Future`` if a handshake is pending (or was just
-        started), or ``None`` if the handshake already completed
+        Returns the `Future` if a handshake is pending (or was just
+        started), or `None` if the handshake already completed
         successfully.  Callers can attach per-request callbacks to the
         returned future.
         Failures to handshake are logged and the request is marked as failed.
@@ -881,6 +1389,7 @@ class NixlBaseConnectorWorker:
                 port,
                 tp_size,
                 engine_id,
+                dcp_size,
                 pp_size,
                 notif_agents_only,
             )
@@ -896,7 +1405,12 @@ class NixlBaseConnectorWorker:
                         remote_agents, clock_offset = f.result()
                         self._remote_agents[eid] = remote_agents
                         self._engine_clock_offset[eid] = clock_offset
+                        # Exported lease deadlines are rebased with this offset.
+                        logger.info(
+                            "NIXL clock offset to engine %s: %.3fs", eid, clock_offset
+                        )
                         self._engine_last_active[eid] = time.perf_counter()
+                        self._track_remote_engine_replacement(eid, host, port)
                     except Exception as e:
                         self._log_failure(
                             failure_type="handshake_setup_failed",
@@ -904,6 +1418,8 @@ class NixlBaseConnectorWorker:
                             error=e,
                             remote_engine_id=eid,
                         )
+                        # Count once per handshake, regardless of waiting requests.
+                        self.xfer_stats.record_failed_handshake()
 
             fut.add_done_callback(done_callback)
             return fut
@@ -918,6 +1434,8 @@ class NixlBaseConnectorWorker:
             meta.remote.host,
             meta.remote.port,
             meta.tp_size,
+            meta.dcp_size,
+            meta.pp_size,
         )
         if fut is None:
             # Already handshaked — only happens if caller does not pre-check.
@@ -936,129 +1454,45 @@ class NixlBaseConnectorWorker:
                     error=e,
                     meta=meta,
                 )
-                self._handle_failed_transfer(req_id, None)
+                self._failed_recv_reqs.put(req_id)
 
         fut.add_done_callback(request_ready)
 
-    def register_cross_layers_kv_caches(self, kv_cache: torch.Tensor) -> None:
-        """Register a cross-layers KV cache tensor with NIXL.
-
-        `use_uniform_kv_cache()` guarantees a single KV cache group whose
-        layers all share the same `AttentionSpec`, so any layer name from
-        `_layer_specs` yields the correct per-layer spec for `page_size_bytes`.
-        """
-        first_layer = next(iter(self._layer_specs))
-        # Forwarding a real layer name rather than a synthetic key
-        self.register_kv_caches({first_layer: kv_cache})
-
-    def _register_packed_kv_cache(
-        self,
-        storage: torch.UntypedStorage,
-    ) -> None:
-        """Register a packed KV cache as a single NIXL region.
-
-        The packed allocation interleaves all layers per block, so each
-        block_stride-byte chunk is one logical block.  We register 1
-        NIXL region and create 1 descriptor per block.
-        """
-        self.transfer_topo = TransferTopology(
-            tp_rank=self.tp_rank,
-            tp_size=self.world_size,
-            block_size=self.block_size,
-            engine_id=self.engine_id,
-            is_mla=self.use_mla,
-            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
-            attn_backends=self.attn_backends,
-            tensor_shape=None,
-            is_mamba=self._has_mamba,
-        )
-        self.compat_hash = compute_nixl_compatibility_hash(
-            self.vllm_config,
-            self.backend_name,
-            self.transfer_topo.cross_layers_blocks,
-        )
-
-        total_size = storage.nbytes()
-        block_stride = total_size // self.num_blocks
-        base_addr = storage.data_ptr()
-        device_id = storage.device.index
-        assert device_id is not None
-
-        logger.info(
-            "Registering packed KV cache: total_size=%s, block_stride=%s, "
-            "num_blocks=%s, num_regions=1",
-            total_size,
-            block_stride,
-            self.num_blocks,
-        )
-
-        self.device_id = device_id
-        caches_data = [(base_addr, total_size, self.device_id, "")]
-
-        self.block_len_per_layer = [block_stride]
-        self.num_regions = 1
-        self.num_descs = self.num_blocks
-        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [base_addr]
-
-        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        self._registered_descs.append(descs)
-
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
-
-        self.src_xfer_handles_by_block_size[self.block_size], (self.src_blocks_data) = (
-            self.register_local_xfer_handler(self.block_size)
-        )
-
-        agent_metadata = NixlAgentMetadata(
-            engine_id=self.engine_id,
-            agent_metadata=self.nixl_wrapper.get_agent_metadata(),
-            device_id=self.device_id,
-            kv_caches_base_addr=(
-                self.kv_caches_base_addr[self.engine_id][self.tp_rank]
-            ),
-            num_blocks=self.num_blocks,
-            block_lens=self.block_len_per_layer,
-            kv_cache_layout=self.kv_cache_layout,
-            block_size=self.block_size,
-            ssm_sizes=self._mamba_ssm_size,
-            attn_backend_name=self.backend_name,
-            physical_blocks_per_logical_kv_block=(
-                self._physical_blocks_per_logical_kv_block
-            ),
-        )
-        assert self.compat_hash is not None
-        encoder = msgspec.msgpack.Encoder()
-        self.xfer_handshake_metadata = NixlHandshakePayload(
-            compatibility_hash=self.compat_hash,
-            agent_metadata_bytes=encoder.encode(agent_metadata),
-        )
-
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data in nixl."""
-
-        # Detect packed allocation: all tensors are strided views into the
-        # same backing storage (different data_ptr but same storage).
-        # This happens with DSv4-style contiguous per-block packing.
-        if len(kv_caches) > 1 and not self._has_mamba:
-            storage = next(iter(kv_caches.values())).untyped_storage()
-            storage_ptrs = {
-                cache.untyped_storage().data_ptr() for cache in kv_caches.values()
-            }
-            data_ptrs = {cache.data_ptr() for cache in kv_caches.values()}
-            if len(storage_ptrs) == 1 and len(data_ptrs) > 1:
-                self._register_packed_kv_cache(storage)
-                self.device_kv_caches = kv_caches
-                return
-
+        # The allocator views each layer's cache in the blocks its kernels
+        # use, which may split a logical block; read how many per cache group.
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        config = self.kv_cache_config
+        group_num_blocks = [
+            (config.hisparse_host_num_blocks if group.host_resident else 0)
+            or config.num_blocks
+            for group in config.transfer_groups
+        ]
+        physical_blocks_per_group = [1] * len(group_num_blocks)
+        for name, cache in kv_caches.items():
+            group_id = group_by_layer.get(name)
+            if group_id is not None and name in self._layer_specs and cache.ndim > 1:
+                physical_blocks_per_group[group_id] = max(
+                    1, cache.shape[0] // group_num_blocks[group_id]
+                )
+        # Per-group ratios come from #65232 (needed for hybrid MLA+SSM where
+        # attention is kernel-split and SSM is not). Scalar block_size /
+        # num_blocks / _physical_blocks_per_logical_kv_block are already set
+        # by #61452's _sync_block_size_with_kernel in __init__ — do not
+        # re-divide here (that double-applies and collapses block_size).
+        self._physical_blocks_per_group = physical_blocks_per_group
         self.transfer_topo = TransferTopology(
-            tp_rank=self.tp_rank,
-            tp_size=self.world_size,
+            tp_rank=self.transfer_tp_rank,
+            tp_size=self.transfer_tp_size,
             block_size=self.block_size,
             engine_id=self.engine_id,
             is_mla=self.use_mla,
-            total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
+            total_num_kv_heads=1
+            if self.use_mla
+            else self.model_config.get_total_num_kv_heads(),
             attn_backends=self.attn_backends,
+            dcp_size=self.dcp_size,
             # SSM States come in tuples (ssm, conv)
             tensor_shape=next(iter(kv_caches.values())).shape
             if not self._has_mamba
@@ -1066,8 +1500,15 @@ class NixlBaseConnectorWorker:
             is_mamba=self._has_mamba,
         )
         self.compat_hash = compute_nixl_compatibility_hash(
-            self.vllm_config, self.backend_name, self.transfer_topo.cross_layers_blocks
+            self.vllm_config,
+            self._compat_backend_name(),
+            transfer_mode=self._TRANSFER_MODE,
         )
+
+        if self._is_csa_linear and self.use_host_buffer:
+            raise NotImplementedError(
+                "NIXL host staging does not preserve CSA-linear shared tensors."
+            )
 
         if self.use_host_buffer:
             self.initialize_host_xfer_buffer(kv_caches=kv_caches)
@@ -1091,20 +1532,38 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        caches_data = []
-        # With hybrid allocator, layers can share a kv cache tensor
-        seen_base_addresses: list[int] = []
+        registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
+        layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
+        region_mem_types: list[str] = []
+        base_addrs: list[int] = []
+        region_layers: list[list[str]] = []
+        regions: list[tuple[int, int, int, int, str]] = []
+        if (
+            self._has_packed_cache
+            and self._supports_pp_hma
+            and self.pp_size > 1
+            and not self._has_mamba
+            and any(
+                not isinstance(spec, MLAAttentionSpec)
+                for spec in self._layer_specs.values()
+            )
+        ):
+            raise NotImplementedError("PP push with packed KV caches requires MLA")
 
-        # K and V are packed into the content dim, so each attention layer is a
-        # single NIXL region whose block transfers as one unit. Mamba layers instead
-        # register separate conv/ssm sub-regions (see `_build_mamba_local`).
-        tensor_size_bytes = None
-
-        for layer_name, cache in xfer_buffers.items():
+        # Each layer is a region: an array of kernel blocks. P and D may
+        # allocate equivalent layers in different cache-group orders; model-layer
+        # order keeps their region lists aligned.
+        layer_names = (
+            xfer_buffers
+            if self._is_csa_linear
+            else sorted(xfer_buffers, key=_region_sort_key)
+        )
+        for layer_name in layer_names:
+            cache = xfer_buffers[layer_name]
             # NOTE (NickLucche) Hybrid SSM mamba/FA physical page_size may differ when
             # kernel requires a specific block size. This leads to SSM and FA layers
             # having different num_blocks.
-            # `_physical_blocks_per_logical_kv_block` ratio is used to adjust for this.
+            # `_physical_blocks_per_group` ratio is used to adjust for this.
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
@@ -1113,75 +1572,42 @@ class NixlBaseConnectorWorker:
                     layer_name,
                 )
                 continue
-            if isinstance(layer_spec, UniformTypeKVCacheSpecs):
-                # DSA Indexer case: UniformTypeKVCacheSpecs merges kv_cache_specs
-                layer_spec = layer_spec.kv_cache_specs[layer_name]
-            # `layer_spec.page_size_bytes` only accounts for logical page_size, that is
-            # the page_size assuming constant `self._logical_num_blocks`.
-            physical_page_size = (
-                layer_spec.page_size_bytes
-                if isinstance(layer_spec, MambaSpec)
-                else layer_spec.page_size_bytes
-                // self._physical_blocks_per_logical_kv_block
-            )
-            if self.transfer_topo._cross_layers_blocks:
-                # When cross-layers blocks are used, multiply by number of layers
-                physical_page_size = physical_page_size * len(
-                    self.kv_cache_config.kv_cache_tensors
-                )
-            num_blocks = (
-                self._logical_num_blocks
-                if isinstance(layer_spec, MambaSpec)
-                else self.num_blocks
-            )
-            # `page_size` accounts for physical blocks, st KVCache is always
-            # [`num_blocks` * `page_size`]
-            curr_tensor_size_bytes = num_blocks * physical_page_size
-
-            base_addr = cache.data_ptr()
-            is_mla_region = isinstance(
-                layer_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
-            )
-            if base_addr in seen_base_addresses:
-                # NOTE (NickLucche) HMA employs memory pooling to share tensors
-                # across groups. This results in skipping all tensors but the ones
-                # pointed to by group0. Also, generally we will have more blocks
-                # per tensor but fewer regions.
-                # A shared tensor may back both SSM and attention layers (e.g.
-                # KDA+MLA in KimiLinear); the region's FA view is MLA whichever
-                # layer registered it first.
-                idx = seen_base_addresses.index(base_addr)
-                self._region_is_mla[idx] |= is_mla_region
-                logger.debug("Skipping %s because it's already seen", layer_name)
-                continue
+            group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
+            group = self.kv_cache_config.transfer_groups[group_id]
+            physical_blocks = self._physical_blocks_per_group[group_id]
+            block_len = layer_spec.page_size_bytes // physical_blocks
+            num_blocks = group_num_blocks[group_id] * physical_blocks
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
-            seen_base_addresses.append(base_addr)
-            # Only record non-Mamba page sizes.
-            if isinstance(layer_spec, MambaSpec):
-                self.block_len_per_layer.append(
-                    physical_page_size // self._physical_blocks_per_logical_kv_block
-                )
+            storage = cache.untyped_storage()
+            if cache.device.type == "cpu":
+                mem_type = "DRAM"
+                region_device_id = 0
             else:
-                self.block_len_per_layer.append(physical_page_size)
-            self._region_is_mla.append(is_mla_region)
-
-            if not is_mla_region:
-                if tensor_size_bytes is None:
-                    tensor_size_bytes = curr_tensor_size_bytes
-                assert tensor_size_bytes == curr_tensor_size_bytes, (
-                    "All non-MLA kv cache tensors must have the same size"
-                )
+                mem_type = self.nixl_memory_type
+                region_device_id = max(cache.get_device(), 0)
+                self.device_id = region_device_id
+            if group.host_resident:
+                registration_base = cache.data_ptr()
+                registration_len = cache.nbytes
+            else:
+                registration_base = storage.data_ptr()
+                registration_len = storage.nbytes()
+            registration_ranges.setdefault(
+                (registration_base, mem_type),
+                (
+                    registration_base,
+                    registration_base + registration_len,
+                    region_device_id,
+                ),
+            )
 
             # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
             # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
-            if (
-                self._physical_blocks_per_logical_kv_block == 1
-                and cache.shape[0] != num_blocks
-            ):
+            if physical_blocks == 1 and cache.shape[0] < num_blocks:
                 raise AssertionError(
-                    "All kv cache tensors must have the same number of "
+                    "KV cache tensor has too few "
                     f"blocks; layer={layer_name}, "
                     f"expected_num_blocks={num_blocks}, "
                     f"cache_shape={tuple(cache.shape)}, "
@@ -1193,40 +1619,71 @@ class NixlBaseConnectorWorker:
                     f"kv_cache_layout={self.kv_cache_layout}"
                 )
 
-            # Need to make sure the device ID is non-negative for NIXL,
-            # Torch uses -1 to indicate CPU tensors.
-            self.device_id = max(cache.get_device(), 0)
-            caches_data.append((base_addr, curr_tensor_size_bytes, self.device_id, ""))
+            if cache.ndim == 1:
+                # Flat byte view: HMA tensors shared between layer types carry
+                # no block dimension, so stride(0) is 1 byte. Blocks abut.
+                block_stride = block_len
+            else:
+                block_stride = cache.stride(0) * cache.element_size()
+                if self.use_host_buffer:
+                    # Host staging allocates compact blocks, dropping page
+                    # padding, so a block holds its stride, not the padded page.
+                    block_len = block_stride
+            if cache.ndim == 4 and layer_spec.has_layer_views:
+                block = byte_view(cache)
+                # A block is one run of bytes unless its heads are apart in
+                # memory (LHBNC or BHLNC with several heads): its last byte
+                # is then past its `numel`-th.
+                last_byte = block[0, -1, -1, -1].storage_offset()
+                contiguous = last_byte + 1 == block[0].numel()
+            else:
+                block = self._transfer_block(layer_spec, group_id, block_len, layout)
+                contiguous = True
+            self._layer_views[layer_name] = (
+                layer_spec.slice_for_tp_transfer(block),
+                contiguous,
+            )
+            # Layers that view the same blocks are one region.
+            region = (cache.data_ptr(), block_len, block_stride, group_id, mem_type)
+            if region in regions:
+                region_layers[regions.index(region)].append(layer_name)
+                continue
+            regions.append(region)
+            region_layers.append([layer_name])
+            base_addrs.append(cache.data_ptr())
+            self.block_len_per_layer.append(block_len)
+            self.block_stride_per_layer.append(block_stride)
+            self.region_group_ids.append(group_id)
+            self.region_num_blocks.append(num_blocks)
+            region_mem_types.append(mem_type)
 
         logger.debug(
             "Different block lengths collected: %s", set(self.block_len_per_layer)
         )
-        assert (
-            len(self.block_len_per_layer)
-            == len(seen_base_addresses)
-            == len(self._region_is_mla)
-        )
-
-        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = seen_base_addresses
-        self.num_regions = len(caches_data)
-
-        if self.pp_size > 1:
-            start_layer, end_layer = self.model_config.get_layers_start_end_indices(
-                self.vllm_config.parallel_config
+        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = base_addrs
+        self.num_regions = len(base_addrs)
+        self.region_mem_types = region_mem_types
+        self._set_region_layers(region_layers)
+        self._mixed_mem_types = len(set(region_mem_types)) > 1
+        self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
+        if self._mixed_mem_types:
+            assert self.use_mla and not self._has_mamba, (
+                "Mixed-device KV registration is only supported for MLA "
+                "models without Mamba layers."
             )
-            num_local_layers = end_layer - start_layer
-            assert num_local_layers > 0 and self.num_regions % num_local_layers == 0
-            regions_per_layer = self.num_regions // num_local_layers
-            self._remote_region_offset = regions_per_layer * start_layer
-
-        # Total local FA descriptors (boundary between FA and mamba descs).
-        self.num_descs = self.num_regions * self.num_blocks
-
-        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
-        logger.debug("Registering descs: %s", caches_data)
-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        logger.debug("Done registering descs")
-        self._registered_descs.append(descs)
+        self._registration_ranges = {
+            mem_type: [
+                (start, end - start, device_id, "")
+                for (_, cache_mem_type), (
+                    start,
+                    end,
+                    device_id,
+                ) in registration_ranges.items()
+                if cache_mem_type == mem_type
+            ]
+            for mem_type in sorted(set(region_mem_types))
+            if not (mem_type == "DRAM" and self._skip_dram_xfer)
+        }
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
@@ -1235,20 +1692,23 @@ class NixlBaseConnectorWorker:
             logger.info(
                 "Hybrid SSM registration: num_blocks=%s, "
                 "logical_num_blocks=%s, ratio=%s, num_regions=%s, "
-                "num_descs=%s, mamba_ssm_size=%s, block_len_per_layer=%s",
+                "block_len_per_layer=%s",
                 self.num_blocks,
                 self._logical_num_blocks,
                 self._physical_blocks_per_logical_kv_block,
                 self.num_regions,
-                self.num_descs,
-                self._mamba_ssm_size,
                 set(self.block_len_per_layer),
             )
 
-        # Register local/src descr for NIXL xfer.
-        self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
-            self.register_local_xfer_handler(self.block_size)
-        )
+        if self._has_agent:
+            self._register_with_nixl()
+
+    def _register_with_nixl(self) -> None:
+        """Register the KV regions with the agent and build the handshake payload."""
+        for mem_type, ranges in self._registration_ranges.items():
+            descs = self.nixl_wrapper.get_reg_descs(ranges, mem_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
 
         # After KV Caches registered, listen for new connections.
         agent_metadata = NixlAgentMetadata(
@@ -1258,15 +1718,26 @@ class NixlBaseConnectorWorker:
             kv_caches_base_addr=self.kv_caches_base_addr[self.engine_id][self.tp_rank],
             num_blocks=self.num_blocks,
             block_lens=self.block_len_per_layer,
-            kv_cache_layout=self.kv_cache_layout
-            if not self.use_host_buffer
-            else self.host_buffer_kv_cache_layout,
+            block_strides=self.block_stride_per_layer,
+            kv_cache_layout=self.transfer_kv_cache_layout,
             block_size=self.block_size,
-            ssm_sizes=self._mamba_ssm_size,
             attn_backend_name=self.backend_name,
-            physical_blocks_per_logical_kv_block=(
-                self._physical_blocks_per_logical_kv_block
-            ),
+            physical_blocks_per_group=self._physical_blocks_per_group,
+            region_num_blocks=self.region_num_blocks,
+            region_group_ids=self.region_group_ids,
+            region_mem_types=self.region_mem_types,
+            dcp_size=self.dcp_size,
+            pcp_size=self.pcp_size,
+            region_members=self.region_members,
+            layer_group_ids={
+                name: self.kv_cache_config.transfer_group_index_by_layer[name]
+                for names in self.region_members
+                for name in names
+            },
+            layer_meta_tensors={
+                name: serialize_layer_meta_tensors(views)
+                for name, (views, _) in self._layer_views.items()
+            },
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1276,226 +1747,295 @@ class NixlBaseConnectorWorker:
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
 
-    def _build_mamba_local(self, base_addresses: list[int]) -> np.ndarray:
-        """Build desc regions (conv sub-projections + ssm) per layer for
-        local mamba blocks with DS conv layout, as an Nx3 uint64 array.
+    def unregister_kv_caches(self) -> None:
+        if self._kv_unregistered or not self._registered_descs:
+            return
+        self._release_local_xfer_handles()
+        # Remote engines hold local handles too; they handshake again on demand.
+        for engine_id in list(self._remote_agents):
+            self._cleanup_remote_engine(engine_id, log_eviction=False)
+        for descs in self._registered_descs:
+            self.nixl_wrapper.deregister_memory(descs)
+        self._kv_unregistered = True
 
-        A Mamba block interleaves conv and SSM state, which crucially differ in
-        size, so the two are indexed as separate sub-regions. Attention blocks
-        instead pack K and V into the content dim and transfer as a single unit.
-        Reference diagram:
-                            KVCacheTensor (Shared)
-                               /       \\
-                              /         \\
-                             /           \\
-        Attention (FlashInfer) View      Mamba View
-                  |                          |
-                  |                          |
-           +-------------------+         +-------------------+
-           | KVCacheTensor     |         | KVCacheTensor      |
-           |                   |         |                    |
-           |<----- page ------>|         |<----- page ------->|
-           |       size        |         |       size         |
-           |  Key 0  |  Val 0  |         |Conv 0  |   SSM 0   |
-           |  Key 1  |  Val 1  |         |Conv 1  |   SSM 1   |
-           |   ...   |   ...   |         |  ...   |    ...    |
-           | Key N-2 | Val N-2 |         |Conv N-2|   SSM N-2 |
-           | Key N-1 | Val N-1 |         |Conv N-1|   SSM N-1 |
-           +-------------------+         +--------------------+
-           |1st_split-2nd_split|         |1st_split-2nd_split |
-
-        Mamba state blocks are indivisible (not token-extent data), so the
-        descriptors always use the local page geometry regardless of any
-        attention block-size ratio; their desc ids are likewise never
-        ratio-expanded (see _compute_desc_ids).
-        """
-        assert base_addresses, "Local KV cache base addresses must not be empty."
-        assert self._conv_decomp is not None
-        conv_offsets = self._conv_decomp.local_conv_offsets
-        conv_size, ssm_size = self._mamba_ssm_size
-        num_blocks = self._logical_num_blocks
-        physical_per_logical = self._physical_blocks_per_logical_kv_block
-        device_id = self.device_id
-        block_arange = np.arange(num_blocks, dtype=np.uint64)
-
-        parts: list[np.ndarray] = []
-        for i, base_addr in enumerate(base_addresses):
-            # Jump one page_size, but ssm page_size may be bigger when kernel
-            # locks block size to a specific value (physical_per_logical scale).
-            page_stride = self.block_len_per_layer[i] * physical_per_logical
-            blk_addrs = base_addr + block_arange * page_stride
-            for off, sz in conv_offsets:
-                parts.append(self._stack_descs(blk_addrs + off, sz, device_id))
-            # SSM temporal state follows the conv state.
-            parts.append(self._stack_descs(blk_addrs + conv_size, ssm_size, device_id))
-        return np.concatenate(parts)
-
-    def _build_mamba_remote(
-        self,
-        nixl_agent_meta: NixlAgentMetadata,
-        tp_ratio: int,
-        transfer_info: EngineTransferInfo,
-    ) -> np.ndarray:
-        """Build remote desc regions (conv sub-projections + ssm) per layer.
-        For hetero-TP, each D rank reads only its sub-projection slice from
-        the P rank. Returns an Nx3 uint64 array."""
-        assert nixl_agent_meta.kv_caches_base_addr, (
-            "Remote KV cache base addresses must not be empty."
+    def restore_kv_caches(self) -> None:
+        if self.xfer_handshake_metadata is None:
+            # First registration of an agent created at checkpoint restore.
+            self._register_with_nixl()
+            return
+        if not self._kv_unregistered:
+            return
+        for descs in self._registered_descs:
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        # Peers load the new registration from the agent metadata.
+        payload = self.xfer_handshake_metadata
+        assert payload is not None
+        agent_metadata = msgspec.msgpack.decode(
+            payload.agent_metadata_bytes, type=NixlAgentMetadata
         )
-        assert self._conv_decomp is not None
-        effective_ratio = max(tp_ratio, 1)
-        # Mamba conv state is always TP-sharded, even when attention KV
-        # is replicated (num_kv_heads < tp_size).
-        local_offset = self.tp_rank % effective_ratio
-        conv_size_remote = nixl_agent_meta.ssm_sizes[0]
-
-        conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
-        if tp_ratio >= 1:
-            ssm_read_size = self._mamba_ssm_size[1]
-        else:
-            ssm_read_size = nixl_agent_meta.ssm_sizes[1]
-
-        remote_physical_per_logical = transfer_info.remote_physical_blocks_per_logical
-        num_blocks = nixl_agent_meta.num_blocks // remote_physical_per_logical
-        device_id = nixl_agent_meta.device_id
-        block_arange = np.arange(num_blocks, dtype=np.uint64)
-
-        parts: list[np.ndarray] = []
-        # NOTE (ZhanqiuHu): use per-layer block_lens[i], not [0], in case
-        # block lengths vary across layers (e.g. MLA).
-        for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
-            page_stride = nixl_agent_meta.block_lens[i] * remote_physical_per_logical
-            blk_addrs = base_addr + block_arange * page_stride
-            for off, sz in conv_offsets:
-                parts.append(self._stack_descs(blk_addrs + off, sz, device_id))
-            # SSM temporal state is also TP-sharded on the heads dimension.
-            ssm_addrs = blk_addrs + conv_size_remote + local_offset * ssm_read_size
-            parts.append(self._stack_descs(ssm_addrs, ssm_read_size, device_id))
-        return np.concatenate(parts)
+        agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
+        # A checkpoint restore gives the engine a new id.
+        agent_metadata.engine_id = self.engine_id
+        payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
+        self._kv_unregistered = False
 
     @staticmethod
-    def _stack_descs(addrs: np.ndarray, length: int, device_id: int) -> np.ndarray:
-        out = np.empty((addrs.shape[0], 3), dtype=np.uint64)
-        out[:, 0] = addrs
-        out[:, 1] = length
-        out[:, 2] = device_id
-        return out
-
-    def _build_fa_local(
-        self,
-        base_addresses: list[int],
+    def _block_strided_descs(
+        base_addr: int,
+        num_bytes: int,
+        unit_len: int,
+        block_stride: int,
+        num_blocks: int,
         block_size_ratio: int,
+        device_id: int,
     ) -> np.ndarray:
-        """Build local FA descriptors for all layers as an Nx3 uint64 array."""
-        assert self.transfer_topo is not None
-        assert base_addresses, "Local KV cache base addresses must not be empty."
-        num_blocks = self.num_blocks * block_size_ratio
-        device_id = self.device_id
-        block_arange = np.arange(num_blocks, dtype=np.uint64)
-        parts: list[np.ndarray] = []
-        for i, base_addr in enumerate(base_addresses):
-            # K/V are packed into the content dim, so the whole block transfers
-            # as one unit: desc length equals the block stride.
-            block_len = self.block_len_per_layer[i] // block_size_ratio
-            addrs = base_addr + block_arange * block_len
-            parts.append(self._stack_descs(addrs, block_len, device_id))
-        return np.concatenate(parts)
+        """Nx5 strided descs of `num_bytes` in each of the `block_size_ratio`
+        units of `unit_len` bytes that `num_blocks` blocks split into.
 
-    def _build_fa_remote(
-        self,
-        plan: TPMapping,
-        nixl_agent_meta: NixlAgentMetadata,
-        block_size_ratio: int,
-    ) -> np.ndarray:
-        """Build remote FA descriptors for all layers as an Nx3 uint64 array."""
-        assert self.transfer_topo is not None
-        assert nixl_agent_meta.kv_caches_base_addr, (
-            "Remote KV cache base addresses must not be empty."
-        )
-        fa_group_idx = next(
-            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
-        )
-        # SPLIT regions read their head slice from this many remote ranks at a
-        # per-rank offset; REPLICATE regions read the whole block once.
-        split_reads = len(plan.source_ranks_per_group[fa_group_idx])
-        num_blocks = nixl_agent_meta.num_blocks
-        device_id = nixl_agent_meta.device_id
-        block_arange = np.arange(num_blocks, dtype=np.uint64)
-        parts: list[np.ndarray] = []
-        for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
-            replicated = self._is_region_replicated(i)
-            # Read our whole local region size from remote..
-            local_block_len = self.block_len_per_layer[i]
-            remote_kv_block_len = local_block_len // block_size_ratio
-            if block_size_ratio > 1:
-                # ..using remote kv_block_len as transfer unit
-                local_block_len = remote_kv_block_len
-
-            # REPLICATE reads the whole block once at offset 0; SPLIT gathers
-            # its head slice from `split_reads` remote ranks at a per-rank offset.
-            num_reads = 1 if replicated else split_reads
-            rank_offset = (
-                0 if replicated else plan.rank_offset_factor * remote_kv_block_len
+        Evenly spaced units collapse into one strided desc. In a padded
+        block the units abut only within the block, so each block gets its
+        own.
+        """
+        if block_size_ratio == 1 or block_stride == block_size_ratio * unit_len:
+            stride = block_stride // block_size_ratio
+            count = num_blocks * block_size_ratio
+            return np.array(
+                [[base_addr, num_bytes, device_id, stride, count]], dtype=np.uint64
             )
-            local_block_len = local_block_len // num_reads
-
-            page_size = nixl_agent_meta.block_lens[i]
-            addrs = base_addr + rank_offset + block_arange * page_size
-            parts.append(self._stack_descs(addrs, local_block_len, device_id))
-        return np.concatenate(parts)
-
-    def register_local_xfer_handler(
-        self,
-        block_size: int,
-    ) -> tuple[int, np.ndarray]:
-        """
-        Function used for register local xfer handler with local block_size or
-        Remote block_size.
-
-        When local block_size is same as remote block_size, we use local block_size
-        to register local_xfer_handler during init.
-
-        When remote block size is less than local block size, we need to use
-        register another local_xfer_handler using remote block len to ensure
-        data copy correctness.
-        """
-        assert self.transfer_topo is not None
-        block_size_ratio = self.block_size // block_size
-        local_base_addresses = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
-
-        blocks_data = self._build_fa_local(local_base_addresses, block_size_ratio)
-        logger.debug(
-            "Created %s blocks for src engine %s and rank %s on device id %s",
-            len(blocks_data),
-            self.engine_id,
-            self.tp_rank,
-            self.device_id,
+        strided_descs = np.empty((num_blocks, 5), dtype=np.uint64)
+        strided_descs[:, 0] = (
+            base_addr + np.arange(num_blocks, dtype=np.uint64) * block_stride
         )
-        if self._has_mamba:
-            assert self.num_descs * block_size_ratio == len(blocks_data)
-            # TODO (ZhanqiuHu): For homogeneous TP (tp_ratio == 1), the 3-descs split
-            # is unnecessary — a single conv desc per block suffices.  Consider
-            # adding a fast path that falls back to the standard 2-region
-            # registration (_build_fa_local mamba=True) when no hetero-TP
-            # remote has been seen.  Currently we always register 4 regions
-            # because local descs are created before knowing the remote TP.
-            logger.debug("Registering local Mamba descriptors (4 regions/layer)")
-            mamba = self._build_mamba_local(local_base_addresses)
-            blocks_data = np.concatenate([blocks_data, mamba])
+        strided_descs[:, 1] = num_bytes
+        strided_descs[:, 2] = device_id
+        strided_descs[:, 3] = unit_len
+        strided_descs[:, 4] = block_size_ratio
+        return strided_descs
 
-        descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
-        # NIXL_INIT_AGENT to be used for preparations of local descs.
-        return self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs), blocks_data
+    def _prep_descs(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        remote_tp_rank: int,
+        remote_agent_name: str,
+        block_size_ratio: int,
+        stage: _RemoteStage,
+    ) -> None:
+        """Prepare the local and remote desc lists moving each region pair's
+        byte ranges, one strided desc per range and block. Byte ranges of a
+        cache group that are contiguous on both sides are merged into a single
+        desc (e.g. adjacent TP shards, or layers laid out back to back in a
+        block)."""
+        pairs = stage.pairs
+        remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
+        local_regions = list(
+            zip(
+                self.kv_caches_base_addr[self.engine_id][self.tp_rank],
+                self.block_len_per_layer,
+                self.block_stride_per_layer,
+                self.region_num_blocks,
+            )
+        )
+        num_remote = len(nixl_agent_meta.kv_caches_base_addr)
+        remote_regions = list(
+            zip(
+                nixl_agent_meta.kv_caches_base_addr,
+                nixl_agent_meta.block_lens,
+                nixl_agent_meta.block_strides,
+                stage.region_num_blocks,
+            )
+        )
+        remote_mem_types = (
+            nixl_agent_meta.region_mem_types or [self.nixl_memory_type] * num_remote
+        )
+        # Every range moved, as its address in the first block of each side and
+        # then the region and offset it is at there. Ranges are listed with
+        # those they can coalesce with: of a remote rank and cache group, in
+        # blocks that repeat alike.
+        moved: dict[tuple, list[tuple]] = defaultdict(list)
+        for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+            ssm = _is_ssm_spec(self._group_spec_types[group])
+            units = (1, 1) if ssm else (block_size_ratio, remote_split)
+            addr, _, *blocks = local_regions[local]
+            remote_addr, _, *remote_blocks = remote_regions[remote]
+            mem_types = self.region_mem_types[local], remote_mem_types[remote]
+            # A block of several units repeats a range in each: those stay
+            # apart.
+            alike: tuple = (local, remote)
+            if units == (1, 1):
+                alike = (*blocks, *remote_blocks, *mem_types)
+            for rank, ranges in ranges_by_rank.items():
+                for offset, remote_offset, num_bytes in ranges:
+                    start = addr + offset, remote_addr + remote_offset
+                    at = (local, offset), (remote, remote_offset)
+                    moved[rank, group, units, alike].append((*start, num_bytes, *at))
+        # Ranges that follow each other on both sides move as one: the shards
+        # a rank holds next to each other, and the pages that the layers of a
+        # cache group hold back to back in a block-outermost block, which
+        # then moves as one desc, not one per layer.
+        # (remote rank, cache group, local and remote byte range) of every
+        # range moved; the local list holds every rank's.
+        xfers = [
+            (rank, group, (*ours, n, ratio), (*theirs, n, split))
+            for (rank, group, (ratio, split), _), ranges in moved.items()
+            for _, _, n, ours, theirs in coalesce_byte_ranges(ranges)
+        ]
+        if not xfers:
+            # e.g. a replica of KV that other ranks push: nothing to prepare.
+            return
+
+        local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
+        if local_ranges not in self._local_desc_lists:
+            descs, starts, row_regions = self._byte_range_descs(
+                list(local_ranges), local_regions, self.device_id
+            )
+            if not self._mixed_mem_types:
+                handle = self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT", descs, mem_type=self.region_mem_types[0]
+                )
+                self._local_desc_lists[local_ranges] = _LocalDescs(handle, starts)
+            else:
+                # Split by memory type; DRAM descriptors are registered under
+                # CPU device 0.
+                row_is_dram = np.array(
+                    [self.region_mem_types[r] == "DRAM" for r in row_regions],
+                    dtype=bool,
+                )
+                descs[row_is_dram, 2] = 0
+                desc_is_dram = np.repeat(row_is_dram, descs[:, 4].astype(np.int64))
+                desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
+                for mask in (desc_is_dram, ~desc_is_dram):
+                    desc_pos[mask] = np.arange(int(mask.sum()), dtype=np.int64)
+                dram_handle = None
+                if not self._skip_dram_xfer:
+                    dram_handle = self.nixl_wrapper.prep_xfer_dlist(
+                        "NIXL_INIT_AGENT", descs[row_is_dram], mem_type="DRAM"
+                    )
+                handle = self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT",
+                    descs[~row_is_dram],
+                    mem_type=self.nixl_memory_type,
+                )
+                self._local_desc_lists[local_ranges] = _LocalDescs(
+                    handle, starts, dram_handle, desc_is_dram, desc_pos
+                )
+        stage.local_descs = local_descs = self._local_desc_lists[local_ranges]
+
+        rank_xfers = [
+            (group, local_range, remote_range)
+            for rank, group, local_range, remote_range in xfers
+            if rank == remote_tp_rank
+        ]
+        descs, remote_starts, _ = self._byte_range_descs(
+            [remote_range for _, _, remote_range in rank_xfers],
+            remote_regions,
+            nixl_agent_meta.device_id,
+        )
+        # Per cache group, the first desc id of each of its ranges on each
+        # side, so a request's desc ids are one add away from its block ids.
+        starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for group, local_range, remote_range in rank_xfers:
+            starts_by_group[group].append(
+                (local_descs.starts[local_range], remote_starts[remote_range])
+            )
+        rank_starts = stage.desc_starts[remote_tp_rank] = {}
+        for group, group_starts in starts_by_group.items():
+            local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
+            rank_starts[group] = (local_ids, remote_ids)
+        paired_mem_types = {remote_mem_types[remote] for remote, _, _ in pairs}
+        if len(paired_mem_types) != 1:
+            raise NotImplementedError(
+                "NIXL pull does not yet support a mixed-memory producer"
+            )
+        if len(descs):
+            handle = self.nixl_wrapper.prep_xfer_dlist(
+                remote_agent_name, descs, mem_type=paired_mem_types.pop()
+            )
+            stage.xfer_side_handles[remote_tp_rank] = handle
+
+    def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
+        """View remote blocks as gcd-sized kernel blocks when the local block
+        size is not a multiple of the remote one.
+
+        Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
+        differ with TP. Backends that accept any kernel block size keep them
+        whole, and non-multiples cannot otherwise be paired.
+        """
+        if self.block_size % meta.block_size == 0:
+            return
+        unit = math.gcd(self.block_size, meta.block_size)
+        split = meta.block_size // unit
+        if max(split, self.block_size // unit) > _MAX_HYBRID_BLOCK_SPLIT:
+            logger.warning(
+                "Not pairing remote %d-token blocks with local %d-token blocks: "
+                "their %d-token common unit would split each block into more "
+                "than %d transfers.",
+                meta.block_size,
+                self.block_size,
+                unit,
+                _MAX_HYBRID_BLOCK_SPLIT,
+            )
+            return
+        # Only token blocks split; recurrent state blocks move whole.
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        if any(
+            block_len % split
+            for block_len, names in zip(meta.block_lens, meta.region_members)
+            if not all(
+                _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
+            )
+        ):
+            logger.warning(
+                "Not pairing remote %d-token blocks with local %d-token blocks: "
+                "the remote KV layout cannot be split into %d-token units.",
+                meta.block_size,
+                self.block_size,
+                unit,
+            )
+            return
+        logger.info_once(
+            "Transferring remote %d-token blocks as %d-token kernel blocks to "
+            "pair them with local %d-token blocks.",
+            meta.block_size,
+            unit,
+            self.block_size,
+        )
+        meta.block_size //= split
+        meta.num_blocks *= split
+        meta.physical_blocks_per_group = [
+            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
+            for group, num in enumerate(meta.physical_blocks_per_group)
+        ]
+        # An MLA block has one head, so a cut in its tokens is contiguous.
+        for name, views in meta.layer_meta_tensors.items():
+            if not isinstance(self._layer_specs.get(name), MambaSpec):
+                meta.layer_meta_tensors[name] = {
+                    component: (
+                        offset // split,
+                        (blocks, heads, tokens // split, channels),
+                        (stride // split, *strides),
+                    )
+                    for component, (
+                        offset,
+                        (blocks, heads, tokens, channels),
+                        (stride, *strides),
+                    ) in views.items()
+                }
+        self._remote_block_splits[meta.engine_id] = split
 
     def add_remote_agent(
         self,
         nixl_agent_meta: NixlAgentMetadata,
         remote_tp_rank: int = 0,
         remote_tp_size: int = 1,
+        remote_dcp_size: int = 1,
+        remote_pp_rank: int = 0,
+        remote_pp_size: int = 1,
     ) -> str:
-        """
-        Add the remote NIXL agent and prepare the descriptors for reading cache
+        """Add the remote NIXL agent and prepare the descriptors for reading cache
         blocks from remote.
+
+        A PP-sharded remote registers each stage separately: every stage holds a
+        slice of the layers and is read into the local regions holding them.
 
         In particular, handle both homogeneous and heterogeneous TP. The former
         requires local rank_i to read from remote rank_i.
@@ -1523,7 +2063,7 @@ class NixlBaseConnectorWorker:
                                                  tp_ratio = 4 // 2 = 2
 
         Considering the KV Caches, if P-Worker_i has cache size [2, num_blocksP, kv_heads, block_size, head_dim]
-        then D-Worker_j has [2, num_blocksD, kv_heads//tp_ratio, block_size, head_dim]. Mind the "HND" layout format.
+        then D-Worker_j has [2, num_blocksD, kv_heads//tp_ratio, block_size, head_dim]. Mind the "LBHNC" layout format.
         Assuming num_blocksD >= num_blocksP, D-Worker0 reads from P-Worker0 by preparing the kv_heads//tp_ratio
         first heads from all the slots of all the blocks. D-Worker1 will do the same, but reading the second split
         along the kv_heads dimension, and so forth until "tp_ratio" D TP workers have pulled from P-Worker0.
@@ -1538,349 +2078,197 @@ class NixlBaseConnectorWorker:
         """  # noqa: E501
         engine_id = nixl_agent_meta.engine_id
         # TODO re-evaluate refreshing for scaling/recovery
-        if (0, remote_tp_rank) in self._remote_agents.get(engine_id, {}):
+        remote_ranks = (remote_pp_rank, remote_tp_rank)
+        if remote_ranks in self._remote_agents.get(engine_id, {}):
             logger.debug(
                 "Remote agent with engine_id %s and rank"
                 "%s already exchanged metadata, skip handshake.",
                 engine_id,
-                remote_tp_rank,
+                remote_ranks,
             )
-            return self._remote_agents[engine_id][(0, remote_tp_rank)]
+            return self._remote_agents[engine_id][remote_ranks]
 
-        # Number of physical regions registered locally (one per layer/tensor).
-        num_local_regions = len(self.block_len_per_layer)
-        if (
-            self.pp_size > 1
-            and len(nixl_agent_meta.kv_caches_base_addr) > num_local_regions
-        ):
-            # This worker holds a PP layer-slice; the PP=1 remote registered
-            # the full model. Slice its regions to our layer window so the
-            # logic below sees congruent local/remote lists.
-            start = self._remote_region_offset
-            end = start + num_local_regions
-            assert len(nixl_agent_meta.kv_caches_base_addr) >= end
-            nixl_agent_meta.kv_caches_base_addr = nixl_agent_meta.kv_caches_base_addr[
-                start:end
-            ]
-            nixl_agent_meta.block_lens = nixl_agent_meta.block_lens[start:end]
-
-        ### Register remote engine in TransferTopology (idempotent).
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
-        physical_blocks_per_logical = (
-            nixl_agent_meta.physical_blocks_per_logical_kv_block
+        if (
+            self._supports_pp_hma
+            and self.pp_size > 1
+            and (self._is_hma_required or self._has_packed_cache)
+        ):
+            if self.block_size != nixl_agent_meta.block_size:
+                raise NotImplementedError(
+                    "Attention-HMA push requires identical P/D block sizes."
+                )
+            if remote_tp_size > transfer_topo.tp_size and not self.use_mla:
+                raise NotImplementedError(
+                    "Attention-HMA push does not support decode TP greater than "
+                    "prefill TP yet"
+                )
+        if remote_pp_size > 1:
+            check_remote_pp_supported(self, nixl_agent_meta)
+        pairs, remote_groups = self._pair_regions(
+            nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
+        # Every stage adds the remote cache group its groups pair with.
+        remote_group_ids = self.remote_group_ids.setdefault(
+            engine_id, list(range(len(self._group_spec_types)))
+        )
+        for group, remote_group in remote_groups.items():
+            remote_group_ids[group] = remote_group
+        if remote_pp_size > 1 and not self._groups_match(engine_id):
+            raise NotImplementedError(
+                "Pulling KV from a pipeline-parallel producer requires the same "
+                "KV cache groups on both sides."
+            )
+        # The push WRITE path is not validated with split remote blocks.
+        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+            self._split_remote_blocks(nixl_agent_meta)
+        stage = self._add_remote_stage(
+            nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
+        )
+
+        ### Register remote engine in TransferTopology (idempotent).
         transfer_info = EngineTransferInfo(
             remote_tp_size=remote_tp_size,
             remote_block_size=nixl_agent_meta.block_size,
             remote_block_len=nixl_agent_meta.block_lens[0],
-            remote_physical_blocks_per_logical=physical_blocks_per_logical,
+            remote_physical_blocks_per_logical=max(
+                nixl_agent_meta.physical_blocks_per_group, default=1
+            ),
+            remote_dcp_size=remote_dcp_size,
         )
+        # This list is indexed by *remote* group: readers zip it positionally
+        # against the remote's block ids, so it must never be rewritten in
+        # local-group order. Every PP stage advertises the ratios of the groups
+        # it holds; a stage that holds none of a group advertises 1, so keep
+        # the largest ratio any stage reports.
+        advertised = nixl_agent_meta.physical_blocks_per_group
+        remote_physical = self._remote_physical_blocks_per_group.get(engine_id)
+        if remote_physical is None:
+            self._remote_physical_blocks_per_group[engine_id] = list(advertised)
+        else:
+            for remote_group, num in enumerate(advertised):
+                if remote_group < len(remote_physical):
+                    remote_physical[remote_group] = max(
+                        remote_physical[remote_group], num
+                    )
+                else:
+                    remote_physical.append(num)
         transfer_topo.register_remote_engine(engine_id, transfer_info)
         logger.info("Transfer plan: %s", transfer_topo.describe(engine_id))
-
-        self.tp_mappings[engine_id] = compute_tp_mapping(
-            transfer_topology=transfer_topo,
-            remote_tp_size=remote_tp_size,
-            group_spec_types=self._group_spec_types,
-        )
 
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
 
-        # Create dst descs and xfer side handles. TP workers have same #blocks
-        # so we only register once per engine_id.
-        # Example:
-        # block_size_ratio > 1:
-        # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
-        # local origin:|          0|          1|          8|         12|
-        # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
-        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-
-        if engine_id not in self.dst_num_blocks:
-            self.dst_num_blocks[engine_id] = nixl_agent_meta.num_blocks
+        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
 
         # Keep track of remote agent kv caches base addresses.
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
             nixl_agent_meta.kv_caches_base_addr
         )
-        self._validate_remote_agent_handshake(nixl_agent_meta, remote_tp_size)
-
-        # This is 1 when P and D `--tensor-parallel-size` match. Otherwise,
-        # this is the ratio between the two sizes.
-        tp_ratio = transfer_topo.tp_ratio(remote_tp_size)
-
-        logger.debug(
-            "Registering remote agent (%s, rank %s) memory regions with tp_ratio %s",
-            engine_id,
-            remote_tp_rank,
-            tp_ratio,
+        validate_remote_agent_handshake(
+            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
         )
 
-        plan = self.tp_mappings[engine_id]
-
-        ### (Optional) Register a local handler at the remote engine's block
-        ### granularity (remote/prefill blocks smaller than local).
-        remote_block_size = nixl_agent_meta.block_size
-        src_blocks_data = self.src_blocks_data
-        if block_size_ratio > 1:
-            if remote_block_size not in self.src_xfer_handles_by_block_size:
-                handle, blocks_data = self.register_local_xfer_handler(
-                    remote_block_size
-                )
-                self.src_xfer_handles_by_block_size[remote_block_size] = handle
-                self.src_blocks_data_by_block_size[remote_block_size] = blocks_data
-            src_blocks_data = self.src_blocks_data_by_block_size[remote_block_size]
-
-        ### (Optional) Register local agent memory regions. MLA is not split.
-        split_key = (tp_ratio, remote_block_size)
-        if (
-            tp_ratio < 0
-            and (not self.use_mla or len(plan.all_source_ranks) > 1)
-            and split_key not in self.src_xfer_handles_by_tp_ratio
-        ):
-            # Remote tp_size > local tp_size: read from multiple remote ranks.
-            # Logically "split" own regions into per-source chunks. Hybrid
-            # MLA+SSM also needs this path: MLA is replicated and read once,
-            # while the SSM state is sharded across every remote TP rank.
-            # We only do this once per remote (tp_size, block_size).
-            self.src_xfer_handles_by_tp_ratio[split_key] = []
-
-            for handle_data in self._build_local_splits_from_plan(
-                plan,
-                src_blocks_data,
-                self.num_descs * block_size_ratio,
-                block_size_ratio,
-            ):
-                descs = self.nixl_wrapper.get_xfer_descs(
-                    handle_data, self.nixl_memory_type
-                )
-                handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
-                self.src_xfer_handles_by_tp_ratio[split_key].append(handle)
-
-        ### Register remote agent memory regions
-        # With homogeneous TP, D pulls the whole kv cache from corresponding rank. With
-        # heterogeneous TP, prepare the descriptors by splitting the P KV cache along
-        # kv_head dim, of D worker's kv_head size (D>P).
-        # Eg. PTP1 DTP2 => P0 KV:[block0-KV_0 | block0-KV_1..].
-
-        # Register all remote blocks, but only the corresponding kv heads.
-        blocks_data = self._build_fa_remote(
-            plan,
-            nixl_agent_meta,
-            block_size_ratio,
-        )
-        logger.debug(
-            "Created %s blocks for dst engine %s with remote rank %s and local rank %s",
-            len(blocks_data),
-            engine_id,
-            remote_tp_rank,
-            self.tp_rank,
-        )
-        if self._has_mamba:
-            logger.debug(
-                "Registering remote Mamba blocks for engine %s rank %s",
-                engine_id,
-                remote_tp_rank,
+        # The byte ranges of each block moved with each remote rank, per the
+        # specs. block_size_ratio > 1 moves each local token block as that
+        # many remote ones; recurrent state blocks move whole:
+        # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
+        # local origin:|          0|          1|          8|         12|
+        # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
+        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
+        if not stage.byte_ranges:
+            stage.byte_ranges = self._tp_byte_ranges(
+                nixl_agent_meta,
+                [(local, group) for _, local, group in pairs],
+                remote_tp_size,
+                remote_dcp_size,
+                receiving=self._TRANSFER_MODE == "pull",
             )
-            mamba = self._build_mamba_remote(nixl_agent_meta, tp_ratio, transfer_info)
-            blocks_data = np.concatenate([blocks_data, mamba])
-
-        # Register with NIXL.
-        descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
-        self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
-            self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+            # Every stage adds the ranks its cache groups move with.
+            source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
+            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
+            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                source_ranks[group].update(ranges_by_rank)
+            self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+        self._prep_descs(
+            nixl_agent_meta,
+            remote_tp_rank,
+            remote_agent_name,
+            block_size_ratio,
+            stage,
         )
-
         return remote_agent_name
 
-    def _validate_remote_agent_handshake(
-        self, nixl_agent_meta: NixlAgentMetadata, remote_tp_size: int
-    ):
-        """
-        Validate the remote agent handshake metadata ensuring the
-        invariants hold true.
-        """
-        remote_engine_id = nixl_agent_meta.engine_id
-
-        assert self.transfer_topo is not None
-        remote_info = self.transfer_topo.get_engine_info(remote_engine_id)
-        assert remote_info.remote_tp_size == remote_tp_size
-
-        tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
-        block_size_ratio = self.transfer_topo.block_size_ratio(
-            nixl_agent_meta.block_size
+    def _add_remote_stage(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        pairs: list[RegionPair],
+        pp_rank: int,
+        pp_size: int,
+    ) -> _RemoteStage:
+        """Register one PP stage of a remote engine (the whole engine when
+        `pp_size` is 1) once for all its TP ranks."""
+        engine_id = nixl_agent_meta.engine_id
+        num_regions = len(nixl_agent_meta.kv_caches_base_addr)
+        stage = _RemoteStage(
+            pp_rank=pp_rank,
+            pairs=pairs,
+            layers=sorted(
+                {
+                    name
+                    for members in nixl_agent_meta.region_members
+                    for name in members
+                    if name in self._region_by_layer
+                }
+            ),
+            region_num_blocks=nixl_agent_meta.region_num_blocks
+            or [nixl_agent_meta.num_blocks] * num_regions,
         )
-        # num_kv_heads > tp_size with P_TP > D_TP not supported for non-mamba.
-        # Mamba models can have replicated FA KV with tp_ratio < 0.
-        # MLA models do not need to handle kv replication.
-        if not self.use_mla and not self._has_mamba:
-            assert not (
-                tp_ratio < 0 and self.transfer_topo.is_kv_replicated(remote_engine_id)
-            )
-
-        remote_physical_per_logical = (
-            nixl_agent_meta.physical_blocks_per_logical_kv_block
-        )
-        if (
-            self._has_mamba
-            and remote_physical_per_logical
-            != self._physical_blocks_per_logical_kv_block
-            and self.vllm_config.cache_config.enable_prefix_caching
-        ):
+        stages = self._remote_stages.setdefault(engine_id, {})
+        # Another TP rank of the stage may have registered it already.
+        if stages.setdefault(pp_rank, stage).pairs != pairs:
             raise RuntimeError(
-                "Prefix caching with heterogeneous physical_blocks_per_logical "
-                "is not supported for Mamba hybrid models. "
-                f"Local: {self._physical_blocks_per_logical_kv_block}, "
-                f"Remote: {remote_physical_per_logical}. "
-                "Disable prefix caching with --no-enable-prefix-caching."
+                f"The TP ranks of PP stage {pp_rank} of engine {engine_id} lay "
+                "out their KV regions differently."
             )
-
-        if block_size_ratio != 1:
-            # Heterogeneous block sizes transfer at remote-block granularity;
-            # the untransferred tail of the last local attention block is
-            # zeroed in the receive post-process, and mamba state pages
-            # transfer 1:1 (never sub-split).
-            assert not self.use_host_buffer, (
-                "Heterogeneous block sizes are not supported with host buffer"
-            )
-        kv_cache_layout = (
-            self.kv_cache_layout
-            if not self.use_host_buffer
-            else self.host_buffer_kv_cache_layout
-        )
-        if not self.use_mla and nixl_agent_meta.kv_cache_layout != kv_cache_layout:
-            if (
-                self.kv_transfer_config.enable_permute_local_kv
-                and nixl_agent_meta.kv_cache_layout == "HND"
-            ):
-                logger.info(
-                    "Remote is HND and local is NHD, enabled additional permute "
-                    "on local device KV."
-                )
-                assert not self._is_hma_required, (
-                    "HMA does not support block size post processing"
-                )
-                self.enable_permute_local_kv = True
-            else:
-                raise RuntimeError(
-                    "Heterogeneous TP expects same kv_cache_layout. "
-                    "Or enable experimental feature to use HND to NHD support by "
-                    "setting 'enable_permute_local_kv'=True in --kv-transfer-config."
-                )
-        # if remote_agent used attn is not same as local,
-        # hint heterogenuous attn post process
-        if (
-            nixl_agent_meta.attn_backend_name != self.backend_name
-            and self.backend_name in ["CPU_ATTN"]
-        ):
-            if self._is_hma_required:
-                raise RuntimeError(
-                    "heterogeneous attn post process is not supported with HMA"
-                )
-            logger.info(
-                "[Experimental] CPU_ATTN backend is used, "
-                "hint heterogeneous attn post process"
-            )
-            self.enable_heterogeneous_attn_post_process = True
-
-        # Heterogeneous TP requires head-splitting, which only works with
-        # HND layout. MLA and replicated-KV cases don't split on heads.
-        # Mamba doesn't support heterogeneous TP.
-        if (
-            abs(tp_ratio) != 1
-            and not self.use_mla
-            and not self.transfer_topo.is_kv_replicated(remote_engine_id)
-            and kv_cache_layout != "HND"
-            and not self.enable_permute_local_kv
-        ):
+        # Checked whenever every stage is known, so a retried handshake
+        # checks again.
+        if len(stages) == pp_size and sorted(
+            name for s in stages.values() for name in s.layers
+        ) != sorted(self._region_by_layer):
             raise RuntimeError(
-                "Heterogeneous TP head-dimension splitting requires contiguous heads. "
-                "Use HND layout on the prefill side."
+                f"The {pp_size} PP stages of engine {engine_id} do not hold "
+                "every local KV layer exactly once."
             )
+        return stages[pp_rank]
 
-        # Per-region block_len validation enforcing the P/D invariant.
-        # REPLICATE regions (MLA, or a whole-model MLA / replicated-KV transfer)
-        # only allow the number of blocks to differ; SPLIT regions scale with
-        # the per-rank KV head ratio rather than the raw tp_ratio, because GQA
-        # replication caps per-rank heads at 1 when tp > total_kv_heads
-        # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
-        if self._has_mamba and self.use_mla:
-            # Hybrid MLA+SSM (e.g. KimiLinear's KDA+MLA): regions are
-            # kernel-granularity views of the mamba-unified page. The MLA
-            # per-token page is TP-independent, so the block lengths must
-            # match up to the kernel block size ratio even under
-            # heterogeneous TP (remote kernel blocks may be smaller).
-            # SSM geometry is validated via ssm_sizes/conv offsets instead.
-            assert self.block_len_per_layer == [
-                block_len * block_size_ratio for block_len in nixl_agent_meta.block_lens
-            ], (
-                "Hybrid MLA kernel-granularity block lengths must match "
-                f"between P and D (block_size_ratio={block_size_ratio}): "
-                f"local={self.block_len_per_layer}, "
-                f"remote={nixl_agent_meta.block_lens}."
-            )
-        elif not self._has_mamba:
-            assert len(self.block_len_per_layer) == len(nixl_agent_meta.block_lens), (
-                "Number of KV layers must match between prefill and decode"
-            )
-            model_replicated = self.use_mla or self.transfer_topo.is_kv_replicated(
-                remote_engine_id
-            )
-            total_kv_heads = self.transfer_topo.total_num_kv_heads
-            local_heads = self.transfer_topo.local_physical_heads
-            remote_heads = max(1, total_kv_heads // remote_tp_size)
-            for i, local_len in enumerate(self.block_len_per_layer):
-                replicated = model_replicated or self._is_region_replicated(i)
-                remote_len = nixl_agent_meta.block_lens[i]
-                if replicated:
-                    assert local_len // block_size_ratio == remote_len, (
-                        "KV cache sizes must match between P and D when "
-                        f"replicated (region {i}: local={local_len}, "
-                        f"remote={remote_len}, bsr={block_size_ratio})."
-                    )
-                elif tp_ratio > 0:
-                    assert (
-                        remote_len
-                        == (local_len * remote_heads // local_heads) // block_size_ratio
-                    ), (
-                        f"SPLIT region {i}: remote P KV block_len {remote_len} "
-                        f"must equal local {local_len} * remote_heads "
-                        f"{remote_heads} // local_heads {local_heads} "
-                        f"// block_size_ratio {block_size_ratio}."
-                    )
-                else:
-                    assert block_size_ratio == 1, (
-                        "Different local/remote block sizes are not supported "
-                        "when P TP > D TP."
-                    )
-                    assert remote_len == local_len * remote_heads // local_heads, (
-                        f"SPLIT region {i}: remote P KV block_len {remote_len} "
-                        f"must equal local {local_len} * remote_heads "
-                        f"{remote_heads} // local_heads {local_heads}."
-                    )
-
-        # TP workers that handhshake with same remote have same #blocks.
-        assert self.dst_num_blocks[remote_engine_id] == nixl_agent_meta.num_blocks
-        # Same number of regions/~layers.
-        assert len(nixl_agent_meta.kv_caches_base_addr) == len(self.block_len_per_layer)
+    def _single_remote_stage(self, engine_id: EngineId) -> _RemoteStage:
+        """The only stage of a remote engine that runs PP=1."""
+        (stage,) = self._remote_stages[engine_id].values()
+        return stage
 
     def sync_recved_kv_to_device(self, req_id: str, meta: ReqMeta):
-        """copy recved kv from host buffer to device."""
+        """Copy recved kv from host buffer to device."""
         assert self.use_host_buffer
         assert self.copy_blocks is not None
 
         local_block_ids = meta.local_physical_block_ids
-        # TODO (NickLucche) D2H<>H2D ops could benefit from coalescing io across groups
-        for group_block_ids in local_block_ids:
-            self.copy_blocks(
-                self.host_xfer_buffers,
-                self.device_kv_caches,
-                group_block_ids,
-                group_block_ids,
-                "h2d",
-            )
+        # The h2d block copies below are intentionally synchronous.
+        with gpu_sync_allowed():
+            # NIXL fills each layer's host buffer only at its own group's
+            # blocks, and layers of different groups share device tensors.
+            for group, block_ids in zip(
+                self.kv_cache_config.transfer_groups, local_block_ids
+            ):
+                self.copy_blocks(
+                    {n: self.host_xfer_buffers[n] for n in group.layer_names},
+                    {n: self.device_kv_caches[n] for n in group.layer_names},
+                    block_ids,
+                    block_ids,
+                    "h2d",
+                )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "synced recved kv of request[%s] to device kv buffer,"
@@ -1890,69 +2278,58 @@ class NixlBaseConnectorWorker:
             )
 
     def save_kv_to_host(self, metadata: NixlConnectorMetadata):
-        """copy kv from device to host buffer."""
+        """Copy kv from device to host buffer."""
         assert self.use_host_buffer
         assert self.copy_blocks is not None
 
-        for req_id, meta in metadata.reqs_to_save.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_logical_kv_block
-            )
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "save_load_kv for request[%s] to host xfer buffer."
-                    "local_block_ids: %s. ",
-                    req_id,
-                    ",".join(map(str, meta.local_physical_block_ids)),
+        # The d2h block copies below are intentionally synchronous.
+        with gpu_sync_allowed():
+            for req_id, meta in metadata.reqs_to_save.items():
+                meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
+                    meta.local_block_ids, self._physical_blocks_per_group
                 )
-            # blocking
-            for group_block_ids in meta.local_physical_block_ids:
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "save_load_kv for request[%s] to host xfer buffer."
+                        "local_block_ids: %s. ",
+                        req_id,
+                        ",".join(map(str, meta.local_physical_block_ids)),
+                    )
+                # blocking
+                block_ids = [
+                    block_id
+                    for group in meta.local_physical_block_ids
+                    for block_id in group
+                ]
                 self.copy_blocks(
                     self.device_kv_caches,
                     self.host_xfer_buffers,
-                    group_block_ids,
-                    group_block_ids,
+                    block_ids,
+                    block_ids,
                     "d2h",
                 )
-
-    @cached_property
-    def _attention_kv_caches(self) -> list[torch.Tensor]:
-        """Device KV caches of attention layers (mamba states excluded),
-        as consumed by the receive post-process."""
-        assert self.device_kv_caches, (
-            "_attention_kv_caches accessed before register_kv_caches"
-        )
-        mamba_layers = {
-            name
-            for g, group in enumerate(self.kv_cache_config.kv_cache_groups)
-            if _is_ssm_spec(self._group_spec_types[g])
-            for name in group.layer_names
-        }
-        kv_caches = self.device_kv_caches
-        return [cache for name, cache in kv_caches.items() if name not in mamba_layers]
 
     def post_process_device_kv_on_receive(
         self,
         block_size_ratio: int,
-        block_ids_list: list[tuple[list[int], int]],
+        block_ids_list: list[tuple[int, list[int], range]],
         convert: bool = True,
     ):
-        """
-        Post process device kv cache after receiving from remote.
+        """Post process device kv cache after receiving from remote.
 
-        3 types of conversion supported (``convert``):
+        3 types of conversion supported (`convert`):
             * kv_cache_postprocess_layout => convert from HND to NHD
             * kv_cache_postprocess_blksize => convert from small block size
               to large block size
             * kv_cache_postprocess_blksize_and_layout => convert from small
               block size to large block size and convert from HND to NHD
 
-        The transfer only covers ``covered_sub_blocks`` remote-sized
+        The transfer only covers `covered_sub_blocks` remote-sized
         sub-blocks of each request's local attention blocks; the rest was
-        clipped, either by remote-block pairing (block-size ratio) or by the
-        hetero-ppl front trim in ``_apply_prefix_caching``. Those blocks were
+        clipped when pairing local and remote blocks from the last token
+        (`_pair_blocks`). Those blocks were
         excluded from the scheduler's alloc-time KV zeroing (which would race
-        the RDMA write), so everything past the covered range is zeroed here.
+        the RDMA write), so everything outside the covered range is zeroed here.
         Stale bytes would otherwise surface as garbage or NaNs once decode
         grows into the untransferred tail.
         """
@@ -1984,29 +2361,38 @@ class NixlBaseConnectorWorker:
                 block_size_ratio,
             )
 
-        attn_caches = self._attention_kv_caches
-        device = attn_caches[0].device
-        for block_ids, covered_sub_blocks in block_ids_list:
+        for group, block_ids, covered_sub_blocks in block_ids_list:
+            attn_caches = [
+                self.device_kv_caches[name]
+                for name in self.kv_cache_config.transfer_groups[group].layer_names
+            ]
+            # Older call sites pass a covered count; `_pair_blocks`
+            # records a range of remote-sized sub-blocks.
+            if isinstance(covered_sub_blocks, int):
+                covered_sub_blocks = range(covered_sub_blocks)
             # Blocks the transfer didn't write: the token tail of the last
-            # partially covered block, then everything beyond it.
+            # partially covered block, then everything beyond it, and the token
+            # head of the first one, then everything before it.
             covered_blocks, sub_blocks_in_last = divmod(
-                covered_sub_blocks, block_size_ratio
+                covered_sub_blocks.stop, block_size_ratio
             )
             first_stale = covered_blocks + (1 if sub_blocks_in_last else 0)
-            has_stale = first_stale < len(block_ids)
+            head_blocks, sub_blocks_in_head = divmod(
+                covered_sub_blocks.start, block_size_ratio
+            )
+            has_stale = head_blocks > 0 or first_stale < len(block_ids)
             indices = None
             if convert or has_stale:
-                indices = async_tensor_h2d(block_ids, device, torch.long)
+                indices = async_tensor_h2d(block_ids, attn_caches[0].device, torch.long)
 
             if convert:
                 for cache in attn_caches:
-                    if self.enable_permute_local_kv and block_size_ratio > 1:
+                    if self.enable_permute_local_kv:
                         kv_postprocess_blksize_and_layout_on_receive(
                             cache, indices, block_size_ratio
                         )
-                    elif self.enable_permute_local_kv:
-                        kv_postprocess_layout_on_receive(cache, indices)
-                    else:
+                    elif KVCacheLayout[self.kv_cache_layout].is_block_contiguous:
+                        # Token-major blocks get the sub-blocks in token order.
                         kv_postprocess_blksize_on_receive(
                             cache, indices, block_size_ratio
                         )
@@ -2014,21 +2400,25 @@ class NixlBaseConnectorWorker:
             if sub_blocks_in_last:
                 last_block_id = block_ids[covered_blocks]
                 for cache in attn_caches:
-                    # Both post-processed layouts leave tokens on dim 1.
-                    sub_block_tokens = cache.shape[1] // block_size_ratio
+                    # Attention caches are [B, H, N, C]: tokens on dim 2.
+                    sub_block_tokens = cache.shape[2] // block_size_ratio
                     zero_from = sub_blocks_in_last * sub_block_tokens
-                    cache[last_block_id, zero_from:].zero_()
+                    cache[last_block_id, :, zero_from:].zero_()
+            if sub_blocks_in_head:
+                for cache in attn_caches:
+                    sub_block_tokens = cache.shape[2] // block_size_ratio
+                    zero_to = sub_blocks_in_head * sub_block_tokens
+                    cache[block_ids[head_blocks], :, :zero_to].zero_()
             if has_stale:
                 assert indices is not None
-                stale_ids = indices[first_stale:]
+                stale_ids = torch.cat((indices[:head_blocks], indices[first_stale:]))
                 for cache in attn_caches:
                     cache.index_fill_(0, stale_ids, 0)
 
     def post_process_device_kv_on_receive_heterogeneous_attn(
         self, block_ids: list[int]
     ):
-        """
-        Post process device kv cache after receiving from remote
+        """Post process device kv cache after receiving from remote
         for heterogeneous attention.
         """
         assert self.enable_heterogeneous_attn_post_process
@@ -2041,27 +2431,73 @@ class NixlBaseConnectorWorker:
                 indices=indices,
             )
 
-    def get_finished(self) -> tuple[set[str], set[str]]:
+    def _leaves_dram_xfer_to_host_leader(self) -> bool:
+        """Whether this rank leaves the DRAM regions' NIXL work to its node's
+        HiSparse host leader.
+
+        A HiSparse host pool shared by a node's TP ranks (one mmap per node)
+        is registered with NIXL and filled by the node's host leader alone:
+        every rank would otherwise register the same pages on every NIC and
+        READ the same host KV into them. Private pools are unaffected.
         """
-        Get requests that are done sending or recving on this specific worker.
+        if not (
+            self._mixed_mem_types and self.kv_cache_config.hisparse_shared_host_pool
+        ):
+            return False
+        leader = get_hisparse_host_leader_rank(self.vllm_config, self.tp_rank)
+        skip = self.tp_rank != leader
+        logger.info(
+            "HiSparse host pool: NIXL DRAM registration and reads on host "
+            "leader TP rank %d only (tp_rank=%d, skip=%s)",
+            leader,
+            self.tp_rank,
+            skip,
+        )
+        return skip
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        """Get transfers that completed on this specific worker.
+
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
         assert self.transfer_topo is not None
         done_sending = self._get_new_notifs()
-        done_recving = self._pop_done_transfers(self._recving_transfers)
+        done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
+        if newly_failed:
+            self._recv_failures.update(newly_failed)
 
-        # Drain queue of requests where handshake or transfer setup failed.
-        failed_recv_reqs = set[ReqId]()
+        done_sending.update(self._replicated_pcp_done_sending)
+        self._replicated_pcp_done_sending.clear()
+        done_sending.update(self._expired_send_reqs)
+        self._expired_send_reqs.clear()
+
+        # Process receive failures reported by background threads. Each
+        # producer already recorded a specific metric (handshake or
+        # notification), so only the failure bookkeeping runs here.
         while not self._failed_recv_reqs.empty():
             try:
-                failed_recv_reqs.add(self._failed_recv_reqs.get_nowait())
+                req_id = self._failed_recv_reqs.get_nowait()
             except queue.Empty:
                 break
+            self._handle_failed_transfer(
+                req_id, None, self._recv_failures, record_failed_transfer=False
+            )
 
-        # Add failed requests to done_recving for scheduler tracking
-        # (blocks are already marked invalid, scheduler will handle recompute)
-        done_recving.update(failed_recv_reqs)
+        failed_recv_reqs: set[ReqId] = set()
+        if self._recv_failures:
+            # Keep failure bookkeeping independent of healthy request count.
+            for req_id in tuple(self._recv_failures):
+                if req_id not in self._recving_metadata:
+                    self._recv_failures.remove(req_id)
+                elif req_id not in self._recving_transfers:
+                    self._recv_failures.remove(req_id)
+                    failed_recv_reqs.add(req_id)
+            done_recving.update(failed_recv_reqs)
+        # KV read while the remote may have released the blocks must not be used.
+        failed_recv_reqs |= self._get_lease_lapsed_recvs(
+            done_recving - failed_recv_reqs
+        )
 
         if len(done_sending) > 0 or len(done_recving) > 0:
             logger.debug(
@@ -2075,6 +2511,7 @@ class NixlBaseConnectorWorker:
 
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
+        direct_device_recving = set[str]()
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
@@ -2082,22 +2519,25 @@ class NixlBaseConnectorWorker:
 
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
+                self._pending_recv_notifs.pop(req_id, None)
+                if self._report_invalid_block_ids:
+                    self._invalid_block_ids.put(set(meta.local_block_ids[0]))
                 logger.warning(
                     "Skipping KV post-processing for failed request %s",
                     req_id,
                 )
                 continue
 
+            self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
 
+            direct_device_recving.add(req_id)
+
             # Post processing for heteroblocksize/layout, and for blocks the
-            # transfer clipped. The latter happens either at remote-block
-            # granularity (block_size_ratio > 1) or at kernel-block
-            # granularity, when equal kernel pages meet differing logical
-            # block sizes and _apply_prefix_caching front-trims to the
-            # minimum count (hybrid heterogeneous TP).
+            # transfer clipped. _pair_blocks records the covered
+            # sub-block range per request in meta.covered_sub_blocks.
             remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
             block_size_ratio = self.transfer_topo.block_size_ratio(
                 remote_info.remote_block_size
@@ -2107,17 +2547,24 @@ class NixlBaseConnectorWorker:
                 != self._physical_blocks_per_logical_kv_block
             )
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
+                remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
-                    # Number of remote-sized sub-blocks the transfer covered;
-                    # everything past this was clipped and must be zeroed.
-                    covered_sub_blocks = min(
-                        len(local_group) * block_size_ratio,
-                        len(meta.remote.block_ids[g]),
+                    # Range of remote-sized sub-blocks the transfer covered;
+                    # everything outside it was clipped and must be zeroed.
+                    covered_sub_blocks = (
+                        meta.covered_sub_blocks[g]
+                        if meta.covered_sub_blocks is not None
+                        else range(
+                            min(
+                                len(local_group) * block_size_ratio,
+                                len(meta.remote.block_ids[remote_group_ids[g]]),
+                            )
+                        )
                     )
                     block_ids_for_blocksize_post_process[block_size_ratio].append(
-                        (local_group, covered_sub_blocks)
+                        (g, local_group, covered_sub_blocks)
                     )
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
@@ -2140,41 +2587,23 @@ class NixlBaseConnectorWorker:
         for block_ids in block_ids_for_heterogeneous_attn_post_process:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
-        self._sync_device_after_mamba_recv(done_recving, failed_recv_reqs)
+        self._sync_device_after_direct_recv(direct_device_recving)
 
-        # Handle timeout to avoid stranding blocks on remote.
-        now = time.perf_counter()
-        while self._reqs_to_send:
-            req_id, expires = next(iter(self._reqs_to_send.items()))
-            # Sorted dict, oldest requests are put first so we can exit early.
-            if now < expires:
-                break
-            count = self.consumer_notification_counts_by_req.pop(req_id, 0)
-            self.xfer_stats.record_kv_expired_req()
-            logger.warning(
-                "Releasing expired KV blocks for request %s which were "
-                "retrieved by %d remote worker(s) before lease expired.",
-                req_id,
-                count,
-            )
-            self._reqs_to_process.remove(req_id)
-            del self._reqs_to_send[req_id]
-            done_sending.add(req_id)
+        return KVConnectorTransferResults(
+            finished_sending=done_sending,
+            finished_recving=done_recving,
+            failed_recving=failed_recv_reqs,
+        )
 
-        return done_sending, done_recving
+    def get_finished(self) -> tuple[set[str], set[str]]:
+        """Compatibility wrapper for the legacy completion API."""
+        results = self.get_transfer_results()
+        return results.finished_sending, results.finished_recving
 
-    def _sync_device_after_mamba_recv(
-        self,
-        done_recving: set[str],
-        failed_recv_reqs: set[str],
-    ) -> None:
-        """Synchronize ROCm direct-GPU Mamba receives before model execution."""
-        if (
-            not current_platform.is_rocm()
-            or not self._has_mamba
-            or self.use_host_buffer
-            or not (done_recving - failed_recv_reqs)
-        ):
+    def _sync_device_after_direct_recv(self, done_recving: set[str]) -> None:
+        """Make direct NIXL writes visible before model execution."""
+        requires_sync = current_platform.is_rocm() and self._has_mamba
+        if self.use_host_buffer or not done_recving or not requires_sync:
             return
 
         torch.accelerator.synchronize()
@@ -2186,12 +2615,59 @@ class NixlBaseConnectorWorker:
         """
         raise NotImplementedError
 
+    def _get_lease_lapsed_recvs(self, done_recving: set[ReqId]) -> set[ReqId]:
+        """Completed receives whose remote lease may have lapsed mid-read."""
+        return set()
+
+    def _step_housekeeping(self) -> None:
+        """Per-step work kept out of get_transfer_results(), which may be
+        polled between steps. Called at the end of start_load_kv()."""
+        # Reap expired leases, so as not to strand blocks on remote.
+        self._reap_expired_send_leases(self._expired_send_reqs)
+        self._cleanup_remote_engines()
+
+    def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
+        """Reclaim expired send-side KV leases into `done_sending`.
+
+        `_reqs_to_send` is not ordered by expiry: heartbeats update the
+        deadline in place, and mixed TTLs share the map, so a live head
+        entry can sit in front of already-expired ones. Scan every entry
+        rather than stopping at the first still-live request.
+        """
+        if not self._reqs_to_send:
+            return
+        now = time.perf_counter()
+        # Blocks still being sent stay leased until their transfer ends.
+        expired = [
+            req_id
+            for req_id, expires in self._reqs_to_send.items()
+            if now >= expires and not self._has_inflight_send(req_id)
+        ]
+        for req_id in expired:
+            count = self.consumer_notification_counts_by_req.pop(req_id, 0)
+            self.expected_consumer_notifications_by_req.pop(req_id, None)
+            self.xfer_stats.record_kv_expired_req()
+            logger.warning(
+                "Releasing expired KV blocks for request %s which were "
+                "retrieved by %d remote worker(s) before lease expired.",
+                req_id,
+                count,
+            )
+            self._reqs_to_process.remove(req_id)
+            del self._reqs_to_send[req_id]
+            done_sending.add(req_id)
+
+    def _has_inflight_send(self, req_id: str) -> bool:
+        """Whether this worker is still sending the request's KV blocks."""
+        return False
+
     def _handle_heartbeat(self, payload: str) -> None:
         """Extend leases for requests referenced in a heartbeat.
 
         Args:
             payload: comma-separated P-side request IDs, e.g.
                      "req_abc,req_def".
+
         """
         new_expiry = time.perf_counter() + self._lease_extension
         for req_id in payload.split(","):
@@ -2207,75 +2683,133 @@ class NixlBaseConnectorWorker:
                     new_expiry,
                 )
 
-    def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
-        """
-        Pop completed xfers by checking for DONE state.
+    def _pop_done_transfers(
+        self, transfers: dict[str, list[int]]
+    ) -> tuple[set[str], set[str]]:
+        """Poll transfers, retaining handles until they can be released.
+
         Args:
-            transfers: dict of req_id -> list[running_xfer]
+            transfers: Outstanding handles by request, updated in place.
+
         Returns:
-            set of req_ids that have all done xfers
+            Requests with no outstanding handles and requests with observed
+            failures. Failed requests may still have outstanding handles.
+
         """
         done_req_ids: set[str] = set()
+        failed_req_ids: set[str] = set()
         for req_id, handles in list(transfers.items()):
             in_progress = []
             for handle in handles:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
-                        # Get telemetry from NIXL
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
-                        continue
                     else:
                         self._log_failure(
                             failure_type="transfer_failed",
-                            msg="Marking blocks as invalid",
                             req_id=req_id,
                             xfer_state=xfer_state,
                         )
-                        self._handle_failed_transfer(req_id, handle)
+                        if not self._handle_failed_transfer(
+                            req_id, handle, failed_req_ids
+                        ):
+                            in_progress.append(handle)
                 except Exception as e:
                     self._log_failure(
                         failure_type="transfer_exception",
-                        msg="Marking blocks as invalid",
                         req_id=req_id,
                         error=e,
                     )
-                    self._handle_failed_transfer(req_id, handle)
+                    if not self._handle_failed_transfer(
+                        req_id, handle, failed_req_ids, error=e
+                    ):
+                        in_progress.append(handle)
 
             if not in_progress:
-                # Only report request as completed when all transfers are done.
                 done_req_ids.add(req_id)
                 del transfers[req_id]
             else:
                 transfers[req_id] = in_progress
-        return done_req_ids
+        return done_req_ids, failed_req_ids
 
-    def _handle_failed_transfer(self, req_id: str, handle: int | None):
-        """
-        Handle a failed transfer by marking all (logical) blocks as invalid and
-        recording the failure.
+    def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
+        """Release a handle, returning False if the caller must retain it."""
+        try:
+            self.nixl_wrapper.release_xfer_handle(handle)
+        except Exception as e:
+            # A status error does not guarantee that the backend stopped DMA.
+            self._log_failure(
+                failure_type="transfer_release_failed",
+                msg="Retaining handle and blocks until release succeeds",
+                req_id=req_id,
+                error=e,
+            )
+            return False
+        return True
+
+    def _handle_failed_transfer(
+        self,
+        req_id: str,
+        handle: int | None,
+        failed_req_ids: set[str] | None = None,
+        record_failed_transfer: bool = True,
+        error: BaseException | None = None,
+    ) -> bool:
+        """Record a failure and release its handle, returning False to retain it.
 
         Args:
             req_id: The request ID.
             handle: The transfer handle.
+            failed_req_ids: Requests observed as failed; each stays listed
+                until it has no outstanding handles.
+            record_failed_transfer: Whether to count the failure toward the
+                transport-failure metric. Callers that already recorded a more
+                specific metric (eg KV expiry, reported separately from
+                transport failures) pass False.
+            error: The exception that failed the transfer, if any. A lost
+                connection invalidates the remote engine.
+
         """
-        # Use .get() here as the metadata cleanup is handled by get_finished()
-        # TODO (NickLucche) handle failed transfer for HMA.
-        if (meta := self._recving_metadata.get(req_id)) and not self._is_hma_required:
-            self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-        self._failed_recv_reqs.put(req_id)
-        if handle is not None:
-            self.nixl_wrapper.release_xfer_handle(handle)
-        self.xfer_stats.record_failed_transfer()
+        if record_failed_transfer:
+            self.xfer_stats.record_failed_transfer()
+            if (
+                self._TRANSFER_MODE == "pull"
+                and (meta := self._recving_metadata.get(req_id)) is not None
+                and meta.remote is not None
+            ):
+                self._failed_remote_engines.add(meta.remote.engine_id)
+                if nixlRemoteDisconnectError is not None and isinstance(
+                    error, nixlRemoteDisconnectError
+                ):
+                    self._disconnected_remote_engines.add(meta.remote.engine_id)
+        if failed_req_ids is not None:
+            failed_req_ids.add(req_id)
+        return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _send_pending_recv_notifs(self, req_id: str) -> None:
+        """Send notifications deferred by split DRAM/VRAM reads."""
+        for agent_name, notif_id in self._pending_recv_notifs.pop(req_id, []):
+            try:
+                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout. "
+                    "This may indicate network issues.",
+                    req_id=req_id,
+                    error=e,
+                    remote_agent_name=agent_name,
+                )
+                self.xfer_stats.record_failed_notification()
 
     def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
-        """
-        Send heartbeat notifications to remote engines, extending lease on KV blocks.
-        """
+        """Send heartbeats to remote engines, extending the lease on KV blocks."""
+        now = time.perf_counter()
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
             # Proactive handshake (this request may still be in waiting queue) so
             # the **next** heartbeat for this remote can go through.
@@ -2285,218 +2819,269 @@ class NixlBaseConnectorWorker:
                     hb_info.host,
                     hb_info.port,
                     hb_info.tp_size,
+                    hb_info.dcp_size,
                     hb_info.pp_size,
-                    self._hb_handshake_notif_only and hb_info.pp_size > 1,
+                    self._hb_handshake_notif_only,
                 )
                 is not None
             ):
                 continue  # handshake is still pending
 
-            # Build the heartbeat message: "HB:req1,req2,..."
-            hb_msg = ("HB:" + ",".join(hb_info.req_ids)).encode()
+            # Refresh the TTL: a heartbeat means the router still paired this P-D,
+            # so requests are still waiting on this engine
+            self._engine_last_active[engine_id] = time.perf_counter()
+            hb_msg = (HB_NOTIF_PREFIX + ",".join(hb_info.req_ids)).encode()
+            all_sent = True
             for agent_name in self._remote_agents[engine_id].values():
                 try:
                     self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
                 except Exception:
+                    all_sent = False
                     logger.debug(
                         "Failed to send heartbeat to engine %s",
                         engine_id,
                         exc_info=True,
                     )
+            clock_offset = self._engine_clock_offset.get(engine_id)
+            if all_sent and clock_offset is not None:
+                # Only count rounds that reached every remote rank.
+                for remote_req_id, (expiry, extension) in hb_info.leases.items():
+                    if "," in remote_req_id:
+                        # Heartbeats are comma-separated: P can't match this id.
+                        continue
+                    self._record_heartbeat_sent(
+                        (engine_id, remote_req_id),
+                        now,
+                        expiry - clock_offset,
+                        extension,
+                    )
+        if metadata.heartbeat_by_engine:
+            # Expired leases no longer matter: the read is declined either way.
+            self._remote_leases = {
+                k: d for k, d in self._remote_leases.items() if d > now
+            }
 
-    def get_mapped_blocks(
-        self, block_ids: np.ndarray, block_size_ratio: int
-    ) -> np.ndarray:
-        """
-          Calculates the new set of block IDs by mapping every element
-          in the (potentially sparse) input array.
-          Example: block_ids=[0, 2], block_size_ratio=2
-        get_mapped_blocks    0     1     [2     3]     4     5
-              # remote is |h0-b0|h1-b0||h0-b1|h1-b1||h0-b1|h1-b1||
-              # local is  |h0-b0......||h1-b0......||h2-b0........
-        local_block_ids         0           [1]           2
-        """
-        if block_ids.size == 0:
-            return np.array([], dtype=np.int64)
+    def _record_heartbeat_sent(
+        self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
+    ) -> None:
+        """Mirror the remote's `_handle_heartbeat` for a heartbeat sent at `now`:
+        a live lease (initial `deadline`, our clock) renews to `now + extension`;
+        a lapsed one stays lapsed, as its deadline no longer moves."""
+        lease = self._remote_leases.setdefault(key, deadline)
+        if now + self._lease_safety_margin <= lease:
+            self._remote_leases[key] = max(lease, now + extension)
 
-        start_ids = block_ids * block_size_ratio
-        offsets = np.arange(block_size_ratio)
-        mapped_2d = start_ids[:, None] + offsets[None, :]
-
-        return mapped_2d.flatten().astype(np.int64)
-
-    def _map_block_ids_for_block_size_ratio(
+    def _pair_blocks(
         self,
-        local_block_ids: BlockIds,
-        remote_block_ids: BlockIds,
-        block_size_ratio: int,
-    ) -> tuple[BlockIds, BlockIds]:
-        """Map attention-group block ids to remote-block granularity.
+        engine_id: EngineId,
+        remote_rank: int,
+        group: int,
+        local_block_ids: Sequence[int],
+        remote_group: int,
+        remote_block_ids: Sequence[int],
+        *,
+        num_computed_blocks: int | None = None,
+        num_tokens: int | None = None,
+    ) -> tuple[list[int], list[int], range]:
+        """Pair the transfer blocks a cache group holds of a request with
+        those a remote rank holds of it: those at the same position in the
+        request. A transfer block is a remote kernel block, and a kernel
+        block of ours is `block_size_ratio` of them.
 
-        Each local attention block is split into ``block_size_ratio``
-        sub-blocks paired 1:1 with remote blocks. Sub-blocks beyond the
-        remote list — the untransferred tail of the last local block — are
-        clipped here and zeroed in the receive post-process. Mamba state
-        blocks are indivisible and transfer 1:1, unexpanded.
+        `local_block_ids` start `num_computed_blocks` into this rank's
+        blocks of the request. Without that count the lists are not shared
+        out by DCP and positions count back from the last token, whose block
+        ends each list: a prefix hit here or sliding-window clipping there
+        can start the two at different tokens.
 
-        ex: remote (prefill) block ids with block_size 4:
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        Local (decode) block ids with block_size 16: [1, 2, 3] expand to
-        [4, 5, ..., 15], then clip to the first 10 to pair 1:1 with remote.
-        """
-        mapped_local: list[list[int]] = []
-        mapped_remote: list[list[int]] = []
-        for i, remote_group in enumerate(remote_block_ids):
-            local_group = local_block_ids[i] if local_block_ids else []
-            if _is_ssm_spec(self._group_spec_types[i]):
-                mapped_local.append(list(local_group))
-                mapped_remote.append(list(remote_group))
-                continue
-            mapped = self.get_mapped_blocks(
-                np.asarray(local_group), block_size_ratio
-            ).tolist()
-            if len(mapped) > len(remote_group):
-                mapped = mapped[: len(remote_group)]
-            mapped_local.append(mapped)
-            mapped_remote.append(list(remote_group))
-        if not any(mapped_local):
-            # Full prefix cache hit is indicated with an empty list.
-            return [], mapped_remote
-        return mapped_local, mapped_remote
+            ours             | a | b | c |      after a prefix hit on two
+            theirs   | p | q | r | s | t |      pairs (a, r) (b, s) (c, t)
 
-    def _logical_to_kernel_block_ids(self, block_ids: BlockIds, ratio: int) -> BlockIds:
+        Given `num_tokens`, the transfer blocks allocated past it stay
+        behind.
+
+        Returns the paired lists and the range they cover of our transfer
+        blocks that the remote rank should hold, which starts past 0 when it
+        lacks some.
         """
-        Convert block ids to kernel physical block ids.
-        This is required when the logical block size (the one set by the user)
-        does not match the one required by the attn backend.
-        `ratio` is the number of physical blocks per logical block.
-        We always receive logical blocks from the engine, so we expand them here eg:
-        logical block ids: [(SW-clipped) [1], (FA) [2, 3]], ratio=2
-        physical block ids: [(SW-clipped) [2, 3], (FA) [4, 5, 6, 7]]
-        """
-        if ratio == 1:
-            # Noop when physical and logical block sizes are the same
+        assert self.transfer_topo is not None
+        remote_info = self.transfer_topo.get_engine_info(engine_id)
+        ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
+        per_block = self._physical_blocks_per_group[group] * ratio
+        remote_per_block = self._remote_physical_blocks_per_group[engine_id][
+            remote_group
+        ]
+        local = expand_block_ids(local_block_ids, ratio)
+        remote = np.asarray(remote_block_ids, dtype=np.int64)
+        end = None
+        if num_tokens is not None:
+            end = cdiv(num_tokens, remote_info.remote_block_size)
+        if num_computed_blocks is None:
+            remote_dcp_size, remote_dcp_rank = 1, 0
+            positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
+            remote_positions = np.arange(-len(remote), 0) + round_up(
+                end or 0, remote_per_block
+            )
+        else:
+            remote_dcp_size = remote_info.remote_dcp_size
+            remote_dcp_rank = remote_rank % remote_dcp_size
+            positions = transfer_block_positions(
+                len(local),
+                per_block,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                num_computed_blocks=num_computed_blocks,
+            )
+            remote_positions = transfer_block_positions(
+                len(remote),
+                remote_per_block,
+                dcp_size=remote_dcp_size,
+                dcp_rank=remote_dcp_rank,
+            )
+        # Ours that the remote rank holds too, and its own, within the request.
+        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        available = np.ones(len(remote), dtype=bool)
+        if end is not None:
+            wanted &= positions < end
+            available &= remote_positions < end
+        # The same position in the request: the same transfer block.
+        _, ours, theirs = np.intersect1d(
+            positions[wanted], remote_positions[available], return_indices=True
+        )
+        num_wanted = int(wanted.sum())
+        return (
+            local[wanted][ours].tolist(),
+            remote[available][theirs].tolist(),
+            range(num_wanted - len(ours), num_wanted),
+        )
+
+    @staticmethod
+    def _logical_to_kernel_block_ids(
+        block_ids: BlockIds, physical_blocks_per_group: Sequence[int]
+    ) -> BlockIds:
+        """Expand each group's block ids to the kernel blocks they span, e.g.
+        `[1, 3]` at 2 kernel blocks per block to `[2, 3, 6, 7]`."""
+        if all(num == 1 for num in physical_blocks_per_group):
             return block_ids
-        block_arange = np.arange(0, ratio).reshape(1, -1)
-        # Mamba blocks have no logical<>physical discrepancy (block-size=1)
-        group_specs = self.kv_cache_config.kv_cache_groups
-        physical_block_ids = []
-        for i, group in enumerate(block_ids):
-            spec = group_specs[i].kv_cache_spec
-            if isinstance(spec, MambaSpec):
-                physical_block_ids.append(group)
-            else:
-                physical_block_ids.append(
-                    BlockTable.map_to_kernel_blocks(
-                        np.array(group),
-                        ratio,
-                        block_arange,
-                    ).tolist()
-                )
-        return physical_block_ids
+        return [
+            expand_block_ids(group, num).tolist()
+            for group, num in zip(block_ids, physical_blocks_per_group)
+        ]
 
     def _apply_prefix_caching(
         self,
-        local_block_ids: BlockIds,
-        remote_block_ids: BlockIds,
-        remote_physical_per_logical: int,
-    ) -> tuple[BlockIds, list]:
-        """Apply prefix caching by trimming local/remote block ID lists.
+        decode_block_ids: BlockIds,
+        prefill_block_ids: BlockIds,
+        decode_physical_per_logical: int,
+        prefill_physical_per_logical: int,
+        prefill_group_ids: Sequence[int] | None = None,
+    ) -> tuple[BlockIds, BlockIds]:
+        """Trim block ID lists so only the uncomputed suffix is transferred.
 
-        For non-Mamba models: end-trim remote to match local count, so that
+        Inputs are *kernel* (physical) block IDs, already expanded from logical IDs
+        with each side's physical-per-logical ratio. Both pull and push call this after
+        that expansion so the trim happens at kernel granularity.
+
+        The prefix-cache hit is always on the decode (D) side, so `decode`
+        holds only its uncomputed blocks while prefill (P) holds the full
+        sequence. This is mode-independent: pull passes its own (D) blocks as
+        `decode`, push passes the remote D registration as `decode`.
+
+        For non-Mamba models: end-trim `prefill` to match `decode` count, so
         already-cached prefix blocks are skipped in the transfer.
 
-        For Mamba hybrid (prefix caching not yet supported): front-trim both
-        to the minimum count to handle kernel block count discrepancies from
-        logical block rounding in heterogeneous TP.
+        For Mamba hybrid: SSM groups pair state slots by position and FA
+        groups end-trim to the uncomputed suffix when physical-per-logical
+        matches.
+
+        Each decode group `i` pairs with prefill group `prefill_group_ids[i]`,
+        the one holding the same layers on that side (`_pair_regions`); the
+        same group by default. The returned lists are indexed by decode group.
         """
-        # Partial prefix cache hit: just read uncomputed blocks.
+        if prefill_group_ids is None:
+            prefill_block_ids = list(prefill_block_ids)
+        else:
+            prefill_block_ids = [prefill_block_ids[g] for g in prefill_group_ids]
+        # Partial prefix cache hit: just transfer uncomputed blocks.
         # Skip mamba groups — their blocks represent full state (conv+ssm),
         # not per-token data, so trimming would corrupt the transfer.
-        remote_block_ids = list(remote_block_ids)
         if not self._has_mamba:
-            for i, remote_group in enumerate(remote_block_ids):
-                num_local_blocks = len(local_block_ids[i])
-                assert num_local_blocks <= len(remote_group)
-                if num_local_blocks < len(remote_group):
-                    remote_block_ids[i] = remote_group[-num_local_blocks:]
+            for i, prefill_group in enumerate(prefill_block_ids):
+                num_decode_blocks = len(decode_block_ids[i])
+                assert num_decode_blocks <= len(prefill_group)
+                if num_decode_blocks < len(prefill_group):
+                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
         else:
-            # (NOTE: ZhanqiuHu) Mamba hybrid: no prefix caching support so far.HeteroTP
-            # can cause different kernel block counts due to logical block rounding.
+            # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
+            # due to logical block rounding.
             # Example: 640 prompt tokens, kernel_block_size=64
-            #   remote physical_per_logical=10, local physical_per_logical=6
-            #   remote logical ids from kv_transfer_params = [0]
-            #   local logical ids allocated = [0, 1]
-            #   remote kernel blocks: [0..9]  (1*10=10)
-            #   local kernel blocks:  [0..11] (2*6=12)
+            #   prefill physical_per_logical=10, decode physical_per_logical=6
+            #   prefill logical ids from kv_transfer_params = [0]
+            #   decode logical ids allocated = [0, 1]
+            #   prefill kernel blocks: [0..9]  (1*10=10)
+            #   decode kernel blocks:  [0..11] (2*6=12)
             #   actual data blocks = ceil(640/64) = 10, trim both to 10
-            # Vice versa (remote physical_per_logical=6, local=10):
-            #   remote logical ids = [0, 1], local logical ids = [0]
-            #   remote kernel blocks: [0..11] (2*6=12)
-            #   local kernel blocks:  [0..9]  (1*10=10)
+            # Vice versa (prefill physical_per_logical=6, decode=10):
+            #   prefill logical ids = [0, 1], decode logical ids = [0]
+            #   prefill kernel blocks: [0..11] (2*6=12)
+            #   decode kernel blocks:  [0..9]  (1*10=10)
             #   actual data blocks = ceil(640/64) = 10, trim both to 10
-            local_block_ids = list(local_block_ids)
-            for i, remote_group in enumerate(remote_block_ids):
-                num_local_blocks = len(local_block_ids[i])
-                num_remote_blocks = len(remote_group)
+            decode_block_ids = list(decode_block_ids)
+            for i, prefill_group in enumerate(prefill_block_ids):
+                num_decode_blocks = len(decode_block_ids[i])
+                num_prefill_blocks = len(prefill_group)
                 if _is_ssm_spec(self._group_spec_types[i]):
-                    if num_local_blocks == num_remote_blocks:
+                    if num_decode_blocks == num_prefill_blocks:
                         continue
-                    # Only state-bearing slots reach here, single-state modes
-                    # just one (see get_exchange_clipped_blocks), so differing
-                    # counts mean position-indexed "all"-mode lists. A longer
-                    # remote list carries earlier positions the local side
-                    # already has (prefix hit) -> read its tail; a longer local
-                    # list holds the position D recomputes itself, which gets
-                    # no remote state.
-                    assert num_local_blocks - num_remote_blocks <= 1, (
+                    # Only state-bearing slots reach here, normally just one
+                    # (see get_exchange_clipped_blocks). A longer prefill list
+                    # carries earlier positions the decode side already has
+                    # (prefix hit) -> take its tail; a longer decode list holds
+                    # the position D recomputes itself, which gets no prefill
+                    # state.
+                    assert num_decode_blocks - num_prefill_blocks <= 1, (
                         f"Group {i}: unpairable SSM state slots, "
-                        f"local={num_local_blocks} remote={num_remote_blocks}"
+                        f"decode={num_decode_blocks} prefill={num_prefill_blocks}"
                     )
-                    num_blocks = min(num_local_blocks, num_remote_blocks)
-                    if num_local_blocks < num_remote_blocks:
-                        remote_block_ids[i] = remote_group[-num_blocks:]
+                    num_blocks = min(num_decode_blocks, num_prefill_blocks)
+                    if num_decode_blocks < num_prefill_blocks:
+                        prefill_block_ids[i] = prefill_group[-num_blocks:]
                     else:
-                        local_block_ids[i] = local_block_ids[i][:num_blocks]
+                        decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
-                    self._physical_blocks_per_logical_kv_block
-                    == remote_physical_per_logical
-                    and num_local_blocks < num_remote_blocks
+                    decode_physical_per_logical == prefill_physical_per_logical
+                    and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
-                    remote_block_ids[i] = remote_group[-num_local_blocks:]
+                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to
                     # ppl - 1 trailing dead kernel blocks per side (plus one
-                    # extra local block for the recomputed final token), so
+                    # extra decode block for the recomputed final token), so
                     # the counts may differ by up to the sum of the two
                     # ratios; anything larger indicates mismatched lists.
                     max_padding = (
-                        self._physical_blocks_per_logical_kv_block
-                        + remote_physical_per_logical
+                        decode_physical_per_logical + prefill_physical_per_logical
                     )
-                    assert abs(num_local_blocks - num_remote_blocks) <= max_padding, (
-                        f"Group {i}: |{num_local_blocks} - "
-                        f"{num_remote_blocks}| > {max_padding}"
+                    assert abs(num_decode_blocks - num_prefill_blocks) <= max_padding, (
+                        f"Group {i}: |{num_decode_blocks} - "
+                        f"{num_prefill_blocks}| > {max_padding}"
                     )
-                    num_blocks = min(num_local_blocks, num_remote_blocks)
-                    local_block_ids[i] = local_block_ids[i][:num_blocks]
-                    remote_block_ids[i] = remote_group[:num_blocks]
-        return local_block_ids, remote_block_ids
+                    num_blocks = min(num_decode_blocks, num_prefill_blocks)
+                    decode_block_ids[i] = decode_block_ids[i][:num_blocks]
+                    prefill_block_ids[i] = prefill_group[:num_blocks]
+        return decode_block_ids, prefill_block_ids
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
-        """
-        Get the KV transfer stats for the connector.
-        """
+        """Get the KV transfer stats for the connector."""
         # Clear stats for next iteration
         if not self.xfer_stats.is_empty():
             return self.xfer_stats.clone_and_reset()
         return None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        """
-        Return and clear the set of block IDs that failed to load.
+        """Return and clear the set of block IDs that failed to load.
 
         This is called by the scheduler to identify blocks that need
         to be retried after a NIXL transfer failure.
@@ -2519,8 +3104,13 @@ class NixlBaseConnectorWorker:
         prevents us from using background threads, though memory usage is not guaranteed
         to be "optimal" until a new handshake is performed.
 
-        Engines with active transfers or pending handshakes cannot be stale:
-        - Active transfers touch _engine_last_active in start_load_kv.
+        Engines with active transfers, heartbeats or pending handshakes cannot
+        be stale:
+        - Reads stamp _engine_last_active when they are issued, and engines a
+          transfer is still reading from are held back explicitly, since the
+          stamp is not refreshed while the read runs.
+        - Heartbeats stamp it too, so an engine stays registered while this
+          instance holds requests waiting on it.
         - Pending handshakes don't have an _engine_last_active entry yet
         """
         # NOTE (NickLucche): This does NOT currently prevent OOMing if a huge number
@@ -2531,9 +3121,137 @@ class NixlBaseConnectorWorker:
             return
 
         now = time.perf_counter()
-        for eid, last_active in list(self._engine_last_active.items()):
-            if now - last_active > self._engine_ttl:
+        stale = [
+            eid
+            for eid, last_active in list(self._engine_last_active.items())
+            if now - last_active > self._engine_ttl
+        ]
+        if not stale:
+            return
+        busy = self._engines_with_inflight_transfers()
+        for eid in stale:
+            if eid not in busy:
                 self._cleanup_remote_engine(eid)
+
+    def _engines_with_inflight_transfers(self) -> set[EngineId]:
+        """Remote engines a transfer is still reading from.
+
+        The timestamp is stamped when a read is issued and not refreshed while
+        it runs, so a transfer that outlives the TTL leaves its engine looking
+        idle. A peer that has lost its NIC holds one indefinitely.
+        """
+        return {
+            meta.remote.engine_id
+            # Snapshot: push evicts from its writer thread too.
+            for req_id in list(self._recving_transfers)
+            if (meta := self._recving_metadata.get(req_id)) is not None
+            and meta.remote is not None
+        }
+
+    def _track_remote_engine_replacement(
+        self, engine_id: EngineId, host: str, port: int
+    ) -> None:
+        """Record the engine currently serving a pull peer address."""
+        # TODO: Also handle push mode, which handshakes in both directions.
+        if self._TRANSFER_MODE != "pull":
+            return
+        previous = self._engine_by_address.get((host, port))
+        self._engine_by_address[(host, port)] = engine_id
+        if previous is None or previous == engine_id:
+            return
+        logger.info(
+            "Remote engine at %s:%d changed from %s to %s.",
+            host,
+            port,
+            previous,
+            engine_id,
+        )
+
+    def _cleanup_remote_engines(self) -> None:
+        """Release replaced or locally invalid pull peers after their reads drain."""
+        # TODO: Also handle push mode, which handshakes in both directions.
+        if self._TRANSFER_MODE != "pull":
+            return
+        # A background handshake may be loading native metadata with the GIL
+        # released. Defer both probing and cleanup until it has finished.
+        with self._handshake_lock:
+            if self._handshake_futures:
+                return
+            replaced = self._remote_agents.keys() - self._engine_by_address.values()
+        now = time.perf_counter()
+        for engine_id in self._failed_remote_engines - self._invalid_remote_engines:
+            if engine_id in self._disconnected_remote_engines:
+                # Skip an engine whose agents were already removed (no NIXL state left).
+                if engine_id in self._remote_agents:
+                    # The metadata may still be loaded; the connection is not.
+                    logger.warning(
+                        "NIXL lost the connection to remote engine %s.", engine_id
+                    )
+                    self._mark_remote_engine_invalid(engine_id, now)
+                continue
+            agents = self._remote_agents.get(engine_id, {}).values()
+            try:
+                # No descriptors: query local existence, not peer health.
+                if not all(map(self.nixl_wrapper.check_remote_metadata, agents)):
+                    self._mark_remote_engine_invalid(engine_id, now)
+            except Exception:
+                logger.warning(
+                    "Could not check local NIXL metadata for engine %s.",
+                    engine_id,
+                    exc_info=True,
+                )
+        self._failed_remote_engines.clear()
+        self._disconnected_remote_engines.clear()
+        # Invalid peers keep rejecting new reads until their backoff has elapsed.
+        invalid = {
+            engine_id
+            for engine_id in self._invalid_remote_engines
+            if self._invalid_engine_backoff.get(engine_id, (0.0, 0.0))[1] <= now
+        }
+        if not replaced and not invalid:
+            return
+        # _recving_metadata is only accessed from this (main) thread.
+        busy = {
+            meta.remote.engine_id
+            for meta in self._recving_metadata.values()
+            if meta.remote is not None
+        }
+        # Replaced peers can still serve queued requests. Invalid peers reject
+        # new reads, but must retain descriptors until outstanding handles end.
+        invalid -= self._engines_with_inflight_transfers()
+        for engine_id in (replaced - busy) | invalid:
+            self._cleanup_remote_engine(engine_id, log_eviction=False)
+            logger.info(
+                "Released NIXL state for replaced or locally invalid remote engine %s.",
+                engine_id,
+            )
+
+    def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
+        """Schedule release of an engine whose local NIXL metadata is gone.
+
+        The first invalidation is released as soon as reads drain. Repeats
+        before the peer has stayed healthy for the max backoff double the
+        delay, during which reads fail fast instead of re-handshaking.
+        """
+        # Forget engines that have stayed healthy long enough.
+        for eid, (_, release_at) in list(self._invalid_engine_backoff.items()):
+            if now - release_at > _INVALID_PEER_MAX_BACKOFF_S:
+                del self._invalid_engine_backoff[eid]
+        prev = self._invalid_engine_backoff.get(engine_id)
+        backoff = 0.0
+        if prev is not None:
+            backoff = min(
+                max(2 * prev[0], _INVALID_PEER_MIN_BACKOFF_S),
+                _INVALID_PEER_MAX_BACKOFF_S,
+            )
+        self._invalid_engine_backoff[engine_id] = (backoff, now + backoff)
+        self._invalid_remote_engines.add(engine_id)
+        logger.warning(
+            "Local NIXL metadata for remote engine %s was invalidated; "
+            "re-handshaking after reads drain%s.",
+            engine_id,
+            f" and a {backoff:.0f}s backoff" if backoff else "",
+        )
 
     def _cleanup_remote_engine(
         self, engine_id: EngineId, *, log_eviction: bool = True
@@ -2541,27 +3259,41 @@ class NixlBaseConnectorWorker:
         """Remove all state for a single remote engine.
 
         Releases NIXL resources (dlist handles, remote agents) and clears
-        all per-engine data structures. Used by both TTL eviction and
-        shutdown.
+        all per-engine data structures. Used by TTL eviction, replaced/invalid
+        peer cleanup and shutdown.
         """
         assert engine_id in self._remote_agents
 
-        # Notif-only engines (push-mode D side) have no descriptor state.
-        for handle in self.dst_xfer_side_handles.pop(engine_id, {}).values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        for agent_name in self._remote_agents.pop(engine_id).values():
+        # Notif-only engines (push-mode D side) have no stages.
+        for stage in self._remote_stages.pop(engine_id, {}).values():
+            for handle in stage.xfer_side_handles.values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+        # Pop under the handshake lock; NIXL teardown stays outside it.
+        with self._handshake_lock:
+            agents = self._remote_agents.pop(engine_id)
+            for address, eid in list(self._engine_by_address.items()):
+                if eid == engine_id:
+                    del self._engine_by_address[address]
+        for agent_name in agents.values():
             self.nixl_wrapper.remove_remote_agent(agent_name)
+
+        self._failed_remote_engines.discard(engine_id)
+        self._disconnected_remote_engines.discard(engine_id)
+        self._invalid_remote_engines.discard(engine_id)
 
         self.kv_caches_base_addr.pop(engine_id, None)
         self.dst_num_blocks.pop(engine_id, None)
-        self.tp_mappings.pop(engine_id, None)
+        self.source_ranks.pop(engine_id, None)
+        self.remote_group_ids.pop(engine_id, None)
+        self._remote_physical_blocks_per_group.pop(engine_id, None)
+        self._remote_block_splits.pop(engine_id, None)
+        self._push_senders.pop(engine_id, None)
         if self.transfer_topo is not None:
             self.transfer_topo.unregister_remote_engine(engine_id)
 
         # Drop the cached clock offset; it is re-measured on the next handshake.
         self._engine_clock_offset.pop(engine_id, None)
-        # Push P-side engines are tracked in _remote_agents but not in
-        # _engine_last_active (they don't participate in stale eviction), so
+        # A just-completed handshake may not have recorded activity yet, so
         # tolerate a missing entry.
         last_active = self._engine_last_active.pop(engine_id, None)
         if log_eviction and last_active is not None:
@@ -2572,9 +3304,79 @@ class NixlBaseConnectorWorker:
             )
 
     def __del__(self):
-        self.shutdown()
+        with contextlib.suppress(Exception):
+            self.shutdown()
 
-    def shutdown(self):
+    def _release_local_xfer_handles(self) -> None:
+        try:
+            for descs in self._local_desc_lists.values():
+                for handle in (descs.handle, descs.dram_handle):
+                    if handle is not None:
+                        self.nixl_wrapper.release_dlist_handle(handle)
+        finally:
+            self._local_desc_lists.clear()
+
+    def _finish_shutdown(self) -> None:
+        self._recving_transfers.clear()
+        try:
+            self._release_local_xfer_handles()
+        except Exception:
+            logger.exception("NIXL dlist-handle release failed at shutdown.")
+        try:
+            for engine_id in list(self._remote_agents):
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
+        except Exception:
+            logger.exception("NIXL remote-engine cleanup failed at shutdown.")
+        try:
+            if not self._kv_unregistered:
+                for desc in self._registered_descs:
+                    self.nixl_wrapper.deregister_memory(desc)
+        finally:
+            self._registered_descs.clear()
+            # Drop cache references before their owners release registered
+            # host memory; handshake futures may outlive model-runner shutdown.
+            self.device_kv_caches = {}
+            self.host_xfer_buffers = {}
+
+    def _create_nixl_wrapper(self) -> Any:
+        # Each restored copy of the process needs a new agent name.
+        wrapper = self._nixl_wrapper_cls(str(uuid.uuid4()), self._nixl_agent_config)
+        for backend, params in self._nixl_backend_params:
+            wrapper.create_backend(backend, params)
+        return wrapper
+
+    def checkpoint_prepare(self) -> None:
+        # Preparing is refused unless the agent is created at restore.
+        if self._has_agent:
+            logger.warning_once(
+                "This process created its NIXL agent at a checkpoint restore, so "
+                "a checkpoint of it cannot be restored. Preparing and restoring "
+                "in place still works."
+            )
+
+    def checkpoint_restore(self) -> None:
+        """Create a new agent under the restored engine id."""
+        if self._has_agent:
+            # Let pending handshakes finish, then drop the old agent's peers.
+            self._handshake_initiation_executor.submit(lambda: None).result()
+            self._release_local_xfer_handles()
+            for peer in list(self._remote_agents):
+                self._cleanup_remote_engine(peer, log_eviction=False)
+        self.nixl_wrapper = self._create_nixl_wrapper()
+        self._has_agent = True
+        engine_id = self.kv_transfer_config.engine_id
+        assert engine_id is not None
+        local_state: tuple[dict[EngineId, Any], ...] = (
+            self.kv_caches_base_addr,
+            self.dst_num_blocks,
+        )
+        for state in local_state:
+            state[engine_id] = state.pop(self.engine_id)
+        if self.transfer_topo is not None:
+            self.transfer_topo.engine_id = engine_id
+        self.engine_id = engine_id
+
+    def shutdown(self) -> None:
         """Shutdown the connector worker."""
         if not hasattr(self, "_handshake_initiation_executor"):
             # error happens during init, no need to shutdown
@@ -2584,15 +3386,4 @@ class NixlBaseConnectorWorker:
             for handle in handles:
                 self.nixl_wrapper.release_xfer_handle(handle)
         self._recving_transfers.clear()
-        for handle in self.src_xfer_handles_by_block_size.values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        self.src_xfer_handles_by_block_size.clear()
-        for handles in self.src_xfer_handles_by_tp_ratio.values():
-            for handle in handles:
-                self.nixl_wrapper.release_dlist_handle(handle)
-        self.src_xfer_handles_by_tp_ratio.clear()
-        for engine_id in list(self._remote_agents):
-            self._cleanup_remote_engine(engine_id, log_eviction=False)
-        for desc in self._registered_descs:
-            self.nixl_wrapper.deregister_memory(desc)
-        self._registered_descs.clear()
+        self._finish_shutdown()

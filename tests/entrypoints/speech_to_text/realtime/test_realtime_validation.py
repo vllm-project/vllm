@@ -3,24 +3,26 @@
 
 import asyncio
 import json
+import signal
+import threading
 import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pybase64 as base64
 import pytest
 import websockets
+from fastapi import FastAPI
 
-from tests.entrypoints.speech_to_text.conftest import add_attention_backend
-from tests.utils import ROCM_ENV_OVERRIDES, ROCM_EXTRA_ARGS, RemoteOpenAIServer
+from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.assets.audio import AudioAsset
+from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
+from vllm.entrypoints.speech_to_text.realtime.api_router import (
+    router as realtime_router,
+)
+from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
 from vllm.multimodal.media.audio import load_audio
-
-# Increase engine iteration timeout for ROCm where first-use JIT compilation
-# can exceed the default 60s, causing a silent deadlock in feed_tokens.
-REALTIME_ENV_OVERRIDES = {
-    **ROCM_ENV_OVERRIDES,
-    "VLLM_ENGINE_ITERATION_TIMEOUT_S": "600",
-}
+from vllm.outputs import CompletionOutput, RequestOutput
 
 MISTRAL_FORMAT_ARGS = [
     "--tokenizer_mode",
@@ -32,6 +34,46 @@ MISTRAL_FORMAT_ARGS = [
 ] + ROCM_EXTRA_ARGS
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+
+
+def test_realtime_generation_preserves_watermarking(monkeypatch):
+    transcription_outputs = []
+
+    class EngineClient:
+        def generate(self, **kwargs):
+            async def outputs():
+                output = SimpleNamespace(
+                    outputs=[],
+                    prompt_token_ids=[],
+                    is_watermarked=kwargs["sampling_params"].watermarking,
+                )
+                transcription_outputs.append(output)
+                yield output
+
+            return outputs()
+
+    async def streaming_input():
+        chunk: np.ndarray
+        for chunk in ():
+            yield chunk
+
+    async def send(_event):
+        return None
+
+    connection = object.__new__(RealtimeConnection)
+    connection.connection_id = "test"
+    connection.serving = SimpleNamespace(
+        model_cls=SimpleNamespace(realtime_max_tokens=1),
+        engine_client=EngineClient(),
+    )
+    connection.audio_queue = asyncio.Queue()
+    connection._is_connected = True
+    monkeypatch.setattr(connection, "send", send)
+
+    asyncio.run(connection._run_generation(streaming_input(), asyncio.Queue()))
+
+    assert len(transcription_outputs) == 1
+    assert transcription_outputs[0].is_watermarked is None
 
 
 def _get_websocket_url(server: RemoteOpenAIServer) -> str:
@@ -72,20 +114,14 @@ def mary_had_lamb_audio_chunks() -> list[str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
-async def test_multi_chunk_streaming(
-    model_name, mary_had_lamb_audio_chunks, rocm_aiter_fa_attention
-):
+async def test_multi_chunk_streaming(model_name, mary_had_lamb_audio_chunks):
     """Test streaming multiple audio chunks before committing."""
     server_args = ["--enforce-eager", "--max-model-len", "2048"]
 
     if model_name.startswith("mistralai"):
         server_args += MISTRAL_FORMAT_ARGS
 
-    add_attention_backend(server_args, rocm_aiter_fa_attention)
-
-    with RemoteOpenAIServer(
-        model_name, server_args, env_dict=REALTIME_ENV_OVERRIDES
-    ) as remote_server:
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
         ws_url = _get_websocket_url(remote_server)
         async with websockets.connect(ws_url) as ws:
             # Receive session.created
@@ -174,14 +210,14 @@ async def test_multi_chunk_streaming(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_empty_commit_does_not_crash_engine(
-    model_name, mary_had_lamb_audio_chunks, rocm_aiter_fa_attention
+    model_name, mary_had_lamb_audio_chunks
 ):
     """Test that committing without audio does not crash the engine.
 
     Regression test for https://github.com/vllm-project/vllm/issues/34532.
     An empty commit (no prior input_audio_buffer.append) used to trigger
-    ``AssertionError: For realtime you must provide a multimodal_embedding
-    at every step`` which killed the entire engine process, disconnecting
+    `AssertionError: For realtime you must provide a multimodal_embedding
+    at every step` which killed the entire engine process, disconnecting
     every connected client.
     """
     server_args = ["--enforce-eager", "--max-model-len", "2048"]
@@ -189,11 +225,7 @@ async def test_empty_commit_does_not_crash_engine(
     if model_name.startswith("mistralai"):
         server_args += MISTRAL_FORMAT_ARGS
 
-    add_attention_backend(server_args, rocm_aiter_fa_attention)
-
-    with RemoteOpenAIServer(
-        model_name, server_args, env_dict=REALTIME_ENV_OVERRIDES
-    ) as remote_server:
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
         ws_url = _get_websocket_url(remote_server)
 
         # --- First connection: empty commit (no audio appended) ----------
@@ -273,20 +305,14 @@ async def test_empty_commit_does_not_crash_engine(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
-async def test_session_update_invalid_model_returns_error(
-    model_name, rocm_aiter_fa_attention
-):
+async def test_session_update_invalid_model_returns_error(model_name):
     """Test that session.update with an invalid model returns an error."""
     server_args = ["--enforce-eager", "--max-model-len", "2048"]
 
     if model_name.startswith("mistralai"):
         server_args += MISTRAL_FORMAT_ARGS
 
-    add_attention_backend(server_args, rocm_aiter_fa_attention)
-
-    with RemoteOpenAIServer(
-        model_name, server_args, env_dict=REALTIME_ENV_OVERRIDES
-    ) as remote_server:
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
         ws_url = _get_websocket_url(remote_server)
         async with websockets.connect(ws_url) as ws:
             event = await receive_event(ws, timeout=30.0)
@@ -305,9 +331,7 @@ async def test_session_update_invalid_model_returns_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
-async def test_commit_without_session_update_returns_error(
-    model_name, rocm_aiter_fa_attention
-):
+async def test_commit_without_session_update_returns_error(model_name):
     """Test that committing before validating the model returns an error
     and does not fall through to processing."""
     server_args = ["--enforce-eager", "--max-model-len", "2048"]
@@ -315,11 +339,7 @@ async def test_commit_without_session_update_returns_error(
     if model_name.startswith("mistralai"):
         server_args += MISTRAL_FORMAT_ARGS
 
-    add_attention_backend(server_args, rocm_aiter_fa_attention)
-
-    with RemoteOpenAIServer(
-        model_name, server_args, env_dict=REALTIME_ENV_OVERRIDES
-    ) as remote_server:
+    with RemoteOpenAIServer(model_name, server_args) as remote_server:
         ws_url = _get_websocket_url(remote_server)
         async with websockets.connect(ws_url) as ws:
             event = await receive_event(ws, timeout=30.0)
@@ -334,3 +354,120 @@ async def test_commit_without_session_update_returns_error(
             event = await receive_event(ws, timeout=10.0)
             assert event["type"] == "error"
             assert "model_not_validated" in event.get("code", "")
+
+
+class _DrainingEngineClient:
+    """Engine stand-in whose drain lasts until the test releases it."""
+
+    def __init__(self):
+        self.vllm_config = SimpleNamespace(shutdown_timeout=30)
+        self.errored = False
+        self.is_running = True
+        self.should_keep_api_server_alive = False
+        self.drain_started = threading.Event()
+        self.drain_released = threading.Event()
+
+    def shutdown(self, timeout=None):
+        self.drain_started.set()
+        self.drain_released.wait(timeout=30)
+
+    def generate(self, prompt, sampling_params, request_id):
+        async def outputs():
+            async for _ in prompt:
+                completion = CompletionOutput(
+                    index=0,
+                    text=" lamb",
+                    token_ids=[7],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                )
+                yield RequestOutput(
+                    request_id=request_id,
+                    prompt=None,
+                    prompt_token_ids=[1],
+                    prompt_logprobs=None,
+                    outputs=[completion],
+                    finished=False,
+                )
+
+        return outputs()
+
+    async def abort(self, request_id):
+        pass
+
+
+class _RealtimeServing:
+    def __init__(self, engine_client):
+        self.engine_client = engine_client
+        self.model_cls = SimpleNamespace(realtime_max_tokens=1)
+
+    def _is_model_supported(self, model):
+        return model == MODEL_NAME
+
+    async def transcribe_realtime(self, audio_stream, input_stream):
+        async for chunk in audio_stream:
+            yield chunk
+
+
+async def _wait_for(condition, timeout: float = 10.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_realtime_refuses_new_sessions_while_draining():
+    """After SIGTERM, a new session is closed with 1001 (Going Away), and the
+    refusal does not close a session opened before the signal.
+
+    The engine stand-in does not reject requests during shutdown, so this
+    test does not show whether the open session can still transcribe; a real
+    engine aborts requests that reach it after its shutdown begins."""
+    engine_client = _DrainingEngineClient()
+    app = FastAPI()
+    app.include_router(realtime_router)
+    app.state.engine_client = engine_client
+    app.state.openai_serving_realtime = _RealtimeServing(engine_client)
+
+    sock = create_server_socket(("127.0.0.1", 0), reuse_port=False)
+    port = sock.getsockname()[1]
+    url = f"ws://127.0.0.1:{port}/v1/realtime"
+
+    loop = asyncio.get_running_loop()
+    serve_task = asyncio.create_task(
+        serve_http(app, sock, host="127.0.0.1", port=port, log_level="warning")
+    )
+    try:
+        await _wait_for(lambda: getattr(app.state, "server", None) is not None)
+        await _wait_for(lambda: app.state.server.started)
+
+        async with websockets.connect(url) as open_ws:
+            assert (await receive_event(open_ws))["type"] == "session.created"
+            await send_event(open_ws, {"type": "session.update", "model": MODEL_NAME})
+            await send_event(open_ws, {"type": "input_audio_buffer.commit"})
+
+            signal.raise_signal(signal.SIGTERM)
+            await _wait_for(engine_client.drain_started.is_set)
+
+            async with websockets.connect(url) as new_ws:
+                with pytest.raises(websockets.ConnectionClosed):
+                    await receive_event(new_ws)
+                assert new_ws.close_code == 1001
+                assert new_ws.close_reason == "Server shutting down"
+
+            # The connection handles unknown events without the engine.
+            await send_event(open_ws, {"type": "not.an.event"})
+            assert await receive_event(open_ws) == {
+                "type": "error",
+                "error": "Unknown event type: not.an.event",
+                "code": "unknown_event",
+            }
+
+        engine_client.drain_released.set()
+        await (await asyncio.wait_for(serve_task, timeout=10))
+    finally:
+        engine_client.drain_released.set()
+        serve_task.cancel()
+        loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGINT)

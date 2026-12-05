@@ -9,9 +9,6 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 
@@ -29,6 +26,11 @@ async def collective_rpc(raw_request: Request):
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"JSON decode error: {e}",
         ) from e
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="Request body must be a JSON object",
+        )
     method = body.get("method")
     if method is None:
         raise HTTPException(
