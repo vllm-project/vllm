@@ -588,11 +588,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # Full prefix cache hit, or none of the blocks are in a cache group the
         # remote holds layers of: just notify P that we have the blocks we need.
-        read_keys = (
-            range(len(local_block_ids))
-            if self._has_mamba
-            else set(pairs.local if by_region else pairs.group)
-        )
+        read_keys = set(pairs.local if by_region else pairs.group)
         if not any(
             len(ids) > 0 and key in read_keys for key, ids in enumerate(local_block_ids)
         ):

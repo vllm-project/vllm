@@ -271,7 +271,7 @@ Invariants enforced when pairing:
 Decode-side PP is unsupported because completions are counted per
 consumer TP rank. Both connectors therefore require `kv_role="kv_producer"`
 under PP and reject bidirectional transfer, which would make P a receiver.
-Mamba/SSM hybrids are supported under PP in push mode only. DCP in push
+Every PP stage of a Mamba/SSM hybrid must hold an attention layer. DCP in push
 mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated
