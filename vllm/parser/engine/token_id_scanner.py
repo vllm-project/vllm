@@ -77,12 +77,34 @@ class TokenIDScanner:
             return ()
         return tuple(self._decode_token(tid) for tid in token_ids)
 
+    @staticmethod
+    def _match_prefix(expected: str, actual: str) -> tuple[int, int] | None:
+        """Align *expected* and *actual* from index 0, tolerating spaces
+        inserted by context-dependent (e.g. Metaspace) detokenization."""
+        i = 0
+        j = 0
+        n_exp = len(expected)
+        n_act = len(actual)
+        while i < n_exp and j < n_act:
+            if expected[i] == actual[j]:
+                i += 1
+                j += 1
+            elif actual[j] == " ":
+                j += 1
+            else:
+                return None
+        return i, j
+
     def _update_held_back_text(
         self, delta_text: str, token_texts: tuple[str, ...]
     ) -> None:
         expected = self._held_back_text + "".join(token_texts)
         if expected.startswith(delta_text):
             self._held_back_text = expected[len(delta_text) :]
+            return
+        match = self._match_prefix(expected, delta_text)
+        if match is not None and match[1] == len(delta_text):
+            self._held_back_text = expected[match[0] :]
         else:
             self._held_back_text = ""
 
@@ -199,7 +221,17 @@ class TokenIDScanner:
                 self._held_back_text = self._held_back_text[len(effective_text) :]
                 effective_text = ""
             else:
-                self._held_back_text = ""
+                match = self._match_prefix(self._held_back_text, effective_text)
+                if match is None:
+                    self._held_back_text = ""
+                elif match[0] == len(self._held_back_text):
+                    prefix_items.append(TextChunk(effective_text[: match[1]]))
+                    effective_text = effective_text[match[1] :]
+                    self._held_back_text = ""
+                else:
+                    prefix_items.append(TextChunk(effective_text))
+                    self._held_back_text = self._held_back_text[match[0] :]
+                    effective_text = ""
 
         if effective_text:
             results = self._recover_holdback_text(effective_text, results)

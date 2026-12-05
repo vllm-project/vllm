@@ -645,6 +645,75 @@ class TestEndToEndReasoningHoldback:
         assert single_batch == ("thought\nPrefix<channel|>X", "Answer")
         assert partial_release == single_batch
 
+    def test_partial_buffer_release_with_metaspace_leading_space(self):
+        """Metaspace leading spaces in delta_text preserve held-back tracking."""
+        prefix_tok_id = 207
+        chan_tok_id = 208
+        nel_tok_id = 209
+        x_tok_id = 210
+        space_tok_id = 211
+        answer_tok_id = 212
+        config = gemma4_config()
+
+        def make_tok():
+            tok = MagicMock()
+            tok.all_special_tokens = []
+            tok.get_vocab.return_value = {
+                CHANNEL_START: CHANNEL_START_ID,
+                CHANNEL_END: CHANNEL_END_ID,
+            }
+            # Single-token Metaspace decode strips leading space ("Prefix"),
+            # while in-context detokenization after a prompt emits " Prefix".
+            tok.decode.side_effect = lambda ids: {
+                CHANNEL_START_ID: CHANNEL_START,
+                CHANNEL_END_ID: CHANNEL_END,
+                prefix_tok_id: "Prefix",
+                chan_tok_id: "<chan",
+                nel_tok_id: "nel|>",
+                x_tok_id: "X",
+                space_tok_id: "",
+                answer_tok_id: "Answer:",
+            }.get(ids[0], f"tok{ids[0]}")
+            return tok
+
+        def run_batches(batches):
+            engine = StreamingParserEngine(config, make_tok())
+            events = []
+            events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
+            events.extend(engine.feed("thought\n", [10]))
+            for text, tids in batches:
+                events.extend(engine.feed(text, tids))
+            events.extend(engine.finish())
+            reasoning = "".join(
+                e.value for e in events if e.type == EventType.REASONING_CHUNK
+            )
+            content = "".join(
+                e.value for e in events if e.type == EventType.TEXT_CHUNK
+            )
+            return reasoning, content
+
+        stream_ids = [
+            prefix_tok_id,
+            chan_tok_id,
+            nel_tok_id,
+            x_tok_id,
+            CHANNEL_END_ID,
+            space_tok_id,
+            answer_tok_id,
+        ]
+        single_batch = run_batches(
+            [(" Prefix<channel|>X<channel|> Answer:", stream_ids)]
+        )
+        split_batches = run_batches(
+            [
+                (" Prefix", stream_ids[:4]),
+                ("<channel|>X", stream_ids[4:6]),
+                ("<channel|> Answer:", stream_ids[6:]),
+            ]
+        )
+        assert single_batch == ("thought\n Prefix<channel|>X", " Answer:")
+        assert split_batches == single_batch
+
 
 _CHANNEL_START_TAG = "<|channel>"
 _CHANNEL_END_TAG = "<channel|>"
