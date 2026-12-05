@@ -1068,50 +1068,85 @@ class Base(
         mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         return loader.load_weights(weights, mapper=mapper)
 
+    def lora_split_rows(self, module_name: str) -> dict[str, int | None] | None:
+        """The modules a converter splits the adapter's `module_name` into (e.g.
+        Molmo2's fused `att_proj`), named as the LoRA rename mapper names modules, with
+        their rows, `None` for one not on this rank."""
+        weight_names = self._split_weight_names(f"{module_name}.weight")
+        if weight_names is None:
+            return None
+        # The renamings are applied with the converters, like for the weights
+        mapper = self.hf_to_vllm_mapper.get_rename_mapper()
+        mapper = replace(mapper, orig_to_new_renaming=[])
+        pieces = mapper.apply_dict({weight: weight for weight in weight_names})
+        return {
+            name.removesuffix(".weight"): (
+                self._output_size(weight) if self._loaded_by(weight) else None
+            )
+            for name, weight in pieces.items()
+        }
+
+    def _split_weight_names(self, weight: str) -> list[str] | None:
+        """The weights a converter splits the checkpoint's `weight` into, after the
+        renamings. `None` unless a converter splits it into several."""
+        renamings = self.hf_to_vllm_mapper.orig_to_new_renaming
+        converters = self.weight_converters
+        renamed, pattern = rename_source_key(weight, renamings, converters)
+        if pattern is None:
+            return None
+        pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
+        targets = pattern_to_converter[pattern].target_patterns
+        if len(targets) < 2:
+            return None
+        return [renamed.replace(targets[0], target) for target in targets]
+
+    def _loaded_by(self, name: str) -> tuple[nn.Module, ShardIds | None] | None:
+        """The module on this rank that loads the weight `name`, and its shard."""
+        mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
+        if (result := mapper._map_name_with_shard(name)) is None:
+            return None
+        fused, shard_id = result
+        if is_pp_missing_parameter(fused, self):
+            return None
+        try:
+            module = self.get_submodule(fused.rpartition(".")[0])
+        except AttributeError:
+            return None
+        # A LoRA layer wraps it after the first load (e.g. reloading weights)
+        if isinstance(module, BaseLayerWithLoRA):
+            module = module.base_layer
+        return module, shard_id
+
+    def _output_size(self, name: str) -> int:
+        """The full output size of the linear that loads `name`: what `Split` reads,
+        and what the pieces of the module's other tensors and LoRAs are sized by.
+        vLLM's linears keep it when sharded or fused."""
+        module, shard_id = self._loaded_by(name) or (None, None)
+        if isinstance(module, LinearBase) and shard_id is None:
+            return module.output_size
+        if isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
+            kv_heads = module.total_num_kv_heads
+            return {
+                "q": module.total_num_heads * module.head_size,
+                "k": kv_heads * module.head_size,
+                "v": kv_heads * module.v_head_size,
+            }[shard_id]
+        if isinstance(module, MergedColumnParallelLinear) and isinstance(shard_id, int):
+            return module.output_sizes[shard_id]
+        raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
+
     def _apply_conversion_mapping(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         """Apply the supported Transformers renamings and conversions to the weights."""
         renamings = self.hf_to_vllm_mapper.orig_to_new_renaming
         converters = self.weight_converters
-        mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
-
-        def loaded_by(name: str) -> tuple[nn.Module, ShardIds | None] | None:
-            if (result := mapper._map_name_with_shard(name)) is None:
-                return None
-            fused, shard_id = result
-            if is_pp_missing_parameter(fused, self):
-                return None
-            try:
-                module = self.get_submodule(fused.rpartition(".")[0])
-            except AttributeError:
-                return None
-            # A LoRA layer wraps it after the first load (e.g. reloading weights)
-            if isinstance(module, BaseLayerWithLoRA):
-                module = module.base_layer
-            return module, shard_id
 
         def get_parameter(name: str) -> torch.Tensor:
             """A tensor with the full output size of the linear that loads `name`,
-            which `Split` reads. vLLM's linears keep it when sharded or fused."""
-            module, shard_id = loaded_by(name) or (None, None)
-            if isinstance(module, LinearBase) and shard_id is None:
-                size = module.output_size
-            elif isinstance(module, QKVParallelLinear) and isinstance(shard_id, str):
-                kv_heads = module.total_num_kv_heads
-                size = {
-                    "q": module.total_num_heads * module.head_size,
-                    "k": kv_heads * module.head_size,
-                    "v": kv_heads * module.v_head_size,
-                }[shard_id]
-            elif isinstance(module, MergedColumnParallelLinear) and isinstance(
-                shard_id, int
-            ):
-                size = module.output_sizes[shard_id]
-            else:
-                raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
-            return torch.empty(size, device="meta")
+            which `Split` reads."""
+            return torch.empty(self._output_size(name), device="meta")
 
         def split_like_weight(
             name: str, tensor: torch.Tensor
@@ -1124,22 +1159,16 @@ class Base(
             module, _, param_name = name.rpartition(".")
             if param_name == "weight":
                 return None
-            weight, pattern = rename_source_key(
-                f"{module}.weight", renamings, converters
-            )
-            if pattern is None or (loader := loaded_by(weight)) is None:
-                return None
-            targets = pattern_to_converter[pattern].target_patterns
-            if len(targets) < 2:
+            weight_names = self._split_weight_names(f"{module}.weight")
+            if not weight_names or (loader := self._loaded_by(weight_names[0])) is None:
                 return None
             if (param := getattr(loader[0], param_name, None)) is None:
                 return None
-            weight_names = [weight.replace(targets[0], t) for t in targets]
             names = [w.removesuffix("weight") + param_name for w in weight_names]
             dim = getattr(param, "output_dim", None)
             if dim is None or isinstance(param, PerTensorScaleParameter):
                 return dict.fromkeys(names, tensor)
-            sizes = [get_parameter(w).shape[0] for w in weight_names]
+            sizes = [self._output_size(w) for w in weight_names]
             if isinstance(param, BlockQuantScaleParameter):
                 block_size = loader[0].weight_block_size
                 sizes = [adjust_block_scale_shard(block_size, s, 0)[0] for s in sizes]
@@ -1162,7 +1191,10 @@ class Base(
                 continue
             renamed, converter_pattern = rename_source_key(name, renamings, converters)
             # Left for the loader to drop or report if no module here loads it
-            if converter_pattern is None or (loader := loaded_by(renamed)) is None:
+            if (
+                converter_pattern is None
+                or (loader := self._loaded_by(renamed)) is None
+            ):
                 yield renamed, tensor
                 continue
             converter = pattern_to_converter[converter_pattern]
