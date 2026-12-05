@@ -2482,6 +2482,53 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
         producer.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_failed_send_leaves_blocks_expirable():
+    """A send that raises must not keep its blocks marked as sending."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [256]
+        producer.kv_block_len_per_layer = [256]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+        sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+
+        send_meta = SendBlockMeta(
+            p_req_id="p-req",
+            transfer_id="xfer",
+            local_block_ids=[[1]],
+            ready=asyncio.Event(),
+            expire_time=time.perf_counter() - 1,
+        )
+        send_meta.ready.set()
+        producer.reqs_need_send["xfer"] = send_meta
+        metadata = _xfer_meta(
+            [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+            {"d-req": ("xfer", [[100]])},
+        )
+        sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+        with (
+            patch.object(
+                producer, "_send_blocks", side_effect=RuntimeError("bad result")
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            await producer.send_kv_to_decode(b"consumer", sock, metadata)
+
+        assert send_meta.sending == 0
+        producer._expire_sends()
+        assert producer.get_finished()[0] == {"p-req"}
+
+        producer.sender_loop = sender_loop
+        producer.shutdown()
+
+
 # A P worker that takes one pull and never answers it.
 _SILENT_PREFILL_WORKER = """
 import zmq
