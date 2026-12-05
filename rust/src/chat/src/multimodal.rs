@@ -51,6 +51,9 @@ pub(crate) mod preprocessed;
 mod tensor;
 mod timing;
 mod video;
+mod video_pruning;
+
+pub use video_pruning::VideoPruningRate;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
@@ -76,6 +79,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    video_pruning_rate: Option<VideoPruningRate>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -285,6 +289,7 @@ struct ResolvedPlaceholder {
     marker_token_ids: Vec<u32>,
     /// The model-declared embed token ID marked in `is_embed` masks.
     embed_token_id: u32,
+    embed_all_tokens: bool,
 }
 
 impl ResolvedPlaceholder {
@@ -311,6 +316,7 @@ impl ResolvedPlaceholder {
             token,
             marker_token_ids,
             embed_token_id,
+            embed_all_tokens: false,
         })
     }
 }
@@ -700,6 +706,7 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            video_pruning_rate: None,
         }))
     }
 

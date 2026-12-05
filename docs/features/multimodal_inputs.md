@@ -391,6 +391,13 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
     are rejected at startup. Enabling video pruning also disables encoder CUDA
     graphs, since the retained token count becomes data-dependent.
 
+The Rust frontend supports EVS for Nemotron VL videos. Pass
+`--video-pruning-rate` to `vllm-rs serve` before the `--` engine-argument
+separator so the frontend and managed engine use the same rate. For a separate
+engine or `vllm-rs render`, configure the same rate on both processes.
+When using an engine configuration file, also set the rate on the frontend.
+Other Rust multimodal processors reject a positive pruning rate.
+
 ### Audio Inputs
 
 You can pass a tuple `(array, sampling_rate)` to the `'audio'` field of the multi-modal dictionary.

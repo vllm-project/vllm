@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use expect_test::expect;
+use thiserror_ext::AsReport as _;
 use vllm_chat::multimodal::MmModality;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -338,6 +339,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        video_pruning_rate: None,
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -2589,6 +2591,7 @@ fn frontend_args_accept_json() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        video_pruning_rate: None,
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -4176,6 +4179,7 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        video_pruning_rate: None,
                         media: MediaArgs {
                             media_cache: None,
                             media_fetch_max_retries: None,
@@ -4499,6 +4503,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                video_pruning_rate: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4661,6 +4666,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                video_pruning_rate: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4926,6 +4932,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
+                video_pruning_rate: None,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5228,6 +5235,97 @@ fn tokens_only_implies_scale_out_and_skip_tokenizer_init() {
     let config = args.into_config();
     assert!(config.server.api_server_options.enable_scale_out);
     assert!(config.server.skip_tokenizer_init);
+}
+
+#[test]
+fn video_pruning_rate_reaches_frontend_engine_and_render() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "nemotron",
+        "--video-pruning-rate",
+        "0.5",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args")
+    };
+    assert_eq!(
+        args.to_server_config().video_pruning_rate.map(f64::from),
+        Some(0.5)
+    );
+    let engine = args.to_managed_engine_config(5555, &topology(&args), None, None);
+    let forwarded = engine
+        .python_args
+        .windows(2)
+        .filter(|args| args[0] == "--video-pruning-rate")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        forwarded,
+        [vec!["--video-pruning-rate".to_owned(), "0.5".to_owned()].as_slice()]
+    );
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "nemotron",
+        "--video-pruning-rate",
+        "0.5",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args")
+    };
+    assert_eq!(
+        args.into_config().video_pruning_rate.map(f64::from),
+        Some(0.5)
+    );
+    assert_eq!(
+        parse_runtime_args_json(r#"{"model_tag":"nemotron","video_pruning_rate":0.5}"#)
+            .unwrap()
+            .video_pruning_rate
+            .map(f64::from),
+        Some(0.5)
+    );
+
+    for value in ["-0.1", "1", "NaN", "inf"] {
+        assert!(
+            Cli::try_parse_from([
+                "vllm-rs",
+                "serve",
+                "nemotron",
+                &format!("--video-pruning-rate={value}"),
+            ])
+            .is_err()
+        );
+    }
+    for value in [-0.1, 1.0] {
+        assert!(
+            parse_runtime_args_json(&format!(
+                r#"{{"model_tag":"nemotron","video_pruning_rate":{value}}}"#
+            ))
+            .is_err()
+        );
+    }
+    for name in [
+        "--video-pruning-rate",
+        "--video_pruning_rate",
+        "--video-pruning_rate",
+        "--video_pruning-rate",
+        "--video-pruning-r",
+        "--video_pruning_r",
+    ] {
+        let equals = format!("{name}=0.5");
+        for flags in [vec![name, "0.5"], vec![equals.as_str()]] {
+            let mut args = vec!["vllm-rs", "serve", "nemotron", "--"];
+            args.extend(flags);
+            let error = Cli::try_parse_from(&args).unwrap_err();
+            assert!(error.to_report_string().contains("pass --video-pruning-rate before --"));
+            args.insert(3, "--headless");
+            Cli::try_parse_from(&args)
+                .expect("headless serving has no frontend prompt preparation");
+        }
+    }
 }
 
 #[test]
