@@ -177,6 +177,67 @@ async def test_derender_chat_returns_requested_prompt_token_ids(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "return_weight_versions", [False, True], ids=["opt-out", "opt-in"]
+)
+@pytest.mark.parametrize(
+    ("stream", "server"),
+    [
+        pytest.param(False, [], id="non-streaming"),
+        pytest.param(True, [], id="streaming"),
+        pytest.param(
+            True,
+            ["--enable-auto-tool-choice", "--tool-call-parser", "hermes"],
+            id="streaming-with-parser",
+        ),
+    ],
+    indirect=["server"],
+)
+async def test_derender_chat_weight_versions(client, stream, return_weight_versions):
+    """Requested weight-version spans survive conversion to a chat choice."""
+    prompt_ids = (await _render_chat(client))["token_ids"]
+    token_ids = prompt_ids[:3]
+    spans = [
+        {"version": "step-10", "start": 0, "end": 2},
+        {"version": "step-11", "start": 2, "end": 3},
+    ]
+    body = {
+        "model": MODEL_NAME,
+        "stream": stream,
+        "chat_request": {
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "return_weight_versions": return_weight_versions,
+        },
+    }
+    generate_response = _make_generate_response(token_ids)
+    if stream:
+        body["prompt_token_ids"] = prompt_ids
+        body["generate_chunk"] = {
+            "request_id": generate_response["request_id"],
+            "choices": [{"index": 0, "token_ids": token_ids}],
+        }
+        response = await client.post("/v1/chat/completions/derender", json=body)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["chunk"]["choices"][0].get("weight_versions") is None
+        body["stream_state"] = data["stream_state"]
+
+        # A finish-only chunk still carries spans for the full output.
+        generate_response = _make_generate_response([])
+        body["generate_chunk"] = generate_response
+    else:
+        body["generate_response"] = generate_response
+    generate_response["choices"][0]["weight_versions"] = spans
+
+    response = await client.post("/v1/chat/completions/derender", json=body)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    choice = (data["chunk"] if stream else data)["choices"][0]
+    assert choice.get("weight_versions") == (spans if return_weight_versions else None)
+
+
+@pytest.mark.asyncio
 async def test_derender_completion_passes_stop_reason_through(client):
     gen_req = await _render_completion(client, "Hello world")
     generate_response = _make_completion_generate_response(
