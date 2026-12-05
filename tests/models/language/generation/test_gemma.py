@@ -86,6 +86,67 @@ def test_gemma4_dspark_loads_confidence_head(
     torch.testing.assert_close(model.compute_confidence(hidden, markov), expected)
 
 
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize("explicit_target_hidden", [True, False])
+def test_gemma4_dspark_narrow_hidden_and_draft_vocab(
+    monkeypatch, explicit_target_hidden: bool
+) -> None:
+    """Narrow hidden_size projects from target_hidden_size, and draft_vocab_size
+    sizes lm_head/markov_w2 and loads d2t for draft->target ID remapping."""
+    config = SimpleNamespace(
+        vocab_size=128,
+        draft_vocab_size=64,
+        hidden_size=8,
+        target_layer_ids=[0, 1, 2],
+        num_hidden_layers=0,
+        rms_norm_eps=1e-6,
+        markov_rank=4,
+    )
+    if explicit_target_hidden:
+        config.target_hidden_size = 16
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            get_hidden_size=lambda: 16,
+            get_vocab_size=lambda: 128,
+        ),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=config),
+        ),
+    )
+    monkeypatch.setattr(Gemma4DSparkModel, "_build_fused_kv_buffers", lambda _: None)
+    model = Gemma4DSparkForCausalLM(vllm_config=cast(VllmConfig, vllm_config))
+
+    assert model.model.fc.weight.shape == (8, 16 * 3)
+    assert model.lm_head.org_vocab_size == 64
+    assert model.lm_head.weight.shape == (64, 8)
+    assert model.logits_processor.org_vocab_size == 64
+    assert model.model.markov_head.markov_w2.org_vocab_size == 64
+    assert model.model.markov_head.markov_w2.weight.shape == (64, 4)
+    assert model.draft_id_to_target_id is not None
+    assert model.draft_id_to_target_id.shape == (64,)
+
+    target_ids = torch.arange(64) * 2
+    d2t = target_ids - torch.arange(64)
+    loaded = model.load_weights(
+        [
+            ("d2t", d2t),
+            ("t2d", torch.zeros(128, dtype=torch.bool)),
+            ("embed_tokens.weight", torch.zeros(128, 8, dtype=torch.bfloat16)),
+            ("lm_head.weight", torch.zeros(64, 8, dtype=torch.bfloat16)),
+        ]
+    )
+    assert loaded == {
+        "draft_id_to_target_id",
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+    }
+    assert getattr(model, "has_own_lm_head", False) is True
+    assert getattr(model, "has_own_embed_tokens", False) is True
+    assert torch.equal(model.map_draft_to_target(torch.arange(64)), target_ids)
+
+
 @pytest.mark.cpu_test
 def test_gemma4_attention_mapper() -> None:
     """Layers with a qkv_proj pack q/k/v; `attention_k_eq_v` full-attention

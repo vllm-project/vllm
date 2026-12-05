@@ -45,8 +45,38 @@ __device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float 
     return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
 }
 
+__device__ __forceinline__ float rcp_approx_ftz(float a) {
+    float b;
+    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(b) : "f"(a));
+    return b;
+}
+
+__device__ __forceinline__ uint16_t pack_fp4x4(float a, float b, float c, float d) {
+    uint32_t out;
+    asm volatile(
+        "{\n"
+        ".reg .b8 b0;\n"
+        ".reg .b8 b1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "mov.b32 %0, {b0, b1, b0, b1};\n"
+        "}"
+        : "=r"(out)
+        : "f"(a), "f"(b), "f"(c), "f"(d));
+    return static_cast<uint16_t>(out & 0xffffu);
+}
+
+// Match csrc/nvfp4_kv_cache_kernels.cu::swizzle_scale_offset for SM100 trtllm-gen V scales.
+__device__ __forceinline__ int swizzle_nvfp4_v_scale_offset(
+    int t, int s, int scale_dim) {
+    const int s_group = scale_dim / 4;
+    const int swizzled_t = (t / 4) * 4 + (s / s_group);
+    const int swizzled_s = (s % s_group) * 4 + (t % 4);
+    return swizzled_t * scale_dim + swizzled_s;
+}
+
 template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool COS_SIN_FP32,
-          bool SINGLE_STORE = false>
+          bool SINGLE_STORE = false, bool KV_NVFP4 = false>
 __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
     const __nv_bfloat16* __restrict__ qkv_ptr,
     const int64_t* __restrict__ positions_ptr,
@@ -229,6 +259,84 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
                 *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
             *reinterpret_cast<uint4*>(dst + col_base) = o0;
             *reinterpret_cast<uint4*>(dst + HALF + col_base) = o1;
+        }
+    };
+
+    // Store a BF16-rounded head vector into an NVFP4 paged KV cache
+    // ([K_data | K_scale | V_data | V_scale], matching reshape_and_cache_nvfp4).
+    // Valid for HEAD_DIM == 256 (P == 4 elements/lane => 4 lanes = 16-elt group).
+    auto store_nvfp4_halves = [&](bool is_k_side, int kv_head_idx,
+                                  int64_t block_idx, int64_t block_off,
+                                  const float y0[P], const float y1[P],
+                                  float sf_scale_val) {
+        if constexpr (KV_NVFP4 && P == 4) {
+            constexpr int DATA_DIM = HEAD_DIM / 2;
+            constexpr int SCALE_DIM = HEAD_DIM / 16;
+            constexpr int FULL_DIM = DATA_DIM + SCALE_DIM;
+            const int64_t side_bytes =
+                static_cast<int64_t>(num_kv_heads) * block_size * FULL_DIM;
+            const int64_t data_per_kv =
+                static_cast<int64_t>(num_kv_heads) * block_size * DATA_DIM;
+            const bool is_hnd = (kv_stride_head > kv_stride_tok);
+            const int64_t data_head_stride =
+                is_hnd ? static_cast<int64_t>(block_size) * DATA_DIM : DATA_DIM;
+            const int64_t data_tok_stride =
+                is_hnd ? DATA_DIM : static_cast<int64_t>(num_kv_heads) * DATA_DIM;
+            const int64_t scale_head_stride =
+                is_hnd ? static_cast<int64_t>(block_size) * SCALE_DIM : SCALE_DIM;
+            const int64_t scale_tok_stride =
+                is_hnd ? SCALE_DIM : static_cast<int64_t>(num_kv_heads) * SCALE_DIM;
+
+            uint8_t* side_base = kv_cache_ptr + block_idx * kv_stride_block
+                               + (is_k_side ? 0 : side_bytes);
+            uint8_t* data_dst = side_base
+                              + static_cast<int64_t>(kv_head_idx) * data_head_stride
+                              + block_off * data_tok_stride;
+            uint8_t* scale_head_base = side_base + data_per_kv
+                                     + static_cast<int64_t>(kv_head_idx) * scale_head_stride;
+
+            const int group_in_half = lane >> 2;
+            const int sub = lane & 3;
+            const float inv_six = rcp_approx_ftz(6.0f);
+            const float inv_sf_scale = rcp_approx_ftz(sf_scale_val);
+
+            auto quant_and_store_half = [&](const float y[P], int group_idx) {
+                float vec_max = fmaxf(
+                    fmaxf(fabsf(y[0]), fabsf(y[1])),
+                    fmaxf(fabsf(y[2]), fabsf(y[3])));
+                vec_max = fmaxf(vec_max, __shfl_xor_sync(0xffffffffu, vec_max, 1));
+                vec_max = fmaxf(vec_max, __shfl_xor_sync(0xffffffffu, vec_max, 2));
+
+                const float sf_raw = sf_scale_val * (vec_max * inv_six);
+                const __nv_fp8_e4m3 sf_e4m3 = __nv_fp8_e4m3(sf_raw);
+                uint8_t sf_byte;
+                reinterpret_cast<__nv_fp8_e4m3&>(sf_byte) = sf_e4m3;
+                const float sf_q = float(sf_e4m3);
+                const float out_scale = (sf_q != 0.0f)
+                    ? rcp_approx_ftz(sf_q * inv_sf_scale)
+                    : 0.0f;
+
+                const uint16_t packed = pack_fp4x4(
+                    y[0] * out_scale, y[1] * out_scale,
+                    y[2] * out_scale, y[3] * out_scale);
+                *reinterpret_cast<uint16_t*>(data_dst + group_idx * 8 + sub * 2) = packed;
+
+                if (sub == 0) {
+                    if (is_k_side) {
+                        scale_head_base[block_off * scale_tok_stride + group_idx] = sf_byte;
+                    } else {
+                        const int sw = swizzle_nvfp4_v_scale_offset(
+                            static_cast<int>(block_off), group_idx, SCALE_DIM);
+                        const int sw_t = sw / SCALE_DIM;
+                        const int sw_s = sw % SCALE_DIM;
+                        scale_head_base[static_cast<int64_t>(sw_t) * scale_tok_stride + sw_s] =
+                            sf_byte;
+                    }
+                }
+            };
+
+            quant_and_store_half(y0, group_in_half);
+            quant_and_store_half(y1, (SCALE_DIM / 2) + group_in_half);
         }
     };
 
@@ -420,16 +528,23 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
         if (write_cache) {
             const int64_t block_idx = slot / block_size;
             const int64_t block_off = slot - block_idx * block_size;
-            uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
-                            + static_cast<int64_t>(kv_head) * kv_stride_head
-                            + block_off * kv_stride_tok;
-            store_fp8_halves(kv_dst + HEAD_DIM, v0_bf, v1_bf, inv_v_scale);
-            store_fp8_halves(kv_dst, k0, k1, inv_k_scale);
+            if constexpr (KV_NVFP4) {
+                store_nvfp4_halves(false, kv_head, block_idx, block_off, v0_bf, v1_bf, inv_v_scale);
+                store_nvfp4_halves(true, kv_head, block_idx, block_off, k0, k1, inv_k_scale);
+            } else {
+                uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
+                                + static_cast<int64_t>(kv_head) * kv_stride_head
+                                + block_off * kv_stride_tok;
+                store_fp8_halves(kv_dst + HEAD_DIM, v0_bf, v1_bf, inv_v_scale);
+                store_fp8_halves(kv_dst, k0, k1, inv_k_scale);
+            }
         }
-        if (write_scratch) {
-            const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
-            store_fp8_halves(v_scratch_ptr + sc_off, v0_bf, v1_bf, inv_v_scale);
-            store_fp8_halves(k_scratch_ptr + sc_off, k0, k1, inv_k_scale);
+        if constexpr (!KV_NVFP4) {
+            if (write_scratch) {
+                const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
+                store_fp8_halves(v_scratch_ptr + sc_off, v0_bf, v1_bf, inv_v_scale);
+                store_fp8_halves(k_scratch_ptr + sc_off, k0, k1, inv_k_scale);
+            }
         }
         return;
     }
@@ -475,19 +590,26 @@ __global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
     if (write_cache) {
         const int64_t block_idx = slot / block_size;
         const int64_t block_off = slot - block_idx * block_size;
-        uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
-                        + static_cast<int64_t>(kv_head) * kv_stride_head
-                        + block_off * kv_stride_tok
-                        + (is_k ? 0 : HEAD_DIM);
-        store_fp8_halves(kv_dst, y0, y1, inv_scale);
+        if constexpr (KV_NVFP4) {
+            store_nvfp4_halves(is_k, kv_head, block_idx, block_off, y0, y1, inv_scale);
+        } else {
+            uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
+                            + static_cast<int64_t>(kv_head) * kv_stride_head
+                            + block_off * kv_stride_tok
+                            + (is_k ? 0 : HEAD_DIM);
+            store_fp8_halves(kv_dst, y0, y1, inv_scale);
+        }
     }
-    if (write_scratch) {
-        const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
-        store_fp8_halves((is_k ? k_scratch_ptr : v_scratch_ptr) + sc_off, y0, y1, inv_scale);
+    if constexpr (!KV_NVFP4) {
+        if (write_scratch) {
+            const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
+            store_fp8_halves((is_k ? k_scratch_ptr : v_scratch_ptr) + sc_off, y0, y1, inv_scale);
+        }
     }
 }
 
-template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool SINGLE_STORE = false>
+template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool SINGLE_STORE = false,
+          bool KV_NVFP4 = false>
 void dispatch_cs(
     const void* qkv_ptr,
     const int64_t* positions_ptr,
@@ -523,7 +645,7 @@ void dispatch_cs(
                     static_cast<unsigned int>(num_tokens),
                     1);
     if (cos_sin_is_fp32) {
-        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, true, SINGLE_STORE>
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, true, SINGLE_STORE, KV_NVFP4>
             <<<grid, block, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
                 positions_ptr,
@@ -551,7 +673,7 @@ void dispatch_cs(
                 kv_stride_tok,
                 eps);
     } else {
-        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, false, SINGLE_STORE>
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, false, SINGLE_STORE, KV_NVFP4>
             <<<grid, block, 0, stream>>>(
                 reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
                 positions_ptr,
@@ -782,6 +904,98 @@ extern "C" int launch_gemma4_qkv_norm_rope_kv_single_store_v1(
             num_q_heads, num_kv_heads,
             rope_angles, block_size, kv_stride_block, kv_stride_head,
             kv_stride_tok, eps, stream);
+    }
+    return 0;
+}
+
+// NVFP4 KV-cache mode (head_dim 256, SM100 trtllm-gen page layout
+// [K_data | K_scale | V_data | V_scale] with linear K scales and swizzled V
+// scales, matching reshape_and_cache_nvfp4 DEFAULT). Same 30-arg ABI.
+extern "C" int launch_gemma4_qkv_norm_rope_kv_nvfp4_v1(
+    const void* qkv_ptr,
+    const int64_t* positions_ptr,
+    const void* cos_sin_ptr,
+    int cos_sin_is_fp32,
+    const void* q_norm_w_ptr,
+    const void* k_norm_w_ptr,
+    const int64_t* slot_mapping_ptr,
+    const float* q_scale_ptr,
+    const float* k_scale_ptr,
+    const float* v_scale_ptr,
+    void* q_out_ptr,
+    void* kv_cache_ptr,
+    void* k_scratch_ptr,
+    void* v_scratch_ptr,
+    int64_t num_tokens,
+    int64_t num_slot_tokens,
+    int64_t tree_token_start,
+    int64_t tree_token_end,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rope_angles,
+    int k_eq_v,
+    int q_out_fp8,
+    int block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_head,
+    int64_t kv_stride_tok,
+    float eps,
+    void* stream_ptr) {
+    if (head_dim != 256 || k_scratch_ptr != nullptr || v_scratch_ptr != nullptr) {
+        return -1;
+    }
+    if (kv_cache_ptr != nullptr && (block_size <= 0 || block_size % 4 != 0)) {
+        return -1;
+    }
+    if (num_tokens <= 0) {
+        return 0;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (k_eq_v) {
+        if (q_out_fp8) {
+            dispatch_cs<256, true, true, false, true>(
+                qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                num_q_heads, num_kv_heads,
+                rope_angles, block_size, kv_stride_block, kv_stride_head,
+                kv_stride_tok, eps, stream);
+        } else {
+            dispatch_cs<256, true, false, false, true>(
+                qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                num_q_heads, num_kv_heads,
+                rope_angles, block_size, kv_stride_block, kv_stride_head,
+                kv_stride_tok, eps, stream);
+        }
+    } else {
+        if (q_out_fp8) {
+            dispatch_cs<256, false, true, false, true>(
+                qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                num_q_heads, num_kv_heads,
+                rope_angles, block_size, kv_stride_block, kv_stride_head,
+                kv_stride_tok, eps, stream);
+        } else {
+            dispatch_cs<256, false, false, false, true>(
+                qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                num_q_heads, num_kv_heads,
+                rope_angles, block_size, kv_stride_block, kv_stride_head,
+                kv_stride_tok, eps, stream);
+        }
     }
     return 0;
 }

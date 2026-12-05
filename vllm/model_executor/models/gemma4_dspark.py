@@ -170,8 +170,14 @@ class Gemma4DSparkModel(DFlashQwen3Model):
             torch.tensor(config.hidden_size**0.5, dtype=vllm_config.model_config.dtype),
             persistent=False,
         )
+        target_hidden_size = getattr(config, "target_hidden_size", None)
+        if target_hidden_size is None:
+            get_hidden_size = getattr(vllm_config.model_config, "get_hidden_size", None)
+            target_hidden_size = (
+                get_hidden_size() if callable(get_hidden_size) else config.hidden_size
+            )
         self.fc = ReplicatedLinear(
-            config.hidden_size * len(self.target_layer_ids),
+            target_hidden_size * len(self.target_layer_ids),
             config.hidden_size,
             bias=False,
             return_bias=False,
@@ -197,6 +203,10 @@ class Gemma4DSparkModel(DFlashQwen3Model):
             draft_vocab_size,
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
+            quant_config=quant_config,
+            retain_weight_for_gather=(
+                getattr(config, "dspark_draft_topk", None) is not None
+            ),
         )
         self.confidence_head: DSparkConfidenceHead | None = None
         if getattr(config, "enable_confidence_head", False):
@@ -312,16 +322,29 @@ class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
         self.model = Gemma4DSparkModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        draft_vocab_size = (
+            getattr(self.config, "draft_vocab_size", None) or self.config.vocab_size
+        )
         self.lm_head = ParallelLMHead(
-            self.config.vocab_size,
+            draft_vocab_size,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(
-            self.config.vocab_size,
+            draft_vocab_size,
             soft_cap=getattr(self.config, "final_logit_softcapping", None),
         )
-        self.draft_id_to_target_id = None
+        get_vocab_size = getattr(vllm_config.model_config, "get_vocab_size", None)
+        self.target_vocab_size = (
+            get_vocab_size() if callable(get_vocab_size) else self.config.vocab_size
+        )
+        if draft_vocab_size < self.target_vocab_size:
+            self.draft_id_to_target_id = nn.Parameter(
+                torch.zeros(draft_vocab_size, dtype=torch.long),
+                requires_grad=False,
+            )
+        else:
+            self.draft_id_to_target_id = None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked = [("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1)]
@@ -329,7 +352,17 @@ class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         for name, w in weights:
-            if "lm_head" not in name:
+            # t2d is training-only; the draft remaps via d2t at sampling time.
+            if name in ("t2d", "model.t2d"):
+                continue
+            if name in (
+                "d2t",
+                "model.d2t",
+                "draft_id_to_target_id",
+                "model.draft_id_to_target_id",
+            ):
+                name = "draft_id_to_target_id"
+            elif "lm_head" not in name:
                 name = "model." + name
             for pn, wn, shard in stacked:
                 if wn in name and (mapped := name.replace(wn, pn)) in params:
@@ -341,4 +374,8 @@ class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
                     p = params[name]
                     getattr(p, "weight_loader", default_weight_loader)(p, w)
                     loaded.add(name)
+                    if "lm_head" in name:
+                        self.has_own_lm_head = True
+                    if "embed_tokens" in name:
+                        self.has_own_embed_tokens = True
         return loaded

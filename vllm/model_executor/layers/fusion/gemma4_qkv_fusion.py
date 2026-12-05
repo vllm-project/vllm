@@ -25,6 +25,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 _SINGLE_STORE_SYMBOL = "launch_gemma4_qkv_norm_rope_kv_single_store_v1"
+_NVFP4_SYMBOL = "launch_gemma4_qkv_norm_rope_kv_nvfp4_v1"
 
 
 def _find_nvcc() -> str | None:
@@ -169,19 +170,46 @@ def _load_qkv_single_store_launcher():
     return fn
 
 
+@functools.lru_cache(maxsize=1)
+def _load_qkv_nvfp4_launcher():
+    """The NVFP4 KV-cache entry point (head_dim 256, SM100 trtllm-gen),
+    from the same library and with the same arguments as the default one."""
+    base_fn = _load_qkv_cuda_launcher()
+    cap = current_platform.get_device_capability()
+    so_path = None if cap is None else _resolve_qkv_cuda_so(cap.major, cap.minor)
+    if base_fn is None or so_path is None:
+        return None
+    fn = getattr(ctypes.CDLL(str(so_path)), _NVFP4_SYMBOL, None)
+    if fn is None:
+        logger.warning(
+            "%s has no %s; falling back to unfused NVFP4 KV path.",
+            so_path,
+            _NVFP4_SYMBOL,
+        )
+        return None
+    fn.argtypes = base_fn.argtypes
+    fn.restype = ctypes.c_int
+    return fn
+
+
 def is_gemma4_qkv_fusion_supported(
     head_dim: int,
     kv_cache_dtype: str,
     is_neox_style: bool,
+    *,
+    nvfp4_trtllm: bool = False,
 ) -> bool:
-    return (
+    if not (
         current_platform.is_cuda()
         and current_platform.has_device_capability(100)
-        and head_dim in (256, 512)
-        and kv_cache_dtype in ("fp8", "fp8_e4m3")
         and is_neox_style
-        and _load_qkv_cuda_launcher() is not None
-    )
+    ):
+        return False
+    if kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        return head_dim in (256, 512) and _load_qkv_cuda_launcher() is not None
+    if kv_cache_dtype == "nvfp4" and nvfp4_trtllm:
+        return head_dim == 256 and _load_qkv_nvfp4_launcher() is not None
+    return False
 
 
 def _gemma4_qkv_norm_rope_kv_scatter(
@@ -200,7 +228,10 @@ def _gemma4_qkv_norm_rope_kv_scatter(
     q_out_fp8: bool,
     eps: float,
     k_eq_v_single_store: bool = False,
+    kv_nvfp4: bool = False,
 ) -> torch.Tensor:
+    if k_eq_v_single_store and kv_nvfp4:
+        raise ValueError("k_eq_v_single_store and kv_nvfp4 are mutually exclusive.")
     resolved_name = _resolve_layer_name(layer_name)
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         resolved_name
@@ -211,6 +242,8 @@ def _gemma4_qkv_norm_rope_kv_scatter(
 
     if k_eq_v_single_store:
         cuda_fn = _load_qkv_single_store_launcher()
+    elif kv_nvfp4:
+        cuda_fn = _load_qkv_nvfp4_launcher()
     else:
         cuda_fn = _load_qkv_cuda_launcher()
     assert cuda_fn is not None
@@ -243,6 +276,21 @@ def _gemma4_qkv_norm_rope_kv_scatter(
                 raise ValueError(
                     "K == V single store needs [num_blocks, num_kv_heads, "
                     f"block_size, {row_bytes}] rows, got {tuple(kv_cache.shape)}."
+                )
+        elif kv_nvfp4:
+            full_dim = head_dim // 2 + head_dim // 16
+            expected_hnd = (block_size * full_dim, full_dim, 1)
+            expected_nhd = (full_dim, 2 * num_kv_heads * full_dim, 1)
+            if (
+                kv_cache.shape[1] != 2 * num_kv_heads
+                or kv_cache.shape[3] != full_dim
+                or block_size % 4 != 0
+                or kv_cache.stride()[1:] not in (expected_hnd, expected_nhd)
+            ):
+                raise ValueError(
+                    "NVFP4 fused QKV needs dense [num_blocks, 2*num_kv_heads, "
+                    f"block_size (multiple of 4), {full_dim}] pages, got shape "
+                    f"{tuple(kv_cache.shape)}, stride {kv_cache.stride()}."
                 )
         s0, s1, s2 = (
             int(kv_cache.stride(0)),
@@ -303,6 +351,7 @@ def _gemma4_qkv_norm_rope_kv_scatter_fake(
     q_out_fp8: bool,
     eps: float,
     k_eq_v_single_store: bool = False,
+    kv_nvfp4: bool = False,
 ) -> torch.Tensor:
     return torch.empty(0, device=q_out.device, dtype=q_out.dtype)
 

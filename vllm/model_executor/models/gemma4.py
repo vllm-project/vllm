@@ -785,17 +785,22 @@ class Gemma4Attention(nn.Module):
             prefix=f"{prefix}.attn",
         )
         self._rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
+        nvfp4_trtllm = getattr(self.attn.impl, "nvfp4_trtllm", False)
         self._use_fused_qkv = not self.is_kv_shared_layer and (
             is_gemma4_qkv_fusion_supported(
                 self.head_dim,
                 self.attn.kv_cache_dtype,
                 self.rotary_emb.is_neox_style,
+                nvfp4_trtllm=nvfp4_trtllm,
             )
+        )
+        self._kv_nvfp4 = (
+            self._use_fused_qkv and self.attn.kv_cache_dtype == "nvfp4" and nvfp4_trtllm
         )
         self._q_out_fp8 = (
             self._use_fused_qkv
             and current_platform.is_device_capability_family(100)
-            and self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and (self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3") or self._kv_nvfp4)
             and getattr(self.attn.impl, "supports_quant_query_input", False)
         )
         self._encoded_attn_layer_name = _encode_layer_name(self.attn.layer_name)
@@ -914,6 +919,7 @@ class Gemma4Attention(nn.Module):
                 self._q_out_fp8,
                 self.q_norm.variance_epsilon,
                 self.k_eq_v_single_store,
+                self._kv_nvfp4,
             )
             return q_out, None, None, kv_dep
 
