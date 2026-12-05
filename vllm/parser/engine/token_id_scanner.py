@@ -54,6 +54,7 @@ class TokenIDScanner:
         self._deferred_prefix_token_counts: list[int] = []
         self._deferred_trailing_token_count = 0
         self._deferred_post_text: str = ""
+        self._held_back_text: str = ""
 
     def reset(self) -> None:
         """Clear mutable state for reuse. Preserves the token text cache."""
@@ -61,6 +62,7 @@ class TokenIDScanner:
         self._deferred_prefix_token_counts.clear()
         self._deferred_trailing_token_count = 0
         self._deferred_post_text = ""
+        self._held_back_text = ""
 
     def _decode_token(self, token_id: int) -> str:
         if token_id not in self._token_text_cache:
@@ -74,6 +76,72 @@ class TokenIDScanner:
         if self.tokenizer is None:
             return ()
         return tuple(self._decode_token(tid) for tid in token_ids)
+
+    @staticmethod
+    def _match_prefix(expected: str, actual: str) -> tuple[int, int] | None:
+        """Align expected and actual from index 0, tolerating spaces
+        inserted by context-dependent (e.g. Metaspace) detokenization."""
+        i = 0
+        j = 0
+        n_exp = len(expected)
+        n_act = len(actual)
+        while i < n_exp and j < n_act:
+            if expected[i] == actual[j]:
+                i += 1
+                j += 1
+            elif actual[j] == " ":
+                j += 1
+            else:
+                return None
+        return i, j
+
+    def _decode_batch_text(
+        self, token_ids: Sequence[int], token_texts: tuple[str, ...]
+    ) -> str:
+        joined = "".join(token_texts)
+        if "\ufffd" in joined and self.tokenizer is not None and len(token_ids) > 1:
+            batch_text = self.tokenizer.decode(list(token_ids))
+            if isinstance(batch_text, str):
+                return batch_text
+        return joined
+
+    def _update_held_back_text(
+        self,
+        delta_text: str,
+        token_texts: tuple[str, ...],
+        token_ids: Sequence[int] = (),
+    ) -> None:
+        expected = self._held_back_text + self._decode_batch_text(
+            token_ids, token_texts
+        )
+        match = self._match_prefix(expected, delta_text)
+        self._held_back_text = (
+            expected[match[0] :]
+            if match is not None and match[1] == len(delta_text)
+            else ""
+        )
+
+    def record_plain_text(
+        self,
+        delta_text: str,
+        delta_token_ids: Sequence[int],
+    ) -> None:
+        """Keep held-back text bookkeeping in sync when the engine fast-path
+        bypasses scan() for plain non-special deltas."""
+        if not self.token_id_to_terminal or (
+            not self._held_back_text and not delta_token_ids
+        ):
+            return
+        if (
+            not self._held_back_text
+            and len(delta_token_ids) == 1
+            and self.tokenizer is not None
+            and self._decode_token(delta_token_ids[0]) == delta_text
+        ):
+            return
+        self._update_held_back_text(
+            delta_text, self._decode_tokens(delta_token_ids), delta_token_ids
+        )
 
     _EMPTY: tuple[LexerInput, ...] = ()
 
@@ -112,16 +180,22 @@ class TokenIDScanner:
 
         if not has_special:
             if effective_text:
-                if not prefix_items:
-                    token_texts = self._decode_tokens(delta_token_ids)
-                    return [TextChunk(effective_text, token_texts, len(token_texts))]
                 token_texts = self._decode_tokens(delta_token_ids)
+                self._update_held_back_text(
+                    effective_text, token_texts, delta_token_ids
+                )
+                if not prefix_items:
+                    return [TextChunk(effective_text, token_texts, len(token_texts))]
                 prefix_items.append(
                     TextChunk(
                         effective_text,
                         token_texts,
                         deferred_trailing_count + len(token_texts),
                     )
+                )
+            elif delta_token_ids:
+                self._update_held_back_text(
+                    "", self._decode_tokens(delta_token_ids), delta_token_ids
                 )
             return prefix_items or self._EMPTY
 
@@ -163,6 +237,19 @@ class TokenIDScanner:
         if deferred_trailing_count:
             results.insert(0, TextChunk("", token_count=deferred_trailing_count))
 
+        if effective_text and self._held_back_text:
+            match = self._match_prefix(self._held_back_text, effective_text)
+            if match is None:
+                self._held_back_text = ""
+            elif match[0] == len(self._held_back_text):
+                prefix_items.append(TextChunk(effective_text[: match[1]]))
+                effective_text = effective_text[match[1] :]
+                self._held_back_text = ""
+            else:
+                prefix_items.append(TextChunk(effective_text))
+                self._held_back_text = self._held_back_text[match[0] :]
+                effective_text = ""
+
         if effective_text:
             results = self._recover_holdback_text(effective_text, results)
         else:
@@ -186,6 +273,7 @@ class TokenIDScanner:
         return prefix_items + results
 
     def flush_pending(self) -> list[LexerInput]:
+        self._held_back_text = ""
         if not self._deferred_terminals and not self._deferred_post_text:
             return []
         results: list[LexerInput] = []
@@ -265,6 +353,9 @@ class TokenIDScanner:
                 self._deferred_terminals.append(terminal)
                 self._deferred_prefix_token_counts.append(prefix_token_count)
 
+        if results:
+            self._held_back_text = ""
+
         if self._deferred_terminals:
             self._deferred_trailing_token_count = trailing_token_count
             trailing_token_count = 0
@@ -291,10 +382,13 @@ class TokenIDScanner:
         if not reconstructed:
             return [TextChunk(delta_text)] + results
 
-        pos = delta_text.find(reconstructed)
-        if pos > 0:
-            return [TextChunk(delta_text[:pos])] + results
-        if pos == 0:
+        pos = delta_text.rfind(reconstructed)
+        if pos >= 0:
+            end = pos + len(reconstructed)
+            if pos > 0:
+                results = [TextChunk(delta_text[:pos])] + results
+            if end < len(delta_text):
+                results = results + [TextChunk(delta_text[end:])]
             return results
 
         # Fallback: SentencePiece context-dependent decoding mismatch.

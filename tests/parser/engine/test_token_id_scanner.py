@@ -125,6 +125,97 @@ class TestHoldbackTextRecovery:
         assert isinstance(result[0], PreLexedTerminal)
         assert result[0].terminal == "THINK_END"
 
+    @staticmethod
+    def _make_scanner(tokenizer, extra_decode):
+        mapping = {CHANNEL_END_ID: CHANNEL_END, **extra_decode}
+        tokenizer.decode.side_effect = lambda ids: mapping.get(ids[0], "")
+        return TokenIDScanner(
+            token_id_to_terminal={CHANNEL_END_ID: "THINK_END"},
+            tokenizer=tokenizer,
+        )
+
+    def test_trailing_text_after_special_token_is_preserved(self, tokenizer):
+        """Trailing delta_text after a matched special token is not dropped."""
+        scanner = self._make_scanner(tokenizer, {205: ""})
+
+        res = scanner.scan("<channel|> Hello", [CHANNEL_END_ID, 205])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (PreLexedTerminal, "THINK_END"),
+            (TextChunk, " Hello"),
+        ]
+
+        res = scanner.scan("prefix<channel|> suffix", [CHANNEL_END_ID, 205])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (TextChunk, "prefix"),
+            (PreLexedTerminal, "THINK_END"),
+            (TextChunk, " suffix"),
+        ]
+
+    def test_trailing_text_preserves_token_id_boundary_with_literal_marker(
+        self, tokenizer
+    ):
+        """Trailing text recovery must not re-anchor onto a literal marker."""
+        scanner = self._make_scanner(tokenizer, {206: "Answer:", 207: CHANNEL_END})
+        res = scanner.scan("<channel|>Answer:<channel|> ", [CHANNEL_END_ID, 206, 207])
+        assert isinstance(res[0], PreLexedTerminal) and res[0].terminal == "THINK_END"
+        assert "".join(r.text for r in res[1:] if isinstance(r, TextChunk)) == (
+            "Answer:<channel|> "
+        )
+        assert not any(isinstance(r, PreLexedTerminal) for r in res[1:])
+
+    def test_holdback_literal_marker_before_real_special_token(self, tokenizer):
+        """Held-back literal marker before a real token stays before the terminal."""
+        scanner = self._make_scanner(tokenizer, {208: CHANNEL_END, 209: "Thinking"})
+        assert not scanner.scan("", [208, 209])
+        res = scanner.scan("<channel|>Thinking<channel|>", [CHANNEL_END_ID])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in res] == [
+            (TextChunk, "<channel|>Thinking"),
+            (PreLexedTerminal, "THINK_END"),
+        ]
+
+    def test_unfinished_stream_held_back_literal_defers_buffered_terminal(
+        self, tokenizer
+    ):
+        """When only held-back literal text flushes, keep the real terminal deferred."""
+        scanner = self._make_scanner(tokenizer, {208: CHANNEL_END, 210: "X"})
+        assert not scanner.scan("", [208, 210])
+
+        batch2 = scanner.scan("<channel|>X", [CHANNEL_END_ID])
+        assert len(batch2) == 1 and isinstance(batch2[0], TextChunk)
+        assert batch2[0].text == "<channel|>X"
+
+        batch3 = scanner.scan("<channel|>", [])
+        assert len(batch3) == 1 and isinstance(batch3[0], PreLexedTerminal)
+        assert batch3[0].terminal == "THINK_END"
+
+    def test_resolve_deferred_clears_stale_held_back_text(self, tokenizer):
+        """Resolving a deferred terminal clears held-back text already emitted."""
+        think_end_id, tool_start_id, text_id = 300, 301, 302
+        mapping = {
+            think_end_id: "</think>",
+            tool_start_id: "<tool_call>",
+            text_id: " x <",
+        }
+        tokenizer.decode.side_effect = lambda ids: mapping.get(ids[0], "")
+        scanner = TokenIDScanner(
+            token_id_to_terminal={
+                think_end_id: "THINK_END",
+                tool_start_id: "TOOL_CALL_START",
+            },
+            tokenizer=tokenizer,
+        )
+        assert not scanner.scan("", [text_id])
+        batch2 = scanner.scan(" x ", [think_end_id])
+        assert [(type(r), getattr(r, "text", None)) for r in batch2] == [
+            (TextChunk, " x ")
+        ]
+        batch3 = scanner.scan("<</think><tool_call>", [tool_start_id])
+        assert [(type(r), getattr(r, "terminal", None) or r.text) for r in batch3] == [
+            (TextChunk, "<"),
+            (PreLexedTerminal, "THINK_END"),
+            (PreLexedTerminal, "TOOL_CALL_START"),
+        ]
+
     def test_empty_delta_text(self, scanner):
         """Empty delta_text defers the terminal until text arrives."""
         result = scanner.scan(
@@ -380,6 +471,83 @@ class TestEndToEndReasoningHoldback:
         )
 
         assert "`hostname`." in reasoning_text
+
+    @staticmethod
+    def _run_gemma4_batches(decode_fn, batches):
+        tok = MagicMock()
+        tok.all_special_tokens = []
+        tok.get_vocab.return_value = {
+            CHANNEL_START: CHANNEL_START_ID,
+            CHANNEL_END: CHANNEL_END_ID,
+        }
+        tok.decode.side_effect = decode_fn
+        engine = StreamingParserEngine(gemma4_config(), tok)
+        events = []
+        events.extend(engine.feed(CHANNEL_START, [CHANNEL_START_ID]))
+        events.extend(engine.feed("thought\n", [10]))
+        for text, tids in batches:
+            events.extend(engine.feed(text, tids))
+        events.extend(engine.finish())
+        reasoning = "".join(
+            e.value for e in events if e.type == EventType.REASONING_CHUNK
+        )
+        content = "".join(e.value for e in events if e.type == EventType.TEXT_CHUNK)
+        return reasoning, content
+
+    @pytest.mark.parametrize(
+        ("prefix_text", "prefix_ids", "answer_text", "close_ids"),
+        [
+            ("Prefix", [207], "Answer", [CHANNEL_END_ID]),
+            (" Prefix", [207], " Answer:", [CHANNEL_END_ID, 211]),
+            ("é", [205, 206], " Answer:", [CHANNEL_END_ID, 211]),
+        ],
+        ids=["plain_fast_path", "metaspace_leading_space", "utf8_byte_fallback"],
+    )
+    def test_partial_buffer_release_through_engine(
+        self, prefix_text, prefix_ids, answer_text, close_ids
+    ):
+        """Partial stop-buffer release preserves reasoning/content through
+        StreamingParserEngine.feed()'s plain-text fast path."""
+        pieces = {
+            CHANNEL_START_ID: CHANNEL_START,
+            CHANNEL_END_ID: CHANNEL_END,
+            207: "Prefix",
+            208: "<chan",
+            209: "nel|>",
+            210: "X",
+            211: "",
+            212: answer_text.lstrip(),
+        }
+
+        def decode_ids(ids):
+            raw, out = bytearray(), []
+            for tid in ids:
+                if tid in (205, 206):
+                    raw.append(0xC3 if tid == 205 else 0xA9)
+                else:
+                    if raw:
+                        out.append(raw.decode("utf-8", errors="replace"))
+                        raw.clear()
+                    out.append(pieces.get(tid, f"tok{tid}"))
+            if raw:
+                out.append(raw.decode("utf-8", errors="replace"))
+            return "".join(out)
+
+        before_ids = [*prefix_ids, 208, 209, 210]
+        full_text = f"{prefix_text}<channel|>X<channel|>{answer_text}"
+        whole = self._run_gemma4_batches(
+            decode_ids, [(full_text, [*before_ids, *close_ids, 212])]
+        )
+        split = self._run_gemma4_batches(
+            decode_ids,
+            [
+                (prefix_text, before_ids),
+                ("<channel|>X", close_ids),
+                (f"<channel|>{answer_text}", [212]),
+            ],
+        )
+        assert whole == (f"thought\n{prefix_text}<channel|>X", answer_text)
+        assert split == whole
 
 
 _CHANNEL_START_TAG = "<|channel>"
