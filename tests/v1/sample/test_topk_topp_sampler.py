@@ -136,6 +136,34 @@ def test_flashinfer_sampler_fallback_when_flashinfer_disabled(monkeypatch):
         topk_topp_sampler.flashinfer_sampler_supported()
 
 
+@pytest.mark.skipif(
+    not FLASHINFER_TOPK_TOPP_SUPPORTED,
+    reason="Requires CUDA and flashinfer",
+)
+def test_vocab_topk_honors_flashinfer_sampler_switch(monkeypatch):
+    """VLLM_USE_FLASHINFER_SAMPLER=0 must also keep the vocab top-k that
+    drafters use off FlashInfer, so a top-k JIT build that cannot succeed on
+    this toolchain can be avoided with the documented switch."""
+    import flashinfer
+
+    from vllm.model_executor.layers import logits_processor
+
+    def failing_top_k(*args, **kwargs):
+        raise RuntimeError("FlashInfer top-k JIT build failed")
+
+    monkeypatch.setattr(flashinfer, "top_k", failing_top_k)
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    logits_processor._flashinfer_topk.cache_clear()
+    scores = torch.randn(4, 4096, device=DEVICE_TYPE)
+    try:
+        values, ids = logits_processor._topk(scores, 8)
+    finally:
+        logits_processor._flashinfer_topk.cache_clear()
+    expected = torch.topk(scores, 8, dim=-1)
+    assert torch.equal(values, expected.values)
+    assert torch.equal(ids, expected.indices)
+
+
 # =============================================================================
 # Triton kernel tests
 # =============================================================================
