@@ -454,8 +454,7 @@ steps:
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
 
-# Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink GPUs
-# (max 4 GPUs) and skip on L4.
+# Copy-engine PP transport and symmetric-memory comm/EPLB require NVLink.
 - label: ":nvidia: (H100) [Nightly] Distributed NVLink Comm"
   key: distributed-nvlink-comm-4xh100
   automatic_shard: true
@@ -474,7 +473,6 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
-  # The L4 EPLB Execution job has no NVLink, so it skips symm_mem (uses 2 & 4 GPUs).
   - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
@@ -745,7 +743,7 @@ steps:
       - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
 
-# Plain NCCL 2-GPU tests requiring no SM90/NVLink run on 2x L4 instead of 2x H100.
+# Plain NCCL 2-GPU tests (no SM90/NVLink required).
 - label: ":nvidia: (L4) [Nightly] Distributed Features"
   key: distributed-tests-2xl4
   automatic_shard: true

@@ -713,8 +713,8 @@ steps:
   - vllm/config
   working_dir: "/vllm-workspace/"
   commands:
-    # test_modular_oai_triton_moe.py is unsupported on L4 and runs on H100 in
-    # kernels-fp8-moe-test-1xh100.
+    # test_modular_oai_triton_moe.py requires SM90+ and runs in
+    # kernels-fp8-moe-test-h200-35gb.
     - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
