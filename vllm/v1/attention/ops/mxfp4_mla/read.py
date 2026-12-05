@@ -34,16 +34,20 @@ _F32_MANT_BITS = tl.constexpr(23)
 
 @triton.jit
 def _apply_e8m0_scale(values, encoded_scales):
-    """Multiply fp32 `values` by `2**(X - 127)` via an integer exponent add.
+    """Multiply fp32 `values` by the OCP E8M0 scale encoded by `encoded_scales`.
 
-    Exact, because scaling by a power of two only shifts the exponent. Zero must
-    be special-cased: adding to a zero's exponent field manufactures a denormal
-    instead of leaving it zero.
+    Constructs the exact fp32 scale directly from the E8M0 byte (0 -> 2**-127
+    subnormal, 1..254 -> 2**(X - 127), 255 -> NaN) and multiplies in fp32 so
+    extreme exponents saturate to +/-inf, underflow to subnormals, or propagate
+    NaN cleanly instead of wrapping across the fp32 exponent/sign bit boundary.
     """
-    delta = (encoded_scales.to(tl.int32) - E8M0_BIAS) << _F32_MANT_BITS
-    bits = values.to(tl.int32, bitcast=True) + delta
-    scaled = bits.to(tl.float32, bitcast=True)
-    return tl.where(values == 0.0, 0.0, scaled)
+    s = encoded_scales.to(tl.int32)
+    scale_bits = tl.where(
+        s == 0,
+        0x00400000,
+        tl.where(s == 255, 0x7FC00000, s << _F32_MANT_BITS),
+    )
+    return values * scale_bits.to(tl.float32, bitcast=True)
 
 
 # Must be tl.constexpr *instances*: the JIT refuses plain module globals, and
