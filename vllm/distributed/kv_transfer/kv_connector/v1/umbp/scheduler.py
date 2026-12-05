@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -69,6 +70,9 @@ logger = init_logger(__name__)
 _LAZY_RETRY_INITIAL_S = 0.1
 _LAZY_RETRY_MAX_S = 5.0
 _LAZY_RECHECK_S = 1.0
+# Decay of the allocation peak that sizes a widened lazy window, per scheduler
+# step (idle steps decay it too).
+_LAZY_ALLOC_PEAK_DECAY = 0.999
 
 
 @lru_cache(maxsize=8192)
@@ -112,6 +116,12 @@ def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
     queue.prepend_n(front)
 
 
+def _plan_group_keys(plans: Sequence[BlockTransferPlan]) -> Iterable[str]:
+    if isinstance(plans, BlockStoreBatch):
+        return plans.keys
+    return (plan.key for plan in plans)
+
+
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -128,10 +138,7 @@ class _StoreEvent:
 
     def iter_keys(self):
         for plans in self.plan_groups:
-            if isinstance(plans, BlockStoreBatch):
-                yield from plans.keys
-            else:
-                yield from (plan.key for plan in plans)
+            yield from _plan_group_keys(plans)
 
     def block_ids(self):
         for plans in self.plan_groups:
@@ -155,10 +162,12 @@ class _LookupContext:
         return [keys for group in self.objects.values() for _, keys in group]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PendingLookup:
     context: _LookupContext
     future: Future[Sequence[bool | None]]
+    # Blocks the finished lookup loads at admission, once counted.
+    load_blocks: int | None = None
 
 
 @dataclass(slots=True)
@@ -385,16 +394,33 @@ class UMBPStoreConnectorScheduler:
         self._lazy_store_failures = 0
         self._lazy_store_retry_at = 0.0
         self._lazy_recheck_at = 0.0
-        # Keys a lookup or a completed store showed resident, with the block
-        # and hash they were seen on.
-        self._lazy_confirmed: dict[str, tuple[int, bytes]] = {}
-        # Free-queue blocks whose keys and prefix chain are all confirmed, by
-        # the block hash they had then. A scan skips them until the recheck.
-        self._lazy_settled: dict[int, BlockHashWithGroupId] = {}
+        # Keys a lookup or a completed store showed resident: the block and
+        # hash they were seen on, and when, oldest first. A confirmation
+        # outlives the window, so blocks moving between requests and the free
+        # queue are not looked up each time they return. It expires after
+        # lazy_offload_confirm_ttl_s, so a copy the pool evicted is noticed,
+        # and applies only to the block and hash seen.
+        self._lazy_confirmed: dict[str, tuple[int, bytes, float]] = {}
+        ttl = extra.get("lazy_offload_confirm_ttl_s", 5.0)
+        if type(ttl) not in (int, float) or not 0 <= ttl < math.inf:
+            raise ValueError(
+                "lazy_offload_confirm_ttl_s must be a non-negative finite number"
+            )
+        self._lazy_confirm_ttl_s = float(ttl)
+        # Free-queue blocks whose keys and prefix chain are all confirmed: the
+        # block hash they had then, and when the earliest of those
+        # confirmations expires. A scan skips them until then, except where
+        # the recheck forces the derived window.
+        self._lazy_settled: dict[int, tuple[BlockHashWithGroupId, float]] = {}
         self._lazy_prefix_chains_by_block: dict[
             int,
             tuple[tuple[tuple[int, str, int, bytes], ...], int],
         ] = {}
+        # Lazy plans made by the scan after core frees finished requests. Their
+        # blocks are pinned then, and the plans go out with the next metadata.
+        self._lazy_deferred_plans: list[BlockTransferPlan] = []
+        self._lazy_deferred_window: list[int] = []
+        self._lazy_deferred_block_ids: set[int] = set()
         configured_lazy_target = extra.get("lazy_offload_max_blocks")
         if configured_lazy_target is not None and (
             type(configured_lazy_target) is not int or configured_lazy_target < 0
@@ -413,6 +439,46 @@ class UMBPStoreConnectorScheduler:
                 dcp_size,
             )
         )
+        # One step can allocate far more than its token budget: an external hit
+        # allocates every loaded block at admission. Unless the scan size is
+        # configured, the window widens to the blocks finished lookups will load
+        # and to twice the recent per-step allocation peak, up to this. Blocks
+        # an earlier scan resolved are cheap to walk past.
+        self._lazy_max_window_blocks = self._lazy_target_blocks
+        if configured_lazy_target is None:
+            self._lazy_max_window_blocks = extra.get(
+                "lazy_offload_window_max_blocks", 16 * self._lazy_target_blocks
+            )
+            if (
+                type(self._lazy_max_window_blocks) is not int
+                or self._lazy_max_window_blocks < 0
+            ):
+                raise ValueError(
+                    "lazy_offload_window_max_blocks must be a non-negative integer"
+                )
+        # Pinned blocks leave the free queue, so a cold pool and a widened
+        # window could take every free block. When the window can widen, lazy
+        # stores hold at most this many blocks pinned at once.
+        max_pinned = extra.get("lazy_offload_max_pinned_blocks")
+        if max_pinned is not None and (type(max_pinned) is not int or max_pinned <= 0):
+            raise ValueError(
+                "lazy_offload_max_pinned_blocks must be a positive integer"
+            )
+        self._lazy_max_pinned_blocks: int | None = None
+        if self._lazy_max_window_blocks > self._lazy_target_blocks:
+            self._lazy_max_pinned_blocks = (
+                8 * self._lazy_target_blocks if max_pinned is None else max_pinned
+            )
+        self._lazy_full_attention_groups = tuple(
+            group_id
+            for group_id in kv_cache_config.prefix_cacheable_group_ids
+            if issubclass(
+                kv_cache_config.kv_cache_groups[group_id].manager_cls,
+                FullAttentionManager,
+            )
+        )
+        self._lazy_step_alloc_blocks = 0
+        self._lazy_alloc_peak = 0.0
         self._store_event_counter = 0
 
     @staticmethod
@@ -735,6 +801,8 @@ class UMBPStoreConnectorScheduler:
         # Core passes the request's whole table on every admission. A request
         # whose load failed is recomputed into newly allocated blocks.
         tracker.replace_blocks(tuple(list(group) for group in block_groups))
+        if self.lazy_offload:
+            self._lazy_step_alloc_blocks += self._lazy_blocks_for(num_external_tokens)
         if num_external_tokens <= 0:
             self._pending_loads.pop(request.request_id, None)
             self._load_specs.pop(request.request_id, None)
@@ -760,9 +828,7 @@ class UMBPStoreConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> UMBPConnectorMetadata:
         meta = UMBPConnectorMetadata(async_load=self.load_async)
-        reserved_store_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        reserved_store_keys = self._reserved_store_keys()
         for request_id in scheduler_output.finished_req_ids:
             self._pending_loads.pop(request_id, None)
             self._load_specs.pop(request_id, None)
@@ -930,7 +996,16 @@ class UMBPStoreConnectorScheduler:
             meta.store_plans.extend(plans)
         lazy_plans: list[BlockTransferPlan] = []
         lazy_window: tuple[int, ...] = ()
+        meta_keys: set[str] = set()
         if self.lazy_offload:
+            self._lazy_alloc_peak = max(
+                float(
+                    self._lazy_step_alloc_blocks
+                    + self._lazy_blocks_for(scheduler_output.total_num_scheduled_tokens)
+                ),
+                self._lazy_alloc_peak * _LAZY_ALLOC_PEAK_DECAY,
+            )
+            self._lazy_step_alloc_blocks = 0
             # Requests finishing (request_finished), admitted or preempted, or
             # growing into new blocks are what move the eviction end of the
             # free queue. Steps without them skip the scan.
@@ -944,16 +1019,36 @@ class UMBPStoreConnectorScheduler:
                 )
             ):
                 self._lazy_scan_pending = True
+            meta_keys = {
+                key
+                for plans in meta.store_plan_groups()
+                for key in _plan_group_keys(plans)
+            }
             now = time.monotonic()
             if now >= self._lazy_retry_at and now >= self._lazy_store_retry_at:
                 lazy_plans, lazy_window, lookup_succeeded = (
-                    self._prepare_lazy_store_plans()
+                    self._prepare_lazy_store_plans(meta_keys)
                 )
                 meta.store_plans.extend(lazy_plans)
                 self._record_lazy_lookup(lookup_succeeded)
                 if lazy_plans:
                     # Pinning shifts later blocks into the window.
                     self._lazy_scan_pending = True
+        # Plans from the scan after the last free, already pinned. They were
+        # next to be evicted first, so they lead the window.
+        deferred_block_ids = self._lazy_deferred_block_ids
+        if self._lazy_deferred_plans:
+            # A boundary or finished-tail plan of this step may already carry
+            # a deferred key. The deferred block still counts as lazy, so its
+            # pin is released with the event.
+            meta.store_plans.extend(
+                plan for plan in self._lazy_deferred_plans if plan.key not in meta_keys
+            )
+            lazy_plans = self._lazy_deferred_plans + lazy_plans
+            lazy_window = (*self._lazy_deferred_window, *lazy_window)
+            self._lazy_deferred_plans = []
+            self._lazy_deferred_window = []
+            self._lazy_deferred_block_ids = set()
         event_plan_groups = tuple(meta.store_plan_groups())
         if event_plan_groups:
             event = self._store_event_counter
@@ -979,6 +1074,7 @@ class UMBPStoreConnectorScheduler:
                                 else (plan.block_id for plan in plans)
                             )
                         )
+                        if block_id not in deferred_block_ids
                     ]
                 )
                 # Transfer ownership from request-finish pins to the event.
@@ -989,10 +1085,121 @@ class UMBPStoreConnectorScheduler:
                     )
         return meta
 
+    def _lazy_blocks_for(self, num_tokens: int) -> int:
+        """Full-attention blocks `num_tokens` new tokens take."""
+        return sum(
+            cdiv(num_tokens, self.group_block_sizes[group_id])
+            for group_id in self._lazy_full_attention_groups
+        )
+
+    def _lazy_window_blocks(self) -> int:
+        if self._lazy_max_window_blocks <= self._lazy_target_blocks:
+            return self._lazy_target_blocks
+        return min(
+            self._lazy_max_window_blocks,
+            max(
+                math.ceil(2 * self._lazy_alloc_peak),
+                self._lazy_target_blocks + self._lazy_forecast_blocks(),
+            ),
+        )
+
+    def _lazy_forecast_blocks(self) -> int:
+        """Blocks waiting requests with a finished lookup load at admission."""
+        total = 0
+        for pending in self._pending_lookups.values():
+            if pending.future.done():
+                if pending.load_blocks is None:
+                    pending.load_blocks = self._lookup_load_blocks(pending)
+                total += pending.load_blocks
+        return total
+
+    def _lookup_load_blocks(self, pending: _PendingLookup) -> int:
+        """Leading full-attention blocks a finished lookup found in every rank.
+
+        With partial hash hits the lookup objects are hash blocks, and, as in
+        get_num_new_matched_tokens, only the one ending each block counts.
+        """
+        if pending.future.exception() is not None:
+            return 0
+        assert self.codec is not None
+        hits = pending.future.result()
+        offset = 0
+        blocks = 0
+        for group_id in self.kv_cache_config.prefix_cacheable_group_ids:
+            per_rank = self.codec.keys_per_object(self.topology, group_id)
+            num_keys = len(pending.context.objects.get(group_id, ())) * per_rank
+            group_hits = hits[offset : offset + num_keys]
+            offset += num_keys
+            if group_id not in self._lazy_full_attention_groups:
+                continue
+            step = (
+                self.group_block_sizes[group_id] // self._lookup_units[group_id]
+            ) * per_rank
+            for end in range(step, len(group_hits) + 1, step):
+                if not all(group_hits[end - per_rank : end]):
+                    break
+                blocks += 1
+        return blocks
+
+    def _lazy_pin_budget(self) -> int | None:
+        """Blocks lazy stores may still pin; `None` when unbounded."""
+        if self._lazy_max_pinned_blocks is None:
+            return None
+        pinned = set(self._lazy_deferred_block_ids)
+        for event in self._store_events.values():
+            pinned.update(event.lazy_block_ids)
+        return self._lazy_max_pinned_blocks - len(pinned)
+
+    def _scan_lazy_after_free(self) -> None:
+        """Pin lazy misses before the next allocation can evict them.
+
+        Core frees finished requests, then calls update_connector_output, and
+        only then does the next schedule() allocate from the head of the free
+        queue. build_connector_meta scans after that allocation, so without
+        this scan freed blocks could be evicted before any scan saw them.
+        Requests aborted between steps are freed with no call in between, so
+        their blocks wait for the scan after the allocation.
+        """
+        pool = self._gpu_block_pool
+        now = time.monotonic()
+        if pool is None or now < self._lazy_retry_at or now < self._lazy_store_retry_at:
+            return
+        plans, window, lookup_succeeded = self._prepare_lazy_store_plans()
+        self._record_lazy_lookup(lookup_succeeded)
+        if not plans:
+            return
+        new_block_ids = [
+            block_id
+            for block_id in dict.fromkeys(plan.block_id for plan in plans)
+            if block_id not in self._lazy_deferred_block_ids
+        ]
+        pool.touch([pool.blocks[block_id] for block_id in new_block_ids])
+        self._lazy_deferred_block_ids.update(new_block_ids)
+        self._lazy_deferred_plans.extend(plans)
+        self._lazy_deferred_window.extend(window)
+        # Pinning shifts later blocks into the window.
+        self._lazy_scan_pending = True
+
+    def _reserved_store_keys(self) -> set[str]:
+        """Keys whose store is in flight or goes out with the next metadata."""
+        keys = {
+            key for event in self._store_events.values() for key in event.iter_keys()
+        }
+        keys.update(plan.key for plan in self._lazy_deferred_plans)
+        keys.update(
+            plan.key
+            for plans in self._pending_finished_stores.values()
+            for plan in plans
+        )
+        return keys
+
     def _prepare_lazy_store_plans(
-        self,
+        self, reserved_keys: Set[str] = frozenset()
     ) -> tuple[list[BlockTransferPlan], tuple[int, ...], bool]:
-        """Return plans, their blocks found in the window, and lookup success."""
+        """Return plans, their blocks found in the window, and lookup success.
+
+        `reserved_keys` are keys already planned in the metadata being built.
+        """
         pool = self._gpu_block_pool
         if (
             pool is None
@@ -1008,32 +1215,42 @@ class UMBPStoreConnectorScheduler:
         recheck = now >= self._lazy_recheck_at
         if not self._lazy_scan_pending and not recheck:
             return [], (), True
+        pin_budget = self._lazy_pin_budget()
+        if pin_budget is not None and pin_budget <= 0:
+            # Every pin is in use; scan again once a store releases some.
+            return [], (), True
         self._lazy_scan_pending = False
         candidates: list[_LazyCandidate] = []
+        candidate_block_ids: set[int] = set()
         seen_keys: set[str] = set()
-        observed_keys: set[str] = set()
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
         unhashed = 0
         walked: list[KVCacheBlock] = []
         window_position: dict[int, int] = {}
-        in_flight_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        in_flight_keys = self._reserved_store_keys() | reserved_keys
         aliases = getattr(pool, "cached_block_hashes_by_block", {})
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         settled = self._lazy_settled
-        if recheck:
-            settled.clear()
+        target_blocks = self._lazy_window_blocks()
+        # Expired confirmations leave before the walk, so it trusts one for at
+        # most the TTL, even for a block a request used while the pool evicted
+        # its copy.
+        confirmed = self._lazy_confirmed
+        while confirmed:
+            key, (_, _, confirmed_at) = next(iter(confirmed.items()))
+            if now - confirmed_at < self._lazy_confirm_ttl_s:
+                break
+            del confirmed[key]
 
         def add_candidate(
             block: KVCacheBlock,
             key: str,
             group_id: int,
             block_hash: bytes,
+            force: bool,
         ) -> None:
-            observed_keys.add(key)
-            if not recheck and self._lazy_confirmed.get(key) == (
+            if not force and self._lazy_confirmed.get(key, ())[:2] == (
                 block.block_id,
                 block_hash,
             ):
@@ -1042,9 +1259,24 @@ class UMBPStoreConnectorScheduler:
                 return
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
+            candidate_block_ids.add(block.block_id)
 
         for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if covered >= self._lazy_target_blocks:
+            if covered >= target_blocks:
+                break
+            # The recheck looks up only the derived window, the blocks next to
+            # be evicted, again; the rest of a widened window keeps its
+            # confirmations.
+            force = recheck and covered < self._lazy_target_blocks
+            if (
+                not force
+                and pin_budget is not None
+                and len(candidate_block_ids) >= 2 * pin_budget
+            ):
+                # Leave the rest for a scan after stores release pins, instead
+                # of looking it up now and again then. Some candidates turn out
+                # to be resident, so twice the budget still fills the pins.
+                self._lazy_scan_pending = True
                 break
             if block.is_null or block.block_hash is None:
                 unhashed += 1
@@ -1052,7 +1284,13 @@ class UMBPStoreConnectorScheduler:
             window_position[block.block_id] = covered
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
-            if settled.get(block.block_id) == block.block_hash:
+            settled_entry = settled.get(block.block_id)
+            if (
+                not force
+                and settled_entry is not None
+                and settled_entry[0] == block.block_hash
+                and now < settled_entry[1]
+            ):
                 continue
             walked.append(block)
             block_hashes = (
@@ -1066,7 +1304,7 @@ class UMBPStoreConnectorScheduler:
                 if group_id not in prefix_groups:
                     continue
                 visited_by_group[group_id] = visited_by_group.get(group_id, 0) + 1
-                add_candidate(block, key, group_id, block_hash)
+                add_candidate(block, key, group_id, block_hash, force)
 
             chain_entry = self._lazy_prefix_chains_by_block.get(block.block_id)
             if chain_entry is None:
@@ -1104,12 +1342,15 @@ class UMBPStoreConnectorScheduler:
                     and expected_hash not in aliases.get(block_id, ())
                 ):
                     continue
-                add_candidate(prefix_block, key, group_id, block_hash)
+                # The recheck forces only the blocks next to be evicted. A
+                # prefix block is forced when it reaches them itself, and is
+                # not at risk while a request uses it.
+                add_candidate(prefix_block, key, group_id, block_hash, False)
 
         logger.debug(
             "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
             "keys_by_group=%s candidates=%d",
-            self._lazy_target_blocks,
+            target_blocks,
             getattr(pool.free_block_queue, "num_free_blocks", -1),
             unhashed,
             len(walked),
@@ -1117,13 +1358,6 @@ class UMBPStoreConnectorScheduler:
             len(candidates),
         )
         if recheck:
-            # Settled blocks skip the walk above, so only a full scan sees
-            # every key still in the window and can bound the cache.
-            self._lazy_confirmed = {
-                key: identity
-                for key, identity in self._lazy_confirmed.items()
-                if key in observed_keys or key in in_flight_keys
-            }
             self._lazy_recheck_at = now + _LAZY_RECHECK_S
         if not candidates:
             self._settle_lazy_blocks(walked)
@@ -1146,11 +1380,28 @@ class UMBPStoreConnectorScheduler:
         plans, ok = self._lazy_plans_for_hits(candidates, hits)
         if ok:
             self._settle_lazy_blocks(walked)
+        if pin_budget is not None:
+            plans = self._cap_lazy_plans(plans, pin_budget)
         window = sorted(
             {plan.block_id for plan in plans} & window_position.keys(),
             key=window_position.__getitem__,
         )
         return plans, tuple(window), ok
+
+    def _cap_lazy_plans(
+        self, plans: list[BlockTransferPlan], pin_budget: int
+    ) -> list[BlockTransferPlan]:
+        """Keep the plans, in scan order, whose blocks fit `pin_budget` pins."""
+        kept: list[BlockTransferPlan] = []
+        block_ids: set[int] = set()
+        for plan in plans:
+            if plan.block_id not in block_ids:
+                if len(block_ids) == pin_budget:
+                    # They stay unconfirmed and unsettled for a later scan.
+                    break
+                block_ids.add(plan.block_id)
+            kept.append(plan)
+        return kept
 
     def _settle_lazy_blocks(self, walked: Sequence[KVCacheBlock]) -> None:
         """Mark walked blocks whose keys and prefix chain are all confirmed."""
@@ -1159,7 +1410,10 @@ class UMBPStoreConnectorScheduler:
         aliases = getattr(pool, "cached_block_hashes_by_block", {})
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         confirmed = self._lazy_confirmed
-        closed: dict[int, int] = {}
+        ttl = self._lazy_confirm_ttl_s
+        # Per chain, at index n: the earliest confirmation among its first n
+        # entries, for as many leading entries as are settled.
+        closed: dict[int, list[float]] = {}
         for block in walked:
             block_hash = block.block_hash
             # Aliases can gain keys while the block is reused, which its
@@ -1167,19 +1421,31 @@ class UMBPStoreConnectorScheduler:
             if block_hash is None or block.block_id in aliases:
                 continue
             group_id, raw_hash, key = _decode_lazy_block_hash(self.codec, block_hash)
-            if group_id in prefix_groups and confirmed.get(key) != (
-                block.block_id,
-                raw_hash,
-            ):
-                continue
+            earliest = math.inf
+            if group_id in prefix_groups:
+                confirmation = confirmed.get(key)
+                if confirmation is None or confirmation[:2] != (
+                    block.block_id,
+                    raw_hash,
+                ):
+                    continue
+                earliest = confirmation[2]
             chain_entry = self._lazy_prefix_chains_by_block.get(block.block_id)
             if chain_entry is not None:
                 chain, chain_index = chain_entry
-                done = closed.get(id(chain))
-                if done is None:
-                    done = 0
+                chain_earliest = closed.get(id(chain))
+                if chain_earliest is None:
+                    chain_earliest = closed[id(chain)] = [math.inf]
                     for block_id, chain_key, chain_group, chain_hash in chain:
-                        if confirmed.get(chain_key) != (block_id, chain_hash):
+                        confirmation = confirmed.get(chain_key)
+                        if confirmation is not None and confirmation[:2] == (
+                            block_id,
+                            chain_hash,
+                        ):
+                            chain_earliest.append(
+                                min(chain_earliest[-1], confirmation[2])
+                            )
+                        else:
                             # The walk skips a recycled prefix block, so
                             # nothing is left to store for it.
                             prefix_block = pool.blocks[block_id]
@@ -1191,11 +1457,11 @@ class UMBPStoreConnectorScheduler:
                                 or expected in aliases.get(block_id, ())
                             ):
                                 break
-                        done += 1
-                    closed[id(chain)] = done
-                if done <= chain_index:
+                            chain_earliest.append(chain_earliest[-1])
+                if len(chain_earliest) <= chain_index + 1:
                     continue
-            self._lazy_settled[block.block_id] = block_hash
+                earliest = min(earliest, chain_earliest[chain_index + 1])
+            self._lazy_settled[block.block_id] = (block_hash, earliest + ttl)
 
     def _lazy_plans_for_hits(
         self,
@@ -1219,13 +1485,14 @@ class UMBPStoreConnectorScheduler:
             return [], False
         plans: list[BlockTransferPlan] = []
         offset = 0
+        now = time.monotonic()
         for (block, key, group_id, block_hash), width in zip(
             candidates, widths, strict=True
         ):
             start = offset
             offset += width
             if all(hits[start : start + width]):
-                self._lazy_confirmed[key] = (block.block_id, block_hash)
+                self._confirm_lazy_key(key, block.block_id, block_hash, now)
                 continue
             self._lazy_confirmed.pop(key, None)
             plans.append(
@@ -1254,9 +1521,17 @@ class UMBPStoreConnectorScheduler:
         self._lazy_lookup_failures += 1
         self._lazy_scan_pending = True
 
+    def _confirm_lazy_key(
+        self, key: str, block_id: int, block_hash: bytes, now: float
+    ) -> None:
+        # Re-inserted, so the oldest confirmations stay first.
+        self._lazy_confirmed.pop(key, None)
+        self._lazy_confirmed[key] = (block_id, block_hash, now)
+
     def _record_lazy_store(self, event: _StoreEvent) -> None:
         lazy_block_ids = set(event.lazy_block_ids)
         failed = False
+        now = time.monotonic()
         for plan in event.iter_plans():
             if plan.block_id not in lazy_block_ids or plan.block_hash is None:
                 continue
@@ -1264,7 +1539,7 @@ class UMBPStoreConnectorScheduler:
                 failed = True
                 self._lazy_confirmed.pop(plan.key, None)
             else:
-                self._lazy_confirmed[plan.key] = (plan.block_id, plan.block_hash)
+                self._confirm_lazy_key(plan.key, plan.block_id, plan.block_hash, now)
         if not failed:
             self._lazy_store_failures = 0
             self._lazy_store_retry_at = 0.0
@@ -1669,9 +1944,7 @@ class UMBPStoreConnectorScheduler:
         save_limit = (
             request.num_tokens if self.save_decode_cache else request.num_prompt_tokens
         )
-        reserved_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        reserved_keys = self._reserved_store_keys()
         plans = self._store_plans(
             request,
             tracker,
@@ -1819,8 +2092,12 @@ class UMBPStoreConnectorScheduler:
 
     def update_connector_output(self, output: KVConnectorOutput) -> None:
         metadata = output.kv_connector_worker_meta
-        if not isinstance(metadata, UMBPConnectorWorkerMetadata):
-            return
+        if isinstance(metadata, UMBPConnectorWorkerMetadata):
+            self._complete_store_events(metadata)
+        if self.lazy_offload:
+            self._scan_lazy_after_free()
+
+    def _complete_store_events(self, metadata: UMBPConnectorWorkerMetadata) -> None:
         pool = self._gpu_block_pool
         for event_id, result in metadata.store_events.items():
             event = self._store_events.get(event_id)
@@ -2046,13 +2323,18 @@ class UMBPStoreConnectorScheduler:
                 and time.monotonic() >= self._lazy_store_retry_at
             )
             or bool(self._pending_finished_stores)
+            or bool(self._lazy_deferred_plans)
             or bool(self._store_events)
             or self._event_lookup is not None
             or bool(self._pending_event_objects)
         )
 
     def reset_store(self) -> bool:
-        if self._store_events or self._pending_finished_stores:
+        if (
+            self._store_events
+            or self._pending_finished_stores
+            or self._lazy_deferred_plans
+        ):
             return False
         for pending in self._pending_lookups.values():
             pending.future.cancel()

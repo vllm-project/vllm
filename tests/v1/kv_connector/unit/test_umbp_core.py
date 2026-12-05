@@ -21,6 +21,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _vllm_config,
     _WaitRecordingDelayedLoadHandle,
     _WorkerHandle,
+    complete_store,
     handshake,
     install_memory_runtime,
     make_kv_caches,
@@ -160,6 +161,62 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
     else:
         assert plans == []
         assert blocks[1].ref_cnt == 1
+    scheduler.close()
+
+
+def test_finished_lookahead_store_reserves_its_key_in_the_same_step():
+    """A running request in the same step must not plan the finished store's key."""
+    config = create_vllm_config(kv_connector="UMBPStoreConnector", kv_role="kv_both")
+    set_mtp_config(config)
+    kv_config = _kv_cache_config()
+    kv_config.hash_block_size = 16
+    codec = BlockIdentityCodec(UMBPNamespace("lookahead-reserve"))
+    scheduler = UMBPStoreConnectorScheduler(
+        config, kv_config, _SchedulerHandle({}), codec
+    )
+    pool = BlockPool(16, True, 16, enable_kv_cache_events=False)
+    scheduler.bind_gpu_block_pool(pool)
+    init_none_hash(sha256)
+
+    def admit(request_id: str, num_tokens: int, num_blocks: int):
+        request = Request(
+            request_id,
+            list(range(num_tokens)),
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256, 1),
+        )
+        blocks = pool.get_new_blocks(num_blocks)
+        block_ids = ([block.block_id for block in blocks],)
+        scheduler.update_state_after_alloc(request, KVCacheBlocks((blocks,)), 0)
+        return request, block_ids
+
+    def step(new_reqs=(), finished=()):
+        output = SchedulerOutput.make_empty()
+        output.scheduled_new_reqs = [
+            NewRequestData.from_request(request, block_ids, request.prefill_token_ids)
+            for request, block_ids in new_reqs
+        ]
+        output.num_scheduled_tokens = {
+            request.request_id: request.num_tokens for request, _ in new_reqs
+        }
+        output.total_num_scheduled_tokens = sum(output.num_scheduled_tokens.values())
+        output.finished_req_ids = set(finished)
+        return scheduler.build_connector_meta(output)
+
+    finished, finished_ids = admit("finished", 32, 2)
+    complete_store(scheduler, step(new_reqs=[(finished, finished_ids)]).store_event)
+    # The sampled token completes the second block's hash, saved at finish.
+    finished.num_computed_tokens = 32
+    finished.append_output_token_ids(32)
+    scheduler.request_finished(finished, finished_ids)
+    # A request sharing that block starts in the step that saves it.
+    running = admit("running", 48, 3)
+
+    metadata = step(new_reqs=[running], finished=["finished"])
+
+    key = codec.key(finished.block_hashes[1], 0)
+    assert [plan.key for plan in metadata.iter_store_plans()].count(key) == 1
     scheduler.close()
 
 
