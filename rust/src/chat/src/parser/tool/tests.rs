@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use vllm_parser::tool::{Result, ToolParserOutput};
+use vllm_parser::tool::{Result, ToolParserContext, ToolParserOutput};
 use vllm_tokenizer::test_utils::TestTokenizer;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 
 use super::{ToolParser, ToolParserFactory, names};
 use crate::Error;
-use crate::request::ChatTool;
 
 fn tokenizer() -> DynTokenizer {
     Arc::new(TestTokenizer::new())
@@ -17,14 +16,13 @@ fn tokenizer() -> DynTokenizer {
 
 struct FakeToolParser;
 
-impl ToolParser for FakeToolParser {
-    fn create(_tools: &[ChatTool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
+impl FakeToolParser {
+    fn create(_ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self))
     }
+}
 
+impl ToolParser for FakeToolParser {
     fn preserve_special_tokens(&self) -> bool {
         true
     }
@@ -51,7 +49,7 @@ fn default_factory_starts_empty() {
 #[test]
 fn factory_contains_and_creates_registered_parsers() {
     let mut factory = ToolParserFactory::default();
-    factory.register_parser::<FakeToolParser>("fake");
+    factory.register_parser("fake", FakeToolParser::create);
 
     assert!(factory.contains("fake"));
     assert!(factory.list().contains(&"fake".to_string()));
@@ -82,7 +80,7 @@ fn factory_rejects_unknown_models() {
 fn factory_creates_registered_parser_for_model() {
     let mut factory = ToolParserFactory::default();
     factory
-        .register_parser::<FakeToolParser>("fake")
+        .register_parser("fake", FakeToolParser::create)
         .register_pattern("fake-model", "fake");
 
     factory.create_for_model("my-fake-model-v1", &[], tokenizer()).unwrap();

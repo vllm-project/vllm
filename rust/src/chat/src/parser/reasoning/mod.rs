@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use vllm_parser::reasoning::ReasoningParserContext;
 pub use vllm_parser::reasoning::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
     DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser, Glm45ReasoningParser,
@@ -43,7 +44,9 @@ pub mod names {
 
 /// Constructor signature for one registered reasoning parser implementation.
 type ReasoningParserCreator = Arc<
-    dyn Fn(DynTokenizer) -> vllm_parser::reasoning::Result<Box<dyn ReasoningParser>> + Send + Sync,
+    dyn Fn(ReasoningParserContext) -> vllm_parser::reasoning::Result<Box<dyn ReasoningParser>>
+        + Send
+        + Sync,
 >;
 
 /// Registry and model matcher for reasoning parsers.
@@ -64,26 +67,26 @@ impl ReasoningParserFactory {
         let mut factory = Self::default();
 
         factory
-            .register_parser::<CohereCmdReasoningParser>(names::COHERE_CMD)
-            .register_parser::<DeepSeekR1ReasoningParser>(names::DEEPSEEK_R1)
-            .register_parser::<DeepSeekV3ReasoningParser>(names::DEEPSEEK_V3)
-            .register_parser::<DeepSeekV4ReasoningParser>(names::DEEPSEEK_V4)
-            .register_parser::<DeepSeekV41ReasoningParser>(names::DEEPSEEK_V41)
-            .register_parser::<Glm45ReasoningParser>(names::GLM45)
-            .register_parser::<Glm47ReasoningParser>(names::GLM47)
-            .register_parser::<KimiReasoningParser>(names::KIMI)
-            .register_parser::<KimiK2ReasoningParser>(names::KIMI_K2)
-            .register_parser::<MiMoReasoningParser>(names::MIMO)
-            .register_parser::<MiniMaxM2ReasoningParser>(names::MINIMAX_M2)
-            .register_parser::<MiniMaxM3ReasoningParser>(names::MINIMAX_M3)
-            .register_parser::<MistralReasoningParser>(names::MISTRAL)
-            .register_parser::<NemotronV3ReasoningParser>(names::NEMOTRON_V3)
-            .register_parser::<Qwen3ReasoningParser>(names::QWEN3)
-            .register_parser::<DeepSeekV3ReasoningParser>(names::QWEN4)
-            .register_parser::<SeedOssReasoningParser>(names::SEED_OSS)
-            .register_parser::<Step3ReasoningParser>(names::STEP3)
-            .register_parser::<Step3p5ReasoningParser>(names::STEP3P5)
-            .register_parser::<DeepSeekV3ReasoningParser>(names::STEP5);
+            .register_parser(names::COHERE_CMD, CohereCmdReasoningParser::create)
+            .register_parser(names::DEEPSEEK_R1, DeepSeekR1ReasoningParser::create)
+            .register_parser(names::DEEPSEEK_V3, DeepSeekV3ReasoningParser::create)
+            .register_parser(names::DEEPSEEK_V4, DeepSeekV4ReasoningParser::create)
+            .register_parser(names::DEEPSEEK_V41, DeepSeekV41ReasoningParser::create)
+            .register_parser(names::GLM45, Glm45ReasoningParser::create)
+            .register_parser(names::GLM47, Glm47ReasoningParser::create)
+            .register_parser(names::KIMI, KimiReasoningParser::create)
+            .register_parser(names::KIMI_K2, KimiK2ReasoningParser::create)
+            .register_parser(names::MIMO, MiMoReasoningParser::create)
+            .register_parser(names::MINIMAX_M2, MiniMaxM2ReasoningParser::create)
+            .register_parser(names::MINIMAX_M3, MiniMaxM3ReasoningParser::create)
+            .register_parser(names::MISTRAL, MistralReasoningParser::create)
+            .register_parser(names::NEMOTRON_V3, NemotronV3ReasoningParser::create)
+            .register_parser(names::QWEN3, Qwen3ReasoningParser::create)
+            .register_parser(names::QWEN4, DeepSeekV3ReasoningParser::create)
+            .register_parser(names::SEED_OSS, SeedOssReasoningParser::create)
+            .register_parser(names::STEP3, Step3ReasoningParser::create)
+            .register_parser(names::STEP3P5, Step3p5ReasoningParser::create)
+            .register_parser(names::STEP5, DeepSeekV3ReasoningParser::create);
 
         factory
             .register_pattern("deepseek-r1", names::DEEPSEEK_R1)
@@ -124,12 +127,19 @@ impl ReasoningParserFactory {
         factory
     }
 
-    /// Register one parser type that exposes a static `create()` constructor.
-    pub fn register_parser<T>(&mut self, name: &str) -> &mut Self
-    where
-        T: ReasoningParser + 'static,
-    {
-        self.register_creator(name, Arc::new(T::create))
+    /// Register a parser under `name`, built by `create`: usually the parser
+    /// type's `create` function.
+    pub fn register_parser(
+        &mut self,
+        name: &str,
+        create: impl Fn(
+            ReasoningParserContext,
+        ) -> vllm_parser::reasoning::Result<Box<dyn ReasoningParser>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> &mut Self {
+        self.register_creator(name, Arc::new(create))
     }
 
     /// Construct a parser from an exact name.
@@ -144,10 +154,12 @@ impl ReasoningParserFactory {
             available_names: self.list(),
         })?;
 
-        creator.as_ref()(tokenizer).map_err(|error| crate::Error::ParserInitialization {
-            kind: "reasoning",
-            name: name.to_string(),
-            error: error.into(),
+        creator.as_ref()(ReasoningParserContext { tokenizer }).map_err(|error| {
+            crate::Error::ParserInitialization {
+                kind: "reasoning",
+                name: name.to_string(),
+                error: error.into(),
+            }
         })
     }
 }

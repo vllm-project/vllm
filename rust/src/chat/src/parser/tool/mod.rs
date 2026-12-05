@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock};
 
 use vllm_tokenizer::DynTokenizer;
 
+use vllm_parser::tool::ToolParserContext;
 pub use vllm_parser::tool::{
     DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
     DeepSeekV41ToolParser, Glm45MoeToolParser, Glm47MoeToolParser, Granite4ToolParser,
@@ -52,9 +53,7 @@ pub mod names {
 
 /// Constructor signature for one registered tool parser implementation.
 type ToolParserCreator = Arc<
-    dyn Fn(&[ChatTool], DynTokenizer) -> vllm_parser::tool::Result<Box<dyn ToolParser>>
-        + Send
-        + Sync,
+    dyn Fn(ToolParserContext<'_>) -> vllm_parser::tool::Result<Box<dyn ToolParser>> + Send + Sync,
 >;
 
 /// Registry and model matcher for tool parsers.
@@ -74,29 +73,29 @@ impl ToolParserFactory {
         let mut factory = Self::default();
 
         factory
-            .register_parser::<DeepSeekV3ToolParser>(names::DEEPSEEK_V3)
-            .register_parser::<DeepSeekV31ToolParser>(names::DEEPSEEK_V31)
-            .register_parser::<DeepSeekV32ToolParser>(names::DEEPSEEK_V32)
-            .register_parser::<DeepSeekV4ToolParser>(names::DEEPSEEK_V4)
-            .register_parser::<DeepSeekV41ToolParser>(names::DEEPSEEK_V41)
-            .register_parser::<Glm45MoeToolParser>(names::GLM45)
-            .register_parser::<Glm47MoeToolParser>(names::GLM47)
-            .register_parser::<Granite4ToolParser>(names::GRANITE4)
-            .register_parser::<HermesToolParser>(names::HERMES)
-            .register_parser::<Internlm2ToolParser>(names::INTERNLM)
-            .register_parser::<KimiK2ToolParser>(names::KIMI_K2)
-            .register_parser::<Llama3JsonToolParser>(names::LLAMA3_JSON)
-            .register_parser::<Llama3JsonToolParser>(names::LLAMA4_JSON)
-            .register_parser::<MiMoToolParser>(names::MIMO)
-            .register_parser::<MinimaxM2ToolParser>(names::MINIMAX_M2)
-            .register_parser::<MinimaxM3ToolParser>(names::MINIMAX_M3)
-            .register_parser::<MistralToolParser>(names::MISTRAL)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN3_CODER)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN3_XML)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN4)
-            .register_parser::<Qwen3JsonToolParser>(names::QWEN3_JSON)
-            .register_parser::<Step5ToolParser>(names::STEP5)
-            .register_parser::<SeedOssToolParser>(names::SEED_OSS);
+            .register_parser(names::DEEPSEEK_V3, DeepSeekV3ToolParser::create)
+            .register_parser(names::DEEPSEEK_V31, DeepSeekV31ToolParser::create)
+            .register_parser(names::DEEPSEEK_V32, DeepSeekV32ToolParser::create)
+            .register_parser(names::DEEPSEEK_V4, DeepSeekV4ToolParser::create)
+            .register_parser(names::DEEPSEEK_V41, DeepSeekV41ToolParser::create)
+            .register_parser(names::GLM45, Glm45MoeToolParser::create)
+            .register_parser(names::GLM47, Glm47MoeToolParser::create)
+            .register_parser(names::GRANITE4, Granite4ToolParser::create)
+            .register_parser(names::HERMES, HermesToolParser::create)
+            .register_parser(names::INTERNLM, Internlm2ToolParser::create)
+            .register_parser(names::KIMI_K2, KimiK2ToolParser::create)
+            .register_parser(names::LLAMA3_JSON, Llama3JsonToolParser::create)
+            .register_parser(names::LLAMA4_JSON, Llama3JsonToolParser::create)
+            .register_parser(names::MIMO, MiMoToolParser::create)
+            .register_parser(names::MINIMAX_M2, MinimaxM2ToolParser::create)
+            .register_parser(names::MINIMAX_M3, MinimaxM3ToolParser::create)
+            .register_parser(names::MISTRAL, MistralToolParser::create)
+            .register_parser(names::QWEN3_CODER, Qwen3CoderToolParser::create)
+            .register_parser(names::QWEN3_XML, Qwen3CoderToolParser::create)
+            .register_parser(names::QWEN4, Qwen3CoderToolParser::create)
+            .register_parser(names::QWEN3_JSON, Qwen3JsonToolParser::create)
+            .register_parser(names::STEP5, Step5ToolParser::create)
+            .register_parser(names::SEED_OSS, SeedOssToolParser::create);
 
         factory
             .register_pattern("mistral-", names::MISTRAL)
@@ -144,12 +143,17 @@ impl ToolParserFactory {
         factory
     }
 
-    /// Register one parser type that exposes a static `create()` constructor.
-    pub fn register_parser<T>(&mut self, name: &str) -> &mut Self
-    where
-        T: ToolParser + 'static,
-    {
-        self.register_creator(name, Arc::new(T::create))
+    /// Register a parser under `name`, built by `create`: usually the parser
+    /// type's `create` function.
+    pub fn register_parser(
+        &mut self,
+        name: &str,
+        create: impl Fn(ToolParserContext<'_>) -> vllm_parser::tool::Result<Box<dyn ToolParser>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> &mut Self {
+        self.register_creator(name, Arc::new(create))
     }
 
     /// Construct a parser from an exact name.
@@ -165,10 +169,12 @@ impl ToolParserFactory {
             available_names: self.list(),
         })?;
 
-        creator.as_ref()(tools, tokenizer).map_err(|error| crate::Error::ParserInitialization {
-            kind: "tool",
-            name: name.to_string(),
-            error: error.into(),
+        creator.as_ref()(ToolParserContext { tools, tokenizer }).map_err(|error| {
+            crate::Error::ParserInitialization {
+                kind: "tool",
+                name: name.to_string(),
+                error: error.into(),
+            }
         })
     }
 
