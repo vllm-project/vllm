@@ -216,6 +216,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
     CPUFP8W8A8ScaledMMLinearKernel,
     CPUInt8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.cute_dsl import (
+    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
     CutlassFP8ScaledMMLinearKernel,
@@ -227,6 +230,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
 from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
     FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
     FlashInferFP8ScaledMMLinearKernel,
+    FlashInferTrtllmFp8BlockScaledDynamicKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.humming import (
     HummingFP8ScaledMMLinearKernel,
@@ -338,6 +342,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         FlashInferCutedslMxfp8LinearKernel,
     },
     "flashinfer_trtllm": {
+        FlashInferTrtllmFp8BlockScaledDynamicKernel,
         FlashInferTrtllmMxfp8LinearKernel,
         FlashInferTrtllmNvFp4LinearKernel,
     },
@@ -528,6 +533,8 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     PlatformEnum.CUDA: [
         FlashInferFp8DeepGEMMDynamicBlockScaledKernel,
         DeepGemmFp8BlockScaledMMKernel,
+        CuteDslSkinnyFp8BlockScaledDynamicKernel,
+        FlashInferTrtllmFp8BlockScaledDynamicKernel,
         CutlassFp8BlockScaledMMKernel,
         B12xFp8BlockScaledMMKernel,
         MarlinFP8ScaledMMLinearKernel,
@@ -1587,6 +1594,8 @@ __all__ = [
     "_KernelT",
     "DeepGemmFp8BlockScaledMMKernel",
     "FlashInferFp8DeepGEMMDynamicBlockScaledKernel",
+    "FlashInferTrtllmFp8BlockScaledDynamicKernel",
+    "CuteDslSkinnyFp8BlockScaledDynamicKernel",
     "B12xFp8BlockScaledMMKernel",
     "B12xTensorFP8ScaledMMLinearKernel",
 ]

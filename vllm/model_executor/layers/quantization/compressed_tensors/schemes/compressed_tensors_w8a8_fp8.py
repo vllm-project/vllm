@@ -13,8 +13,14 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.kernels.linear.scaled_mm import (
     CutlassFP8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.cute_dsl import (
+    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
     CutlassFp8BlockScaledMMKernel,
+)
+from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
+    FlashInferTrtllmFp8BlockScaledDynamicKernel,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -86,7 +92,14 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
         kernel = getattr(self, "fp8_linear", None)
         return isinstance(kernel, CutlassFP8ScaledMMLinearKernel) or (
             self.weight_block_size == [128, 128]
-            and isinstance(kernel, CutlassFp8BlockScaledMMKernel)
+            and isinstance(
+                kernel,
+                (
+                    CutlassFp8BlockScaledMMKernel,
+                    CuteDslSkinnyFp8BlockScaledDynamicKernel,
+                    FlashInferTrtllmFp8BlockScaledDynamicKernel,
+                ),
+            )
         )
 
     @classmethod
