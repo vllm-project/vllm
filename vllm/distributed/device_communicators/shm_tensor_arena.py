@@ -26,6 +26,16 @@ path, since the H2D can outlive the step that issued it (see
 The writer NEVER blocks: no free slot (or an oversized tensor) falls back to
 the default pickle path, so worst case matches today's behavior.
 
+Prestaging: the memcpy above runs inside `MessageQueue.enqueue`, i.e. on the
+EngineCore step loop, with the workers waiting on the broadcast. A tensor
+that is known long before it is broadcast (a request's `prompt_embeds`,
+which sit in EngineCore from arrival until the request is scheduled) can be
+copied ahead of time from another thread with `prestage_tensor`. The pickler
+then finds the slot already written (`take_prestaged`) and only emits the
+stub, so that broadcast costs O(1) in the tensor size. Prestaging is
+best-effort and single-use: a miss, or a second broadcast of the same
+tensor, takes the normal `write_tensor` path.
+
 Physical memory: slots are paged in lazily, so an arena on a queue that
 never carries big tensors costs ~0. Creation is guarded by
 `check_shm_free_space` (like `ShmRingBuffer`) so an undersized `/dev/shm`
@@ -33,6 +43,7 @@ fails fast instead of a `SIGBUS` mid-copy.
 """
 
 import pickle
+import threading
 import weakref
 from contextlib import suppress
 from multiprocessing import shared_memory
@@ -56,6 +67,11 @@ _ARENA_SLOT_BYTES = 256 * 1024 * 1024
 # Minimum contiguous CPU-tensor size to divert into the arena; smaller tensors
 # take the out-of-band pickle-buffer path.
 _ARENA_MIN_BYTES = 8 * 1024 * 1024
+# Prestaged slots stay occupied from request arrival until the request is
+# scheduled, which is unbounded under load. Cap them so that queued requests
+# can't starve tensors that are only known at broadcast time (e.g.
+# `pixel_values`) of slots.
+_ARENA_MAX_PRESTAGED_SLOTS = _ARENA_SLOTS // 2
 
 # Reader-side registry: arena shm name -> attached ShmTensorArena, keyed by
 # name rather than a single slot since a process isn't guaranteed to attach
@@ -99,6 +115,24 @@ class ShmTensorArena:
         self.total_bytes = (slot_bytes + self.metadata_size) * n_slots
         self._next_slot = 0
         self._fallbacks = 0
+        # ---- writer-side state (see `prestage_tensor`) ----
+        # Slot selection may run on two threads (the step loop's `enqueue`
+        # and whichever thread prestages). The shared metadata can't arbitrate
+        # between them: a slot being copied into has written=0, which reads
+        # as free. `_claimed` holds those slots; the lock covers selection
+        # only, never the copy.
+        self._writer_lock = threading.Lock()
+        self._claimed: set[int] = set()
+        # id(tensor) -> (weakref to the tensor, slot idx, finalizer) for
+        # slots written ahead of their broadcast, plus the number of such
+        # copies still in flight.
+        self._prestaged: dict[int, tuple[weakref.ref, int, weakref.finalize]] = {}
+        self._prestaging = 0
+        self.max_prestaged = min(_ARENA_MAX_PRESTAGED_SLOTS, max(1, n_slots // 2))
+        # (key, slot idx) of prestaged tensors that were freed before being
+        # broadcast (aborted or rejected request); reclaimed at the next slot
+        # selection. Appended to by finalizers on arbitrary threads.
+        self._abandoned: list[tuple[int, int]] = []
         self._pin_attempted = False
         self._pinned = False
         self._pinned_ptr = 0
@@ -151,27 +185,59 @@ class ShmTensorArena:
 
     # ---- writer side ----
 
-    def write_tensor(self, t: torch.Tensor) -> int | None:
-        """Copy tensor bytes into a free slot; return slot idx or None
-        (caller must then fall back to the default pickle path)."""
-        nbytes = t.numel() * t.element_size()
-        if nbytes > self.slot_bytes:
+    def _reclaim_abandoned(self):
+        """Free prestaged slots whose tensor died before it was broadcast.
+        No reader ever saw a stub for such a slot, so the writer can return
+        it to the free state on its own. Caller holds `_writer_lock`."""
+        while self._abandoned:
+            key, idx = self._abandoned.pop()
+            entry = self._prestaged.get(key)
+            if entry is None or entry[1] != idx:
+                continue
+            del self._prestaged[key]
+            with self._meta(idx) as meta:
+                meta[0] = 0
+            memory_fence()
+
+    def _claim_slot(self) -> int | None:
+        """Pick a free slot and reserve it for this writer thread."""
+        with self._writer_lock:
+            self._reclaim_abandoned()
+            memory_fence()
+            for probe in range(self.n_slots):
+                idx = (self._next_slot + probe) % self.n_slots
+                if idx in self._claimed:
+                    continue
+                with self._meta(idx) as meta:
+                    free = meta[0] == 0 or sum(meta[1:]) == self.n_reader
+                    if not free:
+                        continue
+                    meta[0] = 0  # claim
+                self._claimed.add(idx)
+                self._next_slot = (idx + 1) % self.n_slots
+                return idx
+        return None
+
+    def _byte_view(self, t: torch.Tensor) -> torch.Tensor | None:
+        """Flat uint8 view of `t`, or None if it can't go into a slot."""
+        if t.numel() * t.element_size() > self.slot_bytes:
             return None
         try:
             # Computed before claiming a slot: exotic tensors (e.g. conjugate
             # bit set) raise RuntimeError here, same as `_reduce_tensor`'s
             # identical view -- fail before claiming, not after.
-            src = t.detach().reshape(-1).view(torch.uint8)
+            return t.detach().reshape(-1).view(torch.uint8)
         except RuntimeError:
             return None
-        memory_fence()
-        for probe in range(self.n_slots):
-            idx = (self._next_slot + probe) % self.n_slots
-            with self._meta(idx) as meta:
-                free = meta[0] == 0 or sum(meta[1:]) == self.n_reader
-                if not free:
-                    continue
-                meta[0] = 0  # claim
+
+    def _write(self, src: torch.Tensor) -> int | None:
+        """Copy `src` (a `_byte_view`) into a free slot and publish it;
+        None if no slot is free."""
+        idx = self._claim_slot()
+        if idx is None:
+            return None
+        nbytes = src.numel()
+        try:
             slot_mv = self._slot(idx, nbytes)
             try:
                 dst = torch.frombuffer(slot_mv, dtype=torch.uint8, count=nbytes)
@@ -184,17 +250,87 @@ class ShmTensorArena:
                 memory_fence()
                 meta[0] = 1
                 memory_fence()
-            self._next_slot = (idx + 1) % self.n_slots
-            return idx
-        self._fallbacks += 1
-        if self._fallbacks == 1 or self._fallbacks % 100 == 0:
-            logger.info(
-                "ShmTensorArena: no free slot (%d bytes, %d fallbacks so far); "
-                "falling back to the out-of-band pickle path.",
-                nbytes,
-                self._fallbacks,
-            )
-        return None
+        finally:
+            # Once published (written=1, no reader done) the metadata itself
+            # marks the slot in use; on failure it is still written=0, free.
+            with self._writer_lock:
+                self._claimed.discard(idx)
+        return idx
+
+    def write_tensor(self, t: torch.Tensor) -> int | None:
+        """Copy tensor bytes into a free slot; return slot idx or None
+        (caller must then fall back to the default pickle path)."""
+        src = self._byte_view(t)
+        if src is None:
+            return None
+        idx = self._write(src)
+        if idx is None:
+            self._fallbacks += 1
+            if self._fallbacks == 1 or self._fallbacks % 100 == 0:
+                logger.info(
+                    "ShmTensorArena: no free slot (%d bytes, %d fallbacks so far); "
+                    "falling back to the out-of-band pickle path.",
+                    src.numel(),
+                    self._fallbacks,
+                )
+        return idx
+
+    def prestage_tensor(self, t: torch.Tensor) -> bool:
+        """Copy `t` into a slot now, ahead of its broadcast, so that pickling
+        it later only emits the stub (see `take_prestaged`).
+
+        Safe to call from a thread other than the one that enqueues. `t` must
+        not be modified afterwards, and the broadcast must pickle this same
+        tensor object: a slice or copy of it misses and is written normally.
+        If `t` is freed without ever being broadcast its slot is reclaimed.
+        Returns False, doing nothing, if `t` doesn't qualify for the arena or
+        no slot can be spared.
+        """
+        if not _arena_eligible(t):
+            return False
+        src = self._byte_view(t)
+        if src is None:
+            return False
+        key = id(t)
+        with self._writer_lock:
+            self._reclaim_abandoned()
+            entry = self._prestaged.get(key)
+            if entry is not None and entry[0]() is t:
+                return True
+            in_use = len(self._prestaged) + self._prestaging
+            if in_use >= self.max_prestaged:
+                return False
+            # Count the copy in flight so concurrent callers respect the cap.
+            self._prestaging += 1
+        idx = None
+        try:
+            idx = self._write(src)
+        finally:
+            with self._writer_lock:
+                self._prestaging -= 1
+                if idx is not None:
+                    self._prestaged[key] = (
+                        weakref.ref(t),
+                        idx,
+                        weakref.finalize(t, self._abandoned.append, (key, idx)),
+                    )
+        return idx is not None
+
+    def take_prestaged(self, t: torch.Tensor) -> int | None:
+        """Slot idx holding `t`'s bytes if it was prestaged, else None.
+        Single-use: once the stub is broadcast the readers own the slot's
+        release, so a later broadcast of `t` must write it again."""
+        if not self._prestaged:
+            return None
+        with self._writer_lock:
+            entry = self._prestaged.get(id(t))
+            # The identity check rejects a dead entry whose id was reused.
+            if entry is None or entry[0]() is not t:
+                return None
+            del self._prestaged[id(t)]
+        _, idx, finalizer = entry
+        finalizer.detach()
+        return idx
 
     # ---- reader side ----
 
@@ -352,6 +488,20 @@ _ARENA_REBUILD_FNS = {
 }
 
 
+def _arena_eligible(obj) -> bool:
+    """Whether `obj` is a tensor the arena can carry: exact type in
+    `_ARENA_REBUILD_FNS`, CPU, strided, contiguous, not `requires_grad`, and
+    above the divert-size threshold."""
+    return (
+        type(obj) in _ARENA_REBUILD_FNS
+        and obj.device.type == "cpu"
+        and obj.layout == torch.strided
+        and obj.is_contiguous()
+        and not obj.requires_grad
+        and obj.numel() * obj.element_size() >= _ARENA_MIN_BYTES
+    )
+
+
 class _ArenaPickler(pickle.Pickler):
     """Pickler that diverts large contiguous CPU tensors into the arena.
 
@@ -359,7 +509,9 @@ class _ArenaPickler(pickle.Pickler):
     a qualifying tensor (exact type in `_ARENA_REBUILD_FNS`, CPU, strided,
     contiguous, not `requires_grad`, above the divert-size threshold -- the
     same criteria `_reduce_tensor` uses, plus size) it does one memcpy into a
-    free slot and returns a tiny rebuild stub. Anything that doesn't qualify,
+    free slot (skipped if the tensor was prestaged, see
+    `ShmTensorArena.prestage_tensor`) and returns a tiny rebuild stub.
+    Anything that doesn't qualify,
     or finds the arena full, returns `NotImplemented` and falls through to
     the normal out-of-band pickle path, exactly as if no arena were attached.
     """
@@ -373,19 +525,13 @@ class _ArenaPickler(pickle.Pickler):
         self.arena = arena
 
     def reducer_override(self, obj):
-        rebuild_fn = _ARENA_REBUILD_FNS.get(type(obj))
-        if (
-            rebuild_fn is not None
-            and obj.device.type == "cpu"
-            and obj.layout == torch.strided
-            and obj.is_contiguous()
-            and not obj.requires_grad
-            and obj.numel() * obj.element_size() >= _ARENA_MIN_BYTES
-        ):
-            idx = self.arena.write_tensor(obj)
+        if _arena_eligible(obj):
+            idx = self.arena.take_prestaged(obj)
+            if idx is None:
+                idx = self.arena.write_tensor(obj)
             if idx is not None:
                 return (
-                    rebuild_fn,
+                    _ARENA_REBUILD_FNS[type(obj)],
                     (
                         self.arena.shared_memory.name,
                         idx,

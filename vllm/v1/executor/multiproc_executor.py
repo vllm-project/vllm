@@ -730,6 +730,13 @@ class MultiprocExecutor(Executor):
 
         logger.debug_once("[shutdown] Executor: complete")
 
+    def prestage_broadcast_tensor(self, tensor: torch.Tensor) -> bool:
+        # Local reference: `shutdown` may clear the attribute concurrently.
+        mq = self.rpc_broadcast_mq
+        if mq is None or mq.tensor_arena is None:
+            return False
+        return mq.tensor_arena.prestage_tensor(tensor)
+
     def check_health(self) -> None:
         self.collective_rpc("check_health", timeout=10)
         return
