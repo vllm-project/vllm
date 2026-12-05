@@ -311,6 +311,7 @@ class Qwen3NextAttention(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         mrope_positions_factor: int = 4,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -343,6 +344,7 @@ class Qwen3NextAttention(nn.Module):
             bias=getattr(config, "qkv_bias", False),
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.o_proj = RowParallelLinear(
@@ -352,6 +354,7 @@ class Qwen3NextAttention(nn.Module):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.rotary_emb = get_rope(
@@ -537,6 +540,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=True,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -546,6 +550,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
                 prefix=f"{prefix}.self_attn",
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         else:
             raise ValueError(f"Invalid layer_type {self.layer_type}")

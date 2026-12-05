@@ -853,6 +853,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         prefix: str = "",
         gqa_interleaved_layout=False,
         reduce_results: bool = True,
+        sequence_parallel: bool = False,
         overlap_ba_proj: bool = False,
         fused_gdn_gated_rms_norm: (
             Callable[..., torch.Tensor | QuantizedActivation] | None
@@ -912,6 +913,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             value_dim=self.value_dim,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvz",
+            sequence_parallel=sequence_parallel,
         )
 
         # ba_proj doesn't support blockwise fp8 quantization.
@@ -981,6 +983,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             reduce_results=reduce_results,
             quant_config=self.quant_config,
             prefix=f"{prefix}.out_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
@@ -1232,6 +1235,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         value_dim: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> MergedColumnParallelLinear:
         # When gqa_interleaved_layout=True (Qwen3-Next), qkvz weights are
         # stored as a single fused tensor with interleaved GQA layout, so we
@@ -1249,6 +1253,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
+            sequence_parallel=sequence_parallel,
         )
 
     def create_ba_proj(
