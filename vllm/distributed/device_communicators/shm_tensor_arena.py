@@ -33,7 +33,9 @@ fails fast instead of a `SIGBUS` mid-copy.
 """
 
 import pickle
+import sys
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from multiprocessing import shared_memory
 from unittest.mock import patch
@@ -47,6 +49,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import available_cpu_count
 
 logger = init_logger(__name__)
 
@@ -56,6 +59,17 @@ _ARENA_SLOT_BYTES = 256 * 1024 * 1024
 # Minimum contiguous CPU-tensor size to divert into the arena; smaller tensors
 # take the out-of-band pickle-buffer path.
 _ARENA_MIN_BYTES = 8 * 1024 * 1024
+# Split large slot writes across a lazy pool of plain threads (`copy_` drops
+# the GIL), keeping torch intra-op threads at 1 in the engine loop.
+_PARALLEL_COPY_MIN_BYTES = 16 * 1024 * 1024
+_PARALLEL_COPY_CHUNK_BYTES = 8 * 1024 * 1024
+_PARALLEL_COPY_MAX_THREADS = 8
+_COPY_SLICE_ALIGN = 4096
+
+
+def _copy_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
+    dst[start:end].copy_(src[start:end])
+
 
 # Reader-side registry: arena shm name -> attached ShmTensorArena, keyed by
 # name rather than a single slot since a process isn't guaranteed to attach
@@ -102,6 +116,9 @@ class ShmTensorArena:
         self._pin_attempted = False
         self._pinned = False
         self._pinned_ptr = 0
+        self._max_copy_threads: int | None = None
+        # Created lazily after any worker fork in write_tensor.
+        self._copy_pool: ThreadPoolExecutor | None = None
         # slots queued for release once the storage of the tensor `get_tensor`
         # handed out is freed; flushed at the next dequeue.
         self._pending_release: list[int] = []
@@ -151,6 +168,49 @@ class ShmTensorArena:
 
     # ---- writer side ----
 
+    def _copy_thread_count(self, nbytes: int) -> int:
+        if nbytes < _PARALLEL_COPY_MIN_BYTES:
+            return 1
+        if self._max_copy_threads is None:
+            self._max_copy_threads = min(
+                _PARALLEL_COPY_MAX_THREADS, available_cpu_count()
+            )
+        if self._max_copy_threads <= 1:
+            return 1
+        return min(self._max_copy_threads, max(1, nbytes // _PARALLEL_COPY_CHUNK_BYTES))
+
+    def _copy_tensor_bytes(
+        self, dst: torch.Tensor, src: torch.Tensor, nbytes: int
+    ) -> None:
+        n_threads = self._copy_thread_count(nbytes)
+        if n_threads <= 1:
+            dst.copy_(src)
+            return
+        chunk = (nbytes + n_threads - 1) // n_threads
+        chunk = (chunk + _COPY_SLICE_ALIGN - 1) & ~(_COPY_SLICE_ALIGN - 1)
+        ranges = [(s, min(nbytes, s + chunk)) for s in range(0, nbytes, chunk)]
+        if len(ranges) <= 1:
+            dst.copy_(src)
+            return
+        if self._copy_pool is None:
+            assert self._max_copy_threads is not None
+            self._copy_pool = ThreadPoolExecutor(
+                max_workers=self._max_copy_threads - 1,
+                thread_name_prefix="vllm-arena-copy",
+            )
+        futures = []
+        try:
+            for s, e in ranges[1:]:
+                futures.append(self._copy_pool.submit(_copy_slice, dst, src, s, e))
+            _copy_slice(dst, src, *ranges[0])
+            for fut in futures:
+                fut.result()
+        finally:
+            # Wait before returning (and slot_mv.release()) so no worker still uses dst.
+            for fut in futures:
+                with suppress(Exception):
+                    fut.result()
+
     def write_tensor(self, t: torch.Tensor) -> int | None:
         """Copy tensor bytes into a free slot; return slot idx or None
         (caller must then fall back to the default pickle path)."""
@@ -175,7 +235,7 @@ class ShmTensorArena:
             slot_mv = self._slot(idx, nbytes)
             try:
                 dst = torch.frombuffer(slot_mv, dtype=torch.uint8, count=nbytes)
-                dst.copy_(src)
+                self._copy_tensor_bytes(dst, src, nbytes)
             finally:
                 slot_mv.release()
             with self._meta(idx) as meta:
@@ -318,6 +378,10 @@ class ShmTensorArena:
             self._deferred_releases.append((event, idxs))
 
     def __del__(self):
+        if (pool := getattr(self, "_copy_pool", None)) is not None:
+            self._copy_pool = None
+            with suppress(Exception):
+                pool.shutdown(wait=not sys.is_finalizing())
         if hasattr(self, "shared_memory"):
             self._unpin()
             try:
