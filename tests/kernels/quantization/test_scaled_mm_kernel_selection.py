@@ -809,6 +809,7 @@ def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
 
 
+@pytest.mark.parametrize("capability", [80, 89])
 @pytest.mark.parametrize(
     "weight_type,group_size,zero_points,act_type,expected",
     [
@@ -820,12 +821,12 @@ def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
         (scalar_types.uint8b128, 128, False, torch.bfloat16, False),
     ],
 )
-def test_humming_priority_int4_g128_sm80(
-    weight_type, group_size, zero_points, act_type, expected
+def test_humming_priority_int4_g128(
+    weight_type, group_size, zero_points, act_type, expected, capability
 ):
-    """On SM80, Humming moves directly ahead of Marlin only for int4 group-128
-    weights. No other kernel moves, other devices are unchanged, and a single
-    forced backend is kept."""
+    """On SM80 and SM89, Humming moves directly ahead of Marlin only for int4
+    group-128 weights. No other kernel moves, other devices (SM86 and SM87
+    included) are unchanged, and a single forced backend is kept."""
     kernels = _POSSIBLE_KERNELS[PlatformEnum.CUDA]
     original = list(kernels)
     config = MPLinearLayerConfig(
@@ -837,12 +838,12 @@ def test_humming_priority_int4_g128_sm80(
         zero_points=zero_points,
     )
 
-    for capability in (75, 86, 89, 90, 100, 120):
-        assert _prefer_humming_for_int4_g128(kernels, config, capability) == original
+    for other in (75, 86, 87, 90, 100, 120):
+        assert _prefer_humming_for_int4_g128(kernels, config, other) == original
     for forced in ([MarlinLinearKernel], [HummingLinearKernel]):
-        assert _prefer_humming_for_int4_g128(forced, config, 80) == forced
+        assert _prefer_humming_for_int4_g128(forced, config, capability) == forced
 
-    reordered = _prefer_humming_for_int4_g128(kernels, config, 80)
+    reordered = _prefer_humming_for_int4_g128(kernels, config, capability)
     assert kernels == original
     names = [k.__name__ for k in reordered]
     humming = names.index("HummingLinearKernel")
