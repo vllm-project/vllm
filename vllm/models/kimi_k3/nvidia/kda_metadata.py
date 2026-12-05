@@ -628,6 +628,7 @@ class KimiK3KDAAttentionBackend(GDNAttentionBackend, RecoverSSMMetadata):
         self.is_flush_d = None
         self.replayssm_seq_lens_d = None
         self.replayssm_align_block_size = 0
+        self.non_spec_query_lens_cpu = None
         self.nums_dict = nums_dict
         self.batch_ptr = batch_ptr
         self.token_chunk_offset_ptr = token_chunk_offset_ptr
