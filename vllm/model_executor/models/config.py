@@ -1103,6 +1103,40 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
+class DebertaModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Packed DeBERTa encoders require tensor_parallel_size=1 and "
+                "pipeline_parallel_size=1."
+            )
+        if not vllm_config.model_config.enforce_eager:
+            # Packed attention groups depend on prompt boundaries, not just token count.
+            logger.info("DeBERTa: disabling model compilation and CUDA graphs.")
+            vllm_config.compilation_config.mode = CompilationMode.NONE
+            vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        if vllm_config.cache_config.enable_prefix_caching:
+            logger.info("DeBERTa: disabling prefix caching (bidirectional prefill).")
+            vllm_config.cache_config.enable_prefix_caching = False
+        if vllm_config.scheduler_config.enable_chunked_prefill:
+            logger.info("DeBERTa: disabling chunked prefill (bidirectional prefill).")
+            vllm_config.scheduler_config.enable_chunked_prefill = False
+
+
+class Gliner2DecideConfig(DebertaModelConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        config = model_config.hf_config
+        if config.architecture != "span":
+            raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
+        if config.token_pooling not in ("first", "mean"):
+            raise ValueError("GLiNER2 Decide requires first or mean subtoken pooling")
+
+
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2000,6 +2034,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
+    "DebertaModel": DebertaModelConfig,
+    "DebertaV2Model": DebertaModelConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
@@ -2013,6 +2049,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
+    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,

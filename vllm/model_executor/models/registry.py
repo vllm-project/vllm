@@ -835,9 +835,13 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "VaultGemmaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "YoutuForCausalLM": ("transformers", "TransformersForCausalLM"),
     # Embedding models
+    "DebertaModel": ("deberta", "DebertaModel"),
+    "DebertaV2Model": ("deberta", "DebertaModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
+    # Token classification models
+    "Gliner2ForSchemaExtraction": ("gliner2", "Gliner2ForSchemaExtraction"),
     # Multimodal models
     "AriaForConditionalGeneration": (
         "transformers",
