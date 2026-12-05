@@ -368,13 +368,25 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             self.impl.dcp_rank = 0
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
 
+        from vllm.compilation.backends import model_tag
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
-        assert parallel_config.prefill_context_parallel_size == 1, (
+        assert parallel_config.prefill_context_parallel_size == 1 or model_tag in (
+            "dflash_head",
+            "dspark_head",
+        ), (
             "Kimi-K3 MultiHeadLatentAttention does not support prefill context "
             "parallelism."
         )
         self.dcp_world_size = parallel_config.decode_context_parallel_size
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and self.dcp_world_size > 1
+        ):
+            raise NotImplementedError(
+                "Kimi-K3 MultiHeadLatentAttention does not support PCP+DCP."
+            )
         self.dcp_manager: MLADCPManager | None = None
         self.W_UV_dcp: torch.Tensor | None = None
         if self.dcp_world_size > 1:
@@ -654,6 +666,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         assert isinstance(attn_metadata_by_layer, dict)
         attn_metadata = cast(
             "MLACommonMetadata", attn_metadata_by_layer[self.layer_name]
+        )
+        assert not attn_metadata.pcp_partitioned, (
+            "Kimi-K3 MultiHeadLatentAttention does not support PCP-partitioned "
+            "forwards."
         )
 
         num_actual_toks = attn_metadata.num_actual_tokens

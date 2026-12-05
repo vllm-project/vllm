@@ -1578,6 +1578,7 @@ def rocm_aiter_sparse_attn_indexer(
     has_decode = layer_attn_metadata.num_decodes > 0
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
+    pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
@@ -1585,7 +1586,7 @@ def rocm_aiter_sparse_attn_indexer(
     # Keep PCP padding so every rank contributes the same all-gather shape.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
-        if use_pcp and num_tokens > k.shape[0]:
+        if pcp_partitioned:
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
     elif not skip_k_cache_insert:
@@ -1596,7 +1597,7 @@ def rocm_aiter_sparse_attn_indexer(
             k,
             slot_mapping,
             num_decode_tokens,
-            use_pcp,
+            pcp_partitioned,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
         indexer_k_quant_and_cache_triton(
