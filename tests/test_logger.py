@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import sys
 import tempfile
+import traceback
 from dataclasses import dataclass
 from json.decoder import JSONDecodeError
 from tempfile import NamedTemporaryFile
@@ -25,6 +26,7 @@ from vllm.logger import (
     _JSON_FORMAT,
     _configure_vllm_root_logger,
     _use_color,
+    _VllmLogRecordFactory,
     configure_logging,
     enable_trace_function_call,
     init_logger,
@@ -524,3 +526,136 @@ def test_caplog_mp_spawn(caplog_mp_spawn):
 
     assert "AAAA" in log_holder.text
     assert "BBBBB" in log_holder.text
+
+
+class _ContentError(Exception):
+    def __init__(self, content):
+        self.content = content
+
+    def __str__(self):
+        return self.content
+
+
+def _record_for_current_exception(args=(), msg="parser failed"):
+    return _VllmLogRecordFactory(logging.LogRecord)(
+        "vllm.test",
+        logging.ERROR,
+        __file__,
+        1,
+        msg,
+        args,
+        sys.exc_info(),
+    )
+
+
+def test_exception_redaction_preserves_types_and_stack_frames(monkeypatch, capfd):
+    marker = "private-request-content-in-traceback"
+    monkeypatch.setenv("VLLM_REDACT_EXCEPTION_MESSAGES", "1")
+    _configure_vllm_root_logger(LoggingConfig())
+    logger = init_logger(f"vllm.test.{uuid4()}")
+    try:
+        try:
+            raise ValueError(marker)
+        except ValueError as exc:
+            raise _ContentError(marker) from exc
+    except _ContentError as exc:
+        original = exc
+        logger.exception("parser failed")
+
+    captured = capfd.readouterr()
+    formatted = captured.out + captured.err
+    assert marker not in formatted
+    assert "ValueError: <redacted>" in formatted
+    assert "_ContentError: <redacted>" in formatted
+    assert 'File "' in formatted
+    assert str(original) == marker
+    assert str(original.__cause__) == marker
+
+
+def test_exception_redaction_handles_groups_and_notes(monkeypatch):
+    marker = "private-request-content-in-group"
+    monkeypatch.setenv("VLLM_REDACT_EXCEPTION_MESSAGES", "1")
+    try:
+        try:
+            raise ValueError(marker)
+        except ValueError as exc:
+            exc.add_note(marker)
+            raise ExceptionGroup(marker, [exc, TypeError(marker)]) from exc
+    except ExceptionGroup:
+        record = _record_for_current_exception()
+
+    redacted = record
+    formatted = "".join(traceback.format_exception(*redacted.exc_info))
+
+    assert marker not in formatted
+    assert "ExceptionGroup: <redacted>" in formatted
+    assert "ValueError: <redacted>" in formatted
+    assert "TypeError: <redacted>" in formatted
+    assert "private-request-content" not in formatted
+
+
+@pytest.mark.parametrize("as_mapping", [False, True])
+def test_exception_redaction_covers_log_arguments(monkeypatch, as_mapping):
+    marker = "private-request-content-in-argument"
+    monkeypatch.setenv("VLLM_REDACT_EXCEPTION_MESSAGES", "1")
+    factory = _VllmLogRecordFactory(logging.LogRecord)
+    try:
+        raise _ContentError(marker)
+    except _ContentError:
+        if as_mapping:
+            record = factory(
+                "vllm.test",
+                logging.ERROR,
+                __file__,
+                1,
+                "parser failed: %(error)s",
+                ({"error": sys.exc_info()[1]},),
+                None,
+            )
+        else:
+            record = factory(
+                "vllm.test",
+                logging.ERROR,
+                __file__,
+                1,
+                "parser failed: %s",
+                (sys.exc_info()[1],),
+                None,
+            )
+
+    assert marker not in record.getMessage()
+    assert "_ContentError(<redacted>)" in record.getMessage()
+
+
+def test_exception_redaction_is_disabled_by_default(monkeypatch):
+    marker = "exception-message-left-unchanged"
+    monkeypatch.delenv("VLLM_REDACT_EXCEPTION_MESSAGES", raising=False)
+    factory = _VllmLogRecordFactory(logging.LogRecord)
+    try:
+        raise _ContentError(marker)
+    except _ContentError:
+        record = factory(
+            "vllm.test",
+            logging.ERROR,
+            __file__,
+            1,
+            "parser failed: %s",
+            (sys.exc_info()[1],),
+            sys.exc_info(),
+        )
+
+    assert marker in record.getMessage()
+    assert record.exc_info is not None
+    formatted = "".join(traceback.format_exception(*record.exc_info))
+    assert f"_ContentError: {marker}" in formatted
+
+
+def test_exception_redaction_installs_with_logging_config_disabled(monkeypatch):
+    original_factory = logging.getLogRecordFactory()
+    monkeypatch.setenv("VLLM_REDACT_EXCEPTION_MESSAGES", "1")
+    try:
+        logging.setLogRecordFactory(logging.LogRecord)
+        _configure_vllm_root_logger(LoggingConfig(configure_logging=False))
+        assert isinstance(logging.getLogRecordFactory(), _VllmLogRecordFactory)
+    finally:
+        logging.setLogRecordFactory(original_factory)

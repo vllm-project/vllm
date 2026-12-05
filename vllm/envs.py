@@ -365,6 +365,7 @@ if TYPE_CHECKING:
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
+    VLLM_REDACT_EXCEPTION_MESSAGES: bool = False
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
@@ -2499,6 +2500,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # If set to 1, redact messages from exceptions emitted through Python
+    # logging. Exception types and stack frames are preserved. Ordinary log
+    # messages and explicitly enabled request/response logs are unchanged.
+    "VLLM_REDACT_EXCEPTION_MESSAGES": lambda: bool(
+        int(os.getenv("VLLM_REDACT_EXCEPTION_MESSAGES", "0"))
+    ),
 }
 
 
@@ -2620,6 +2627,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_LOGGING_PREFIX",
         "VLLM_LOGGING_STREAM",
         "VLLM_LOGGING_CONFIG_PATH",
+        "VLLM_REDACT_EXCEPTION_MESSAGES",
         "VLLM_LOGGING_COLOR",
         "VLLM_LOG_STATS_INTERVAL",
         "VLLM_DEBUG_LOG_API_SERVER_RESPONSE",
