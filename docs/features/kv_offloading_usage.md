@@ -167,6 +167,7 @@ With `"canonical_layout": true`, workers instead convert their local pages into 
 Having a single, well-defined representation enables several things:
 
 - **Sharing across tensor-parallel sizes.** Engines with different TP sizes, such as a TP=2 prefiller and a TP=4 decoder, read and write the same canonical pages, so secondary tiers (FS, object store, P2P) store them under one shared namespace.
+- **Falcon-H1 Mamba2 checkpoints.** The filesystem tier supports TP1 ↔ TP2 on one node for unquantized Falcon-H1 models with one Mamba group, BF16 attention and convolution state, and FP32 SSM state. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS` and `VLLM_KV_CACHE_LAYOUT=LBNHC` on both engines and use the same model revision and token block sizes. Each rank restores its own x and SSM shards and the full B/C state. The extra format identity isolates these files from opaque, per-TP caches. Speculative decoding and ReplaySSM are outside this configuration.
 - **One copy of replicated KV.** For models where ranks hold identical KV bytes (for example MLA, or GQA with fewer KV heads than TP ranks), the ranks take turns storing each block, so the CPU tier holds one copy instead of one per rank.
 - **A well-defined storage format.** The byte layout of an offloaded block is fixed by a format version rather than by the writer's runtime configuration.
 

@@ -646,6 +646,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ref.mapping is not None and ref.mapping.parallelism_agnostic
             for ref in all_refs
         )
+        if self.config.mamba2_format is not None and any(
+            [ref.tensor_idx for ref in refs] != list(range(len(kv_caches.tensors)))
+            for refs in kv_caches.group_data_refs
+        ):
+            raise ValueError(
+                "Mamba2 canonical file layout requires overlaid layer slots"
+            )
         if self.config.parallel.is_parallelism_agnostic and not (
             self.all_layers_portable
         ):

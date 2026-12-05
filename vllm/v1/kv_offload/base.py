@@ -648,12 +648,18 @@ class CopyRun:
     local_stride: int
     canonical_stride: int
 
+    @classmethod
+    def contiguous(
+        cls, local_offset: int, canonical_offset: int, size: int
+    ) -> "CopyRun":
+        return cls(local_offset, canonical_offset, size, 1, size, size)
+
 
 @dataclass(frozen=True, slots=True)
 class CanonicalPageMapping:
     """How this worker's page maps into a canonical (parallelism-free) page.
-    In-process only, never serialized. Runs cover the full local page in both
-    directions; ranks holding identical bytes take turns writing them.
+    In-process only, never serialized. Load runs cover the full local page;
+    the elected writers' store runs cover each canonical byte exactly once.
     """
 
     # Size of the canonical page in bytes
@@ -668,6 +674,10 @@ class CanonicalPageMapping:
     writer_index: int
     # Canonical bytes identical under any parallel config with this block span
     parallelism_agnostic: bool
+
+    @property
+    def store_runs(self) -> tuple[CopyRun, ...]:
+        return self.runs
 
     def is_writer(self, block_id: int) -> bool:
         """Whether this worker stores the canonical page of the given block.

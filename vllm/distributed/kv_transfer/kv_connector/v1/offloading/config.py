@@ -4,7 +4,10 @@
 
 from typing import TYPE_CHECKING
 
+import torch
+
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
@@ -14,12 +17,15 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
+    KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
@@ -31,6 +37,8 @@ from vllm.v1.kv_offload.config import (
 )
 
 if TYPE_CHECKING:
+    from transformers import FalconH1Config
+
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
@@ -42,6 +50,120 @@ def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
+    )
+
+
+def _mamba2_file_format(config: "VllmConfig", cache: "KVCacheConfig") -> str | None:
+    """Certify Falcon's overlaid attention and replicated-group Mamba2 pages."""
+    from transformers import FalconH1Config
+
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+    hf = config.model_config.hf_text_config
+    p = config.parallel_config
+    tp = p.tensor_parallel_size
+    if (
+        not isinstance(hf, FalconH1Config)
+        or tp not in (1, 2)
+        or p.data_parallel_size != 1
+        or p.nnodes_within_dp != 1
+        or config.cache_config.kv_cache_layout != "LBNHC"
+        or not is_conv_state_dim_first()
+        or config.speculative_config is not None
+        or config.cache_config.use_replayssm
+        or not config.cache_config.enable_prefix_caching
+        or config.model_config.quantization is not None
+        or cache.num_blocks <= 0
+        or len(cache.kv_cache_groups) != 2
+        or len(cache.kv_cache_tensors) != 2
+        or cache.prefix_cacheable_group_ids != (0, 1)
+    ):
+        return None
+    return _replicated_bc_layout(hf, cache, tp)
+
+
+def _replicated_bc_layout(
+    hf: "FalconH1Config", cache: "KVCacheConfig", tp: int
+) -> str | None:
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+
+    heads, dim, state = hf.mamba_n_heads, hf.mamba_d_head, hf.mamba_d_state
+    rows, kv_heads = hf.mamba_d_conv - 1, hf.num_key_value_heads
+    if hf.mamba_n_groups != 1 or heads % tp or kv_heads % tp:
+        return None
+    layers = len(cache.kv_cache_groups[0].layer_names)
+    attention = recurrent = None
+    for group, allocation in zip(cache.kv_cache_groups, cache.kv_cache_tensors):
+        specs = group.distinct_specs
+        if (
+            group.role is not KVCacheGroupRole.DEFAULT
+            or group.host_resident
+            or len(specs) != 1
+        ):
+            return None
+        spec = specs[0]
+        page = spec.page_size_bytes
+        # Both groups overlay the same sequence of layer-major transfer regions.
+        if (
+            allocation.layers != group.layer_names
+            or len(allocation.layers) != layers
+            or allocation.offset != 0
+            or allocation.block_stride != page
+            or allocation.layer_stride != cache.num_blocks * page
+            or allocation.size != layers * allocation.layer_stride
+        ):
+            return None
+        if type(spec) is AttentionSpec and issubclass(
+            group.manager_cls, FullAttentionManager
+        ):
+            if (
+                spec.num_heads != kv_heads // tp
+                or spec.num_kv_heads != spec.num_heads
+                or spec.head_size != hf.head_dim
+                or spec.head_size_v != spec.head_size
+                or spec.dtype != torch.bfloat16
+                or spec.kv_quant_mode is not KVQuantMode.NONE
+                or spec.tokens_per_state != 1
+                or spec.page_size_bytes
+                != spec.block_size * spec.num_heads * hf.head_dim * 4
+            ):
+                return None
+            attention = spec
+        elif isinstance(spec, MambaSpec) and isinstance(
+            group.manager_config.params, MambaManager.Params
+        ):
+            shapes = MambaStateShapeCalculator.mamba2_state_shape(
+                tp_world_size=tp,
+                intermediate_size=heads * dim,
+                n_groups=hf.mamba_n_groups,
+                num_heads=heads,
+                head_dim=dim,
+                state_size=state,
+                conv_kernel=hf.mamba_d_conv,
+            )
+            if (
+                spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
+                or spec.tp_replicated
+                or spec.shapes != shapes
+                or spec.dtypes != (torch.bfloat16, torch.float32)
+            ):
+                return None
+            recurrent = spec
+            alignment = group.manager_config.params.prefill_checkpoint_alignment
+        else:
+            return None
+    if (
+        attention is None
+        or recurrent is None
+        or attention.page_size_bytes != recurrent.page_size_bytes
+    ):
+        return None
+    # The FS tier copies whole rows. Include its TP-independent segment width
+    # as well as the state geometry in the persisted format identity.
+    width = attention.page_size_bytes * tp
+    return (
+        f"mamba2-bc1-ds-v1/{heads}x{dim}x{state}/c{rows}/kv{kv_heads}x{hf.head_dim}"
+        f"/w{width}/checkpoint{alignment}"
     )
 
 
@@ -204,6 +326,8 @@ def build_offloading_config(
     # group, qualifies; certification happens per layer at registration and
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
+    mamba2_format = None
+    canonical_kv_replicas = 1
     if canonical_layout:
         tp_size = parallel_config.tensor_parallel_size
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
@@ -238,25 +362,29 @@ def build_offloading_config(
             for group in kv_cache_config.kv_cache_groups
             for spec in group.kv_cache_specs.values()
         ]
-        is_parallelism_agnostic = (
-            len(layer_specs) > 0
-            and all(spec_certifiable(group, spec) for group, spec in layer_specs)
-            and parallel_config.decode_context_parallel_size == 1
+        if (
+            parallel_config.decode_context_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
-        )
+        ):
+            tiers = extra_config.get("secondary_tiers", [])
+            if layer_specs and all(spec_certifiable(g, s) for g, s in layer_specs):
+                is_parallelism_agnostic = True
+            elif (
+                extra_config.get("spec_name") == "TieringOffloadingSpec"
+                and isinstance(tiers, list)
+                and tiers
+                and all(isinstance(t, dict) and t.get("type") == "fs" for t in tiers)
+            ):
+                mamba2_format = _mamba2_file_format(vllm_config, kv_cache_config)
+                is_parallelism_agnostic = mamba2_format is not None
 
-    canonical_kv_replicas = 1
-    if canonical_layout:
-        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         if is_parallelism_agnostic and all(
             not isinstance(spec, MLAAttentionSpec)
             for _, group in selected_groups
             for spec in group.kv_cache_specs.values()
         ):
-            canonical_kv_replicas = max(
-                1, parallel_config.tensor_parallel_size // total_kv_heads
-            )
+            canonical_kv_replicas = max(1, tp_size // total_kv_heads)
         replicated_layout = (
             is_parallelism_agnostic
             and all(
@@ -311,5 +439,6 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
+        mamba2_format=mamba2_format,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
     )
