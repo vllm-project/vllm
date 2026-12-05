@@ -144,6 +144,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     output_q_ptr,
     output_scale_ptr,
     expert_ends_ptr,
+    row_expert_ids_ptr,
     M,
     input_stride_m,
     output_q_stride_m,
@@ -161,6 +162,7 @@ def _silu_mul_quant_fp8_packed_kernel(
     BLOCK_M: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
+    USE_ROW_EXPERT_IDS: tl.constexpr,
     RELU2: tl.constexpr = False,
 ):
     GROUPS_PER_PACK: tl.constexpr = 4
@@ -188,91 +190,99 @@ def _silu_mul_quant_fp8_packed_kernel(
 
     # persistent with grid_m-stride loop
     while row_start < M:
-        rows = row_start + row_offsets
-        row_mask = rows < M
-        input_row_start = rows[:, None] * input_stride_m
-        output_row_start = rows[:, None] * output_q_stride_m
-        if RELU2:
-            x_flat = tl.load(
-                input_ptr + input_row_start + col_start + col_offsets[None, :],
-                mask=row_mask[:, None] & col_mask[None, :],
-                other=0.0,
-            )
-            y = tl.reshape(x_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE))
-            y = tl.maximum(y.to(tl.float32), 0.0)
-            # Round through bf16 like the unfused activation.
-            y = (y * y).to(tl.bfloat16).to(tl.float32)
-            # UE8M0 scale: amax / fp8_max rounded up to a power of two on the
-            # float bits, so exact powers of two are kept.
-            absmax = tl.maximum(tl.max(tl.abs(y), axis=2), 1e-10)
-            bits = (absmax * (1.0 / fp8_max)).to(tl.int32, bitcast=True)
-            scale_byte = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-            inv_scale = ((254 - scale_byte) << 23).to(tl.float32, bitcast=True)
-            y_q = tl.clamp(y * inv_scale[:, :, None], fp8_min, fp8_max)
+        if USE_ROW_EXPERT_IDS:
+            # Expert segments start on tile boundaries, with live rows first.
+            process_row = tl.load(row_expert_ids_ptr + row_start) >= 0
         else:
-            gate_flat = tl.load(
-                input_ptr + input_row_start + col_start + col_offsets[None, :],
+            process_row = True
+        if process_row:
+            rows = row_start + row_offsets
+            row_mask = rows < M
+            input_row_start = rows[:, None] * input_stride_m
+            output_row_start = rows[:, None] * output_q_stride_m
+            if RELU2:
+                x_flat = tl.load(
+                    input_ptr + input_row_start + col_start + col_offsets[None, :],
+                    mask=row_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                y = tl.reshape(x_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE))
+                y = tl.maximum(y.to(tl.float32), 0.0)
+                # Round through bf16 like the unfused activation.
+                y = (y * y).to(tl.bfloat16).to(tl.float32)
+                # UE8M0 scale: amax / fp8_max rounded up to a power of two on the
+                # float bits, so exact powers of two are kept.
+                absmax = tl.maximum(tl.max(tl.abs(y), axis=2), 1e-10)
+                bits = (absmax * (1.0 / fp8_max)).to(tl.int32, bitcast=True)
+                scale_byte = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+                inv_scale = ((254 - scale_byte) << 23).to(tl.float32, bitcast=True)
+                y_q = tl.clamp(y * inv_scale[:, :, None], fp8_min, fp8_max)
+            else:
+                gate_flat = tl.load(
+                    input_ptr + input_row_start + col_start + col_offsets[None, :],
+                    mask=row_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                up_flat = tl.load(
+                    input_ptr
+                    + input_row_start
+                    + hidden_size
+                    + col_start
+                    + col_offsets[None, :],
+                    mask=row_mask[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+
+                gate = tl.reshape(gate_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE)).to(
+                    tl.float32
+                )
+                up = tl.reshape(up_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE)).to(
+                    tl.float32
+                )
+
+                if HAS_CLAMP:
+                    gate = tl.minimum(gate, clamp_limit)
+                    up = tl.clamp(up, -clamp_limit, clamp_limit)
+
+                # Unified gated activation: silu == swigluoai with alpha=1, beta=0.
+                #   glu = gate * sigmoid(alpha * gate); y = (up + beta) * glu
+                glu = gate / (1.0 + tl.exp(-gate * alpha))
+                y = (up + beta) * glu
+                # Round through bf16 to match unfused precision path
+                y = y.to(tl.bfloat16).to(tl.float32)
+
+                absmax = tl.max(tl.abs(y), axis=2)
+                scale_raw = tl.maximum(absmax / fp8_max, 1e-10)
+                exponent = tl.ceil(tl.log2(scale_raw))
+                scale = tl.math.exp2(exponent)
+
+                y_q = tl.clamp(y / scale[:, :, None], fp8_min, fp8_max)
+                scale_byte = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.int32)
+
+            y_q_flat = tl.reshape(y_q, (BLOCK_M, elems_per_cta))
+            tl.store(
+                output_q_ptr + output_row_start + col_start + col_offsets[None, :],
+                y_q_flat.to(output_q_ptr.dtype.element_ty),
                 mask=row_mask[:, None] & col_mask[None, :],
-                other=0.0,
-            )
-            up_flat = tl.load(
-                input_ptr
-                + input_row_start
-                + hidden_size
-                + col_start
-                + col_offsets[None, :],
-                mask=row_mask[:, None] & col_mask[None, :],
-                other=0.0,
             )
 
-            gate = tl.reshape(gate_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE)).to(
-                tl.float32
+            scale_bytes = tl.reshape(
+                scale_byte, (BLOCK_M, PACKS_PER_CTA, GROUPS_PER_PACK)
             )
-            up = tl.reshape(up_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE)).to(
-                tl.float32
+            shifts = tl.arange(0, GROUPS_PER_PACK) * 8
+            packed_scale = tl.sum(scale_bytes << shifts[None, None, :], axis=2)
+
+            scale_pack = pack_tile * PACKS_PER_CTA + pack_offsets
+            scale_ptrs = (
+                output_scale_ptr
+                + scale_pack[None, :] * output_scale_stride_k
+                + rows[:, None]
             )
-
-            if HAS_CLAMP:
-                gate = tl.minimum(gate, clamp_limit)
-                up = tl.clamp(up, -clamp_limit, clamp_limit)
-
-            # Unified gated activation: silu == swigluoai with alpha=1, beta=0.
-            #   glu = gate * sigmoid(alpha * gate); y = (up + beta) * glu
-            glu = gate / (1.0 + tl.exp(-gate * alpha))
-            y = (up + beta) * glu
-            # Round through bf16 to match unfused precision path
-            y = y.to(tl.bfloat16).to(tl.float32)
-
-            absmax = tl.max(tl.abs(y), axis=2)
-            scale_raw = tl.maximum(absmax / fp8_max, 1e-10)
-            exponent = tl.ceil(tl.log2(scale_raw))
-            scale = tl.math.exp2(exponent)
-
-            y_q = tl.clamp(y / scale[:, :, None], fp8_min, fp8_max)
-            scale_byte = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.int32)
-
-        y_q_flat = tl.reshape(y_q, (BLOCK_M, elems_per_cta))
-        tl.store(
-            output_q_ptr + output_row_start + col_start + col_offsets[None, :],
-            y_q_flat.to(output_q_ptr.dtype.element_ty),
-            mask=row_mask[:, None] & col_mask[None, :],
-        )
-
-        scale_bytes = tl.reshape(scale_byte, (BLOCK_M, PACKS_PER_CTA, GROUPS_PER_PACK))
-        shifts = tl.arange(0, GROUPS_PER_PACK) * 8
-        packed_scale = tl.sum(scale_bytes << shifts[None, None, :], axis=2)
-
-        scale_pack = pack_tile * PACKS_PER_CTA + pack_offsets
-        scale_ptrs = (
-            output_scale_ptr
-            + scale_pack[None, :] * output_scale_stride_k
-            + rows[:, None]
-        )
-        tl.store(
-            scale_ptrs,
-            packed_scale,
-            mask=row_mask[:, None] & (scale_pack[None, :] < PACKS_PER_ROW),
-        )
+            tl.store(
+                scale_ptrs,
+                packed_scale,
+                mask=row_mask[:, None] & (scale_pack[None, :] < PACKS_PER_ROW),
+            )
 
         row_start += row_step
 
@@ -287,6 +297,7 @@ def silu_mul_quant_fp8_packed_triton(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    row_expert_ids: torch.Tensor | None = None,
     relu2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse activation and FP8 quantization, optionally skipping expert padding.
@@ -295,8 +306,10 @@ def silu_mul_quant_fp8_packed_triton(
     exclusive end of an expert's live rows, including earlier alignment gaps.
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
-    Without `expert_ends`, the original dense launch configuration is used
-    and the metadata loads are compiled out.
+    Alternatively, `row_expert_ids` is the grouped scatter layout: each expert
+    starts on a row-tile boundary, with live rows followed by negative IDs.
+    Only tiles whose first ID is negative are skipped; mixed tiles are written.
+    With neither layout the kernel quantizes every row.
 
     `relu2` applies the non-gated `relu(x)²` to all `N` columns instead of the
     gated SiLU, with the UE8M0 scale rounded up on its float bits.
@@ -357,12 +370,17 @@ def silu_mul_quant_fp8_packed_triton(
     else:
         assert expert_alignment == 0
 
+    if row_expert_ids is not None:
+        assert expert_ends is None
+        assert row_expert_ids.shape == (M,) and row_expert_ids.dtype == torch.int32
+        assert row_expert_ids.is_contiguous() and row_expert_ids.device == input.device
     has_clamp = clamp_limit is not None
     _silu_mul_quant_fp8_packed_kernel[grid](
         input,
         output_q,
         output_scale_packed,
         expert_ends,
+        row_expert_ids,
         M,
         input.stride(0),
         output_q.stride(0),
@@ -380,6 +398,7 @@ def silu_mul_quant_fp8_packed_triton(
         BLOCK_M=BM,
         HAS_CLAMP=has_clamp,
         EXPERT_ALIGNMENT=expert_alignment,
+        USE_ROW_EXPERT_IDS=row_expert_ids is not None,
         RELU2=relu2,
         num_warps=num_warps,
         num_stages=num_stages,
