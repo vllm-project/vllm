@@ -295,7 +295,6 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (planner in TP, planner and router in DP) | `128` |
 | `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 256 DP) | `null` |
 | `pclb.swap_cost_floor` | Lower bound of the swap cost | `128` |
-| `pclb.forecast_decay` | Base decay of per-layer forecast (`null`: 0.88 TP, 0.80 DP) | `null` |
 | `pclb.max_balanced_layers` | Balance only the first N MoE layers (`null`: all) | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 
