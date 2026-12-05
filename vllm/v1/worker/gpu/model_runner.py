@@ -20,10 +20,10 @@ import functools
 import gc
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -49,6 +49,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_world_group,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -209,10 +210,15 @@ from vllm.v1.worker.utils import (
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
 logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    cudagraph_estimate: "CUDAGraphEstimate | None" = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -1162,6 +1168,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return 0
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
+            if (
+                current_platform.is_cuda()
+                and (
+                    envs.VLLM_CUDAGRAPH_MEMORY_ESTIMATE_CACHE
+                    or (
+                        torch.distributed.is_initialized()
+                        and get_world_group().world_size > 1
+                    )
+                )
+                and not self.parallel_config.enable_elastic_ep
+                and not envs.VLLM_ENABLE_STARTUP_PLAN
+            ):
+                from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
+                estimate = CUDAGraphEstimate.for_rank(self)
+                if estimate.path is not None:
+                    self.cudagraph_estimate = estimate
+                return estimate.profile(
+                    lambda: _profile_cudagraph_memory(self), get_world_group().cpu_group
+                )
             return _profile_cudagraph_memory(self)
 
     def needs_cudagraph_capture(self) -> bool:
@@ -1193,7 +1219,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         compilation_counter.num_gpu_runner_capture_triggers += 1
 
         start_time = time.perf_counter()
-        with freeze_gc_for_cudagraph_capture():
+        estimate = self.cudagraph_estimate if not profile_only else None
+        with (
+            estimate.invalidate_on_capture_error() if estimate else nullcontext(),
+            freeze_gc_for_cudagraph_capture(),
+        ):
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
@@ -1255,6 +1285,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             elapsed_time,
             cuda_graph_size / (1 << 30),
         )
+        if estimate is not None:
+            estimate.confirm(cuda_graph_size)
+            self.cudagraph_estimate = None
         return cuda_graph_size
 
     @torch.inference_mode()

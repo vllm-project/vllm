@@ -471,3 +471,281 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
     cgu._teardown_profiling_state(runner)
 
     assert runner.model_state._mamba_ctx is None
+
+
+def test_cache_skips_sample_capture_only_after_success(monkeypatch, tmp_path):
+    from vllm.v1.worker.gpu import cudagraph_estimate as ce
+
+    _patch_module(monkeypatch)
+    monkeypatch.setenv("VLLM_CUDAGRAPH_MEMORY_ESTIMATE_CACHE", "1")
+    monkeypatch.setattr(mrv2.current_platform, "is_cuda", lambda: True)
+    group = SimpleNamespace(rank=0, cpu_group=None)
+    monkeypatch.setattr(mrv2, "get_world_group", lambda: group)
+    monkeypatch.setattr(ce, "get_world_group", lambda: group)
+    path = tmp_path / "key.json"
+    monkeypatch.setattr(ce, "_estimate_path", lambda *args: path)
+    monkeypatch.setattr(ce, "_runtime_factors", lambda r: {})
+    runner = _make_profiling_runner(CUDAGraphMode.FULL)
+    runner.vllm_config.model_config = SimpleNamespace(
+        trust_remote_code=False, model_class_overrides={}
+    )
+    runner.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
+    runner.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    runner.device = torch.device("cpu")
+    runner.eplb = EPLBController(SimpleNamespace(enable_eplb=False), runner.device)
+
+    estimate = runner.profile_cudagraph_memory()
+    assert estimate > 0 and runner.events == ["init", "capture", "teardown"]
+    assert not path.exists()
+    runner.cudagraph_estimate.confirm(estimate)
+
+    runner.events.clear()
+    assert runner.profile_cudagraph_memory() == estimate
+    assert runner.events == []
+    # Concurrent engines can still see the confirmed entry during capture.
+    assert path.exists()
+    assert runner.profile_cudagraph_memory() == estimate
+    assert runner.events == []
+
+
+def test_portable_estimate_key(tmp_path, monkeypatch):
+    import shutil
+
+    from transformers import Qwen3Config
+
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.v1.worker.gpu import cudagraph_estimate as ce
+
+    model_dir = tmp_path / "original"
+    Qwen3Config(num_hidden_layers=2).save_pretrained(model_dir)
+    moved_model = tmp_path / "moved"
+    shutil.copytree(model_dir, moved_model)
+    monkeypatch.setattr(ce, "_device_identity", lambda device: ("GPU", 80))
+    monkeypatch.setattr(torch.cuda.nccl, "version", lambda: (2, 28))
+    monkeypatch.setattr(ce, "_code_identity", lambda: {"vllm": "code"})
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "cache"))
+
+    def config(model_dir):
+        return VllmConfig(model_config=ModelConfig(model=str(model_dir)))
+
+    def path(config, rank=0):
+        return ce._estimate_path(config, torch.device("cpu"), rank, {})
+
+    original = config(model_dir)
+    before = path(original)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "moved-cache"))
+    monkeypatch.setenv("HOME", str(tmp_path / "other-home"))
+    monkeypatch.setenv("VLLM_PORT", "9642")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    moved = config(moved_model)
+    moved.model_config.renderer_num_workers += 1
+    after = path(moved)
+    assert before.name == after.name and before.parent != after.parent
+    assert path(moved, rank=1).name != after.name
+
+    for owner, field, value in (
+        (moved.model_config, "dtype", torch.float32),
+        (moved.cache_config, "gpu_memory_utilization", 0.61),
+        (moved.cache_config, "cache_dtype", "fp8"),
+        (moved.scheduler_config, "max_num_seqs", 7),
+        (moved.scheduler_config, "max_num_scheduled_tokens", 24),
+        (moved.parallel_config, "tensor_parallel_size", 2),
+        (moved.compilation_config, "cudagraph_capture_sizes", [1, 4]),
+        (moved.compilation_config, "use_breakable_cudagraph", True),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, field, value)
+            assert path(moved).name != after.name, field
+
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    assert path(moved).name != after.name
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        b"{",
+        b"\xff",
+        b"[]",
+        b'{"key":"other"}',
+        b'{"key":"k","estimate":true,"captured":12}',
+    ],
+)
+def test_bad_estimate_reprofiles_and_repairs(tmp_path, contents):
+    from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
+    path = tmp_path / "k.json"
+    path.write_bytes(contents)
+    entry = CUDAGraphEstimate(path)
+    assert entry.profile(lambda: 100, None) == 100
+    entry.confirm(105)
+    assert (
+        CUDAGraphEstimate(path).profile(lambda: pytest.fail("reprofiled"), None) == 100
+    )
+
+
+def test_estimate_atomic_replace_and_capture_growth(tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    from vllm.utils import file_utils
+    from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
+    path = tmp_path / "rank.json"
+    CUDAGraphEstimate(path, 100).confirm(90)
+    old = path.read_bytes()
+    entered, release = Event(), Event()
+    replace = file_utils.os.replace
+
+    def delayed(src, dst):
+        entered.set()
+        assert release.wait(10)
+        replace(src, dst)
+
+    monkeypatch.setattr(file_utils.os, "replace", delayed)
+    writer = Thread(target=CUDAGraphEstimate(path, 200).confirm, args=(150,))
+    writer.start()
+    try:
+        assert entered.wait(10)
+        assert path.read_bytes() == old
+    finally:
+        release.set()
+        writer.join()
+    assert set(tmp_path.iterdir()) <= {path, path.with_suffix(".json.lock")}
+    # A warm start skips throwaway sample capture, so its first-capture delta
+    # (185) can exceed 1.1x the seed's post-sample delta (150) while staying
+    # within the reserved estimate (200); keep the entry until it exceeds both.
+    warm = CUDAGraphEstimate(path)
+    assert warm.profile(lambda: pytest.fail("miss"), None) == 200
+    warm.confirm(185)
+    assert path.exists()
+    entry = CUDAGraphEstimate(path)
+    assert entry.profile(lambda: pytest.fail("miss"), None) == 200
+    entry.confirm(210)
+    assert not path.exists()
+
+
+def _estimate_rank(rank, root):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        path = root / f"rank-{rank}.json"
+        entry = CUDAGraphEstimate(path)
+        if rank == 0:
+            CUDAGraphEstimate(path, 42).confirm(42)
+        assert entry.profile(lambda: 100 + rank, dist.group.WORLD) == 100 + rank
+        entry.confirm(100)
+        assert (
+            CUDAGraphEstimate(path).profile(
+                lambda: pytest.fail("miss"), dist.group.WORLD
+            )
+            == 100 + rank
+        )
+        # The other rank opted out or could not identify its local install.
+        local = CUDAGraphEstimate(path if rank == 0 else None)
+        assert local.profile(lambda: 200 + rank, dist.group.WORLD) == 200 + rank
+    finally:
+        dist.destroy_process_group()
+
+
+def test_estimate_all_ranks_profile_on_partial_hit(tmp_path):
+    torch.multiprocessing.spawn(_estimate_rank, args=(tmp_path,), nprocs=2)
+
+
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available(),
+    reason="CUDA graph capture requires NVIDIA GPUs",
+)
+@create_new_process_for_each_test()
+def test_fixed_kv_restart_uses_estimate_for_generation(
+    vllm_runner, tmp_path, monkeypatch
+):
+    from vllm import envs
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    monkeypatch.setenv("VLLM_CUDAGRAPH_MEMORY_ESTIMATE_CACHE", "1")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    options = dict(
+        enable_extensible_kv_cache=False,
+        max_model_len=128,
+        max_num_seqs=4,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, 4],
+        },
+    )
+    with vllm_runner("Qwen/Qwen3-0.6B", **options) as llm:
+        first = llm.generate_greedy(["One plus one is"], max_tokens=4)
+    assert list((tmp_path / "cudagraph_memory_estimate").glob("*.json"))
+    monkeypatch.setattr(
+        mrv2,
+        "_profile_cudagraph_memory",
+        lambda runner: pytest.fail("unchanged restart repeated sample capture"),
+    )
+    with vllm_runner("Qwen/Qwen3-0.6B", **options) as llm:
+        assert llm.generate_greedy(["One plus one is"], max_tokens=4) == first
+    assert list((tmp_path / "cudagraph_memory_estimate").glob("*.json"))
+
+
+def test_failed_capture_only_discards_its_own_measurement(tmp_path):
+    from vllm.v1.worker.gpu.cudagraph_estimate import CUDAGraphEstimate
+
+    path = tmp_path / "key.json"
+    CUDAGraphEstimate(path, 120).confirm(100)
+    first = CUDAGraphEstimate(path)
+    assert first.profile(lambda: pytest.fail("miss"), None) == 120
+    CUDAGraphEstimate(path, 125).confirm(110)
+    with (
+        pytest.raises(RuntimeError, match="failed capture"),
+        first.invalidate_on_capture_error(),
+    ):
+        raise RuntimeError("failed capture")
+    second = CUDAGraphEstimate(path)
+    assert second.profile(lambda: pytest.fail("miss"), None) == 125
+    with (
+        pytest.raises(RuntimeError, match="failed capture"),
+        second.invalidate_on_capture_error(),
+    ):
+        raise RuntimeError("failed capture")
+    assert not path.exists()
+
+
+def test_build_digest_memo_tracks_bytes_across_moves(tmp_path, monkeypatch):
+    import os
+    import shutil
+
+    from vllm.v1.worker.gpu import cudagraph_estimate as ce
+
+    root = tmp_path / "install"
+    root.mkdir()
+    kernel = root / "op.cuh"
+    kernel.write_bytes(b"old kernel")
+    memo = tmp_path / "memo.json"
+    files = {"pkg/op.cuh": kernel}
+    before = ce._installed_digest(files, memo)
+    with monkeypatch.context() as patch:
+        patch.setattr(ce, "_hash_sources", lambda files: pytest.fail("reread build"))
+        assert ce._installed_digest(files, memo) == before
+
+    moved = tmp_path / "elsewhere"
+    shutil.copytree(root, moved)
+    kernel = moved / kernel.name
+    files = {"pkg/op.cuh": kernel}
+    os.utime(kernel, ns=(1, 1))
+    assert ce._installed_digest(files, memo) == before
+    kernel.write_bytes(b"new kernel")
+    os.utime(kernel, ns=(1, 1))
+    assert ce._installed_digest(files, memo) != before
