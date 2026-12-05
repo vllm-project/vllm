@@ -77,6 +77,17 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
+from vllm.entrypoints.openai.responses.tool_utils import (
+    as_dict,
+    hoist_additional_tools_items,
+    merge_additional_tools,
+    merge_loaded_tools,
+    resolve_named_tool_choice,
+    tool_field,
+    tool_keys,
+    undeclared_tools,
+    without_tools,
+)
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
@@ -194,285 +205,6 @@ ResponseInputList = TypeAliasType(
 )
 
 RESPONSES_TOOL_ADAPTER: TypeAdapter[Tool] = TypeAdapter(Tool)
-
-
-def _tool_field(tool: Any, field: str) -> Any:
-    return tool.get(field) if isinstance(tool, dict) else getattr(tool, field, None)
-
-
-def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
-    """Append `added` to `tools`, keeping one definition per tool.
-
-    Named tools are keyed by (type, namespace, name). A repeated key replaces
-    the earlier definition in place, so the latest one wins (a client resending
-    its history carries every redefinition), and a namespace that is already
-    present is updated and gains only its new tools.
-    """
-
-    def is_namespace(tool: Any) -> bool:
-        return (
-            isinstance(tool, dict)
-            and tool.get("type") == "namespace"
-            and isinstance(tool.get("name"), str)
-            and isinstance(tool.get("tools"), list)
-        )
-
-    def key(tool: Any, namespace: str | None = None) -> tuple | None:
-        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
-            return (tool.get("type"), namespace, tool["name"])
-        return None
-
-    # Namespaces get their own tools list, so updating one never mutates input.
-    merged = [{**t, "tools": list(t["tools"])} if is_namespace(t) else t for t in tools]
-    namespaces: dict[str, int] = {}
-    # Where each named tool lives: its index, or its namespace's index and its
-    # index within that namespace.
-    top_level: dict[tuple, int] = {}
-    namespaced: dict[tuple, tuple[int, int]] = {}
-    for index, tool in enumerate(merged):
-        if is_namespace(tool):
-            namespaces.setdefault(tool["name"], index)
-            for position, namespaced_tool in enumerate(tool["tools"]):
-                if (k := key(namespaced_tool, tool["name"])) is not None:
-                    namespaced.setdefault(k, (index, position))
-        elif (k := key(tool)) is not None:
-            top_level.setdefault(k, index)
-
-    for tool in added:
-        if not is_namespace(tool):
-            k = key(tool)
-            if k in top_level:
-                merged[top_level[k]] = tool
-            else:
-                if k is not None:
-                    top_level[k] = len(merged)
-                merged.append(tool)
-            continue
-        name = tool["name"]
-        if name in namespaces:
-            index = namespaces[name]
-            merged[index] = {**tool, "tools": merged[index]["tools"]}
-        else:
-            index = namespaces[name] = len(merged)
-            merged.append({**tool, "tools": []})
-        for namespaced_tool in tool["tools"]:
-            k = key(namespaced_tool, name)
-            if k in namespaced:
-                owner, slot = namespaced[k]
-                merged[owner]["tools"][slot] = namespaced_tool
-            else:
-                if k is not None:
-                    namespaced[k] = (index, len(merged[index]["tools"]))
-                merged[index]["tools"].append(namespaced_tool)
-    return merged
-
-
-def _hoist_additional_tools_items(data: dict[str, Any]) -> dict[str, Any]:
-    """See `ResponsesRequest.hoist_additional_tools_items`. Once the items are
-    gone this does nothing, so it can run more than once."""
-    input_data = data.get("input")
-    if not isinstance(input_data, list):
-        return data
-
-    remaining_input = []
-    additional_tools = []
-    for item in input_data:
-        if not (isinstance(item, dict) and item.get("type") == "additional_tools"):
-            remaining_input.append(item)
-            continue
-        item_tools = item.get("tools")
-        if not isinstance(item_tools, list):
-            raise VLLMValidationError(
-                "`additional_tools` input items must contain a `tools` list.",
-                parameter="input",
-            )
-        additional_tools.extend(item_tools)
-
-    if len(remaining_input) == len(input_data):
-        return data
-    data["input"] = remaining_input
-    tools = data.get("tools")
-    # A non-list `tools` is left to field validation, which rejects it. The
-    # items still leave `input`, so an openai SDK without the
-    # `additional_tools` input type adds no errors of its own to that one.
-    if isinstance(tools, list | None):
-        data["tools"] = _merge_additional_tools(tools or [], additional_tools)
-    return data
-
-
-def _as_dict(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return value.model_dump(exclude_none=True)
-    return value
-
-
-def _tool_keys(tools: list[Any]) -> set[tuple]:
-    """(type, namespace, name) of each named tool, namespace members included."""
-    keys: set[tuple] = set()
-    for tool in tools:
-        name = _tool_field(tool, "name")
-        if _tool_field(tool, "type") == "namespace":
-            for member in _tool_field(tool, "tools") or []:
-                keys.add(
-                    (_tool_field(member, "type"), name, _tool_field(member, "name"))
-                )
-        else:
-            keys.add((_tool_field(tool, "type"), None, name))
-    return keys
-
-
-def _called_names(tools: list[Any]) -> set[str]:
-    """The names the model calls `tools` by (`<namespace>__<name>` for
-    namespace members)."""
-    from vllm.tool_parsers.utils import flat_namespace_tool_name
-
-    names: set[str] = set()
-    for tool in tools:
-        name = _tool_field(tool, "name")
-        if not isinstance(name, str):
-            continue
-        if _tool_field(tool, "type") != "namespace":
-            names.add(name)
-            continue
-        for member in _tool_field(tool, "tools") or []:
-            member_name = _tool_field(member, "name")
-            if isinstance(member_name, str):
-                names.add(flat_namespace_tool_name(name, member_name))
-    return names
-
-
-def _undeclared_tools(tools: list[Any], loaded: list[Any]) -> list[Any]:
-    """The tools in `loaded` that `tools` does not declare yet.
-
-    Only functions, custom tools and namespaces of them can be loaded; other
-    tool types are ignored. A tool counts as declared when the model would
-    call a declared tool by the same name, whatever its type, so a loaded tool
-    never shadows a declared one or the `tool_search` function. A namespace
-    that is already declared keeps its own fields and only gains its
-    undeclared tools.
-    """
-    from vllm.tool_parsers.utils import (
-        TOOL_SEARCH_LOADABLE_TYPES,
-        TOOL_SEARCH_TOOL_NAME,
-        flat_namespace_tool_name,
-    )
-
-    declared = _called_names(tools) | {TOOL_SEARCH_TOOL_NAME}
-    # (type, namespace, name) of each loaded name, so two different loaded
-    # tools cannot share a name either. A repeat of the same tool is kept; the
-    # merge keeps its latest definition.
-    loaded_keys: dict[str, tuple] = {}
-
-    def is_new(key: tuple, called_name: str) -> bool:
-        if called_name in declared:
-            return False
-        return loaded_keys.setdefault(called_name, key) == key
-
-    namespaces = {
-        _tool_field(tool, "name"): tool
-        for tool in tools
-        if _tool_field(tool, "type") == "namespace"
-    }
-    added: list[Any] = []
-    for tool in map(_as_dict, loaded):
-        if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-            continue
-        tool_type, name = tool.get("type"), tool["name"]
-        if tool_type not in TOOL_SEARCH_LOADABLE_TYPES:
-            continue
-        if tool_type != "namespace":
-            if is_new((tool_type, None, name), name):
-                added.append(tool)
-            continue
-        members = [
-            member
-            for member in map(_as_dict, tool.get("tools") or [])
-            if isinstance(member, dict)
-            and member.get("type") in ("function", "custom")
-            and isinstance(member.get("name"), str)
-            and is_new(
-                (member["type"], name, member["name"]),
-                flat_namespace_tool_name(name, member["name"]),
-            )
-        ]
-        if not members:
-            continue
-        namespace = _as_dict(namespaces.get(name, tool))
-        added.append({**namespace, "tools": members})
-    return added
-
-
-def _without_tools(tools: list[Any], hidden: set[tuple]) -> list[Any]:
-    """`tools` without the tools whose (type, namespace, name) is in `hidden`.
-
-    A namespace left with no tools is dropped.
-    """
-    if not hidden:
-        return tools
-    kept: list[Any] = []
-    for tool in tools:
-        name = _tool_field(tool, "name")
-        if _tool_field(tool, "type") != "namespace":
-            if (_tool_field(tool, "type"), None, name) not in hidden:
-                kept.append(tool)
-            continue
-        members = _tool_field(tool, "tools") or []
-        visible = [
-            member
-            for member in members
-            if (_tool_field(member, "type"), name, _tool_field(member, "name"))
-            not in hidden
-        ]
-        if len(visible) == len(members):
-            kept.append(tool)
-        elif visible:
-            kept.append(
-                tool.model_copy(update={"tools": visible})
-                if isinstance(tool, BaseModel)
-                else {**tool, "tools": visible}
-            )
-    return kept
-
-
-def _resolve_named_tool_choice(tool_name: str, tools: list[Any]) -> str:
-    """Resolve a named tool choice to the flat `<namespace>__<name>` form."""
-    from vllm.tool_parsers.utils import flat_namespace_tool_name
-
-    exact_names: set[str] = set()
-    local_names: dict[str, list[str]] = {}
-    for tool in tools:
-        if _tool_field(tool, "type") == "namespace":
-            namespace = _tool_field(tool, "name")
-            namespaced_tools = _tool_field(tool, "tools")
-            if not isinstance(namespaced_tools, list) or not isinstance(namespace, str):
-                return tool_name
-            for namespaced_tool in namespaced_tools:
-                local_name = _tool_field(namespaced_tool, "name")
-                if not isinstance(local_name, str):
-                    continue
-                flat_name = flat_namespace_tool_name(namespace, local_name)
-                exact_names.add(flat_name)
-                local_names.setdefault(local_name, []).append(flat_name)
-        else:
-            name = _tool_field(tool, "name")
-            if isinstance(name, str):
-                exact_names.add(name)
-    if tool_name in exact_names:
-        return tool_name
-    candidates = local_names.get(tool_name, [])
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
-        raise VLLMValidationError(
-            f"Tool choice '{tool_name}' is ambiguous: it is defined in more "
-            f"than one namespace ({', '.join(candidates)}). Select it by its "
-            "full '<namespace>__<name>' name.",
-            parameter="tool_choice",
-        )
-    raise VLLMValidationError(
-        "Tool choice 'function' not found in 'tools' parameter.",
-        parameter="tool_choice",
-    )
 
 
 # OpenAI's response allows only in_memory / 24h; older request SDKs sent "in-memory"
@@ -788,13 +520,75 @@ class ResponsesRequest(OpenAIBaseModel):
     `template_tools`). The model sees their schemas in the tool messages.
     """
 
+    _loaded_tools: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    """Every tool that tool search loaded for this request, declared or not,
+    including those carried over from earlier responses with
+    `previous_response_id`; one definition per tool, the latest one.
+
+    The response keeps them, so that a follow-up request can add back the
+    ones it does not declare (see `add_tool_search_tools`).
+    """
+
     def template_tools(self) -> list[Tool]:
         """`tools` as the chat template should list them.
 
         Tools that only tool search loaded are left out, so the start of the
         prompt, and with it the prompt cache, stays the same across searches.
         """
-        return _without_tools(self.tools, _tool_keys(self._tool_search_tools))
+        return without_tools(self.tools, tool_keys(self._tool_search_tools))
+
+    def add_tool_search_tools(self, loaded: list[dict[str, Any]]) -> None:
+        """Add tools that tool search loaded in earlier responses.
+
+        `loaded` is the previous response's `_loaded_tools`. With
+        `previous_response_id`, the stored history keeps the rendered
+        tool search results but not the tools they loaded, so without this
+        the tool parser and the tool-call grammar would not know them. They
+        are added like the tools loaded by this request's own
+        `tool_search_output` items: a tool that `tools` already declares, or
+        that this request loaded again, keeps that definition, and the chat
+        template does not list the added ones.
+
+        Request validation leaves `tool_choice` to this method when
+        `previous_response_id` is set, since it may depend on these tools, so
+        this also applies those checks: with no tools, `auto` becomes `none`
+        and `required` is rejected, and a named tool choice is resolved
+        against the full tool list.
+        """
+        added = undeclared_tools(self.tools, loaded)
+        if added:
+            dumped = [as_dict(tool) for tool in self.tools]
+            merged = merge_additional_tools(dumped, added)
+            # Keep the tool objects that the merge left as they were. It copies
+            # namespaces, so those are validated again.
+            self.tools = [
+                self.tools[index]
+                if index < len(dumped) and tool is dumped[index]
+                else RESPONSES_TOOL_ADAPTER.validate_python(tool)
+                for index, tool in enumerate(merged)
+            ]
+            self._tool_search_tools = [*self._tool_search_tools, *added]
+        # This request's own loads are newer than the carried-over ones.
+        self._loaded_tools = merge_loaded_tools(loaded, self._loaded_tools)
+
+        tool_choice = self.tool_choice
+        if not self.tools:
+            if tool_choice == "auto":
+                self.tool_choice = "none"
+            elif tool_choice == "required":
+                raise VLLMValidationError(
+                    "Tool choice 'required' must be specified with 'tools' parameter.",
+                    parameter="tool_choice",
+                )
+        name = getattr(tool_choice, "name", None)
+        if (
+            isinstance(tool_choice, BaseModel)
+            and getattr(tool_choice, "type", None) in ("function", "custom")
+            and isinstance(name, str)
+        ):
+            resolved = resolve_named_tool_choice(name, self.tools)
+            if resolved != name:
+                self.tool_choice = tool_choice.model_copy(update={"name": resolved})
 
     _DEFAULT_SAMPLING_PARAMS: ClassVar[dict] = {
         "temperature": 1.0,
@@ -1191,6 +985,16 @@ class ResponsesRequest(OpenAIBaseModel):
         is_named_tool_choice = isinstance(tool_choice, dict) and tool_choice.get(
             "type"
         ) in ("function", "custom")
+        if data.get("previous_response_id") is not None:
+            # Tools that tool search loaded in the previous response are only
+            # added once that response is looked up, and
+            # `add_tool_search_tools` then checks the tool choice against them.
+            if is_named_tool_choice and not tool_choice.get("name"):
+                raise VLLMValidationError(
+                    "Tool choice 'function' not found in 'tools' parameter.",
+                    parameter="tool_choice",
+                )
+            return data
 
         if not has_tools:
             if tool_choice in ("auto", "none"):
@@ -1212,7 +1016,7 @@ class ResponsesRequest(OpenAIBaseModel):
                     "Tool choice 'function' not found in 'tools' parameter.",
                     parameter="tool_choice",
                 )
-            resolved = _resolve_named_tool_choice(tool_name, tools)
+            resolved = resolve_named_tool_choice(tool_name, tools)
             if resolved != tool_name:
                 data["tool_choice"] = {**tool_choice, "name": resolved}
 
@@ -1258,24 +1062,27 @@ class ResponsesRequest(OpenAIBaseModel):
         declare count as declared.
         """
         added: list[Any] = []
+        loaded: list[Any] = []
         if isinstance(data, dict):
-            data = _hoist_additional_tools_items(data)
+            data = hoist_additional_tools_items(data)
             input_data = data.get("input")
             tools = data.get("tools")
             if isinstance(input_data, list) and isinstance(tools, list | None):
                 loaded = [
                     tool
                     for item in input_data
-                    if _tool_field(item, "type") == "tool_search_output"
-                    and isinstance(_tool_field(item, "tools"), list)
-                    for tool in _tool_field(item, "tools")
+                    if tool_field(item, "type") == "tool_search_output"
+                    and isinstance(tool_field(item, "tools"), list)
+                    for tool in tool_field(item, "tools")
                 ]
-                added = _undeclared_tools(tools or [], loaded)
+                added = undeclared_tools(tools or [], loaded)
                 if added:
-                    data["tools"] = _merge_additional_tools(tools or [], added)
+                    data["tools"] = merge_additional_tools(tools or [], added)
         request = handler(data)
         if added:
             request._tool_search_tools = added
+        if loaded:
+            request._loaded_tools = merge_loaded_tools([], loaded)
         return request
 
     @model_validator(mode="before")
@@ -1293,10 +1100,14 @@ class ResponsesRequest(OpenAIBaseModel):
         """
         if not isinstance(data, dict):
             return data
-        return _hoist_additional_tools_items(data)
+        return hoist_additional_tools_items(data)
 
 
 class ResponsesResponse(OpenAIBaseModel):
+    _loaded_tools: list[dict[str, Any]] = PrivateAttr(default_factory=list)
+    """The request's `_loaded_tools`, for a follow-up request that sets
+    `previous_response_id` to this response. Not part of the API response."""
+
     id: str = Field(default_factory=lambda: f"resp_{random_uuid()}")
     created_at: int = Field(default_factory=lambda: int(time.time()))
     # error: Optional[ResponseError] = None
@@ -1414,7 +1225,7 @@ class ResponsesResponse(OpenAIBaseModel):
         # TODO: implement the other reason for incomplete_details,
         # which is content_filter
         # incomplete_details = IncompleteDetails(reason='content_filter')
-        return cls(
+        response = cls(
             id=request.request_id,
             created_at=created_time,
             incomplete_details=incomplete_details,
@@ -1429,7 +1240,8 @@ class ResponsesResponse(OpenAIBaseModel):
             else ResponsesRequest.model_fields["parallel_tool_calls"].default,
             temperature=sampling_params.temperature,
             tool_choice=request.tool_choice,
-            # The declared tools, without the ones only tool search loaded.
+            # Without the tools that only tool search loaded; those are kept
+            # in `_loaded_tools` for a follow-up `previous_response_id`.
             tools=request.template_tools(),
             top_p=sampling_params.top_p,
             background=request.background,
@@ -1459,6 +1271,8 @@ class ResponsesResponse(OpenAIBaseModel):
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
         )
+        response._loaded_tools = list(request._loaded_tools)
+        return response
 
 
 # vLLM Streaming Events
