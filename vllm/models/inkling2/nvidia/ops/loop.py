@@ -10,9 +10,21 @@ the sublayer's RMSNorm, applied in the same kernel.
 
 import torch
 
-from vllm.triton_utils import tl, tldevice, triton
+from vllm.triton_utils import tl, triton
 
 from .norm import rsqrt
+
+
+@triton.jit
+def _tanh_approx(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @triton.jit
@@ -74,24 +86,67 @@ def _blend_rms_norm_kernel(
     T,
     norm_eps,
     D: tl.constexpr,
-    BLOCK: tl.constexpr,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
+    TAIL_BLOCK: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
+    TAIL_EXACT: tl.constexpr,
 ):
     s = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < D
     row = s * T + t
-    dest = tl.load(Dest + s * stride_dest_s + t * D + cols, mask, other=0)
-    message = tl.load(Message + row * D + cols, mask, other=0)
-    gain = tldevice.tanh(tl.load(GainForget + row * (2 * D) + cols, mask, other=0))
-    forget = tldevice.tanh(
-        tl.load(GainForget + row * (2 * D) + D + cols, mask, other=0)
-    )
-    x = (1.0 - forget) * dest + gain * message
-    rstd = rsqrt(tl.div_rn(tl.sum(x * x), D) + norm_eps)
-    y = x * rstd
-    y = y * tl.load(NormW + s * stride_w_s + cols, mask, other=0).to(tl.float32)
-    tl.store(Out + row * D + cols, y.to(Out.dtype.element_ty), mask)
+    dest_base = Dest + s * stride_dest_s + t * D
+    msg_base = Message + row * D
+    gf_base = GainForget + row * (2 * D)
+    w_base = NormW + s * stride_w_s
+    out_base = Out + row * D
+
+    # Power-of-two head (2048 for D=2304, 4096 for D=4608).
+    # forget*dest before loading gain/message to minimize register pressure.
+    ch = tl.arange(0, HEAD)
+    forget_h = _tanh_approx(tl.load(gf_base + D + ch))
+    dest_h = tl.load(dest_base + ch)
+    x_h = (1.0 - forget_h) * dest_h
+    gain_h = _tanh_approx(tl.load(gf_base + ch))
+    msg_h = tl.load(msg_base + ch)
+    x_h = x_h + gain_h * msg_h
+    sum_sq = tl.sum(x_h * x_h)
+
+    if HAS_TAIL:
+        ct = tl.arange(0, TAIL_BLOCK)
+        if TAIL_EXACT:
+            forget_t = _tanh_approx(tl.load(gf_base + D + HEAD + ct))
+            dest_t = tl.load(dest_base + HEAD + ct)
+            x_t = (1.0 - forget_t) * dest_t
+            gain_t = _tanh_approx(tl.load(gf_base + HEAD + ct))
+            msg_t = tl.load(msg_base + HEAD + ct)
+            x_t = x_t + gain_t * msg_t
+            sum_sq = sum_sq + tl.sum(x_t * x_t)
+        else:
+            mt = ct < TAIL
+            forget_t = _tanh_approx(tl.load(gf_base + D + HEAD + ct, mt, other=0.0))
+            dest_t = tl.load(dest_base + HEAD + ct, mt, other=0.0)
+            x_t = (1.0 - forget_t) * dest_t
+            gain_t = _tanh_approx(tl.load(gf_base + HEAD + ct, mt, other=0.0))
+            msg_t = tl.load(msg_base + HEAD + ct, mt, other=0.0)
+            x_t = x_t + gain_t * msg_t
+            sum_sq = sum_sq + tl.sum(x_t * x_t)
+
+    rstd = rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+    y_h = (x_h * rstd) * tl.load(w_base + ch).to(tl.float32)
+    tl.store(out_base + ch, y_h.to(Out.dtype.element_ty))
+
+    if HAS_TAIL:
+        ct = tl.arange(0, TAIL_BLOCK)
+        if TAIL_EXACT:
+            y_t = (x_t * rstd) * tl.load(w_base + HEAD + ct).to(tl.float32)
+            tl.store(out_base + HEAD + ct, y_t.to(Out.dtype.element_ty))
+        else:
+            mt = ct < TAIL
+            y_t = (x_t * rstd) * tl.load(w_base + HEAD + ct, mt, other=0.0).to(
+                tl.float32
+            )
+            tl.store(out_base + HEAD + ct, y_t.to(Out.dtype.element_ty), mt)
 
 
 def blend_rms_norm(
@@ -113,6 +168,11 @@ def blend_rms_norm(
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
     out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
     if num_tokens:
+        head = 1 << (d.bit_length() - 1)
+        tail = d - head
+        has_tail = tail > 0
+        tail_block = triton.next_power_of_2(tail) if has_tail else 1
+        tail_exact = has_tail and (tail == tail_block)
         _blend_rms_norm_kernel[(num_streams, num_tokens)](
             dest,
             message,
@@ -124,7 +184,11 @@ def blend_rms_norm(
             num_tokens,
             norm_eps,
             D=d,
-            BLOCK=triton.next_power_of_2(d),
+            HEAD=head,
+            TAIL=tail,
+            TAIL_BLOCK=tail_block,
+            HAS_TAIL=has_tail,
+            TAIL_EXACT=tail_exact,
             num_warps=8,
             # The blend is unfused (no FMA), as the reference.
             enable_fp_fusion=False,
