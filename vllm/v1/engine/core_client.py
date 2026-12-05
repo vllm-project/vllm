@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import json
 import queue
 import sys
 import uuid
@@ -11,7 +12,7 @@ from array import array
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.queues import Queue
 from threading import Thread
 from typing import Any, TypeAlias, TypeVar
@@ -224,6 +225,11 @@ class EngineCoreClient(ABC):
     ) -> None:
         raise NotImplementedError
 
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        raise NotImplementedError
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         raise NotImplementedError
 
@@ -338,6 +344,11 @@ class EngineCoreClient(ABC):
     async def sleep_async(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
+        raise NotImplementedError
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
         raise NotImplementedError
 
     async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
@@ -487,6 +498,16 @@ class InprocClient(EngineCoreClient):
         result = self.engine_core.sleep(level, mode, reset_connector)
         assert result is None
 
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        return [self.engine_core.set_log_level(level, logger_name)]
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        return self.set_log_level(level, logger_name)
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         self.engine_core.release_kv_cache_memory(reset_connector)
 
@@ -552,6 +573,12 @@ class BackgroundResources:
     stats_update_socket: zmq.asyncio.Socket | None = None
     output_queue_task: asyncio.Task | None = None
     stats_update_task: asyncio.Task | None = None
+    # Frontend control bus (multi-API-server only).
+    control_socket: zmq.Socket | zmq.asyncio.Socket | None = None
+    control_peer_sockets: list[zmq.Socket | zmq.asyncio.Socket] = field(
+        default_factory=list
+    )
+    control_task: asyncio.Task | None = None
     shutdown_path: str | None = None
 
     # Set if any of the engines are dead. Here so that the output
@@ -581,9 +608,15 @@ class BackgroundResources:
                 self.scale_send_socket,
                 self.scale_rcv_socket,
                 self.stats_update_socket,
+                self.control_socket,
+                *self.control_peer_sockets,
             )
 
-            tasks = (self.output_queue_task, self.stats_update_task)
+            tasks = (
+                self.output_queue_task,
+                self.stats_update_task,
+                self.control_task,
+            )
 
             def close_sockets_and_tasks():
                 close_sockets(sockets)
@@ -625,6 +658,19 @@ class BackgroundResources:
         if len(frames) == 1 and (frames[0].buffer == EngineCoreProc.ENGINE_CORE_DEAD):
             self.engine_dead = True
             raise EngineDeadError()
+
+
+def encode_log_level_broadcast(level: str | int, logger_name: str | None) -> bytes:
+    """Encode a log-level change for the frontend control bus."""
+    return json.dumps({"level": level, "logger": logger_name}).encode()
+
+
+def apply_log_level_broadcast(payload: bytes) -> dict[str, str]:
+    """Apply a log-level change received from a peer API-server frontend."""
+    from vllm.logger import set_logger_level
+
+    message = json.loads(payload)
+    return set_logger_level(message["level"], message["logger"])
 
 
 @dataclass(slots=True)
@@ -669,6 +715,10 @@ class MPClient(EngineCoreClient):
         # exception is raised mid-construction.
         self.resources = BackgroundResources(ctx=sync_ctx)
         self._finalizer = weakref.finalize(self, self.resources)
+        # Frontend control bus (multi-API-server only), adopted below when
+        # the launcher hands us control listener addresses.
+        self.control_socket: zmq.Socket | zmq.asyncio.Socket | None = None
+        self.control_peer_sockets: list[zmq.Socket | zmq.asyncio.Socket] = []
         success = False
         try:
             # State used for data parallel.
@@ -706,6 +756,8 @@ class MPClient(EngineCoreClient):
                     zmq.PULL,
                     listener=output_listener,
                 )
+
+                self._setup_frontend_control(client_addresses, asyncio_mode)
 
                 # Engines are managed externally: this process does not fork
                 # them, so there is no fork race; start the MM warmup now.
@@ -1155,6 +1207,12 @@ class SyncMPClient(MPClient):
     ) -> None:
         self.call_utility("sleep", level, mode, reset_connector)
 
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        # Sync client manages a single EngineCore.
+        return [self.call_utility("set_log_level", level, logger_name)]
+
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         self.call_utility("release_kv_cache_memory", reset_connector)
 
@@ -1309,6 +1367,69 @@ class AsyncMPClient(MPClient):
             process_outputs_socket(), name="EngineCoreOutputQueueTask"
         )
 
+    def _setup_frontend_control(
+        self, client_addresses: dict[str, Any], asyncio_mode: bool
+    ) -> None:
+        """Adopt the control bus for multi-API-server deployments.
+
+        The supervisor binds one PULL control listener per API server. Each
+        frontend adopts its own listener and connects PUSH sockets to the
+        peers, so any frontend can broadcast runtime control updates (log
+        level changes) to every other frontend process.
+        """
+        control_listener = client_addresses.get("control_listener")
+        if control_listener is None:
+            return
+        if not asyncio_mode:
+            # The sync client is offline-only and never has peer frontends.
+            return
+
+        control_address = client_addresses["control_address"]
+        self.control_socket = self.resources.control_socket = make_zmq_socket(
+            self.ctx,
+            control_address,
+            zmq.PULL,
+            bind=True,
+            listener=control_listener,
+        )
+        self.control_peer_sockets = self.resources.control_peer_sockets = [
+            make_zmq_socket(self.ctx, peer_address, zmq.PUSH, bind=False)
+            for peer_address in client_addresses.get("control_peer_addresses", [])
+        ]
+        self.resources.control_task = asyncio.create_task(
+            self._process_control_socket(), name="FrontendControlTask"
+        )
+
+    async def _process_control_socket(self) -> None:
+        """Apply control updates broadcast by peer API-server frontends."""
+        assert self.control_socket is not None
+        while True:
+            try:
+                payload = await self.control_socket.recv()
+                applied = apply_log_level_broadcast(payload)
+            except asyncio.CancelledError:
+                raise
+            except zmq.ZMQError:
+                # The control socket was closed during shutdown.
+                return
+            except Exception:
+                logger.exception("Ignoring invalid frontend control message")
+                continue
+            logger.info(
+                "Applied log level %s for logger %s broadcast by a peer "
+                "API-server frontend",
+                applied["level"],
+                applied["logger"],
+            )
+
+    async def broadcast_log_level(
+        self, level: str | int, logger_name: str | None
+    ) -> None:
+        """Send a log-level change to every peer API-server frontend."""
+        payload = encode_log_level_broadcast(level, logger_name)
+        for peer_socket in self.control_peer_sockets:
+            await peer_socket.send(payload)
+
     async def get_output_async(self) -> EngineCoreOutputs:
         self._ensure_output_queue_task()
         # If an exception arises in process_outputs_socket task,
@@ -1439,6 +1560,15 @@ class AsyncMPClient(MPClient):
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
         await self.call_utility_async("sleep", level, mode, reset_connector)
+
+    async def set_log_level_async(
+        self, level: str | int, logger_name: str | None = None
+    ) -> list[dict[str, str]]:
+        # Every EngineCore must apply: use all-engines utility like wake_up.
+        results = await self.call_utility_all_async("set_log_level", level, logger_name)
+        # Peer API-server frontends apply the change in their own processes.
+        await self.broadcast_log_level(level, logger_name)
+        return results
 
     async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
         await self.call_utility_async("release_kv_cache_memory", reset_connector)

@@ -186,6 +186,13 @@ class WorkerBase:
         if has_kv_transfer_group():
             self.synchronize_device()
             get_kv_transfer_group().on_kv_cache_ready()
+    def set_log_level(
+        self, level: str | int, logger_name: str | None = None
+    ) -> dict[str, str]:
+        """Set a logger level in this worker process (collective RPC target)."""
+        from vllm.logger import set_logger_level
+
+        return set_logger_level(level, logger_name)
 
     def synchronize_device(self) -> None:
         """Block until in-flight device work completes; backends outside
