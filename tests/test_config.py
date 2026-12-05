@@ -4247,8 +4247,7 @@ def test_get_and_verify_max_len_with_nope_layers(
     [(None, 2048), (-1, 2048), (4096, 4096)],
 )
 def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_len):
-    """`--max-model-len auto` (-1) must fall back to the default, not return -1,
-    when the HF config has no context-length key (e.g. Mamba-Codestral)."""
+    """-1 (auto) resolves like None when the config has no length key."""
     from transformers import PreTrainedConfig
 
     from vllm.config.model import _get_and_verify_max_len
