@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,6 +34,7 @@ class FakeEplbState:
         self.device = device
         self.add_model_calls: list[tuple[Any, Any, str | None]] = []
         self.step_calls: list[tuple[bool, bool, bool]] = []
+        self.phase_calls: list[tuple[bool, bool]] = []
         self.async_started = False
         self.async_stopped = 0
         self.is_async = True
@@ -50,6 +52,11 @@ class FakeEplbState:
 
     def step(self, is_dummy: bool, is_profile: bool, *, log_stats: bool) -> None:
         self.step_calls.append((is_dummy, is_profile, log_stats))
+
+    def set_batch_phase(
+        self, batch_has_prefill: bool, *, is_dummy: bool = False
+    ) -> None:
+        self.phase_calls.append((batch_has_prefill, is_dummy))
 
     def start_async_loop(self) -> None:
         self.async_started = True
@@ -320,3 +327,121 @@ def test_v2_shutdown_and_prepare_load_stop_eplb_async_loop(monkeypatch):
     mrv2.GPUModelRunner.shutdown(runner)
     assert second_state.async_stopped == 1
     assert runner.eplb_state is second_state
+
+
+def test_v2_execute_model_skips_phase_update_on_profile_and_marks_dummy(monkeypatch):
+    FakeEplbState.instances.clear()
+    monkeypatch.setattr(eplb, "EplbState", FakeEplbState)
+    monkeypatch.setattr(mrv2, "set_forward_context", lambda *a, **kw: nullcontext())
+    runner = _make_runner(
+        is_encoder_decoder=False,
+        dcp_size=1,
+        dcp_rank=0,
+        ubatch_runner=None,
+        cudagraph_manager=None,
+        max_model_len=16,
+        input_buffers=SimpleNamespace(),
+        uses_inputs_embeds=False,
+        observability_config=SimpleNamespace(cudagraph_metrics=False),
+        draft_tokens_handler=SimpleNamespace(begin_step=lambda *_: None),
+        block_tables=SimpleNamespace(apply_staged_writes=lambda: None),
+        aux_output_connector=None,
+        ec_connector=SimpleNamespace(maybe_get_output=lambda *_: None),
+        attn_groups=[],
+        kv_cache_config=object(),
+        model_state=SimpleNamespace(
+            preprocess_state=lambda *_, **__: None,
+            prepare_attn=lambda *_, **__: None,
+            prepare_inputs=lambda *_, **__: {},
+        ),
+        step_timing=SimpleNamespace(
+            record_batch=lambda *_: None, forward_start=lambda: None
+        ),
+        model=lambda **_: torch.zeros(2, 4),
+    )
+    runner.parallel_config.data_parallel_size = 1
+    runner.parallel_config.data_parallel_rank = 0
+    runner.parallel_config.eplb_config = SimpleNamespace(
+        log_balancedness=True, load_collection_phase="decode"
+    )
+    runner.vllm_config.parallel_config = runner.parallel_config
+    runner.req_states.num_computed_tokens = SimpleNamespace(
+        gpu=torch.zeros(8, dtype=torch.int32)
+    )
+    runner.eplb.prepare_load()
+    assert runner.eplb_state is not None
+    runner.eplb_state.prepare_forward = lambda *args, **kwargs: None
+
+    runner.update_pp_decode_requests = lambda: None
+    runner.finish_requests = lambda *_: None
+    runner.free_states = lambda *_: None
+    runner.add_requests = lambda *_: None
+    runner.update_requests = lambda *_: None
+    runner.kv_connector = SimpleNamespace(
+        pre_forward=lambda *_, **__: None,
+        finish_forward=lambda: None,
+    )
+    runner.gather_batch_req_state = lambda _sched, dummy: (
+        (None, None)
+        if dummy
+        else (SimpleNamespace(num_tokens=2, decode_graph_eligible=False), None)
+    )
+    runner.prepare_inputs = lambda *_: SimpleNamespace(
+        has_prefill=True,
+        num_tokens=2,
+        num_tokens_after_padding=2,
+        input_ids=torch.zeros(2, dtype=torch.int32),
+        positions=torch.zeros(2, dtype=torch.int32),
+        is_padding=False,
+    )
+    runner.prepare_attn = lambda *_: (object(), object())
+
+    monkeypatch.setattr(
+        mrv2,
+        "dispatch_cg_and_sync_dp",
+        lambda *args, **kwargs: (
+            SimpleNamespace(
+                num_tokens=2,
+                num_reqs=1,
+                max_query_len=2,
+                cg_mode=mrv2.CUDAGraphMode.NONE,
+                num_ubatches=1,
+                num_active_loras=0,
+            ),
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        mrv2.InputBatch,
+        "make_dummy",
+        lambda *args, **kwargs: SimpleNamespace(
+            has_prefill=False,
+            num_tokens=2,
+            num_tokens_after_padding=2,
+            input_ids=torch.zeros(2, dtype=torch.int32),
+            positions=torch.zeros(2, dtype=torch.int32),
+            is_padding=True,
+        ),
+    )
+    monkeypatch.setattr(mrv2, "build_slot_mappings_by_layer", lambda *_: {})
+
+    sched = SimpleNamespace(
+        num_scheduled_tokens={"r0": 2},
+        total_num_scheduled_tokens=2,
+        skip_drafts=False,
+        finished_req_ids=set(),
+        num_spec_tokens_to_schedule=0,
+    )
+
+    mrv2.GPUModelRunner.execute_model(
+        runner, sched, dummy_run=True, skip_attn_for_dummy_run=True, is_profile=True
+    )
+    assert runner.eplb_state.phase_calls == []
+
+    mrv2.GPUModelRunner.execute_model(
+        runner, sched, dummy_run=True, skip_attn_for_dummy_run=True, is_profile=False
+    )
+    assert runner.eplb_state.phase_calls == [(False, True)]
+
+    mrv2.GPUModelRunner.execute_model(runner, sched, dummy_run=False, is_profile=False)
+    assert runner.eplb_state.phase_calls == [(False, True), (True, False)]

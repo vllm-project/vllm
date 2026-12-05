@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,11 +14,14 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import vllm.config.parallel as parallel_config_module
+import vllm.distributed.eplb.async_worker as async_worker_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb.async_worker import _transfer_cycle
+from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
     EplbState,
@@ -30,7 +35,77 @@ from vllm.distributed.eplb.rebalance_execute import (
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.worker.gpu.eplb_utils import draft_model_supports_eplb
+from vllm.v1.worker.gpu.eplb_utils import EPLBController, draft_model_supports_eplb
+
+
+@pytest.mark.parametrize("phase", ["all", "prefill", "decode"])
+def test_load_collection_phase_updates_shared_record_buffer(phase):
+    """Switch collection phases in place, preserving the graph-visible buffer."""
+    config = ParallelConfig(eplb_config=EPLBConfig(load_collection_phase=phase))
+    controller = EPLBController(config, torch.device("cpu"))
+    controller.state = EplbState(config, torch.device("cpu"))
+    record = torch.ones((), dtype=torch.bool)
+    controller.state.should_record_tensor = record
+    for has_prefill in (True, False, True):
+        controller.set_batch_phase(has_prefill)
+        expected = phase == "all" or (has_prefill == (phase == "prefill"))
+        assert controller.state.should_record_tensor is record
+        torch.testing.assert_close(record, torch.tensor(expected))
+
+
+@pytest.mark.parametrize("phase", ["all", "prefill", "decode"])
+@pytest.mark.parametrize("has_prefill", [False, True])
+def test_dummy_batch_does_not_match_filtered_phase(phase, has_prefill):
+    """DP dummy batches must not spoof decode or overwrite filtered phases."""
+    config = ParallelConfig(eplb_config=EPLBConfig(load_collection_phase=phase))
+    controller = EPLBController(config, torch.device("cpu"))
+    controller.state = EplbState(config, torch.device("cpu"))
+    record = torch.ones((), dtype=torch.bool)
+    controller.state.should_record_tensor = record
+
+    controller.set_batch_phase(has_prefill, is_dummy=True)
+
+    expected = phase == "all"
+    assert controller.state.should_record_tensor is record
+    torch.testing.assert_close(record, torch.tensor(expected))
+
+
+def test_phase_filter_survives_nested_warmup_suppression():
+    """Warmup cannot replace the serving phase or leave its record gate stale."""
+    config = ParallelConfig(eplb_config=EPLBConfig(load_collection_phase="prefill"))
+    controller = EPLBController(config, torch.device("cpu"))
+    controller.state = EplbState(config, torch.device("cpu"))
+    record = torch.ones((), dtype=torch.bool)
+    controller.state.should_record_tensor = record
+    for has_prefill in (True, False, True):
+        controller.set_batch_phase(has_prefill)
+        with controller.suppress():
+            with controller.suppress():
+                controller.set_batch_phase(not has_prefill)
+                torch.testing.assert_close(record, torch.tensor(False))
+            torch.testing.assert_close(record, torch.tensor(False))
+        torch.testing.assert_close(record, torch.tensor(has_prefill))
+
+
+def test_matching_phase_does_not_start_sampling_early():
+    """A matching phase still respects the existing sampling window."""
+    config = ParallelConfig(
+        eplb_config=EPLBConfig(
+            window_size=1, step_interval=10, load_collection_phase="prefill"
+        )
+    )
+    state = EplbState(config, torch.device("cpu"))
+    state.expert_load_window_size = config.eplb_config.window_size
+    state.expert_rearrangement_step_interval = config.eplb_config.step_interval
+    record = torch.zeros((), dtype=torch.bool)
+    state.should_record_tensor = record
+    state.set_batch_phase(True)
+    torch.testing.assert_close(record, torch.tensor(False))
+
+
+def test_load_collection_phase_rejects_unknown_phase():
+    with pytest.raises(ValueError, match="load_collection_phase"):
+        EPLBConfig(load_collection_phase="mixed")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -704,3 +779,123 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_rearrange_zero_load_window_skips_transfer_and_preserves_last_load(
+    monkeypatch, tmp_path, use_async
+):
+    """Zero-load windows preserve both expert placement and last_expert_load."""
+
+    class _HostEvent:
+        def __init__(self, **_kwargs):
+            self._ev = threading.Event()
+
+        def record(self, stream=None) -> None:
+            self._ev.set()
+
+        def wait(self, stream=None, timeout=None) -> bool:
+            return self._ev.wait(timeout=timeout)
+
+        def synchronize(self) -> None:
+            pass
+
+        def elapsed_time(self, _other) -> float:
+            return 0.0
+
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _HostEvent)
+    monkeypatch.setattr(async_worker_module, "CpuGpuEvent", _HostEvent)
+    monkeypatch.setattr(eplb_state_module.torch, "Event", _HostEvent)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=2,
+            step_interval=4,
+            use_async=use_async,
+            communicator="torch_gloo",
+            load_collection_phase="prefill",
+        ),
+    )
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{tmp_path / 'zero_load_store'}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        group = SimpleNamespace(
+            device_group=dist.group.WORLD,
+            cpu_group=dist.group.WORLD,
+            rank_in_group=0,
+            world_size=1,
+            cpu_all_reduce_=lambda _tensor: None,
+        )
+        monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+        monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+        monkeypatch.setattr(async_worker_module, "get_eplb_group", lambda: group)
+        monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+        monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+        monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+        state = EplbState(parallel_config, torch.device("cpu"))
+        model = _EplbTestModel(num_experts=4, num_redundant=2)
+        model.num_local_physical_experts = 6
+        model.num_moe_layers = 2
+        model.expert_weights = [[torch.ones(6, 2)], [torch.ones(6, 2)]]
+        monkeypatch.setattr(
+            eplb_state_module,
+            "create_eplb_communicator",
+            lambda grp, *args, **kwargs: TorchDistGlooStagedEplbCommunicator(
+                grp.cpu_group
+            ),
+        )
+        model_config = _EplbTestModelConfig("target")
+        state.add_model(model, model_config)
+        model_state = state.model_states[hash_config_cached(model_config)]
+
+        # Seed a non-trivial balanced placement and non-zero last_expert_load.
+        seeded_map = torch.tensor([[3, 1, 2, 3, 0, 3], [2, 0, 2, 1, 3, 2]])
+        seeded_load = torch.tensor([[2, 3, 4, 90], [3, 4, 80, 5]])
+        model_state._commit_eplb_maps(seeded_map)
+        model_state.last_expert_load = seeded_load.clone()
+        model_state.expert_load_window.zero_()
+
+        rearrange_calls = MagicMock()
+        commit_layer_calls = MagicMock()
+        monkeypatch.setattr(
+            eplb_state_module,
+            "rearrange_expert_weights_inplace",
+            rearrange_calls,
+        )
+        monkeypatch.setattr(
+            EplbModelState, "_commit_eplb_maps_for_layer", commit_layer_calls
+        )
+
+        state.rearrange()
+        if use_async:
+            assert model_state.rebalanced is True
+            worker = threading.Thread(
+                target=_transfer_cycle, args=(state, None, False), daemon=True
+            )
+            worker.start()
+            deadline = time.monotonic() + 5.0
+            while model_state.pending_result is None and worker.is_alive():
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            state.step(is_dummy=True)
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+            assert model_state.rebalanced is False
+            assert commit_layer_calls.call_count == 0
+        else:
+            assert rearrange_calls.call_count == 0
+
+        assert torch.equal(model_state.physical_to_logical_map, seeded_map)
+        assert torch.equal(model_state.last_expert_load, seeded_load)
+    finally:
+        dist.destroy_process_group()
