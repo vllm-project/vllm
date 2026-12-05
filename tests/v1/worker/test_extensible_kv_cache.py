@@ -267,10 +267,13 @@ def test_sizing_step_measures_torch_reserve_growth():
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
 
 
-def test_measured_sizing_caps_torch_memory(monkeypatch):
+@pytest.mark.parametrize("requested_gib", [10, 9])
+def test_measured_sizing_caps_torch_memory(monkeypatch, requested_gib):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
-    rather than caching fragmented segments until other allocations fail."""
+    rather than caching fragmented segments until other allocations fail.
+    Memory free at startup but outside the requested budget stays free too:
+    on a unified-memory device it is the CPU's."""
     gib = 1 << 30
     limits: list[int | None] = []
     kv_cache = SimpleNamespace(
@@ -290,6 +293,12 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         extensible_kv_cache.current_platform,
         "free_device_memory",
         Platform.free_device_memory,
+    )
+    # An integrated GPU would report the host's available memory instead.
+    from vllm.utils import mem_utils
+
+    monkeypatch.setattr(
+        mem_utils.current_platform, "is_integrated_gpu", lambda *args: False
     )
     monkeypatch.setattr(accelerator, "memory_reserved", lambda *args: 2 * gib)
     monkeypatch.setattr(
@@ -313,12 +322,17 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
-        requested_memory=10 * gib,
+        requested_memory=requested_gib * gib,
     )
 
     assert num_blocks == 4
     # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
+    if requested_gib == 9:
+        # The 1 GiB free at startup but outside the budget stays free, less
+        # the non-torch reserve it holds: torch can still grow by the 1 GiB
+        # transient peak that sizing kept free.
+        left_free = gib
     assert limits == [2 * gib + left_free]
 
 
