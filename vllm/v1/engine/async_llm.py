@@ -1506,8 +1506,8 @@ class AsyncLLM(EngineClient):
         """Send fault tolerance instruction to the engine."""
         return await self.engine_core.handle_fault(fault_tolerance_request)
 
-    async def get_status(self):
-        return await self.engine_core.get_status()
+    async def get_status(self, include_traceback: bool = False):
+        return await self.engine_core.get_status(include_traceback=include_traceback)
 
     @property
     def is_running(self) -> bool:

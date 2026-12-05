@@ -315,7 +315,7 @@ class EngineClient(ABC):
         """Send fault tolerance instruction to the engine."""
         raise NotImplementedError
 
-    async def get_status(self):
+    async def get_status(self, include_traceback: bool = False):
         """Get fault tolerance status of all engines."""
         raise NotImplementedError
 
