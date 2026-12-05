@@ -149,6 +149,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -159,6 +160,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         else:
             raise ValueError(f"Invalid layer_type {self.layer_type}")

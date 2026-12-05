@@ -330,6 +330,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=reduce_results,
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
                 # This path runs outside torch.compile, as the overlap requires.
                 overlap_ba_proj=True,
                 # Recover the inductor gated-norm fusion (z read strided
@@ -345,6 +346,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=reduce_results,
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
             self.self_attn.use_fused_output_gate = True
         else:

@@ -8,18 +8,13 @@ import torch
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_tp_group,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_reduce_scatter,
+    sequence_parallel_all_gather,
+    sequence_parallel_reduce_scatter,
 )
-
-
-def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
-    device_communicator = get_tp_group().device_communicator
-    if device_communicator is None:
-        return None
-    collective = getattr(device_communicator, name, None)
-    return None if collective is None else collective(x)
+from vllm.model_executor.kernels.linear.agmm import (  # noqa: F401
+    can_sp_all_gather_matmul,
+    sp_all_gather_matmul,
+)
 
 
 @lru_cache
@@ -37,46 +32,7 @@ def is_sequence_parallel_active(
 
 
 def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
-    output = _custom_collective("custom_all_gather", x)
-    if output is not None:
-        return output
-    return tensor_model_parallel_all_gather(x, 0)
-
-
-# Below this many tokens per rank the pipelined copy-engine all-gather costs
-# more than it hides behind the GEMM (B300 TP4, K=8192).
-_FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 1024
-
-
-@lru_cache
-def _has_fused_all_gather_matmul() -> bool:
-    try:
-        import torch.distributed._symmetric_memory  # noqa: F401
-    except ImportError:
-        return False
-    return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
-
-
-def can_sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Whether `sp_all_gather_matmul` applies to this shard and weight."""
-    return (
-        x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
-        and x.dtype == weight.dtype == torch.bfloat16
-        and weight.ndim == 2
-        and not torch.cuda.is_current_stream_capturing()
-        and _has_fused_all_gather_matmul()
-    )
-
-
-def sp_all_gather_matmul(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """`sp_all_gather(x) @ weight.T`, overlapping the gather with the GEMM."""
-    _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
-        x.contiguous(),
-        [weight.t()],
-        gather_dim=0,
-        group_name=get_tp_group().device_group.group_name,
-    )
-    return outputs[0]
+    return sequence_parallel_all_gather(x)
 
 
 def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
@@ -85,10 +41,7 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
-    output = _custom_collective("custom_reduce_scatter", x)
-    if output is not None:
-        return output
-    return tensor_model_parallel_reduce_scatter(x, 0)
+    return sequence_parallel_reduce_scatter(x)
 
 
 def sp_shard(x: torch.Tensor) -> torch.Tensor:

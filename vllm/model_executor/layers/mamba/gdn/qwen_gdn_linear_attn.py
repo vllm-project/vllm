@@ -853,6 +853,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         prefix: str = "",
         gqa_interleaved_layout=False,
         reduce_results: bool = True,
+        sequence_parallel: bool = False,
         overlap_ba_proj: bool = False,
         fused_gdn_gated_rms_norm: (
             Callable[..., torch.Tensor | QuantizedActivation] | None
@@ -912,6 +913,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             value_dim=self.value_dim,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvz",
+            sequence_parallel=sequence_parallel,
         )
 
         # ba_proj doesn't support blockwise fp8 quantization.
@@ -981,6 +983,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             reduce_results=reduce_results,
             quant_config=self.quant_config,
             prefix=f"{prefix}.out_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
@@ -1232,6 +1235,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         value_dim: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        sequence_parallel: bool = False,
     ) -> MergedColumnParallelLinear:
         # When gqa_interleaved_layout=True (Qwen3-Next), qkvz weights are
         # stored as a single fused tensor with interleaved GQA layout, so we
@@ -1249,6 +1253,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
+            sequence_parallel=sequence_parallel,
         )
 
     def create_ba_proj(
@@ -1506,6 +1511,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> torch.Tensor:
         return self._forward_method(hidden_states)
 
+    def _prepare_sequence_parallel_input(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.in_proj_qkvz.prepare_input(hidden_states)
+
     def _output_projection(
         self,
         core_attn_out: torch.Tensor,
@@ -1526,6 +1537,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> torch.Tensor:
         """ROCm forward using AITER Triton fused projection+attention when
         available, otherwise falling back to the generic CUDA path."""
+        hidden_states = self._prepare_sequence_parallel_input(hidden_states)
         if (
             GDN_AITER_TRITON_AVAILABLE
             and self.beta_scale == 1.0
@@ -1591,6 +1603,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
         """
+        hidden_states = self._prepare_sequence_parallel_input(hidden_states)
         num_tokens = hidden_states.size(0)
         # ============================================================
         # Part 1: Input Projection
@@ -1712,6 +1725,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op, SYCL or Triton per --gdn-prefill-backend)
         3. Output projection
         """
+        hidden_states = self._prepare_sequence_parallel_input(hidden_states)
         num_tokens = hidden_states.size(0)
 
         # ============================================================
@@ -1762,6 +1776,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         assert not hasattr(self, "in_proj_qkv"), "lora isn't supported on CPU."
+
+        hidden_states = self._prepare_sequence_parallel_input(hidden_states)
 
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
         ba, _ = self.in_proj_ba(hidden_states)

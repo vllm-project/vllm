@@ -16,7 +16,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
-    tensor_model_parallel_reduce_scatter,
 )
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.attention import Attention
@@ -312,6 +311,7 @@ class Qwen3NextAttention(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         mrope_positions_factor: int = 4,
+        sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -344,6 +344,7 @@ class Qwen3NextAttention(nn.Module):
             bias=getattr(config, "qkv_bias", False),
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.o_proj = RowParallelLinear(
@@ -353,6 +354,7 @@ class Qwen3NextAttention(nn.Module):
             reduce_results=reduce_results,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            sequence_parallel=sequence_parallel,
         )
 
         self.rotary_emb = get_rope(
@@ -538,6 +540,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=True,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -547,6 +550,7 @@ class Qwen3NextDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
                 prefix=f"{prefix}.self_attn",
+                sequence_parallel=self.use_attn_reduce_scatter_for_moe,
             )
         else:
             raise ValueError(f"Invalid layer_type {self.layer_type}")
@@ -597,16 +601,15 @@ class Qwen3NextDecoderLayer(nn.Module):
         **kwargs: object,
     ):
         full_num_tokens = positions.shape[-1]
+        shard_residual_after_attention = self.use_attn_reduce_scatter_for_moe and (
+            residual is None or hidden_states.shape[0] == full_num_tokens
+        )
 
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-        if self.use_attn_reduce_scatter_for_moe:
-            hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-            hidden_states = hidden_states[:full_num_tokens]
 
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states=hidden_states)
@@ -628,13 +631,8 @@ class Qwen3NextDecoderLayer(nn.Module):
                     self.attn_layer_scale.to(hidden_states.dtype) + 1
                 )
 
-        if self.use_attn_reduce_scatter_for_moe:
-            tp_world_size = get_tensor_model_parallel_world_size()
-            # small trick using minus, eg. -17 % 8 = 7
-            sp_pad = (-hidden_states.shape[0]) % tp_world_size
-            # pad if not divisible by world size
-            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
-            hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+        if shard_residual_after_attention:
+            residual = sequence_parallel_chunk(residual)
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
