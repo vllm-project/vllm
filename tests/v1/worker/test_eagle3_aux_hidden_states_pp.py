@@ -13,6 +13,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.eagle import eagle3_utils
 from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     reserve_aux_intermediate_tensor_slots,
@@ -156,6 +157,42 @@ def test_last_stage_missing_its_own_taps_fails(monkeypatch):
 
     with pytest.raises(RuntimeError, match="2 aux hidden states for 3"):
         handler.add_upstream_aux_hidden_states(received, torch.zeros(1))
+
+
+@pytest.mark.parametrize(
+    ("hidden_states_dtype", "expected"),
+    [
+        (torch.float32, torch.float32),  # residual stream wider than the model
+        (torch.bfloat16, torch.bfloat16),
+        (None, torch.bfloat16),  # no hidden_states buffer: model dtype
+    ],
+)
+def test_aux_buffers_follow_hidden_states_dtype(
+    monkeypatch, hidden_states_dtype, expected
+):
+    """Aux hidden-state PP buffers take the dtype of the hidden_states buffer."""
+    keys = ("aux_hidden_states_0", "aux_hidden_states_1")
+    decoder = SimpleNamespace(
+        supports_aux_hidden_states_over_pp=True,
+        config=SimpleNamespace(hidden_size=16),
+        aux_hidden_state_slot_keys=lambda: (keys, ()),
+    )
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(eagle3_utils, "get_eagle_decoder", lambda model: decoder)
+
+    def make_empty(batch_size, dtype, device):
+        if hidden_states_dtype is None:
+            return IntermediateTensors({})
+        return IntermediateTensors(
+            {"hidden_states": torch.zeros(batch_size, 16, dtype=hidden_states_dtype)}
+        )
+
+    target = SimpleNamespace(make_empty_intermediate_tensors=make_empty)
+    reserve_aux_intermediate_tensor_slots(target)
+    tensors = target.make_empty_intermediate_tensors(4, torch.bfloat16, "cpu")
+    for key in keys:
+        assert tensors[key].dtype == expected
+        assert tensors[key].shape == (4, 16)
 
 
 def test_mimo_does_not_inherit_aux_hidden_state_pp_support():
