@@ -125,6 +125,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.flashinfer import has_flashinfer
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
 # the "moe_backend=... is not supported for <name> MoE" error).
@@ -1075,17 +1076,20 @@ def _convert_nvfp4_activation_scales(
     these activation scales, gate and up per expert for w13; return the
     activation scales the backend gets."""
     num_experts = len(a2_scale)
-    w13 = torch.zeros(num_experts, 128, 64, dtype=torch.uint8)
-    w2 = torch.zeros(num_experts, 128, 32, dtype=torch.uint8)
+    # FlashInfer's TRT-LLM weight shuffle takes CUDA tensors only.
+    device = "cuda" if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM else "cpu"
+    w13 = torch.zeros(num_experts, 128, 64, dtype=torch.uint8, device=device)
+    w2 = torch.zeros(num_experts, 128, 32, dtype=torch.uint8, device=device)
+    fp8 = torch.float8_e4m3fn
     out = convert_to_nvfp4_moe_kernel_format(
         nvfp4_backend=backend,
         layer=layer if layer is not None else _nvfp4_routed_experts(),
         w13=w13,
-        w13_scale=torch.ones(num_experts, 128, 8).to(torch.float8_e4m3fn),
+        w13_scale=torch.ones(num_experts, 128, 8, device=device).to(fp8),
         w13_scale_2=torch.ones(num_experts),
         a13_scale=torch.tensor(a13_scale),
         w2=w2,
-        w2_scale=torch.ones(num_experts, 128, 4).to(torch.float8_e4m3fn),
+        w2_scale=torch.ones(num_experts, 128, 4, device=device).to(fp8),
         w2_scale_2=torch.ones(num_experts),
         a2_scale=torch.tensor(a2_scale),
         is_act_and_mul=True,
@@ -1105,6 +1109,13 @@ def _nvfp4_fill_warnings(caplog) -> list[str]:
 # The block-scale swizzle of these backends moves the scales to the GPU.
 needs_gpu = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the block-scale swizzle needs a GPU"
+)
+# The TRT-LLM weight shuffle runs FlashInfer's FP4 kernels on CUDA tensors.
+requires_flashinfer_sm100 = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not has_flashinfer()
+    or not current_platform.has_device_capability(100),
+    reason="Requires FlashInfer and SM100 or newer",
 )
 
 
@@ -1129,10 +1140,23 @@ needs_gpu = pytest.mark.skipif(
         pytest.param(
             NvFp4MoeBackend.FLASHINFER_CUTLASS, [6.0] * 4, [3.0] * 4, marks=needs_gpu
         ),
+        # First in the oracle's priority list: what SM100 selects.
+        pytest.param(
+            NvFp4MoeBackend.FLASHINFER_TRTLLM,
+            [6.0] * 4,
+            [3.0] * 4,
+            marks=requires_flashinfer_sm100,
+        ),
         # The inverse of the shared scale; converts on the CPU.
         (NvFp4MoeBackend.EMULATION, 1 / 6, 1 / 3),
     ],
-    ids=["vllm_cutlass", "b12x", "flashinfer_cutlass", "emulation"],
+    ids=[
+        "vllm_cutlass",
+        "b12x",
+        "flashinfer_cutlass",
+        "flashinfer_trtllm",
+        "emulation",
+    ],
 )
 def test_nvfp4_uncalibrated_expert_gets_largest_activation_scale(
     default_vllm_config, caplog_vllm, backend, expected_a13, expected_a2, uncalibrated
