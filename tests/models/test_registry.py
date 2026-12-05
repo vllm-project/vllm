@@ -382,8 +382,10 @@ def test_fill_model_info_cache(monkeypatch, tmp_path):
     assert registry.models[arch].inspect_model_cls().is_text_generation_model
 
 
-@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
-@pytest.mark.parametrize("model_type", ["deberta", "deberta-v2"])
+@pytest.mark.parametrize(
+    "model_type,model_impl",
+    [("deberta", "auto"), ("deberta-v2", "auto"), ("deberta-v2", "transformers")],
+)
 def test_deberta_selects_packed_encoder(tmp_path, model_type, model_impl):
     from transformers import AutoConfig
 
@@ -396,43 +398,28 @@ def test_deberta_selects_packed_encoder(tmp_path, model_type, model_impl):
     model_cls, arch = ModelRegistry.resolve_model_cls(config.architectures, config)
     assert model_cls is DebertaModel
     assert arch == config.architecture
-    assert config.hf_text_config._attn_implementation == "vllm_deberta"
-    assert config.enforce_eager
 
 
-@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
-def test_deberta_rejects_moe_encoder(tmp_path, model_impl):
+def test_deberta_normalized_task_head_uses_packed_settings(tmp_path):
     from transformers import DebertaV2Config
 
-    from vllm.config import ModelConfig
-
-    DebertaV2Config(num_experts=2).save_pretrained(tmp_path)
-    with pytest.raises(ValueError, match="built-in DebertaV2Model encoder"):
-        ModelConfig(str(tmp_path), model_impl=model_impl)
-
-
-@pytest.mark.parametrize(
-    "model_impl,expected_error",
-    [("auto", "DeBERTa base encoder"), ("transformers", "not compatible with vLLM")],
-)
-def test_deberta_rejects_task_head(tmp_path, model_impl, expected_error):
-    from transformers import DebertaV2Config
-
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import CompilationMode, CUDAGraphMode, ModelConfig, VllmConfig
 
     DebertaV2Config(
         architectures=["DebertaV2ForSequenceClassification"]
     ).save_pretrained(tmp_path)
-    with pytest.raises(ValueError, match=expected_error):
-        VllmConfig(model_config=ModelConfig(str(tmp_path), model_impl=model_impl))
+    config = VllmConfig(model_config=ModelConfig(str(tmp_path)))
+    assert not config.model_config.enforce_eager
+    assert config.compilation_config.mode == CompilationMode.NONE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert not config.cache_config.enable_prefix_caching
+    assert not config.scheduler_config.enable_chunked_prefill
+    with pytest.raises(ValueError, match="not compatible with vLLM"):
+        ModelConfig(str(tmp_path), model_impl="transformers")
 
 
 @pytest.mark.parametrize("model_impl", ["auto", "transformers"])
-def test_compatible_gliner2_backbone_uses_step_without_packed_attention(
-    tmp_path, monkeypatch, model_impl
-):
-    from transformers import DebertaV2Model
-
+def test_gliner2_uses_step_with_packed_attention(tmp_path, model_impl):
     from vllm.config import ModelConfig
     from vllm.model_executor.models.gliner2 import Gliner2ForSchemaExtraction
     from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
@@ -440,28 +427,36 @@ def test_compatible_gliner2_backbone_uses_step_without_packed_attention(
     GLiNER2Config(
         architectures=["Gliner2ForSchemaExtraction"],
         architecture="span",
-        counting_layer="count_lstm",
+        token_pooling="first",
+        encoder_config={
+            "architectures": ["DebertaV2ForMaskedLM"],
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+        },
     ).save_pretrained(tmp_path)
-    monkeypatch.setattr(DebertaV2Model, "is_backend_compatible", lambda: True)
     config = ModelConfig(str(tmp_path), model_impl=model_impl)
     model_cls, _ = ModelRegistry.resolve_model_cls(config.architectures, config)
     assert model_cls is Gliner2ForSchemaExtraction
-    assert config.hf_text_config._attn_implementation == "vllm"
+    assert config.hf_text_config.hidden_size == 128
+    assert config.hf_text_config.num_attention_heads == 4
     assert config.pooler_config is not None
     assert config.pooler_config.tok_pooling_type == "STEP"
 
 
-def test_gliner2_rejects_unsupported_layout(tmp_path):
+@pytest.mark.parametrize(
+    "architecture,pooling,error",
+    [("boundary", "first", "span checkpoint"), ("span", "learned", "subtoken pooling")],
+)
+def test_gliner2_rejects_unsupported_layout(tmp_path, architecture, pooling, error):
     from vllm.config import ModelConfig
     from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
 
     GLiNER2Config(
         architectures=["Gliner2ForSchemaExtraction"],
-        architecture="span",
-        counting_layer="count_lstm",
-        token_pooling="mean",
+        architecture=architecture,
+        token_pooling=pooling,
     ).save_pretrained(tmp_path)
-    with pytest.raises(ValueError, match="first-subtoken pooling"):
+    with pytest.raises(ValueError, match=error):
         ModelConfig(str(tmp_path))
 
 

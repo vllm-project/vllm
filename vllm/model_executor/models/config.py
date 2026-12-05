@@ -1103,81 +1103,38 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
-class DebertaEncoderConfig(VerifyAndUpdateConfig):
+class DebertaModelConfig(VerifyAndUpdateConfig):
     @staticmethod
-    def _is_local_encoder(
-        config: "PreTrainedConfig", cls: type["PreTrainedConfig"]
-    ) -> bool:
-        from vllm.transformers_utils.config import CONFIG_FIELD_ALIASES
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
-        return (
-            type(config) is cls
-            and config.model_type == cls.model_type
-            and not getattr(config, "auto_map", None)
-            and not getattr(config, "is_decoder", False)
-            and not config.is_encoder_decoder
-            and not config.problem_type
-            and not getattr(config, "use_moe", False)
-            and not any(
-                getattr(config, k, None) for k in CONFIG_FIELD_ALIASES["num_experts"]
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Packed DeBERTa encoders require tensor_parallel_size=1 and "
+                "pipeline_parallel_size=1."
             )
-        )
-
-    @classmethod
-    def verify_and_update_model_config(cls, model_config: "ModelConfig") -> None:
-        import transformers
-
-        from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
-
-        config = model_config.hf_config
-        encoder = model_config.hf_text_config
-        archs = config.architectures
-        if archs == ["Gliner2ForSchemaExtraction"]:
-            if (
-                not cls._is_local_encoder(config, GLiNER2Config)
-                or config.encoder_config is not encoder
-            ):
-                raise ValueError("Expected a built-in GLiNER2 Decide encoder config")
-            config.check_decide_layout()
-            backbone_name = "DebertaV2Model"
-        elif config is encoder and archs in (["DebertaModel"], ["DebertaV2Model"]):
-            backbone_name = archs[0]
-        else:
-            raise ValueError("Expected a built-in DeBERTa base encoder architecture")
-
-        backbone = getattr(transformers, backbone_name)
-        if (
-            model_config.trust_remote_code
-            or model_config.is_submodel_config
-            or model_config.is_moe
-            or model_config.architectures != archs
-            or not cls._is_local_encoder(encoder, backbone.config_class)
-            or encoder.get_text_config() is not encoder
-            or (encoder.architectures and encoder.architectures != [backbone_name])
-        ):
-            raise ValueError(f"Expected a built-in {backbone_name} encoder config")
-
-        if backbone.is_backend_compatible() or backbone._can_set_attn_implementation():
-            encoder._attn_implementation = "vllm"
-        else:
-            encoder._attn_implementation = "vllm_deberta"
-            # Execution groups depend on the scheduled prompt lengths.
-            model_config.enforce_eager = True
-
-    @classmethod
-    def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        model_config = vllm_config.model_config
-        # Normalization can select the base wrapper for an unsupported task head
-        # whose architecture did not run the model-config hook.
-        if MODELS_CONFIG_MAP.get(model_config.architecture) is not cls:
-            raise ValueError("Expected a validated DeBERTa base encoder configuration")
-        if model_config.hf_text_config._attn_implementation != "vllm":
-            p = vllm_config.parallel_config
-            if p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1:
-                raise ValueError("Packed encoders require tensor and pipeline size 1")
-            # Every request must contain its complete bidirectional prompt.
+        if not vllm_config.model_config.enforce_eager:
+            # Packed attention groups depend on prompt boundaries, not just token count.
+            logger.info("DeBERTa: disabling model compilation and CUDA graphs.")
+            vllm_config.compilation_config.mode = CompilationMode.NONE
+            vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+        if vllm_config.cache_config.enable_prefix_caching:
+            logger.info("DeBERTa: disabling prefix caching (bidirectional prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
+        if vllm_config.scheduler_config.enable_chunked_prefill:
+            logger.info("DeBERTa: disabling chunked prefill (bidirectional prefill).")
             vllm_config.scheduler_config.enable_chunked_prefill = False
+
+
+class Gliner2DecideConfig(DebertaModelConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        config = model_config.hf_config
+        if config.architecture != "span":
+            raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
+        if config.token_pooling not in ("first", "mean"):
+            raise ValueError("GLiNER2 Decide requires first or mean subtoken pooling")
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2164,8 +2121,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
-    "DebertaModel": DebertaEncoderConfig,
-    "DebertaV2Model": DebertaEncoderConfig,
+    "DebertaModel": DebertaModelConfig,
+    "DebertaV2Model": DebertaModelConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
@@ -2179,7 +2136,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
-    "Gliner2ForSchemaExtraction": DebertaEncoderConfig,
+    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,

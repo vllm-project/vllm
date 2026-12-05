@@ -13,7 +13,7 @@ import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
 from pathlib import Path
@@ -54,7 +54,7 @@ from vllm.multimodal.media import (
     MediaIO,
     VideoMediaIO,
 )
-from vllm.outputs import PoolingRequestOutput, RequestOutput
+from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
@@ -151,15 +151,6 @@ class ReadPromptRequest(OpenAIBaseModel):
             max_output_tokens=1,
             add_special_tokens=False,
         )
-
-
-async def pooling_scores(
-    outputs: AsyncGenerator[PoolingRequestOutput, None],
-) -> torch.Tensor:
-    (result,) = await collect_from_async_generator(outputs)
-    if result.error is not None:
-        raise result.error.to_exception()
-    return result.outputs.data
 
 
 def state_text(state: Any) -> str:
@@ -379,6 +370,9 @@ class NextTokenStrategy(ReadStrategy):
         if self.max_image_pixels is not None:
             images = [cap_pixels(image, self.max_image_pixels) for image in images]
         return [{"type": "image_pil", "image_pil": image} for image in images]
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=len(LABELS))
 
     def _read_request(
         self, chat_template_kwargs: dict[str, Any] | None, cache_salt: str | None = None
@@ -927,6 +921,9 @@ class JointSchemaStrategy(ReadStrategy):
             "JOINT SCHEMA DECISIONS:"
         )
 
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=len(LABELS))
+
     def render_state(self, state: Any) -> str:
         return self._render(state)
 
@@ -1132,7 +1129,8 @@ class JointSchemaStrategy(ReadStrategy):
         else:
             prompt, schema, orders = self.encode(questions, state)
             engine_input = tokens_input(prompt, cache_salt=cache_salt)
-        outputs = self.context.engine_client.encode(
+        result = None
+        async for result in self.context.engine_client.encode(  # noqa: B007
             engine_input,
             PoolingParams(
                 task="token_classify",
@@ -1143,8 +1141,13 @@ class JointSchemaStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
-        )
-        probs = (await pooling_scores(outputs)).tolist()
+        ):
+            pass
+        if result is None:
+            raise ValueError("Failed to score the questions")
+        if result.error is not None:
+            raise ValueError(f"Failed to score the questions: {result.error.message}")
+        probs = result.outputs.data.tolist()
         if len(probs) != sum(schema["option_counts"]):
             raise ValueError(
                 f"Expected {sum(schema['option_counts'])} option scores, "
@@ -1440,15 +1443,23 @@ class D3Strategy(ReadStrategy):
                 )
 
         async def read_one(n: int, engine_input: EngineInput) -> list[float]:
-            outputs = self.context.engine_client.encode(
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
                 engine_input,
                 PoolingParams(task="classify", use_activation=False),
                 f"{request_id}-{n}",
                 lora_request=lora_request,
                 trace_headers=trace_headers,
                 priority=priority,
-            )
-            return (await pooling_scores(outputs)).tolist()
+            ):
+                pass
+            if result is None:
+                raise ValueError("Failed to score the question")
+            if result.error is not None:
+                raise ValueError(
+                    f"Failed to score the question: {result.error.message}"
+                )
+            return result.outputs.data.tolist()
 
         logits = await asyncio.gather(
             *(read_one(n, inputs) for n, inputs in enumerate(engine_inputs))
@@ -2338,7 +2349,10 @@ class GLiNER2DecideStrategy(ReadStrategy):
             trace_headers=trace_headers,
             priority=priority,
         )
-        scores = (await pooling_scores(outputs)).squeeze(-1)
+        (result,) = await collect_from_async_generator(outputs)
+        if result.error is not None:
+            raise result.error.to_exception()
+        scores = result.outputs.data.squeeze(-1)
         if label_rows is not None:
             scores = scores[label_rows]
         groups = scores.split([len(q.options) for q in questions])
