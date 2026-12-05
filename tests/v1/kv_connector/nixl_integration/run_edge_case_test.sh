@@ -21,11 +21,15 @@ done
 
 echo "Running edge case tests with kv_buffer_device=$KV_BUFFER_DEVICE (GPUs: $PREFILL_GPU_ID, $DECODE_GPU_ID)"
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=pd_nodes.sh
+source "${SCRIPT_DIR}/pd_nodes.sh"
+
 # Build the kv-transfer-config once
 if [[ "$KV_BUFFER_DEVICE" == "cuda" ]]; then
-  KV_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+  KV_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_both"'$(nixl_extra_config)'}'
 else
-  KV_CONFIG="{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_both\",\"kv_buffer_device\":\"$KV_BUFFER_DEVICE\"}"
+  KV_CONFIG="{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_both\",\"kv_buffer_device\":\"$KV_BUFFER_DEVICE\"$(nixl_extra_config)}"
 fi
 
 # Models to run
@@ -34,7 +38,6 @@ MODELS=(
 )
 
 # Resolve the repository root from the script location instead of `.git`.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
 # Trap the SIGINT signal (triggered by Ctrl+C)
@@ -43,8 +46,9 @@ trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
 # Waits for vLLM to start.
 wait_for_server() {
   local port=$1
+  local host=${2:-localhost}
   timeout 1200 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
+    until curl -s ${host}:${port}/v1/completions > /dev/null; do
       sleep 1
     done" && return 0 || return 1
 }
@@ -53,6 +57,7 @@ wait_for_server() {
 cleanup_instances() {
   echo "Cleaning up any running vLLM instances..."
   pkill -f "vllm serve" || true
+  pd_stop_remote_servers
   sleep 2
 }
 
@@ -73,9 +78,7 @@ run_tests_for_model() {
   --max-model-len 8192 \
   --kv-transfer-config '$KV_CONFIG'"
 
-  FULL_CMD="$BASE_CMD"
-
-  eval "$FULL_CMD &"
+  pd_start_server prefill "$BASE_CMD"
 
   # Start decode instance
   DECODE_PORT=8002
@@ -88,20 +91,22 @@ run_tests_for_model() {
   --max-model-len 8192 \
   --kv-transfer-config '$KV_CONFIG'"
 
-  FULL_CMD="$BASE_CMD"
-
-  eval "$FULL_CMD &"
+  pd_start_server decode "$BASE_CMD"
 
   # Wait for all instances to start
+  PREFILL_HOST=$(pd_host prefill)
+  DECODE_HOST=$(pd_host decode)
   echo "Waiting for prefill instance on port $PREFILL_PORT to start..."
-  wait_for_server "$PREFILL_PORT"
+  wait_for_server "$PREFILL_PORT" "$PREFILL_HOST"
   echo "Waiting for decode instance on port $DECODE_PORT to start..."
-  wait_for_server "$DECODE_PORT"
+  wait_for_server "$DECODE_PORT" "$DECODE_HOST"
 
   # Build the command for the proxy server with all the hosts and ports
   PROXY_PORT=8192
   PROXY_CMD="python3 ${GIT_ROOT}/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py --port $PROXY_PORT"
+  PROXY_CMD+=" --prefiller-hosts ${PREFILL_HOST}"
   PROXY_CMD+=" --prefiller-ports ${PREFILL_PORT}"
+  PROXY_CMD+=" --decoder-hosts ${DECODE_HOST}"
   PROXY_CMD+=" --decoder-ports ${DECODE_PORT}"
   # Start the proxy server
   echo "Starting proxy server with command: $PROXY_CMD"
@@ -112,7 +117,8 @@ run_tests_for_model() {
 
   # Run lm eval for this model
   echo "Running tests for $model_name"
-  PREFILL_PORT=$PREFILL_PORT DECODE_PORT=$DECODE_PORT PROXY_PORT=$PROXY_PORT python3 -m pytest -s -v "${GIT_ROOT}"/tests/v1/kv_connector/nixl_integration/test_edge_cases.py
+  PREFILL_HOST=$PREFILL_HOST PREFILL_PORT=$PREFILL_PORT \
+  DECODE_HOST=$DECODE_HOST DECODE_PORT=$DECODE_PORT PROXY_PORT=$PROXY_PORT python3 -m pytest -s -v "${GIT_ROOT}"/tests/v1/kv_connector/nixl_integration/test_edge_cases.py
 
   # Clean up before running next model
   cleanup_instances
