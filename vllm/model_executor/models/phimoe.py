@@ -482,7 +482,14 @@ class PhiMoEForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
             ".q_proj": (".qkv_proj", "q"),
             ".k_proj": (".qkv_proj", "k"),
             ".v_proj": (".qkv_proj", "v"),
-        }
+        },
+        # Transformers 5 uses a fused in-memory MoE layout.
+        orig_to_new_substr={
+            ".mlp.router.": ".block_sparse_moe.gate.",
+            ".mlp.": ".block_sparse_moe.",
+            "experts.gate_up_proj": "experts.w13",
+            "experts.down_proj": "experts.w2",
+        },
     )
     packed_modules_mapping = {
         "qkv_proj": [
