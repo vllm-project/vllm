@@ -3,6 +3,7 @@
 import torch
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import (
     VllmConfig,
 )
@@ -24,6 +25,11 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 class GatedDeltaNetAttention(PluggableLayer, MambaBase):
     """Base class for GatedDeltaNet attention layer."""
+
+    # GDNAttentionBackend is shared by every GDN_ATTN implementation (Qwen,
+    # Kimi, OLMo, Bailing), but the batch-invariant per-request dispatch is
+    # only implemented for Qwen. Subclasses opt in by setting this to True.
+    supports_batch_invariant: bool = False
 
     def __init__(
         self,
@@ -49,16 +55,22 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             else 0
         )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if len(spec.shapes) != 2:
-            return spec
-        # The conv state is `Q | K | V`, `dim(Q) == dim(K)`, with `V` as long
-        # as the `[v_heads, v_dim, k_dim]` temporal state's heads.
-        conv, temporal = spec.shapes
-        value = temporal[0] * temporal[1]
-        key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
-        return create_conv_temporal_state_spec(spec, {"q": key, "k": key, "v": value})
+        # Fail at init rather than part-way through model execution.
+        if envs.VLLM_BATCH_INVARIANT:
+            if not self.supports_batch_invariant:
+                raise NotImplementedError(
+                    "VLLM_BATCH_INVARIANT=1 is not supported for "
+                    f"{type(self).__name__}. Batch-invariant GDN_ATTN is "
+                    "currently implemented only for the Qwen GatedDeltaNet "
+                    "layer."
+                )
+            if self.num_spec > 0:
+                raise NotImplementedError(
+                    "VLLM_BATCH_INVARIANT=1 is not supported together with "
+                    "speculative decoding on GDN_ATTN. Disable one of "
+                    "VLLM_BATCH_INVARIANT or "
+                    "speculative_config.num_speculative_tokens."
+                )
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
