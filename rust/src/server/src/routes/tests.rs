@@ -520,6 +520,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -543,6 +544,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -3195,6 +3197,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );

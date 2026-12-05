@@ -31,6 +31,7 @@ use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
+use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_engine_core_client::TransportMode;
@@ -1875,10 +1876,12 @@ impl ServeArgs {
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
         mm_cache: Option<&MmCacheConfig>,
+        registry: &ModelRegistry,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
             &self.runtime.model.id,
+            registry,
         );
         let profiler_config = self.runtime.profiler_config_json();
         let hf_overrides = (!self.runtime.hf_overrides.is_empty()).then(|| {
@@ -1945,8 +1948,12 @@ impl ServeArgs {
     }
 }
 
-fn effective_engine_reasoning_parser(selection: &ParserSelection, model: &str) -> Option<String> {
-    selection.resolve_reasoning_name(model).map(str::to_owned)
+fn effective_engine_reasoning_parser(
+    selection: &ParserSelection,
+    model: &str,
+    registry: &ModelRegistry,
+) -> Option<String> {
+    registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its

@@ -57,6 +57,7 @@ async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
                 ..Default::default()
             },
             Arc::new(fake_chat_tokenizer()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     )

@@ -3,7 +3,7 @@
 
 //! Reasoning parser registration and selection boundary for `vllm-chat`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use vllm_parser::reasoning::ReasoningParserContext;
 pub use vllm_parser::reasoning::{
@@ -16,7 +16,8 @@ pub use vllm_parser::reasoning::{
 };
 use vllm_tokenizer::DynTokenizer;
 
-use crate::parser::ParserFactory;
+use crate::parser::registered;
+use crate::registry::Registry;
 
 /// Canonical public names for registered reasoning parsers.
 pub mod names {
@@ -42,94 +43,82 @@ pub mod names {
     pub const STEP5: &str = "step5";
 }
 
-/// Constructor signature for one registered reasoning parser implementation.
-type ReasoningParserCreator = Arc<
+/// Constructor of one registered reasoning parser implementation, as a registry
+/// stores it.
+pub type ReasoningParserCreator = Arc<
     dyn Fn(ReasoningParserContext) -> vllm_parser::reasoning::Result<Box<dyn ReasoningParser>>
         + Send
         + Sync,
 >;
 
 /// Registry and model matcher for reasoning parsers.
-pub type ReasoningParserFactory = ParserFactory<ReasoningParserCreator>;
+pub type ReasoningParserRegistry = Registry<ReasoningParserCreator>;
 
-impl ReasoningParserFactory {
-    /// Get the global reasoning parser factory with built-in registrations and
-    /// model mappings.
-    pub fn global() -> &'static Self {
-        static INSTANCE: LazyLock<ReasoningParserFactory> =
-            LazyLock::new(ReasoningParserFactory::new);
-        &INSTANCE
-    }
+/// Register the built-in reasoning parsers and their model-ID mappings.
+pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
+    registry
+        .register(names::COHERE_CMD, CohereCmdReasoningParser::create)
+        .register(names::DEEPSEEK_R1, DeepSeekR1ReasoningParser::create)
+        .register(names::DEEPSEEK_V3, DeepSeekV3ReasoningParser::create)
+        .register(names::DEEPSEEK_V4, DeepSeekV4ReasoningParser::create)
+        .register(names::DEEPSEEK_V41, DeepSeekV41ReasoningParser::create)
+        .register(names::GLM45, Glm45ReasoningParser::create)
+        .register(names::GLM47, Glm47ReasoningParser::create)
+        .register(names::KIMI, KimiReasoningParser::create)
+        .register(names::KIMI_K2, KimiK2ReasoningParser::create)
+        .register(names::MIMO, MiMoReasoningParser::create)
+        .register(names::MINIMAX_M2, MiniMaxM2ReasoningParser::create)
+        .register(names::MINIMAX_M3, MiniMaxM3ReasoningParser::create)
+        .register(names::MISTRAL, MistralReasoningParser::create)
+        .register(names::NEMOTRON_V3, NemotronV3ReasoningParser::create)
+        .register(names::QWEN3, Qwen3ReasoningParser::create)
+        .register(names::QWEN4, DeepSeekV3ReasoningParser::create)
+        .register(names::SEED_OSS, SeedOssReasoningParser::create)
+        .register(names::STEP3, Step3ReasoningParser::create)
+        .register(names::STEP3P5, Step3p5ReasoningParser::create)
+        .register(names::STEP5, DeepSeekV3ReasoningParser::create);
 
-    /// Create the default registry with built-in parser names and model
-    /// mappings.
-    pub fn new() -> Self {
-        let mut factory = Self::default();
+    registry
+        .auto_by_model_id("deepseek-r1", names::DEEPSEEK_R1)
+        .auto_by_model_id("deepseek-v4.1", names::DEEPSEEK_V41)
+        .auto_by_model_id("deepseek-v4", names::DEEPSEEK_V4)
+        .auto_by_model_id("deepseek_v4", names::DEEPSEEK_V4)
+        .auto_by_model_id("deepseek-v3", names::DEEPSEEK_V3)
+        .auto_by_model_id("qwq", names::DEEPSEEK_R1)
+        .auto_by_model_id("mimo-v2", names::MIMO)
+        // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
+        .auto_by_model_id("qwen4", names::QWEN4)
+        .auto_by_model_id("qwen3", names::QWEN3)
+        .auto_by_model_id("glm-5", names::GLM47)
+        .auto_by_model_id("glm-4.7", names::GLM47)
+        .auto_by_model_id("glm-4.6", names::GLM45)
+        .auto_by_model_id("glm-4.5", names::GLM45)
+        .auto_by_model_id("kimi-k2", names::KIMI_K2)
+        .auto_by_model_id("kimi", names::KIMI)
+        // step3p5 patterns must precede `step3`: substring matching would
+        // otherwise route step3p5 IDs to step3.
+        .auto_by_model_id("step-3p5", names::STEP3P5)
+        .auto_by_model_id("step3p5", names::STEP3P5)
+        .auto_by_model_id("step-3.5", names::STEP3P5)
+        .auto_by_model_id("step3", names::STEP3)
+        .auto_by_model_id("step-5", names::STEP5)
+        .auto_by_model_id("step5", names::STEP5)
+        .auto_by_model_id("seed-oss", names::SEED_OSS)
+        .auto_by_model_id("seedoss", names::SEED_OSS)
+        .auto_by_model_id("minimax-m3", names::MINIMAX_M3)
+        .auto_by_model_id("mm-m3", names::MINIMAX_M3)
+        .auto_by_model_id("minimax", names::MINIMAX_M2)
+        .auto_by_model_id("mm-m2", names::MINIMAX_M2)
+        .auto_by_model_id("cohere", names::COHERE_CMD)
+        .auto_by_model_id("command", names::COHERE_CMD)
+        .auto_by_model_id("nano", names::NEMOTRON_V3)
+        .auto_by_model_id("nemotron", names::NEMOTRON_V3);
+}
 
-        factory
-            .register_parser(names::COHERE_CMD, CohereCmdReasoningParser::create)
-            .register_parser(names::DEEPSEEK_R1, DeepSeekR1ReasoningParser::create)
-            .register_parser(names::DEEPSEEK_V3, DeepSeekV3ReasoningParser::create)
-            .register_parser(names::DEEPSEEK_V4, DeepSeekV4ReasoningParser::create)
-            .register_parser(names::DEEPSEEK_V41, DeepSeekV41ReasoningParser::create)
-            .register_parser(names::GLM45, Glm45ReasoningParser::create)
-            .register_parser(names::GLM47, Glm47ReasoningParser::create)
-            .register_parser(names::KIMI, KimiReasoningParser::create)
-            .register_parser(names::KIMI_K2, KimiK2ReasoningParser::create)
-            .register_parser(names::MIMO, MiMoReasoningParser::create)
-            .register_parser(names::MINIMAX_M2, MiniMaxM2ReasoningParser::create)
-            .register_parser(names::MINIMAX_M3, MiniMaxM3ReasoningParser::create)
-            .register_parser(names::MISTRAL, MistralReasoningParser::create)
-            .register_parser(names::NEMOTRON_V3, NemotronV3ReasoningParser::create)
-            .register_parser(names::QWEN3, Qwen3ReasoningParser::create)
-            .register_parser(names::QWEN4, DeepSeekV3ReasoningParser::create)
-            .register_parser(names::SEED_OSS, SeedOssReasoningParser::create)
-            .register_parser(names::STEP3, Step3ReasoningParser::create)
-            .register_parser(names::STEP3P5, Step3p5ReasoningParser::create)
-            .register_parser(names::STEP5, DeepSeekV3ReasoningParser::create);
-
-        factory
-            .register_pattern("deepseek-r1", names::DEEPSEEK_R1)
-            .register_pattern("deepseek-v4.1", names::DEEPSEEK_V41)
-            .register_pattern("deepseek-v4", names::DEEPSEEK_V4)
-            .register_pattern("deepseek_v4", names::DEEPSEEK_V4)
-            .register_pattern("deepseek-v3", names::DEEPSEEK_V3)
-            .register_pattern("qwq", names::DEEPSEEK_R1)
-            .register_pattern("mimo-v2", names::MIMO)
-            // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
-            .register_pattern("qwen4", names::QWEN4)
-            .register_pattern("qwen3", names::QWEN3)
-            .register_pattern("glm-5", names::GLM47)
-            .register_pattern("glm-4.7", names::GLM47)
-            .register_pattern("glm-4.6", names::GLM45)
-            .register_pattern("glm-4.5", names::GLM45)
-            .register_pattern("kimi-k2", names::KIMI_K2)
-            .register_pattern("kimi", names::KIMI)
-            // step3p5 patterns must precede `step3`: substring matching would
-            // otherwise route step3p5 IDs to step3.
-            .register_pattern("step-3p5", names::STEP3P5)
-            .register_pattern("step3p5", names::STEP3P5)
-            .register_pattern("step-3.5", names::STEP3P5)
-            .register_pattern("step3", names::STEP3)
-            .register_pattern("step-5", names::STEP5)
-            .register_pattern("step5", names::STEP5)
-            .register_pattern("seed-oss", names::SEED_OSS)
-            .register_pattern("seedoss", names::SEED_OSS)
-            .register_pattern("minimax-m3", names::MINIMAX_M3)
-            .register_pattern("mm-m3", names::MINIMAX_M3)
-            .register_pattern("minimax", names::MINIMAX_M2)
-            .register_pattern("mm-m2", names::MINIMAX_M2)
-            .register_pattern("cohere", names::COHERE_CMD)
-            .register_pattern("command", names::COHERE_CMD)
-            .register_pattern("nano", names::NEMOTRON_V3)
-            .register_pattern("nemotron", names::NEMOTRON_V3);
-
-        factory
-    }
-
-    /// Register a parser under `name`, built by `create`: usually the parser
-    /// type's `create` function.
-    pub fn register_parser(
+impl ReasoningParserRegistry {
+    /// Register `create` under `name`: a parser type's `create` function, or a
+    /// closure for a parser built with captured configuration.
+    pub fn register(
         &mut self,
         name: &str,
         create: impl Fn(
@@ -139,7 +128,7 @@ impl ReasoningParserFactory {
         + Sync
         + 'static,
     ) -> &mut Self {
-        self.register_creator(name, Arc::new(create))
+        self.insert(name, Arc::new(create))
     }
 
     /// Construct a parser from an exact name.
@@ -148,20 +137,23 @@ impl ReasoningParserFactory {
         name: &str,
         tokenizer: DynTokenizer,
     ) -> crate::Result<Box<dyn ReasoningParser>> {
-        let creator = self.creator(name).ok_or_else(|| crate::Error::ParserUnavailableByName {
+        create(name, registered(self, "reasoning", name)?, tokenizer)
+    }
+}
+
+/// Build a reasoning parser with the creator resolved for `name`.
+pub(crate) fn create(
+    name: &str,
+    creator: &ReasoningParserCreator,
+    tokenizer: DynTokenizer,
+) -> crate::Result<Box<dyn ReasoningParser>> {
+    creator.as_ref()(ReasoningParserContext { tokenizer }).map_err(|error| {
+        crate::Error::ParserInitialization {
             kind: "reasoning",
             name: name.to_string(),
-            available_names: self.list(),
-        })?;
-
-        creator.as_ref()(ReasoningParserContext { tokenizer }).map_err(|error| {
-            crate::Error::ParserInitialization {
-                kind: "reasoning",
-                name: name.to_string(),
-                error: error.into(),
-            }
-        })
-    }
+            error: error.into(),
+        }
+    })
 }
 
 #[cfg(test)]

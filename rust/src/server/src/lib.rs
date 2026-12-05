@@ -56,7 +56,7 @@ use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
-use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, ModelRegistry, load_model_backends};
 pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
 };
@@ -119,6 +119,7 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 /// load any static LoRA adapters from `--lora-modules`.
 async fn build_state(
     config: &ServerConfig,
+    registry: &ModelRegistry,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 ) -> Result<Arc<AppState>> {
@@ -154,6 +155,7 @@ async fn build_state(
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
         },
+        registry,
     )
     .await
     .context("failed to create chat/text backends")?;
@@ -327,6 +329,7 @@ pub enum LlmSource {
 pub struct Server {
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
@@ -334,9 +337,12 @@ pub struct Server {
 impl Server {
     /// Serve the `Llm` that `llm` describes, configured by `config`.
     pub fn new(config: ServerConfig, llm: LlmSource) -> Self {
+        let mut registry = ModelRegistry::new();
+        registry.register(vllm_chat::register_builtin_models);
         Self {
             config,
             llm,
+            registry,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
         }
@@ -370,6 +376,7 @@ impl Server {
         serve(
             self.config,
             self.llm,
+            self.registry,
             self.mm_processor_cache,
             shutdown,
             self.extend_router,
@@ -381,11 +388,12 @@ impl Server {
 async fn serve(
     config: ServerConfig,
     llm: LlmSource,
+    registry: ModelRegistry,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
-    config.validate().context("invalid OpenAI frontend configuration")?;
+    config.validate(&registry).context("invalid OpenAI frontend configuration")?;
     if let LlmSource::EngineCore(engine_core) = &llm {
         (engine_core.validate(&config)).context("invalid engine-core configuration")?;
     }
@@ -404,7 +412,7 @@ async fn serve(
     // Also check shutdown during the (potentially long) startup handshake and
     // static LoRA loading.
     let state = tokio::select! {
-        result = build_state(&config, llm, mm_processor_cache) => result?,
+        result = build_state(&config, &registry, llm, mm_processor_cache) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
@@ -666,6 +674,14 @@ where
     drop(listener);
     graceful.shutdown().await;
     Ok(())
+}
+
+/// The registry with the model families built into `vllm-chat`, for tests.
+#[cfg(test)]
+pub(crate) fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
+    registry
 }
 
 #[cfg(test)]

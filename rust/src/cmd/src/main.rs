@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use thiserror_ext::AsReport as _;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+use vllm_chat::ModelRegistry;
 use vllm_managed_engine::ManagedEngineHandle;
 use vllm_mm_cache::MmProcessorShmCache;
 use vllm_remote_llm::GrpcLlm;
@@ -208,11 +209,14 @@ async fn async_main(cli: Cli) -> Result<()> {
                 && topology.frontend_engine_start_index() != 0)
                 .then(frontend_ipc_handshake_address);
             let mm_cache_config = args.runtime.mm_shm_cache_config(&topology);
+            let mut registry = ModelRegistry::new();
+            registry.register(vllm_chat::register_builtin_models);
             let engine_config = args.to_managed_engine_config(
                 handshake_port,
                 &topology,
                 client_handshake_address.clone(),
                 mm_cache_config.as_ref(),
+                &registry,
             );
             // The workers open the segment during startup.
             let mm_cache = mm_cache_config

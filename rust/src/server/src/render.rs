@@ -14,7 +14,7 @@ use tonic_health::server::health_reporter;
 use tracing::info;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_chat::{
-    ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions,
+    ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions, ModelRegistry,
     ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -82,9 +82,9 @@ pub struct RenderConfig {
 
 impl RenderConfig {
     /// Validate configuration before initializing renderer/tokenizer backends
-    /// or binding a listener.
-    pub fn validate(&self) -> Result<()> {
-        vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
+    /// or binding a listener, resolving names against `registry`.
+    pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
+        registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if self.max_logprobs.is_some_and(|value| value < -1) {
             bail!("max_logprobs must be non-negative or -1");
         }
@@ -186,7 +186,7 @@ fn validate_lora_modules(
     Ok(())
 }
 
-async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
+async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<Arc<RenderState>> {
     let loaded = load_model_backends(
         &config.model,
         LoadModelBackendsOptions {
@@ -209,6 +209,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
         },
+        registry,
     )
     .await
     .context("failed to load renderer/tokenizer backends")?;
@@ -254,7 +255,9 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
 /// Run the text-only preprocessing server without starting or connecting
 /// to an inference engine.
 pub async fn serve_render(config: RenderConfig, shutdown: CancellationToken) -> Result<()> {
-    config.validate().context("invalid render server configuration")?;
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
+    config.validate(&registry).context("invalid render server configuration")?;
     let tls_config = config
         .tls
         .as_ref()
@@ -269,7 +272,7 @@ pub async fn serve_render(config: RenderConfig, shutdown: CancellationToken) -> 
         _ => None,
     };
     let state = tokio::select! {
-        result = build_state(&config) => result?,
+        result = build_state(&config, &registry) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let listener_mode = HttpListenerMode::BindTcp {
@@ -482,11 +485,15 @@ mod tests {
         let model = dir.path().to_str().unwrap();
 
         // `auto` builds no parser for this model.
-        build_state(&render_config(model)).await.unwrap();
-        let error = build_state(&RenderConfig {
-            reasoning_parser: ParserSelection::Explicit("qwen3".to_string()),
-            ..render_config(model)
-        })
+        let registry = crate::builtin_registry();
+        build_state(&render_config(model), &registry).await.unwrap();
+        let error = build_state(
+            &RenderConfig {
+                reasoning_parser: ParserSelection::Explicit("qwen3".to_string()),
+                ..render_config(model)
+            },
+            &registry,
+        )
         .await
         .err()
         .unwrap();
