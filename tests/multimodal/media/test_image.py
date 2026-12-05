@@ -420,6 +420,84 @@ def _png_bytes(width: int, height: int) -> bytes:
     return buf.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [((80, 40), (20, 10)), ((40, 80), (10, 20)), ((1, 81), (1, 20))],
+)
+def test_resize_long_edge(size, expected):
+    data = _png_bytes(*size)
+    result = ImageMediaIO(resize_long_edge=20).load_bytes(data)
+    assert result.media.size == expected
+    assert result.original_bytes == data
+    assert result.io_config == {"resize_long_edge": 20}
+
+
+def test_resize_long_edge_cache_keys():
+    data = _png_bytes(32, 16)
+
+    def load(edge):
+        return ImageMediaIO(resize_long_edge=edge).load_bytes(data)
+
+    original = load(None)
+    for edge in (32, 64):
+        small = load(edge)
+        assert small.media.tobytes() == original.media.tobytes()
+        assert small.io_config == original.io_config
+    assert (
+        len(
+            {
+                MultiModalHasher.hash_kwargs("sha256", image=load(edge))
+                for edge in (None, 16, 8)
+            }
+        )
+        == 3
+    )
+
+
+def test_resize_long_edge_after_exif_and_mode_conversion():
+    image = Image.new("RGBA", (40, 20), (255, 0, 0, 0))
+    exif = Image.Exif()
+    exif[274] = 6  # 90 degrees clockwise
+    data = _encode(image, "PNG", exif=exif)
+    result = ImageMediaIO(resize_long_edge=10).load_bytes(data)
+    assert result.media.size == (5, 10)
+    assert result.media.getpixel((0, 0)) == (255, 255, 255)
+    assert result.io_config["image_mode"] == "RGB"
+    assert result.io_config["resize_long_edge"] == 10
+
+
+def test_resize_long_edge_only_applies_to_image_inputs():
+    data = _encode(Image.new("RGB", (40, 20)), "JPEG")
+    payload = base64.b64encode(data).decode()
+    connector = MediaConnector(media_io_kwargs={"image": {"resize_long_edge": 10}})
+    assert connector.fetch_image(f"data:image/jpeg;base64,{payload}").media.size == (
+        10,
+        5,
+    )
+    frames, _ = connector.fetch_video(f"data:video/jpeg;base64,{payload}").media
+    assert frames.shape == (1, 20, 40, 3)
+
+
+@pytest.mark.parametrize("edge", [0, -1, True, 1.5, "20"])
+def test_resize_long_edge_validation(edge):
+    with pytest.raises(ValueError, match="resize_long_edge"):
+        ImageMediaIO(resize_long_edge=edge)
+
+
+def test_resize_long_edge_checks_source_limits(monkeypatch):
+    import vllm.envs as envs
+
+    data = _png_bytes(10, 10)
+    loader = ImageMediaIO(resize_long_edge=2, decoded_budget=MediaDecodedBudget())
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99)
+    with pytest.raises(ValueError, match="maximum of 99 pixels"):
+        loader.load_bytes(data)
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 100)
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 399)
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
+        loader.load_bytes(data)
+
+
 def test_request_decoded_budget_rejects_aggregate(monkeypatch):
     import vllm.envs as envs
 

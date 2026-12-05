@@ -301,11 +301,13 @@ class MediaConnector:
                     media_cache,
                 )
 
-    def _image_io(self, image_mode: str | None = "RGB") -> ImageMediaIO:
-        return ImageMediaIO(
-            **({"image_mode": image_mode} | self.media_io_kwargs.get("image", {})),
-            decoded_budget=self.decoded_budget,
-        )
+    def _image_io(
+        self, image_mode: str | None = "RGB", *, video_frames: bool = False
+    ) -> ImageMediaIO:
+        options = {"image_mode": image_mode} | self.media_io_kwargs.get("image", {})
+        if video_frames:
+            options.pop("resize_long_edge", None)
+        return ImageMediaIO(decoded_budget=self.decoded_budget, **options)
 
     def _get_cached_bytes(self, url: str) -> bytes | None:
         """Return cached bytes for a URL, or None if not cached/expired."""
@@ -654,7 +656,7 @@ class MediaConnector:
         video_io_defaults: dict[str, Any] | None = None,
     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
         """Load video from an HTTP or base64 data URL."""
-        image_io = self._image_io(image_mode)
+        image_io = self._image_io(image_mode, video_frames=True)
         video_io_kwargs = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
@@ -685,7 +687,7 @@ class MediaConnector:
         `media_io_kwargs={"image": {"image_mode": None}}` to keep the
         original image mode (e.g. preserving the alpha channel).
         """
-        image_io = self._image_io(image_mode)
+        image_io = self._image_io(image_mode, video_frames=True)
         video_io_kwargs = {
             **(video_io_defaults or {}),
             **self.media_io_kwargs.get("video", {}),
