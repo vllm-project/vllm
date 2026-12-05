@@ -85,6 +85,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk) -> ()");
   rocm_ops.impl("moe_gptq_gemm_rdna3", torch::kCUDA, &moe_gptq_gemm_rdna3);
+
+  // Decode tail of a softmax top-k MoE block with a gated shared expert.
+  rocm_ops.def(
+      "moe_decode_tail_rdna3(Tensor logits, Tensor gate_up, Tensor x, "
+      "Tensor w_gate, Tensor w_down, Tensor! out, Tensor! topk_w, "
+      "Tensor! topk_ids, Tensor! zero_buf, bool renormalize) -> ()");
+  rocm_ops.impl("moe_decode_tail_rdna3", torch::kCUDA, &moe_decode_tail_rdna3);
 #endif
 
 #ifdef VLLM_ROCM_GFX11
