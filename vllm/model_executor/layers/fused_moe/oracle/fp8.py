@@ -29,6 +29,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     create_fp8_quant_key,
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
+    kFp8StaticTensorSym,
+    kMxfp8Static,
 )
 from vllm.model_executor.utils import (
     refill_derived,
@@ -607,12 +610,28 @@ def make_fp8_moe_quant_config(
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             a1_scale=a1_scale,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
             block_shape=block_shape,
         )
 
     # MARLIN and CPU (W8A16) are mixed precision W8A16 configs.
     if fp8_backend == Fp8MoeBackend.MARLIN or fp8_backend == Fp8MoeBackend.CPU:
+        weight_key = None
+        if fp8_backend == Fp8MoeBackend.MARLIN:
+            # Marlin casts and expands scales for its kernel layout.
+            if block_shape == [1, 32]:
+                weight_key = kMxfp8Static
+            elif block_shape is not None:
+                weight_key = create_fp8_quant_key(
+                    static=True, group_shape=GroupShape(*block_shape)
+                )
+            else:
+                weight_key = (
+                    kFp8StaticChannelSym if per_out_ch_quant else kFp8StaticTensorSym
+                )
         return fp8_w8a16_moe_quant_config(
+            weight_key=weight_key,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_bias=w1_bias,
@@ -697,6 +716,12 @@ def make_fp8_moe_quant_config(
         block_shape=block_shape,
         per_act_token_quant=per_act_token_quant,
         per_out_ch_quant=per_out_ch_quant,
+        # DeepGEMM may pack the FP32 scales into int32 for execution.
+        weight_key=(
+            kFp8Static128BlockSym
+            if fp8_backend in (Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM)
+            else None
+        ),
         # TRTLLM fp8-block consumes activation scales as [K/128, M]; emit them
         # transposed from the quant kernel instead of copying afterwards.
         is_scale_transposed=(

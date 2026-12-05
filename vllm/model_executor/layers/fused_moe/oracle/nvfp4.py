@@ -536,6 +536,8 @@ def make_nvfp4_moe_quant_config(
     swiglu_beta: float | None = None,
     layer: torch.nn.Module | None = None,
     use_a16: bool = False,
+    *,
+    activation_key: QuantKey | None = None,
 ) -> FusedMoEQuantConfig:
     use_a16 = _use_a16(backend, use_a16)
     if backend == NvFp4MoeBackend.HUMMING:
@@ -565,6 +567,7 @@ def make_nvfp4_moe_quant_config(
         )
     elif backend == NvFp4MoeBackend.EMULATION:
         return nvfp4_moe_quant_config(
+            activation_key=activation_key,
             g1_alphas=w13_scale_2,
             g2_alphas=w2_scale_2,
             a1_gscale=a13_scale,
@@ -591,6 +594,7 @@ def make_nvfp4_moe_quant_config(
     # scales in-place. Since the quant config references the same tensor
     # as the registered parameter, EPLB rearrangement stays in sync.
     return nvfp4_moe_quant_config(
+        activation_key=activation_key,
         g1_alphas=w13_scale_2,
         g2_alphas=w2_scale_2,
         a1_gscale=a1_gscale,

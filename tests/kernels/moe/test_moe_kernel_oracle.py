@@ -10,6 +10,7 @@ No MoE kernel is launched and nothing is platform specific: kernel probing and
 prepare/finalize construction are stubbed out.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -22,6 +23,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -102,6 +104,7 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     map_w4a8_int8_backend,
     select_w4a8_int8_moe_backend,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
@@ -593,6 +596,64 @@ def test_fp8_oot_backend_converts_weights(oot_backends):
     assert new_w2.shape == (2, 8, 4)
     assert new_w13_scale is scale
     torch.testing.assert_close(new_w2_scale, scale * 2, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Triton FP8 MoE requires CUDA or ROCm"
+)
+@pytest.mark.usefixtures("dist_init")
+def test_fp8_moe_quant_config_records_bias(default_vllm_config):
+    default_vllm_config.kernel_config.moe_backend = "triton"
+    experts = FusedMoEFactory(
+        num_experts=1,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        params_dtype=torch.bfloat16,
+        quant_config=Fp8Config(),
+        has_bias=True,
+    ).routed_experts
+
+    quant_config = experts.quant_method.get_fused_moe_quant_config(experts)
+
+    assert quant_config is not None
+    assert quant_config.w1_bias is experts.w13_bias
+    assert quant_config.w2_bias is experts.w2_bias
+    assert quant_config.quant_schema.w1.has_bias
+    assert quant_config.quant_schema.w2.has_bias
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Triton WNA16 requires CUDA or ROCm"
+)
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize("has_zp", [False, True])
+def test_wna16_schema_preserves_checkpoint_key_with_smaller_runtime_groups(has_zp):
+    from vllm.model_executor.layers.quantization.moe_wna16 import (
+        MoeWNA16Config,
+        MoeWNA16Method,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt4StaticAsym,
+    )
+
+    moe = replace(
+        make_dummy_moe_config(hidden_dim=128, intermediate_size=96),
+        moe_backend="triton",
+    )
+    method = MoeWNA16Method(
+        MoeWNA16Config("gptq", 4, 128, has_zp, False, None, {}), moe
+    )
+    layer = torch.nn.Module()
+    method.create_weights(layer, 1, 128, 96, torch.bfloat16, weight_loader=lambda: None)
+    config = method.get_fused_moe_quant_config(layer)
+
+    assert config is not None
+    assert config.block_shape == [0, 32]
+    assert config.quant_schema.weight_key == (
+        kInt4StaticAsym if has_zp else kInt4Static
+    )
+    assert config.quant_schema.w1.has_zero_point == has_zp
 
 
 @pytest.mark.usefixtures("default_vllm_config", "dist_init")

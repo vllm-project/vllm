@@ -86,11 +86,11 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             scale_dtype = torch.bfloat16
 
         weight_scale_desc = ScaleDesc(scale_dtype, static=True, group_shape=group_shape)
-        weight_key = QuantKey(torch.int8, weight_scale_desc, symmetric=True)
+        self.weight_quant_key = QuantKey(torch.int8, weight_scale_desc, symmetric=True)
 
         self.backend, self.experts_cls = select_w4a8_int8_moe_backend(
             moe,
-            weight_key,
+            self.weight_quant_key,
             activation_key=None,  # unquantized inputs
         )
 
@@ -230,12 +230,10 @@ class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
-        # Determine block shape from group_size
-        # group_size=-1 means channel-wise: (-1, 1)
-        # group_size=N means group-wise: (1, N)
-        block_shape = (-1, 1) if self.group_size == -1 else (1, self.group_size)
-
-        return make_w4a8_int8_moe_quant_config(block_shape=block_shape)
+        return make_w4a8_int8_moe_quant_config(
+            block_shape=self.weight_quant_key.scale.group_shape,
+            weight_key=self.weight_quant_key,
+        )
 
     def apply_monolithic(
         self,

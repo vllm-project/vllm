@@ -111,7 +111,8 @@ def test_block_fp8_activation_quant_config_is_block_quantized():
     assert qc.quant_dtype == current_platform.fp8_dtype()
 
 
-def test_default_activation_quant_config_defers_to_humming():
+@pytest.mark.parametrize("opaque_dtype", [False, True], ids=["native", "opaque"])
+def test_default_activation_quant_config_defers_to_humming(opaque_dtype):
     """Without a block activation shape the config stays per-token (the deferred
     path): Humming quantizes internally, preserving pre-existing behavior for
     every non-block-FP8 scheme."""
@@ -121,12 +122,54 @@ def test_default_activation_quant_config_defers_to_humming():
     from vllm.platforms import current_platform
 
     qc = make_humming_moe_quant_config(
-        quant_dtype=current_platform.fp8_dtype(),
+        quant_dtype="float8e4m3" if opaque_dtype else current_platform.fp8_dtype(),
         weight_dtype="float4e2m1",
         humming_configs=_PLACEHOLDER_HUMMING_CONFIGS,
     )
     assert not qc.is_block_quantized
     assert qc.per_act_token_quant
+    assert qc.is_quantized
+    assert qc.scale_shape(32, 128) == (32, 1)
+    assert qc.batched_scale_shape(8, 32, 128) == (8, 32, 1)
+
+
+@pytest.mark.skipif(not has_humming(), reason="humming is not installed")
+def test_humming_moe_config_records_logical_keys_for_each_projection():
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        get_humming_moe_quant_config,
+    )
+    from vllm.utils.humming import HummingInputSchema, LayerConfig, Mxfp4WeightSchema
+
+    layer = torch.nn.Module()
+    layer.params_dtype = torch.bfloat16
+    weight_schema = Mxfp4WeightSchema().to_humming_schema(layer.params_dtype)
+    layer.weight_schemas = {"w13": weight_schema, "w2": weight_schema}
+    layer.input_schemas = {
+        "w13": HummingInputSchema(a_dtype="float8e4m3"),
+        "w2": HummingInputSchema(a_dtype="float8e4m3", input_scale_group_size=128),
+    }
+    layer.humming_configs = {
+        name: LayerConfig(
+            sm_version=90,
+            shape_n=128,
+            shape_k=128,
+            a_dtype=input_schema.a_dtype,
+            b_dtype=weight_schema.b_dtype,
+            c_dtype="bfloat16",
+            bs_dtype=weight_schema.bs_dtype,
+            input_scale_group_size=input_schema.input_scale_group_size,
+            weight_scale_group_size=weight_schema.weight_scale_group_size,
+        )
+        for name, input_schema in layer.input_schemas.items()
+    }
+
+    config = get_humming_moe_quant_config(layer)
+    assert config.quant_schema.a1_key == kFp8DynamicTokenSym
+    assert config.quant_schema.a2_key == kFp8Dynamic128Sym
+    assert config.quant_schema.weight_key == kMxfp4Static
+    assert config.quant_dtype == "float8e4m3"
+    assert config.weight_quant_dtype == "float4e2m1"
+    assert config.quant_schema.is_quantized and config.per_act_token_quant
 
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")

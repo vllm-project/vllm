@@ -20,8 +20,6 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
 )
 from vllm.model_executor.layers.fused_moe.config import (
-    FusedMoEQuantConfig,
-    FusedMoEQuantDesc,
     fp8_w8a8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
@@ -35,6 +33,10 @@ from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
     TritonOrDeepGemmExperts,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    make_mxfp4_moe_quant_config,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
@@ -541,19 +543,10 @@ def run_single_fp4_case(m, n, k, topk, num_experts):
     topk_weights, topk_ids = torch.topk(router_logits, k=topk, dim=-1)
     topk_weights = torch.nn.functional.softmax(topk_weights, dim=-1)
 
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        GroupShape,
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4, w1_s, w2_s
     )
-    from vllm.platforms import current_platform
-
-    _fp8_dtype = current_platform.fp8_dtype()
-    _block_shape = GroupShape(128, 128)
-    quant_config = FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-        _a2=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_s, None, None, None),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_s, None, None, None),
-    )
+    assert quant_config is not None
     moe_config = make_dummy_moe_config()
 
     from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
@@ -661,7 +654,6 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
         DeepGemmFP4Experts,
     )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-        Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
     )
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -798,8 +790,6 @@ def _build_fp4_kernel(m, n, k, topk, num_experts):
     from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
         DeepGemmFP4Experts,
     )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
-    from vllm.platforms import current_platform
 
     tokens_bf16 = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * (k**-0.5)
     w1, w2, w1_s, w2_s, w1_bf16, w2_bf16 = make_mxfp4_weights(num_experts, n, k)
@@ -808,14 +798,10 @@ def _build_fp4_kernel(m, n, k, topk, num_experts):
     topk_weights, topk_ids = torch.topk(router_logits, k=topk, dim=-1)
     topk_weights = torch.nn.functional.softmax(topk_weights, dim=-1)
 
-    _fp8_dtype = current_platform.fp8_dtype()
-    _block_shape = GroupShape(128, 128)
-    quant_config = FusedMoEQuantConfig(
-        _a1=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-        _a2=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-        _w1=FusedMoEQuantDesc("mxfp4", None, w1_s, None, None, None),
-        _w2=FusedMoEQuantDesc("mxfp4", None, w2_s, None, None, None),
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.DEEPGEMM_MXFP4, w1_s, w2_s
     )
+    assert quant_config is not None
     moe_config = make_dummy_moe_config()
     kernel = mk.FusedMoEKernel(
         prepare_finalize=maybe_make_prepare_finalize(

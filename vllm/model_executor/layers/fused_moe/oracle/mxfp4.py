@@ -22,7 +22,6 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
-    FusedMoEQuantDesc,
     RoutingMethodType,
     mxfp4_mxfp8_moe_quant_config,
     mxfp4_w4a8_moe_quant_config,
@@ -2290,19 +2289,15 @@ def make_mxfp4_moe_quant_config(
             gemm1_clamp_limit=swiglu_limit,
         )
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
-        from vllm.model_executor.layers.quantization.utils.quant_utils import (
-            GroupShape,
-        )
-
         # DeepGEMM FP4 uses FP8 per-token-group activation quantization
         # with block 128, matching the FP8 DeepGEMM path.
-        _fp8_dtype = current_platform.fp8_dtype()
-        _block_shape = GroupShape(128, 128)
-        return FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-            _a2=FusedMoEQuantDesc(_fp8_dtype, _block_shape, None, None, None, None),
-            _w1=FusedMoEQuantDesc("mxfp4", None, w1_scale, None, None, w1_bias),
-            _w2=FusedMoEQuantDesc("mxfp4", None, w2_scale, None, None, w2_bias),
+        return mxfp4_w4a8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
+            activation_dtype=current_platform.fp8_dtype(),
+            block_shape=[128, 128],
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
@@ -2372,7 +2367,16 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
         Mxfp4MoeBackend.CPU,
     ):
-        quant_config = mxfp4_w4a16_moe_quant_config(
+        deferred_activation_key = None
+        if mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and moe_config is not None:
+            # Weight post-processing and lazy init may run without a current
+            # vLLM config, so there is no user override to apply.
+            if get_current_vllm_config_or_none() is not None:
+                activation_key = _resolve_activation_key(activation_key)
+            deferred_activation_key = _aiter_deferred_activation_key(
+                moe_config, activation_key
+            )
+        return mxfp4_w4a16_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
             w1_scale=w1_scale,
@@ -2380,16 +2384,8 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
+            deferred_activation_key=deferred_activation_key,
         )
-        if mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and moe_config is not None:
-            # Weight post-processing and lazy init may run without a current
-            # vLLM config, so there is no user override to apply.
-            if get_current_vllm_config_or_none() is not None:
-                activation_key = _resolve_activation_key(activation_key)
-            quant_config.deferred_activation_key = _aiter_deferred_activation_key(
-                moe_config, activation_key
-            )
-        return quant_config
     elif mxfp4_backend == Mxfp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.quantization.utils.humming import (
             get_humming_moe_quant_config,

@@ -698,7 +698,9 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
         # The kernel clamps gate/up at 7.0 when no limit is set; MuseSpark1x
         # experts are unclamped SiLU, and a limit <= 0 disables the clamp.
         if quant_config.gemm1_clamp_limit is None:
-            quant_config = replace(quant_config, gemm1_clamp_limit=0.0)
+            quant_config = quant_config.with_schema(
+                replace(quant_config.quant_schema, gemm1_clamp_limit=0.0)
+            )
         self._kernel_quant_config = quant_config
         # Set by process_weights_after_loading once the weights are shuffled.
         self.preshuffle_weights = False

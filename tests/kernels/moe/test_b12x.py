@@ -1371,14 +1371,7 @@ def test_b12x_block_quant_relu2_moe_graph(codec, tokens, workspace_init):
         w2 = raw2.view(e, h, *raw2.shape[1:]).cuda()
         x = torch.randn(tokens, h, device="cuda", dtype=torch.bfloat16) * 0.125
         scores = torch.randn(tokens, e, device="cuda", dtype=torch.bfloat16)
-        from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantDesc
-
-        quant = FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(),
-            _a2=FusedMoEQuantDesc(),
-            _w1=FusedMoEQuantDesc(dtype=codec),
-            _w2=FusedMoEQuantDesc(dtype=codec),
-        )
+        quant = FusedMoEQuantConfig.make(weight_dtype=codec)
         activation = MoEActivation.RELU2_NO_MUL
         kernel = _make_b12x_moe_kernel(x, w1, w2, topk, activation, quant)
         weights, ids, _ = fused_topk(x, scores, topk, renormalize=False)
