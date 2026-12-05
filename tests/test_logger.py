@@ -565,3 +565,26 @@ def test_set_logger_level_rejects_unknown_value():
 
     with pytest.raises(ValueError, match="invalid log level"):
         set_logger_level("nope")
+
+
+def test_log_level_broadcast_roundtrip(monkeypatch):
+    monkeypatch.setenv("VLLM_LOGGING_COLOR", "0")
+    configure_logging(LoggingConfig(log_level="INFO"))
+    from vllm.v1.engine.core_client import (
+        apply_log_level_broadcast,
+        encode_log_level_broadcast,
+    )
+
+    payload = encode_log_level_broadcast("DEBUG", None)
+    assert json.loads(payload) == {"level": "DEBUG", "logger": None}
+
+    applied = apply_log_level_broadcast(payload)
+    assert applied == {"level": "DEBUG", "logger": "vllm"}
+    assert logging.getLogger("vllm").level == logging.DEBUG
+
+    module_name = f"vllm.test_broadcast.{uuid4()}"
+    applied = apply_log_level_broadcast(
+        encode_log_level_broadcast("debug", module_name)
+    )
+    assert applied == {"level": "DEBUG", "logger": module_name}
+    assert logging.getLogger(module_name).level == logging.DEBUG
