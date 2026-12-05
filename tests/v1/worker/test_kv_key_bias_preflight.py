@@ -149,6 +149,28 @@ def test_no_warning_below_the_threshold(caplog):
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
+@pytest.mark.parametrize(
+    "value, warns",
+    [
+        (91.5, True),  # Qwen2.5-3B base model: collapses under the quantized cache
+        (36.0, True),  # StableLM-2-1.6B: kept 40 of 263 answers
+        (27.375, False),  # PowerLM-3b: the largest of the four that held
+    ],
+    ids=["qwen2.5-3b", "stablelm-2-1.6b", "largest_held"],
+)
+def test_threshold_against_the_measured_checkpoints(caplog, value, warns):
+    model = _Model(_FusedAttention(_bias_with(value)))
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        stat = check_key_bias_under_quantized_kv(model, "int4_per_token_head")
+    assert stat == value
+    warned = any(
+        r.levelname == "WARNING" and r.name == "vllm.v1.worker.kv_key_bias_preflight"
+        for r in caplog.records
+    )
+    assert warned is warns
+
+
 def test_skipped_when_the_cache_is_not_quantized_or_layer_zero_is_skipped():
     model = _Model(_FusedAttention(_bias_with(250.0)))
     assert check_key_bias_under_quantized_kv(model, "auto") is None

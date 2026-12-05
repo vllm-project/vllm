@@ -12,21 +12,25 @@ Why: the bias adds the same offset to every cached key of that layer. The
 quantizer sets its per-token range from that offset instead of from the
 signal, so the signal rounds away. The rotated query then reads noise.
 Leaving the first layer unquantized (`--kv-cache-dtype-skip-layers 0`)
-restores the model and costs a few percent of the quantized option's
-throughput.
+recovers most or, with `nvfp4`, part of the accuracy and costs a few percent of
+the quantized option's throughput. With an FP8 cache on FlashAttention 3
+that setting currently crashes for some models (#65821).
 
 What this check reads: the largest absolute key-bias entry on the slowest
 rotating eighth of the rotary pairs of the first attention layer. Those dims
 rotate least with position, so they carry the bias into every key almost
-unchanged. On every checkpoint where this statistic was read next to a
-collapse count, the models that collapsed read 116 to 456 and the models that
-held read 12 to 73. A 49-checkpoint survey on the coarser all-dims maximum
-also puts every non-Qwen model at or below 73. The threshold of 100 sits in
-that gap.
+unchanged. Thirteen checkpoints have this statistic next to a retrieval count
+under `int4_per_token_head`. Six collapsed (91.5 to 354), four held (7.75 to
+27.4). StableLM-2-1.6B (36) answered 40 against 263 unquantized; its zephyr
+fine-tune (36) held, 191 against 242. A Qwen2-7B fine-tune (46.25) kept 91 of
+213. No surveyed checkpoint reads between 27.4 and 34.5; the threshold is 30.
+The check also warns on held models: the zephyr tune and four Qwen2.5-3B tunes (91.5).
+A warning costs a verification run; a missed collapse, wrong answers.
 
 The check only warns. It changes no behaviour. It is skipped when the cache
 is not quantized, when layer 0 is already in the skip list, or when the first
-attention layer has no key bias.
+attention layer has no key bias. It is also skipped when that layer's
+attention op resolved an unquantized cache, as a skipped layer type does.
 """
 
 from __future__ import annotations
@@ -39,11 +43,11 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-KEY_BIAS_WARN_THRESHOLD: float = 100.0
+KEY_BIAS_WARN_THRESHOLD: float = 30.0
 """The warning fires above this slowest-band |key bias|.
 
-Measured: collapsed models read 116 to 456, intact ones at most 73 (module
-docstring). A constant, not a config option, because the check only warns.
+Measured: collapsed 91.5 to 354, the four below 30 held, StableLM-2-1.6B
+lost most at 36 (module docstring). A constant, as the check only warns.
 """
 
 
@@ -295,17 +299,19 @@ def check_key_bias_under_quantized_kv(
         logger.warning_once(
             "The first attention layer has a key bias of %.1f on its slowest "
             "rotary band (threshold %.0f). Models with such a bias (the Qwen2 "
-            "and Qwen2.5 families and their derivatives) are known to answer "
+            "and Qwen2.5 families, their derivatives, StableLM-2) can answer "
             "at chance or worse under kv_cache_dtype=%s: the bias dominates "
-            "the per-token quantization range of every cached key in that "
-            "layer. Keeping layer 0 unquantized restores the model at a few "
-            "percent of throughput: pass --kv-cache-dtype-skip-layers 0. "
-            "Otherwise verify your workload against the unquantized cache "
-            "before serving.",
+            "the quantization of every cached key in that layer. Keeping layer 0 "
+            "unquantized recovers most or, with nvfp4, part of the accuracy (it "
+            "cost two Qwen2.5 models 2 to 3 percent of throughput with "
+            "int4_per_token_head): pass --kv-cache-dtype-skip-layers 0 (with an "
+            "FP8 cache on FlashAttention 3 this currently crashes for some "
+            "models, see vllm-project/vllm#65821). Otherwise verify your "
+            "workload against the unquantized cache before serving.",
             stat,
             threshold,
             kv_cache_dtype,
-            scope="global",
+            scope="global",  # tensor parallel: rank 0's own K heads only
         )
     else:
         logger.debug(

@@ -44,8 +44,6 @@ You can configure how the quantization scales are computed in vLLM using three d
 
 Some attention layer types (e.g. sliding-window) are more sensitive to KV-cache quantization. The `--kv-cache-dtype-skip-layers` flag leaves the specified layers at the model's native dtype while keeping the rest of the layers under the chosen quantized dtype. The flag accepts either layer indices or layer-type names:
 
-Some models carry a large bias on the key projection of their first attention layer (Qwen2, Qwen2.5 and their fine-tuned and distilled derivatives). Under a per-token or per-head quantized KV cache these models can answer at chance while the engine reports success. vLLM logs a warning at startup when it detects such a bias under a quantized cache. The remedy is to keep layer 0 at the model's native dtype with `--kv-cache-dtype-skip-layers 0`, which costs a few percent of throughput. With an FP8 cache on the FlashAttention 3 backend, skipping layers currently crashes for some models; see [#65821](https://github.com/vllm-project/vllm/issues/65821).
-
 ```bash
 # Skip every sliding-window attention layer.
 vllm serve <model> \
@@ -57,6 +55,8 @@ vllm serve <model> \
   --kv-cache-dtype fp8 \
   --kv-cache-dtype-skip-layers 0 1 23
 ```
+
+Some models carry a large bias on the key projection of their first attention layer (Qwen2, Qwen2.5 and their fine-tuned and distilled derivatives; StableLM-2-1.6B carries a smaller one and also loses most of its answers). Under a quantized KV cache, whether scaled per token and head (`int4_per_token_head`) or per block of 16 values (`nvfp4`), these models can answer at chance while the engine reports success. vLLM logs a warning at startup when it detects such a bias under a quantized cache (under tensor parallelism, in rank 0's key heads); it may also warn on some models that are less affected, such as some Qwen2.5-3B and StableLM-2 fine-tunes. The remedy is to keep layer 0 at the model's native dtype with `--kv-cache-dtype-skip-layers 0`, which recovers most or, with `nvfp4`, part of the accuracy and costs a few percent of throughput (2.1 to 2.6 percent with `int4_per_token_head`, measured on an RTX 5090). With an FP8 cache on the FlashAttention 3 backend, skipping layers currently crashes for some models; see [#65821](https://github.com/vllm-project/vllm/issues/65821).
 
 When skipped layers create a mixed-precision KV cache, vLLM automatically clears newly allocated attention blocks before use. With pipeline parallelism, this behavior is coordinated across all stages, including stages whose local KV cache uses only one precision.
 
