@@ -11,7 +11,6 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
@@ -93,7 +92,6 @@ from .hyperconnection import (
     GatedSharedMoEOutput,
     HyperConnectionConfig,
 )
-from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
@@ -324,15 +322,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
-        self.mlp: Qwen4ExpSparseMoeBlock | Qwen4ExpMegaMoeBlock
-        if vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS:
-            self.mlp = Qwen4ExpMegaMoeBlock(vllm_config, prefix=f"{prefix}.mlp")
-        else:
-            self.mlp = Qwen4ExpSparseMoeBlock(
-                vllm_config=vllm_config,
-                prefix=f"{prefix}.mlp",
-                reduce_results=not self.use_hc_sequence_parallel,
-            )
+        self.mlp = Qwen4ExpSparseMoeBlock(
+            vllm_config=vllm_config,
+            prefix=f"{prefix}.mlp",
+            reduce_results=not self.use_hc_sequence_parallel,
+        )
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -436,7 +430,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         example_moe = None
         for layer in layers:
             if isinstance(layer, Qwen4ExpDecoderLayer) and isinstance(
-                layer.mlp, (Qwen4ExpSparseMoeBlock, Qwen4ExpMegaMoeBlock)
+                layer.mlp, Qwen4ExpSparseMoeBlock
             ):
                 example_moe = layer.mlp
                 self.moe_mlp_layers.append(layer.mlp)

@@ -12,7 +12,6 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-from . import qsa_fp8
 from .qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -633,7 +632,6 @@ def _select_sm100_config(
 ) -> tuple[int, int, int]:
     """(block_n, target_splits, num_warps) for sm_100 (B200/GB200). Tuned on B200
     up to 64 programs; above that the entries are the GB300 table's values.
-    Logical-index fp8 batches take the qsa_fp8 kernel.
     """
     if base_programs > 2048:
         return (32, 1, 1) if use_prefill_config else (64, 1, 2)
@@ -741,8 +739,7 @@ def qsa_sparse_paged_attention(
     compressed block IDs (-1 padded, valid entries first) and `positions`
     holds each row's query position; the kernels attend those blocks' tokens
     plus the open group's causal tail (see qsa_indexer.qsa_selected_tokens).
-    Blackwell FP8 logical-index batches use the kernel in qsa_fp8. With
-    `valid_counts` (e.g. HiSparse), `indices` instead holds
+    With `valid_counts`, `indices` instead holds
     `[rows, selection_width]` resolved physical rows of the supplied cache
     view, which split-K reads without the block table.
     """
@@ -815,24 +812,6 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
-        q.shape[0] * k_cache.shape[2], k_cache.dtype
-    ):
-        assert positions is not None
-        return qsa_fp8.qsa_sparse_paged_decode(
-            q,
-            k_cache,
-            v_cache,
-            indices,
-            positions,
-            block_table,
-            token_to_req,
-            out,
-            output_gate_view,
-            softmax_scale,
-            output_scale,
-            compress_ratio,
-        )
     return _qsa_sparse_paged_splitk(
         q,
         k_cache,
@@ -989,7 +968,7 @@ def warmup_qsa_sparse_paged_attention(
     compress_ratio: int,
     physical_indices: bool = False,
 ) -> tuple[tuple[int | str, ...], ...]:
-    """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
+    """Warm the sparse attention split-K and merge kernels."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
@@ -1002,15 +981,6 @@ def warmup_qsa_sparse_paged_attention(
         else torch.uint8
     )
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
-    # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
-    if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
-        return qsa_fp8.warmup_qsa_fp8_decode(
-            kv_cache,
-            block_table,
-            num_query_heads=num_query_heads,
-            block_topk=block_topk,
-            compress_ratio=compress_ratio,
-        )
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
