@@ -22,6 +22,7 @@ from vllm.config import CacheConfig, ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     ExplicitEncoderDecoderPrompt,
     MultiModalDataDict,
@@ -876,6 +877,13 @@ class WhisperForConditionalGeneration(
         if language is None:
             raise ValueError(
                 "Language must be specified when creating the Whisper prompt"
+            )
+
+        if task_type == "translate" and stt_params.to_language not in (None, "en"):
+            raise VLLMValidationError(
+                "Whisper can only translate into English ('en').",
+                parameter="to_language",
+                value=stt_params.to_language,
             )
 
         decoder_text = (
