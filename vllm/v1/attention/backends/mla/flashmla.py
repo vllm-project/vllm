@@ -37,7 +37,11 @@ from vllm.v1.attention.ops.flashmla import (
     get_mla_metadata_dense_fp8,
     is_flashmla_dense_supported,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVQuantMode,
+    is_quantized_kv_cache,
+)
 
 
 class FlashMLABackend(MLACommonBackend):
@@ -126,9 +130,17 @@ class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
 
         self.cg_buf_tile_scheduler_metadata = None
         self.cg_buf_num_splits = None
-        self.is_fp8_kvcache = is_quantized_kv_cache(
-            vllm_config.cache_config.cache_dtype
-        )
+        # The group's cache dtype can differ from cache_config.cache_dtype
+        # (e.g. kv_cache_dtype_skip_layers or per-group spec overrides).
+        kv_cache_dtype = getattr(kv_cache_spec, "cache_dtype_str", None)
+        if kv_cache_dtype is not None:
+            self.is_fp8_kvcache = is_quantized_kv_cache(kv_cache_dtype)
+        elif kv_cache_spec.kv_quant_mode != KVQuantMode.NONE:
+            self.is_fp8_kvcache = True
+        else:
+            self.is_fp8_kvcache = is_quantized_kv_cache(
+                vllm_config.cache_config.cache_dtype
+            )
 
         num_sms = num_compute_units(self.device.index)
 
