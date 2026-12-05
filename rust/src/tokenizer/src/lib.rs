@@ -19,7 +19,7 @@ mod unavailable;
 
 pub use checkpoint_json::{CheckpointJsonError, parse_checkpoint_json};
 pub use error::{Result, TokenizerError};
-pub use hf::HuggingFaceTokenizer;
+pub use hf::{HuggingFaceTokenizer, LlamaPipeline};
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
 pub use tekken::TekkenTokenizer;
 pub use tiktoken::TiktokenTokenizer;

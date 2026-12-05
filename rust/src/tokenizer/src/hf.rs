@@ -18,6 +18,9 @@ use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
 use crate::{AddedTokens, Result, Tokenizer};
 
 mod added_tokens;
+mod llama_pipeline;
+
+pub use llama_pipeline::LlamaPipeline;
 
 static EMPTY_HF_ADDED_VOCABULARY: LazyLock<AddedVocabulary> = LazyLock::new(AddedVocabulary::new);
 
@@ -231,7 +234,10 @@ impl HuggingFaceTokenizer {
     /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
     pub fn new_hf(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
-        let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        Self::from_hf_json(load_tokenizer_json_with_extra_tokens(path)?)
+    }
+
+    fn from_hf_json(tokenizer_json: serde_json::Value) -> Result<Self> {
         let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
@@ -239,6 +245,24 @@ impl HuggingFaceTokenizer {
         t.with_truncation(None).expect("clearing truncation cannot fail");
         t.with_padding(None);
         Ok(Self::from_hf_backend(t))
+    }
+
+    /// Load from `tokenizer.json` with the pipeline Transformers builds for Llama
+    /// tokenizers in place of the file's own, see [`LlamaPipeline`].
+    ///
+    /// Loads with Hugging Face `tokenizers`, because fastokens rejects `Metaspace`. A file
+    /// the pipeline does not apply to loads like [`Self::new`].
+    pub fn new_with_llama_pipeline(path: &Path, pipeline: LlamaPipeline) -> Result<Self> {
+        let mut tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        if !pipeline.apply(&mut tokenizer_json) {
+            return Self::new(path);
+        }
+        info!(
+            path = %path.display(),
+            ?pipeline,
+            "loading tokenizer with the Llama pipeline and huggingface tokenizers"
+        );
+        Self::from_hf_json(tokenizer_json)
     }
 
     /// Load from `tokenizer.json` via fastokens or HuggingFace tokenizers.
