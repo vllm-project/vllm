@@ -89,6 +89,29 @@ def test_beam_search_stops_at_context_limit_per_prompt(vllm_runner, model: str) 
                 )
 
 
+@pytest.mark.parametrize("model", MODELS)
+def test_beam_search_max_tokens_exhaustion_returns_length(
+    vllm_runner, model: str
+) -> None:
+    """Beams that exhaust max_tokens report finish_reason='length'."""
+    max_tokens = 5
+    with vllm_runner(
+        model,
+        max_model_len=128,
+        **(dict(enforce_eager=True) | EXTRA_ENGINE_KWARGS),
+    ) as vllm_model:
+        llm = vllm_model.llm
+        prompt_ids = llm.get_tokenizer().encode("Hello world. ")
+        params = BeamSearchParams(beam_width=2, max_tokens=max_tokens, ignore_eos=True)
+
+        outputs = llm.beam_search([{"prompt_token_ids": prompt_ids}], params)
+        assert len(outputs) == 1
+        assert len(outputs[0].sequences) == params.beam_width
+        for beam in outputs[0].sequences:
+            assert len(beam.tokens) - len(prompt_ids) == max_tokens
+            assert beam.finish_reason == "length"
+
+
 @pytest.mark.parametrize(("abort_after", "prompt_token"), [(0, 1), (1, 1), (0, 0)])
 @pytest.mark.parametrize("terminal_logprobs", [None, [], [{11: Logprob(-0.1)}]])
 def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
