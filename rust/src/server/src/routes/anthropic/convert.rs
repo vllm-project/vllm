@@ -160,7 +160,7 @@ fn resolve_tool_context(
                 ToolChoiceKind::None => ChatToolChoice::None,
                 ToolChoiceKind::Tool { name } => ChatToolChoice::Function { name },
             }),
-            !choice.disable_parallel_tool_use,
+            !choice.disable_parallel_tool_use.unwrap_or(false),
         ),
         None => (None, true),
     };
