@@ -155,6 +155,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
+    VLLM_ROCM_ERGO_FUSED_EP: bool = False
+    VLLM_ROCM_ERGO_ROUTER_V2: bool = False
     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
@@ -1402,6 +1404,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_USE_AITER_MOE": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE", "True").lower() in ("true", "1")
+    ),
+    # Opt in to the fused Ergo MXFP4 MoE on single-node gfx950 with DP8 and EP8.
+    "VLLM_ROCM_ERGO_FUSED_EP": lambda: (
+        os.getenv("VLLM_ROCM_ERGO_FUSED_EP", "0").lower() in ("true", "1")
+    ),
+    # Use the flat router for Ergo fused EP decode graphs on gfx950.
+    "VLLM_ROCM_ERGO_ROUTER_V2": lambda: (
+        os.getenv("VLLM_ROCM_ERGO_ROUTER_V2", "0").lower() in ("true", "1")
     ),
     # Activation dtype for the Kimi-K3 SiTU MXFP4 MoE (AITER FlyDSL SiTUv2):
     # auto (= a4w4), a4w4, a8w4 or a16w4. Legacy 1/0 mean a4w4/a16w4.

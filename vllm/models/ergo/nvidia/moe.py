@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModularBase,
 )
+from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
@@ -182,7 +183,7 @@ class ErgoMoE(nn.Module):
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
             num_experts, self.n_redundant_experts
         )
-        expert_map = routed_experts.expert_map
+        expert_map = self._expert_slot_map
         local_physical = (
             range(self.n_physical_experts)
             if expert_map is None
@@ -248,19 +249,27 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        hookable = (
-            DeepGemmExperts,
-            MarlinExperts,
-            TritonExperts,
-            TrtLlmMxfp4ExpertsModularBase,
-        )
-        if not isinstance(experts, hookable):
+        if experts is None or not self._supports_experts(experts):
             raise NotImplementedError(
-                "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
+                "Ergo needs an expert backend with unweighted GEMM2 rows; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
+
+    def _supports_experts(self, experts: FusedMoEExperts) -> bool:
+        return isinstance(
+            experts,
+            (
+                DeepGemmExperts,
+                MarlinExperts,
+                TritonExperts,
+                TrtLlmMxfp4ExpertsModularBase,
+            ),
+        )
+
+    @property
+    def _expert_slot_map(self) -> torch.Tensor | None:
+        return self.experts.routed_experts.expert_map
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
@@ -284,7 +293,7 @@ class ErgoMoE(nn.Module):
             False,
             output,
             topk_ids=unfinalized.topk_ids,
-            expert_map=routed_experts.expert_map,
+            expert_map=self._expert_slot_map,
             permuted_idx=permuted_idx,
             round_routes=True,
         )
