@@ -1476,6 +1476,7 @@ class FlashAttentionImpl(AttentionImpl):
             mm_aux = None
             if (
                 mm_prefix_query_ranges is not None
+                and layer.use_mm_prefix
                 and not is_dynamic_causal
                 and causal is True
                 and self.vllm_flash_attn_version == 4

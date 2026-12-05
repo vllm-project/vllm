@@ -768,7 +768,6 @@ def test_ple_cache_follows_inputs_device(model_cls):
     model = object.__new__(model_cls)
     torch.nn.Module.__init__(model)
     model.per_layer_embeddings = torch.zeros(8, 2, 4, device="meta")
-    model._full_attn_layer_idxs = ()
     seen = []
 
     def backbone(*args, per_layer_inputs, **kwargs):
