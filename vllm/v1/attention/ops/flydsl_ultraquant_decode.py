@@ -60,10 +60,10 @@ def is_ultraquant_flydsl_available() -> bool:
     return _FLYDSL_AVAILABLE
 
 
+# 8 is the per-rank group at TP=4 on Qwen3.5-397B (32 Q heads, 2 KV heads).
 _ULTRAQUANT_FLYDSL_GQA = (6, 8, 16)
-# Verify decode is compiled and tested for these groups only. 8 is the per-rank
-# group at TP=4 on Qwen3.5-397B (32 Q heads, 2 KV heads, each rank 8 Q / 1 KV).
-_ULTRAQUANT_VERIFY_GQA = (6, 8, 16)
+# Widest verify the kernel handles (1 + num_speculative_tokens).
+_MAX_VERIFY_WIDTH = 8
 
 
 def ultraquant_flydsl_decode_eligible(
@@ -197,6 +197,7 @@ def ultraquant_segm_pool_rows(vllm_config) -> int:
 _MAX_PARTITIONS = 256
 _MAX_PARTITIONS_LOW_BATCH = 512
 _LOW_BATCH_ROWS = 8
+_VERIFY_MIN_PARTITIONS = 64
 
 
 def _max_partitions(B: int, Hk: int, num_reqs: int, num_verify_tokens: int) -> int:
@@ -205,12 +206,76 @@ def _max_partitions(B: int, Hk: int, num_reqs: int, num_verify_tokens: int) -> i
         _MAX_PARTITIONS_LOW_BATCH if B <= _LOW_BATCH_ROWS else _MAX_PARTITIONS
     )
     if num_verify_tokens > 1:
-        # A verify launch has one workgroup column per request, not per row.
-        # The best partition count tracks a grid of about 1024 workgroups, so
-        # it falls as requests rise: 256 at one request, 64 from four.
+        # One workgroup column per request: aim for a grid of about 1024.
         _target = max(1, 1024 // (num_reqs * Hk))
-        max_partitions = min(_MAX_PARTITIONS, max(64, 1 << (_target.bit_length() - 1)))
+        max_partitions = min(
+            _MAX_PARTITIONS,
+            max(_VERIFY_MIN_PARTITIONS, 1 << (_target.bit_length() - 1)),
+        )
     return max_partitions
+
+
+def warmup_ultraquant_verify_kernels(
+    *,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    scale: float,
+    PiT: torch.Tensor,
+    buf_holder: Any,
+    max_num_kv_splits: int,
+    num_verify_tokens: int,
+    max_reqs: int,
+    pool_rows: int | None,
+) -> bool:
+    """Compile every verify kernel a width-``num_verify_tokens`` serve can use.
+
+    A new (width, partition count) pair is a FlyDSL compile on its first
+    launch, about 3 s. The partition cap depends on the request count, so
+    launch once per distinct cap with throwaway inputs of the live query
+    strides. Returns False when a CUDA graph is being captured.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    Hk = int(kv_cache.shape[2])
+    seen: set[int] = set()
+    for reqs in range(1, max(1, max_reqs) + 1):
+        cap = _max_partitions(0, Hk, reqs, num_verify_tokens)
+        if cap in seen:
+            continue
+        seen.add(cap)
+        rows = reqs * num_verify_tokens
+        dummy_q = torch.empty_strided(
+            (rows, *query.shape[1:]),
+            query.stride(),
+            dtype=query.dtype,
+            device=query.device,
+        ).zero_()
+        flydsl_ultraquant_decode_attention(
+            query=dummy_q,
+            kv_cache=kv_cache,
+            block_table=torch.zeros(
+                (reqs, block_table.shape[1]),
+                dtype=block_table.dtype,
+                device=query.device,
+            ),
+            seq_lens=torch.full(
+                (reqs,), num_verify_tokens, dtype=torch.int32, device=query.device
+            ),
+            scale=scale,
+            PiT=PiT,
+            max_seq_len=0,
+            buf_holder=buf_holder,
+            max_num_kv_splits=max_num_kv_splits,
+            query_start_loc=torch.arange(
+                0, rows + 1, num_verify_tokens, dtype=torch.int32, device=query.device
+            ),
+            num_verify_tokens=num_verify_tokens,
+            pool_rows=pool_rows,
+        )
+        if cap == _VERIFY_MIN_PARTITIONS:
+            break
+    return True
 
 
 def _segm_row_partitions(rows: int) -> int:
@@ -706,12 +771,7 @@ def flydsl_ultraquant_decode_attention(
     )
     num_verify_tokens = int(num_verify_tokens)
     if num_verify_tokens > 1:
-        if QG not in _ULTRAQUANT_VERIFY_GQA:
-            raise ValueError(
-                "UltraQuant verify decode requires GQA "
-                f"{' or '.join(map(str, _ULTRAQUANT_VERIFY_GQA))}, got {QG}"
-            )
-        if not 2 <= num_verify_tokens <= 8:
+        if not 2 <= num_verify_tokens <= _MAX_VERIFY_WIDTH:
             raise ValueError(
                 f"UltraQuant verify width must be 2..8; got {num_verify_tokens}"
             )
@@ -774,13 +834,7 @@ def flydsl_ultraquant_decode_attention(
     # partition overhead. Measured end-to-end (graphs on, TP=8, uniform 75k,
     # median ITL vs kv8): cap512 vs cap256 -> C4 +9.0%->+4.9%, C8 +6.6%->+2.5%
     # (better), C16 +2.8%->+4.3% (worse). So use 512 at low batch, 256 at high.
-    # A verify launch has one workgroup column per request, not per row, so
-    # the width-1 grid sizing above leaves it with 1/width of the workgroups
-    # per partition. Swept at the serving shape (Hk=4, QG=6, block 64,
-    # 32k-196k context, 2-24 requests): the best partition count tracks a
-    # grid of about 1024 workgroups, so it falls as requests rise. 256 at
-    # one request, 64 from four. That is 1.1-1.4x faster than 256 across
-    # the sweep. 512 was slower everywhere at this shape.
+    # Verify launches take their cap from the request count (see _max_partitions).
     MAX_PARTITIONS = _max_partitions(
         B, Hk, int(block_table.shape[0]), num_verify_tokens
     )
