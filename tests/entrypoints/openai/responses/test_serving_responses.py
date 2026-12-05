@@ -40,6 +40,7 @@ from starlette.requests import Request
 
 import vllm.envs as envs
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -519,6 +520,9 @@ async def _render_responses_with_reuse(
         request_logger=None,
         chat_template=None,
         chat_template_content_format="auto",
+    )
+    online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)

@@ -3257,6 +3257,14 @@ fn frontend_args_json_rejects_unsupported_fields() {
     "#]]
     .assert_eq(&error.to_string());
 
+    expect!["invalid JSON arguments: enable_prompt_token_ids: argument is not implemented in Rust frontend yet"]
+        .assert_eq(
+            &parse_runtime_args_json(
+                r#"{"enable_prompt_token_ids":true,"model_tag":"Qwen/Qwen3-0.6B"}"#,
+            )
+            .unwrap_err(),
+        );
+
     // With several failing fields in different flattened groups, the error
     // names the first key with its own error, though serde fails on
     // `ModelArgs`' `hf_token` first.
