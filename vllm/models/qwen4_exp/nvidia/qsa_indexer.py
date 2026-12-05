@@ -203,19 +203,14 @@ class QSAIndexer(nn.Module):
         )
 
     @property
-    def output_width(self) -> int:
-        """Selection (index) columns per row."""
-        return self.token_topk + self.compress_ratio - 1
+    def block_topk(self) -> int:
+        """Compressed blocks selected per row (the top-k buffer width)."""
+        return self.token_topk // self.compress_ratio
 
     @property
-    def packed_output_width(self) -> int:
-        """Packed selection-buffer width: output_width + 1.
-
-        The trailing column holds each row's valid-entry count (written by
-        the expand kernel) — never a token index; the sparse attention
-        kernel reads it as its tile-loop bound.
-        """
-        return self.output_width + 1
+    def output_width(self) -> int:
+        """Expanded token-selection columns per row (used by HiSparse)."""
+        return self.token_topk + self.compress_ratio - 1
 
     def _metadata(
         self,
@@ -241,26 +236,19 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
-        block_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Update indexer caches and select token indices from pre-projected Q/K.
+        """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
-        Returns the packed buffer of shape [num_tokens, output_width + 1]:
-        the leading `output_width` columns are `-1`-padded
-        request-relative token indices, and the trailing column is the row's
-        valid-entry count (the attention kernel's loop bound, never a token
-        index).
+        Returns the selection `[num_tokens, block_topk]`: each row's top-k
+        compressed block IDs (request-relative, valid entries first, -1
+        padded). Attention covers those blocks' tokens plus the open group's
+        causal tail, which follows from the row's query position.
 
         With `attn.use_fused_qsa_prepare`, the same launch also writes
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
         read in that mode.
-
-        `block_indices` [num_tokens, token_topk // compress_ratio] receives
-        the selected compressed blocks before expansion: each row's leading
-        min(top-k, visible) entries, then -1. Not written on `skip_topk`
-        steps.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -268,13 +256,11 @@ class QSAIndexer(nn.Module):
             if self.skip_topk and out is not None:
                 return out, None
             result = torch.full(
-                (projected_qk.shape[0], self.packed_output_width),
+                (projected_qk.shape[0], self.block_topk),
                 -1,
                 dtype=torch.int32,
                 device=projected_qk.device,
             )
-            # Inert rows carry a zero valid count (empty loop bound), not -1.
-            result[:, -1] = 0
             if out is not None:
                 out.copy_(result)
                 return out, None
@@ -282,7 +268,6 @@ class QSAIndexer(nn.Module):
 
         from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
         from .ops.qsa_indexer import (
-            expand_qsa_block_indices,
             qsa_select_paged_decode,
             qsa_select_paged_prefill,
         )
@@ -349,6 +334,7 @@ class QSAIndexer(nn.Module):
                 main_slot_mapping=slot_mapping[:num_tokens],
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
+                main_nvfp4=attn.kv_cache_dtype == "nvfp4",
             )
         else:
             # Unfused reference path
@@ -415,17 +401,15 @@ class QSAIndexer(nn.Module):
 
         if out is None:
             out = torch.empty(
-                num_tokens,
-                self.packed_output_width,
-                dtype=torch.int32,
-                device=q.device,
+                num_tokens, self.block_topk, dtype=torch.int32, device=q.device
             )
-        elif out.shape != (num_tokens, self.packed_output_width):
+        elif out.shape != (num_tokens, self.block_topk):
             raise ValueError("QSA selection output has an invalid shape")
 
         num_decode_tokens = compressed_metadata.num_decode_tokens
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
+        block_indices = out
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
@@ -461,14 +445,6 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
             )
-        expand_qsa_block_indices(
-            block_indices,
-            compressed_metadata.logical_positions[:num_tokens],
-            visible_blocks,
-            self.compress_ratio,
-            self.token_topk,
-            out,
-        )
         return out, main_outputs
 
 
