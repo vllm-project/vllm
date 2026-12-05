@@ -646,15 +646,17 @@ class OfflineInferenceMixin:
                             n = len(output.outputs)
                             assert output.prompt_token_ids is not None
                             total_in_toks += len(output.prompt_token_ids) * n
-                            in_spd = total_in_toks / pbar.format_dict["elapsed"]
                             total_out_toks += sum(
                                 len(stp.token_ids) for stp in output.outputs
                             )
-                            out_spd = total_out_toks / pbar.format_dict["elapsed"]
-                            pbar.postfix = (
-                                f"est. speed input: {in_spd:.2f} toks/s, "
-                                f"output: {out_spd:.2f} toks/s"
-                            )
+                            elapsed = pbar.format_dict["elapsed"]
+                            if elapsed > 0:
+                                in_spd = total_in_toks / elapsed
+                                out_spd = total_out_toks / elapsed
+                                pbar.postfix = (
+                                    f"est. speed input: {in_spd:.2f} toks/s, "
+                                    f"output: {out_spd:.2f} toks/s"
+                                )
                             pbar.update(n)
                         else:
                             pbar.update(1)
