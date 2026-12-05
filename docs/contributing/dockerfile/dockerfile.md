@@ -42,16 +42,17 @@ invalidate CUDA dependency layers and their downstream native builds.
 The `test-deps` stage branches from `vllm-runtime-base` so Git and the test
 requirements remain cached independently of per-commit vLLM wheels and source.
 It ends by installing vLLM's own runtime requirements, `tests/vllm_test_utils`,
-and DeepEP, so the per-commit wheel install has nothing left to change; the
-`test-wheel` stage fails the build if it still does.
+and DeepEP, then records the frozen package list, so the per-commit wheel has
+nothing left to change.
 
 The `test` image adds four `COPY --link` layers to `test-deps`: the compiled
 extensions, the Rust frontend, the Python files of the vLLM wheel, and the
-source tree. The first three come from `test-wheel`, which installs the wheel
-and sorts its files with `tools/ci/split_vllm_install.py`; the last comes from
-`test-src` (which branches from `toolchain` so it runs in parallel with
-`test-deps`). A host that has the previous commit's image pulls only the layers
-whose files changed.
+source tree. The first three come from `test-wheel`, which runs on `toolchain`
+and unpacks the wheel directly with `tools/ci/unpack_vllm_wheel.py`, checking
+the wheel's `Requires-Dist` against the frozen `test-deps` package list; the
+last comes from `test-src` (which branches from `toolchain` so it runs in
+parallel with `test-deps`). A host that has the previous commit's image pulls
+only the layers whose files changed.
 
 The `hybrid-test-wheels` stage builds the `mamba-ssm` and `causal-conv1d`
 wheels that `test-deps` installs. It branches from `base`, so it rebuilds with

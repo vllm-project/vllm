@@ -20,24 +20,25 @@
 #   └─ base              + PyTorch                             (changes only with the pins)
 #
 # PHASE 2, build artifacts (each top-level stage names its phase 1 parent):
-#   hybrid-test-wheels  [base]       mamba-ssm / causal-conv1d wheels for the test image
+#   hybrid-test-wheels  [base]       mamba-ssm / causal-conv1d wheels → hybrid-wheels-dist (scratch)
 #   rust-build-cache    [toolchain]  compiles the Rust frontend           (changes with rust/)
 #   └─ rust-build                    relinks it with the commit's version (reruns on every commit)
 #   build-deps          [base]       + build requirements
 #   ├─ csrc-build                    compiles the C++/CUDA extensions     (slow; changes with csrc/, cmake/)
+#   │  ├─ csrc-wheels   (scratch)    only dist/*.whl, not the csrc-build tree
 #   │  └─ kernel-symbol-map-build → kernel-symbol-map  CI artifact, only built by its own bake target
 #   └─ build                         packages the vLLM wheel              (reruns on every commit)
-#   extensions-build    [base]       DeepEP wheels
+#   extensions-build    [base]       DeepEP wheels → extensions-wheels (scratch)
 #   dev                 [base]       + all runtime and dev requirements   (not used by CI)
 #
 # PHASE 3, runtime base (FROM the nvidia/cuda image):
 #   vllm-runtime-base    Python, CUDA JIT tools, PyTorch, FlashInfer kernels, runtime requirements
 #
 # PHASE 4, CI test image (`--target test`):
-#   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP  (changes with requirements/)
-#   ├─ test-wheel     helper: installs the vLLM wheel, sorts its files by how often they change
-#   ├─ test-src [toolchain]  helper: lays out the source tree
-#   └─ test           CI image: test-deps + one layer per tree from the two helpers
+#   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP → test-deps-manifest (scratch freeze)
+#   test-wheel [toolchain]   helper: unpacks & splits the vLLM wheel (no test-deps download on cache hit)
+#   test-src   [toolchain]   helper: lays out the source tree
+#   test       [test-deps]   CI image: pure COPY --link layers from test-wheel and test-src
 #
 # PHASE 5, release image (`--target vllm-openai`):
 #   vllm-base  [vllm-runtime-base]  + DeepEP, vLLM wheel
@@ -378,6 +379,11 @@ RUN --mount=type=cache,target=/opt/uv/cache \
               && echo "WARNING: mamba-ssm/causal-conv1d failed to build against torch nightly" \
               && rm -rf /wheels/*; }; }
 
+# Slim artifact stage: only the built hybrid wheels so test-deps never pulls
+# the larger base/hybrid-test-wheels layers on a cache hit.
+FROM scratch AS hybrid-wheels-dist
+COPY --from=hybrid-test-wheels /wheels /wheels
+
 #################### STAGE: rust-build-cache ####################
 # Build the Rust frontend (`vllm-rs`) in a dedicated stage so the main wheel
 # build stage doesn't need the rust toolchain or the rust source.
@@ -436,7 +442,8 @@ ENV CARGO_BUILD_JOBS=default
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh \
+    && rm -rf rust/target
 
 #################### STAGE: build-deps ####################
 # Build requirements shared by csrc-build and build. Reruns only when base or
@@ -539,6 +546,12 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
         python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38; \
     fi
 
+# Slim artifact stage: only the compiled wheel instead of the full csrc-build
+# snapshot (CMake build/ objects + base), so `build`
+# never pulls csrc-build from the remote cache on a Python-only commit.
+FROM scratch AS csrc-wheels
+COPY --from=csrc-build /workspace/dist /dist
+
 #################### STAGE: kernel-symbol-map-build, kernel-symbol-map ####################
 # Kernel symbol map for CI test selection: which source file produced each GPU
 # kernel symbol, read from the objects csrc-build compiled. Only when
@@ -573,8 +586,6 @@ FROM build-deps AS build
 
 WORKDIR /workspace
 
-# Copy pre-built csrc wheel directly
-COPY --from=csrc-build /workspace/dist /precompiled-wheels
 COPY . .
 
 # Drop the pre-built Rust artifacts into the source tree. setup.py detects
@@ -602,11 +613,13 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Build the vLLM wheel
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=.git,target=.git \
+    --mount=type=bind,from=csrc-wheels,src=/dist,target=/precompiled-wheels \
     if [ "${vllm_target_device}" = "cuda" ]; then \
         export VLLM_USE_PRECOMPILED=1; \
         export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl); \
     fi && \
-    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38
+    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38 && \
+    rm -rf build *.egg-info
 
 # Record the wheel checksum so downstream stages can bust their layer cache
 # when the wheel changes, without copying the wheel itself into the image.
@@ -663,6 +676,11 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # a wheel changes, and bind-mount the wheels so those never become a layer.
 RUN sha256sum /tmp/ep_kernels_workspace/dist/*.whl \
     > /tmp/ep_kernels_workspace/dist/wheels.sha256
+
+# Slim artifact stage: only the DeepEP wheels + checksum instead of the full
+# extensions-build + base layers.
+FROM scratch AS extensions-wheels
+COPY --from=extensions-build /tmp/ep_kernels_workspace/dist /dist
 
 
 #################### STAGE: dev ####################
@@ -1038,7 +1056,7 @@ ARG PYTORCH_NIGHTLY
 # Prebuilt hybrid-model test extensions. --no-deps --offline: their dependencies
 # come only from the hash-pinned test requirements installed below. Installed
 # first so a test requirement change does not rebuild this layer.
-RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
+RUN --mount=type=bind,from=hybrid-wheels-dist,source=/wheels,target=/tmp/hybrid-test-wheels \
     --mount=type=cache,target=/opt/uv/cache \
     if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
         uv pip install --system --no-deps --offline /tmp/hybrid-test-wheels/*.whl \
@@ -1084,8 +1102,8 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 
 # KV connectors for the P/D and connector suites, so CI jobs never install them
 # at runtime. Lock entries the image lacks are installed hash-verified, and the
-# install must not change any preinstalled package. The test-wheel stage checks
-# the environment against the lock after installing vLLM. Targets the stable x86_64 CUDA 13 image.
+# install must not change any preinstalled package. The final test-deps steps
+# verify the environment against the lock. Targets the stable x86_64 CUDA 13 image.
 COPY requirements/test/kv_connectors_cuda.txt requirements/test/kv_connectors_cuda.txt
 COPY tools/kv_connector_lock.py tools/kv_connector_lock.py
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1108,7 +1126,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # vLLM's own runtime requirements must hold in the finished environment. The
 # locked installs above can leave them unmet, so settle them here, in a layer
 # that changes with requirements/, and not in the per-commit wheel install:
-# the test-wheel stage fails if the wheel still has to change a package.
+# test-wheel checks the wheel's requirements against the frozen environment.
 COPY requirements/cuda.txt requirements/cuda.txt
 RUN --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
@@ -1148,38 +1166,39 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # extensions-build reruns: here that rebuilds one small layer, not every
 # test dependency layer. Only the checksum enters the image; the wheels are
 # bind-mounted.
-COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
-RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
+COPY --from=extensions-wheels /dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
+RUN --mount=type=bind,from=extensions-wheels,src=/dist,target=/tmp/ep-kernels-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
-
-#################### STAGE: test-wheel ####################
-# Helper, not shipped: pip-installs the vLLM wheel on top of test-deps, then
-# sorts the installed files into /split/{native,rust,python} for the test stage.
-FROM test-deps AS test-wheel
-
-COPY tools/ci/split_vllm_install.py /tmp/split_vllm_install.py
-COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
-# The test stage takes only vLLM's own files from here, so the install must not
-# change any other package: test dependencies come from the lock in test-deps.
-RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    uv pip freeze --system | grep -v '^vllm[ =]' | sort > /tmp/deps-before.txt \
-    && /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/vllm-dist/*.whl \
-    && uv pip freeze --system | grep -v '^vllm[ =]' | sort > /tmp/deps-after.txt \
-    && if ! diff /tmp/deps-before.txt /tmp/deps-after.txt; then \
-        echo "Installing the vLLM wheel changed the test dependencies above;" \
-             "add them to requirements/test/cuda.in and recompile the lock" >&2; \
-        exit 1; \
-    fi \
+    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl \
     && if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
         && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
         python3 tools/kv_connector_lock.py verify requirements/test/kv_connectors_cuda.txt; \
     fi \
-    # Moves the files, so this layer holds vLLM once.
-    && python3 /tmp/split_vllm_install.py /split
+    && uv pip freeze --system | sort > /tmp/test-deps-freeze.txt
+
+# Slim manifest stage: lets test-wheel verify wheel requirements against
+# test-deps without inheriting its layers.
+FROM scratch AS test-deps-manifest
+COPY --from=test-deps /tmp/test-deps-freeze.txt /test-deps-freeze.txt
+
+#################### STAGE: test-wheel ####################
+# Helper, not shipped: runs on slim `toolchain` (never pulls `test-deps`),
+# verifies the vLLM wheel's Requires-Dist against test-deps-manifest, and
+# unpacks + splits its files into /split/{native,rust,python} with bytecode.
+FROM toolchain AS test-wheel
+
+COPY tools/ci/unpack_vllm_wheel.py /tmp/unpack_vllm_wheel.py
+COPY --from=test-deps-manifest /test-deps-freeze.txt /tmp/test-deps-freeze.txt
+COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
+RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
+    python3 /tmp/unpack_vllm_wheel.py \
+        /tmp/vllm-dist/*.whl /split \
+        --site-packages "/usr/local/lib/python${PYTHON_VERSION}/dist-packages" \
+        --bin-dir /usr/local/bin \
+        --python-executable /usr/bin/python3 \
+        --freeze-file /tmp/test-deps-freeze.txt \
+        --compile-bytecode
 
 #################### STAGE: test-src ####################
 # Helper, not shipped: the source tree as the test image lays it out.
@@ -1194,7 +1213,7 @@ RUN cd /src && mkdir src && mv vllm src/vllm
 
 #################### STAGE: test ####################
 # image to run unit testing suite
-# note that this uses vllm installed by `pip` (in the test-wheel stage)
+# note that this uses the vLLM wheel files unpacked in the test-wheel stage
 #
 # Every layer below is a `COPY --link` of one tree from a helper stage. Such a
 # layer is reused whenever the copied files are unchanged, whatever happened in
@@ -1236,8 +1255,8 @@ ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
 ARG PYTORCH_NIGHTLY
 
 # The DeepEP wheels: see the same install at the end of test-deps.
-COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
-RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
+COPY --from=extensions-wheels /dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
+RUN --mount=type=bind,from=extensions-wheels,src=/dist,target=/tmp/ep-kernels-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
     /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl

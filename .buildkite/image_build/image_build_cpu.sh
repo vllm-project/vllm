@@ -114,11 +114,10 @@ else
     --build-arg max_jobs=16 \
     --build-arg buildkite_commit="$BUILDKITE_COMMIT" \
     "${BUILD_ARGS[@]}" \
-    --tag "$IMAGE" \
     --target vllm-test \
     "${CACHE_FROM_ARGS[@]}" \
-    --cache-to "type=registry,ref=${CACHE_TO},mode=max,ignore-error=true" \
-    --push \
+    --cache-to "type=registry,ref=${CACHE_TO},mode=max,compression=zstd,ignore-error=true" \
+    --output "type=registry,name=${IMAGE},compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true" \
     --progress plain .
 fi
 
