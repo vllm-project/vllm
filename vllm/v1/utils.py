@@ -642,6 +642,10 @@ def run_api_server_worker_proc(
     # inherited from the parent. One shared listening socket is a reuseport
     # group of size 1, so the kernel does no load balancing and the workers
     # race on a single accept queue.
+    #
+    # Bind the port the parent actually got (`getsockname`), not `args.port`:
+    # with `--port 0` the parent's socket holds a kernel-chosen port and each
+    # worker asking for port 0 would land on a different one.
     port = getattr(args, "port", None)
     if (
         sock is not None
@@ -653,7 +657,8 @@ def run_api_server_worker_proc(
 
         try:
             own_sock = create_server_socket(
-                (getattr(args, "host", None) or "", port), reuse_port=True
+                (getattr(args, "host", None) or "", sock.getsockname()[1]),
+                reuse_port=True,
             )
         except OSError:
             logger.warning(
@@ -664,6 +669,11 @@ def run_api_server_worker_proc(
         else:
             sock.close()
             sock = own_sock
+            # The kernel now spreads connections across the workers' queues.
+            # Peers can no longer take a pending connection from this
+            # worker, so drop the least-loaded deferral instead of waiting
+            # up to _ACCEPT_DEFER_CHECKS ms for a hand-off that cannot happen.
+            client_config.pop("api_server_loads", None)
 
     uvloop.run(
         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
