@@ -242,6 +242,10 @@ class EngineClient(ABC):
         """Load a new LoRA adapter into the engine for future requests."""
         ...
 
+    async def remove_lora(self, lora_id: int) -> bool:
+        """Remove a loaded LoRA adapter from the engine."""
+        raise NotImplementedError
+
     @abstractmethod
     async def pause_generation(
         self,
@@ -333,8 +337,10 @@ class EngineClient(ABC):
         """Release the trainer connection without shutting down inference."""
         raise NotImplementedError
 
-    async def start_weight_update(self) -> None:
-        """Start a new weight update."""
+    async def start_weight_update(
+        self, lora_adapter: dict[str, Any] | None = None
+    ) -> None:
+        """Start a new weight update, of `lora_adapter` if given."""
         raise NotImplementedError
 
     async def start_draft_weight_update(self) -> None:
@@ -345,8 +351,11 @@ class EngineClient(ABC):
         """Batched weight update for RL training."""
         raise NotImplementedError
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
+    async def finish_weight_update(
+        self, weight_version: str | None = None
+    ) -> list[Any]:
+        """Finish the weight update and set its version if provided; return each
+        worker's result."""
         raise NotImplementedError
 
     async def update_weight_version(self, new_version: str) -> None:

@@ -71,6 +71,7 @@ from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
 )
+from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -277,6 +278,9 @@ class Worker(WorkerBase):
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
+        self._weight_update_lora_sink: LoRAWeightSink | None = None
+        # Shared by LoRA sessions, as NCCL caches transfer metadata per target.
+        self._lora_weight_sink = LoRAWeightSink()
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1788,15 +1792,18 @@ class Worker(WorkerBase):
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
 
-    def start_weight_update(self) -> None:
+    def start_weight_update(self, lora_adapter: dict[str, Any] | None = None) -> None:
         """Start a new weight update session.
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
-        the configured weight transfer engine. The worker only tracks that a
-        session is active.
+        the configured weight transfer engine. With `lora_adapter`, the session
+        updates that adapter instead of the base model.
         """
         with set_current_vllm_config(self.vllm_config):
-            self._start_weight_update()
+            if lora_adapter is None:
+                self._start_weight_update()
+            else:
+                self._start_lora_weight_update(lora_adapter)
 
     def start_draft_weight_update(self) -> None:
         """Like start_weight_update, but retargets the engine at the speculative
@@ -1861,6 +1868,36 @@ class Worker(WorkerBase):
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
 
+    def _start_lora_weight_update(self, lora_adapter: dict[str, Any]) -> None:
+        # The engine is optional: tensors can also arrive in update_info.
+        engine = self.weight_transfer_engine
+        if self.lora_config is None:
+            raise RuntimeError("LoRA weight updates require --enable-lora.")
+        # Engines that can retarget to a draft model can retarget to a sink.
+        if engine is not None and not engine.supports_draft_weight_update:
+            raise RuntimeError(f"{type(engine).__name__} cannot update LoRA weights.")
+        if self._weight_update_lora_sink is not None:
+            # A new LoRA session supersedes a stale one, e.g. after a failed chunk.
+            self._end_weight_update(refresh=False)
+        elif self._weight_update_active:
+            raise RuntimeError(
+                "start_weight_update called while a weight update is already "
+                "active. Call finish_weight_update first."
+            )
+        self.model_runner.lora_manager.check_pin_capacity(lora_adapter["lora_int_id"])
+        sink = self._lora_weight_sink
+        sink.start(lora_adapter)
+        if engine is not None:
+            try:
+                engine.set_weight_update_target(sink, self.model_config)
+                engine.start_weight_update()
+            except BaseException:
+                engine.reset_weight_update_target()
+                raise
+        self._weight_update_active = True
+        self._weight_update_is_draft = False
+        self._weight_update_lora_sink = sink
+
     def update_weights(self, update_info: dict | list[dict]) -> None:
         """Receive one weight update chunk from the trainer.
 
@@ -1874,14 +1911,11 @@ class Worker(WorkerBase):
                 global worker rank across data parallel replicas.
 
         """
-        self._check_weight_transfer_engine()
-        assert self.weight_transfer_engine is not None
-
         if not self._weight_update_active:
             raise RuntimeError(
                 "start_weight_update must be called before update_weights."
             )
-
+        lora_sink = self._weight_update_lora_sink
         with set_current_vllm_config(self.vllm_config):
             try:
                 if isinstance(update_info, list):
@@ -1892,34 +1926,45 @@ class Worker(WorkerBase):
                     ]
                 else:
                     local_update_info = update_info
-                self.weight_transfer_engine.update_weights(local_update_info)
+                if lora_sink is None or not lora_sink.load_encoded(local_update_info):
+                    self._check_weight_transfer_engine()
+                    assert self.weight_transfer_engine is not None
+                    self.weight_transfer_engine.update_weights(local_update_info)
             except BaseException:
                 self._end_weight_update(refresh=False)
                 raise
 
     def _end_weight_update(self, refresh: bool) -> None:
-        assert self.weight_transfer_engine is not None
         self._weight_update_active = False
+        self._weight_update_lora_sink = None
         self._weight_update_kv_cache_loan.close()
-        self.weight_transfer_engine.reset_weight_update_target()
+        if self.weight_transfer_engine is not None:
+            self.weight_transfer_engine.reset_weight_update_target()
         if self._weight_update_is_draft and (
             (draft_model := self.get_draft_model()) is not None
         ):
             restore_quantized_lm_heads(draft_model, refresh=refresh)
 
-    def finish_weight_update(self) -> None:
-        """Finish the current weight update session."""
-        self._check_weight_transfer_engine()
-        assert self.weight_transfer_engine is not None
-
+    def finish_weight_update(self) -> dict[str, Any] | None:
+        """Finish the current weight update session; return the LoRA adapter it
+        loaded, if any, for the frontend to serve."""
         if not self._weight_update_active:
             raise RuntimeError(
                 "finish_weight_update called without a matching start_weight_update."
             )
+        lora_sink = self._weight_update_lora_sink
+        if lora_sink is None:
+            self._check_weight_transfer_engine()
 
         with set_current_vllm_config(self.vllm_config):
             try:
-                self.weight_transfer_engine.finish_weight_update()
+                if self.weight_transfer_engine is not None:
+                    self.weight_transfer_engine.finish_weight_update()
+                if lora_sink is not None and not self.add_lora(
+                    lora_sink.to_lora_request()
+                ):
+                    name = lora_sink.lora_adapter["lora_name"]
+                    raise RuntimeError(f"Failed to load LoRA adapter {name!r}.")
             except BaseException:
                 # a failed finish cannot be retried: end the session so that
                 # a new full update can start
@@ -1928,11 +1973,18 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
+            if lora_sink is not None:
+                spec = lora_sink.lora_adapter
+                keys = ("lora_name", "lora_int_id", "lora_path")
+                return {key: spec[key] for key in keys} | {
+                    "is_3d_lora_weight": spec.get("is_3d_lora_weight", False)
+                }
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
+        return None
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

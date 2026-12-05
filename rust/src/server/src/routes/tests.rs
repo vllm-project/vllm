@@ -1945,7 +1945,12 @@ where
     test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::new()),
-        |state| state,
+        |state| {
+            state.with_api_server_options(ApiServerOptions {
+                allow_runtime_lora_updating: true,
+                ..Default::default()
+            })
+        },
         script,
     )
     .await
@@ -13939,6 +13944,218 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn weight_transfer_routes_support_lora_and_multi_lora_revisions() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let mut methods = Vec::new();
+            let mut loaded = serde_json::Value::Null;
+            // 1-3: start/update/finish adapter_a (id=1)
+            // 4-5: start/finish adapter_b (id=2)
+            // 6-7: start/finish adapter_a again (id=1, new path)
+            for _ in 0..7 {
+                let utility = recv_engine_message(dealer).await;
+                assert_eq!(utility[0].as_ref(), &[0x03]);
+                let payload = decode_value(&utility[1]).expect("decode utility");
+                let array = payload.as_array().expect("utility array");
+                let call_id = array[1].as_u64().expect("call id");
+                let method = array[2].as_str().expect("method").to_string();
+                let args: serde_json::Value =
+                    rmpv::ext::from_value(array[3].clone()).expect("decode args");
+                // Workers report the adapter they loaded from finish_weight_update.
+                let rpc = args[0].as_str().unwrap_or_default().to_string();
+                if rpc == "start_weight_update" {
+                    let spec = &args[3]["lora_adapter"];
+                    loaded = json!({
+                        "lora_name": spec["lora_name"],
+                        "lora_int_id": spec["lora_int_id"],
+                        "lora_path": spec["lora_path"],
+                        "is_3d_lora_weight": spec["is_3d_lora_weight"],
+                    });
+                }
+                methods.push((method.clone(), args));
+                let result = if method != "collective_rpc" {
+                    utility_none_result()
+                } else if rpc == "finish_weight_update" {
+                    utility_result_value(vec![loaded.clone(), loaded.clone()])
+                } else {
+                    utility_result_value(vec![(), ()])
+                };
+                send_outputs(push, utility_outputs(call_id, result)).await;
+            }
+            assert_eq!(methods[0].1[0], "start_weight_update");
+            assert_eq!(methods[0].1[3]["lora_adapter"]["lora_name"], "adapter_a");
+            assert_eq!(methods[0].1[3]["lora_adapter"]["lora_int_id"], 1);
+            let path_a = methods[0].1[3]["lora_adapter"]["lora_path"].clone();
+            assert!(path_a.as_str().unwrap().starts_with("memory://adapter_a@"));
+            assert_eq!(methods[1].1[0], "update_weights");
+            assert_eq!(methods[2].1[0], "finish_weight_update");
+
+            assert_eq!(methods[3].1[0], "start_weight_update");
+            assert_eq!(methods[3].1[3]["lora_adapter"]["lora_name"], "adapter_b");
+            assert_eq!(methods[3].1[3]["lora_adapter"]["lora_int_id"], 2);
+            assert_eq!(methods[4].1[0], "finish_weight_update");
+
+            assert_eq!(methods[5].1[0], "start_weight_update");
+            assert_eq!(methods[5].1[3]["lora_adapter"]["lora_int_id"], 1);
+            assert_ne!(methods[5].1[3]["lora_adapter"]["lora_path"], path_a);
+            assert_eq!(methods[6].1[0], "finish_weight_update");
+        })
+    })
+    .await;
+
+    // 1. Update adapter_a
+    let start_a = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/start_weight_update")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"lora_adapter": {"lora_name": "adapter_a", "peft_config": {"r": 4}}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_a.status(), StatusCode::OK);
+    let start_a_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(start_a.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(start_a_json["lora_adapter"]["lora_int_id"], 1);
+
+    let upd_a = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/update_weights")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"update_info": {"names": ["w"]}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_a.status(), StatusCode::OK);
+
+    let fin_a = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin_a.status(), StatusCode::OK);
+
+    // 2. Update adapter_b -> both adapters listed in /v1/models
+    let start_b = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/start_weight_update")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"lora_adapter": {"lora_name": "adapter_b", "peft_config": {"r": 4}}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_b.status(), StatusCode::OK);
+    let fin_b = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin_b.status(), StatusCode::OK);
+
+    let models_resp = app
+        .call(Request::builder().method("GET").uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let models_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(models_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let model_ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert!(model_ids.contains(&"adapter_a"), "{model_ids:?}");
+    assert!(model_ids.contains(&"adapter_b"), "{model_ids:?}");
+
+    // 3. Second update of adapter_a reuses id=1 under a new path
+    let start_a2 = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/start_weight_update")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"lora_adapter": {"lora_name": "adapter_a", "peft_config": {"r": 4}}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_a2.status(), StatusCode::OK);
+    let fin_a2 = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fin_a2.status(), StatusCode::OK);
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_transfer_routes_reject_invalid_lora_specs() {
+    let (mut app, engine_task) =
+        test_admin_app_with_engine_script(|_, _| boxed_test_future(async move {})).await;
+
+    for invalid_body in [
+        json!({"lora_adapter": {"lora_name": "", "peft_config": {"r": 4}}}),
+        json!({"lora_adapter": {"lora_name": "Qwen/Qwen1.5-0.5B-Chat", "peft_config": {"r": 4}}}),
+        json!({"lora_adapter": {"lora_name": "bad_cfg", "peft_config": "not-an-object"}}),
+    ] {
+        let resp = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/start_weight_update")
+                    .header("content-type", "application/json")
+                    .body(Body::from(invalid_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid_body}");
+    }
+
+    drop(app);
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
         boxed_test_future(async move {
@@ -13990,6 +14207,51 @@ async fn weight_transfer_routes_reject_invalid_payloads_before_engine_calls() {
         );
     }
     engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_transfer_routes_serve_no_lora_when_workers_disagree() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let utility = recv_engine_message(dealer).await;
+            let payload = decode_value(&utility[1]).expect("decode utility");
+            let array = payload.as_array().expect("utility array");
+            let loaded = json!({
+                "lora_name": "adapter_a",
+                "lora_int_id": 1,
+                "lora_path": "memory://adapter_a@x",
+                "is_3d_lora_weight": false,
+            });
+            // One rank loaded the adapter and the other did not.
+            let result = utility_result_value(vec![loaded, serde_json::Value::Null]);
+            send_outputs(
+                push,
+                utility_outputs(array[1].as_u64().expect("call id"), result),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/finish_weight_update")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let response = app
+        .call(Request::builder().uri("/v1/models").body(Body::empty()).expect("build request"))
+        .await
+        .expect("call app");
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert!(!String::from_utf8_lossy(&body).contains("adapter_a"));
+    engine_task.await.expect("mock engine task");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

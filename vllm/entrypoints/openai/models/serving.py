@@ -4,6 +4,7 @@
 from asyncio import Lock
 from collections import defaultdict
 from http import HTTPStatus
+from typing import Any
 
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
@@ -23,6 +24,7 @@ from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
+from vllm.utils import random_uuid
 from vllm.utils.counter import AtomicCounter
 
 logger = init_logger(__name__)
@@ -243,9 +245,53 @@ class OpenAIServingModels:
                 return error_check_ret
 
             # Safe to delete now since we hold the lock
-            del self.lora_requests[lora_name]
+            lora_request = self.lora_requests.pop(lora_name)
+            if lora_request.lora_path.startswith("memory://"):
+                # Workers pin weight-update adapters until they are removed.
+                await self.engine_client.remove_lora(lora_request.lora_int_id)
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
+
+    async def prepare_lora_weight_update(
+        self, lora_name: str, peft_config: dict[str, Any], is_3d_lora_weight: bool
+    ) -> dict[str, Any]:
+        """Build the worker spec for a LoRA weight update session. Each session
+        gets a fresh `memory://` path, so prefix-cache keys never mix revisions."""
+        if not lora_name:
+            raise ValueError("'lora_name' must be a non-empty string.")
+        if self.is_base_model(lora_name):
+            raise ValueError(
+                f"The lora adapter '{lora_name}' conflicts with a served base model."
+            )
+        async with self.lora_resolver_lock[lora_name]:
+            existing = self.lora_requests.get(lora_name)
+            lora_int_id = (
+                existing.lora_int_id
+                if existing is not None
+                else self.lora_id_counter.inc(1)
+            )
+        return {
+            "lora_name": lora_name,
+            "lora_int_id": lora_int_id,
+            "lora_path": f"memory://{lora_name}@{random_uuid()}",
+            "peft_config": peft_config,
+            "is_3d_lora_weight": is_3d_lora_weight,
+        }
+
+    async def commit_lora_weight_update(self, spec: dict[str, Any]) -> None:
+        """Serve the adapter that a finished LoRA weight update loaded."""
+        async with self.lora_resolver_lock[spec["lora_name"]]:
+            self.lora_requests[spec["lora_name"]] = LoRARequest(
+                lora_name=spec["lora_name"],
+                lora_int_id=spec["lora_int_id"],
+                lora_path=spec["lora_path"],
+                is_3d_lora_weight=spec["is_3d_lora_weight"],
+            )
+        logger.info(
+            "Updated LoRA adapter weights: name '%s', path '%s'",
+            spec["lora_name"],
+            spec["lora_path"],
+        )
 
     async def _check_load_lora_adapter_request(
         self, request: LoadLoRAAdapterRequest

@@ -1547,9 +1547,13 @@ class AsyncLLM(EngineClient):
         """Release the trainer connection without shutting down inference."""
         await self.collective_rpc("shutdown_weight_transfer_engine")
 
-    async def start_weight_update(self) -> None:
-        """Start a new weight update."""
-        await self.collective_rpc("start_weight_update")
+    async def start_weight_update(
+        self, lora_adapter: dict[str, Any] | None = None
+    ) -> None:
+        """Start a new weight update, of `lora_adapter` if given."""
+        await self.collective_rpc(
+            "start_weight_update", kwargs={"lora_adapter": lora_adapter}
+        )
 
     async def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
@@ -1566,11 +1570,15 @@ class AsyncLLM(EngineClient):
             "update_weights", kwargs={"update_info": request.update_info}
         )
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        await self.collective_rpc("finish_weight_update")
+    async def finish_weight_update(
+        self, weight_version: str | None = None
+    ) -> list[Any]:
+        """Finish the weight update and set its version if provided; return each
+        worker's result."""
+        results = await self.engine_core.finish_weight_update_async()
         if weight_version is not None:
             await self.update_weight_version(weight_version)
+        return results
 
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
