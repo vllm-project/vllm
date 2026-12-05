@@ -7,6 +7,22 @@ import pytest
 
 
 @pytest.mark.asyncio
+async def test_input_list_validation_stops_at_first_invalid_item(
+    client: openai.AsyncOpenAI,
+):
+    valid_item = {"role": "user", "content": "hello"}
+    invalid_item = {"type": "message", "role": "user"}
+    with pytest.raises(openai.BadRequestError) as first:
+        await client.responses.create(input=[valid_item, invalid_item])
+    with pytest.raises(openai.BadRequestError) as multiple:
+        await client.responses.create(input=[valid_item, invalid_item, invalid_item])
+
+    first_message = first.value.response.json()["error"]["message"]
+    multiple_message = multiple.value.response.json()["error"]["message"]
+    assert multiple_message.splitlines()[0] == first_message.splitlines()[0]
+
+
+@pytest.mark.asyncio
 async def test_simple_input(client: openai.AsyncOpenAI):
     response = await client.responses.create(input="What is 13 * 24?")
     print(response)

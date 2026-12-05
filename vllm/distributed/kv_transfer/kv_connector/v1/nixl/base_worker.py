@@ -923,22 +923,25 @@ class NixlBaseConnectorWorker:
         explicit_backends = (config is not None and not sleep_mode) and (
             bool(ucx_backend_params) and "UCX" in self.nixl_backends
         )
+        # Backends to create on each agent, with their params.
+        self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
         if sleep_mode or explicit_backends:
             config = nixl_agent_config(backends=[], capture_telemetry=True)
         if config is not None and nixl_thread_sync_t is not None:
             # Handshake threads load remote agents while others post, and NIXL
             # only locks the agent given a sync mode. RW keeps posting concurrent.
             config.sync_mode = nixl_thread_sync_t.NIXL_THREAD_SYNC_RW
-        self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         if sleep_mode:
             # Keep slept pages unpinned, for this agent only; UCX_* env vars win.
-            self.nixl_wrapper.create_backend(
-                "UCX",
-                {
-                    "num_threads": str(num_threads),
-                    "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
-                    **ucx_backend_params,
-                },
+            self._nixl_backend_params.append(
+                (
+                    "UCX",
+                    {
+                        "num_threads": str(num_threads),
+                        "engine_config": "RCACHE_ENABLE=n,TLS=^cuda_ipc",
+                        **ucx_backend_params,
+                    },
+                )
             )
         elif explicit_backends:
             for backend in self.nixl_backends:
@@ -947,7 +950,14 @@ class NixlBaseConnectorWorker:
                     if not non_ucx_backends:
                         nixl_params["num_threads"] = str(num_threads)
                     nixl_params.update(ucx_backend_params)
-                self.nixl_wrapper.create_backend(backend, nixl_params)
+                self._nixl_backend_params.append((backend, nixl_params))
+        self._nixl_wrapper_cls = nixl_wrapper_cls
+        self._nixl_agent_config = config
+        # UCX caches routes for the life of the process, so an engine that
+        # prepares at startup creates its agent at checkpoint restore.
+        self._has_agent = not vllm_config.model_config.checkpoint_prepare_on_startup
+        if self._has_agent:
+            self.nixl_wrapper = self._create_nixl_wrapper()
         # Map of engine_id -> {(pp_rank, tp_rank): agent_name, ...}.
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
@@ -1089,11 +1099,20 @@ class NixlBaseConnectorWorker:
                     "hybrid KV cache layouts (HMA) only for attention KV without "
                     "MLA or CSA-linear caches; use NixlPushConnector for those."
                 )
-            # Mamba/SSM hybrid PP stages are not validated yet.
-            if self._has_mamba:
+            if self._has_mamba and self._TRANSFER_MODE != "push":
                 raise NotImplementedError(
-                    "NIXL connectors do not support pipeline_parallel_size > 1 "
-                    "with Mamba/SSM hybrid KV cache layouts yet."
+                    "NixlConnector (pull) does not support pipeline_parallel_size "
+                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
+                    "NixlPushConnector for those."
+                )
+            # A stage of SSM layers alone has no kernel blocks, so its block
+            # geometry cannot match a decoder that also holds attention.
+            if self._has_mamba and all(
+                isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
+            ):
+                raise NotImplementedError(
+                    "NixlPushConnector requires every pipeline stage of a "
+                    "Mamba/SSM hybrid to hold an attention layer."
                 )
         # Keep heartbeat handshakes to a PP-sharded producer notif-only.
         self._hb_handshake_notif_only = False
@@ -1114,6 +1133,8 @@ class NixlBaseConnectorWorker:
         # dst handles. A PP=1 remote is a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
         self._registered_descs: list[Any] = []
+        # Memory type -> (address, length, device, "") ranges to register.
+        self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
         self._kv_unregistered = False
 
         # In progress transfers.
@@ -1125,6 +1146,9 @@ class NixlBaseConnectorWorker:
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
+        # Requests whose send lease expired, reaped once per step in
+        # start_load_kv() and reported by the next get_transfer_results().
+        self._expired_send_reqs: set[ReqId] = set()
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -2130,10 +2154,8 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
-        for mem_type in sorted(set(region_mem_types)):
-            if mem_type == "DRAM" and self._skip_dram_xfer:
-                continue
-            ranges_for_mem_type = [
+        self._registration_ranges = {
+            mem_type: [
                 (start, end - start, device_id, "")
                 for (_, cache_mem_type), (
                     start,
@@ -2142,9 +2164,9 @@ class NixlBaseConnectorWorker:
                 ) in registration_ranges.items()
                 if cache_mem_type == mem_type
             ]
-            descs = self.nixl_wrapper.get_reg_descs(ranges_for_mem_type, mem_type)
-            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-            self._registered_descs.append(descs)
+            for mem_type in sorted(set(region_mem_types))
+            if not (mem_type == "DRAM" and self._skip_dram_xfer)
+        }
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
@@ -2162,6 +2184,16 @@ class NixlBaseConnectorWorker:
                 self._mamba_ssm_size,
                 set(self.block_len_per_layer),
             )
+
+        if self._has_agent:
+            self._register_with_nixl()
+
+    def _register_with_nixl(self) -> None:
+        """Register the KV regions with the agent and build the handshake payload."""
+        for mem_type, ranges in self._registration_ranges.items():
+            descs = self.nixl_wrapper.get_reg_descs(ranges, mem_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
 
         # Register local/src descr for NIXL xfer.
         self.src_xfer_handles_by_block_size[self.block_size], self.src_blocks_data = (
@@ -2234,6 +2266,10 @@ class NixlBaseConnectorWorker:
         self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
+        if self.xfer_handshake_metadata is None:
+            # First registration of an agent created at checkpoint restore.
+            self._register_with_nixl()
+            return
         if not self._kv_unregistered:
             return
         for descs in self._registered_descs:
@@ -2248,6 +2284,8 @@ class NixlBaseConnectorWorker:
             payload.agent_metadata_bytes, type=NixlAgentMetadata
         )
         agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
+        # A checkpoint restore gives the engine a new id.
+        agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
         self._kv_unregistered = False
 
@@ -3594,6 +3632,8 @@ class NixlBaseConnectorWorker:
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
+        done_sending.update(self._expired_send_reqs)
+        self._expired_send_reqs.clear()
 
         # Process receive failures reported by background threads. Each
         # producer already recorded a specific metric (handshake or
@@ -3717,10 +3757,6 @@ class NixlBaseConnectorWorker:
 
         self._sync_device_after_direct_recv(direct_device_recving)
 
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
-
-        self._cleanup_remote_engines()
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
@@ -3750,6 +3786,13 @@ class NixlBaseConnectorWorker:
     def _get_lease_lapsed_recvs(self, done_recving: set[ReqId]) -> set[ReqId]:
         """Completed receives whose remote lease may have lapsed mid-read."""
         return set()
+
+    def _step_housekeeping(self) -> None:
+        """Per-step work kept out of get_transfer_results(), which may be
+        polled between steps. Called at the end of start_load_kv()."""
+        # Reap expired leases, so as not to strand blocks on remote.
+        self._reap_expired_send_leases(self._expired_send_reqs)
+        self._cleanup_remote_engines()
 
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         """Reclaim expired send-side KV leases into `done_sending`.
@@ -4624,6 +4667,44 @@ class NixlBaseConnectorWorker:
             self.device_kv_caches = {}
             self.host_xfer_buffers = {}
             self._release_pinned_host_buffers()
+
+    def _create_nixl_wrapper(self) -> Any:
+        # Each restored copy of the process needs a new agent name.
+        wrapper = self._nixl_wrapper_cls(str(uuid.uuid4()), self._nixl_agent_config)
+        for backend, params in self._nixl_backend_params:
+            wrapper.create_backend(backend, params)
+        return wrapper
+
+    def checkpoint_prepare(self) -> None:
+        # Preparing is refused unless the agent is created at restore.
+        if self._has_agent:
+            logger.warning_once(
+                "This process created its NIXL agent at a checkpoint restore, so "
+                "a checkpoint of it cannot be restored. Preparing and restoring "
+                "in place still works."
+            )
+
+    def checkpoint_restore(self) -> None:
+        """Create a new agent under the restored engine id."""
+        if self._has_agent:
+            # Let pending handshakes finish, then drop the old agent's peers.
+            self._handshake_initiation_executor.submit(lambda: None).result()
+            self._release_local_xfer_handles()
+            for peer in list(self._remote_agents):
+                self._cleanup_remote_engine(peer, log_eviction=False)
+        self.nixl_wrapper = self._create_nixl_wrapper()
+        self._has_agent = True
+        engine_id = self.kv_transfer_config.engine_id
+        assert engine_id is not None
+        local_state: tuple[dict[EngineId, Any], ...] = (
+            self.kv_caches_base_addr,
+            self.dst_num_blocks,
+        )
+        for state in local_state:
+            state[engine_id] = state.pop(self.engine_id)
+        if self.transfer_topo is not None:
+            self.transfer_topo.engine_id = engine_id
+        self.engine_id = engine_id
 
     def shutdown(self) -> None:
         """Shutdown the connector worker."""

@@ -157,7 +157,7 @@ def _make_draft_vllm_config(
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
             )
-        if draft_quant_config.get_name() == "quark":
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
             draft_quant_config.apply_vllm_mapper(
                 WeightsMapper(
                     orig_to_new_prefix={
@@ -206,14 +206,27 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.mtp_start_layer_idx,
             self.num_mtp_layers,
         )
-        # The proposer replaces this with the target model's buffer.
+        # Shared by the draft QSA layers; the proposer replaces the top-k buffer
+        # (here and in every draft module) with the target model's.
         topk_indices_buffer = None
+        topk_positions_buffer = None
         if getattr(config, "indexer_n_heads", None) is not None:
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                get_qsa_topk_buffer_width(config),
-                dtype=torch.int32,
+                max_tokens, get_qsa_topk_buffer_width(config), dtype=torch.int32
             )
+            # Draft-only: the position each top-k row was selected at, kept
+            # with the rows across index-sharing steps.
+            spec_cfg = vllm_config.speculative_config
+            draft_hf_config = (
+                spec_cfg.draft_model_config.hf_config
+                if spec_cfg is not None and spec_cfg.draft_model_config is not None
+                else draft_vllm_config.model_config.hf_config
+            )
+            if getattr(draft_hf_config, "index_share_for_mtp_iteration", False):
+                topk_positions_buffer = torch.empty(max_tokens, dtype=torch.int64)
+        self.topk_indices_buffer = topk_indices_buffer
+        self.topk_positions_buffer = topk_positions_buffer
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
             # residual_linear_shared fusion: fc_embedding projects the token
             # embedding, fc_hidden (shared across HC branches) projects the
@@ -246,6 +259,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
                 for idx in range(self.num_mtp_layers)
             )
+        for attention in self._iter_qsa_attentions():
+            attention.topk_positions_buffer = topk_positions_buffer
         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
             self,
             Qwen4ExpSparseMoeBlock,
@@ -292,12 +307,24 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             attention.indexer.skip_topk = skip
 
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
-        """Keep each request's target-aligned step-0 sparse-index row."""
+        """Keep each request's target-aligned step-0 top-k row and its position."""
         num_rows = row_indices.numel()
-        for attention in self._iter_qsa_attentions():
-            buffer = attention.topk_indices_buffer
-            selected = buffer.index_select(0, row_indices)
-            buffer[:num_rows].copy_(selected)
+        for buffer in (self.topk_indices_buffer, self.topk_positions_buffer):
+            assert buffer is not None
+            buffer[:num_rows].copy_(buffer.index_select(0, row_indices))
+
+    def process_weights_after_loading(self) -> None:
+        buffers = (self.topk_indices_buffer, self.topk_positions_buffer)
+        if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -437,6 +464,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
+                quant_config=self.quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
 
