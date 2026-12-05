@@ -161,6 +161,7 @@ pub(super) fn render_request_with_media_order(
     reasoning: &ReasoningControl,
     tokenizer: Option<&SpecialTokenizer>,
 ) -> Result<(Prompt, Vec<MediaPartSource>)> {
+    super::reject_system_tools(request)?;
     let thinking_mode = if reasoning.is_enabled() {
         ThinkingMode::Thinking
     } else {
@@ -228,7 +229,7 @@ pub(super) fn render_request_with_media_order(
         render_index += 1;
 
         match message {
-            ChatMessage::System { content } => {
+            ChatMessage::System { content, .. } => {
                 if dialect == DsDialect::V41 && current_render_index > 0 {
                     out.control(SYSTEM_SP_TOKEN);
                 }

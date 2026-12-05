@@ -167,6 +167,8 @@ pub enum Error {
     ToolCallStreamInvariant { message: String },
     #[error("duplicate tool name `{name}`")]
     DuplicateToolName { name: String },
+    #[error("{message}")]
+    InvalidMessageTools { message: String },
     #[error("tool_choice requires at least one available tool")]
     ToolChoiceRequiresTools,
     #[error("tool_choice function `{name}` was not found in the available tools")]
@@ -199,6 +201,7 @@ impl Error {
             Self::MediaAfterPreprocessed { source, .. } => source.kind(),
             Self::EmptyMessages
             | Self::UnsupportedChatRole { .. }
+            | Self::InvalidMessageTools { .. }
             | Self::ToolReferenceNotFound { .. }
             | Self::InvalidMessages { .. } => ErrorKind::invalid_param("messages"),
             Self::UnsupportedContinueFinalMessage { .. }
