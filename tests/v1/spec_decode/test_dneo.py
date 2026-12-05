@@ -113,7 +113,8 @@ TRITON_ATTN = AttentionBackendEnum.TRITON_ATTN
     ("prefix_only", "requested", "expected"),
     [
         (True, None, TRITON_ATTN),
-        (True, ROCM_ATTN, TRITON_ATTN),
+        (True, TRITON_ATTN, TRITON_ATTN),
+        (True, ROCM_ATTN, ValueError),
         (False, None, None),
         (False, ROCM_ATTN, ROCM_ATTN),
     ],
@@ -129,6 +130,10 @@ def test_rocm_draft_backend_is_triton_only_under_prefix_only_attention(
         draft_model_config=SimpleNamespace(hf_config=hf_config),
         attention_backend=requested,
     )
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="TRITON_ATTN"):
+            DNeoSpeculatorConfig.apply_options(spec)
+        return
     DNeoSpeculatorConfig.apply_options(spec)
     assert spec.attention_backend == expected
 

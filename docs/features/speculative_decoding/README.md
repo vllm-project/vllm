@@ -92,7 +92,7 @@ was trained with it.
 
 On ROCm, a drafter with prefix-only attention runs on `TRITON_ATTN`:
 `ROCM_ATTN` reads the last keys from the in-flight queries instead of the KV
-cache. A different draft `attention_backend` is replaced, with a warning.
+cache. Setting a different draft `attention_backend` raises a `ValueError`.
 
 ## DFlash query layouts
 
