@@ -44,9 +44,9 @@ class InprocTrainerInitInfo(TrainerInitInfo):
 @dataclass
 class InprocWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     weights: Iterable[tuple[str, torch.Tensor]]
-    """Checkpoint-format `(name, tensor)` pairs, consumed once in order. A layerwise
-    reload may hold a tensor until its layer is complete, so keep yielded tensors
-    unchanged until `finish_weight_update`."""
+    """Checkpoint-format `(name, tensor)` pairs, consumed once in order. Each tensor
+    only needs to remain valid until the next item is pulled: direct reload writes
+    in place immediately, and the layerwise fallback clones each tensor on pull."""
 
 
 class InprocWeightTransferEngine(  # unref: ignore[unused-class]
@@ -95,7 +95,15 @@ class InprocWeightTransferEngine(  # unref: ignore[unused-class]
 
     @torch.no_grad()
     def receive_weights(self, update_info: InprocWeightTransferUpdateInfo) -> None:
-        self.model.load_weights(update_info.weights)
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        weights = update_info.weights
+        if not reloads_directly(self.model):
+            # Layerwise reload buffers a layer's tensors until the layer is
+            # complete, while a trainer iterator (e.g. ZeRO-3 gather or LoRA
+            # merge) may reuse or free a tensor on the next pull.
+            weights = ((name, tensor.detach().clone()) for name, tensor in weights)
+        self.model.load_weights(weights)
 
     def shutdown(self) -> None:
         pass
