@@ -76,6 +76,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_CHECKPOINT_MSG,
     LOOKUP_MSG,
     RESET_MSG,
     RESP_ERR,
@@ -2875,15 +2876,23 @@ class MooncakeStoreWorker:
         hit, load_masks = self._longest_hit(
             num_tokens, token_len, block_hashes, exists_set
         )
-        if self._selective_lease is None:
-            return hit
-        return self._selective_lease.lease_hit(
+        if self._selective_lease is not None:
+            hit = self._selective_lease.lease_hit(
+                block_hashes,
+                hit,
+                load_masks,
+                exists_set,
+                functools.partial(
+                    self._longest_hit, num_tokens, token_len, block_hashes
+                ),
+            )
+        hit.checkpoint_targets = self.coord.find_checkpoint_targets(
             block_hashes,
-            hit,
-            load_masks,
-            exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            num_tokens,
+            ExternalCachedBlockPool(self.hash_block_size, exists_set),
+            hit.hit_length,
         )
+        return hit
 
     def _longest_hit(
         self,
@@ -3052,13 +3061,15 @@ class LookupKeyServer:
                 all_frames = self.socket.recv_multipart(copy=False)
                 msg_type = bytes(all_frames[0])
 
-                if msg_type == LOOKUP_MSG:
+                if msg_type in {LOOKUP_MSG, LOOKUP_CHECKPOINT_MSG}:
                     num_tokens = int.from_bytes(all_frames[1], byteorder="big")
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
                     block_hashes = BlobBlockHashes(blob, hash_len)
                     try:
                         result = self.store_worker.lookup(num_tokens, block_hashes)
+                        if result is not None and msg_type == LOOKUP_MSG:
+                            result = replace(result, checkpoint_targets=())
                         self.socket.send(
                             RESP_ERR
                             if result is None
@@ -3204,7 +3215,7 @@ class LookupKeyClient:
             raise self._LookupExpired("Mooncake lookup expired while queued")
         hash_len = len(block_hashes[0]) if block_hashes else 0
         all_frames = (
-            LOOKUP_MSG,
+            LOOKUP_CHECKPOINT_MSG,
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),

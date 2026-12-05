@@ -249,6 +249,20 @@ class MooncakeStoreScheduler:
             # Lookup not ready yet; scheduler will retry on a later step.
             return None, False
         num_external_hit_tokens = lookup_result.hit_length
+        if lookup_result.checkpoint_targets and not request.skip_reading_external_kv:
+            restored = max(num_computed_tokens, num_external_hit_tokens)
+            checkpoint_target = max(
+                (
+                    target
+                    for target in lookup_result.checkpoint_targets
+                    if restored < target < request.num_prompt_tokens
+                    and target % self._block_size == 0
+                ),
+                default=0,
+            )
+            request.shared_prefix_boundary = max(
+                request.shared_prefix_boundary, checkpoint_target
+            )
 
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0

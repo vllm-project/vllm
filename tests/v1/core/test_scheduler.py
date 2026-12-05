@@ -9192,10 +9192,14 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    model: str = "facebook/opt-125m",
+    prefix_cache_retention_interval: int | None = None,
+    connector_name: str = "MockKVConnector",
+    lookup_async: bool = False,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
-        model="facebook/opt-125m", dtype="float16", seed=42, skip_tokenizer_init=True
+        model=model, dtype="float16", seed=42, skip_tokenizer_init=True
     )
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -9212,11 +9216,12 @@ def _create_hybrid_mamba_connector_scheduler(
             enable_prefix_caching=True,
         ),
         kv_transfer_config=KVTransferConfig(
-            kv_connector="MockKVConnector",
+            kv_connector=connector_name,
             kv_role="kv_both",
             kv_connector_extra_config={
                 "matched_tokens": matched_tokens,
                 "is_async": False,
+                "lookup_async": lookup_async,
                 "supports_divergent_local_hybrid_hits": supports_divergent_hits,
             },
         ),
@@ -9225,6 +9230,7 @@ def _create_hybrid_mamba_connector_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
         kv_cache_groups=[
             new_kv_cache_group(
                 ["fa"],
@@ -10291,3 +10297,100 @@ def test_ec_eviction_discarded_when_encoder_input_is_missing():
 
     scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
     publisher.publish.assert_not_called()
+
+
+@pytest.mark.parametrize("wait", ["none", "lookup", "allocation"])
+def test_mooncake_checkpoint_hint_reaches_original_core_after_retry(
+    monkeypatch, tmp_path, wait
+):
+    """A CPU hint must create a reusable junction even after GPU eviction."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        scheduler as mooncake_scheduler,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeLookupResult,
+    )
+
+    class ExternalLookupService:
+        def __init__(self, *args):
+            self.replies = iter(
+                [None, MooncakeLookupResult(0, checkpoint_targets=(64,))]
+                if wait == "lookup"
+                else [MooncakeLookupResult(0, checkpoint_targets=(64,))] * 2
+            )
+
+        def prefetch(self, *args):
+            return False
+
+        def lookup(self, *args, **kwargs):
+            return next(self.replies)
+
+        def discard(self, *args):
+            pass
+
+    monkeypatch.setattr(mooncake_scheduler, "LookupKeyClient", ExternalLookupService)
+    model_path = tmp_path / "model"
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=8192
+    ).save_pretrained(model_path)
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        0,
+        model=str(model_path),
+        prefix_cache_retention_interval=0,
+        supports_divergent_hits=False,
+        connector_name="MooncakeStoreConnector",
+        lookup_async=wait == "lookup",
+    )
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    null_id = pool.null_block.block_id
+    held = []
+    fa_ids = []
+    if wait != "none":
+        (fill,) = create_requests(
+            num_requests=1,
+            num_tokens=64,
+            same_prompt=True,
+            block_size=16,
+            req_ids=["mooncake-fill"],
+        )
+        manager.allocate_slots(fill, 64)
+        fill.num_computed_tokens = 64
+        fa_ids, mamba_ids = manager.get_block_ids(fill.request_id)
+        manager.free(fill)
+        pool.evict_blocks(set(mamba_ids) - {null_id})
+        if wait == "allocation":
+            fa_blocks = [pool.blocks[i] for i in fa_ids if i != null_id]
+            pool.touch(fa_blocks)
+            held = pool.get_new_blocks(pool.get_num_free_blocks())
+            pool.free_blocks(fa_blocks)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=112,
+        same_prompt=True,
+        block_size=16,
+        req_ids=["mooncake-replay"],
+    )
+    scheduler.add_request(request)
+    if wait != "none":
+        assert not scheduler.schedule().num_scheduled_tokens
+        pool.evict_blocks(set(fa_ids) - {null_id})
+        if held:
+            pool.free_blocks(held)
+        _, local, shared = manager.get_computed_blocks(request)
+        assert local == shared == 0
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 0
+    assert output.num_scheduled_tokens[request.request_id] == 64
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+    (sibling,) = create_requests(
+        num_requests=1,
+        num_tokens=112,
+        same_prompt=True,
+        block_size=16,
+        req_ids=["mooncake-sibling"],
+    )
+    assert manager.get_computed_blocks(sibling)[1] == 64

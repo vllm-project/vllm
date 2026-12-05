@@ -2348,6 +2348,99 @@ def test_failed_save_releases_hbm_only_after_every_worker_finishes():
     assert not scheduler.has_pending_push_work()
 
 
+@pytest.mark.parametrize(
+    "hit, local, gpu_target, expected",
+    [
+        (0, 0, 0, 64),
+        (32, 0, 0, 64),
+        (64, 0, 0, 0),
+        (0, 80, 0, 0),
+        (0, 0, 32, 64),
+        (0, 0, 80, 80),
+    ],
+)
+def test_checkpoint_target_is_merged_without_extending_recovery(
+    monkeypatch, hit, local, gpu_target, expected
+):
+    """An external save hint changes the checkpoint stop, not reusable tokens."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        scheduler as scheduler_module,
+    )
+
+    class LookupService:
+        def __init__(self, *args):
+            pass
+
+        def lookup(self, *args, **kwargs):
+            return MooncakeLookupResult(hit, checkpoint_targets=(0, 17, 64, 96))
+
+    monkeypatch.setattr(scheduler_module, "LookupKeyClient", LookupService)
+    scheduler = MooncakeStoreScheduler(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+            ),
+        ),
+        _make_mamba_hybrid_kv_cache_config(),
+    )
+    request = Request(
+        request_id="external-shared-prefix",
+        prompt_token_ids=list(range(96)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+    )
+    request.shared_prefix_boundary = gpu_target
+    need, _ = scheduler.get_num_new_matched_tokens(request, local)
+    assert need == max(0, hit - local)
+    assert request.shared_prefix_boundary == expected
+    if hit > local:
+        assert scheduler.load_specs[request.request_id].kvpool_cached_tokens == hit
+    else:
+        assert request.request_id not in scheduler.load_specs
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        SamplingParams(max_tokens=1, skip_reading_prefix_cache=True),
+        SamplingParams(max_tokens=1, prompt_logprobs=1),
+    ],
+)
+def test_checkpoint_target_skips_external_hint_for_bounded_reads(monkeypatch, params):
+    """Requests excluding external KV also exclude its advisory save positions."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+        scheduler as scheduler_module,
+    )
+
+    class LookupService:
+        def __init__(self, *args):
+            pass
+
+        def lookup(self, *args, **kwargs):
+            return MooncakeLookupResult(0, checkpoint_targets=(64,))
+
+    monkeypatch.setattr(scheduler_module, "LookupKeyClient", LookupService)
+    scheduler = MooncakeStoreScheduler(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            cache_config=CacheConfig(block_size=16, enable_prefix_caching=True),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+            ),
+        ),
+        _make_mamba_hybrid_kv_cache_config(),
+    )
+    request = Request(
+        request_id="bounded-prefix",
+        prompt_token_ids=list(range(96)),
+        sampling_params=params,
+        pooling_params=None,
+    )
+    assert request.skip_reading_external_kv
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert request.shared_prefix_boundary == 0
 def _make_first_decode_step_output(
     *, prompt_len: int, num_drafts: int
 ) -> tuple[SimpleNamespace, SimpleNamespace]:
