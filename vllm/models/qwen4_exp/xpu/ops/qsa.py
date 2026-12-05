@@ -19,36 +19,8 @@ from .qsa_indexer import (
 
 @triton.jit
 def _maybe_dequant(tile):
-    if tile.dtype == tl.uint8:
-        # e4m3 bytes below sm_89 (no Triton fp8e4nv pointer type): sign to bit
-        # 15, exp+mantissa to bits 13..7 gives the fp16 of x * 2^-8. Exact for
-        # every finite code; the two NaN codes decode to +-480 after the host
-        # scale instead of NaN. Decodes four bytes per 32-bit register: the
-        # rotate moves each byte's bits 6..1 to 5..0 and its bit 0 to bit 7 of
-        # the byte below, lop3 restores the sign bits, prmt pairs high and low
-        # bytes, and the mask clears the sign copy at bit 14 and bits 6..0.
-        # pack=4 puts element k in byte k of $2 and half k of ($0, $1), the
-        # same lane mapping as Triton's own sm<89 fp8 -> fp16 asm.
-        return tl.inline_asm_elementwise(
-            asm="""
-            {
-            .reg .b32 rot, high;
-            shf.r.wrap.b32 rot, $2, $2, 1;
-            lop3.b32 high, $2, rot, 0x80808080, 0xE4;
-            prmt.b32 $0, rot, high, 0x5043;
-            prmt.b32 $1, rot, high, 0x7261;
-            and.b32 $0, $0, 0xBF80BF80;
-            and.b32 $1, $1, 0xBF80BF80;
-            }
-            """,
-            constraints="=r,=r,r",
-            args=[tile],
-            dtype=tl.float16,
-            is_pure=True,
-            pack=4,
-        )
-    elif tile.dtype == tl.float8e4nv:
-        return tile.to(tl.float16)
+    if tile.dtype == tl.float8e4nv:
+        return tile.to(tl.bfloat16)
     else:
         return tile
 
@@ -131,10 +103,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
-    # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
-    if query.dtype == tl.uint8:
-        query = _maybe_dequant(query)
-
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
@@ -191,12 +159,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[None, :],
             other=0.0,
         )
-        # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
-        # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
-        # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
-        # Below sm_89, dequant K to fp16 to match the upcast Q.
-        if keys.dtype != query.dtype:
-            keys = _maybe_dequant(keys)
         values = tl.load(
             v_cache_ptr
             + safe_page[:, None] * stride_v_block
@@ -206,9 +168,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[:, None],
             other=0.0,
         )
-        # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
-        # softmax) so fp16 has the range, its wider mantissa is more
-        # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
         values = _maybe_dequant(values)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
@@ -590,9 +549,9 @@ def qsa_sparse_paged_attention(
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
 
-    An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
-    below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
-    either on load. k_scale/v_scale are the layer's per-tensor dequant scales
+    Q and K/V have matching BF16 or FP8-e4m3 dtypes. V is converted to BF16
+    for the PV dot.
+    k_scale/v_scale are the layer's per-tensor dequant scales
     as host floats (e.g. layer._k_scale_float/_v_scale_float): k_scale is
     pre-multiplied into the softmax scale and v_scale becomes the kernel's
     output scale, so the kernel needs no device scale buffers.
@@ -632,26 +591,17 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
+    assert q.dtype == k_cache.dtype
+    assert q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
     is_fp8 = k_cache.dtype != torch.bfloat16
     if is_fp8:
+        assert k_cache.dtype == torch.float8_e4m3fn
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
         # and pass V's dequant scale as the kernel's output scale.
         softmax_scale = (head_dim**-0.5) * float(k_scale)
         output_scale = float(v_scale)
-        if k_cache.dtype == torch.uint8:
-            # Below sm_89 Triton lacks fp8e4nv pointers, so Q goes as raw bytes
-            # too. _maybe_dequant yields x * 2^-8 for Q, K and V: fold 2^16
-            # into the scores and 2^8 into the output.
-            assert q.dtype == torch.float8_e4m3fn
-            q = q.view(torch.uint8)
-            softmax_scale *= 256.0 * 256.0
-            output_scale *= 256.0
-        else:
-            assert k_cache.dtype == torch.float8_e4m3fn
-            assert q.dtype == torch.float8_e4m3fn
     else:
-        assert q.dtype == torch.bfloat16
         softmax_scale = head_dim**-0.5
         output_scale = 1.0
     assert indices.dtype == block_table.dtype == torch.int32
@@ -833,15 +783,9 @@ def warmup_qsa_sparse_paged_attention(
     selection_width = qsa_selection_width(block_topk, compress_ratio)
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
-    # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
-    # over: an e4m3 view on sm_89+, the raw bytes below.
-    is_fp8 = kv_cache.dtype == torch.uint8
-    fp8_dtype = (
-        torch.float8_e4m3fn
-        if current_platform.has_device_capability(89)
-        else torch.uint8
+    cache_dtype = (
+        torch.float8_e4m3fn if kv_cache.dtype == torch.uint8 else key_cache.dtype
     )
-    cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
@@ -858,7 +802,7 @@ def warmup_qsa_sparse_paged_attention(
     num_rows = 16
     num_requests = 16
     q_ptr = TritonWarmupTensor(
-        cache_dtype if is_fp8 else torch.bfloat16,
+        cache_dtype,
         shape=(num_rows, num_query_heads, head_dim),
     )
     k_cache_ptr = TritonWarmupTensor(
