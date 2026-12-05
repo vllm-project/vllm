@@ -332,6 +332,7 @@ def unpack_wheel(
             ddir=str(site_packages),
             quiet=1,
             force=True,
+            workers=0,
         )
         if not ok:
             raise RuntimeError(f"Bytecode compilation failed under {py_site}")

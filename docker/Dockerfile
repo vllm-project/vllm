@@ -443,7 +443,8 @@ ENV CARGO_BUILD_JOBS=default
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh \
+    && rm -rf rust/target
 
 #################### STAGE: build-deps ####################
 # Build requirements shared by csrc-build and build. Reruns only when base or
@@ -586,8 +587,6 @@ FROM build-deps AS build
 
 WORKDIR /workspace
 
-# Copy pre-built csrc wheel directly from the slim scratch stage
-COPY --from=csrc-wheels /dist /precompiled-wheels
 # Exclude .git (~362 MB) so it is not exported in the mode=max cache
 # layer on every commit; the RUNs below bind-mount .git when needed.
 COPY --exclude=.git . .
@@ -617,11 +616,13 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Build the vLLM wheel
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=.git,target=.git \
+    --mount=type=bind,from=csrc-wheels,src=/dist,target=/precompiled-wheels \
     if [ "${vllm_target_device}" = "cuda" ]; then \
         export VLLM_USE_PRECOMPILED=1; \
         export VLLM_PRECOMPILED_WHEEL_LOCATION=$(ls /precompiled-wheels/*.whl); \
     fi && \
-    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38
+    python3 setup.py bdist_wheel --dist-dir=dist --py-limited-api=cp38 && \
+    rm -rf build *.egg-info
 
 # Record the wheel checksum so downstream stages can bust their layer cache
 # when the wheel changes, without copying the wheel itself into the image.
