@@ -990,6 +990,47 @@ def test_same_mamba_output_apc_on_vs_off(
     )
 
 
+@pytest.mark.parametrize("model", [HYBRID_MODELS[0]])
+def test_apc_no_self_preemption_at_kv_cache_capacity(
+    vllm_runner,
+    model: str,
+) -> None:
+    max_tokens = 32
+    kwargs = dict(
+        model_name=model,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        block_size=None,
+        enforce_eager=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=512,
+        gpu_memory_utilization=0.4,
+        disable_log_stats=False,
+        attention_backend=ATTN_BACKEND,
+    )
+    with vllm_runner(
+        max_model_len=-1, kv_cache_memory_bytes=32 * 2**20, **kwargs
+    ) as vllm_model:
+        max_model_len = vllm_model.llm.llm_engine.vllm_config.model_config.max_model_len
+        prompt = [100 + i * 7919 % 20000 for i in range(max_model_len - max_tokens)]
+        outputs = vllm_model.generate_greedy([prompt], max_tokens)
+        num_preemptions = sum(
+            m.value
+            for m in vllm_model.llm.get_metrics()
+            if m.name == "vllm:num_preemptions"
+        )
+    with vllm_runner(max_model_len=max_model_len, **kwargs) as vllm_model:
+        expected = vllm_model.generate_greedy([prompt], max_tokens)
+
+    assert num_preemptions == 0
+    check_outputs_equal(
+        outputs_0_lst=expected,
+        outputs_1_lst=outputs,
+        name_0="ample_kv_cache",
+        name_1="kv_cache_at_capacity",
+    )
+
+
 # we have to use a real large model to get reasonable results
 # the model can't be a hybrid model as we need block_size 16
 @pytest.mark.parametrize("model", ["vllm/mamba2-1.3b-hf"])
