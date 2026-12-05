@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -56,6 +57,7 @@ from .ops.attention import (
     gate_sink,
     plan_attention,
     plan_decode_attention,
+    plan_triton_prefill_splits,
     rel_decode_attention,
 )
 from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
@@ -499,6 +501,59 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 num_decodes,
             )
         if num_decode_tokens < num_tokens:
+            if (
+                not current_platform.has_device_capability(90)
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                if md is None:
+                    output[num_decode_tokens:].zero_()
+                    return
+                nt = md.num_actual_tokens - num_decode_tokens
+                if nt <= 0:
+                    output[num_decode_tokens:].zero_()
+                    return
+                cu_q = md.query_start_loc[num_decodes:]
+                if num_decodes:
+                    cu_q = cu_q - num_decode_tokens
+                key_cache, value_cache = self._split_kv_cache(kv_cache)
+                prefill_seqlens = md.seq_lens_cpu[num_decodes:]
+                prefill_qlens = md.query_lens_cpu[num_decodes:]
+                num_splits = plan_triton_prefill_splits(
+                    self.is_local,
+                    nt,
+                    int(prefill_qlens.max())
+                    if prefill_qlens.size
+                    else md.max_query_len,
+                    int(prefill_seqlens.max()) if prefill_seqlens.size else 0,
+                    int(prefill_seqlens.size),
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    fp8_sw=(
+                        key_cache.dtype == torch.float8_e4m3fn
+                        and not current_platform.supports_fp8()
+                    ),
+                )
+                end = num_decode_tokens + nt
+                rel_decode_attention(
+                    clipped_q[num_decode_tokens:end],
+                    key_cache,
+                    value_cache,
+                    rel_logits[num_decode_tokens:],
+                    gate[num_decode_tokens:end],
+                    sinks[num_decode_tokens:end],
+                    output[num_decode_tokens:end],
+                    block_table=md.block_table[num_decodes:],
+                    cache_seqlens=md.seq_lens[num_decodes:],
+                    cu_seqlens_q=cu_q,
+                    max_query_len=md.max_query_len,
+                    num_actual_tokens=nt,
+                    softmax_scale=self.scaling,
+                    is_local=self.is_local,
+                    num_splits=num_splits,
+                )
+                output[end:].zero_()
+                return
             out = q.new_empty(
                 (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
                 dtype=torch.float32,

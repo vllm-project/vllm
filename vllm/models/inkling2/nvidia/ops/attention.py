@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from packaging import version
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -23,7 +24,7 @@ from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
 from . import use_sm100_kernels
-from .attention_sm90 import MODE_GATED, MODE_PARTIAL, rel_attention
+from .attention_sm90 import MODE_GATED, MODE_PARTIAL, _block_m, rel_attention
 
 TRITON_39 = HAS_TRITON and (version.parse(triton.__version__) >= version.parse("3.9.0"))
 
@@ -1233,6 +1234,9 @@ def _decode_attention(
 ) -> None:
     """Launch `_rel_verify_kernel` (and the combine for several splits);
     `rel_gate_sinks` None is the draft mode, `window` 0 a full layer."""
+    if num_actual_tokens <= 0:
+        out.zero_()
+        return
     num_tokens, num_heads, head_dim = q.shape
     num_blocks, page, num_kv_heads = key_cache.shape[:3]
     group = num_heads // num_kv_heads
@@ -1244,7 +1248,6 @@ def _decode_attention(
     else:
         rel_logits, gate, sinks = rel_gate_sinks
         extent = rel_logits.shape[2] - 2 * _FA4_BLOCK_N
-    assert max_query_len <= _VERIFY_BLOCK_M // group
     assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
     assert q.stride(1) == head_dim and q.stride(2) == 1
     assert out.is_contiguous()
@@ -1256,7 +1259,7 @@ def _decode_attention(
     lse_part = q.new_empty(
         (0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32
     )
-    if use_sm100_kernels():
+    if use_sm100_kernels() and max_query_len <= _VERIFY_BLOCK_M // group:
         _launch_rel_verify(
             q,
             key_cache,
@@ -1405,3 +1408,45 @@ def _launch_rel_verify(
         num_warps=4,
         launch_pdl=True,
     )
+
+
+def plan_triton_prefill_splits(
+    is_local: bool,
+    num_tokens: int,
+    max_query_len: int,
+    max_seqlen_k: int,
+    num_reqs: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    *,
+    fp8_sw: bool = False,
+) -> int:
+    """Power-of-two KV splits in `{1, 2, 4, 8, 16}` for underfilled full-layer
+    Triton prefill on SM8x."""
+    if (
+        is_local
+        or envs.VLLM_BATCH_INVARIANT
+        or max_seqlen_k < 2048
+        or max_query_len <= 0
+        or num_tokens <= 0
+        or num_reqs <= 0
+    ):
+        return 1
+    group = num_heads // num_kv_heads
+    if group <= 0 or group > 128:
+        return 1
+    base_bm = _block_m(max_query_len, group)
+    if fp8_sw and group <= 64:
+        base_bm = min(base_bm, 64)
+    base_ctas = triton.cdiv(max_query_len, base_bm // group) * num_kv_heads * num_reqs
+    num_sms = num_compute_units()
+    if base_ctas * 10 >= num_sms * 9:
+        return 1
+    split_bm = 64 if (base_bm >= 128 and group <= 64) else base_bm
+    split_ctas = triton.cdiv(max_query_len, split_bm // group) * num_kv_heads * num_reqs
+    max_mem = max(1, (2**28) // max(num_tokens * num_heads * head_dim * 4, 1))
+    max_kv = max(1, max_seqlen_k // (64 * 32))
+    want = max(1, triton.cdiv(8 * num_sms, max(split_ctas, 1)))
+    cap = min(16, max_mem, max_kv, want)
+    return 1 << (cap.bit_length() - 1) if cap >= 2 else 1
