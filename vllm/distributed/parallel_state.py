@@ -2277,6 +2277,7 @@ def initialize_model_parallel(
                 and not engram_config.embedding_across_dp
             )
         )
+        and not engram_config.mooncake_config_path
         and not enable_elastic_ep
     ):
         if (

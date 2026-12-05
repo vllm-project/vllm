@@ -170,6 +170,86 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 Qwen4Exp PLE tables use ETP sharding by default. On NVIDIA they can also use
 the cross-engine Engram pool described below.
 
+## Node-sharded Mooncake storage
+
+Mooncake can hold one logical Engram table across multiple storage nodes while
+each vLLM worker keeps only its small lookup buffers. This placement supports
+both DeepSeek V4.1 Engram and Qwen4-Exp PLE, including the Qwen3.8-Flash-Next
+checkpoint family. Storage-node ownership is independent of TP and DP: each
+node publishes a contiguous range of complete hash heads. Mooncake resolves
+local and remote rows while vLLM preserves each model's existing TP/ETP
+computation ownership, collectives, quantization, and prefetch behavior.
+
+Set `mooncake_config_path` to a JSON file. Automatic placement uses the same
+file on every storage node:
+
+```bash
+export NCCL_CUMEM_ENABLE=1
+export MOONCAKE_MASTER=master-host:50051
+# Optional. Engram does not set a NIC filter; NCCL uses this when present.
+# export NCCL_IB_HCA=mlx5_0
+
+vllm serve <engram-checkpoint> \
+  --engram-config '{"mooncake_config_path":"/mnt/config/engram-node.json"}'
+```
+
+```json
+{
+  "backend": "deepep_rdma",
+  "assignment": "auto",
+  "group_size": 2
+}
+```
+
+`group_size` counts storage nodes, not GPUs. Auto mode does not accept
+`group_id` or `shard_id`; Mooncake Master forms the group as nodes register.
+Manual placement uses one group ID and distinct shard IDs:
+
+```json
+{
+  "backend": "deepep_rdma",
+  "assignment": "manual",
+  "group_size": 2,
+  "group_id": "engram-a",
+  "shard_id": 0
+}
+```
+
+`timeout` is the only other user field, in seconds. Master connectivity is
+`MOONCAKE_MASTER`, or `master_server_address` in the JSON file named by
+`MOONCAKE_CONFIG_PATH`. NIC selection follows NCCL, including `NCCL_IB_HCA`
+when it is set. The removed `rdma_device` argument is rejected.
+
+vLLM derives the rest of `EngramStoreConfig` and rejects those fields in JSON.
+`caller_id` is the dense local worker rank, not the CUDA ordinal visible in
+the worker process. `num_callers` is the number of local workers in this
+engine; every storage node must launch the same number. One engine is one
+storage node, so do not colocate independent engines as callers of the same
+node. `node_id` comes from `MOONCAKE_HOST_ID` or the hostname, plus the
+engine's assigned physical GPU IDs when vLLM has them. Set `MOONCAKE_HOST_ID`
+when hostnames are not unique. `max_lookup_rows` is a caller-local bound from
+the scheduler token limit, CUDA graph capture sizes, speculative draft width,
+and the attention-DP gather factor, multiplied by the hash-head count.
+
+Constructing the store joins Master and waits until the group is complete.
+Weight loading then reads `store.shard_id` and `store.group_size`; auto mode
+does not take a shard from the JSON. After loading the owned rows, vLLM calls
+`populate_and_sync(local_tables, table_owners=...)`. All nodes must reach model
+initialization together. `NCCL_CUMEM_ENABLE=1` must already be set; vLLM does
+not override it.
+
+This path requires the EngramStoreConfig API on Mooncake main from
+[Mooncake #5129](https://github.com/kvcache-ai/Mooncake/pull/5129). The separate
+[large-local-table offset fix](https://github.com/magicYang1573/Mooncake/pull/1)
+is still required when one local table
+exceeds 2 GiB, as common Qwen PLE layouts do. Authenticated masters use
+`MC_METADATA_HTTP_TOKEN` on every worker. vLLM closes stores after model CUDA
+graphs have been released.
+
+Mooncake storage is an alternative to `disk_offload`, `dp_shared_memory`,
+`use_thp`, and `embedding_across_dp`. Pipeline parallelism, elastic EP, and
+Qwen NVFP4 PLE rows are not supported yet.
+
 ## Sharing host tables across DP replicas
 
 When the tables are CPU-offloaded and DP replicas are co-located on one node,
@@ -277,3 +357,5 @@ engine means restarting the group.
   unsupported with elastic expert parallelism.
 - MXFP4 tables use BF16 row exchange when DP-sharded; the batched FP8
   exchange optimization is disabled for these tables.
+- Mooncake Engram currently supports DeepSeek V4.1 FP8/ue8m0 rows and Qwen
+  BF16 or FP8 PLE rows, but not Qwen NVFP4 rows.
