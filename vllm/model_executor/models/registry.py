@@ -101,9 +101,9 @@ _TEXT_GENERATION_MODELS = {
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
-    "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
-    "ExaoneMoeForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
-    "ExaoneMoEForCausalLM": ("exaone_moe", "ExaoneMoeForCausalLM"),
+    "Exaone4ForCausalLM": ("vllm.models.exaone", "Exaone4ForCausalLM"),
+    "ExaoneMoeForCausalLM": ("vllm.models.exaone", "ExaoneMoeForCausalLM"),
+    "ExaoneMoEForCausalLM": ("vllm.models.exaone", "ExaoneMoeForCausalLM"),
     "FalconForCausalLM": ("falcon", "FalconForCausalLM"),
     "FalconH1ForCausalLM": ("falcon_h1", "FalconH1ForCausalLM"),
     "FlintForCausalLM": ("vllm.models.flint", "FlintForCausalLM"),
@@ -396,7 +396,7 @@ _MULTIMODAL_MODELS = {
         "Ernie4_5_VLMoeForConditionalGeneration",
     ),
     "Exaone4_5_ForConditionalGeneration": (
-        "exaone4_5",
+        "vllm.models.exaone",
         "Exaone4_5_ForConditionalGeneration",
     ),  # noqa: E501
     "FireRedASR2ForConditionalGeneration": (
@@ -764,8 +764,8 @@ _SPECULATIVE_DECODING_MODELS = {
     "InklingMTPModel": ("vllm.models.inkling", "InklingMTP"),
     "Gemma4MTPModel": ("gemma4_mtp", "Gemma4MTP"),
     "ErnieMTPModel": ("ernie_mtp", "ErnieMTP"),
-    "ExaoneMoeMTP": ("exaone_moe_mtp", "ExaoneMoeMTP"),
-    "Exaone4_5_MTP": ("exaone4_5_mtp", "Exaone4_5_MTP"),
+    "ExaoneMoeMTP": ("vllm.models.exaone", "ExaoneMoeMTP"),
+    "Exaone4_5_MTP": ("vllm.models.exaone", "Exaone4_5_MTP"),
     "NemotronHMTPModel": ("nemotron_h_mtp", "NemotronHMTP"),
     "Nemotron3_5TranscribeMTPModel": (
         "nemotron3_5_transcribe",

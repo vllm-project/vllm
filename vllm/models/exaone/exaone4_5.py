@@ -1,151 +1,98 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# ruff: noqa: E501
+"""EXAONE 4.5: EXAONE 4.0 with a Qwen2.5-VL vision tower.
 
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Inference-only EXAONE-4.5 model compatible with HuggingFace weights."""
+Only the vision blocks differ from Qwen2.5-VL: GQA, RMSNorm and a SwiGLU MLP.
+"""
 
-from collections.abc import Callable, Iterable
-from functools import partial
+import copy
 
 import einops
 import torch
 import torch.nn as nn
-from transformers.models.exaone4_5 import (
-    Exaone4_5_Config,
-    Exaone4_5_Processor,
+from transformers.models.exaone4_5 import Exaone4_5_Config, Exaone4_5_Processor
+from transformers.models.exaone4_5.configuration_exaone4_5 import (
+    Exaone4_5_VisionConfig,
 )
-from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_VisionConfig
 
 from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,
     support_torch_compile,
 )
 from vllm.config import VllmConfig
-from vllm.distributed import parallel_state
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed import utils as dist_utils
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding.common import (
-    ApplyRotaryEmb,
-)
-from vllm.model_executor.models.exaone4 import Exaone4GatedMLP as Exaone4_5_VisionMLP
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VisionTransformer,
     Qwen2_5_VLForConditionalGeneration,
+)
+from vllm.model_executor.models.qwen2_vl import (
+    Qwen2VLDummyInputsBuilder,
+    Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
 )
-from vllm.multimodal import MULTIMODAL_REGISTRY
-
-from .qwen2_vl import Qwen2VLDummyInputsBuilder as Exaone4_5_DummyInputsBuilder
-from .qwen2_vl import Qwen2VLMultiModalProcessor as Exaone4_5_MultiModalProcessor
-from .utils import (
-    AutoWeightsLoader,
+from vllm.model_executor.models.utils import (
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
 )
+from vllm.model_executor.models.vision import is_vit_use_data_parallel
+from vllm.multimodal import MULTIMODAL_REGISTRY
 
-# === Vision Encoder === #
+from .layers import ExaoneGatedMLP
 
 
-class EXAONE4_5_VisionAttention(nn.Module):
+class Exaone4_5_VisionAttention(nn.Module):
     def __init__(
         self,
         embed_dim: int,
         num_heads: int,
         num_kv_heads: int,
-        projection_size: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        use_data_parallel: bool = False,
     ) -> None:
         super().__init__()
-        # Per attention head and per partition values.
-        self.tp_size = (
-            1
-            if use_data_parallel
-            else parallel_state.get_tensor_model_parallel_world_size()
-        )
-        self.tp_rank = parallel_state.get_tensor_model_parallel_rank()
-        self.hidden_size_per_attention_head = dist_utils.divide(
-            projection_size, num_heads
-        )
-        self.num_attention_heads_per_partition = dist_utils.divide(
-            num_heads, self.tp_size
-        )
+        use_data_parallel = is_vit_use_data_parallel()
+        tp_size = 1 if use_data_parallel else get_tensor_model_parallel_world_size()
 
-        self.total_num_heads = num_heads
-        self.total_num_kv_heads = num_kv_heads
-        self.num_heads = num_heads // self.tp_size
-        self.num_kv_heads = max(1, num_kv_heads // self.tp_size)
-
-        self.head_dim = embed_dim // num_heads
+        self.head_dim = dist_utils.divide(embed_dim, num_heads)
+        self.num_heads = dist_utils.divide(num_heads, tp_size)
+        self.num_kv_heads = max(1, num_kv_heads // tp_size)
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
 
         self.qkv = QKVParallelLinear(
             hidden_size=embed_dim,
-            head_size=self.hidden_size_per_attention_head,
-            total_num_heads=self.total_num_heads,
-            total_num_kv_heads=self.total_num_kv_heads,
+            head_size=self.head_dim,
+            total_num_heads=num_heads,
+            total_num_kv_heads=num_kv_heads,
             bias=True,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv",
             disable_tp=use_data_parallel,
         )
-
         self.proj = RowParallelLinear(
-            input_size=projection_size,
+            input_size=embed_dim,
             output_size=embed_dim,
             bias=True,
             quant_config=quant_config,
             prefix=f"{prefix}.proj",
             disable_tp=use_data_parallel,
         )
-
         self.attn = MMEncoderAttention(
-            num_heads=self.num_attention_heads_per_partition,
-            head_size=self.hidden_size_per_attention_head,
+            num_heads=self.num_heads,
+            head_size=self.head_dim,
             num_kv_heads=self.num_kv_heads,
-            scale=self.hidden_size_per_attention_head**-0.5,
+            scale=self.head_dim**-0.5,
             prefix=f"{prefix}.attn",
         )
-
         self.apply_rotary_emb = ApplyRotaryEmb(enforce_enable=True)
-
-    def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        # qkv: [s, b, (h + 2*hk) * d]
-        s, b, _ = qkv.shape
-        h = self.num_heads
-        hk = self.num_kv_heads
-        d = self.head_dim
-
-        qkv = qkv.view(s, b, h + 2 * hk, d)
-
-        q = qkv[:, :, :h, :]
-        k = qkv[:, :, h : h + hk, :]
-        v = qkv[:, :, h + hk :, :]
-
-        # [s, b, h, d] -> [b, s, h, d]
-        return (
-            q.permute(1, 0, 2, 3).contiguous(),
-            k.permute(1, 0, 2, 3).contiguous(),
-            v.permute(1, 0, 2, 3).contiguous(),
-        )
 
     def forward(
         self,
@@ -154,25 +101,16 @@ class EXAONE4_5_VisionAttention(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: int | None = None,
-        sequence_lengths: torch.Tensor
-        | None = None,  # Only used for FlashInfer CuDNN backend
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # [s, b, c] --> [s, b, head * 3 * head_dim]
         x, _ = self.qkv(x)
-        seq_len, batch_size, _ = x.shape
-
-        q, k, v = self.split_qkv(x)
-        q = self.apply_rotary_emb(
-            q,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
+        batch_size = x.shape[1]
+        q, k, v = (
+            einops.rearrange(t, "s b (h d) -> b s h d", d=self.head_dim).contiguous()
+            for t in x.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         )
-
-        k = self.apply_rotary_emb(
-            k,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        )
+        q = self.apply_rotary_emb(q, rotary_pos_emb_cos, rotary_pos_emb_sin)
+        k = self.apply_rotary_emb(k, rotary_pos_emb_cos, rotary_pos_emb_sin)
 
         context_layer = self.attn(
             query=q,
@@ -182,7 +120,6 @@ class EXAONE4_5_VisionAttention(nn.Module):
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
         )
-
         context_layer = einops.rearrange(
             context_layer, "b s h d -> s b (h d)", b=batch_size
         ).contiguous()
@@ -210,33 +147,28 @@ class Exaone4_5_VisionBlock(nn.Module):
         num_kv_heads: int,
         mlp_hidden_dim: int,
         hidden_act: str = "silu",
-        norm_layer: Callable[[int], nn.Module] | None = None,
+        norm_eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        use_data_parallel: bool = False,
     ) -> None:
         super().__init__()
-        if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
-        self.norm1 = norm_layer(dim)
-        self.norm2 = norm_layer(dim)
-        self.attn = EXAONE4_5_VisionAttention(
+        self.norm1 = RMSNorm(dim, eps=norm_eps)
+        self.norm2 = RMSNorm(dim, eps=norm_eps)
+        self.attn = Exaone4_5_VisionAttention(
             embed_dim=dim,
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
-            projection_size=dim,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
-            use_data_parallel=use_data_parallel,
         )
-        self.mlp = Exaone4_5_VisionMLP(
+        self.mlp = ExaoneGatedMLP(
             dim,
             mlp_hidden_dim,
             hidden_act=hidden_act,
             bias=True,
             quant_config=quant_config,
+            disable_tp=is_vit_use_data_parallel(),
             prefix=f"{prefix}.mlp",
-            use_data_parallel=use_data_parallel,
         )
 
     def forward(
@@ -245,8 +177,7 @@ class Exaone4_5_VisionBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
-        max_seqlen: int | None = None,  # Only used for Flash Attention
-        # Only used for FlashInfer CuDNN backend
+        max_seqlen: int | None = None,
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_attn = self.attn(
@@ -258,11 +189,10 @@ class Exaone4_5_VisionBlock(nn.Module):
             sequence_lengths=sequence_lengths,
         )
         x_fused_norm, residual = self.norm2(x, residual=x_attn)
-        x = residual + self.mlp(x_fused_norm)
-        return x
+        return residual + self.mlp(x_fused_norm)
 
 
-class EXAONE4_5_VisionTransformer(Qwen2_5_VisionTransformer):
+class Exaone4_5_VisionTransformer(Qwen2_5_VisionTransformer):
     def __init__(
         self,
         vision_config: Exaone4_5_VisionConfig,
@@ -270,35 +200,29 @@ class EXAONE4_5_VisionTransformer(Qwen2_5_VisionTransformer):
         quant_config: QuantizationConfig | None = None,
         input_norm: nn.Module | None = None,
         prefix: str = "",
-        use_data_parallel: bool = False,
     ) -> None:
+        # Build the Qwen2.5-VL tower without its blocks, then add EXAONE's.
+        blockless_config = copy.copy(vision_config)
+        blockless_config.depth = 0
         super().__init__(
-            vision_config=vision_config,
+            vision_config=blockless_config,
             norm_eps=norm_eps,
             quant_config=quant_config,
             input_norm=input_norm,
             prefix=prefix,
         )
-        depth = vision_config.depth
-        self.num_kv_heads = vision_config.num_key_value_heads
-
-        norm_layer = partial(RMSNorm, eps=norm_eps)
-
         self.blocks = nn.ModuleList(
-            [
-                Exaone4_5_VisionBlock(
-                    dim=self.hidden_size,
-                    num_heads=self.num_heads,
-                    num_kv_heads=self.num_kv_heads,
-                    mlp_hidden_dim=vision_config.intermediate_size,
-                    hidden_act=vision_config.hidden_act,
-                    norm_layer=norm_layer,
-                    quant_config=quant_config,
-                    prefix=f"{prefix}.blocks.{layer_idx}",
-                    use_data_parallel=use_data_parallel,
-                )
-                for layer_idx in range(depth)
-            ]
+            Exaone4_5_VisionBlock(
+                dim=self.hidden_size,
+                num_heads=self.num_heads,
+                num_kv_heads=vision_config.num_key_value_heads,
+                mlp_hidden_dim=vision_config.intermediate_size,
+                hidden_act=vision_config.hidden_act,
+                norm_eps=norm_eps,
+                quant_config=quant_config,
+                prefix=f"{prefix}.blocks.{layer_idx}",
+            )
+            for layer_idx in range(vision_config.depth)
         )
 
 
@@ -307,16 +231,13 @@ class Exaone4_5_ProcessingInfo(Qwen2VLProcessingInfo):
         return self.ctx.get_hf_config(Exaone4_5_Config)
 
     def get_hf_processor(self, **kwargs: object) -> Exaone4_5_Processor:
-        return self.ctx.get_hf_processor(
-            Exaone4_5_Processor,
-            **kwargs,
-        )
+        return self.ctx.get_hf_processor(Exaone4_5_Processor, **kwargs)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    Exaone4_5_MultiModalProcessor,
+    Qwen2VLMultiModalProcessor,
     info=Exaone4_5_ProcessingInfo,
-    dummy_inputs=Exaone4_5_DummyInputsBuilder,
+    dummy_inputs=Qwen2VLDummyInputsBuilder,
 )
 class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     hf_to_vllm_mapper = Qwen2_5_VLForConditionalGeneration.hf_to_vllm_mapper | (
@@ -324,16 +245,15 @@ class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        # Qwen2.5-VL's __init__ hard-codes its towers.
         nn.Module.__init__(self)
-
         config: Exaone4_5_Config = vllm_config.model_config.hf_config
-        self.vllm_config = vllm_config
-        multimodal_config = vllm_config.model_config.multimodal_config
-        assert multimodal_config is not None
+        multimodal_config = vllm_config.model_config.get_multimodal_config()
 
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self.config = config
         self.model_config = vllm_config.model_config
+        self.vllm_config = vllm_config
         self.multimodal_config = multimodal_config
         self.video_pruning_rate = multimodal_config.video_pruning_rate
         self.is_multimodal_pruning_enabled = (
@@ -341,13 +261,12 @@ class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         )
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = EXAONE4_5_VisionTransformer(
+            self.visual = Exaone4_5_VisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=self.quant_config,
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
-                use_data_parallel=self.use_data_parallel,
             )
 
         with self._mark_language_model(vllm_config):
@@ -362,15 +281,10 @@ class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
             self.language_model.make_empty_intermediate_tensors
         )
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
             return "<vision><|image_pad|></vision>"
         if modality.startswith("video"):
             return "<vision><|video_pad|></vision>"
-
         raise ValueError("Only image or video modality is supported")

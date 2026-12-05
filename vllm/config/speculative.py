@@ -1124,20 +1124,10 @@ class SpeculativeConfig:
                 }
             )
 
-        if hf_config.model_type == "exaone_moe":
-            hf_config.model_type = "exaone_moe_mtp"
-        if hf_config.model_type == "exaone_moe_mtp":
-            n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
-            hf_config.update(
-                {"n_predict": n_predict, "architectures": ["ExaoneMoeMTP"]}
-            )
-        if "exaone4_5" in hf_config.model_type:
-            hf_config.model_type = "exaone4_5_mtp"
-        if hf_config.model_type == "exaone4_5_mtp":
-            n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
-            hf_config.update(
-                {"n_predict": n_predict, "architectures": ["Exaone4_5_MTP"]}
-            )
+        from vllm.models.exaone.config import maybe_convert_to_mtp_config
+
+        if maybe_convert_to_mtp_config(hf_config):
+            return hf_config
         if hf_config.model_type in (
             "qwen3_5",
             "qwen3_5_moe",
