@@ -1021,6 +1021,8 @@ def _weight_update_worker(
     worker.vllm_config = None
     worker.model_runner = runner
     worker._kv_cache_reclaimable = reclaimable
+    worker._incomplete_weight_updates = set()
+    worker._weight_update_active = False
     return worker
 
 
@@ -1070,6 +1072,22 @@ def test_weight_reload_lifts_the_torch_memory_cap(monkeypatch: pytest.MonkeyPatc
     ):
         worker.reload_weights()
     assert log == ["torch limit None", "reload", "torch limit 7"]
+
+
+def test_weight_reload_refuses_during_a_weight_update(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Finishing the reload would mark the session's weights complete."""
+    log: list[str] = []
+    worker = _weight_update_worker(
+        monkeypatch, free_bytes=4 * GiB, layer_bytes=GiB, reclaimable=False, log=log
+    )
+    worker._weight_update_active = True
+    worker._incomplete_weight_updates.add(False)
+    with pytest.raises(RuntimeError, match="during a weight update"):
+        worker.reload_weights()
+    assert log == []
+    assert worker.has_incomplete_weight_update()
 
 
 def test_weight_reload_fails_before_loading_when_a_layer_cannot_fit(

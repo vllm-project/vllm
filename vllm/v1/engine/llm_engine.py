@@ -3,10 +3,11 @@
 
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import copy
 from typing import Any
 
+import torch
 import torch.nn as nn
 from typing_extensions import TypeVar
 
@@ -450,6 +451,20 @@ class LLMEngine:
         stale vision embeddings computed with old weights are not reused.
         """
         self.engine_core.reset_encoder_cache()
+
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        # The engine core clears its multi-modal cache with the others, so
+        # clear the sender side first to keep both in step, as reset_mm_cache.
+        self.renderer._join_mm_warmup()
+        self.renderer.clear_mm_cache()
+        self.engine_core.reload_weights(
+            weights_iterator, weights_path, is_checkpoint_format
+        )
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
