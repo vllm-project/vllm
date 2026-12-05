@@ -301,7 +301,9 @@ def test_hc_padding_shard_is_not_expected_from_checkpoints(dist_init) -> None:
 
 @requires_sm90
 @pytest.mark.parametrize("num_tokens", [1, 8, 9, 48])
-def test_hc_down_and_inject_preserves_lora(dist_init, num_tokens: int) -> None:
+def test_hc_down_and_inject_preserves_lora(
+    dist_init, monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
     """LoRA-wrapped down+inject projections must not hit the raw-weight fused path."""
     from vllm.config.lora import LoRAConfig
     from vllm.lora.layers import (
@@ -312,6 +314,7 @@ def test_hc_down_and_inject_preserves_lora(dist_init, num_tokens: int) -> None:
     from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
     from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
 
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     torch.manual_seed(0)
     cfg = HyperConnectionConfig(
         hidden_size=HIDDEN_SIZE,
