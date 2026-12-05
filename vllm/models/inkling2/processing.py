@@ -22,6 +22,7 @@ from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.parse import (
@@ -46,8 +47,13 @@ IMAGE_PLACEHOLDER = "<|content_image|>"
 IMAGE_PAD_ID = 200054
 
 PATCH_SIZE = 40
-# Dummy (profiling) images are at most this many pixels per side.
+logger = init_logger(__name__)
+
+# Dummy (profiling) images are at most this many pixels per side by default;
+# `--limit-mm-per-prompt` width/height may raise them up to the model card's
+# recommended maximum.
 MAX_DUMMY_IMAGE_SIDE = 2048
+MAX_IMAGE_SIDE = 4096
 
 ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
 
@@ -175,12 +181,32 @@ class Inkling2DummyInputsBuilder(BaseDummyInputsBuilder[Inkling2ProcessingInfo])
     ) -> MultiModalDataDict:
         # Largest square image whose tokens still fit in seq_len.
         side = min(MAX_DUMMY_IMAGE_SIDE, PATCH_SIZE * max(1, math.isqrt(seq_len)))
+        width = height = side
+        overrides = mm_options.get("image")
+        if overrides and (overrides.width or overrides.height):
+            # The requested size, which may exceed the default. If its tokens
+            # do not fit in seq_len, the largest grid within it that does: it
+            # covers every smaller image that fits.
+            width = min(MAX_IMAGE_SIDE, overrides.width or side)
+            height = min(MAX_IMAGE_SIDE, overrides.height or side)
+            rows, cols = Inkling2ImageProcessor.get_grid(width, height)
+            if rows * cols > seq_len:
+                rows, cols = max(
+                    (
+                        (r, min(cols, seq_len // r))
+                        for r in range(1, min(rows, seq_len) + 1)
+                    ),
+                    key=math.prod,
+                )
+                width, height = cols * PATCH_SIZE, rows * PATCH_SIZE
+            if max(overrides.width or 0, overrides.height or 0) > MAX_IMAGE_SIDE:
+                logger.warning_once(
+                    "Inkling 2 profiles images of at most %d px per side.",
+                    MAX_IMAGE_SIDE,
+                )
         return {
             "image": self._get_dummy_images(
-                width=side,
-                height=side,
-                num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
+                width=width, height=height, num_images=mm_counts.get("image", 0)
             )
         }
 

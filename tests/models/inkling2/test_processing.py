@@ -10,7 +10,7 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm.config.multimodal import MultiModalConfig
+from vllm.config.multimodal import ImageDummyOptions, MultiModalConfig
 from vllm.models.inkling2.processing import (
     IMAGE_MARKER_ID,
     IMAGE_PAD_ID,
@@ -101,3 +101,23 @@ def test_placeholder_expansion(processor):
     data = out["mm_kwargs"].get_data()
     assert data["vision_pixels"].shape == (7, 40, 40, 3)
     assert data["vision_grid_thw"].tolist() == [[1, 2, 3], [1, 1, 1]]
+
+
+@pytest.mark.parametrize(
+    "size,seq_len,expected",
+    [
+        (None, 8192, (2048, 2048)),
+        ((2480, 3508), 8192, (2480, 3508)),  # A4 at 300 ppi: 5,456 tokens
+        ((2480, 3508), 4096, (2480, 2640)),  # largest grid within seq_len: 4,092
+        ((2048, 4096), 4096, (1800, 3640)),  # 4,095 >= 1780x3560's 4,005
+        ((5000, 5000), 16384, (4096, 4096)),  # the model card's maximum
+        ((1040, 1560), 8192, (1040, 1560)),
+    ],
+)
+def test_profiling_image_follows_requested_size(processor, size, seq_len, expected):
+    """`--limit-mm-per-prompt` width/height may raise the profiled image above
+    the 2048 px default, so the encoder budget covers the pages it accepts."""
+    width, height = size or (None, None)
+    options = {"image": ImageDummyOptions(width=width, height=height)}
+    data = processor.dummy_inputs.get_dummy_mm_data(seq_len, {"image": 1}, options)
+    assert data["image"][0].size == expected
