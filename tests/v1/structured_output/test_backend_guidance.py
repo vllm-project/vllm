@@ -361,3 +361,64 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
 
     assert grammar.validate_tokens(valid_tokens) == valid_tokens
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
+
+
+@pytest.mark.parametrize(
+    "json_separators, accepted, rejected",
+    [
+        pytest.param(
+            None,
+            ['{"x":true}', '{"x":true,"y":[1,2]}'],
+            ['{"x": true}', '{"x":true,"y":[1, 2]}'],
+            id="default",
+        ),
+        pytest.param(
+            (", ", ": "),
+            ['{"x": true}', '{"x": true, "y": [1, 2]}'],
+            [
+                '{"x":true}',
+                '{"x":  true}',
+                '{"x": true,"y": [1, 2]}',
+                '{"x": true, "y": [1,2]}',
+            ],
+            id="spaced",
+        ),
+    ],
+)
+def test_disable_any_whitespace_json_separators(
+    json_separators: tuple[str, str] | None, accepted: list[str], rejected: list[str]
+) -> None:
+    vllm_config = VllmConfig(
+        structured_outputs_config=StructuredOutputsConfig(
+            backend="guidance",
+            disable_any_whitespace=True,
+            json_separators=json_separators,
+        )
+    )
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    backend = GuidanceBackend(vllm_config, tokenizer=tokenizer, vocab_size=50257)
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {"type": "boolean"},
+            "y": {"type": "array", "items": {"type": "integer"}},
+        },
+        "required": ["x"],
+    }
+
+    def accepts(text: str, request_type: StructuredOutputOptions) -> bool:
+        spec = (
+            json.dumps(schema) if request_type == StructuredOutputOptions.JSON else ""
+        )
+        grammar = backend.compile_grammar(request_type, spec)
+        tokens = tokenizer.encode(text) + [tokenizer.eos_token_id]
+        return grammar.validate_tokens(tokens) == tokens
+
+    for request_type in (
+        StructuredOutputOptions.JSON_OBJECT,
+        StructuredOutputOptions.JSON,
+    ):
+        for text in accepted:
+            assert accepts(text, request_type), (request_type, text)
+        for text in rejected:
+            assert not accepts(text, request_type), (request_type, text)

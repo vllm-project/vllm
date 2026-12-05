@@ -40,6 +40,9 @@ class XgrammarBackend(StructuredOutputBackend):
         self.disable_any_whitespace = (
             self.vllm_config.structured_outputs_config.disable_any_whitespace
         )
+        self.json_separators = (
+            self.vllm_config.structured_outputs_config.json_separators or (",", ":")
+        )
         model_config = self.vllm_config.model_config
         is_plamo3 = (
             model_config is not None and model_config.hf_config.model_type == "plamo3"
@@ -136,7 +139,7 @@ class XgrammarBackend(StructuredOutputBackend):
         # but also specify a list of separators after which
         # xgrammar must not insert spaces.
         # This is a requirement of xgrammar's API, so we must comply with it.
-        separators = (",", ":") if self.disable_any_whitespace else None
+        separators = self.json_separators if self.disable_any_whitespace else None
         if request_type == StructuredOutputOptions.JSON:
             ctx = self.compiler.compile_json_schema(
                 grammar_spec,
