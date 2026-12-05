@@ -179,7 +179,7 @@ Behavior:
 
 With `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel`, set `VLLM_FLASHINFER_MOE_EP_SMALL_CAPACITY` to a positive number of rows per rank to enable a second workspace on SM107. This uses the public weight-sharing API introduced in FlashInfer 0.7.6. Use the same value on every worker. The value must be at most 1024 and smaller than the backend's full workspace capacity. The default of 0 leaves the full inference workspace as the only owner.
 
-This option uses DP token counts to select the workspace. Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and microbatching disabled. Both owners share packed weights and are warmed at startup. vLLM selects the GenPhase owner when the largest executed row count across EP ranks fits, including CUDA graph padding. Larger batches and calls without DP token counts use the full inference owner. A captured graph keeps the workspace selected during capture for every replay. Keeping both workspaces resident adds memory use. Weight reload is unavailable while the GenPhase workspace is enabled.
+This option uses DP token counts to select the workspace. Use fixed DP=EP greater than one and TP=PP=PCP=1, with sequence parallelism and microbatching disabled. Both owners share packed weights and are warmed at startup. vLLM selects the GenPhase owner when the largest executed row count across EP ranks fits, including CUDA graph padding. Larger batches and calls without DP token counts use the full inference owner. A captured graph keeps the workspace selected during capture for every replay. Keeping both workspaces resident adds memory use.
 
 ## Multi-Node Deployment
 

@@ -799,12 +799,6 @@ class FlashInferMoeEp:
         vectors = (epilogue.fc1_alpha, epilogue.fc2_alpha, epilogue.fc1_norm_const)
         return (*self.kernel_weights(), *(v for v in vectors if v is not None))
 
-    def validate_weight_reload(self) -> None:
-        if self._genphase_layer is not None:
-            raise NotImplementedError(
-                "Weight reload is unavailable with the FlashInfer GenPhase workspace"
-            )
-
     def destroy(self) -> None:
         mega_layer = self._mega_layer
         if mega_layer is None:

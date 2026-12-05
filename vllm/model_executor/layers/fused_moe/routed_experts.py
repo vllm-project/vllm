@@ -30,7 +30,6 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
@@ -79,7 +78,7 @@ class FusedMoeWeightScaleSupported(Enum):
 
 
 @PluggableLayer.register("routed_experts")
-class RoutedExperts(PluggableLayer, WeightReloadValidator):
+class RoutedExperts(PluggableLayer):
     """Container for routed expert weights and execution logic.
 
     This module owns the expert weight parameters (w13_weight, w2_weight, scales, etc.)
@@ -298,13 +297,6 @@ class RoutedExperts(PluggableLayer, WeightReloadValidator):
             self.quant_method.moe_quant_config = (
                 self.quant_method.get_fused_moe_quant_config(self)
             )
-
-    def validate_weight_reload(self) -> None:
-        moe_kernel = getattr(self.quant_method, "moe_kernel", None)
-        if moe_kernel is not None and isinstance(
-            moe_kernel.fused_experts, WeightReloadValidator
-        ):
-            moe_kernel.fused_experts.validate_weight_reload()
 
     @property
     def use_ep(self) -> bool:
