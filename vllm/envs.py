@@ -30,6 +30,11 @@ if TYPE_CHECKING:
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
+    AZURE_STORAGE_CONNECTION_STRING: str | None = None
+    AZURE_STORAGE_ACCOUNT_NAME: str | None = None
+    AZURE_STORAGE_ENDPOINT_SUFFIX: str = "blob.core.windows.net"
+    AZURE_STORAGE_SAS_TOKEN: str | None = None
+    AZURE_STORAGE_ACCOUNT_KEY: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
@@ -141,6 +146,7 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -226,6 +232,8 @@ if TYPE_CHECKING:
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
+    VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -759,7 +767,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with the `fastokens` (https://github.com/crusoecloud/fastokens) shim.
     # Applies to any tokenizer mode that loads an HF fast tokenizer
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
-    # Python package (>= 0.3.5) must be installed.
+    # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
@@ -850,6 +858,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "S3_ACCESS_KEY_ID": lambda: os.environ.get("S3_ACCESS_KEY_ID", None),
     "S3_SECRET_ACCESS_KEY": lambda: os.environ.get("S3_SECRET_ACCESS_KEY", None),
     "S3_ENDPOINT_URL": lambda: os.environ.get("S3_ENDPOINT_URL", None),
+    # Azure Blob connection string. Takes precedence over account-based settings.
+    "AZURE_STORAGE_CONNECTION_STRING": lambda: os.getenv(
+        "AZURE_STORAGE_CONNECTION_STRING"
+    ),
+    # Azure Blob storage account name, used when there is no connection string.
+    "AZURE_STORAGE_ACCOUNT_NAME": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_NAME"),
+    # Azure Blob endpoint suffix for the storage account.
+    "AZURE_STORAGE_ENDPOINT_SUFFIX": lambda: os.getenv(
+        "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
+    ),
+    # Azure Blob SAS token, preferred over the account key when set.
+    "AZURE_STORAGE_SAS_TOKEN": lambda: os.getenv("AZURE_STORAGE_SAS_TOKEN"),
+    # Azure Blob account key. Falls back to DefaultAzureCredential when unset
+    # and no SAS token is provided.
+    "AZURE_STORAGE_ACCOUNT_KEY": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_KEY"),
     # Usage stats collection
     "VLLM_USAGE_STATS_SERVER": lambda: os.environ.get(
         "VLLM_USAGE_STATS_SERVER", "https://stats.vllm.ai"
@@ -995,7 +1018,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MEDIA_CACHE_TTL_HOURS", "24")
     ),
     # Maximum number of retries for fetching media (images, audio, video)
-    # from URLs. Each retry quadruples the timeout. Default is 3.
+    # from URLs. Each retry quadruples the timeout. Default is 3. If the
+    # last attempt still fails, the request fails with HTTP 422.
     "VLLM_MEDIA_FETCH_MAX_RETRIES": lambda: int(
         os.getenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
     ),
@@ -1258,7 +1282,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so that vLLM can verify if p2p is actually working.
     # See https://github.com/vllm-project/vllm/blob/a9b15c606fea67a072416ea0ea115261a2756058/vllm/distributed/device_communicators/custom_all_reduce_utils.py#L101-L108 for details. # noqa
     "VLLM_SKIP_P2P_CHECK": lambda: os.getenv("VLLM_SKIP_P2P_CHECK", "1") == "1",
-    # How a PP stage sends its intermediate tensors to the next stage.
+    # How a PP stage sends its intermediate tensors to the next stage (with CUDA
+    # copy engines, also the last stage's sampled and draft tokens to the other
+    # stages).
     # "copy_engine" uses copy engines instead of NCCL kernels: CUDA copy engines
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
@@ -1318,6 +1344,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
     ),
+    # Minimum tokens per forward for residual sequence parallelism in supported
+    # models Default: 1024;
+    "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
+    ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.
     "VLLM_ROCM_USE_AITER": lambda: (
@@ -1341,7 +1372,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many tokens keep the residual stream sharded by token across the TP ranks.
     # Disabled by =0.
     "VLLM_ROCM_MUSE_SP_MIN_TOKENS": lambda: int(
-        os.getenv("VLLM_ROCM_MUSE_SP_MIN_TOKENS", "1024")
+        os.getenv(
+            "VLLM_ROCM_MUSE_SP_MIN_TOKENS",
+            os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024"),
+        )
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops
@@ -1758,6 +1792,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
     ),
+    # Kimi K3 hybrid decode (TP attention + sequence-parallel MegaMoE layers with a
+    # replicated shared expert): run each MoE layer through the DEP MoE schedule
+    # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
+    "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
+    # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
+    # decode, the DCP8 value spread, top-k digits and local split, the scorer
+    # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
+    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
+    # reduction order. Validated on GB300 only.
+    "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
     # hidden state handed to a DFlash drafter. This changes the numerics the
@@ -2112,6 +2161,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Mamba SSU, and LoRA. Filenames are distinct so one folder can hold all.
     # Each component first checks this folder, then the configs shipped with
     # vLLM (if any). If no JSON matches, it uses a hard-coded heuristic.
+    # A matching LoRA shrink config takes precedence over VLLM_BATCH_INVARIANT
+    # and --lora-split-k-reduction as an explicit user override.
     "VLLM_TUNED_CONFIG_FOLDER": lambda: os.getenv("VLLM_TUNED_CONFIG_FOLDER", None),
     # Opt-in persistence of the startup plan. When enabled, each worker
     # saves the memory-profiling result (the suggested --kv-cache-memory value
@@ -2555,6 +2606,12 @@ def compile_factors() -> dict[str, object]:
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
         "S3_ENDPOINT_URL",
+        # Azure Blob connection settings and credentials are frontend-only.
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_ENDPOINT_SUFFIX",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
         # Credential; never affects compiled artifacts and must not be
         # persisted in cache_key_factors.json.
         "VLLM_API_KEY",
@@ -2615,6 +2672,15 @@ def compile_factors() -> dict[str, object]:
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
         "VLLM_SKIP_VERSION_SUFFIX",
+        # Install-time switches, like VLLM_SKIP_VERSION_SUFFIX above.
+        "VLLM_USE_PRECOMPILED",
+        "VLLM_USE_PRECOMPILED_RUST",
+        "VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX",
+        # Frontend selection: the Python and Rust frontends drive the same
+        # engine graphs.
+        "VLLM_USE_RUST_FRONTEND",
+        "VLLM_USE_RUST_BENCH",
+        "VLLM_RUST_FRONTEND_PATH",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.

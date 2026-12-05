@@ -70,6 +70,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
@@ -160,6 +161,8 @@ class DiffusionGemmaForConditionalGeneration(
     In practice, the model's forward() dispatches based on the `mode` kwarg
     set by DiffusionGemmaModelState.prepare_inputs().
     """
+
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -1630,7 +1633,7 @@ class DiffusionSampler:
         # free memory.
         widths_np = states.canvas_width_np[decode_slots_np]
         order = np.argsort(widths_np, kind="stable")
-        free = torch.accelerator.get_memory_info()[0] if num_decode > 0 else 0
+        free = device_memory_info()[0] if num_decode > 0 else 0
         run_start = 0
         while run_start < num_decode:
             W = int(widths_np[order[run_start]])
@@ -1675,10 +1678,9 @@ class DiffusionSampler:
                 # Gumbel sampling, probs, and entropy all see the filtered
                 # distribution. The committed argmax (always the top-1 token)
                 # is unaffected; only the canvas exploration is constrained.
-                top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
+                top_k, top_p = self.sampling_states.get_top_k_top_p(
                     tile_slots.repeat_interleave(W, output_size=n * W),
                     decode_slots_np[sel_np],
-                    allowed.numel() if allowed is not None else self.vocab_size,
                 )
                 lp_np = np.flatnonzero(lp_decode_np[sel_np])
                 wide_np = np.flatnonzero(wide_decode_np[sel_np])
@@ -1718,10 +1720,7 @@ class DiffusionSampler:
                         assert tile_logits.shape[-1] == allowed.numel()
                     if top_k is not None or top_p is not None:
                         tile_logits = apply_top_k_top_p(
-                            tile_logits.float(),
-                            top_k,
-                            top_p,
-                            has_topp_only_rows=has_topp_only_rows,
+                            tile_logits.float(), top_k, top_p
                         )
                         if phantom is not None:
                             tile_logits.masked_fill_(phantom, 0)
