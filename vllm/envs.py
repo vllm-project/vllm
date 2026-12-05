@@ -290,6 +290,10 @@ if TYPE_CHECKING:
     ] = "NONE"
     VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16: bool = True
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
+    VLLM_ROCM_RCCL_QUANT_AR: bool = False
+    VLLM_ROCM_RCCL_QUANT_AR_BITS: int = 8
+    VLLM_ROCM_RCCL_QUANT_AR_FEEDBACK: bool = False
+    VLLM_ROCM_RCCL_QUANT_AR_MIN_KB: int = 2048
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
@@ -1551,6 +1555,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default: 2048 MB.
     # Data exceeding this size will use either custom allreduce or RCCL
     # communication.
+    # TP all-reduce of fp16 sent as int8 or int6 over RCCL all_to_all and
+    # all_gather, for inputs of at least MIN_KB outside graph capture. For boxes
+    # where kernel stores into peer memory collapse (PCIe, one root complex per
+    # GPU) and QuickReduce loses to RCCL.
+    "VLLM_ROCM_RCCL_QUANT_AR": lambda: bool(
+        int(os.getenv("VLLM_ROCM_RCCL_QUANT_AR", "0"))
+    ),
+    "VLLM_ROCM_RCCL_QUANT_AR_BITS": lambda: int(
+        os.getenv("VLLM_ROCM_RCCL_QUANT_AR_BITS", "8")
+    ),
+    # Int6 only: each rank carries its quantization error into the next
+    # all-reduce of the same forward. Only valid when every all-reduce output is
+    # added to one residual stream (not hyper-connections, not norms between
+    # the all-reduce and the residual add).
+    "VLLM_ROCM_RCCL_QUANT_AR_FEEDBACK": lambda: bool(
+        int(os.getenv("VLLM_ROCM_RCCL_QUANT_AR_FEEDBACK", "0"))
+    ),
+    "VLLM_ROCM_RCCL_QUANT_AR_MIN_KB": lambda: int(
+        os.getenv("VLLM_ROCM_RCCL_QUANT_AR_MIN_KB", "2048")
+    ),
     "VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", None)
     ),

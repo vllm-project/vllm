@@ -207,6 +207,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
+        self.rccl_quant_ar_comm = None
+        if current_platform.is_rocm() and unique_name.split(":")[0] == "tp":
+            from .rccl_quant_all_reduce import maybe_create_rccl_quant_all_reduce
+
+            self.rccl_quant_ar_comm = maybe_create_rccl_quant_all_reduce(
+                self.cpu_group, self.pynccl_comm, self.world_size
+            )
+
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
 
@@ -331,6 +339,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "FLASHINFER",
             "NCCL_SYMM_MEM",
             "QUICK_REDUCE",
+            "RCCL_QUANT",
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
@@ -370,6 +379,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
+        if self.rccl_quant_ar_comm is not None:
+            enabled_ar_backends.append("RCCL_QUANT")
         if (
             self.use_aiter_allreduce
             and self.aiter_ar_comm is not None
@@ -423,6 +434,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        rccl_quant_ar_comm = self.rccl_quant_ar_comm
+        if rccl_quant_ar_comm is not None and rccl_quant_ar_comm.should_use(input_):
+            return rccl_quant_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
