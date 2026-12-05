@@ -691,6 +691,23 @@ steps:
   commands:
   - pytest -v -s tests/models/nemotron_shortcut/
 
+- label: ":computer: (CPU) MiniCPM5 Host Contracts"
+  key: minicpm5-host-contracts-cpu
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 10
+  device: cpu-small
+  source_file_dependencies:
+  - vllm/models/minicpm5_moe/
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/gpu/model_states/interface.py
+  - tests/models/minicpm5_moe/
+  - .buildkite/test_areas/models_basic.yaml
+  commands:
+    - >-
+      VLLM_TARGET_DEVICE=cpu ONEAPI_DEVICE_SELECTOR='!*:*' pytest --noconftest -v -s
+      models/minicpm5_moe/
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true

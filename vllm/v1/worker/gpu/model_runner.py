@@ -860,6 +860,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
+        self.model_state.configure_cudagraphs(self.cudagraph_manager, self.speculator)
+
         allocate_fn = None
         if self.extensible_kv_cache is not None:
             allocate_fn = self.extensible_kv_cache.allocate
@@ -1958,6 +1960,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+        if batch_req_state is not None and self.model_state.filters_local_cudagraphs:
+            assert self.dp_size == 1
+            batch_desc = self.model_state.filter_local_cudagraph(
+                batch_req_state, batch_desc
+            )
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
