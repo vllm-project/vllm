@@ -17,11 +17,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
-from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
-from .ScaledMMLinearKernel import FP8ScaledMMLinearKernel, FP8ScaledMMLinearLayerConfig
+from .base import Fp8LinearKernel, Fp8LinearLayerConfig
+from .block_base import Fp8BlockLinearKernel
 
 
-class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
+class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
     _SUPPORTED_ACT_QUANT_KEYS = {
         kFp8DynamicTensorSym,
         kFp8DynamicTokenSym,
@@ -42,7 +42,7 @@ class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         if c.weight_quant_key not in cls._SUPPORTED_WEIGHT_QUANT_KEYS:
             return (
                 False,
@@ -66,7 +66,7 @@ class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     def __init__(
-        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         super().__init__(c, layer_param_names)
 
@@ -89,7 +89,7 @@ class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
 
         if w.shape not in {(K, N), (N, K)}:
             raise ValueError(
-                f"XPUFP8ScaledMM expects weight shape ({K},{N}) or ({N},{K}), "
+                f"XPUFp8LinearKernel expects weight shape ({K},{N}) or ({N},{K}), "
                 f"but got {tuple(w.shape)}"
             )
 
@@ -132,7 +132,7 @@ def _is_xpu_woq_supported(kernel_name: str) -> tuple[bool, str | None]:
     return True, None
 
 
-class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
+class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
     @classmethod
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
@@ -146,7 +146,7 @@ class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
         return _is_xpu_woq_supported("XPUW8A16FP8Linear")
 
     @classmethod
-    def can_implement(cls, c: FP8ScaledMMLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         if c.weight_quant_key not in {kFp8StaticChannelSym, kFp8StaticTensorSym}:
             return (
                 False,
@@ -160,7 +160,7 @@ class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
         return True, None
 
     def __init__(
-        self, c: FP8ScaledMMLinearLayerConfig, layer_param_names: Sequence[str]
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
         assert self.can_implement(c)[0]
         assert self.is_supported()[0]
@@ -211,13 +211,13 @@ class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
         pass
 
 
-class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+class XPUFp8BlockLinearKernel(Fp8BlockLinearKernel):
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         if not current_platform.is_xpu():
-            return False, "XPUFp8BlockScaledMM only support on XPU"
+            return False, "XPUFp8BlockLinearKernel only support on XPU"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
@@ -306,10 +306,10 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
 
 
-class XPUFp8W8A16BlockScaledMMKernel(XPUFp8BlockScaledMMKernel):
+class XPUFp8W8A16BlockLinearKernel(XPUFp8BlockLinearKernel):
     """Weight-only block FP8 for XPUs without native FP8 (e.g. Arc B-series).
 
-    Reuses the weight/scale preparation of XPUFp8BlockScaledMMKernel but feeds
+    Reuses the weight/scale preparation of XPUFp8BlockLinearKernel but feeds
     the 16-bit activation straight into oneDNN fp8_gemm_w8a16 with the
     checkpoint block scales, skipping the activation quantization.
     """
@@ -320,7 +320,7 @@ class XPUFp8W8A16BlockScaledMMKernel(XPUFp8BlockScaledMMKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        return _is_xpu_woq_supported("XPUFp8W8A16BlockScaledMM")
+        return _is_xpu_woq_supported("XPUFp8W8A16BlockLinear")
 
     @classmethod
     def executed_activation_key(
@@ -329,11 +329,9 @@ class XPUFp8W8A16BlockScaledMMKernel(XPUFp8BlockScaledMMKernel):
         return None
 
     @classmethod
-    def can_implement(
-        cls, config: FP8ScaledMMLinearLayerConfig
-    ) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         if config.input_dtype not in (torch.float16, torch.bfloat16):
-            return False, "XPUFp8W8A16BlockScaledMM needs fp16/bf16 activations"
+            return False, "XPUFp8W8A16BlockLinear needs fp16/bf16 activations"
         return super().can_implement(config)
 
     def apply_block_scaled_mm(

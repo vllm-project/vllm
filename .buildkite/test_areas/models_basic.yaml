@@ -179,7 +179,8 @@ steps:
       - vllm/model_executor/layers/quantization/online/fp8.py
       - vllm/model_executor/layers/quantization/online/lm_head.py
       - vllm/model_executor/kernels/linear/__init__.py
-      - vllm/model_executor/kernels/linear/scaled_mm/
+      - vllm/model_executor/kernels/linear/fp8/
+      - vllm/model_executor/kernels/linear/int8/
       - vllm/model_executor/layers/vocab_parallel_embedding.py
       - vllm/model_executor/model_loader/utils.py
       - vllm/model_executor/models/qwen3_dflash.py

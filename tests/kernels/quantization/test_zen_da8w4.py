@@ -14,18 +14,18 @@ import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.kernels.quant_utils import ref_dynamic_per_token_quant
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.int8.zentorch import (
+    ZentorchInt8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.zentorch import (
     ZentorchWNA16LinearKernel,
     _import_unpack_from_int32,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    Int8ScaledMMLinearLayerConfig,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.zentorch import (
-    ZentorchInt8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
@@ -407,12 +407,12 @@ def test_zentorch_int8_weight_scale_is_f32(monkeypatch, trailing_one, scale_dtyp
     # process_weights_after_loading only rewrites parameters; is_supported()
     # gates construction on the platform and the op, which it does not use.
     monkeypatch.setattr(
-        ZentorchInt8ScaledMMLinearKernel,
+        ZentorchInt8LinearKernel,
         "is_supported",
         classmethod(lambda cls, compute_capability=None: (True, None)),
     )
-    kernel = ZentorchInt8ScaledMMLinearKernel(
-        Int8ScaledMMLinearLayerConfig(
+    kernel = ZentorchInt8LinearKernel(
+        Int8LinearLayerConfig(
             is_channelwise=True,
             is_static_input_scheme=False,
             input_symmetric=True,
