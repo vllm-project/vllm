@@ -5,8 +5,8 @@ JetSpec++ drafting. It uses the published adapter, drafter, and calibration
 artifacts. [JetSpec++ paper](https://arxiv.org/abs/2610.19792) ·
 [JetSpec source and MIT license](https://github.com/hao-ai-lab/JetSpec)
 
-The example uses one text request at a time, greedy sampling, BF16
-Qwen3.8-27B, and a 16-token block with up to 15 drafts. It uses synchronous
+The example uses one text request at a time, greedy sampling, Qwen3.8-27B
+with BF16 activations, and a 16-token block with up to 15 drafts. It uses synchronous
 scheduling and full prefill, with prefix caching disabled. Make three NVIDIA
 GPUs visible in one Linux process. The first two run the TP2 verifier. Logical
 GPU 2 runs the drafter and requires CUDA peer access in both directions with
@@ -107,6 +107,16 @@ curl -sS http://127.0.0.1:8000/v1/completions \
     "max_tokens": 128
   }'
 ```
+
+### Use FP8 target weights
+
+Use a local `Qwen/Qwen3.8-27B-FP8` checkpoint as the model passed to
+`vllm serve`. Keep `--dtype bfloat16` and the default BF16 KV cache. Add
+`"draft_decoder_root": "/path/to/pinned/bf16/target"` to
+`speculator_options`, pointing to the BF16 checkpoint downloaded above.
+The target retains its FP8 quantization. JetSpec++ uses the pinned BF16
+checkpoint for its frozen decoder, including its embedding and output head.
+The two checkpoints must have matching text configurations and tokenizers.
 
 For an A/B run, use the same tokenized prompts and output budget in both arms.
 Set `"overlap": false` and omit `batch_rows` and `publish_first` for a serial

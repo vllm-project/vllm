@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import dataclass
+from filecmp import cmp
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
@@ -33,6 +36,7 @@ class DraftOptions:
     seed: int = 9504
     batch_rows: bool = True
     publish_first: bool = True
+    draft_decoder_root: str | None = None
 
     @classmethod
     def parse(cls, options: dict[str, Any] | None) -> DraftOptions:
@@ -50,6 +54,9 @@ class DraftOptions:
             value = getattr(result, key)
             if not isinstance(value, str) or not value:
                 raise ValueError(f"JetSpec++ requires a local {key}")
+        path = result.draft_decoder_root
+        if path is not None and (not isinstance(path, str) or not path):
+            raise ValueError("JetSpec++ draft_decoder_root must be a local path")
         if (
             result.device != "cuda:2"
             or type(result.overlap) is not bool
@@ -70,6 +77,38 @@ class DraftOptions:
                 "JetSpec++ publish_first requires overlap and batched J1-R1"
             )
         return result
+
+    def resolve_decoder_root(self, model_path: str, *, fp8: bool) -> Path:
+        """Resolve the pinned BF16 source for the frozen draft decoder."""
+        verifier = Path(model_path).resolve(strict=True)
+        if not fp8:
+            if self.draft_decoder_root is not None:
+                raise ValueError(
+                    "JetSpec++ draft_decoder_root requires an FP8 verifier"
+                )
+            return verifier
+        if self.draft_decoder_root is None:
+            raise ValueError(
+                "JetSpec++ FP8 requires draft_decoder_root pointing to the "
+                "pinned BF16 Qwen3.8-27B checkpoint"
+            )
+        decoder = Path(self.draft_decoder_root).resolve(strict=True)
+        verifier_config = json.loads((verifier / "config.json").read_text("utf-8"))
+        decoder_config = json.loads((decoder / "config.json").read_text("utf-8"))
+        if (
+            verifier_config.get("quantization_config", {}).get("quant_method") != "fp8"
+            or "quantization_config" in decoder_config
+            or verifier_config["architectures"] != decoder_config["architectures"]
+            or verifier_config["text_config"] != decoder_config["text_config"]
+            or not cmp(
+                verifier / "tokenizer.json", decoder / "tokenizer.json", shallow=False
+            )
+        ):
+            raise ValueError(
+                "JetSpec++ FP8 verifier and BF16 decoder must have matching "
+                "Qwen3.8-27B text configurations and tokenizers"
+            )
+        return decoder
 
 
 class JetSpecPPConfig(SpeculatorConfig):

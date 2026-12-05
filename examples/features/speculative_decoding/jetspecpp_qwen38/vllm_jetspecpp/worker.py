@@ -8,7 +8,6 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 
@@ -122,12 +121,16 @@ class JetSpecPPSpeculator(BaseSpeculator):
             model.hf_text_config.model_type != "qwen3_5_text"
             or model.hf_text_config.num_hidden_layers != 64
             or model.dtype != torch.bfloat16
-            or model.quantization is not None
+            or model.quantization not in (None, "fp8")
         ):
-            raise ValueError("JetSpec++ requires unquantized BF16 Qwen3.8-27B")
-        self.target_root = str(Path(model.model).resolve(strict=True))
+            raise ValueError(
+                "JetSpec++ requires BF16 or FP8 Qwen3.8-27B with BF16 activations"
+            )
         self.hidden_size = model.hf_text_config.hidden_size
         self.options = DraftOptions.parse(spec.speculator_options)
+        self.decoder_root = self.options.resolve_decoder_root(
+            model.model, fp8=model.quantization == "fp8"
+        )
         self.req_states = req_states
         self.tp = get_tp_group()
         self.device = device
@@ -168,7 +171,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         with torch.cuda.stream(self.control_stream):
             self.runtime = DraftRuntime(
                 self.options.reference_root,
-                self.target_root,
+                self.decoder_root,
                 self.options.release_root,
                 device=self.draft_device,
                 schedule=self.options.schedule,
