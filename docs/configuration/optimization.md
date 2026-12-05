@@ -502,10 +502,12 @@ Based on the configuration, the content of the multi-modal caches on `P0` and `P
 | lru | Processor Caching | K + V | N/A | N/A | `mm_processor_cache_gb * data_parallel_size` |
 | lru | Key-Replicated Caching | K | K + V | N/A | `mm_processor_cache_gb * api_server_count` |
 | shm | Shared Memory Caching | K | N/A | V | `mm_processor_cache_gb * api_server_count` |
+| metadata_only | Image Metadata Caching | K + M | N/A | N/A | `mm_processor_cache_gb * api_server_count` |
 | N/A | Disabled | N/A | N/A | N/A | `0` |
 
 K: Stores the hashes of multi-modal items
 V: Stores the processed tensor data of multi-modal items
+`M` stores image layout metadata and prompt updates for [UUID image reuse with the CPU embedding cache](../features/ec_cpu_connector.md#uuid-image-reuse-with-metadata-only-processor-caching).
 
 ## CPU Resources for GPU Deployments
 

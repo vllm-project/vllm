@@ -16,6 +16,7 @@ from PIL import Image
 from vllm import PoolingParams
 from vllm.config import ECTransferConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.exceptions import RetryableRequestError
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
     LruKeyReplicatedReceiverCache,
@@ -1324,7 +1325,7 @@ def test_metadata_cache_reuses_image_geometry_in_current_slot_order(
     cached = warm["mm_kwargs"]["image"][0]["image_grid_thw"].data
     assert cached.data_ptr() != grid.data_ptr()
     # The fresh slot evicted "first" before the request reached its cached slot.
-    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+    with pytest.raises(RetryableRequestError, match="Resend .* image data"):
         render([None], ["first"])
 
 
@@ -1333,7 +1334,7 @@ def test_metadata_cache_resend_supplies_pixels_to_duplicate_slots(
 ):
     render = metadata_cache_renderer
     image = Image.new("RGB", (64, 64))
-    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+    with pytest.raises(RetryableRequestError, match="Resend .* image data"):
         render([None], ["first"])
 
     resend = render([None, image], ["first", "first"])
@@ -1360,7 +1361,7 @@ def test_metadata_cache_budget_bounds_retained_entries(
     image = Image.new("RGB", size)
     first = render([image], [uuid])
     assert "pixel_values" in first["mm_kwargs"]["image"][0]
-    with pytest.raises(ValueError, match="Cache miss for image at index 0"):
+    with pytest.raises(RetryableRequestError, match="Resend .* image data"):
         render([None], [uuid])
 
 

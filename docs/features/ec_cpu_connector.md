@@ -50,7 +50,7 @@ vllm serve Qwen/Qwen3-VL-2B-Instruct \
   }'
 ```
 
-Give the image a stable UUID on its first request. On a later [UUID-only request](multimodal_inputs.md#cached-inputs), the renderer uses the cached grid to lay out the image tokens in the new prompt. The engine reuses visual prefix KV when available and otherwise loads the cached embedding. Reuse is local to the serving replica. If the descriptor is missing or the engine needs an embedding that is unavailable, retry with the image attached. Processed pixels are available during that retry for a fresh encode.
+Give the image a stable UUID on its first request. On a later [UUID-only request](multimodal_inputs.md#cached-inputs), the renderer uses the cached grid to lay out the image tokens in the new prompt. The engine reuses visual prefix KV when available and otherwise loads the cached embedding. Reuse is local to the serving replica. If the descriptor is missing or the engine needs an embedding that is unavailable, the Python HTTP API returns a retryable error asking for the image. Processed pixels are available during that retry for a fresh encode.
 
 ## Usage With P2P NIXL
 

@@ -22,7 +22,11 @@ from transformers.feature_extraction_utils import BatchFeature
 from typing_extensions import TypeVar
 
 from vllm.config import SchedulerConfig
-from vllm.exceptions import PromptUpdateMismatchError, VLLMValidationError
+from vllm.exceptions import (
+    PromptUpdateMismatchError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.inputs import (
     MultiModalEncDecInput,
     MultiModalHashes,
@@ -1475,6 +1479,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 f"{modality} at index {', '.join(map(str, idxs))}"
                 for modality, idxs in mm_missing_idxs_without_data.items()
             )
+            if (
+                isinstance(cache, MultiModalProcessorMetadataCache)
+                and "image" in mm_missing_idxs_without_data
+            ):
+                raise RetryableRequestError(
+                    f"Cache miss for {missing_items}. "
+                    "Resend the request with the image data."
+                )
             raise ValueError(
                 f"Cache miss for {missing_items} but data is not provided."
             )

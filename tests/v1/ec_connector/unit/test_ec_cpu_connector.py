@@ -204,9 +204,10 @@ def test_uuid_only_image_survives_gpu_embedding_eviction(vllm_runner) -> None:
         enable_mm_processor_stats=True,
         max_num_batched_tokens=1024,
         encoder_cache_size=256,
+        mm_processor_kwargs={"images_kwargs": {"max_pixels": 512 * 512}},
         limit_mm_per_prompt={
             "image": {"count": 1, "width": 512, "height": 512},
-            "video": 0,
+            "video": {"count": 0, "allow_embeds": False},
         },
         mm_processor_cache_type="metadata_only",
         mm_processor_cache_gb=0.01,
