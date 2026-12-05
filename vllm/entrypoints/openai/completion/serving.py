@@ -7,10 +7,12 @@ import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
+from http import HTTPStatus
 from typing import cast
 
 from fastapi import Request
 
+import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     PerRequestMetrics,
@@ -186,7 +188,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
         if error_check_ret is not None:
             return error_check_ret
 
-        self._preflight(request.n or 1)
+        total_sequences = max(1, request.num_prompts()) * max(1, request.n or 1)
+        self._preflight(total_sequences)
 
         return await self.online_renderer.render_completion(request)
 
@@ -221,6 +224,26 @@ class OpenAIServingCompletion(GenerateBaseServing):
             return result
 
         engine_inputs = result
+
+        num_prompts = len(engine_inputs)
+        n = request.n or 1
+        if num_prompts > 1 and n > 1:
+            max_total_sequences = max(
+                envs.VLLM_MAX_COMPLETION_PROMPTS,
+                envs.VLLM_MAX_N_SEQUENCES,
+            )
+            total_sequences = num_prompts * n
+            if total_sequences > max_total_sequences:
+                return self.create_error_response(
+                    f"Total requested sequences ({num_prompts} prompts * n={n} = "
+                    f"{total_sequences}) exceeds the maximum allowed count of "
+                    f"{max_total_sequences}. To increase this limit, set the "
+                    "VLLM_MAX_N_SEQUENCES or VLLM_MAX_COMPLETION_PROMPTS "
+                    "environment variable.",
+                    err_type="BadRequestError",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                    param="n",
+                )
 
         request_id = f"cmpl-{self._base_request_id(raw_request, request.request_id)}"
         created_time = int(time.time())

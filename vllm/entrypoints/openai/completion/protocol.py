@@ -662,6 +662,50 @@ class CompletionRequest(OpenAIBaseModel):
 
         return data
 
+    def num_prompts(self) -> int:
+        """Count prompts that will be rendered by this completion request."""
+        count = 0
+        if self.prompt_embeds is not None:
+            count += (
+                1 if isinstance(self.prompt_embeds, bytes) else len(self.prompt_embeds)
+            )
+        if self.prompt is not None:
+            if isinstance(self.prompt, str) or (
+                len(self.prompt) > 0 and is_list_of(self.prompt, int)
+            ):
+                count += 1
+            else:
+                count += len(self.prompt)
+        return count
+
+    @model_validator(mode="after")
+    def validate_total_sequences(self):
+        max_prompts = envs.VLLM_MAX_COMPLETION_PROMPTS
+        total_prompts = self.num_prompts()
+        if total_prompts > max_prompts:
+            raise VLLMValidationError(
+                f"Total prompt count {total_prompts} exceeds the maximum "
+                f"allowed count of {max_prompts}. To increase this "
+                "limit, set the VLLM_MAX_COMPLETION_PROMPTS "
+                "environment variable.",
+                parameter="prompt",
+            )
+        n = self.n
+        if total_prompts > 1 and n > 1:
+            max_total_sequences = max(max_prompts, envs.VLLM_MAX_N_SEQUENCES)
+            total_sequences = total_prompts * n
+            if total_sequences > max_total_sequences:
+                raise VLLMValidationError(
+                    f"Total requested sequences ({total_prompts} prompts * n={n} = "
+                    f"{total_sequences}) exceeds the maximum allowed count of "
+                    f"{max_total_sequences}. To increase this limit, set the "
+                    "VLLM_MAX_N_SEQUENCES or VLLM_MAX_COMPLETION_PROMPTS "
+                    "environment variable.",
+                    parameter="n",
+                    value=n,
+                )
+        return self
+
 
 class CompletionLogProbs(OpenAIBaseModel):
     text_offset: list[int] = Field(default_factory=list)
