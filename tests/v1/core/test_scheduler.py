@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,6 +12,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
+import vllm.envs as envs
 from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
@@ -10007,3 +10009,94 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def test_waiting_queue_timeout_aborts_a_request_that_never_started(monkeypatch):
+    """A request left in the waiting queue past the deadline is aborted.
+
+    With a priority policy the waiting queue never ages, so a low-priority
+    request can be passed by every better arrival for as long as the engine
+    is busy. The deadline is what ends that wait.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    # The first request takes the only slot; the second stays waiting.
+    scheduler.schedule()
+    assert requests[0].status == RequestStatus.RUNNING
+    assert requests[1].status == RequestStatus.WAITING
+
+    # Age it past the deadline, as a busy engine would.
+    requests[1].arrival_time = time.time() - 31
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.FINISHED_ABORTED
+    assert requests[1].request_id not in scheduler.requests
+    # The request that was already running is untouched.
+    assert requests[0].status == RequestStatus.RUNNING
+
+
+def test_waiting_queue_timeout_leaves_a_request_inside_the_deadline(monkeypatch):
+    """A request that has not waited long enough is left queued."""
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    scheduler.schedule()
+    requests[1].arrival_time = time.time() - 5
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert requests[1].request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_is_off_by_default(monkeypatch):
+    """0 disables the deadline: no request is dropped unless asked for.
+
+    This is the shipped default, so an engine that never sets the variable
+    keeps queueing forever exactly as it does today.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 0)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    scheduler.schedule()
+    requests[1].arrival_time = time.time() - 10_000
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert requests[1].request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_spares_a_preempted_request(monkeypatch):
+    """Only work that never started is dropped.
+
+    A preempted request sits in the same queue carrying PREEMPTED, and has
+    already produced tokens the caller is streaming. Aborting it on an
+    arrival-time deadline would throw that away.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    preempted = requests[1]
+    preempted.status = RequestStatus.PREEMPTED
+    preempted.arrival_time = time.time() - 31
+
+    scheduler.schedule()
+
+    assert preempted.status == RequestStatus.PREEMPTED
+    assert preempted.request_id in scheduler.requests

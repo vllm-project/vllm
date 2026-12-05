@@ -277,6 +277,7 @@ if TYPE_CHECKING:
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
+    VLLM_WAITING_QUEUE_TIMEOUT_SECONDS: int = 0
     VLLM_KV_CACHE_LAYOUT: (
         Literal["LBNHC", "LBHNC", "LHBNC", "NHD", "HND", "BLHNC", "BLNHC", "BHLNC"]
         | None
@@ -2051,6 +2052,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "5")
     ),
+    # Deadline in seconds for a request that is still in the scheduler's
+    # waiting queue and has never been scheduled. Past it, the scheduler
+    # aborts the request instead of leaving it queued. 0 disables the
+    # deadline, which is the default: no request is dropped unless an
+    # operator asks for it.
+    "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS": lambda: int(
+        os.getenv("VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", "0")
+    ),
     # KV Cache layout used throughout vllm.
     # Some common values are:
     # - LBNHC
@@ -2631,6 +2640,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MAX_TOKENIZE_TOKENS",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
+        "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",

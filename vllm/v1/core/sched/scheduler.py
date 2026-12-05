@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -728,6 +729,7 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self._reap_expired_waiting_requests()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -2954,6 +2956,52 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.add_request(request)
         else:
             self.waiting.add_request(request)
+
+    def _reap_expired_waiting_requests(self) -> None:
+        """Abort requests that have sat in the waiting queue too long.
+
+        With a priority policy the waiting queue is ordered on
+        (priority, arrival_time) and never ages, so a low-priority request
+        can be passed by every better arrival for as long as the engine is
+        busy. Nothing else ends that wait: the request holds its place, and
+        the caller is left with no answer and no refusal.
+
+        VLLM_WAITING_QUEUE_TIMEOUT_SECONDS gives such a request a deadline,
+        measured from arrival. Only RequestStatus.WAITING is considered, so
+        this can never drop work that has already started: a preempted
+        request carries PREEMPTED, and the WAITING_FOR_* statuses are
+        waiting on something other than a scheduling slot and have their
+        own handling.
+
+        Runs before the capacity gate in schedule(), not inside the waiting
+        loop. When every slot is taken the loop can stop before it reaches
+        an expired request, which is exactly when the deadline matters.
+        """
+        timeout = envs.VLLM_WAITING_QUEUE_TIMEOUT_SECONDS
+        if timeout <= 0:
+            return
+        cutoff = time.time() - timeout
+        expired = [
+            request
+            for request in itertools.chain(
+                self.waiting, self.kv_holding_waiting, self.async_kv_waiting
+            )
+            if request.status == RequestStatus.WAITING and request.arrival_time < cutoff
+        ]
+        if not expired:
+            return
+        for request in expired:
+            logger.warning(
+                "Request %s waited %.1fs to be scheduled, over the %ds "
+                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS deadline; aborting it.",
+                request.request_id,
+                time.time() - request.arrival_time,
+                timeout,
+            )
+        self.finish_requests(
+            [request.request_id for request in expired],
+            RequestStatus.FINISHED_ABORTED,
+        )
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
