@@ -2217,11 +2217,7 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None,
         retention_interval: int | None,
     ) -> int:
-        if retention_interval not in (0, None):
-            raise ValueError(
-                f"prefix_cache_retention_interval ({retention_interval}) "
-                "must be 0 or None for Mamba KV cache groups."
-            )
+        assert retention_interval in (0, None)
         if not self.has_prefill_checkpoint_blocks or not self._is_prefill_chunk(
             query_start, query_end, prefill_end, num_prompt_tokens
         ):
