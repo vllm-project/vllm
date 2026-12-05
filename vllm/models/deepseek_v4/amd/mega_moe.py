@@ -122,6 +122,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
     _runtime_cache: dict[tuple, Any] = {}
+    # Layers sharing an instance each need their own large-input protocol
+    # state, so every layer takes a distinct slot.
+    _num_layer_slots: int = 0
 
     def __init__(
         self,
@@ -166,6 +169,8 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
+        self.layer_slot = DeepseekV4AiterMegaMoEExperts._num_layer_slots
+        DeepseekV4AiterMegaMoEExperts._num_layer_slots += 1
 
         def make_param(rows: int, cols: int) -> nn.Parameter:
             param = nn.Parameter(
@@ -179,6 +184,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         self.w13_weight_scale = make_param(2 * intermediate_size, hidden_size // 32)
         self.w2_weight = make_param(hidden_size, intermediate_size // 2)
         self.w2_weight_scale = make_param(hidden_size, intermediate_size // 32)
+        # Capacities this layer needs a runtime for, ascending, set by
+        # finalize_weights(). The runtimes themselves (self._runtimes) are
+        # built lazily -- see `_ensure_runtimes`.
+        self._capacities: list[int] = []
         # (max_tok_per_rank, runtime), ascending by capacity.
         self._runtimes: list[tuple[int, Any]] = []
 
@@ -231,7 +240,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             weight_scale.data[slot].copy_(scale.view(torch.uint8))
 
     def finalize_weights(self) -> None:
-        if self._runtimes:
+        if self._capacities:
             return
         n = self.num_local_experts
         self.w13_weight.data = rocm_aiter_ops.shuffle_weight_a16w4(
@@ -259,7 +268,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             fixed_slot_max_tokens
         ):
             capacities.insert(0, fixed_slot_max_tokens)
-        self._runtimes = [(c, self.get_runtime(c)) for c in capacities]
+        self._capacities = capacities
 
     def _uses_fixed_slot(self, max_tok_per_rank: int) -> bool:
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -303,21 +312,42 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 w2_scale=self.w2_weight_scale,
                 max_tok_per_rank=max_tok_per_rank,
                 swiglu_limit=self.swiglu_limit,
+                # routed=True builds the small/large routes (else small_m_mtprs
+                # is () and every call stays staged). _num_layer_slots is read
+                # here, not per layer: see _ensure_runtimes for why.
+                routed=True,
+                large_m_state_slots=max(self._num_layer_slots, 1),
             )
             self._runtime_cache[key] = runtime
         return runtime
 
-    def select_runtime(self, num_tokens: int) -> Any:
+    def _ensure_runtimes(self) -> None:
+        """Build this layer's runtimes from `self._capacities`, once.
+
+        Deferred past `finalize_weights()` so `large_m_state_slots` (sized
+        from `_num_layer_slots`) counts every layer sharing the runtime,
+        including an MTP/DSpark drafter whose layers claim their slots only
+        after the target's `finalize_weights()` -- but before any forward().
+        """
+        if not self._runtimes:
+            self._runtimes = [(c, self.get_runtime(c)) for c in self._capacities]
+
+    def select_runtime(self, num_tokens: int) -> tuple[Any, int | None]:
+        """Return the runtime and the EP-wide max rows of this call, or None
+        when the DP group's row counts are unknown."""
+        self._ensure_runtimes()
         # Dispatch is collective, so every EP rank must pick the same runtime.
+        max_tokens = None
         if is_forward_context_available():
             dp_metadata = get_forward_context().dp_metadata
             if dp_metadata is not None:
                 num_tokens = max(
                     num_tokens, int(dp_metadata.num_tokens_across_dp_cpu.max())
                 )
+                max_tokens = num_tokens
         for max_tok_per_rank, runtime in self._runtimes:
             if num_tokens <= max_tok_per_rank:
-                return runtime
+                return runtime, max_tokens
         raise ValueError(
             f"{num_tokens} tokens exceeds MegaMoE capacity {self.max_num_tokens}"
         )
@@ -409,6 +439,21 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             )
         return out_weights, out_ids
 
+    @staticmethod
+    def route_hint(runtime: Any, max_tokens: int | None) -> dict[str, Any]:
+        """forward() kwargs that let MegaMoEV2 pick its staged, small-input or
+        large-input route. Every rank passes the same hint, so every rank takes
+        the same route; the large-input route is never graph-captured."""
+        if max_tokens is None:
+            return {}
+        # The large-input route is never graph-captured: under capture, only
+        # hint a row count the small-input route can serve.
+        if torch.cuda.is_current_stream_capturing() and (
+            max_tokens > runtime.small_m_mtpr
+        ):
+            return {}
+        return {"max_tokens": max_tokens}
+
     def append_shared_expert(
         self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -442,8 +487,8 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
-        assert self._runtimes
-        runtime = self.select_runtime(hidden_states.shape[0])
+        assert self._capacities, "finalize_weights() must run before forward()"
+        runtime, max_tokens = self.select_runtime(hidden_states.shape[0])
         if self.eplb_state.logical_to_physical_map is not None:
             topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
         elif self.fuse_shared_expert:
@@ -453,7 +498,14 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         runtime._s1_w1_scale = self.w13_weight_scale
         runtime.w2 = self.w2_weight
         runtime.w2_scale = self.w2_weight_scale
-        return runtime.forward(hidden_states.contiguous(), topk_weights, topk_ids)
+        # A no-op on a build without the large-input route.
+        runtime.select_layer_state(self.layer_slot)
+        return runtime.forward(
+            hidden_states.contiguous(),
+            topk_weights,
+            topk_ids,
+            **self.route_hint(runtime, max_tokens),
+        )
 
 
 DeepseekV4AiterMegaMoEExperts.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
