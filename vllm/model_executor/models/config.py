@@ -1407,6 +1407,15 @@ class NemotronShortcutConfig(VerifyAndUpdateConfig):
             )
             parallel_config.all2all_backend = "allgather_reducescatter"
 
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Like Super VL, video frame sizing may be in the image processor config.
+        hf_config = model_config.hf_config
+        for key in ("video_target_num_patches", "video_maintain_aspect_ratio"):
+            value = model_config.hf_image_processor_config.get(key)
+            if getattr(hf_config, key, None) is None and value is not None:
+                setattr(hf_config, key, value)
+
 
 class NemotronHForCausalLMConfig(VerifyAndUpdateConfig):
     DEFAULT_MAMBA_SSM_CACHE_DTYPE: "MambaDType" = "float32"
