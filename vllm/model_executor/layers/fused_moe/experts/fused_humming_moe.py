@@ -23,6 +23,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
+    LoRAExpertsMixin,
+)
 from vllm.model_executor.layers.fused_moe.fused_globalize_align_block_size import (
     fused_globalize_align_block_size,
 )
@@ -129,7 +132,12 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
             gemm_type = "grouped_contiguous"
         else:
             gemm_type = env_gemm_type
-    elif moe_config is not None and moe_config.moe_parallel_config.use_ep:
+    elif (
+        moe_config is not None
+        and moe_config.moe_parallel_config.use_ep
+        # Only the indexed experts implement LoRA.
+        and not moe_config.is_lora_enabled
+    ):
         gemm_type = "grouped_contiguous"
     else:
         gemm_type = "indexed"
@@ -316,6 +324,18 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._a_torch_dtype = torch_dtype_map[w13_config.a_dtype]
         self._c_torch_dtype = torch_dtype_map[w13_config.c_dtype]
         self._down_a_torch_dtype = torch_dtype_map[w2_config.a_dtype]
+        # Whether the w2 input buffer holds the plain activation, for LoRA.
+        self._w2_input_is_activation = (
+            not w2_config.input_quant_mode.should_quantize
+            and self.quant_config.w2_hadamard_block_size <= 1
+        )
+        # Unpacked weight shapes, from which the LoRA kernels pick tile sizes.
+        self._lora_w13_shape = torch.empty(
+            (self.num_experts, gate_up_dim, hidden_dim), device="meta"
+        )
+        self._lora_w2_shape = torch.empty(
+            (self.num_experts, hidden_dim, intermediate_dim), device="meta"
+        )
 
     def process_input(
         self,
@@ -784,9 +804,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self.activation(**activation_kwargs)
 
 
-class HummingIndexedExperts(HummingExpertsBase):
+class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # The w13 LoRA delta needs the unquantized input.
+        return self._lora_context is not None or super().expects_unquantized_inputs
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -925,15 +950,21 @@ class HummingIndexedExperts(HummingExpertsBase):
         it carries the scale computed before dispatch, which is forwarded to
         process_input so Humming skips the redundant w13 quantization. The
         output is written into the `output` tensor the modular kernel supplies.
+
+        With a LoRA context, the w13 delta is added to the first GEMM's output
+        before the activation, and the unweighted w2 delta to the second GEMM's
+        output before moe_fused_mul_sum applies the router weights.
         """
         assert not apply_router_weight_on_input
+        lora_context = self._lora_context
 
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
+        num_tokens, top_k = topk_ids.shape
         buffers = self.prepare_buffers(
             workspace13,
             workspace2,
-            topk_ids.size(0),
-            topk_ids.size(1),
+            num_tokens,
+            top_k,
             activation,
         )
 
@@ -950,33 +981,82 @@ class HummingIndexedExperts(HummingExpertsBase):
             quanted_input=buffers.get("quanted_gate_up_input", None),
         )
 
+        gate_up_output = buffers["gate_up_output"]
         self.humming_forward(
             "w13",
             inputs=inputs,
             weight=w1,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
-            outputs=buffers["gate_up_output"],
+            outputs=gate_up_output,
             **moe_kwargs1,
         )
 
+        lora_meta = None
+        if lora_context is not None:
+            assert a1q_scale is None
+            lora_meta = self.apply_w13_lora(
+                lora_context,
+                y=gate_up_output,
+                x=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                expert_map=expert_map,
+                w1=self._lora_w13_shape,
+                w2=self._lora_w2_shape,
+                num_tokens=num_tokens,
+                top_k_num=top_k,
+            )
+
         inputs, input_scale, input_scale_2 = self.process_input(
             "w2",
-            inputs=buffers["gate_up_output"],
+            inputs=gate_up_output,
             quanted_input=buffers["quanted_down_input"],
             activation=activation,
             scatter_idx=scatter_idx,
         )
 
+        lora_input = None
+        if lora_meta is not None:
+            if self._w2_input_is_activation:
+                lora_input = inputs
+            else:
+                # Before the w2 GEMM, whose output shares gate_up_output's
+                # workspace.
+                lora_input = gate_up_output.new_empty(
+                    (gate_up_output.size(0), self._intermediate_dim)
+                )
+                self.apply_activation(activation, lora_input, gate_up_output)
+
+        down_output = buffers["down_output"]
         self.humming_forward(
             "w2",
             inputs=inputs,
             weight=w2,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
+            outputs=down_output.view(-1, hidden_states.size(-1)),
             **moe_kwargs2,
         )
+
+        if lora_meta is not None:
+            assert lora_context is not None and lora_input is not None
+            sorted_ids, expert_ids, num_tokens_padded, token_lora_mapping = lora_meta
+            self.apply_w2_lora(
+                lora_context,
+                y=down_output.view(*topk_ids.shape, -1),
+                x=lora_input,
+                # Unit weights: moe_fused_mul_sum applies the router weights.
+                topk_weights=torch.ones_like(topk_weights),
+                sorted_token_ids_lora=sorted_ids,
+                expert_ids_lora=expert_ids,
+                num_tokens_post_padded_lora=num_tokens_padded,
+                token_lora_mapping=token_lora_mapping,
+                num_tokens=num_tokens,
+                w1=self._lora_w13_shape,
+                w2=self._lora_w2_shape,
+                top_k_num=top_k,
+            )
 
         # expert_map masks any non-local id; num_valid_tokens bounds the
         # persistent kernel to the real token rows [0, num_recv) so the padding
@@ -986,7 +1066,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
         moe_fused_mul_sum(
-            inputs=buffers["down_output"].view(*topk_ids.shape, -1),
+            inputs=down_output.view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             expert_map=expert_map,
