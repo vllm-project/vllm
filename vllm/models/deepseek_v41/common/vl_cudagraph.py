@@ -20,6 +20,7 @@ from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any
 
 import torch
+from torch import nn
 
 from vllm.models.deepseek_v4.common.vision import build_packed_merge_metadata
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -41,12 +42,24 @@ if TYPE_CHECKING:
     from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
 
+class DeepseekV4ImageDelimiters(nn.Module):
+    """Keep the learned FP32 vectors under tower stubbing and offloading."""
+
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.image_start = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
+        self.image_newline = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
+        self.image_end = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
+
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.image_start, self.image_newline, self.image_end
+
+
 class DeepseekV4VLEncoderCudaGraphMixin:
     """`SupportsEncoderCudaGraph` for `DeepseekV41ForCausalLM`.
 
     Expects `self.vision`/`self.aligner`/`self.config`/
-    `self.multimodal_config` and the `image_start`/`image_newline`/
-    `image_end` parameters from the host model.
+    `self.multimodal_config` and `self.image_delimiters` from the host model.
     """
 
     # Provided by the host model; declared here so mixin methods type-check.
@@ -54,9 +67,7 @@ class DeepseekV4VLEncoderCudaGraphMixin:
     aligner: "DeepseekV4Aligner"
     config: "DeepseekV41Config"
     multimodal_config: "MultiModalConfig | None"
-    image_start: torch.nn.Parameter
-    image_end: torch.nn.Parameter
-    image_newline: torch.nn.Parameter
+    image_delimiters: DeepseekV4ImageDelimiters
 
     # -- helpers shared with the eager multimodal path --
 
@@ -77,7 +88,7 @@ class DeepseekV4VLEncoderCudaGraphMixin:
                 src_idx = async_tensor_h2d(src_idx, image_embeds.device)
             else:
                 src_idx = src_idx.to(device=image_embeds.device, non_blocking=True)
-        delims = torch.stack([self.image_start, self.image_newline, self.image_end])
+        delims = torch.stack(self.image_delimiters())
         src = torch.cat([image_embeds, delims.to(image_embeds.dtype)])
         return src[src_idx]
 
