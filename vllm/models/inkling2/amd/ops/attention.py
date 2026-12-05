@@ -12,6 +12,7 @@ programs (split-KV) and merge the partial outputs in a second launch.
 
 import torch
 
+from vllm.platforms.rocm import on_gfx942
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -25,6 +26,17 @@ _DECODE_BLOCK_M = 64
 # 256 requests of 1 and 8 queries over 1K to 100K keys).
 _SPLIT_PROGRAMS_PER_CU = 2
 _MAX_SPLITS = 128
+# gfx942 (MI300X, MI325X): split-KV programs per compute unit over the full
+# layers' keys and over the local layers' windows, the most splits of a
+# request, and the key-block width of split programs. Fitted on MI300X for
+# 1 to 72 requests of 8 queries over 4K to 142K keys: a one-warp program
+# keeps the K/V tiles of a 32-key block, its queries and its accumulator in
+# about 230 VGPRs, so 8 of them are resident per compute unit; the window's
+# few keys take two- or four-warp programs.
+_GFX942_SPLIT_PROGRAMS_PER_CU = 8
+_GFX942_LOCAL_SPLIT_PROGRAMS_PER_CU = 4
+_GFX942_MAX_SPLITS = 64
+_GFX942_BLOCK_N = 32
 
 
 @triton.jit(do_not_specialize=["num_splits", "num_tokens"])
@@ -122,25 +134,69 @@ def _rel_attention_kernel(
     if WINDOW >= 0:
         lo = tl.maximum(first_pos - WINDOW, 0)
     table = BlockTable + req * stride_table
+    k_head = K + kv_head * stride_kh
+    v_head = V + kv_head * stride_vh
+    # A key block inside one page reads its page once, at 32-bit offsets.
+    PAGED_SCALAR: tl.constexpr = PAGE % BLOCK_N == 0
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
     n_first = lo // BLOCK_N + split
     num_iters = tl.maximum(tl.cdiv(tl.cdiv(hi, BLOCK_N) - n_first, step), 0)
-    for i in range(num_iters):
-        keys = (n_first + i * step) * BLOCK_N + tl.arange(0, BLOCK_N)
-        key_valid = (keys >= lo) & (keys < hi)
-        page = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
-        slot = keys % PAGE
-        k = tl.load(
-            K
-            + page[:, None] * stride_kb
-            + slot[:, None] * stride_kp
-            + kv_head * stride_kh
-            + d[None, :],
-            key_valid[:, None],
-            other=0.0,
+    # Full layers and the draft run the key blocks that every row sees
+    # whole, before the first relative logit, without masks or bias loads:
+    # nearly all of a long context.
+    num_inner = 0
+    if WINDOW < 0:
+        # `key0` exists only without `DRAFT`: no ternary.
+        if DRAFT:  # noqa: SIM108
+            inner_end = hi
+        else:
+            inner_end = tl.minimum(tl.min(key0, 0), first_pos + 1)
+        num_inner = tl.minimum(
+            tl.maximum(tl.cdiv(inner_end // BLOCK_N - n_first, step), 0), num_iters
         )
+    for i in range(num_inner):
+        n = n_first + i * step
+        if PAGED_SCALAR:
+            page = tl.load(table + (n * BLOCK_N) // PAGE).to(tl.int64)
+            kv_off = ((n * BLOCK_N) % PAGE + tl.arange(0, BLOCK_N))[
+                :, None
+            ] * stride_kp + d[None, :]
+            k_ptr = k_head + page * stride_kb + kv_off
+            v_ptr = v_head + page * stride_vb + kv_off
+        else:
+            keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+            pages = tl.load(table + keys // PAGE).to(tl.int64)
+            kv_off = (keys % PAGE)[:, None] * stride_kp + d[None, :]
+            k_ptr = k_head + pages[:, None] * stride_kb + kv_off
+            v_ptr = v_head + pages[:, None] * stride_vb + kv_off
+        k = tl.load(k_ptr)
+        s = tl.dot(q, tl.trans(k)) * scale_log2
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        v = tl.load(v_ptr)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
+    for i in range(num_inner, num_iters):
+        n = n_first + i * step
+        keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+        key_valid = (keys >= lo) & (keys < hi)
+        if PAGED_SCALAR:
+            page = tl.load(table + (n * BLOCK_N) // PAGE).to(tl.int64)
+            kv_off = ((n * BLOCK_N) % PAGE + tl.arange(0, BLOCK_N))[
+                :, None
+            ] * stride_kp + d[None, :]
+            k_ptr = k_head + page * stride_kb + kv_off
+            v_ptr = v_head + page * stride_vb + kv_off
+        else:
+            pages = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
+            kv_off = (keys % PAGE)[:, None] * stride_kp + d[None, :]
+            k_ptr = k_head + pages[:, None] * stride_kb + kv_off
+            v_ptr = v_head + pages[:, None] * stride_vb + kv_off
+        k = tl.load(k_ptr, key_valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(k)) * scale_log2
         dist = pos[:, None] - keys[None, :]
         valid = row_valid[:, None] & key_valid[None, :] & (dist >= 0)
@@ -159,15 +215,7 @@ def _rel_attention_kernel(
         alpha = tl.math.exp2(m_i - m_ref)
         p = tl.math.exp2(s - m_ref[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(
-            V
-            + page[:, None] * stride_vb
-            + slot[:, None] * stride_vp
-            + kv_head * stride_vh
-            + d[None, :],
-            key_valid[:, None],
-            other=0.0,
-        )
+        v = tl.load(v_ptr, key_valid[:, None], other=0.0)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
 
@@ -289,18 +337,25 @@ def plan_decode_attention(
     A split-KV program holds all queries of one request for one KV head.
     Local layers (`rel_extent`: the window) split the key blocks of the
     window, full layers the whole context, so that the batch launches two
-    programs per compute unit. The count depends only on the batch, not the
+    programs per compute unit (on gfx942 4 over the windows and 8 over the
+    full layers' keys). The count depends only on the batch, not the
     KV lengths, so it holds for every replay of a CUDA graph.
     """
     if max_query_len > max_split_query_len(num_heads, num_kv_heads):
         return 0
     work = max(1, num_reqs * num_kv_heads)
     num_cus = num_compute_units()
-    max_splits = _MAX_SPLITS
+    gfx942 = on_gfx942()
     if is_local:
         # One key block of the window per split, at most.
-        max_splits = triton.cdiv(rel_extent - 1, _BLOCK_N) + 1
-    return max(1, min(max_splits, _SPLIT_PROGRAMS_PER_CU * num_cus // work))
+        max_splits = _max_local_splits(rel_extent - 1)
+        per_cu = (
+            _GFX942_LOCAL_SPLIT_PROGRAMS_PER_CU if gfx942 else _SPLIT_PROGRAMS_PER_CU
+        )
+    else:
+        max_splits = _GFX942_MAX_SPLITS if gfx942 else _MAX_SPLITS
+        per_cu = _GFX942_SPLIT_PROGRAMS_PER_CU if gfx942 else _SPLIT_PROGRAMS_PER_CU
+    return max(1, min(max_splits, per_cu * num_cus // work))
 
 
 def rel_decode_attention(
@@ -452,6 +507,7 @@ def _launch(
     assert out.stride(2) == 1
     if num_tokens == 0:
         return out, lse
+    block_n, num_warps = _decode_config(split, window, num_splits, block_m)
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -488,11 +544,33 @@ def _launch(
         SPLIT=split,
         BLOCK_Q=block_q,
         BLOCK_H=block_h,
-        BLOCK_N=_BLOCK_N,
-        num_warps=4 if block_m <= 64 else 8,
+        BLOCK_N=block_n,
+        num_warps=num_warps,
         num_stages=1,
     )
     return out, lse
+
+
+def _max_local_splits(window: int) -> int:
+    return triton.cdiv(window, _BLOCK_N) + 1
+
+
+def _decode_config(
+    split: bool, window: int, num_splits: int, block_m: int
+) -> tuple[int, int]:
+    """`(BLOCK_N, num_warps)` of a `_rel_attention_kernel` launch: four or
+    eight warps over 64-key blocks. On gfx942 split full-layer programs take
+    one warp over 32-key blocks (many resident programs hide the loads'
+    latency better than more warps per program), and split local layers two,
+    unless every split is one 64-key block (few requests)."""
+    default = _BLOCK_N, 4 if block_m <= 64 else 8
+    if not split or block_m > 64 or not on_gfx942():
+        return default
+    if window < 0:
+        return _GFX942_BLOCK_N, 1
+    if num_splits >= _max_local_splits(window):
+        return default
+    return _GFX942_BLOCK_N, 2
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_splits", "num_tokens"])
