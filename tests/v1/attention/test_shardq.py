@@ -428,7 +428,10 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
                 vllm_config, heads, dim, 512, q_dtype, torch.bfloat16
             )
         all_heads = world * heads
-        full = torch.randn(num_tokens, all_heads, dim, device=device).to(q_dtype)
+        full = (
+            torch.randint(-8, 9, (num_tokens, all_heads, dim), device=device).float()
+            / 8
+        ).to(q_dtype)
         token_ids, num_tokens_per_rank = zigzag_split(np.array(lens), world)
         shardq = ShardQMetadata(
             num_decode_tokens=num_decode_tokens,
@@ -439,7 +442,7 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
             ),
         )
         local_heads = full[:, rank * heads : (rank + 1) * heads].contiguous()
-        for _ in range(2):  # The second pass reuses the symmetric buffers.
+        for output_dim in (512, 128, 256, 512):
             decode_q, sharded = shard_q(local_heads, shardq)
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
             # torch.equal).
@@ -456,6 +459,28 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
             out = padded.bfloat16()[:, :all_heads]
             restored = unshard_out(out, shardq, decode_q[..., :512].bfloat16())
             assert torch.equal(restored, local_heads[..., :512].bfloat16())
+            if output_dim == 512:
+                continue
+
+            # Two dyadic terms keep the BF16 projection exact for every head.
+            weight = torch.zeros(
+                all_heads, 512, output_dim, dtype=torch.bfloat16, device=device
+            )
+            cols = torch.arange(output_dim, device=device)
+            weight[:, cols, cols] = (
+                (torch.arange(all_heads, device=device) + 1)[:, None] / all_heads
+            ).bfloat16()
+            weight[:, 512 - output_dim + cols, cols] = -0.5
+            local_weight = weight[rank * heads : (rank + 1) * heads]
+            expected = torch.bmm(restored.transpose(0, 1), local_weight).transpose(0, 1)
+            projected = (
+                torch.bmm(out.transpose(0, 1), weight).transpose(0, 1).contiguous()
+            )
+            decode_out = torch.bmm(
+                decode_q[..., :512].bfloat16().transpose(0, 1), local_weight
+            ).transpose(0, 1)
+            restored = unshard_out(projected, shardq, decode_out)
+            assert torch.equal(restored, expected)
         destroy_model_parallel()
         destroy_distributed_environment()
 
@@ -465,7 +490,8 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
 @pytest.mark.parametrize("num_decode_tokens", [0, 33])
 def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
     """The exchanges move each rank's tokens to it with all heads and back,
-    through symmetric memory or NCCL, leaving the decode tokens head-sharded."""
+    through symmetric memory or NCCL. Projecting before the output exchange
+    preserves mixed decode results while reusing buffers of different widths."""
     world = 2
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")

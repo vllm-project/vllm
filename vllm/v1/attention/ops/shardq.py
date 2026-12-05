@@ -420,9 +420,13 @@ def unshard_out(
         restored[metadata.num_decode_tokens :].index_copy_(0, metadata.token_ids, recv)
     else:
         storage, peer_ptrs = _workspace.out
-        assert storage.shape[2:] == (heads, dim)
+        assert storage.shape[2] == heads and dim <= storage.shape[3]
+        assert storage.dtype == out.dtype
         ubatch = dbo_current_ubatch_id()
         width = heads * dim
+        restored = (
+            storage[ubatch].view(-1)[: num_tokens * width].view(num_tokens, heads, dim)
+        )
         _workspace.handle.barrier(channel=ubatch)
         _unshard_out_kernel[(num_local * world, triton.cdiv(width, _PUSH_BLOCK))](
             out,
@@ -435,8 +439,6 @@ def unshard_out(
             BLOCK=_PUSH_BLOCK,
         )
         _workspace.handle.barrier(channel=ubatch)
-        # Views the buffer, which the next exchange reuses.
-        restored = storage[ubatch, :num_tokens]
     if decode_out is not None:
         restored[: metadata.num_decode_tokens] = decode_out
     return restored
