@@ -15,7 +15,12 @@ import functools
 from typing import TYPE_CHECKING
 
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
-from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
+from vllm.parser.qwen3 import (
+    Qwen3Parser,
+    _param_value_extender,
+    _qwen3_arg_converter,
+    qwen3_config,
+)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -36,11 +41,21 @@ def qwen4_config(thinking: bool) -> ParserEngineConfig:
     # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
     transitions = dict(config.transitions)
     del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
-    return dataclasses.replace(config, transitions=transitions)
+    converter, extender = Qwen4Parser._xml_arg_converters
+    return dataclasses.replace(
+        config,
+        transitions=transitions,
+        arg_converter=converter,
+        arg_value_extender=extender,
+    )
 
 
 class Qwen4Parser(Qwen3Parser):
     CONFIG_NAME = "qwen4"
+    _xml_arg_converters = (
+        functools.partial(_qwen3_arg_converter, allow_crlf=True),
+        functools.partial(_param_value_extender, trim_newlines=True, allow_crlf=True),
+    )
 
     def __init__(
         self,
