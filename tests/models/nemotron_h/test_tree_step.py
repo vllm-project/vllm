@@ -27,6 +27,7 @@ from tests.models.nemotron_h.utils import (
     STAR,
     VerifyStep,
     assert_within_bf16_rounding,
+    differing,
     root_path,
     state_slots,
     tree_server_config,
@@ -60,6 +61,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype  # noqa: E402
 from vllm.v1.attention.backends.mamba2_attn import (  # noqa: E402
     Mamba2AttentionMetadata,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import (  # noqa: E402
     TreeVerifyState,
@@ -354,6 +356,59 @@ def test_layers_verify_and_commit_a_tree_step(
     attention.kv_cache.copy_(before)
     attention.write(attention.positions[: len(path)], nodes[path])
     assert torch.equal(committed, attention.kv_cache)
+
+
+@pytest.mark.parametrize(
+    "on_null_block",
+    [pytest.param(False, id="request"), pytest.param(True, id="null_block")],
+)
+@torch.inference_mode()
+def test_step_does_not_depend_on_unwritten_memory(
+    monkeypatch: pytest.MonkeyPatch, on_null_block: bool
+) -> None:
+    """The Mamba2 layer takes the tensor of the conv outputs of a tree step
+    from the allocator, which may hand out memory that holds anything. Whatever
+    it holds, a request gets the same output rows and caches. So does a
+    request on the null block, the request of a capture or another dummy
+    batch: its output rows are finite and no cache is written."""
+    step = Step(monkeypatch, NON_ADJACENT_CHILD, 60)
+    mamba = step.mamba
+    caches = mamba.mixer.kv_cache
+    start = tuple(cache.clone() for cache in caches)
+    rows = mamba.rows()
+    if on_null_block:
+        mamba.state_indices.fill_(NULL_BLOCK_ID)
+
+    # From here on `Tensor.new_empty`, with which the layer allocates, returns
+    # memory that holds `held["value"]`.
+    held = {"value": 0.0, "tensors": 0}
+    new_empty = torch.Tensor.new_empty
+
+    def filled_new_empty(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        held["tensors"] += 1
+        return new_empty(tensor, *args, **kwargs).fill_(held["value"])
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", filled_new_empty)
+
+    def run(value: float) -> tuple[torch.Tensor, ...]:
+        """The output rows of the step from the start caches and the caches
+        it leaves, on memory that holds `value`."""
+        for cache, saved in zip(caches, start):
+            cache.copy_(saved)
+        held.update(value=value, tensors=0)
+        output = mamba.step(rows, NUM_ACCEPTED)
+        # The step took its tensor from the patched allocator.
+        assert held["tensors"] >= 1
+        return output, *(cache.clone() for cache in caches)
+
+    on_nan, on_large = run(float("nan")), run(1e4)
+    assert torch.isfinite(on_nan[0].float()).all()
+    for tensor, expected in zip(on_large, on_nan):
+        assert differing(tensor, expected) == 0
+    # A request writes its conv line and its states; a request on the null
+    # block writes no cache.
+    for cache, saved in zip(on_nan[1:], start):
+        assert (differing(cache, saved) == 0) == on_null_block
 
 
 @pytest.mark.parametrize(

@@ -222,15 +222,18 @@ def test_rows_and_line_match_chain_at_other_sizes(
     _assert_rows_and_line_match_chain(step, parent)
 
 
-def test_null_line_is_skipped():
-    """As `causal_conv1d_update`, the kernel writes nothing for a request whose
-    conv line is the null block, and processes the other requests."""
+@pytest.mark.parametrize("held", [float("nan"), 7.0], ids=["nan", "7"])
+def test_null_line_gets_zero_rows(held: float):
+    """A request whose conv line is the null block has no window. The kernel
+    stores zeros to its rows of `out`, whatever they held, writes no line and
+    processes the other requests. `causal_conv1d_update` skips such a request
+    and works in place: there its rows keep their input."""
     num_nodes = len(CHAIN)
     step = _make_step(num_nodes, [3, 3])
     step.conv_state_indices[0] = NULL_BLOCK_ID
-    untouched = torch.full(step.x.shape, 7.0, dtype=DTYPE, device=DEVICE)
-    out, conv_cache = _tree_conv(step, [CHAIN, CHAIN], untouched.clone())
-    assert differing(out[:num_nodes], untouched[:num_nodes]) == 0
+    out = torch.full(step.x.shape, held, dtype=DTYPE, device=DEVICE)
+    out, conv_cache = _tree_conv(step, [CHAIN, CHAIN], out)
+    assert differing(out[:num_nodes], torch.zeros_like(out[:num_nodes])) == 0
     assert differing(conv_cache[NULL_BLOCK_ID], step.conv_cache[NULL_BLOCK_ID]) == 0
     _assert_rows_match_chain(out, step, 1, CHAIN)
 
