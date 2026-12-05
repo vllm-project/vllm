@@ -105,8 +105,6 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             "adaptive speculative verification",
         ),
         ({"pp": 2}, "pipeline parallelism"),
-        ({"dcp": 2}, "decode context parallelism"),
-        ({"dcp": 2, "pcp": 2}, "decode context parallelism"),
         ({"pcp": 2, "sequence_parallel_moe": True}, "sequence-parallel MoE"),
     ],
 )
@@ -115,8 +113,14 @@ def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
         VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
 
 
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_aux_output_config_allows_decode_context_parallelism(dcp):
+    VllmConfig._verify_aux_output_compatibility(_config(dcp=dcp))
+
+
 @pytest.mark.parametrize(
-    "kwargs", [{"pcp": 2}, {"pcp": 4}, {"sequence_parallel_moe": True}]
+    "kwargs",
+    [{"pcp": 2}, {"pcp": 4}, {"pcp": 2, "dcp": 2}, {"sequence_parallel_moe": True}],
 )
 def test_aux_output_config_allows_prefill_context_parallelism(kwargs):
     VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
