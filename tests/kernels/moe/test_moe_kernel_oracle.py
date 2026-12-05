@@ -1278,6 +1278,64 @@ def test_nvfp4_weight_only_backends_ignore_activation_scales(
     assert _nvfp4_fill_warnings(caplog_vllm) == []
 
 
+def test_compressed_tensors_nvfp4_zero_input_global_scale_is_filled(
+    default_vllm_config, caplog_vllm, monkeypatch
+):
+    """A compressed-tensors checkpoint stores input_global_scale 0 for an expert
+    that calibration never routed tokens to. The MoE method inverts it to inf;
+    the layer must still end up with the largest calibrated activation scale,
+    1 / the smallest nonzero input_global_scale of each tensor."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a4_nvfp4 as ct_nvfp4,
+    )
+
+    # Backend selection and kernel construction are stubbed; the scale
+    # inversion and the conversion to the kernel format are the real ones.
+    monkeypatch.setattr(
+        ct_nvfp4,
+        "select_nvfp4_moe_backend",
+        lambda **kwargs: (
+            NvFp4MoeBackend.EMULATION,
+            Nvfp4QuantizationEmulationTritonExperts,
+        ),
+    )
+    monkeypatch.setattr(ct_nvfp4, "make_nvfp4_moe_kernel", Mock())
+    monkeypatch.setattr(
+        RoutedExperts,
+        "_get_quant_method",
+        lambda self, *args, **kwargs: ct_nvfp4.CompressedTensorsW4A4Nvfp4MoEMethod(
+            self.moe_config
+        ),
+    )
+
+    layer = _nvfp4_routed_experts()
+    with torch.no_grad():
+        for name in ("w13_weight_packed", "w2_weight_packed"):
+            getattr(layer, name).zero_()
+        for name in (
+            "w13_weight_scale",
+            "w2_weight_scale",
+            "w13_weight_global_scale",
+            "w2_weight_global_scale",
+        ):
+            getattr(layer, name).fill_(1.0)
+        # Calibration never routed tokens to expert 2.
+        layer.w13_input_global_scale.copy_(
+            torch.tensor([[1.0, 1.0], [0.5, 0.5], [0.0, 0.0], [0.25, 0.25]])
+        )
+        layer.w2_input_global_scale.copy_(torch.tensor([1.0, 0.5, 0.0, 0.2]))
+
+    layer.quant_method.process_weights_after_loading(layer)
+
+    # Emulation keeps the inverse of the largest activation scale of the layer;
+    # without the fill that scale is inf and both of these are 0.
+    torch.testing.assert_close(layer.w13_input_scale, torch.tensor(0.25))
+    torch.testing.assert_close(layer.w2_input_scale, torch.tensor(0.2))
+    [warning] = _nvfp4_fill_warnings(caplog_vllm)
+    assert f"'{_NVFP4_LAYER}'" in warning
+    assert "w13 of expert ids [2]" in warning and "w2 of expert ids [2]" in warning
+
+
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float16])
 def test_aiter_unquantized_clamp_requires_bf16(in_dtype):
     """AITER drops (or rejects) the clamp for unquantized fp16, so selection
