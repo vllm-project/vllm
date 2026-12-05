@@ -619,6 +619,8 @@ _EMBEDDING_EXAMPLE_MODELS = {
         hf_overrides={"architectures": ["BertSpladeSparseEmbeddingModel"]},
     ),
     "BgeM3EmbeddingModel": _HfExamplesInfo("BAAI/bge-m3"),
+    "DebertaModel": _HfExamplesInfo("microsoft/deberta-base"),
+    "DebertaV2Model": _HfExamplesInfo("microsoft/deberta-v3-xsmall"),
     "DeepseekV3BidirectionalModel": _HfExamplesInfo(
         "ai-sage/Giga-Embeddings-instruct-10B-A1.8B-0826",
         trust_remote_code=True,
@@ -1937,13 +1939,7 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
 }
 
 _TRANSFORMERS_BACKEND_MODELS = {
-    "TransformersEmbeddingModel": _HfExamplesInfo(
-        "BAAI/bge-base-en-v1.5",
-        extras={
-            "deberta-v1": "microsoft/deberta-base",
-            "deberta-v2": "microsoft/deberta-v3-xsmall",
-        },
-    ),
+    "TransformersEmbeddingModel": _HfExamplesInfo("BAAI/bge-base-en-v1.5"),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "vllm/xlm-roberta-base-language-detection",
     ),

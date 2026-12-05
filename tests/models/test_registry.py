@@ -383,31 +383,58 @@ def test_fill_model_info_cache(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("model_impl", ["auto", "transformers"])
-def test_deberta_fallback_only_matches_base_encoder(tmp_path, model_impl):
+@pytest.mark.parametrize("model_type", ["deberta", "deberta-v2"])
+def test_deberta_selects_packed_encoder(tmp_path, model_type, model_impl):
+    from transformers import AutoConfig
+
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.deberta import DebertaModel
+
+    # The Microsoft checkpoints do not specify an architectures field.
+    AutoConfig.for_model(model_type).save_pretrained(tmp_path)
+    config = ModelConfig(str(tmp_path), model_impl=model_impl)
+    model_cls, arch = ModelRegistry.resolve_model_cls(config.architectures, config)
+    assert model_cls is DebertaModel
+    assert arch == config.architecture
+    assert config.hf_text_config._attn_implementation == "vllm_deberta"
+    assert config.enforce_eager
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+def test_deberta_rejects_moe_encoder(tmp_path, model_impl):
     from transformers import DebertaV2Config
 
     from vllm.config import ModelConfig
 
-    DebertaV2Config(architectures=["DebertaV2Model"]).save_pretrained(tmp_path)
-    config = ModelConfig(str(tmp_path), model_impl=model_impl)
-    assert config.using_transformers_backend()
-    for select in (ModelRegistry.inspect_model_cls, ModelRegistry.resolve_model_cls):
-        assert select(config.architectures, config)[1] == "TransformersEmbeddingModel"
-        with pytest.raises(ValueError, match="not supported|not compatible"):
-            select("DebertaV2ForSequenceClassification", config)
-
-    with pytest.raises(ValueError, match="not supported|not compatible"):
-        ModelConfig(
-            str(tmp_path), model_impl=model_impl, hf_overrides={"num_experts": 2}
-        )
+    DebertaV2Config(num_experts=2).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="built-in DebertaV2Model encoder"):
+        ModelConfig(str(tmp_path), model_impl=model_impl)
 
 
+@pytest.mark.parametrize(
+    "model_impl,expected_error",
+    [("auto", "DeBERTa base encoder"), ("transformers", "not compatible with vLLM")],
+)
+def test_deberta_rejects_task_head(tmp_path, model_impl, expected_error):
+    from transformers import DebertaV2Config
+
+    from vllm.config import ModelConfig, VllmConfig
+
+    DebertaV2Config(
+        architectures=["DebertaV2ForSequenceClassification"]
+    ).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match=expected_error):
+        VllmConfig(model_config=ModelConfig(str(tmp_path), model_impl=model_impl))
+
+
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
 def test_compatible_gliner2_backbone_uses_step_without_packed_attention(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, model_impl
 ):
     from transformers import DebertaV2Model
 
     from vllm.config import ModelConfig
+    from vllm.model_executor.models.gliner2 import Gliner2ForSchemaExtraction
     from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
 
     GLiNER2Config(
@@ -416,10 +443,26 @@ def test_compatible_gliner2_backbone_uses_step_without_packed_attention(
         counting_layer="count_lstm",
     ).save_pretrained(tmp_path)
     monkeypatch.setattr(DebertaV2Model, "is_backend_compatible", lambda: True)
-    config = ModelConfig(str(tmp_path))
-    assert config.packed_encoder_attention is None
+    config = ModelConfig(str(tmp_path), model_impl=model_impl)
+    model_cls, _ = ModelRegistry.resolve_model_cls(config.architectures, config)
+    assert model_cls is Gliner2ForSchemaExtraction
+    assert config.hf_text_config._attn_implementation == "vllm"
     assert config.pooler_config is not None
     assert config.pooler_config.tok_pooling_type == "STEP"
+
+
+def test_gliner2_rejects_unsupported_layout(tmp_path):
+    from vllm.config import ModelConfig
+    from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
+
+    GLiNER2Config(
+        architectures=["Gliner2ForSchemaExtraction"],
+        architecture="span",
+        counting_layer="count_lstm",
+        token_pooling="mean",
+    ).save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="first-subtoken pooling"):
+        ModelConfig(str(tmp_path))
 
 
 def test_hf_registry_coverage():

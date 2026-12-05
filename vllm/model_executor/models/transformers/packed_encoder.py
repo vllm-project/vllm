@@ -65,16 +65,19 @@ class PackedEncoderMixin(Base):
         """Adapt every operation that mixes tokens to respect PACKED_SEQUENCES."""
 
     def _patch_config(self) -> None:
+        if self.model_config.is_submodel_config:
+            raise ValueError("Packed encoder adapters cannot be used as submodels")
+        impl = self.text_config._attn_implementation
         super()._patch_config()
-        if (impl := self.model_config.packed_encoder_attention) is not None:
-            self.text_config._attn_implementation = impl
+        self.text_config._attn_implementation = impl
+        self._uses_packed_attention = impl != "vllm"
 
     def _decorate_for_torch_compile(self) -> None:
-        if self.model_config.packed_encoder_attention is None:
+        if not self._uses_packed_attention:
             super()._decorate_for_torch_compile()
 
     def _create_attention_instances(self, prefix: str = "") -> None:
-        if self.model_config.packed_encoder_attention is None:
+        if not self._uses_packed_attention:
             return super()._create_attention_instances(prefix)
         self._adapt_for_packed_sequences()
         if not current_platform.uses_standalone_cpu_model_runner():
@@ -105,7 +108,7 @@ class PackedEncoderMixin(Base):
         sequence_lengths_cpu: Tensor | None = None,
         **kwargs,
     ) -> Tensor | IntermediateTensors:
-        if self.model_config.packed_encoder_attention is None:
+        if not self._uses_packed_attention:
             return super().forward(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
             )
