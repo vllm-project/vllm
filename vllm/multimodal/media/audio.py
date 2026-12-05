@@ -116,8 +116,10 @@ def _silence_like(frame: "av.AudioFrame", samples: int) -> "av.AudioFrame":
     silence = av.AudioFrame(
         format=frame.format.name, layout=frame.layout.name, samples=samples
     )
+    # Unsigned 8-bit PCM is centered on 0x80; every other format on zero.
+    fill = b"\x80" if frame.format.name in ("u8", "u8p") else b"\x00"
     for plane in silence.planes:
-        plane.update(bytes(plane.buffer_size))
+        plane.update(fill * plane.buffer_size)
     silence.sample_rate = frame.sample_rate
     return silence
 
@@ -208,6 +210,7 @@ def load_audio_pyav(
             else None
         )
         last_frame = None
+        expected_samples = 0
         try:
             # A final None drains the resampler's delayed output.
             for frame in chain(container.decode(stream), (None,)):
@@ -240,6 +243,14 @@ def load_audio_pyav(
                         total_samples += arr.shape[-1]
                         total_decode_bytes += arr.nbytes
                         chunks.append(arr)
+                    if frame is None:
+                        # Pin the length to the input so it does not depend
+                        # on the padding above or on how many samples a
+                        # given libswresample build emits around the flush.
+                        expected_samples = math.ceil(
+                            total_input_samples * sr / native_sr
+                        )
+                        total_samples = min(total_samples, expected_samples)
                 elif frame is not None:
                     arr = frame.to_ndarray()
                     total_samples += arr.shape[-1]
@@ -277,9 +288,6 @@ def load_audio_pyav(
 
     audio = np.concatenate(chunks, axis=-1).astype(np.float32)
     if needs_resampling:
-        # Pin the length to the input so it does not depend on how many
-        # samples a given libswresample build emits around the flush.
-        expected_samples = math.ceil(total_input_samples * sr / native_sr)
         audio = audio[..., :expected_samples]
     if mono and audio.ndim > 1:
         audio = np.mean(audio, axis=0)

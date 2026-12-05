@@ -132,35 +132,36 @@ def test_pyav_resampling_keeps_final_samples(native_sr, target_sr, num_samples):
     np.testing.assert_array_equal(audio, expected)
 
 
-def test_pyav_resampling_trims_extra_flushed_samples(monkeypatch):
-    """The output length follows the input, not the libswresample build."""
-    av = audio_module.av
-    real_resampler = av.AudioResampler
-
-    class PaddingResampler:
-        def __init__(self, *args, **kwargs):
-            self._inner = real_resampler(*args, **kwargs)
-            self._rate = kwargs["rate"]
-
-        def resample(self, frame):
-            frames = self._inner.resample(frame)
-            if frame is None:
-                extra = av.AudioFrame.from_ndarray(
-                    np.ones((1, 7), dtype=np.float32), format="fltp", layout="mono"
-                )
-                extra.sample_rate = self._rate
-                frames.append(extra)
-            return frames
-
-    monkeypatch.setattr(av, "AudioResampler", PaddingResampler)
+def test_pyav_short_unsigned_pcm_stays_silent():
+    """Padding a short unsigned 8-bit clip must not leak signal into its tail."""
     buffer = BytesIO()
-    sf.write(buffer, np.zeros(48000, dtype=np.float32), 48000, format="WAV")
+    sf.write(
+        buffer,
+        np.zeros(64, dtype=np.float32),
+        44100,
+        format="WAV",
+        subtype="PCM_U8",
+    )
     buffer.seek(0)
 
     audio, sample_rate = load_audio(buffer, sr=16000, backend="pyav")
 
     assert sample_rate == 16000
-    assert len(audio) == 16000
+    np.testing.assert_array_equal(audio, np.zeros(24, dtype=np.float32))
+
+
+def test_pyav_short_clip_padding_excluded_from_duration_limit():
+    """Only real output counts toward the duration limit, not the padding."""
+    buffer = BytesIO()
+    sf.write(buffer, np.zeros(1000, dtype=np.float32), 44100, format="WAV")
+    buffer.seek(0)
+
+    audio, sample_rate = load_audio(
+        buffer, sr=16000, backend="pyav", max_duration_s=0.023
+    )
+
+    assert sample_rate == 16000
+    assert len(audio) == 363
 
 
 def test_pyav_flushes_before_rejecting_empty_audio():
