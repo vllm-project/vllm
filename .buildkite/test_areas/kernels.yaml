@@ -477,6 +477,7 @@ steps:
           tests/kernels/test_minimax_m3_amd_ops.py
           tests/kernels/test_minimax_m3_sparse_attn_fp8_scale.py
           tests/kernels/test_muse_spark_rocm_decode_moe.py
+          tests/kernels/test_muse_spark_rocm_skinny_gemm.py
           tests/kernels/test_muse_spark_router_bf16x3.py
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
