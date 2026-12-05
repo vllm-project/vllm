@@ -101,6 +101,18 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+def clip_chunk_at_shared_prefix_junction(
+    start: int, num_new_tokens: int, junction: int, alignment: int
+) -> int:
+    """Clip a prefill chunk `[start, start + num_new_tokens)` to end at the
+    shared-prefix junction (floored to the cache-hit alignment, where it is
+    cached) if the chunk would run past it."""
+    aligned = junction // alignment * alignment
+    if start < aligned < start + num_new_tokens:
+        return aligned - start
+    return num_new_tokens
+
+
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
@@ -460,6 +472,22 @@ class Scheduler(SchedulerInterface):
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
+        )
+        # Tail-only sliding-window groups keep a shared-prefix junction's state
+        # only where a prefill chunk ends, so chunks end there.
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        self.shared_prefix_junction_alignment = (
+            next(
+                (
+                    manager.cache_hit_alignment_tokens
+                    for manager in managers
+                    if manager.junction_needs_chunk_end
+                ),
+                None,
+            )
+            if self.cache_config.enable_prefix_caching
+            and self.scheduler_config.enable_chunked_prefill
+            else None
         )
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
@@ -868,6 +896,13 @@ class Scheduler(SchedulerInterface):
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
+                )
+            if self.shared_prefix_junction_alignment and request.shared_prefix_boundary:
+                num_new_tokens = clip_chunk_at_shared_prefix_junction(
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    request.shared_prefix_boundary,
+                    self.shared_prefix_junction_alignment,
                 )
 
             # Schedule encoder inputs.
@@ -1459,6 +1494,17 @@ class Scheduler(SchedulerInterface):
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
                             pad_spec_decode = False
+                    if (
+                        self.shared_prefix_junction_alignment
+                        and request.shared_prefix_boundary
+                        and not pad_spec_decode
+                    ):
+                        num_new_tokens = clip_chunk_at_shared_prefix_junction(
+                            num_computed_tokens,
+                            num_new_tokens,
+                            request.shared_prefix_boundary,
+                            self.shared_prefix_junction_alignment,
+                        )
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:

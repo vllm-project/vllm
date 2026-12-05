@@ -64,6 +64,10 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Whether a shared-prefix junction's state is cached only if a prefill
+    # chunk ends there (tail-only allocation); the scheduler then splits there.
+    junction_needs_chunk_end: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 

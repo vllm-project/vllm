@@ -21,15 +21,19 @@ from vllm.models.inkling2.configs import (
 )
 from vllm.platforms import current_platform
 
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
 _is_rocm = current_platform.is_rocm()
 _HOPPER_OR_BLACKWELL = (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
-    or current_platform.is_device_capability_family(120)
+    or _cuda_sm12x
 )
 requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
-    reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
+    reason="Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 
 NUM_LAYERS = 2
@@ -72,28 +76,37 @@ TINY_CONFIG: dict[str, Any] = {
         "target_layer_ids": [1, 2],
     },
 }
-# Experts default to NVFP4; ROCm runs MXFP8 experts only.
-MXFP8_QUANT_CONFIG = {
-    "quant_method": "inkling2",
-    "model": {
-        "parameter_groups": [
-            {
-                "compute_dtype": "mxfp8",
-                "tensors": [
-                    f"model.llm.layers.{layer}.mlp.experts.{name}"
-                    for layer in range(NUM_LAYERS)
-                    for name in ("w13_weight", "w2_weight")
-                ],
-            }
-        ]
-    },
-}
+
+
+def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
+    """Every layer's experts MXFP8 (they default to NVFP4)."""
+    return {
+        "quant_method": "inkling2",
+        "model": {
+            "parameter_groups": [
+                {
+                    "compute_dtype": "mxfp8",
+                    "tensors": [
+                        f"model.llm.layers.{layer}.mlp.experts.{name}"
+                        for layer in range(num_layers)
+                        for name in ("w13_weight", "w2_weight")
+                    ],
+                }
+            ]
+        },
+    }
 
 
 def _write_model(path, config: dict[str, Any]) -> str:
     (path / "config.json").write_text(json.dumps(config))
     if _is_rocm:
-        (path / "hf_quant_config.json").write_text(json.dumps(MXFP8_QUANT_CONFIG))
+        # NVFP4 dummy weights have zero denominators that cause NaN in the
+        # outer-scale computation; use MXFP8 for E2E tests. NVFP4 kernel
+        # correctness is covered by test_moe.py.
+        num_layers = config["text_config"]["num_hidden_layers"]
+        (path / "hf_quant_config.json").write_text(
+            json.dumps(_mxfp8_quant_config(num_layers))
+        )
     return str(path)
 
 
@@ -130,7 +143,7 @@ TINY_LOOP_CONFIG: dict[str, Any] = {
 def _tiny_looped_llm(
     tmp_path, text_overrides: dict[str, Any], **engine_overrides: Any
 ) -> LLM:
-    (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
+    _write_model(tmp_path, TINY_LOOP_CONFIG)
     options: dict[str, Any] = dict(
         model=str(tmp_path),
         load_format="dummy",
@@ -164,7 +177,6 @@ def _prompt_logprobs(llm: LLM, prompt: list[int]) -> list[float]:
     ]
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("text_overrides", [{}, {"loop_num_passes": 1}])
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
@@ -195,7 +207,6 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_shared_cache(tmp_path):
     """With one KV cache shared by the loop passes, a single prefill (each
@@ -211,8 +222,12 @@ def test_tiny_looped_model_shared_cache(tmp_path):
 
 
 @pytest.mark.skipif(
-    not (_HOPPER_OR_BLACKWELL or current_platform.is_device_capability(80)),
-    reason="Requires SM80, Hopper, or Blackwell",
+    not (
+        _HOPPER_OR_BLACKWELL
+        or current_platform.is_device_capability(80)
+        or (_is_rocm and is_supported_rocm_arch())
+    ),
+    reason="Requires SM80, Hopper, Blackwell, gfx942, gfx950 or RDNA4",
 )
 @pytest.mark.usefixtures("disable_log_dedup")
 @pytest.mark.parametrize(
@@ -319,7 +334,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
         max_model_len=2048,
     )
     cache = CacheConfig(cache_dtype="float16")
-    if current_platform.is_device_capability_family(120):
+    if _cuda_sm12x:
         config = VllmConfig(model_config=model, cache_config=cache)
         assert config.model_config.dtype == torch.bfloat16
         assert config.cache_config.cache_dtype == "float16"
@@ -328,6 +343,7 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             VllmConfig(model_config=model, cache_config=cache)
 
 
+@pytest.mark.parametrize("num_spec", [7, 3])
 @pytest.mark.parametrize("looped", [False, True])
 @pytest.mark.parametrize(
     "draft_sample_method,kv_cache_dtype,moe_backend",
@@ -345,20 +361,21 @@ def test_portable_fp16_kv_config(tmp_path, looped):
             (None, "fp8_e4m3", "humming"),
             ("greedy", "fp8_e4m3", "humming"),
         ]
-        if current_platform.is_device_capability_family(120)
+        if _cuda_sm12x
         else []
     ),
 )
 @requires_hopper_or_blackwell
 def test_tiny_model_generates(
-    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped
+    tmp_path, draft_sample_method, kv_cache_dtype, moe_backend, looped, num_spec
 ):
     """One local and one full layer load (dummy weights) and decode with the
     paged KV and conv-state caches and CUDA graphs, optionally speculating
-    with the DSpark draft (target feature capture, draft KV and graphs).
-    Probabilistic drafting caches the draft's bf16 logits for rejection."""
-    if looped and _is_rocm:
-        pytest.skip("ROCm runs no looped checkpoints")
+    with the DSpark draft (target feature capture, draft KV and graphs), with
+    the checkpoint's full block or fewer draft tokens. Probabilistic drafting
+    caches the draft's bf16 logits for rejection."""
+    if num_spec != 7 and (draft_sample_method is None or not _is_rocm):
+        pytest.skip("fewer draft tokens are a ROCm option of the draft")
     model = _write_model(tmp_path, TINY_LOOP_CONFIG if looped else TINY_CONFIG)
     llm = LLM(
         speculative_config=(
@@ -366,7 +383,7 @@ def test_tiny_model_generates(
             if draft_sample_method is None
             else {
                 "method": "dspark",
-                "num_speculative_tokens": 7,
+                "num_speculative_tokens": num_spec,
                 "draft_sample_method": draft_sample_method,
             }
         ),
@@ -536,8 +553,9 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
     return llm, store
 
 
-@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
+@pytest.mark.skipif(_is_rocm, reason="routed-experts capture is not supported on ROCm")
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
+@requires_hopper_or_blackwell
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling
 ):

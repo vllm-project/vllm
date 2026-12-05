@@ -8,11 +8,13 @@ are TP-sharded with the KV heads; the attn-/mlp-output streams are replicated
 full-width on every rank.
 """
 
+from dataclasses import dataclass
 from typing import cast
 
 import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -23,11 +25,75 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
 )
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
 
 K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
+
+
+# Conv-state positions each allocation backs beyond the window, as planned:
+# the prefix-hit alignment (the LCM of the KV cache groups' block sizes) of
+# Inkling 2 Mini on ROCm. `Inkling2ConvStateManager` raises it to a larger one.
+CONV_TAIL_MARGIN = 64
+
+
+class Inkling2ConvStateManager(DFlashSlidingWindowManager):
+    """Tail-only allocation (as DFlash context KV) with plain sliding-window
+    prefix hits.
+
+    The short convolutions read the cache only for the `sliding_window - 1`
+    positions before a step's first token, so a long chunk's earlier tokens
+    need no blocks (they write into the null block). Unlike a drafter, a hit
+    at `h` reads the positions just before `h`, so hits take the plain
+    sliding-window rule (real cached blocks covering `[h - W + 1, h)`), and
+    each allocation backs `tail_margin` more positions of its tail so that an
+    aligned hit below the end of an earlier prefill finds them. Only chunk
+    tails are backed, so the scheduler ends a chunk at a shared-prefix
+    junction for its state to be cached there.
+    """
+
+    junction_needs_chunk_end = True
+
+    @dataclass(frozen=True, slots=True)
+    class Params(DFlashSlidingWindowManager.Params):
+        tail_margin: int = 0
+        """Positions backed below the window, raised to the prefix-hit
+        alignment by the manager. (`extra_retained_tokens` is reset by the KV
+        cache planner.)"""
+
+        @property
+        def tail_tokens(self) -> int:
+            return (
+                super(Inkling2ConvStateManager.Params, self).tail_tokens
+                + self.tail_margin
+            )
+
+    find_longest_cache_hit = SlidingWindowManager.__dict__["find_longest_cache_hit"]
+    reachable_block_mask = SlidingWindowManager.__dict__["reachable_block_mask"]
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        params = self.manager_config.params
+        assert isinstance(params, Inkling2ConvStateManager.Params)
+        # Hits land on multiples of the alignment: the backed tail must reach
+        # back across one, or no hit finds the blocks before it. The alignment
+        # (128 tokens for Inkling 2 Small at TP4 on MI355X) is resolved only
+        # after the layer config is made, so the tail and each in-flight
+        # step's share of the admission bound grow by the difference here.
+        extra = self.cache_hit_alignment_tokens - params.tail_margin
+        if extra > 0:
+            self.tail_tokens += extra
+            assert self.max_admission_blocks_per_request is not None
+            self.max_admission_blocks_per_request += (
+                params.max_in_flight_steps + 1
+            ) * cdiv(extra, self.group_block_size)
 
 
 class Inkling2ConvState(InklingConvState):
@@ -39,6 +105,27 @@ class Inkling2ConvState(InklingConvState):
         # The v1 state divides the hidden width over the KV heads of all ranks.
         tp_size = get_tensor_model_parallel_world_size()
         super().__init__(hidden_size=hidden_size * tp_size, **kwargs)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        """Back only each chunk's tail (`Inkling2ConvStateManager`).
+
+        As a plain sliding window, every in-flight token held a block of this
+        wide state (~3,000 blocks, a quarter of the pool on 2x R9700); the
+        tail is a few blocks. The tail keeps one block-size alignment unit
+        more, so a prefix hit at the last aligned position below the end of an
+        earlier request's prefill (a chat follow-up) still finds its conv
+        state. A shared start of different prompts is cached at the junction
+        the scheduler ends a chunk at, as for plain sliding window.
+        """
+        spec = super().get_kv_cache_config(vllm_config).spec
+        return Inkling2ConvStateManager.layer_config(
+            spec,
+            sliding_window=self.sliding_window,
+            tail_margin=CONV_TAIL_MARGIN,
+            num_speculative_tokens=vllm_config.num_speculative_tokens,
+            max_in_flight_steps=vllm_config.max_concurrent_batches,
+            num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+        )
 
 
 def conv_metadata(owner: InklingConvState) -> InklingSconvMetadata | None:
@@ -124,22 +211,26 @@ class Inkling2ShortConv(nn.Module):
         addend: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
+        owner: InklingConvState | None = None,
     ) -> torch.Tensor:
         """Static conv of `x`; with `addend`, returns `(residual + addend)
-        + conv(x)` accumulated in fp32 (written to `out` if given)."""
+        + conv(x)` accumulated in fp32 (written to `out` if given). `owner`
+        overrides the conv state (a loop pass's)."""
         assert not self.dynamic
-        m = conv_metadata(self.owner)
+        if owner is None:
+            owner = self.owner
+        m = conv_metadata(owner)
         if m is None:
             # No conv state (profile run): skip the conv, keep the residual sum.
             if addend is not None:
                 acc = addend.float() if residual is None else residual + addend.float()
                 x = (acc + x.to(addend.dtype).float()).to(addend.dtype)
             return x if out is None else out.copy_(x)
-        offset, width = self.owner.stream_ranges[self.stream]
+        offset, width = owner.stream_ranges[self.stream]
         return short_conv(
             x,
             self.conv_weight,
-            self.owner.kv_cache,
+            owner.kv_cache,
             positions,
             m.block_table,
             m.seq_idx,
