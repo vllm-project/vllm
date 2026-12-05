@@ -622,27 +622,9 @@ def test_scoring_detects_structured_content_with_saved_template(
 
 
 def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
-    """BiEncoderIOProcessor must enforce token limits for online rerank
-    requests with slow HF tokenizers (`is_fast=False`) without
-    `offset_mapping`."""
-
     class _LocalSlowTokenizer(PythonBackend):
-        def __init__(self) -> None:
-            words = [
-                "The",
-                "quick",
-                "brown",
-                "fox",
-                "jumps",
-                "over",
-                "the",
-                "lazy",
-                "dog",
-                "cat",
-            ]
-            self._vocab = {word: i for i, word in enumerate(words)}
-            self._ids = {i: word for word, i in self._vocab.items()}
-            super().__init__()
+        _words = ("The", "quick", "brown", "fox", "cat")
+        _vocab = {w: i for i, w in enumerate(_words)}
 
         @property
         def vocab_size(self) -> int:
@@ -658,7 +640,7 @@ def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
             return self._vocab.get(token, 0)
 
         def _convert_id_to_token(self, index: int) -> str:
-            return self._ids.get(index, "The")
+            return self._words[index] if index < len(self._words) else "The"
 
         def convert_tokens_to_string(self, tokens: list[str]) -> str:
             return " ".join(tokens)
@@ -672,16 +654,16 @@ def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
         max_model_len=64,
         multimodal_config=None,
         is_encoder_decoder=False,
-        encoder_config={},
+        encoder_config=None,
     )
     processor.renderer = SimpleNamespace(
-        default_cmpl_tok_params=TokenizeParams(max_total_tokens=64),
+        default_cmpl_tok_params=TokenizeParams(max_total_tokens=64)
     )
     processor.is_multimodal_model = False
     processor.architecture = "SiglipModel"
 
     request = RerankRequest(
-        query="The quick brown fox jumps over the lazy dog",
+        query="The quick brown fox",
         documents=["cat"],
         max_tokens_per_query=3,
         max_tokens_per_doc=8,
@@ -695,11 +677,9 @@ def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
         priorities=0,
         prompt_extras=None,
     )
-
     render_params = cast(
         list[EncodeCMPLRenderParams], processor.get_request_factory_online(ctx)
     )
-
     assert [p["prompts"] for p in render_params] == [
         {"prompt": "The quick brown"},
         {"prompt": "cat"},
