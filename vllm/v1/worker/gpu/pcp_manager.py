@@ -84,9 +84,17 @@ class PCPManager:
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
+        self._capture_batch: InputBatch | None = None
         self._local_gather_idx: torch.Tensor | None = None
         self.draft_prefill_batch: InputBatch | None = None
         self._hidden_restore_idx: torch.Tensor | None = None
+        self._hidden_restore_idx_buffer = (
+            torch.zeros(
+                max_num_tokens * pcp_world_size, dtype=torch.int64, device=device
+            )
+            if max_num_tokens is not None
+            else None
+        )
         self._padded_gather_idx: torch.Tensor | None = None
         self._gathered_kv_write_mask: torch.Tensor | None = None
         self._pad_slot_id = torch.tensor(PAD_SLOT_ID, dtype=torch.int64, device=device)
@@ -406,9 +414,20 @@ class PCPManager:
                     dtype=np.int64,
                 )
 
-        self._hidden_restore_idx = async_tensor_h2d(
-            hidden_restore_idx, device=self.device
-        )
+        num_global_tokens = hidden_restore_idx.shape[0]
+        restore_buf = self._hidden_restore_idx_buffer
+        if restore_buf is not None:
+            if num_expanded_tokens > num_global_tokens:
+                restore_buf[num_global_tokens:num_expanded_tokens].zero_()
+            self._hidden_restore_idx = async_tensor_h2d(
+                hidden_restore_idx,
+                device=self.device,
+                out=restore_buf[:num_global_tokens],
+            )
+        else:
+            self._hidden_restore_idx = async_tensor_h2d(
+                hidden_restore_idx, device=self.device
+            )
         self._padded_gather_idx = async_tensor_h2d(
             padded_gather_idx, device=self.device
         )
@@ -745,6 +764,7 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
+        self._capture_batch = input_batch
         return input_batch
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
@@ -828,7 +848,7 @@ class PCPManager:
         if self._hidden_restore_idx is None:
             return hidden_states
         gathered = get_pcp_group().all_gather(hidden_states, dim=0)
-        return gathered[self._hidden_restore_idx]
+        return gathered.index_select(0, self._hidden_restore_idx)
 
     def get_draft_input_buffers(
         self, input_buffers: InputBuffers, num_tokens: int
@@ -856,6 +876,30 @@ class PCPManager:
         )
         self.draft_prefill_batch = local_batch
 
+    def prepare_draft_prefill_for_capture(
+        self, input_ids: torch.Tensor | None = None
+    ) -> None:
+        """Stage persistent PCP draft-prefill buffers and restore indices."""
+        assert self._capture_batch is not None
+        batch = self._capture_batch
+        num_tokens = batch.num_tokens_after_padding
+        if input_ids is not None:
+            batch.input_ids.copy_(input_ids[:num_tokens])
+        self.draft_prefill_batch = batch
+        factor = self.pcp_world_size if self.shard_decode_requests else 1
+        num_restore_tokens = num_tokens * factor
+        if self._hidden_restore_idx_buffer is not None:
+            restore_idx = self._hidden_restore_idx_buffer[:num_restore_tokens]
+            restore_idx.zero_()
+            self._hidden_restore_idx = restore_idx
+        else:
+            self._hidden_restore_idx = torch.zeros(
+                num_restore_tokens, dtype=torch.int64, device=self.device
+            )
+
+    def clear_draft_prefill(self) -> None:
+        self.draft_prefill_batch = None
+
     def restore_draft_prefill(
         self,
         last_hidden_states: torch.Tensor,
@@ -870,7 +914,6 @@ class PCPManager:
             if local_last_hidden_states is hidden_states
             else self.restore_hidden_states(hidden_states)
         )
-        self.draft_prefill_batch = None
         return last_hidden_states, hidden_states
 
     def sync_drafts(

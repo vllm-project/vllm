@@ -164,9 +164,11 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        pcp_decode_shard_factor: int = 1,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
+        self.pcp_decode_shard_factor = pcp_decode_shard_factor
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -577,10 +579,17 @@ class CudaGraphManager:
                 n = cdiv(num_tokens, uniform_token_count)
                 if n < len(decode_descs):
                     candidates = [decode_descs[n], *candidates]
+            decode_num_reqs = cdiv(num_reqs, self.pcp_decode_shard_factor)
             for desc in candidates:
+                req_bound = (
+                    decode_num_reqs
+                    if desc.uniform_token_count is not None
+                    or desc.max_query_len is not None
+                    else num_reqs
+                )
                 if _is_compatible(
                     desc,
-                    num_reqs,
+                    req_bound,
                     num_tokens,
                     uniform_token_count,
                     effective_loras,
@@ -643,6 +652,12 @@ class ModelCudaGraphManager(CudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
     ):
+        parallel_config = vllm_config.parallel_config
+        pcp_decode_shard_factor = (
+            parallel_config.prefill_context_parallel_size
+            if parallel_config.pcp_shard_decode_requests
+            else 1
+        )
         super().__init__(
             vllm_config,
             device,
@@ -651,6 +666,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            pcp_decode_shard_factor=pcp_decode_shard_factor,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

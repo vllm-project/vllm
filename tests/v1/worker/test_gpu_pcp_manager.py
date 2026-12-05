@@ -841,3 +841,119 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.parametrize("shard_decode", [False, True])
+def test_pcp_draft_prefill_reuses_persistent_restore_buffer(monkeypatch, shard_decode):
+    """FULL draft-prefill CUDA graphs bake in the restore-index address at
+    capture; runtime partitions must update that same buffer in place."""
+    device = torch.device("cpu")
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    tables = SimpleNamespace(
+        input_block_tables=(torch.zeros((8, 2), dtype=torch.int32),),
+        num_kv_cache_groups=1,
+        block_sizes=(16,),
+        cp_interleave=1,
+    )
+    managers = [
+        PCPManager(
+            2,
+            rank,
+            device,
+            shard_decode,
+            max_num_reqs=4,
+            max_num_tokens=16,
+            block_tables=tables,  # type: ignore[arg-type]
+        )
+        for rank in range(2)
+    ]
+
+    for manager in managers:
+        dummy = InputBatch.make_dummy(
+            2, 8, InputBuffers(4, 16, device), max_query_len=4
+        )
+        manager.prepare_inputs_for_capture_or_profile(dummy)
+        manager.prepare_draft_prefill_for_capture()
+        assert manager.draft_prefill_batch is not None
+        assert (
+            manager.draft_prefill_batch.input_ids.data_ptr()
+            == manager.input_buffers.input_ids.data_ptr()
+        )
+        assert manager._hidden_restore_idx is not None
+        assert manager._hidden_restore_idx_buffer is not None
+        assert (
+            manager._hidden_restore_idx.data_ptr()
+            == manager._hidden_restore_idx_buffer.data_ptr()
+        )
+        assert manager._hidden_restore_idx.shape == (16 if shard_decode else 8,)
+
+    # Simulate runtime replay of the (num_reqs=2, num_tokens=8) FULL graph with
+    # 3 global decode requests of 4 tokens (12 global tokens < 16 expanded).
+    buffers = InputBuffers(4, 16, device)
+    lengths = np.full(3, 4, dtype=np.int32)
+    starts = np.array([0, 4, 8, 12], dtype=np.int32)
+    batch = InputBatch.make_dummy(3, 12, buffers, max_query_len=4)
+    batch.query_start_loc.copy_(torch.from_numpy(starts))
+    batch.seq_lens.copy_(torch.tensor([16, 20, 24], dtype=torch.int32))
+    batch.positions.copy_(torch.arange(12, dtype=torch.int64))
+    batch = replace(
+        batch,
+        num_scheduled_tokens=lengths,
+        query_start_loc_np=starts,
+        is_prefilling_np=np.zeros(3, dtype=np.bool_),
+        has_prefill=False,
+        decode_graph_eligible=True,
+        seq_lens_cpu_upper_bound=torch.tensor([16, 20, 24], dtype=torch.int32),
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8 if shard_decode else 16,
+        num_reqs=2 if shard_decode else 4,
+        uniform_token_count=4,
+    )
+    draft_ids = torch.arange(100, 112, dtype=torch.int32)
+    local_outputs = []
+    for manager in managers:
+        local = manager.partition_batch(batch, desc)
+        manager.prepare_draft_prefill(batch, draft_ids)
+        assert manager.draft_prefill_batch is local
+        assert manager._hidden_restore_idx is not None
+        assert manager._hidden_restore_idx_buffer is not None
+        assert (
+            manager._hidden_restore_idx.data_ptr()
+            == manager._hidden_restore_idx_buffer.data_ptr()
+        )
+        tail = manager._hidden_restore_idx_buffer[12 : desc.num_tokens * 2]
+        assert torch.all(tail == 0)
+        local_outputs.append(
+            manager.draft_prefill_batch.input_ids[: desc.num_tokens]
+            .to(torch.float32)
+            .unsqueeze(-1)
+        )
+
+    gathered = torch.cat(local_outputs, dim=0)
+    monkeypatch.setattr(
+        pcp_manager_module,
+        "get_pcp_group",
+        lambda: SimpleNamespace(all_gather=lambda t, dim=0: gathered),
+    )
+    for manager in managers:
+        assert manager._hidden_restore_idx_buffer is not None
+        capture_slice = manager._hidden_restore_idx_buffer[
+            : desc.num_tokens * (2 if shard_decode else 1)
+        ]
+        # Both eager slice and fixed-length FULL-graph slice restore causal order.
+        restored_last, restored_hidden = manager.restore_draft_prefill(
+            local_outputs[manager.pcp_rank], local_outputs[manager.pcp_rank]
+        )
+        assert restored_last is restored_hidden
+        assert manager.draft_prefill_batch is not None
+        torch.testing.assert_close(
+            restored_last.squeeze(-1), draft_ids.to(torch.float32)
+        )
+        torch.testing.assert_close(
+            gathered.index_select(0, capture_slice)[:12].squeeze(-1),
+            draft_ids.to(torch.float32),
+        )
+        manager.clear_draft_prefill()
+        assert manager.draft_prefill_batch is None
