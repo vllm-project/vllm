@@ -19,6 +19,8 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
@@ -57,6 +59,73 @@ NUM_HIDDEN_LAYERS = 1
 cur_step_action_idx = 0
 cur_step_action: StepAction | None = None
 step_actions: list[StepAction] = []
+
+
+def test_mamba_sibling_branch_keeps_decode_fallback(vllm_runner, monkeypatch):
+    """A prompt continuation must not deprioritize a decode branch's fallback."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    B = BLOCK_SIZE
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        block_size=B,
+        prefix_match_unit=B,
+        prefix_cache_retention_interval=0,
+        num_gpu_blocks_override=128,
+        max_num_batched_tokens=8 * B,
+        max_model_len=8 * B,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        additional_config=GDN_PREFILL_CONFIG,
+    ) as runner:
+        assert isinstance(runner.llm.llm_engine.engine_core, InprocClient)
+        scheduler = runner.llm.llm_engine.engine_core.engine_core.scheduler
+        assert isinstance(scheduler, Scheduler)
+        manager = scheduler.kv_cache_manager
+        mamba = next(
+            m
+            for m in manager.coordinator.single_type_managers
+            if isinstance(m, MambaManager)
+        )
+        pool = manager.block_pool
+        gids = [mamba.kv_cache_group_id]
+
+        def generate(tokens, max_tokens=1):
+            return runner.llm.generate(
+                [TokensPrompt(prompt_token_ids=tokens)],
+                SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True),
+                use_tqdm=False,
+            )[0]
+
+        assert generate([999] * (B + B // 2)).num_cached_tokens == 0
+        older_hash = next(iter(mamba._tips))
+        previous = set(mamba._tips)
+        prompt = [1000] * (B + B // 2)
+        root = generate(prompt, B // 2 + 16)
+        root_tips = set(mamba._tips) - previous
+        decode_hashes = [
+            h
+            for h in root_tips
+            if (blocks := pool.get_cached_block(h, gids))
+            and blocks[0].block_hash_num_tokens == 2 * B
+        ]
+        assert len(decode_hashes) == 1
+
+        prompt_branch = prompt + [1001] * (2 * B)
+        assert generate(prompt_branch).num_cached_tokens == B
+        decode_branch = prompt + list(root.outputs[0].token_ids)
+        decode_branch += [1002] * (len(prompt_branch) - len(decode_branch))
+        assert generate(decode_branch).num_cached_tokens == 2 * B
+        assert generate(prompt_branch + [1003] * (2 * B)).num_cached_tokens == 3 * B
+
+        free_blocks = pool.free_block_queue.get_all_free_blocks()
+        older = pool.get_cached_block(older_hash, gids)
+        decode = pool.get_cached_block(decode_hashes[0], gids)
+        assert older and decode
+        assert free_blocks.index(older[0]) < free_blocks.index(decode[0])
 
 
 def get_fake_step_action_fn(original_step_action_fn: Callable):

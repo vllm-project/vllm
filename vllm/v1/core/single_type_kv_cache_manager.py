@@ -1975,12 +1975,16 @@ class MambaManager(SingleTypeKVCacheManager):
             # connector; a request that finishes first hands off this table
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
-            # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
-            # fallback, _FALLBACK_TIP = already extended once). Shared
-            # junctions and fork points are popped to stay in normal LRU.
-            self._tips: dict[BlockHash, BlockHash | None] = {}
+            # Tracks Mamba tip chains as (parent, same-turn sibling group),
+            # where parent is None (root tip), BlockHash (t-1 fallback), or
+            # _FALLBACK_TIP (already extended once). Shared junctions and fork
+            # points are popped to stay in normal LRU.
+            self._tips: dict[
+                BlockHash,
+                tuple[BlockHash | None, dict[BlockHash, None] | None],
+            ] = {}
             self._req_hit: dict[str, BlockHash] = {}
-            self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            self._req_tip: dict[str, dict[int, BlockHash]] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2524,13 +2528,13 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
-        if (
-            self.prefix_caching
-            and (tip := self._req_tip.get(request_id)) is not None
-            and self.block_pool.get_cached_block(tip[1], [self.kv_cache_group_id])
-            is not None
-        ):
-            return max(cached, tip[0])
+        if self.prefix_caching and (req_tips := self._req_tip.get(request_id)):
+            gids = [self.kv_cache_group_id]
+            for num_tokens, block_hash in sorted(req_tips.items(), reverse=True):
+                if num_tokens <= cached:
+                    break
+                if self.block_pool.get_cached_block(block_hash, gids) is not None:
+                    return num_tokens
         return cached
 
     def _relocate_speculative_block(
@@ -2690,16 +2694,50 @@ class MambaManager(SingleTypeKVCacheManager):
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             return
-        prev = self._req_tip.get(request_id)
-        if prev is None or block.block_hash_num_tokens > prev[0]:
-            self._req_tip[request_id] = (
-                block.block_hash_num_tokens,
-                get_block_hash(block.block_hash),
-            )
+        self._req_tip.setdefault(request_id, {})[block.block_hash_num_tokens] = (
+            get_block_hash(block.block_hash)
+        )
+
+    def _pop_tip(self, h: BlockHash) -> BlockHash | None:
+        entry = self._tips.pop(h, None)
+        if entry is None:
+            return None
+        prev, siblings = entry
+        if siblings is not None:
+            for s in list(siblings):
+                sib_entry = self._tips.get(s)
+                if sib_entry is not None and sib_entry[1] is siblings:
+                    self._tips[s] = (sib_entry[0], None)
+            siblings.clear()
+        return prev
+
+    def _deprioritize_tip(self, h: BlockHash) -> None:
+        entry = self._tips.pop(h, None)
+        if entry is None:
+            return
+        pool = self.block_pool
+        gids = [self.kv_cache_group_id]
+        if stale := pool.get_cached_block(h, gids):
+            pool.deprioritize_blocks(stale)
+        _, siblings = entry
+        if siblings is None:
+            return
+        for s in list(siblings):
+            sib_entry = self._tips.get(s)
+            if sib_entry is None:
+                continue
+            # A sibling may still be another branch's one-turn fallback.
+            if sib_entry[0] != _FALLBACK_TIP:
+                self._tips.pop(s)
+                if stale := pool.get_cached_block(s, gids):
+                    pool.deprioritize_blocks(stale)
+            elif sib_entry[1] is siblings:
+                self._tips[s] = (sib_entry[0], None)
+        siblings.clear()
 
     def _deprioritize_superseded_state(self, request: Request) -> None:
         hit_hash = self._req_hit.pop(request.request_id, None)
-        tip = self._req_tip.pop(request.request_id, None)
+        req_tips = self._req_tip.pop(request.request_id, None)
         if request.status not in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -2721,34 +2759,46 @@ class MambaManager(SingleTypeKVCacheManager):
             else None
         )
         if junction_hash is not None:
-            tips.pop(junction_hash, None)
+            self._pop_tip(junction_hash)
 
-        tip_hash = tip[1] if tip is not None else None
-        if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+        if not req_tips:
             return
 
-        if hit_hash is None or hit_hash not in tips:
-            tips[tip_hash] = None
-        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
-            # Shared fork point: stop tracking so it stays in normal LRU.
-            tips.pop(hit_hash)
-            tips[tip_hash] = None
-        else:
-            tips[hit_hash] = _FALLBACK_TIP
-            tips[tip_hash] = hit_hash
-            if (
-                prev is not None
-                and tips.pop(prev, None) is not None
-                and (stale := pool.get_cached_block(prev, gids))
-            ):
-                pool.deprioritize_blocks(stale)
+        tip_hashes = list(
+            dict.fromkeys(
+                h
+                for _, h in sorted(req_tips.items())
+                if h not in (hit_hash, junction_hash)
+            )
+        )
+        if not tip_hashes:
+            return
+
+        parent: BlockHash | None = None
+        if hit_hash is not None and hit_hash in tips:
+            prev, hit_siblings = tips[hit_hash]
+            if prev == _FALLBACK_TIP:
+                # Shared fork point: stop tracking so it stays in normal LRU.
+                self._pop_tip(hit_hash)
+            else:
+                tips[hit_hash] = (_FALLBACK_TIP, hit_siblings)
+                parent = hit_hash
+                if prev is not None:
+                    self._deprioritize_tip(prev)
+
+        siblings = dict.fromkeys(tip_hashes) if len(tip_hashes) > 1 else None
+        for th in tip_hashes:
+            old_entry = tips.get(th)
+            if old_entry is not None and old_entry[1] is not None:
+                old_entry[1].pop(th, None)
+            tips[th] = (parent, siblings)
 
         if len(tips) > pool.num_gpu_blocks:
-            self._tips = {
-                h: v
-                for h, v in tips.items()
-                if pool.get_cached_block(h, gids) is not None
-            }
+            for h in list(tips):
+                if pool.get_cached_block(h, gids) is None:
+                    _, old_siblings = tips.pop(h)
+                    if old_siblings is not None:
+                        old_siblings.pop(h, None)
 
     def reset_prefix_cache(self) -> None:
         if self.prefix_caching:
