@@ -10,23 +10,30 @@ to fail.
 import json
 import math
 import os
+import time
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 import lm_eval
+import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.models.utils import check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
+    multi_gpu_marks,
     multi_gpu_test,
 )
 from vllm import SamplingParams, TokensPrompt
+from vllm.config import KVTransferConfig
 from vllm.config.model import RunnerOption
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.metrics.reader import Counter, Gauge
+from vllm.v1.simple_kv_offload.metrics import MetricName
 
 from ..models.registry import HF_EXAMPLE_MODELS
 
@@ -55,6 +62,36 @@ MIN_ACCURACY = {
     "Qwen/Qwen2.5-1.5B-Instruct": 0.52,
     "Qwen/Qwen3.5-0.8B": 0.33,
 }
+
+
+# DeepSeek-V2-Lite-Chat is an MLA MoE with a dense first layer.
+ROUTED_EXPERTS_MODEL = "deepseek-ai/DeepSeek-V2-Lite-Chat"
+NUM_ROUTED_EXPERTS = 64
+FIRST_MOE_LAYER = 1
+ROUTED_EXPERTS_FILLER_TOKENS = 1024
+
+
+def _random_prompt(rng: np.random.Generator, num_tokens: int) -> TokensPrompt:
+    # Skip the low IDs that hold special tokens.
+    return TokensPrompt(prompt_token_ids=rng.integers(1000, 30000, num_tokens).tolist())
+
+
+def _offload_metric(llm, name: str, metric_type: type[Counter | Gauge]) -> float:
+    return sum(
+        metric.value
+        for metric in llm.get_metrics()
+        if isinstance(metric, metric_type) and metric.name == name
+    )
+
+
+def _loaded_cpu_blocks(llm) -> float:
+    return _offload_metric(llm, MetricName.LOAD_BLOCKS.removesuffix("_total"), Counter)
+
+
+def _topk_overlap(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Fraction of each row's top-k experts selected by both runs."""
+    shared = (a[..., :, None] == b[..., None, :]).any(axis=-1).sum(axis=-1)
+    return shared / a.shape[-1]
 
 
 class ParallelSetup(NamedTuple):
@@ -418,3 +455,127 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
         name_0="TP",
         name_1="TP+DCP",
     )
+
+
+def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.ndarray:
+    """Return the cold rows after checking prefix-cache and CPU-reload rows."""
+    max_tokens = 4
+    prompt_tokens = 1000
+    model_info = HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL)
+    params = SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True)
+    rng = np.random.default_rng(0)
+    prompt = _random_prompt(rng, prompt_tokens)
+    with vllm_runner(
+        ROUTED_EXPERTS_MODEL,
+        trust_remote_code=model_info.trust_remote_code,
+        dtype="bfloat16",
+        max_model_len=2048,
+        block_size=64,
+        tensor_parallel_size=tp_size,
+        distributed_executor_backend="mp",
+        decode_context_parallel_size=dcp_size,
+        enforce_eager=True,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+        num_gpu_blocks_override=64,
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 4 << 30},
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+
+        def generate(prompts: list[TokensPrompt]) -> list[tuple[np.ndarray, int]]:
+            outputs = llm.generate(prompts, params, use_tqdm=False)
+            routed = []
+            for output in outputs:
+                rows = output.outputs[0].routed_experts
+                assert rows is not None
+                assert rows.dtype == np.uint8
+                assert rows.shape[0] == prompt_tokens + max_tokens - 1
+                assert rows.max() < NUM_ROUTED_EXPERTS
+                assert not rows[:, :FIRST_MOE_LAYER].any()
+                routed.append((rows, output.num_cached_tokens or 0))
+            return routed
+
+        ((cold_rows, _),) = generate([prompt])
+
+        ((gpu_rows, num_cached),) = generate([prompt])
+        assert num_cached > 0, "Expected a GPU prefix-cache hit"
+        np.testing.assert_array_equal(
+            gpu_rows[:num_cached],
+            cold_rows[:num_cached],
+            err_msg=f"Rows changed within the {num_cached}-token GPU hit",
+        )
+
+        # The AuxOutput connector retains rows for twice the GPU block count
+        # with a KV connector: 1.5x the GPU cache evicts the prompt from the
+        # GPU and keeps its rows. Prefix-cache resets would drop the rows.
+        cache_config = llm.llm_engine.vllm_config.cache_config
+        assert cache_config.num_gpu_blocks is not None
+        # Each DCP rank holds block_size tokens of a scheduler block.
+        gpu_tokens = cache_config.num_gpu_blocks * cache_config.block_size * dcp_size
+        num_fillers = -(-int(gpu_tokens * 1.5) // ROUTED_EXPERTS_FILLER_TOKENS)
+        llm.generate(
+            [
+                _random_prompt(rng, ROUTED_EXPERTS_FILLER_TOKENS)
+                for _ in range(num_fillers)
+            ],
+            SamplingParams(max_tokens=1),
+            use_tqdm=False,
+        )
+        deadline = time.monotonic() + 30
+        while _offload_metric(llm, MetricName.PENDING_STORE_BLOCKS, Gauge):
+            assert time.monotonic() < deadline, "CPU stores did not finish"
+            llm.generate(
+                [TokensPrompt(prompt_token_ids=[1000])], params, use_tqdm=False
+            )
+
+        loaded_before = _loaded_cpu_blocks(llm)
+        ((cpu_rows, num_cached),) = generate([prompt])
+        assert _loaded_cpu_blocks(llm) > loaded_before, "Expected a CPU KV reload"
+        assert num_cached > 0
+        np.testing.assert_array_equal(
+            cpu_rows[:num_cached],
+            cold_rows[:num_cached],
+            err_msg=f"Rows changed within the {num_cached}-token CPU reload",
+        )
+    return cold_rows
+
+
+@pytest.mark.skipif(
+    VLLM_MULTI_NODE, reason="Routed-expert replay uses a single-node engine"
+)
+@pytest.mark.parametrize(
+    "dcp_size",
+    [
+        pytest.param(2, marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param(4, marks=multi_gpu_marks(num_gpus=4)),
+    ],
+)
+def test_dcp_routed_experts_match_tp(vllm_runner, dcp_size: int, monkeypatch):
+    """Match cached routing rows and compare cold rows under DCP."""
+    if not (current_platform.is_cuda() and current_platform.has_device_capability(90)):
+        pytest.skip("MLA+DCP requires CUDA compute capability 9.0 or higher")
+    HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL).check_available_online(
+        on_fail="skip"
+    )
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    envs.disable_envs_cache()
+
+    tp_rows = _collect_dcp_routing_rows(vllm_runner, tp_size=dcp_size, dcp_size=1)
+    dcp_rows = _collect_dcp_routing_rows(
+        vllm_runner, tp_size=dcp_size, dcp_size=dcp_size
+    )
+
+    # DCP changes the attention reduction order, so a near-tied expert may
+    # flip. A row shifted by one token shares far fewer experts.
+    tp_moe = tp_rows[:, FIRST_MOE_LAYER:]
+    dcp_moe = dcp_rows[:, FIRST_MOE_LAYER:]
+    overlap = _topk_overlap(dcp_moe, tp_moe)
+    shifted = _topk_overlap(dcp_moe[1:], tp_moe[:-1])
+    assert overlap.mean() >= 0.9, f"{overlap.mean()=}"
+    assert overlap.mean(axis=-1).min() >= 0.5, f"{overlap.mean(axis=-1).min()=}"
+    assert shifted.mean() < 0.8 * overlap.mean(), f"{shifted.mean()=}"
