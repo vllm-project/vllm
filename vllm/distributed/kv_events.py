@@ -56,7 +56,9 @@ MEDIUM_CPU = "CPU"
 MEDIUM_STORAGE = "STORAGE"
 
 
-class BlockStored(KVCacheEvent):
+class _BlockEvent(KVCacheEvent):
+    """Content and placement metadata shared by store and reuse reports."""
+
     block_hashes: list[ExternalBlockHash]
     parent_block_hash: ExternalBlockHash | None
     token_ids: list[int]
@@ -79,8 +81,8 @@ class BlockStored(KVCacheEvent):
     """
     extra_keys: list[tuple[Any, ...] | None] | None = None
 
-    """Store events carry cache-spec metadata so consumers can classify and
-    filter groups as they are learned. Remove events only need group_idx+hash.
+    """Store and reuse events carry cache-spec metadata so consumers can classify
+    and filter groups. Remove events only need group_idx+hash.
     """
     group_idx: int | None = None
     kv_cache_spec_kind: str | None = None
@@ -123,6 +125,17 @@ class BlockStored(KVCacheEvent):
         )
 
 
+class BlockStored(_BlockEvent):
+    """Cache entries registered or announced as available."""
+
+
+class BlockReused(_BlockEvent):
+    """Existing local prefix-cache blocks logically adopted by a request.
+
+    This reports reuse, not a new cache entry or completion of GPU reads.
+    """
+
+
 class BlockRemoved(KVCacheEvent):
     block_hashes: list[ExternalBlockHash]
     medium: str | None
@@ -149,7 +162,7 @@ class AllBlocksCleared(KVCacheEvent):
 
 
 class KVEventBatch(EventBatch):
-    events: list[BlockStored | BlockRemoved | AllBlocksCleared]
+    events: list[BlockStored | BlockReused | BlockRemoved | AllBlocksCleared]
 
 
 class KVEventAggregator:

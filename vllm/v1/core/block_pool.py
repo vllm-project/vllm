@@ -8,12 +8,14 @@ from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
+    BlockReused,
     BlockStored,
     KVCacheEvent,
 )
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -278,6 +280,7 @@ class BlockPool:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
         if self.enable_kv_cache_events:
+            assert new_hashes is not None
             if num_cached_blocks == 0:
                 parent_block_hash: ExternalBlockHash | None = None
             else:
@@ -315,7 +318,8 @@ class BlockPool:
                     )
 
             self.kv_event_queue.append(
-                self._build_block_stored_event(
+                self._build_block_event(
+                    BlockStored,
                     request,
                     block_hashes=new_hashes,
                     parent_block_hash=parent_block_hash,
@@ -343,10 +347,11 @@ class BlockPool:
             block_end : block_end + self.num_hash_lookahead_tokens
         ]
 
-    def _build_block_stored_event(
+    def _build_block_event(
         self,
+        event_type: type[BlockStored] | type[BlockReused],
         request: Request,
-        block_hashes: list[ExternalBlockHash] | None,
+        block_hashes: list[ExternalBlockHash],
         parent_block_hash: ExternalBlockHash | None,
         start_token_idx: int,
         end_token_idx: int,
@@ -354,14 +359,9 @@ class BlockPool:
         kv_cache_group_id: int,
         extra_keys_list: list[tuple[Any, ...] | None],
         lookahead_token_ids: list[list[int]] | None,
-    ) -> BlockStored:
-        """Build a `BlockStored` KV event for `request`.
-
-        Shared by `cache_full_blocks` (newly cached blocks) and
-        `emit_cached_block_events` (prefix-cache-reused blocks) so both emit
-        identical event shapes for downstream consumers.
-        """
-        return BlockStored(
+    ) -> BlockStored | BlockReused:
+        """Build a store or reuse report with the same block metadata."""
+        return event_type(
             block_hashes=block_hashes,
             parent_block_hash=parent_block_hash,
             token_ids=request.all_token_ids[start_token_idx:end_token_idx],
@@ -378,38 +378,140 @@ class BlockPool:
     def emit_cached_block_events(
         self,
         request: Request,
-        num_cached_blocks: int,
+        cached_blocks: Sequence[KVCacheBlock],
+        num_cached_tokens: int,
         block_size: int,
         kv_cache_group_id: int,
     ) -> None:
-        """Generate BlockStored events for blocks reused from prefix cache.
-
-        Unlike cache_full_blocks(), this does NOT modify block state —
-        the blocks are already cached. It only generates events so that
-        external consumers (e.g. gateway) can learn about reused blocks.
+        """Report adopted local cache entries without modifying block state.
 
         Args:
-            request: The request whose prefix cache blocks were reused.
-            num_cached_blocks: Number of blocks that were cache hits.
-            block_size: Number of tokens per block.
+            request: The request that adopted the blocks.
+            cached_blocks: Source blocks at their original block-table indices,
+                including null placeholders and excluding newly allocated blocks.
+            num_cached_tokens: The admitted local prefix length. A source entry
+                may cover a longer hash boundary than the part being reused.
+            block_size: The group's effective number of tokens per block.
             kv_cache_group_id: The KV cache group ID.
 
         """
-        if not self.enable_kv_cache_events or num_cached_blocks == 0:
+        if (
+            not self.enable_kv_cache_events
+            or not cached_blocks
+            or num_cached_tokens == 0
+        ):
             return
 
+        assert num_cached_tokens > 0
+        assert block_size > 0 and block_size % self.hash_block_size == 0
+        num_blocks = min(len(cached_blocks), cdiv(num_cached_tokens, block_size))
+        num_hashed_tokens = len(request.block_hashes) * self.hash_block_size
+
+        def matches_cached_hash(block: KVCacheBlock, num_tokens: int) -> bool:
+            return (
+                not block.is_null
+                and block.block_hash is not None
+                and 0 < num_tokens <= num_hashed_tokens
+                and num_tokens % self.hash_block_size == 0
+                and self.cached_block_hash_to_block.contain(
+                    make_block_hash_with_group_id(
+                        request.block_hashes[num_tokens // self.hash_block_size - 1],
+                        kv_cache_group_id,
+                    ),
+                    block.block_id,
+                )
+            )
+
+        block_idx = 0
+        while block_idx < num_blocks:
+            block = cached_blocks[block_idx]
+            if block.is_null or block.block_hash is None:
+                block_idx += 1
+                continue
+
+            block_start = block_idx * block_size
+            block_end = block_start + block_size
+            if matches_cached_hash(block, block_end):
+                start_idx = block_idx
+                block_idx += 1
+                while block_idx < num_blocks and matches_cached_hash(
+                    cached_blocks[block_idx], (block_idx + 1) * block_size
+                ):
+                    block_idx += 1
+                self._emit_reused_block_span(
+                    request,
+                    start_idx * block_size,
+                    block_idx * block_size,
+                    block_size,
+                    kv_cache_group_id,
+                )
+                continue
+
+            cached_end = block.block_hash_num_tokens
+            if not (
+                cached_end is not None
+                and block_start < cached_end <= block_end
+                and matches_cached_hash(block, cached_end)
+            ):
+                # A shortened hit may use a registered alias beyond its resume
+                # boundary. Never invent an entry at an unregistered boundary.
+                first_end = (
+                    cdiv(min(num_cached_tokens, block_end), self.hash_block_size)
+                    * self.hash_block_size
+                )
+                cached_end = next(
+                    (
+                        end
+                        for end in range(
+                            first_end,
+                            min(block_end, num_hashed_tokens) + 1,
+                            self.hash_block_size,
+                        )
+                        if matches_cached_hash(block, end)
+                    ),
+                    None,
+                )
+            if cached_end is None:
+                logger.warning(
+                    "Cannot report reused block %d for request %s, group %d: "
+                    "no matching registered cache entry",
+                    block.block_id,
+                    request.request_id,
+                    kv_cache_group_id,
+                )
+            else:
+                _, start_token_idx = self._get_partial_block_parent_hash_and_start(
+                    request, cached_end
+                )
+                self._emit_reused_block_span(
+                    request,
+                    start_token_idx,
+                    cached_end,
+                    self.hash_block_size,
+                    kv_cache_group_id,
+                )
+            block_idx += 1
+
+    def _emit_reused_block_span(
+        self,
+        request: Request,
+        start_token_idx: int,
+        end_token_idx: int,
+        block_size: int,
+        kv_cache_group_id: int,
+    ) -> None:
         block_hashes = resolve_block_hashes(
             request.block_hashes, self.hash_block_size, block_size
         )
-
-        # Collect external hashes and extra_keys for cached blocks.
+        start_block = start_token_idx // block_size
+        end_block = end_token_idx // block_size
         cached_hashes: list[ExternalBlockHash] = []
         extra_keys_list: list[tuple[Any, ...] | None] = []
         lookahead_token_ids: list[list[int]] | None = (
             [] if self.num_hash_lookahead_tokens else None
         )
         curr_mm_idx = 0
-        for i in range(num_cached_blocks):
+        for i in range(start_block, end_block):
             block_start = i * block_size
             block_end = block_start + block_size
             cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
@@ -422,28 +524,23 @@ class BlockPool:
                     self.get_lookahead_token_ids(request, block_end)
                 )
 
-        if not cached_hashes:
-            return
-
-        # Prefix-cache hits always form a contiguous prefix starting at block 0,
-        # so the first (and thus the whole group's) parent block hash is None.
-        parent_block_hash: ExternalBlockHash | None = None
-        start_token_idx = 0
-        end_token_idx = num_cached_blocks * block_size
+        parent_block_hash = (
+            maybe_convert_block_hash(block_hashes[start_block - 1])
+            if start_block > 0
+            else None
+        )
 
         logger.debug(
-            "EmitCachedBlock event: block_size=%d, "
-            "num_cached_blocks=%d, parent_block_hash=%s, "
-            "token_ids_len=%d, group_idx=%s",
-            block_size,
-            num_cached_blocks,
-            parent_block_hash,
-            len(request.all_token_ids[start_token_idx:end_token_idx]),
+            "BlockReused event: group=%d, blocks=%d, token_start=%d, token_end=%d",
             kv_cache_group_id,
+            len(cached_hashes),
+            start_token_idx,
+            end_token_idx,
         )
 
         self.kv_event_queue.append(
-            self._build_block_stored_event(
+            self._build_block_event(
+                BlockReused,
                 request,
                 block_hashes=cached_hashes,
                 parent_block_hash=parent_block_hash,

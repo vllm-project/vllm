@@ -24,6 +24,7 @@ from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
+    BlockReused,
     BlockStored,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -4667,10 +4668,16 @@ def test_block_removed_event_group_idx(group_id: int):
         assert event.group_idx == group_id
 
 
-def test_emit_cached_block_events():
-    """emit_cached_block_events emits one BlockStored for already-cached
-    (reused) prefix blocks, carrying the correct group_idx /
-    parent_block_hash / token_ids, and without mutating block state."""
+@pytest.mark.parametrize(
+    ("cached_indices", "expected_spans"),
+    [
+        ([0, 1, 2], [(0, 3)]),
+        ([2], [(2, 3)]),
+        ([0, 2], [(0, 1), (2, 3)]),
+    ],
+)
+def test_emit_cached_block_events(cached_indices, expected_spans):
+    """Reuse reports preserve sparse positions without changing cached blocks."""
     block_size = 4
     num_cached_blocks = 3
     kv_cache_group_id = 1
@@ -4690,43 +4697,51 @@ def test_emit_cached_block_events():
         hash_fn=sha256,
         session_id="agent-session-reuse",
     )
-    assert len(req.block_hashes) >= num_cached_blocks
-
-    # Snapshot block state to prove emit_cached_block_events does not mutate it.
+    sources = pool.get_new_blocks(len(cached_indices))
+    blocks = [pool.null_block] * num_cached_blocks
+    for index, block in zip(cached_indices, sources):
+        blocks[index] = block
+    pool.cache_full_blocks(
+        req, blocks, 0, num_cached_blocks, block_size, kv_cache_group_id
+    )
+    pool.take_events()
+    pool.touch(sources)
     free_before = pool.get_num_free_blocks()
-    assert len(pool.cached_block_hash_to_block) == 0
+    state_before = [(block.ref_cnt, block.block_hash) for block in sources]
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=num_cached_blocks,
+        cached_blocks=blocks,
+        num_cached_tokens=num_cached_blocks * block_size,
         block_size=block_size,
         kv_cache_group_id=kv_cache_group_id,
     )
 
-    # No block-state mutation: nothing allocated, nothing inserted into the
-    # prefix-cache map.
     assert pool.get_num_free_blocks() == free_before
-    assert len(pool.cached_block_hash_to_block) == 0
+    assert len(pool.cached_block_hash_to_block) == len(cached_indices)
+    assert [(block.ref_cnt, block.block_hash) for block in sources] == state_before
 
     events = pool.take_events()
-    assert len(events) == 1
-    event = events[0]
-    assert isinstance(event, BlockStored)
-
+    assert len(events) == len(expected_spans)
     expected_hashes = [
         kv_cache_utils.maybe_convert_block_hash(req.block_hashes[i])
         for i in range(num_cached_blocks)
     ]
-    assert event.block_hashes == expected_hashes
-    # Reused blocks start from block 0, so there is no parent block hash.
-    assert event.parent_block_hash is None
-    assert event.token_ids == list(req.all_token_ids[: num_cached_blocks * block_size])
-    assert event.group_idx == kv_cache_group_id
-    assert event.block_size == block_size
-    assert event.medium == MEDIUM_GPU
-    assert event.lora_id is None
-    assert event.lora_name is None
-    assert event.session_id == "agent-session-reuse"
+    for event, (start, end) in zip(events, expected_spans):
+        assert isinstance(event, BlockReused)
+        assert event.block_hashes == expected_hashes[start:end]
+        assert event.parent_block_hash == (
+            expected_hashes[start - 1] if start else None
+        )
+        assert event.token_ids == list(
+            req.all_token_ids[start * block_size : end * block_size]
+        )
+        assert event.group_idx == kv_cache_group_id
+        assert event.block_size == block_size
+        assert event.medium == MEDIUM_GPU
+        assert event.lora_id is None
+        assert event.lora_name is None
+        assert event.session_id == "agent-session-reuse"
 
 
 def test_emit_cached_block_events_disabled():
@@ -4745,9 +4760,12 @@ def test_emit_cached_block_events_disabled():
         hash_fn=sha256,
     )
 
+    blocks = pool.get_new_blocks(3)
+    pool.cache_full_blocks(req, blocks, 0, 3, block_size, 0)
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=3,
+        cached_blocks=blocks,
+        num_cached_tokens=3 * block_size,
         block_size=block_size,
         kv_cache_group_id=0,
     )
@@ -4756,7 +4774,7 @@ def test_emit_cached_block_events_disabled():
 
 
 def test_emit_cached_block_events_zero_cached():
-    """No events are emitted when num_cached_blocks == 0."""
+    """No events are emitted for a zero-length local hit."""
     block_size = 4
     pool = BlockPool(
         num_gpu_blocks=8,
@@ -4773,12 +4791,304 @@ def test_emit_cached_block_events_zero_cached():
 
     pool.emit_cached_block_events(
         request=req,
-        num_cached_blocks=0,
+        cached_blocks=[],
+        num_cached_tokens=0,
         block_size=block_size,
         kv_cache_group_id=0,
     )
 
     assert pool.take_events() == []
+
+
+@pytest.mark.parametrize(
+    ("report_mode", "events_enabled", "delay_cache_blocks"),
+    [
+        ("full", True, False),
+        ("full", True, True),
+        (None, True, False),
+        ("incremental", True, False),
+        ("full", False, False),
+    ],
+)
+def test_full_report_waits_for_successful_allocation(
+    report_mode, events_enabled, delay_cache_blocks
+):
+    """Probes and rejected allocations are not reuse; successful full reports are."""
+    block_size = 4
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, num_blocks=12),
+        max_model_len=64,
+        enable_caching=True,
+        enable_kv_cache_events=events_enabled,
+        hash_block_size=block_size,
+    )
+    prime = make_request("prime", list(range(16)), block_size, sha256)
+    assert manager.allocate_slots(prime, 16) is not None
+    manager.free(prime)
+    manager.take_events()
+
+    trigger = make_request(
+        "trigger",
+        list(range(12)) + [100, 101, 102, 103],
+        block_size,
+        sha256,
+        session_id="consumer",
+        sampling_params=SamplingParams(
+            max_tokens=2,
+            extra_args={"kv_cache_report_mode": report_mode} if report_mode else None,
+        ),
+    )
+    cached, num_cached, _ = manager.get_computed_blocks(trigger)
+    assert num_cached == 12
+    assert manager.take_events() == []
+    num_new_tokens = 0 if delay_cache_blocks else 4
+    num_external_tokens = 4 if delay_cache_blocks else 0
+    assert (
+        manager.allocate_slots(
+            trigger,
+            num_new_tokens,
+            num_cached,
+            cached,
+            num_external_computed_tokens=num_external_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+            reserved_blocks=manager.block_pool.get_num_free_blocks(),
+        )
+        is None
+    )
+    assert manager.take_events() == []
+    manager.get_computed_blocks(trigger)
+    assert manager.take_events() == []
+
+    assert (
+        manager.allocate_slots(
+            trigger,
+            num_new_tokens,
+            num_cached,
+            cached,
+            num_external_computed_tokens=num_external_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+        )
+        is not None
+    )
+    events = manager.take_events()
+    reused = [event for event in events if isinstance(event, BlockReused)]
+    stored = [event for event in events if isinstance(event, BlockStored)]
+    assert len(reused) == int(events_enabled and report_mode == "full")
+    if reused:
+        assert events[0] is reused[0]
+        assert reused[0].block_hashes == [
+            kv_cache_utils.maybe_convert_block_hash(value)
+            for value in trigger.block_hashes[:3]
+        ]
+        assert reused[0].token_ids == list(range(12))
+        assert reused[0].session_id == "consumer"
+        assert reused[0].kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
+    if events_enabled and not delay_cache_blocks:
+        assert [event.block_hashes for event in stored] == [
+            [kv_cache_utils.maybe_convert_block_hash(trigger.block_hashes[3])]
+        ]
+    else:
+        assert stored == []
+
+    if not delay_cache_blocks:
+        trigger.num_computed_tokens = trigger.num_tokens
+        trigger.append_output_token_ids(104)
+        assert manager.allocate_slots(trigger, 1) is not None
+        assert manager.take_events() == []
+
+
+def test_full_report_excludes_local_blocks_skipped_by_external_hit():
+    """An external hit can retire every local SWA block before adoption."""
+    block_size = 4
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 64, ["full", "sliding_window"]),
+        max_model_len=64,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=block_size,
+    )
+    prime = make_request("prime", list(range(32)), block_size, sha256)
+    pool = manager.block_pool
+    for group_id in range(2):
+        blocks = pool.get_new_blocks(8)
+        pool.cache_full_blocks(prime, blocks, 0, 8, block_size, group_id)
+        pool.free_blocks(blocks)
+    manager.take_events()
+
+    trigger = make_request(
+        "trigger",
+        list(range(32)),
+        block_size,
+        sha256,
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"kv_cache_report_mode": "full"}
+        ),
+    )
+    cached, num_cached, _ = manager.get_computed_blocks(
+        trigger, max_cache_hit_length=12
+    )
+    assert num_cached == 12
+    assert any(not block.is_null for block in cached.blocks[1])
+    assert manager.take_events() == []
+    assert (
+        manager.allocate_slots(
+            trigger,
+            0,
+            num_cached,
+            cached,
+            num_external_computed_tokens=20,
+            delay_cache_blocks=True,
+        )
+        is not None
+    )
+
+    reused = [
+        event for event in manager.take_events() if isinstance(event, BlockReused)
+    ]
+    assert len(reused) == 1
+    assert reused[0].group_idx == 0
+    assert len(reused[0].block_hashes) == 3
+    assert all(block.is_null for block in manager.get_blocks("trigger").blocks[1][:3])
+
+
+@pytest.mark.parametrize(
+    ("registered_tokens", "reused_tokens", "alias", "lookahead"),
+    [(80, 80, False, 0), (112, 96, False, 0), (112, 96, True, 1)],
+)
+def test_reuse_report_preserves_registered_partial_entry(
+    registered_tokens, reused_tokens, alias, lookahead
+):
+    """A shorter reuse must describe its registered source, not invent a hash."""
+    block_size, hash_block_size = 64, 16
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=hash_block_size,
+        enable_kv_cache_events=True,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    positions = [
+        PlaceholderRange(offset=96, length=12),
+        PlaceholderRange(offset=108, length=8),
+    ]
+    tokens = list(range(129))
+    prime = make_request(
+        "prime",
+        tokens,
+        hash_block_size,
+        sha256,
+        mm_positions=positions,
+        mm_hashes=["image-a", "image-b"],
+        num_hash_lookahead_tokens=lookahead,
+    )
+    source = pool.get_new_blocks(1)[0]
+    if alias:
+        pool.cache_full_blocks(prime, [pool.null_block, source], 0, 2, block_size, 0)
+    pool.cache_partial_block(prime, source, registered_tokens, 0, block_size)
+    stored = pool.take_events()[-1]
+    assert isinstance(stored, BlockStored)
+
+    trigger_tokens = tokens.copy()
+    trigger_tokens[120] = 999
+    trigger = make_request(
+        "trigger",
+        trigger_tokens,
+        hash_block_size,
+        sha256,
+        mm_positions=positions,
+        mm_hashes=["image-a", "image-b"],
+        num_hash_lookahead_tokens=lookahead,
+        session_id="consumer",
+    )
+    pool.touch([source])
+    state_before = (source.block_hash, source.ref_cnt, pool.get_num_free_blocks())
+    entries_before = len(pool.cached_block_hash_to_block)
+    pool.emit_cached_block_events(
+        trigger, [pool.null_block, source], reused_tokens, block_size, 0
+    )
+    events = pool.take_events()
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, BlockReused)
+    assert event.block_hashes == stored.block_hashes
+    assert event.parent_block_hash == stored.parent_block_hash
+    assert event.token_ids == stored.token_ids
+    assert event.block_size == stored.block_size == hash_block_size
+    assert event.extra_keys == stored.extra_keys
+    assert event.lookahead_token_ids == stored.lookahead_token_ids
+    assert event.session_id == "consumer"
+    assert (
+        source.block_hash,
+        source.ref_cnt,
+        pool.get_num_free_blocks(),
+    ) == state_before
+    assert len(pool.cached_block_hash_to_block) == entries_before
+    if reused_tokens != registered_tokens:
+        assert (
+            pool.get_cached_block(
+                trigger.block_hashes[reused_tokens // hash_block_size - 1], [0]
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("connector_lookup", [False, True])
+def test_full_report_keeps_partial_cow_sources(connector_lookup: bool):
+    """Report adopted source entries even after their table slots become CoW targets."""
+    block_size, hash_block_size = 4, 2
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 24, ["full", "mamba"]),
+        max_model_len=64,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=hash_block_size,
+    )
+    prime = make_request("prime", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
+    assert manager.allocate_slots(prime, 6) is not None
+    manager.free(prime)
+    manager.new_step_starts()
+    manager.take_events()
+
+    trigger = make_request(
+        "trigger",
+        [0, 0, 1, 1, 2, 2, 3, 3],
+        hash_block_size,
+        sha256,
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"kv_cache_report_mode": "full"}
+        ),
+    )
+    if connector_lookup:
+        cached, num_cached, _, diverged = manager.get_computed_blocks_for_connector(
+            trigger
+        )
+        assert not diverged
+    else:
+        cached, num_cached, _ = manager.get_computed_blocks(trigger)
+    assert num_cached == 6
+    sources = [group[-1] for group in cached.blocks]
+    source_hashes = [block.block_hash for block in sources]
+    assert manager.take_events() == []
+    assert (
+        manager.allocate_slots(trigger, 2, num_cached, cached, delay_cache_blocks=True)
+        is not None
+    )
+
+    reused = [
+        event for event in manager.take_events() if isinstance(event, BlockReused)
+    ]
+    partial = [event for event in reused if event.block_size == hash_block_size]
+    assert len(reused) == 3
+    assert [event.group_idx for event in partial] == [0, 1]
+    expected_hash = kv_cache_utils.maybe_convert_block_hash(trigger.block_hashes[2])
+    for event, source, source_hash in zip(partial, sources, source_hashes):
+        assert event.block_hashes == [expected_hash]
+        assert event.token_ids == [2, 2]
+        assert source.block_hash == source_hash
+        assert event.group_idx is not None
+        target = manager.get_blocks("trigger").blocks[event.group_idx][1]
+        assert target.block_id != source.block_id
+        assert target.block_hash is None
 
 
 @pytest.mark.parametrize(
@@ -7296,7 +7606,7 @@ def test_get_unhashed_block_ids_all_groups():
 
 def test_full_report_with_dcp_uses_effective_block_size():
     """Full KV cache report must use the DCP-effective block size when
-    emitting BlockStored events for cached prefix blocks. Using the raw
+    emitting BlockReused events for adopted prefix blocks. Using the raw
     physical page size triggers an assertion in resolve_block_hashes()
     because hash blocks are sized at physical * dcp_world_size."""
     physical_block_size = 64
@@ -7324,16 +7634,26 @@ def test_full_report_with_dcp_uses_effective_block_size():
     manager.free(prime)
 
     # Trigger the full report path with a prefix-hitting request.
-    trigger = make_request("trigger", token_ids, effective_block_size, sha256)
-    trigger.kv_cache_report_mode = "full"
-
-    # Before the fix this raised AssertionError in resolve_block_hashes().
-    manager.get_computed_blocks(trigger)
+    trigger = make_request(
+        "trigger",
+        token_ids,
+        effective_block_size,
+        sha256,
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"kv_cache_report_mode": "full"}
+        ),
+    )
+    cached, num_cached, _ = manager.get_computed_blocks(trigger)
+    assert manager.take_events() == []
+    assert (
+        manager.allocate_slots(trigger, len(token_ids) - num_cached, num_cached, cached)
+        is not None
+    )
 
     events = manager.take_events()
-    stored_events = [e for e in events if isinstance(e, BlockStored)]
-    assert len(stored_events) > 0
-    for event in stored_events:
+    reused_events = [e for e in events if isinstance(e, BlockReused)]
+    assert len(reused_events) == 1
+    for event in reused_events:
         assert event.block_size == effective_block_size
         # Announced hashes for the reused prefix must match the hashes that
         # were stored when the prefix was first cached. Hits stop at

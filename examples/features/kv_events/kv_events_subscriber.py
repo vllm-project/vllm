@@ -21,7 +21,7 @@ class KVCacheEvent(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
     """Base class for all KV cache-related events."""
 
 
-class BlockStored(KVCacheEvent):
+class _BlockEvent(KVCacheEvent):
     block_hashes: list[ExternalBlockHash]
     parent_block_hash: ExternalBlockHash | None
     token_ids: list[int]
@@ -45,8 +45,17 @@ class BlockStored(KVCacheEvent):
     kv_cache_spec_kind: str | None = None
     kv_cache_spec_sliding_window: int | None = None
     locality: str | None = None
+    ownership: str | None = None
     session_id: str | None = None
     lookahead_token_ids: list[list[int]] | None = None
+
+
+class BlockStored(_BlockEvent):
+    """Cache entries registered or announced as available."""
+
+
+class BlockReused(_BlockEvent):
+    """Existing local prefix-cache blocks logically adopted by a request."""
 
 
 class BlockRemoved(KVCacheEvent):
@@ -61,7 +70,7 @@ class AllBlocksCleared(KVCacheEvent):
 
 
 class KVEventBatch(EventBatch):
-    events: list[BlockStored | BlockRemoved | AllBlocksCleared]
+    events: list[BlockStored | BlockReused | BlockRemoved | AllBlocksCleared]
 
 
 def process_event(event_batch):

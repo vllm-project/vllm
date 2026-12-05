@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
-from vllm.distributed.kv_events import BlockStored, KVCacheEvent
+from vllm.distributed.kv_events import BlockReused, BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
@@ -316,7 +316,8 @@ class KVCacheManager:
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int]:
         """Get the computed (cached) blocks for the request.
-        Note that the computed blocks must be full.
+        Block tables may include null placeholders and partial tails.
+        Lookup does not acquire references or emit reuse events.
 
         Args:
             request: The request to get the computed blocks.
@@ -354,16 +355,6 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length, request.num_tokens
             )
         )
-
-        # When kv_cache_report_mode is "full", emit BlockStored events
-        # for the reused prefix cache blocks so that external consumers
-        # (e.g. gateway) can learn about them.
-        if (
-            num_new_computed_tokens > 0
-            and self.enable_kv_cache_events
-            and getattr(request, "kv_cache_report_mode", "incremental") == "full"
-        ):
-            self.coordinator.emit_cached_block_events(request, computed_blocks)
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -652,6 +643,7 @@ class KVCacheManager:
         ):
             return None
 
+        reused_blocks: tuple[list[KVCacheBlock], ...] | None = None
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
@@ -666,6 +658,20 @@ class KVCacheManager:
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
             )
+            if (
+                self.enable_kv_cache_events
+                and num_new_computed_tokens > 0
+                and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+            ):
+                # Capture adopted sources after window trimming, before CoW
+                # redirects their table entries to private blocks.
+                reused_blocks = tuple(
+                    group_blocks[: len(source_blocks)]
+                    for group_blocks, source_blocks in zip(
+                        self.coordinator.get_blocks(request.request_id),
+                        new_computed_block_list,
+                    )
+                )
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
@@ -673,6 +679,11 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+
+        if reused_blocks is not None:
+            self.coordinator.emit_cached_block_events(
+                request, reused_blocks, num_local_computed_tokens
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -783,7 +794,7 @@ class KVCacheManager:
         """
         events = self.block_pool.take_events()
         for event in events:
-            if not isinstance(event, BlockStored):
+            if not isinstance(event, (BlockStored, BlockReused)):
                 continue
             if event.group_idx is None:
                 continue

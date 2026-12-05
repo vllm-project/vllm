@@ -106,6 +106,26 @@ Divide the increase in `vllm:prefix_cache_hits` by the increase in `vllm:prefix_
 
 For per-request counts, start the server with `--enable-prompt-tokens-details` to get `usage.prompt_tokens_details.cached_tokens` from `/v1/chat/completions` and `/v1/completions` (streaming needs `stream_options: {"include_usage": true}`). `/v1/responses` always reports `usage.input_tokens_details.cached_tokens`.
 
+## KV cache event protocol
+
+KV cache events are disabled by default. Enable publishing with `--kv-events-config '{"enable_kv_cache_events": true}'`; see the [subscriber example](../../examples/features/kv_events/kv_events_subscriber.py) for decoding event batches.
+
+The protocol distinguishes two block reports:
+
+- `BlockStored`: a cache entry was registered or announced as available. This is not a count of physical writes.
+- `BlockReused`: a request logically adopted existing local prefix-cache blocks. This does not announce a new cache entry or confirm completion of GPU reads.
+
+Both types carry the same block hashes, token IDs, group/cache-spec metadata, placement and request context, but use different event tags. Consumers must recognize `BlockReused` before receiving it; an older typed decoder cannot treat the new tag as `BlockStored`. Reuse reports must not increment a consumer's stored-block count.
+
+The default `incremental` reporting mode does not report prefix-cache reuse. Set `extra_args={"kv_cache_report_mode": "full"}` in the request's sampling parameters to receive `BlockReused` after local cached blocks have been adopted and allocation succeeds. Cache probes, unsuccessful allocations, and later decoding steps without a new local hit do not generate reuse reports.
+
+A request can produce both `BlockReused` for its adopted prefix and `BlockStored` for newly cached blocks. Local reuse is reported even when an external KV load is still pending; it does not signal completion of that transfer. Null placeholders, skipped blocks, and newly allocated external-load destinations are not reported as local reuse.
+
+For sparse groups and partial-block hits, reports identify registered source entries and retain their hash ancestry. The source entry may cover more tokens than the request reuses, and a sub-block entry's token IDs describe its final hash unit. Do not sum event token IDs to measure saved computation; use the hit-rate and per-request metrics above.
+
+!!! warning "Full-report consumer migration"
+    `full` mode no longer re-announces adopted prefixes as `BlockStored`. Upgrade subscribers to recognize `BlockReused` before enabling full reports with this version. The default `incremental` behavior is unchanged.
+
 ## Limits
 
 APC in general does not reduce the performance of vLLM. With that being said, APC only reduces the time of processing the queries (the prefilling phase) and does not reduce the time of generating new tokens (the decoding phase). So APC does not bring performance gain when vLLM spends most of the time generating answers to the queries (e.g. when the length of the answer is long), or new queries do not share the same prefix with any of existing queries (so that the computation cannot be reused).
