@@ -146,6 +146,15 @@ SMOKE_CONFIGS = [
         },
         id="mtp",
     ),
+    pytest.param(
+        "Qwen/Qwen3.5-0.8B",
+        {
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "enable_adaptive_verification": True,
+        },
+        id="mtp_adaptive",
+    ),
 ]
 
 # Measured 1.85 (eagle3), 1.99 (dflash), 2.29 (mtp) on CPU; this floor leaves

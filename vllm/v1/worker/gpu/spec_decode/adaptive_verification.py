@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -26,6 +27,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+_NO_CUDAGRAPH_MAX_PROFILE_TOKENS = 512
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -38,6 +40,8 @@ def resolve_adaptive_cudagraph_mode(
     mode: CUDAGraphMode, *, piecewise_capture_available: bool
 ) -> CUDAGraphMode:
     """Select a separate decode route for variable-length verification."""
+    if mode == CUDAGraphMode.NONE:
+        return CUDAGraphMode.NONE
     assert mode.has_full_cudagraphs()
     if mode == CUDAGraphMode.FULL_DECODE_ONLY or not piecewise_capture_available:
         return CUDAGraphMode.FULL_DECODE_ONLY
@@ -195,11 +199,10 @@ def build_cost_tables_from_curves(
         # that are themselves past the limit: crossing the limit loses
         # cudagraphs entirely, which is a genuine discontinuity, so the first
         # point above it must not be blended with the last one below.
-        if cudagraph_limit:
-            smooth = values > cudagraph_limit
-            above = xs > cudagraph_limit
-            if smooth.any() and above.any():
-                result[smooth] = np.interp(values[smooth], xs[above], ys[above])
+        smooth = values > cudagraph_limit
+        above = xs > cudagraph_limit
+        if smooth.any() and above.any():
+            result[smooth] = np.interp(values[smooth], xs[above], ys[above])
         if len(xs) > 1:
             after = values > xs[-1]
             slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
@@ -270,7 +273,9 @@ class AdaptiveVerificationManager:
         self._copy_admitted_drafts_to_host = copy_admitted_drafts_to_host
         if copy_admitted_drafts_to_host:
             self._admitted_drafts_cpu = torch.empty(
-                max_num_reqs, dtype=torch.int32, pin_memory=True
+                max_num_reqs,
+                dtype=torch.int32,
+                pin_memory=current_platform.is_pin_memory_available(),
             )
             self._admitted_drafts_event = torch.Event(blocking=True, device=device)
 
@@ -327,6 +332,13 @@ class AdaptiveVerificationManager:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
+        else:
+            profile_limit = min(max_num_tokens, _NO_CUDAGRAPH_MAX_PROFILE_TOKENS)
+            s = 1
+            while s < profile_limit:
+                tail_sizes.add(s)
+                s *= 2
+            tail_sizes.add(profile_limit)
         for num_tokens in capture_sizes + sorted(tail_sizes):
             for _ in range(_PROFILE_REPLAYS):
                 yield {
@@ -348,7 +360,9 @@ class AdaptiveVerificationManager:
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
         draft_curve = median_curve(
-            (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
+            (s.num_reqs, s.drafter_ms)
+            for s in samples
+            if not self._cudagraph_limit or s.full_cudagraph
         )
         verify_curve = median_curve(
             (s.num_target_tokens, s.forward_ms) for s in samples
@@ -623,31 +637,36 @@ def maybe_create_adaptive_verification_manager(
             "use a backend that does."
         )
 
-    # The runner's decode_query_len, the width varlen decode graphs capture.
-    max_query_len = req_states.num_speculative_steps + num_bonus_tokens
-    unsupported: tuple[str | None, int | None] | None = (
-        get_varlen_cudagraph_unsupported_backend(
-            attn_groups,
-            vllm_config,
-            max_query_len,
-            checked_layer_names=target_layer_names,
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    if (
+        compilation_config is None
+        or compilation_config.cudagraph_mode.has_full_cudagraphs()
+    ):
+        # The runner's decode_query_len, the width varlen decode graphs capture.
+        max_query_len = req_states.num_speculative_steps + num_bonus_tokens
+        unsupported: tuple[str | None, int | None] | None = (
+            get_varlen_cudagraph_unsupported_backend(
+                attn_groups,
+                vllm_config,
+                max_query_len,
+                checked_layer_names=target_layer_names,
+            )
         )
-    )
-    if unsupported is None and additional_attn_cg_support is not None:
-        # Groups built outside init_attn_backend report only their support
-        # level, and without a bound only ALWAYS replays varlen batches.
-        additional_support, additional_backend = additional_attn_cg_support
-        if additional_support != AttentionCGSupport.ALWAYS:
-            unsupported = additional_backend, None
-    if unsupported is not None:
-        backend, bound = unsupported
-        allowed = "none" if bound is None else f"at most {bound}"
-        raise ValueError(
-            "Adaptive verification replays decode cudagraphs whose per-request "
-            f"query lengths vary up to {max_query_len}, but {backend} allows "
-            f"{allowed}. Pass enable_adaptive_verification=false in the "
-            "speculative config, or use a backend that does."
-        )
+        if unsupported is None and additional_attn_cg_support is not None:
+            # Groups built outside init_attn_backend report only their support
+            # level, and without a bound only ALWAYS replays varlen batches.
+            additional_support, additional_backend = additional_attn_cg_support
+            if additional_support != AttentionCGSupport.ALWAYS:
+                unsupported = additional_backend, None
+        if unsupported is not None:
+            backend, bound = unsupported
+            allowed = "none" if bound is None else f"at most {bound}"
+            raise ValueError(
+                "Adaptive verification replays decode cudagraphs whose per-request "
+                f"query lengths vary up to {max_query_len}, but {backend} allows "
+                f"{allowed}. Pass enable_adaptive_verification=false in the "
+                "speculative config, or use a backend that does."
+            )
 
     return AdaptiveVerificationManager(
         req_states,

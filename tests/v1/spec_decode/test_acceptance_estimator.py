@@ -21,9 +21,14 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
 )
 
 pytest.importorskip("triton")
-if not current_platform.is_cuda_alike() and not current_platform.is_xpu():
+if (
+    not current_platform.is_cuda_alike()
+    and not current_platform.is_xpu()
+    and not current_platform.is_cpu()
+):
     pytest.skip(
-        "CUDA/XPU required for acceptance estimator tests", allow_module_level=True
+        "CUDA/XPU/CPU+Triton required for acceptance estimator tests",
+        allow_module_level=True,
     )
 
 MAX_NUM_REQS = 16
@@ -531,7 +536,8 @@ def test_warmup_covers_every_batch_size_and_the_refit():
         _drive_round(
             estimator, features[:num_reqs], num_accepted[:num_reqs], slots[:num_reqs]
         )
-    torch.accelerator.synchronize()
+    if torch.accelerator.is_available():
+        torch.accelerator.synchronize()
 
     assert estimator._refits == 1
     assert compiled_variants() == warmed

@@ -1592,15 +1592,19 @@ def test_resolve_cudagraph_mode_skips_mamba_block_check_while_profiling():
 
 
 @pytest.mark.parametrize(
-    ("graph_mode", "should_raise"),
+    ("graph_mode", "is_cpu", "should_raise"),
     [
-        (CUDAGraphMode.FULL_DECODE_ONLY, False),
-        (CUDAGraphMode.FULL_AND_PIECEWISE, False),
-        (CUDAGraphMode.NONE, True),
-        (CUDAGraphMode.PIECEWISE, True),
+        (CUDAGraphMode.FULL_DECODE_ONLY, False, False),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, False, False),
+        (CUDAGraphMode.NONE, False, True),
+        (CUDAGraphMode.PIECEWISE, False, True),
+        (CUDAGraphMode.NONE, True, False),
     ],
 )
-def test_adaptive_verification_requires_full_cudagraphs(graph_mode, should_raise):
+def test_adaptive_verification_requires_full_cudagraphs(
+    monkeypatch, graph_mode, is_cpu, should_raise
+):
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: is_cpu)
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
         lora_config=None,

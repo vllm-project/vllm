@@ -5,6 +5,7 @@
 # ruff: noqa: E402
 # mypy: disable-error-code="misc, assignment"
 
+import time
 from typing import Any
 
 import numpy as np
@@ -29,10 +30,20 @@ def fake_pin_memory(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tens
 
 
 class _EventPlaceholder:
-    def __init__(self, *args, **kwargs) -> None:
-        self.record = noop
+    def __init__(self, *args, enable_timing: bool = False, **kwargs) -> None:
+        self._timestamp = 0.0
+        self.record = self._record_time if enable_timing else noop
         self.wait = noop
         self.synchronize = noop
+
+    def _record_time(self, *args: Any, **kwargs: Any) -> None:
+        self._timestamp = time.perf_counter()
+
+    def elapsed_time(self, end_event: "_EventPlaceholder") -> float:
+        return (end_event._timestamp - self._timestamp) * 1000.0
+
+    def query(self) -> bool:
+        return True
 
 
 class _StreamPlaceholder:
