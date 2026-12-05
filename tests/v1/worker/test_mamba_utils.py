@@ -806,8 +806,11 @@ def test_mamba_groups_support_different_state_specs():
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=16,
     )
+    # The short conv reserves no draft blocks but keeps the table width.
     short_conv_config = MambaManager.config(
-        enable_prefix_caching=True, num_speculative_blocks=3
+        enable_prefix_caching=True,
+        num_speculative_blocks=0,
+        num_block_table_speculative_blocks=3,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=8,
@@ -817,6 +820,10 @@ def test_mamba_groups_support_different_state_specs():
             new_kv_cache_group(["ple.0"], short_conv_spec, short_conv_config),
         ],
     )
+    assert {
+        MambaManager.max_num_blocks_per_req(c, 16, False, None, 64)
+        for c in (gdn_config, short_conv_config)
+    } == {64 // 16 + 3}
 
     mamba_groups = get_mamba_groups(kv_cache_config)
     assert mamba_groups == {gdn_spec: [0], short_conv_spec: [1]}

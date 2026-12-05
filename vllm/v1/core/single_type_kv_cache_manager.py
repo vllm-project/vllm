@@ -1865,6 +1865,9 @@ class MambaManager(SingleTypeKVCacheManager):
     class Params(SingleTypeKVCacheManager.Params):
         enable_prefix_caching: bool = False
         num_speculative_blocks: int = 0
+        # Draft-state columns of the block table. All Mamba groups share one
+        # row width, including groups that reserve no draft blocks.
+        num_block_table_speculative_blocks: int = 0
         num_prefill_checkpoint_blocks: int = 0
         prefill_checkpoint_alignment: int | None = None
 
@@ -1927,16 +1930,17 @@ class MambaManager(SingleTypeKVCacheManager):
         # no CP scaling applies.
         params = config.params
         assert isinstance(params, MambaManager.Params)
+        num_table_spec_blocks = max(
+            params.num_speculative_blocks, params.num_block_table_speculative_blocks
+        )
         if params.enable_prefix_caching:
             # Block table rows are position-indexed over the full sequence
             # even though only 2 + num_speculative_blocks state blocks are
             # resident at a time (earlier states are nulled out by
             # remove_skipped_blocks), so the row length must cover max_len
             # rather than max_allocated_blocks_per_request.
-            return cdiv(max_len, block_size) + params.num_speculative_blocks
-        return cls.max_allocated_blocks_per_request(
-            config, block_size, dcp_sharded, vllm_config
-        )
+            return cdiv(max_len, block_size) + num_table_spec_blocks
+        return 1 + num_table_spec_blocks
 
     def __init__(
         self, kv_cache_group: KVCacheGroup, block_pool: BlockPool, **kwargs

@@ -417,6 +417,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
 
 class Qwen4ExpPLELayer(nn.Module, MambaBase):
+    # The spec-decode conv reads and writes only the running block: its
+    # window holds the draft rows (see PleShortConvAttentionMetadataBuilder).
+    uses_speculative_state_blocks = False
+
     def __init__(
         self,
         config: Qwen4ExpTextConfig,
