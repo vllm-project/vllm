@@ -200,7 +200,7 @@ class DebertaEncoderMixin(PackedEncoderMixin):
             conv.forward = partial(_packed_conv_forward, conv.forward)
 
 
-class DebertaEmbeddingModel(DebertaEncoderMixin, TransformersEmbeddingModel):
+class DebertaModel(DebertaEncoderMixin, TransformersEmbeddingModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         # Exclude sibling .bin files (e.g. a tokenizer or pretraining generator).
