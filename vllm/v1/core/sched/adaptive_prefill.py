@@ -12,6 +12,10 @@ from collections import deque
 from dataclasses import dataclass, field
 from statistics import median
 
+# Below this sample size, small errors in fixed step cost dominate the
+# per-token estimate. Timing still drives step backoff for these batches.
+_MIN_PREFILL_SAMPLE_UNITS = 64
+
 
 @dataclass
 class PrefillBudget:
@@ -20,17 +24,14 @@ class PrefillBudget:
     max_tokens: int
     request_limit_ms: float | None = None
     force_progress: bool = False
-    costs: dict[str, tuple[float, int]] = field(default_factory=dict)
-
-    @property
-    def used_ms(self) -> float:
-        return sum(cost for cost, _ in self.costs.values())
+    used_ms: float = field(default=0.0, init=False)
+    _costs: dict[str, float] = field(default_factory=dict, init=False)
 
     def limit(self, request_id: str, tokens: int, context: int) -> int:
         # A conservative context-weighted bootstrap, refined by device feedback.
         unit_ms = self.token_ms * (1.0 + context / 8192)
         available = max(0.0, self.limit_ms - self.used_ms)
-        if self.force_progress and not self.costs and available < unit_ms:
+        if self.force_progress and not self._costs and available < unit_ms:
             # One aged token may exceed the soft time target; the controller
             # bounds the number of outstanding steps that can use this escape.
             return min(tokens, self.max_tokens, 1)
@@ -41,13 +42,14 @@ class PrefillBudget:
         return min(tokens, self.max_tokens, int(available / unit_ms))
 
     def admit(self, request_id: str, tokens: int, context: int) -> None:
-        self.costs[request_id] = (
-            tokens * self.token_ms * (1.0 + context / 8192),
-            tokens,
-        )
+        cost = tokens * self.token_ms * (1.0 + context / 8192)
+        self.used_ms += cost - self._costs.get(request_id, 0.0)
+        self._costs[request_id] = cost
 
     def refund(self, request_id: str) -> None:
-        self.costs.pop(request_id, None)
+        self.used_ms -= self._costs.pop(request_id, 0.0)
+        if not self._costs:
+            self.used_ms = 0.0
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,15 @@ class AdaptivePrefillController:
             0.0,
             self.target_ms * self.scale - self.step_ms - self.decode_ms * decode_reqs,
         )
-        allowance = max(0.0, step_allowance - inflight)
+        # A prefill-only step can already occupy the device when decode arrives.
+        # Carry that cost into the first mixed step, then use a per-step budget
+        # for consecutive mixed steps while preserving the two-step queue bound.
+        step_reserve = (
+            sum(step.reserved_ms for step in self.pending.values() if not step.decode_reqs)
+            if decode_reqs
+            else inflight
+        )
+        allowance = max(0.0, step_allowance - step_reserve)
         aged = any(
             (now - t) * 1000 >= self.max_wait_ms for t in self.last_progress.values()
         )
@@ -183,14 +193,14 @@ class AdaptivePrefillController:
             # identify overhead, and use a short median to reject isolated spikes.
             if self._has_step_baseline:
                 residual = device_ms - self.step_ms - self.decode_ms * step.decode_reqs
-                if residual > 0:
+                if residual > 0 and step.units >= _MIN_PREFILL_SAMPLE_UNITS:
                     self._prefill_costs.append(residual / step.units)
-                if len(self._prefill_costs) >= 3:
-                    measured = median(self._prefill_costs)
-                    weight = 0.5 if measured > self.token_ms else 0.05
-                    self.token_ms = max(
-                        1e-6, (1 - weight) * self.token_ms + weight * measured
-                    )
+                    if len(self._prefill_costs) >= 3:
+                        measured = median(self._prefill_costs)
+                        weight = 0.5 if measured > self.token_ms else 0.05
+                        self.token_ms = max(
+                            1e-6, (1 - weight) * self.token_ms + weight * measured
+                        )
         elif step.decode_reqs:
             self._decode_timings.append((step.decode_reqs, device_ms))
             timings: dict[int, float] = {}
