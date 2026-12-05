@@ -12,7 +12,7 @@ def mm_k(
     ak_stride: int,
     bk_stride: int,
     offset_k: tl.tensor,
-    K: tl.constexpr,
+    K,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -22,6 +22,8 @@ def mm_k(
     b_dtype: tl.constexpr,
     USE_GDC: tl.constexpr,
     base_k: int,
+    MASK_K_TAIL: tl.constexpr = False,
+    SINGLE_K_ITER: tl.constexpr = False,
 ):
     """Given a_ptr and b_ptr, that identify the rows of A (m x k) and columns of
     B (k x n), iterate, through the K dimension to compute the partial/complete
@@ -40,20 +42,72 @@ def mm_k(
         BLOCK_M: M dimension of the output block m x n
         BLOCK_N: N dimension of the output block m x n
         BLOCK_K: K dimension atom
-        EVEN_K: True if the blocks of A and B can be loaded without any
-            masking.
+        EVEN_K: True if the physical K dimension is divisible by BLOCK_K so
+            full BLOCK_K loads stay in-bounds without load-time masking.
         SPLIT_K: Parameter signifying parallelism in the K dimension.
         CAST_TYPE: if True, cast the values from the A matrix to the B
             matrix dtype.
         b_dtype: datatype of the B matrix
         USE_GDC: Whether to use PDL. True indicates use.
         base_k: Base offset along K dimension for current SPLIT_K group
+        MASK_K_TAIL: If True, handle a partial tile after the full tiles for
+            dynamic per-adapter ranks with SPLIT_K == 1.
+        SINGLE_K_ITER: If True when MASK_K_TAIL and (not EVEN_K) and
+            SPLIT_K == 1 (max_K <= BLOCK_K), execute a single unlooped masked
+            step instead of a dynamic loop.
 
     """
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     # Step size along K for each iteration
     STEP_K = BLOCK_K * SPLIT_K
+
+    if MASK_K_TAIL and SPLIT_K == 1:
+        if not EVEN_K and SINGLE_K_ITER:
+            if K > 0:
+                mask = offset_k < K
+                tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
+                if USE_GDC:
+                    tl.extra.cuda.gdc_wait()
+                tiled_a = tl.load(a_ptr, mask=mask[None, :], other=0.0)
+                if CAST_TYPE:
+                    tiled_a = tiled_a.to(b_dtype)
+                accumulator += tl.dot(tiled_a, tiled_b)
+            return accumulator
+
+        full_iters = K // BLOCK_K
+        for _ in range(full_iters):
+            # pre-fetch lora weight
+            tiled_b = tl.load(b_ptr)
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
+            tiled_a = tl.load(a_ptr)
+            if CAST_TYPE:
+                tiled_a = tiled_a.to(b_dtype)
+            accumulator += tl.dot(tiled_a, tiled_b)
+            a_ptr += STEP_K * ak_stride
+            b_ptr += STEP_K * bk_stride
+
+        rem_k = K - full_iters * BLOCK_K
+        if rem_k > 0:
+            mask = offset_k < rem_k
+            if EVEN_K:
+                # Physical K is tile-aligned, so the tail loads stay in bounds.
+                tiled_b = tl.load(b_ptr)
+                if USE_GDC:
+                    tl.extra.cuda.gdc_wait()
+                tiled_a = tl.load(a_ptr)
+                tiled_b = tl.where(mask[:, None], tiled_b, 0.0)
+                tiled_a = tl.where(mask[None, :], tiled_a, 0.0)
+            else:
+                tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
+                if USE_GDC:
+                    tl.extra.cuda.gdc_wait()
+                tiled_a = tl.load(a_ptr, mask=mask[None, :], other=0.0)
+            if CAST_TYPE:
+                tiled_a = tiled_a.to(b_dtype)
+            accumulator += tl.dot(tiled_a, tiled_b)
+        return accumulator
 
     # Total number of iterations (compile-time constant)
     num_iters = tl.cdiv(K, STEP_K)
@@ -141,6 +195,8 @@ def do_expand_kernel(
     CAST_TYPE: tl.constexpr,
     ADD_INPUTS: tl.constexpr,
     USE_GDC: tl.constexpr,
+    MASK_K_TAIL: tl.constexpr = False,
+    SINGLE_K_ITER: tl.constexpr = False,
 ):
     """Given an array of integers that identifies the rows of A, ram,
     a lora index that identifies which LoRA to use from lora_ptr, lora_index,
@@ -208,6 +264,8 @@ def do_expand_kernel(
         cur_lora_ptr.dtype.element_ty,
         USE_GDC,
         base_k=0,
+        MASK_K_TAIL=MASK_K_TAIL,
+        SINGLE_K_ITER=SINGLE_K_ITER,
     )
 
     tiled_c = accumulator.to(cur_lora_ptr.dtype.element_ty)
@@ -243,6 +301,7 @@ def do_shrink_kernel(
     lora_ptr,
     out_ptr,
     N,
+    cur_N,
     K,
     M_LEN,
     ram,
@@ -341,7 +400,7 @@ def do_shrink_kernel(
         + ram[:, None] * output_d1_stride
         + offset_cn[None, :] * output_d2_stride
     )
-    c_mask = (offset_cm[:, None] < M_LEN) & (offset_cn[None, :] < N)
+    c_mask = (offset_cm[:, None] < M_LEN) & (offset_cn[None, :] < cur_N)
 
     if STORE_PARTIALS:
         # Unscaled FP32 partial per K split; the reducer adds the splits in a

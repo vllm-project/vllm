@@ -32,6 +32,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
 )
+from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.lora_weights import LoRALayerWeights, PackedLoRALayerWeights
 from vllm.lora.punica_wrapper import get_punica_wrapper
@@ -1150,6 +1151,37 @@ def test_column_parallel_packed(
 
         rtol, atol = TOLERANCES[lora_result.dtype]
         torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("layer_cls", "n_slices"),
+    [(BaseLinearLayerWithLoRA, 1), (MergedColumnParallelLinearWithLoRA, 2)],
+)
+def test_lora_weights_without_rank_buffers(layer_cls, n_slices) -> None:
+    layer = layer_cls.__new__(layer_cls)
+    layer.n_slices = n_slices
+    layer.tp_size = 1
+    with torch.device("cpu"):
+        layer.lora_a_stacked = tuple(torch.zeros(1, 1, 2, 3) for _ in range(n_slices))
+        layer.lora_b_stacked = tuple(torch.zeros(1, 1, 4, 2) for _ in range(n_slices))
+        lora_a = [torch.full((1, 3), float(i + 1)) for i in range(n_slices)]
+        lora_b = [torch.full((4, 1), float(i + 2)) for i in range(n_slices)]
+
+    if n_slices == 1:
+        layer.set_lora(0, lora_a[0], lora_b[0])
+    else:
+        layer.set_lora(0, lora_a, lora_b)
+    layer.clear_lora_ranks(0)
+
+    for i in range(n_slices):
+        assert torch.equal(
+            layer.lora_a_stacked[i][0, 0], F.pad(lora_a[i], (0, 0, 0, 1))
+        )
+        assert torch.equal(layer.lora_b_stacked[i][0, 0], F.pad(lora_b[i], (0, 1)))
+
+    layer.reset_lora(0)
+    for weights in (*layer.lora_a_stacked, *layer.lora_b_stacked):
+        assert torch.count_nonzero(weights) == 0
 
 
 @pytest.mark.parametrize(
@@ -2524,3 +2556,140 @@ def test_dsv4_rope_quant_is_off_with_lora():
     vllm_config.lora_config = LoRAConfig(max_lora_rank=8)
     reason = rope_quant_unsupported_reason(torch.nn.Module(), vllm_config)
     assert reason is not None and "LoRA" in reason
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA LoRA projection")
+def test_layer_submax_rank_tracking_and_torch_compile(default_vllm_config, dist_init):
+    """Per-layer sub-max tracking keeps uniform full-rank unmasked (even with
+    unused slots) and switches dynamically with torch.compile without retrace."""
+    torch.manual_seed(0)
+    max_loras, max_rank, hidden_size, out_size, num_tokens = 4, 64, 128, 128, 16
+    config = LoRAConfig(
+        max_loras=max_loras, max_lora_rank=max_rank, lora_dtype=torch.bfloat16
+    )
+
+    with torch.device("cuda"), torch.inference_mode():
+        base_merged = MergedColumnParallelLinear(
+            hidden_size,
+            [out_size, out_size],
+            bias=False,
+            disable_tp=True,
+            params_dtype=torch.bfloat16,
+        )
+        base_merged.weight.normal_(0, 0.02)
+        layer = from_layer(base_merged, max_loras, config, ["gate_proj", "up_proj"])
+        assert isinstance(layer, MergedColumnParallelLinearWithLoRA)
+        punica = get_punica_wrapper(
+            num_tokens, num_tokens, base_merged.weight.device, lora_config=config
+        )
+        layer.set_mapping(punica)
+
+        assert layer._has_submax_a_ranks_cpu is not None
+        assert layer._has_submax_b_ranks_cpu is not None
+        assert not layer._has_submax_a_ranks_cpu.item()
+        assert not layer._has_submax_b_ranks_cpu.item()
+
+        # 1) Single full-rank adapter (3 unused slots) -> stays False.
+        a_full = [
+            torch.randn(max_rank, hidden_size, dtype=torch.bfloat16) * 0.05
+            for _ in range(2)
+        ]
+        b_full = [
+            torch.randn(out_size, max_rank, dtype=torch.bfloat16) * 0.05
+            for _ in range(2)
+        ]
+        layer.set_lora(0, a_full, b_full)
+        assert not layer._has_submax_a_ranks_cpu.item()
+        assert not layer._has_submax_b_ranks_cpu.item()
+
+        # 2) Compile once while uniform full-rank, then verify dynamic sub-max
+        #    transitions skip NaN-poisoned tails without recompiling.
+        compiled_apply = torch.compile(layer.apply, fullgraph=True)
+        punica.update_metadata(
+            LoRAMapping((1,) * num_tokens, (1,)),
+            [1, None, None, None],
+            max_loras + 1,
+            128,
+        )
+        x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16)
+        base_out = layer.base_layer.quant_method.apply(layer.base_layer, x, None)
+        ref_full = base_out + torch.cat(
+            [
+                (x @ a_full[0].T) @ b_full[0].T,
+                (x @ a_full[1].T) @ b_full[1].T,
+            ],
+            dim=-1,
+        )
+        out_full = compiled_apply(x)
+        torch.testing.assert_close(out_full, ref_full, rtol=3e-2, atol=2e-2)
+
+        # Load sub-max + None-slice adapter into slot 1 -> flips to True.
+        a_sub = torch.randn(8, hidden_size, dtype=torch.bfloat16) * 0.05
+        b_sub = torch.randn(out_size, 8, dtype=torch.bfloat16) * 0.05
+        layer.set_lora(1, [a_sub, None], [b_sub, None])
+        assert layer._has_submax_a_ranks_cpu.item()
+        assert layer._has_submax_b_ranks_cpu.item()
+        # Poison padded rank tail of slot 1 directly in GPU buffer.
+        layer.lora_a_stacked[0][1, 0, 8:, :].fill_(float("nan"))
+        layer.lora_b_stacked[0][1, 0, :, 8:].fill_(float("nan"))
+        layer.lora_a_stacked[1][1].fill_(float("nan"))
+        layer.lora_b_stacked[1][1].fill_(float("nan"))
+
+        punica.update_metadata(
+            LoRAMapping((1,) * (num_tokens // 2) + (2,) * (num_tokens // 2), (1, 2)),
+            [1, 2, None, None],
+            max_loras + 1,
+            128,
+        )
+        out_mixed = compiled_apply(x)
+        assert not torch.isnan(out_mixed).any()
+        half = num_tokens // 2
+        ref_mixed_tail = base_out[half:] + torch.cat(
+            [
+                (x[half:] @ a_sub.T) @ b_sub.T,
+                torch.zeros((half, out_size), dtype=torch.bfloat16),
+            ],
+            dim=-1,
+        )
+        torch.testing.assert_close(
+            out_mixed[:half], ref_full[:half], rtol=3e-2, atol=2e-2
+        )
+        torch.testing.assert_close(
+            out_mixed[half:], ref_mixed_tail, rtol=3e-2, atol=2e-2
+        )
+
+        # Overwrite slot 1 back to full rank -> flips cleanly back to False.
+        layer.set_lora(1, a_full, b_full)
+        assert not layer._has_submax_a_ranks_cpu.item()
+        assert not layer._has_submax_b_ranks_cpu.item()
+        out_restored = compiled_apply(x)
+        torch.testing.assert_close(out_restored, ref_full, rtol=3e-2, atol=2e-2)
+
+        # Deactivating a sub-max slot via clear_lora_ranks also clears tracking.
+        layer.set_lora(1, [a_sub, a_sub], [b_sub, b_sub])
+        assert layer._has_submax_a_ranks_cpu.item()
+        assert layer._has_submax_b_ranks_cpu.item()
+        layer.clear_lora_ranks(1)
+        assert not layer._has_submax_a_ranks_cpu.item()
+        assert not layer._has_submax_b_ranks_cpu.item()
+
+        # Also check VocabParallelEmbeddingWithLoRA tracks B rank cleanly.
+        emb_base = VocabParallelEmbedding(64, hidden_size, params_dtype=torch.bfloat16)
+        emb_base.weight.normal_(0, 0.02)
+        emb_lora = from_layer(emb_base, max_loras, config, [])
+        assert isinstance(emb_lora, VocabParallelEmbeddingWithLoRA)
+        emb_lora.set_lora(
+            0,
+            torch.randn(max_rank, 64, dtype=torch.bfloat16),
+            torch.randn(hidden_size, max_rank, dtype=torch.bfloat16),
+        )
+        assert emb_lora._has_submax_b_ranks_cpu is not None
+        assert not emb_lora._has_submax_b_ranks_cpu.item()
+        emb_lora.set_lora(
+            1,
+            torch.randn(8, 64, dtype=torch.bfloat16),
+            torch.randn(hidden_size, 8, dtype=torch.bfloat16),
+        )
+        assert emb_lora._has_submax_b_ranks_cpu.item()
+        emb_lora.reset_lora(1)
+        assert not emb_lora._has_submax_b_ranks_cpu.item()
