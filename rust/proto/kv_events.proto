@@ -38,9 +38,12 @@ service KvEvents {
   // stream that ends without it is not a snapshot.
   //
   // To follow the cache from a snapshot: subscribe, wait for the response
-  // headers, take the snapshot, then apply the batches numbered
-  // `end.next_sequence_number` and above. The snapshot holds every batch
-  // forwarded to a subscriber before the call arrived.
+  // headers, take the snapshot, discard batches numbered below
+  // `end.next_sequence_number`, then apply batches in order starting at
+  // `end.next_sequence_number`. The snapshot holds every batch the server
+  // observed and forwarded to a subscriber before the call arrived; if the
+  // first batch at or above `end.next_sequence_number` jumps ahead of it,
+  // treat that jump as a sequence gap.
   //
   // INVALID_ARGUMENT: the rank is not connected to this server.
   // FAILED_PRECONDITION: the engine does not publish KV cache events, or

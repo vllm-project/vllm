@@ -9,16 +9,17 @@ use std::sync::Arc;
 
 use prost::Message as _;
 use prost::encoding::{decode_varint, encode_varint};
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
+use vllm_engine_core_client::kv_events::SequencedKvEventBatch;
+use vllm_engine_core_client::protocol::kv_events::{
+    BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent,
+};
 
 use super::ledger::Ledger;
-use super::pb;
+use super::{extra_key_to_proto, hash_to_proto, pb};
 
 /// The medium of the device cache, the only tier tracked.
 const DEVICE_MEDIUM: &str = "GPU";
-/// Whether a second store of a held block adds a copy with a remove of its own: the engine's
-/// block pool caches duplicate blocks under one hash and publishes one remove per copy.
-const COUNTS_COPIES: bool = true;
 /// Encoded size at which a snapshot response is sent. Arbitrary; gRPC's default limit is 4 MiB.
 const RESPONSE_BYTES: usize = 1 << 20;
 /// The most blocks and token ids in one store of a snapshot, which keep a store well under
@@ -34,14 +35,72 @@ fn place(group_idx: Option<u32>, locality: &Option<String>, ownership: &Option<S
     (group_idx, locality.clone(), ownership.clone())
 }
 
+/// Attributes shared by most blocks of a cache, without `session_id` (which describes an event).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BlockMeta {
+    block_size: u32,
+    lora_id: Option<i64>,
+    medium: Option<String>,
+    lora_name: Option<String>,
+    /// `None` when the store omitted `extra_keys`, `Some(keys)` when it carried an entry.
+    extra_keys: Option<Vec<ExtraKeyValue>>,
+    group_idx: Option<u32>,
+    kv_cache_spec_kind: Option<String>,
+    kv_cache_spec_sliding_window: Option<u32>,
+    locality: Option<String>,
+    ownership: Option<String>,
+}
+
+impl BlockMeta {
+    fn from_store(stored: &BlockStored, at: usize) -> Self {
+        let extra_keys = stored
+            .extra_keys
+            .as_deref()
+            .and_then(|entries| entries.get(at))
+            .map(|entry| entry.clone().unwrap_or_default());
+        Self {
+            block_size: stored.block_size,
+            lora_id: stored.lora_id,
+            medium: stored.medium.clone(),
+            lora_name: stored.lora_name.clone(),
+            extra_keys,
+            group_idx: stored.group_idx,
+            kv_cache_spec_kind: stored.kv_cache_spec_kind.clone(),
+            kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
+            locality: stored.locality.clone(),
+            ownership: stored.ownership.clone(),
+        }
+    }
+
+    fn to_empty_proto(&self, parent: Option<pb::BlockHash>) -> pb::BlockStored {
+        pb::BlockStored {
+            block_hashes: Vec::new(),
+            parent_block_hash: parent,
+            token_ids: Vec::new(),
+            block_size: self.block_size,
+            lora_id: self.lora_id,
+            medium: self.medium.clone(),
+            lora_name: self.lora_name.clone(),
+            extra_keys: Vec::new(),
+            group_idx: self.group_idx,
+            kv_cache_spec_kind: self.kv_cache_spec_kind.clone(),
+            kv_cache_spec_sliding_window: self.kv_cache_spec_sliding_window,
+            locality: self.locality.clone(),
+            ownership: self.ownership.clone(),
+            session_id: None,
+            lookahead_token_ids: Vec::new(),
+            reuse_report: false,
+        }
+    }
+}
+
 /// What a store said about one of its blocks.
 struct StoredBlock {
-    hash: pb::BlockHash,
+    hash: ExternalBlockHash,
     token_ids: TokenIds,
     /// `None` when the store has no lookahead tokens.
     lookahead_token_ids: Option<TokenIds>,
-    /// Everything else; see [`rest_of`].
-    rest: Arc<pb::BlockStored>,
+    meta: Arc<BlockMeta>,
 }
 
 /// Token ids as varints: most take two or three bytes.
@@ -73,7 +132,7 @@ struct Held {
 #[derive(Default)]
 pub(super) struct Blocks {
     places: BTreeMap<Place, Ledger<Held>>,
-    rests: Rests,
+    metas: Metas,
     next: u64,
     /// Batches were lost or a digest key collided since the cache was last cleared: the
     /// ledger may lack blocks that the cache holds.
@@ -83,28 +142,26 @@ pub(super) struct Blocks {
 impl Blocks {
     /// Applies the next batch of the stream. One not numbered `next` follows lost batches;
     /// the first follows any the engine published before the server connected.
-    pub fn apply(&mut self, batch: &pb::KvEventBatch) {
-        use pb::kv_cache_event::Event;
-
-        if batch.sequence_number != self.next {
+    pub fn apply(&mut self, sequenced: &SequencedKvEventBatch) {
+        if sequenced.sequence_number != self.next {
             self.places.clear();
             self.incomplete = true;
         }
-        for event in &batch.events {
-            match &event.event {
-                Some(Event::BlockStored(stored)) => self.store(stored),
-                Some(Event::BlockRemoved(removed)) => self.remove(removed),
-                Some(Event::AllBlocksCleared(cleared))
+        for event in &sequenced.batch.events {
+            match event {
+                KvCacheEvent::BlockStored(stored) => self.store(stored),
+                KvCacheEvent::BlockRemoved(removed) => self.remove(removed),
+                KvCacheEvent::AllBlocksCleared(cleared)
                     if cleared.medium.is_none()
                         || cleared.medium.as_deref() == Some(DEVICE_MEDIUM) =>
                 {
                     self.places.clear();
                     self.incomplete = false;
                 }
-                Some(Event::AllBlocksCleared(_)) | None => {}
+                KvCacheEvent::AllBlocksCleared(_) => {}
             }
         }
-        self.next = batch.sequence_number + 1;
+        self.next = sequenced.sequence_number + 1;
     }
 
     /// The responses of a snapshot of the blocks held now, `end` last. Taking it copies the
@@ -137,7 +194,7 @@ impl Blocks {
         })
     }
 
-    fn store(&mut self, stored: &pb::BlockStored) {
+    fn store(&mut self, stored: &BlockStored) {
         if stored.reuse_report
             || stored.medium.as_deref() != Some(DEVICE_MEDIUM)
             || !is_tracked_kind(stored.kv_cache_spec_kind.as_deref())
@@ -154,30 +211,34 @@ impl Blocks {
         let place = place(stored.group_idx, &stored.locality, &stored.ownership);
         let ledger = self.places.entry(place).or_default();
         // The same for every block of the store, unless any block has keys of its own.
-        let per_block = stored.extra_keys.iter().any(|entry| !entry.keys.is_empty());
-        let mut of_store: Option<Arc<pb::BlockStored>> = None;
+        let per_block = stored.extra_keys.as_deref().is_some_and(|entries| {
+            entries.len() != stored.block_hashes.len()
+                || entries.iter().any(|entry| entry.as_ref().is_some_and(|keys| !keys.is_empty()))
+        });
+        let mut of_store: Option<Arc<BlockMeta>> = None;
         let mut parent = stored.parent_block_hash.as_ref().map(hash_key);
         let mut collision = false;
         for (at, hash) in stored.block_hashes.iter().enumerate() {
             let key = hash_key(hash);
             match ledger.get_mut(key) {
-                Some(held) if held.block.hash == *hash => held.copies += u32::from(COUNTS_COPIES),
+                Some(held) if held.block.hash == *hash => held.copies += 1,
                 Some(_) => {
                     collision = true;
                     break;
                 }
                 None => {
-                    let rest = match &of_store {
-                        Some(rest) if !per_block => rest.clone(),
-                        _ => self.rests.shared(rest_of(stored, at)),
+                    let meta = match &of_store {
+                        Some(meta) if !per_block => meta.clone(),
+                        _ => self.metas.shared(BlockMeta::from_store(stored, at)),
                     };
-                    of_store = Some(rest.clone());
-                    let lookahead = stored.lookahead_token_ids.get(at);
+                    of_store = Some(meta.clone());
+                    let lookahead =
+                        stored.lookahead_token_ids.as_deref().and_then(|ids| ids.get(at));
                     let block = StoredBlock {
                         hash: hash.clone(),
                         token_ids: TokenIds::new(&stored.token_ids[at * size..][..size]),
-                        lookahead_token_ids: lookahead.map(|ids| TokenIds::new(&ids.ids)),
-                        rest,
+                        lookahead_token_ids: lookahead.map(|ids| TokenIds::new(ids)),
+                        meta,
                     };
                     let held = Held {
                         block: Arc::new(block),
@@ -191,7 +252,7 @@ impl Blocks {
         self.incomplete |= collision;
     }
 
-    fn remove(&mut self, removed: &pb::BlockRemoved) {
+    fn remove(&mut self, removed: &BlockRemoved) {
         if removed.medium.as_deref() != Some(DEVICE_MEDIUM) {
             return;
         }
@@ -226,62 +287,39 @@ fn is_tracked_kind(kind: Option<&str>) -> bool {
 
 /// A hash as a ledger key. A digest is keyed by its low 64 bits, the integer the engine
 /// publishes for it by default.
-fn hash_key(hash: &pb::BlockHash) -> u64 {
-    use pb::block_hash::Value;
-
-    match &hash.value {
-        Some(Value::UnsignedValue(value)) => *value,
-        Some(Value::SignedValue(value)) => value.cast_unsigned(),
-        Some(Value::Digest(digest)) => {
+fn hash_key(hash: &ExternalBlockHash) -> u64 {
+    match hash {
+        ExternalBlockHash::Unsigned(value) => *value,
+        ExternalBlockHash::Signed(value) => value.cast_unsigned(),
+        ExternalBlockHash::Digest(digest) => {
             let low = &digest[digest.len().saturating_sub(8)..];
             low.iter().fold(0, |key, &byte| key << 8 | u64::from(byte))
         }
-        None => 0,
     }
 }
 
-/// What `stored` says about its block `at` besides its hash, parent and tokens: the fields
-/// of the whole store and the block's entry of `extra_keys`, without the `session_id`,
-/// which describes the event.
-fn rest_of(stored: &pb::BlockStored, at: usize) -> pb::BlockStored {
-    pb::BlockStored {
-        block_hashes: Vec::new(),
-        parent_block_hash: None,
-        token_ids: Vec::new(),
-        block_size: stored.block_size,
-        lora_id: stored.lora_id,
-        medium: stored.medium.clone(),
-        lora_name: stored.lora_name.clone(),
-        extra_keys: stored.extra_keys.get(at).cloned().into_iter().collect(),
-        group_idx: stored.group_idx,
-        kv_cache_spec_kind: stored.kv_cache_spec_kind.clone(),
-        kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
-        locality: stored.locality.clone(),
-        ownership: stored.ownership.clone(),
-        session_id: None,
-        lookahead_token_ids: Vec::new(),
-        reuse_report: false,
-    }
-}
-
-/// Each [`rest_of`] a held block has, kept once however many blocks have the same: most
-/// blocks of a cache do, unless their `extra_keys` differ, as those of multimodal blocks do.
+/// Deduplicates [`BlockMeta`] across held blocks: most blocks share identical metadata
+/// unless their `extra_keys` differ (such as multimodal blocks).
 #[derive(Default)]
-struct Rests {
-    by_encoding: FxHashMap<Vec<u8>, Arc<pb::BlockStored>>,
-    /// The size at which the entries no block uses are next dropped.
+struct Metas {
+    by_meta: FxHashSet<Arc<BlockMeta>>,
+    /// The size at which entries no block uses are next dropped.
     sweep_at: usize,
 }
 
-impl Rests {
-    fn shared(&mut self, rest: pb::BlockStored) -> Arc<pb::BlockStored> {
-        if self.by_encoding.len() >= self.sweep_at {
-            self.by_encoding.retain(|_, rest| Arc::strong_count(rest) > 1);
-            // Arbitrary floor; doubling keeps the sweeps amortized.
-            self.sweep_at = (2 * self.by_encoding.len()).max(64);
+impl Metas {
+    fn shared(&mut self, meta: BlockMeta) -> Arc<BlockMeta> {
+        if let Some(existing) = self.by_meta.get(&meta) {
+            return existing.clone();
         }
-        let rest = self.by_encoding.entry(rest.encode_to_vec()).or_insert_with(|| Arc::new(rest));
-        rest.clone()
+        if self.by_meta.len() >= self.sweep_at {
+            self.by_meta.retain(|meta| Arc::strong_count(meta) > 1);
+            // Arbitrary floor; doubling keeps the sweeps amortized.
+            self.sweep_at = (2 * self.by_meta.len()).max(64);
+        }
+        let meta = Arc::new(meta);
+        self.by_meta.insert(meta.clone());
+        meta
     }
 }
 
@@ -289,11 +327,14 @@ impl Rests {
 fn stores(ledger: Ledger<Held>) -> impl Iterator<Item = pb::BlockStored> + Send {
     ledger.chains().into_iter().flat_map(move |chain| {
         let parent = chain.parent.and_then(|parent| ledger.get(parent));
-        chain_stores(parent.map(|held| held.block.hash.clone()), &chain.blocks)
+        chain_stores(
+            parent.map(|held| hash_to_proto(held.block.hash.clone())),
+            &chain.blocks,
+        )
     })
 }
 
-/// One chain as stores: consecutive blocks with the same [`rest_of`] share a store, and each
+/// One chain as stores: consecutive blocks with the same [`BlockMeta`] share a store, and each
 /// further copy of a block is a store of its own, after the chain's.
 fn chain_stores(mut parent: Option<pb::BlockHash>, blocks: &[(u64, Held)]) -> Vec<pb::BlockStored> {
     let mut stores: Vec<pb::BlockStored> = Vec::new();
@@ -303,7 +344,7 @@ fn chain_stores(mut parent: Option<pb::BlockHash>, blocks: &[(u64, Held)]) -> Ve
         let block = &*held.block;
         // A store has lookahead tokens for all of its blocks or for none.
         let joins = last.is_some_and(|last| {
-            Arc::ptr_eq(&last.rest, &block.rest)
+            Arc::ptr_eq(&last.meta, &block.meta)
                 && last.lookahead_token_ids.is_some() == block.lookahead_token_ids.is_some()
         });
         let fits = |store: &pb::BlockStored| {
@@ -315,41 +356,41 @@ fn chain_stores(mut parent: Option<pb::BlockHash>, blocks: &[(u64, Held)]) -> Ve
             _ => stores.push(store_of(parent.clone(), block)),
         }
         copies.extend((1..held.copies).map(|_| store_of(parent.clone(), block)));
-        parent = Some(block.hash.clone());
+        parent = Some(hash_to_proto(block.hash.clone()));
         last = Some(block);
     }
     stores.extend(copies);
     stores
 }
 
-/// A store of `block` alone. Its `rest` holds the block's own entry of `extra_keys`, which
-/// `append` puts back.
+/// A store of `block` alone.
 fn store_of(parent: Option<pb::BlockHash>, block: &StoredBlock) -> pb::BlockStored {
-    let mut store = pb::BlockStored {
-        parent_block_hash: parent,
-        extra_keys: Vec::new(),
-        ..(*block.rest).clone()
-    };
+    let mut store = block.meta.to_empty_proto(parent);
     append(&mut store, block);
     store
 }
 
-/// Adds `block` to the end of a store whose blocks have its `rest`.
+/// Adds `block` to the end of a store whose blocks have its `meta`.
 fn append(store: &mut pb::BlockStored, block: &StoredBlock) {
-    store.block_hashes.push(block.hash.clone());
+    store.block_hashes.push(hash_to_proto(block.hash.clone()));
     store.token_ids.extend(block.token_ids.to_vec());
-    store.extra_keys.extend(block.rest.extra_keys.iter().cloned());
-    let lookahead = block.lookahead_token_ids.as_ref();
-    store
-        .lookahead_token_ids
-        .extend(lookahead.map(|ids| pb::TokenIds { ids: ids.to_vec() }));
+    if let Some(keys) = &block.meta.extra_keys {
+        store.extra_keys.push(pb::BlockExtraKeys {
+            keys: keys.iter().cloned().map(extra_key_to_proto).collect(),
+        });
+    }
+    if let Some(ids) = &block.lookahead_token_ids {
+        store.lookahead_token_ids.push(pb::TokenIds { ids: ids.to_vec() });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::pb::kv_cache_event::Event;
+    use vllm_engine_core_client::protocol::kv_events::{AllBlocksCleared, KvEventBatch};
+
+    use super::super::stored_to_proto;
     use super::*;
 
     struct Seeded(u64);
@@ -367,9 +408,68 @@ mod tests {
         }
     }
 
-    fn hash(value: u64) -> pb::BlockHash {
-        pb::BlockHash {
-            value: Some(pb::block_hash::Value::UnsignedValue(value)),
+    fn hash(value: u64) -> ExternalBlockHash {
+        ExternalBlockHash::Unsigned(value)
+    }
+
+    fn proto_hash_key(hash: &pb::BlockHash) -> u64 {
+        match &hash.value {
+            Some(pb::block_hash::Value::UnsignedValue(value)) => *value,
+            Some(pb::block_hash::Value::SignedValue(value)) => value.cast_unsigned(),
+            Some(pb::block_hash::Value::Digest(digest)) => {
+                let low = &digest[digest.len().saturating_sub(8)..];
+                low.iter().fold(0, |key, &byte| key << 8 | u64::from(byte))
+            }
+            None => 0,
+        }
+    }
+
+    fn proto_to_native_hash(hash: pb::BlockHash) -> ExternalBlockHash {
+        match hash.value.expect("block hash value") {
+            pb::block_hash::Value::UnsignedValue(v) => ExternalBlockHash::Unsigned(v),
+            pb::block_hash::Value::SignedValue(v) => ExternalBlockHash::Signed(v),
+            pb::block_hash::Value::Digest(v) => ExternalBlockHash::Digest(v),
+        }
+    }
+
+    fn proto_to_native_extra_key(key: pb::ExtraKeyValue) -> ExtraKeyValue {
+        match key.value.expect("extra key value") {
+            pb::extra_key_value::Value::Text(v) => ExtraKeyValue::Text(v),
+            pb::extra_key_value::Value::Data(v) => ExtraKeyValue::Data(v),
+            pb::extra_key_value::Value::Integer(v) => ExtraKeyValue::Integer(v),
+            pb::extra_key_value::Value::Tuple(v) => {
+                ExtraKeyValue::Tuple(v.items.into_iter().map(proto_to_native_extra_key).collect())
+            }
+        }
+    }
+
+    fn proto_to_native_store(stored: pb::BlockStored) -> BlockStored {
+        let extra_keys = (!stored.extra_keys.is_empty()).then(|| {
+            stored
+                .extra_keys
+                .into_iter()
+                .map(|entry| Some(entry.keys.into_iter().map(proto_to_native_extra_key).collect()))
+                .collect()
+        });
+        let lookahead_token_ids = (!stored.lookahead_token_ids.is_empty())
+            .then(|| stored.lookahead_token_ids.into_iter().map(|t| t.ids).collect());
+        BlockStored {
+            block_hashes: stored.block_hashes.into_iter().map(proto_to_native_hash).collect(),
+            parent_block_hash: stored.parent_block_hash.map(proto_to_native_hash),
+            token_ids: stored.token_ids,
+            block_size: stored.block_size,
+            lora_id: stored.lora_id,
+            medium: stored.medium,
+            lora_name: stored.lora_name,
+            extra_keys,
+            group_idx: stored.group_idx,
+            kv_cache_spec_kind: stored.kv_cache_spec_kind,
+            kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
+            locality: stored.locality,
+            ownership: stored.ownership,
+            session_id: stored.session_id,
+            lookahead_token_ids,
+            reuse_report: stored.reuse_report,
         }
     }
 
@@ -379,7 +479,7 @@ mod tests {
         last_hash: &mut u64,
         group_idx: Option<u32>,
         parent: Option<u64>,
-    ) -> pb::BlockStored {
+    ) -> BlockStored {
         let blocks = 1 + rng.below(3) as usize;
         let size = 1 + rng.below(2) as usize;
         // Some take one byte as a varint, some five.
@@ -391,11 +491,15 @@ mod tests {
         });
         // Match the engine's shape: one empty entry per block when there are no extra keys.
         let extra_keys = if keys {
-            (0..blocks).map(|_| extra_key(rng.below(2))).collect()
+            Some(
+                (0..blocks)
+                    .map(|_| Some(vec![ExtraKeyValue::Integer(rng.below(2) as i64)]))
+                    .collect(),
+            )
         } else {
-            vec![pb::BlockExtraKeys::default(); blocks]
+            Some(vec![None; blocks])
         };
-        pb::BlockStored {
+        BlockStored {
             block_hashes: block_hashes.collect(),
             parent_block_hash: parent.map(hash),
             token_ids: (0..blocks * size).map(|_| id(rng)).collect(),
@@ -405,25 +509,13 @@ mod tests {
             extra_keys,
             group_idx,
             kv_cache_spec_kind: (rng.below(2) == 0).then(|| "full_attention".to_string()),
-            lookahead_token_ids: (0..blocks)
-                .filter(|_| lookahead)
-                .map(|_| pb::TokenIds {
-                    ids: vec![rng.below(9) as u32],
-                })
-                .collect(),
+            lookahead_token_ids: lookahead
+                .then(|| (0..blocks).map(|_| vec![rng.below(9) as u32]).collect()),
             ..Default::default()
         }
     }
 
-    fn extra_key(value: u64) -> pb::BlockExtraKeys {
-        pb::BlockExtraKeys {
-            keys: vec![pb::ExtraKeyValue {
-                value: Some(pb::extra_key_value::Value::Integer(value as i64)),
-            }],
-        }
-    }
-
-    /// One store per block of `store`, saying of that block what `store` says, without the
+    /// One proto store per block of `store`, saying of that block what `store` says, without the
     /// session.
     fn per_block(store: &pb::BlockStored) -> Vec<pb::BlockStored> {
         let size = store.block_size as usize;
@@ -477,16 +569,21 @@ mod tests {
                     .any(|b| b.group_idx == block.group_idx && &b.block_hashes[0] == parent)
             }));
         }
-        said.sort_by_key(|block| (block.group_idx, hash_key(&block.block_hashes[0])));
+        said.sort_by_key(|block| (block.group_idx, proto_hash_key(&block.block_hashes[0])));
         said
     }
 
-    fn batch(sequence_number: u64, events: impl IntoIterator<Item = Event>) -> pb::KvEventBatch {
-        pb::KvEventBatch {
+    fn batch(
+        sequence_number: u64,
+        events: impl IntoIterator<Item = KvCacheEvent>,
+    ) -> SequencedKvEventBatch {
+        SequencedKvEventBatch {
             sequence_number,
-            events: (events.into_iter().map(|event| pb::KvCacheEvent { event: Some(event) }))
-                .collect(),
-            ..Default::default()
+            batch: KvEventBatch {
+                ts: 0.0,
+                events: events.into_iter().collect(),
+                data_parallel_rank: None,
+            },
         }
     }
 
@@ -498,7 +595,7 @@ mod tests {
     #[test]
     fn a_snapshot_then_the_later_batches_equals_every_batch() {
         let mut rng = Seeded(0x9E37_79B9_7F4A_7C15);
-        // Each held block as one store, keyed by `(group_idx, hash)`, with its copy count.
+        // Each held block as one proto store, keyed by `(group_idx, hash)`, with its copy count.
         let mut held: BTreeMap<(Option<u32>, u64), (pb::BlockStored, u32)> = BTreeMap::new();
         let mut blocks = Blocks::default();
         let mut from_snapshot: Option<Blocks> = None;
@@ -511,7 +608,7 @@ mod tests {
             let group_parents: BTreeSet<u64> = held
                 .iter()
                 .filter(|&(&(g, _), _)| g == group)
-                .filter_map(|(_, (block, _))| block.parent_block_hash.as_ref().map(hash_key))
+                .filter_map(|(_, (block, _))| block.parent_block_hash.as_ref().map(proto_hash_key))
                 .collect();
             let leaves: Vec<u64> = group_hashes
                 .iter()
@@ -523,11 +620,11 @@ mod tests {
             // Rarely: a clear makes every state equal; a non-GPU clear leaves GPU blocks alone.
             let event = if rng.below(400) == 0 {
                 held.clear();
-                Event::AllBlocksCleared(pb::AllBlocksCleared {
+                KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
                     medium: Some(DEVICE_MEDIUM.to_string()),
                 })
             } else if roll == 13 {
-                Event::AllBlocksCleared(pb::AllBlocksCleared {
+                KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
                     medium: Some("CPU".to_string()),
                 })
             } else if let Some(leaf) = leaf {
@@ -536,7 +633,7 @@ mod tests {
                 if *copies == 0 {
                     held.remove(&(group, leaf));
                 }
-                Event::BlockRemoved(pb::BlockRemoved {
+                KvCacheEvent::BlockRemoved(BlockRemoved {
                     block_hashes: vec![hash(leaf)],
                     medium: Some(DEVICE_MEDIUM.to_string()),
                     group_idx: group,
@@ -546,7 +643,7 @@ mod tests {
                 // A held block again, or new blocks after a held block or none.
                 let again = rng.one_of(&group_hashes).filter(|_| roll == 7);
                 let mut store = match again {
-                    Some(again) => held[&(group, again)].0.clone(),
+                    Some(again) => proto_to_native_store(held[&(group, again)].0.clone()),
                     None => {
                         let parent = rng.one_of(&group_hashes).filter(|_| rng.below(4) != 0);
                         new_store(&mut rng, &mut last_hash, group, parent)
@@ -560,16 +657,19 @@ mod tests {
                     10 => store.block_size += 1,
                     11 => store.kv_cache_spec_kind = Some("mamba".to_string()),
                     12 => store.kv_cache_spec_kind = Some("sliding_window".to_string()),
-                    _ if again.is_none() || COUNTS_COPIES => {
-                        for block in per_block(&store) {
-                            held.entry((block.group_idx, hash_key(&block.block_hashes[0])))
-                                .or_insert((block, 0))
-                                .1 += 1;
+                    _ => {
+                        let proto = stored_to_proto(store.clone());
+                        for block in per_block(&proto) {
+                            held.entry((
+                                block.group_idx,
+                                proto_hash_key(&block.block_hashes[0]),
+                            ))
+                            .or_insert((block, 0))
+                            .1 += 1;
                         }
                     }
-                    _ => {}
                 }
-                Event::BlockStored(store)
+                KvCacheEvent::BlockStored(store)
             };
 
             let batch = batch(sequence_number, [event]);
@@ -585,7 +685,9 @@ mod tests {
                     assert_eq!(snapshot(from_snapshot), snapshot(&blocks));
                 }
 
-                let stores = snapshot_stores(&blocks).into_iter().map(Event::BlockStored);
+                let stores = snapshot_stores(&blocks)
+                    .into_iter()
+                    .map(|s| KvCacheEvent::BlockStored(proto_to_native_store(s)));
                 let loaded = from_snapshot.insert(Blocks::default());
                 loaded.apply(&self::batch(sequence_number, stores));
             }
@@ -598,7 +700,7 @@ mod tests {
     fn a_long_chain_is_cut_into_stores_and_responses() {
         for size in [1, 128] {
             let chain = 4 * STORE_BLOCKS + 1;
-            let store = pb::BlockStored {
+            let store = BlockStored {
                 block_hashes: (1..=chain as u64).map(hash).collect(),
                 // Five bytes each.
                 token_ids: vec![u32::MAX; chain * size],
@@ -607,20 +709,16 @@ mod tests {
                 ..Default::default()
             };
             let mut blocks = Blocks::default();
-            blocks.apply(&batch(0, [Event::BlockStored(store.clone())]));
-            assert_eq!(snapshot(&blocks), per_block(&store));
+            blocks.apply(&batch(0, [KvCacheEvent::BlockStored(store.clone())]));
+            assert_eq!(snapshot(&blocks), per_block(&stored_to_proto(store)));
         }
     }
 
     #[test]
     fn a_digest_suffix_collision_marks_snapshot_incomplete() {
-        let digest = |hi: u8| pb::BlockHash {
-            value: Some(pb::block_hash::Value::Digest(vec![
-                hi, 0, 0, 0, 0, 0, 0, 0, 42,
-            ])),
-        };
+        let digest = |hi: u8| ExternalBlockHash::Digest(vec![hi, 0, 0, 0, 0, 0, 0, 0, 42]);
         let store = |hi: u8, token: u32| {
-            Event::BlockStored(pb::BlockStored {
+            KvCacheEvent::BlockStored(BlockStored {
                 block_hashes: vec![digest(hi)],
                 token_ids: vec![token],
                 block_size: 1,

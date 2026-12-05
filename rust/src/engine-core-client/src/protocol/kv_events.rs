@@ -188,7 +188,7 @@ pub enum ExternalBlockHash {
 // Decoded from the MessagePack value: `untagged` would read a digest that is
 // valid UTF-8 as text.
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged, try_from = "rmpv::Value")]
 pub enum ExtraKeyValue {
     Text(String),

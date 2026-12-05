@@ -15,13 +15,12 @@ use futures::Stream;
 use parking_lot::Mutex;
 use thiserror_ext::AsReport as _;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::mpsc::{self, error::SendTimeoutError};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::{Request, Response, Status};
 use tracing::warn;
 use vllm_engine_core_client::Error as EngineCoreError;
-use vllm_engine_core_client::kv_events::{RETRY_DELAY, SequencedKvEventBatch};
+use vllm_engine_core_client::kv_events::SequencedKvEventBatch;
 use vllm_engine_core_client::protocol::kv_events::{
     AllBlocksCleared, BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent,
     KvEventBatch,
@@ -35,9 +34,10 @@ pub(crate) type KvEventsGrpcService = KvEventsServer<KvEventsServiceImpl>;
 
 /// Snapshot responses built ahead of the client reading them. Arbitrary.
 const SNAPSHOT_RESPONSES_AHEAD: usize = 2;
-/// How long a client may take to read a snapshot response before the snapshot
-/// is dropped. Arbitrary.
-const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time a client has to finish reading a snapshot before it is aborted.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a caller waits for an in-flight snapshot of the same rank.
+const SNAPSHOT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Snapshot state kept for one data-parallel rank when `grpc_snapshot` is on.
 struct RankSnapshot {
@@ -53,14 +53,12 @@ pub struct KvEventsServiceImpl {
     snapshots: BTreeMap<u32, RankSnapshot>,
     /// Ends the streams, which would otherwise hold up a graceful shutdown.
     shutdown: CancellationToken,
-    _relay_starts: Vec<AbortOnDropHandle<()>>,
 }
 
 impl KvEventsServiceImpl {
     pub fn new(state: Arc<AppState>, shutdown: CancellationToken) -> Self {
         let client = state.engine_core_client();
         let mut snapshots = BTreeMap::new();
-        let mut relay_starts = Vec::new();
         for ready in client.ready_responses() {
             let Some(config) = ready.kv_events_config.as_ref() else {
                 continue;
@@ -74,12 +72,10 @@ impl KvEventsServiceImpl {
             let blocks: Arc<Mutex<Blocks>> = Arc::default();
             let blocks_for_observer = blocks.clone();
             if client
-                .observe_kv_events(
+                .start_kv_events_observer(
                     rank,
                     Arc::new(move |sequenced| {
-                        let proto =
-                            batch_to_proto(sequenced.sequence_number, sequenced.batch.clone());
-                        blocks_for_observer.lock().apply(&proto);
+                        blocks_for_observer.lock().apply(sequenced);
                     }),
                 )
                 .is_ok()
@@ -91,27 +87,13 @@ impl KvEventsServiceImpl {
                         one_snapshot: Arc::default(),
                     },
                 );
-                relay_starts.push(AbortOnDropHandle::new(tokio::spawn(start_relay(
-                    state.clone(),
-                    rank,
-                ))));
             }
         }
         Self {
             state,
             snapshots,
             shutdown,
-            _relay_starts: relay_starts,
         }
-    }
-}
-
-/// Connects the relay of a rank whose blocks are kept, however long the
-/// publisher takes to answer.
-async fn start_relay(state: Arc<AppState>, rank: u32) {
-    while let Err(error) = state.engine_core_client().connect_kv_events(rank).await {
-        warn!(rank, error = %error.as_report(), "failed to connect to the KV event publisher");
-        tokio::time::sleep(RETRY_DELAY).await;
     }
 }
 
@@ -158,28 +140,51 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
             )));
         }
 
-        let one_snapshot = snapshot.one_snapshot.clone().lock_owned().await;
+        let one_snapshot = tokio::select! {
+            _ = self.shutdown.cancelled() => {
+                return Err(Status::unavailable("the server is shutting down"));
+            }
+            acquired = tokio::time::timeout(
+                SNAPSHOT_WAIT_TIMEOUT,
+                snapshot.one_snapshot.clone().lock_owned(),
+            ) => acquired.map_err(|_| {
+                Status::unavailable(format!(
+                    "timed out waiting for another KV snapshot of rank {rank} to finish"
+                ))
+            })?,
+        };
         let blocks = snapshot.blocks.clone();
         let (responses, received) = mpsc::channel(SNAPSHOT_RESPONSES_AHEAD);
         let timed_out = Arc::new(AtomicBool::new(false));
         let producer_timed_out = timed_out.clone();
         let runtime = tokio::runtime::Handle::current();
+        let shutdown = self.shutdown.clone();
+        let deadline = tokio::time::Instant::now() + SNAPSHOT_TIMEOUT;
         // The snapshot copies the rank's ledgers and walks every block.
         tokio::task::spawn_blocking(move || {
             let _one_snapshot = one_snapshot;
             let snapshot = blocks.lock().snapshot();
             for response in snapshot {
                 // A client that went away or stopped reading must not hold up
-                // the rank's next snapshot.
-                let sent = responses.send_timeout(response, SNAPSHOT_READ_TIMEOUT);
-                match runtime.block_on(sent) {
-                    Ok(()) => {}
-                    Err(SendTimeoutError::Timeout(_)) => {
-                        warn!(rank, "KV snapshot client timed out; aborting snapshot");
-                        producer_timed_out.store(true, Ordering::Relaxed);
-                        break;
+                // the rank's next snapshot or server shutdown.
+                let send = async {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => false,
+                        result = tokio::time::timeout_at(deadline, responses.send(response)) => {
+                            match result {
+                                Ok(Ok(())) => true,
+                                Ok(Err(_)) => false,
+                                Err(_) => {
+                                    warn!(rank, "KV snapshot client timed out; aborting snapshot");
+                                    producer_timed_out.store(true, Ordering::Relaxed);
+                                    false
+                                }
+                            }
+                        }
                     }
-                    Err(SendTimeoutError::Closed(_)) => break,
+                };
+                if !runtime.block_on(send) {
+                    break;
                 }
             }
         });

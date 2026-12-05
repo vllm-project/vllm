@@ -4,7 +4,7 @@
 //! Subscription to the engines' KV-event publishers.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,9 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Live batches a subscriber may fall behind by before it skips ahead.
 const LIVE_CAPACITY: usize = 1024;
 
-/// Pause after a failed read from the publisher, which fails repeatedly while
-/// the connection is down.
-pub const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Pause after a failed read or connect to the publisher.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Called on a blocking thread with each decoded batch before it is forwarded
 /// to live subscribers.
@@ -48,12 +47,29 @@ struct RankRelay {
     observer: OnceLock<KvEventObserver>,
 }
 
+impl RankRelay {
+    async fn connect(&self, rank: u32, runtime: &Handle) -> Result<&KvEventRelay> {
+        let publisher = self.publisher.as_ref().ok_or(Error::KvEventsNotPublished { rank })?;
+        let observer = self.observer.get().cloned();
+        // A failed connect is retried by the next caller.
+        self.relay
+            .get_or_try_init(|| async {
+                AbortOnDropHandle::new(
+                    runtime.spawn(KvEventRelay::connect(publisher.clone(), observer)),
+                )
+                .await?
+            })
+            .await
+    }
+}
+
 /// The KV event relays of the connected engines.
 pub(crate) struct KvEventRelays {
     /// By data-parallel rank: the private address its engine publishes on for
     /// this frontend, its relay, and an optional observer applied before
     /// forwarding.
-    ranks: BTreeMap<u32, RankRelay>,
+    ranks: BTreeMap<u32, Arc<RankRelay>>,
+    connect_tasks: Mutex<Vec<AbortOnDropHandle<()>>>,
 }
 
 impl KvEventRelays {
@@ -65,24 +81,29 @@ impl KvEventRelays {
                 let publisher = PublisherAddress::of(ready.kv_events_config.as_ref());
                 (
                     ready.data_parallel_rank,
-                    RankRelay {
+                    Arc::new(RankRelay {
                         publisher,
                         relay: OnceCell::new(),
                         observer: OnceLock::new(),
-                    },
+                    }),
                 )
             })
             .collect();
-        Self { ranks }
+        Self {
+            ranks,
+            connect_tasks: Mutex::new(Vec::new()),
+        }
     }
 
-    fn rank_entry(&self, rank: u32) -> Result<(&PublisherAddress, &RankRelay)> {
+    fn rank_entry(&self, rank: u32) -> Result<&Arc<RankRelay>> {
         let entry = self.ranks.get(&rank).ok_or_else(|| Error::InvalidDataParallelRank {
             rank,
             connected_ranks: self.ranks.keys().copied().collect(),
         })?;
-        let publisher = entry.publisher.as_ref().ok_or(Error::KvEventsNotPublished { rank })?;
-        Ok((publisher, entry))
+        if entry.publisher.is_none() {
+            return Err(Error::KvEventsNotPublished { rank });
+        }
+        Ok(entry)
     }
 
     /// Validates that `rank` is connected and publishes KV events.
@@ -91,31 +112,41 @@ impl KvEventRelays {
     }
 
     /// Registers an observer to run on a blocking thread before each batch of
-    /// `rank` is broadcast. Must be called before the relay connects.
-    pub(crate) fn observe(&self, rank: u32, observer: KvEventObserver) -> Result<()> {
-        let (_, entry) = self.rank_entry(rank)?;
-        let _ = entry.observer.set(observer);
+    /// `rank` is broadcast, and starts connecting the relay in the background.
+    /// Fails if an observer was already registered or the relay already connected.
+    pub(crate) fn start_observer(
+        &self,
+        rank: u32,
+        observer: KvEventObserver,
+        runtime: &Handle,
+    ) -> Result<()> {
+        let entry = self.rank_entry(rank)?;
+        if entry.relay.initialized() || entry.observer.set(observer).is_err() {
+            return Err(Error::InvalidClientConfig {
+                message: format!(
+                    "KV event observer for rank {rank} must be registered once before connecting"
+                ),
+            });
+        }
+        let weak = Arc::downgrade(entry);
+        let handle = runtime.clone();
+        let task = runtime.spawn(async move {
+            while let Some(entry) = weak.upgrade() {
+                match entry.connect(rank, &handle).await {
+                    Ok(_) => break,
+                    Err(error) => {
+                        warn!(
+                            rank,
+                            error = %error.as_report(),
+                            "failed to connect to the KV event publisher"
+                        );
+                        tokio::time::sleep(RETRY_DELAY).await;
+                    }
+                }
+            }
+        });
+        self.connect_tasks.lock().unwrap().push(AbortOnDropHandle::new(task));
         Ok(())
-    }
-
-    async fn relay(&self, rank: u32, runtime: &Handle) -> Result<&KvEventRelay> {
-        let (publisher, entry) = self.rank_entry(rank)?;
-        let observer = entry.observer.get().cloned();
-        // A failed connect is retried by the next caller.
-        entry
-            .relay
-            .get_or_try_init(|| async {
-                AbortOnDropHandle::new(
-                    runtime.spawn(KvEventRelay::connect(publisher.clone(), observer)),
-                )
-                .await?
-            })
-            .await
-    }
-
-    /// Connects the relay of `rank` on `runtime` without creating a subscriber.
-    pub(crate) async fn connect(&self, rank: u32, runtime: &Handle) -> Result<()> {
-        self.relay(rank, runtime).await.map(|_| ())
     }
 
     /// Whether the relay of `rank` has connected to its engine's publisher.
@@ -130,12 +161,17 @@ impl KvEventRelays {
         rank: u32,
         runtime: &Handle,
     ) -> Result<broadcast::Receiver<Arc<SequencedKvEventBatch>>> {
-        Ok(self.relay(rank, runtime).await?.live.subscribe())
+        Ok(self.rank_entry(rank)?.connect(rank, runtime).await?.live.subscribe())
     }
 
-    /// The tasks of the relays started so far.
+    /// The tasks of the relays and background connectors started so far.
     pub(crate) fn into_tasks(self) -> impl Iterator<Item = AbortOnDropHandle<()>> {
-        (self.ranks.into_values()).filter_map(|entry| Some(entry.relay.into_inner()?.task))
+        let connect_tasks = self.connect_tasks.into_inner().unwrap();
+        let relay_tasks = self
+            .ranks
+            .into_values()
+            .filter_map(|entry| entry.relay.get()?.task.lock().unwrap().take());
+        connect_tasks.into_iter().chain(relay_tasks)
     }
 }
 
@@ -163,7 +199,7 @@ impl PublisherAddress {
 /// to any number of subscribers.
 struct KvEventRelay {
     live: broadcast::Sender<Arc<SequencedKvEventBatch>>,
-    task: AbortOnDropHandle<()>,
+    task: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 impl KvEventRelay {
@@ -176,7 +212,7 @@ impl KvEventRelay {
         let task = tokio::spawn(follow(subscriber, live.clone(), observer));
         Ok(Self {
             live,
-            task: AbortOnDropHandle::new(task),
+            task: Mutex::new(Some(AbortOnDropHandle::new(task))),
         })
     }
 }
