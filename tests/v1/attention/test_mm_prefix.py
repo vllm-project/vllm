@@ -15,6 +15,8 @@ auto-clearing those when `mask_mod` is set; leaving `causal=True` would
 short out the mask_mod on SM90 and clip bidirectional ranges on SM100.
 """
 
+import dataclasses
+
 import numpy as np
 import pytest
 import torch
@@ -62,6 +64,46 @@ if _fa4_available():
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
     from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+
+def _prefix_lm_fa_available() -> bool:
+    """The Triton backend's FlashAttention PrefixLM path: FA2 on SM 8.x, FA3 on 9.x."""
+    if not current_platform.is_cuda():
+        return False
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    if current_platform.is_device_capability_family(80):
+        return is_fa_version_supported(2)
+    if current_platform.is_device_capability_family(90):
+        return is_fa_version_supported(3)
+    return False
+
+
+requires_prefix_lm_fa = pytest.mark.skipif(
+    not _prefix_lm_fa_available(),
+    reason="Triton PrefixLM fast path needs FA2 on SM 8.x or FA3 on SM 9.x",
+)
+
+if _prefix_lm_fa_available() and not _fa4_available():
+    from types import MethodType
+
+    from tests.v1.attention.test_attention_backends import (
+        MockAttentionLayer,
+        create_and_prepopulate_kv_cache,
+    )
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+if _prefix_lm_fa_available():
+    from vllm.v1.attention.backends.triton_attn import (
+        TritonAttentionImpl,
+        TritonAttentionMetadataBuilder,
+    )
 
 DEVICE = torch.device("cuda:0")
 DTYPE = torch.bfloat16
@@ -874,3 +916,163 @@ def test_composite_shared_cache_across_image_and_causal_steps(
                     output.float(), expected, atol=2e-2, rtol=2e-2
                 )
             previous = end
+
+
+# A PrefixLM prompt is two bidirectional blocks, the state and the question.
+# Request 0 prefills one from scratch; request 1 resumes after a cache hit on
+# its state block. Request 2 decodes, which no range covers.
+PREFIX_LM_SEQ_LENS = [224, 300, 129]
+PREFIX_LM_QUERY_LENS = [224, 60, 1]
+PREFIX_LM_MM_RANGES = {
+    0: [(0, 175), (176, 223)],
+    1: [(0, 239), (240, 299)],
+    2: [(0, 63), (64, 127)],
+}
+
+
+@requires_prefix_lm_fa
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("with_decode", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 32])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+def test_triton_prefix_lm_matches_dense_reference(
+    head_size: int,
+    with_decode: bool,
+    sliding_window: int | None,
+    layout: KVCacheLayout,
+    monkeypatch,
+):
+    """A PrefixLM prefill takes the FlashAttention path, anything else Triton.
+
+    The batch is built from real metadata and a real `TritonAttentionImpl`.
+    The decode row has a query outside every range, so it must leave the fast
+    path off. A sliding-window layer must keep Triton too: FlashAttention would
+    let query 200 of request 0 see key 0, outside its 32-token window. Without
+    a window the output is checked against the dense reference; with one it
+    must equal the Triton kernel's own output, because this path leaves such
+    layers unchanged.
+    """
+    import vllm.v1.attention.backends.fa_utils as fa_utils
+
+    fa_calls = []
+    flash_attn_varlen_func = fa_utils.flash_attn_varlen_func
+
+    def counting_flash_attn(*args, **kwargs):
+        fa_calls.append(kwargs.get("fa_version"))
+        return flash_attn_varlen_func(*args, **kwargs)
+
+    monkeypatch.setattr(fa_utils, "flash_attn_varlen_func", counting_flash_attn)
+    torch.manual_seed(0)
+    num_reqs = 3 if with_decode else 2
+    seq_lens = PREFIX_LM_SEQ_LENS[:num_reqs]
+    query_lens = PREFIX_LM_QUERY_LENS[:num_reqs]
+    mm_ranges = {i: PREFIX_LM_MM_RANGES[i] for i in range(num_reqs)}
+
+    vllm_config = _enable_mm_prefix(
+        create_vllm_config(
+            model_name=MODEL,
+            max_model_len=max(seq_lens),
+            block_size=BLOCK_SIZE,
+            num_gpu_blocks=512,
+        )
+    )
+    mc = vllm_config.model_config
+    mc.get_head_size = MethodType(lambda self, size=head_size: size, mc)
+    num_heads = mc.get_num_attention_heads(vllm_config.parallel_config)
+    num_kv_heads = mc.get_num_kv_heads(vllm_config.parallel_config)
+    scale = head_size**-0.5
+
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens, name="prefix_lm"),
+        BLOCK_SIZE,
+        DEVICE,
+    )
+    common.mm_req_doc_ranges = mm_ranges
+
+    qs, new_ks, new_vs, k_fulls, v_fulls, k_ctxs, v_ctxs = [], [], [], [], [], [], []
+    for q_len, s_len in zip(query_lens, seq_lens):
+        ctx = s_len - q_len
+        k_full = torch.randn(s_len, num_kv_heads, head_size, dtype=DTYPE, device=DEVICE)
+        v_full = torch.randn_like(k_full)
+        qs.append(torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=DEVICE))
+        k_fulls.append(k_full)
+        v_fulls.append(v_full)
+        k_ctxs.append(k_full[:ctx])
+        v_ctxs.append(v_full[:ctx])
+        new_ks.append(k_full[ctx:])
+        new_vs.append(v_full[ctx:])
+    query, key, value = torch.cat(qs), torch.cat(new_ks), torch.cat(new_vs)
+
+    kv_cache = create_and_prepopulate_kv_cache(
+        k_contexts=k_ctxs,
+        v_contexts=v_ctxs,
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=DTYPE,
+        device=DEVICE,
+        num_blocks=512,
+        common_attn_metadata=common,
+        layout=layout,
+        randomize_blocks=True,
+    )
+
+    kv_cache_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=mc.dtype,
+        kv_quant_mode=get_kv_quant_mode(vllm_config.cache_config.cache_dtype),
+    )
+    with set_current_vllm_config(vllm_config):
+        builder = TritonAttentionMetadataBuilder(
+            kv_cache_spec, ["model.layers.0.self_attn.attn"], vllm_config, DEVICE
+        )
+        attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        impl = TritonAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=sliding_window,
+            kv_cache_dtype="auto",
+        )
+        layer = MockAttentionLayer(DEVICE)
+        impl.do_kv_cache_update(layer, key, value, kv_cache, attn_metadata.slot_mapping)
+        actual = impl.forward(
+            layer,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output=torch.empty_like(query),
+        )
+
+    assert (attn_metadata.prefix_lm_fa is not None) is (not with_decode)
+    takes_fa = not with_decode and sliding_window is None
+    assert bool(fa_calls) is takes_fa
+
+    if sliding_window is not None:
+        with set_current_vllm_config(vllm_config):
+            triton_only = impl.forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                dataclasses.replace(attn_metadata, prefix_lm_fa=None),
+                output=torch.empty_like(query),
+            )
+        torch.testing.assert_close(actual, triton_only, atol=0, rtol=0)
+        return
+
+    ref_args = (query, k_fulls, v_fulls, query_lens, seq_lens)
+    expected = _dense_reference(*ref_args, mm_ranges, None, scale)
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+    causal = _dense_reference(*ref_args, {}, None, scale)
+    assert not torch.allclose(expected, causal, atol=2e-2, rtol=2e-2), (
+        "test batch does not exercise the bidirectional ranges"
+    )
