@@ -110,7 +110,7 @@ def test_hc_combine_unit_injection() -> None:
 
 
 @pytest.mark.parametrize("hidden", [2560, 2048])
-# 64 -> 65 and 128 -> 129 cross num_warps switches.
+# 64/65 and 128/129 straddle num_warps switches.
 @pytest.mark.parametrize("num_tokens", [1, 64, 65, 129])
 def test_hc_combine_norm(hidden: int, num_tokens: int) -> None:
     gen = torch.Generator(device="cuda").manual_seed(num_tokens)
@@ -143,7 +143,6 @@ def test_hc_combine_norm(hidden: int, num_tokens: int) -> None:
 def test_hc_combine_norm_batch_invariant(
     hidden: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 64 -> 65 tokens crosses a num_warps switch outside batch-invariant mode.
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     gen = torch.Generator(device="cuda").manual_seed(0)
     kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)

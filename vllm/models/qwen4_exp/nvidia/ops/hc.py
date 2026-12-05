@@ -436,11 +436,7 @@ def _hc_combine_kernel(
 
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + offs_hc, mask_hc, other=0.0)
-    block = tl.load(
-        block_ptr + row * stride_block + offs_inner,
-        mask_inner,
-        other=0.0,
-    )
+    block = tl.load(block_ptr + row * stride_block + offs_inner, mask_inner, other=0.0)
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
     if shared_ptr is not None:
         shared = tl.load(
@@ -542,7 +538,6 @@ def _hc_combine_norm_kernel(
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
-    # One program per (row, stream), one tile per stream.
     pid = tl.program_id(0)
     row = (pid // HC).to(tl.int64)
     stream = pid % HC
@@ -622,11 +617,8 @@ def hc_combine_norm(
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = triton.next_power_of_2(hc_dim)
-    # Up to 64 tokens, ~8 elements per thread is fastest (H=2048: 8 warps;
-    # H=2560 pads to 4096 lanes: 16 warps); with 4 warps the padded H=2560
-    # tile is slower than 512-wide tiles. 8 warps win up to 128 tokens and
-    # 4 above. The warp count changes the RMS reduction order, so batch
-    # invariance pins it.
+    # Tuned on GB200 for H=2048/2560. Batch invariance pins num_warps because
+    # it changes the RMS reduction order.
     num_warps = 4
     if N <= 128 and not envs.VLLM_BATCH_INVARIANT:
         num_warps = min(max(BLOCK_SIZE // 256, 4), 16 if N <= 64 else 8)
