@@ -17009,6 +17009,30 @@ async fn request_validation_reports_canonical_param_across_routes() {
             ),
             Some("stop"),
         ),
+        (
+            "/v1/chat/completions",
+            with_patch(
+                chat_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/v1/completions",
+            with_patch(
+                completion_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"repetition_detection": {"max_pattern_size": 4}}}),
+            ),
+            Some("repetition_detection"),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body} -> {json}");
@@ -17021,6 +17045,13 @@ async fn request_validation_reports_canonical_param_across_routes() {
             Some(&expected_value),
             "{uri} {body} -> {json}"
         );
+        if expected_param == Some("repetition_detection") {
+            let message = json["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("`min_count` must be at least 2"),
+                "{uri} {body} -> {json}"
+            );
+        }
     }
 
     // Valid values previously rejected by `validator`'s artificial bounds are
@@ -17041,4 +17072,32 @@ async fn request_validation_reports_canonical_param_across_routes() {
     );
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+}
+
+/// Like Python, omitted `repetition_detection` fields default to 0, so these
+/// disabled forms are accepted and never reach the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_accept_disabled_repetition_detection() {
+    for repetition_detection in [
+        json!({}),
+        json!({"max_pattern_size": 0}),
+        json!({"min_count": 3}),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            |request| {
+                let sampling_params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!(sampling_params.repetition_detection, None);
+            },
+        )
+        .await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "repetition_detection": repetition_detection,
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        engine_task.await.expect("mock engine task");
+    }
 }
