@@ -24,15 +24,16 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         return
     indexer = None
     owner = None
+    # `--kv-cache-dtype-skip-layers` can mix NVFP4 and BF16 QSA layers.
+    nvfp4_owner = None
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
-        elif (
-            owner is None
-            and isinstance(layer, attn_module.Qwen4ExpQSAAttention)
-            and (not layer.impl.is_nvfp4 or layer.impl.triton_nvfp4)
-        ):
-            owner = layer
+        elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
+            if layer.impl.triton_nvfp4:
+                nvfp4_owner = nvfp4_owner or layer
+            elif not layer.impl.is_nvfp4:
+                owner = owner or layer
     if indexer is None:
         return
 
@@ -93,6 +94,21 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
+    if nvfp4_owner is not None:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
+            warmup_qsa_nvfp4_triton,
+        )
+
+        assert nvfp4_owner.kv_cache.numel()
+        nvfp4_profiles = warmup_qsa_nvfp4_triton(
+            nvfp4_owner.kv_cache,
+            block_table_for(nvfp4_owner.layer_name),
+            num_query_heads=nvfp4_owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+        )
+        logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
+
     if owner is None:
         return
 
@@ -102,20 +118,6 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
 
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
-    if owner.impl.triton_nvfp4:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
-            warmup_qsa_nvfp4_triton,
-        )
-
-        nvfp4_profiles = warmup_qsa_nvfp4_triton(
-            kv_cache,
-            block_table_for(owner.layer_name),
-            num_query_heads=owner.num_heads,
-            block_topk=indexer.block_topk,
-            compress_ratio=indexer.compress_ratio,
-        )
-        logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
-        return
     attention_profiles = warmup_qsa_sparse_paged_attention(
         kv_cache,
         block_table_for(owner.layer_name),

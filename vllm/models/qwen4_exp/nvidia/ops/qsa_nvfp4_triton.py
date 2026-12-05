@@ -258,6 +258,9 @@ def _qsa_nvfp4_splitk_kernel(
 
 _NUM_WARPS = 4
 _CTAS_PER_SM = 3  # at either BLOCK_N
+# Holds split launches to 3 CTAs per SM (the 32-split variant would take 172
+# registers); the single-split kernel is faster uncapped.
+_SPLIT_MAX_REGISTERS = 168
 
 
 @functools.cache
@@ -272,7 +275,7 @@ def _launch_config(
     num_rows: int, num_kv_heads: int, selection_width: int, device_index: int
 ) -> tuple[int, int, int]:
     """(BLOCK_N, num_tiles, num_splits): split the selection until the grid
-    fills one wave; powers of two bound the JIT variants."""
+    fills one wave, in powers of two up to 64, then at most one split per tile."""
     block_n, num_sms = _device_config(device_index)
     num_tiles = cdiv(selection_width, block_n)
     target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
@@ -355,6 +358,7 @@ def qsa_nvfp4_triton(
         BLOCK_N=block_n,
         num_warps=_NUM_WARPS,
         num_stages=2,
+        maxnreg=_SPLIT_MAX_REGISTERS if num_splits > 1 else None,
         launch_pdl=use_pdl,
     )
     if num_splits > 1:
@@ -463,6 +467,7 @@ def warmup_qsa_nvfp4_triton(
             BLOCK_N=block_n,
             num_warps=_NUM_WARPS,
             num_stages=2,
+            maxnreg=_SPLIT_MAX_REGISTERS if num_splits > 1 else None,
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
         )
