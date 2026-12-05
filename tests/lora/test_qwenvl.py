@@ -336,3 +336,54 @@ def test_qwen2vl_multiple_lora_types(
                 lora_id=lora_id,
                 lora_name="vision_tower",
             )
+
+
+def test_qwen2vl_vision_lora_with_cudagraph_mm_encoder(
+    qwen2vl_vision_tower_connector_lora_files,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Tower/connector LoRA matches eager when `cudagraph_mm_encoder=True`."""
+    _enable_deterministic_lora_shrink(monkeypatch)
+    images = [
+        ImageAsset("cherry_blossom").pil_image.resize((672, 672)),
+        ImageAsset("stop_sign").pil_image.resize((224, 224)),
+        ImageAsset("cherry_blossom").pil_image.resize((700, 700)),
+    ]
+    prompts = [Qwen2VLTester.PROMPT_TEMPLATE] * len(images)
+    lora_request = LoRARequest(
+        "vision_tower_connector", 1, qwen2vl_vision_tower_connector_lora_files
+    )
+    lora_requests = [lora_request, None, lora_request]
+    warmup_image = ImageAsset("stop_sign").pil_image.resize((252, 252))
+
+    outputs = {}
+    for cudagraph_mm_encoder in (False, True):
+        with VllmRunner(
+            model_name=QWEN2VL_MODEL_PATH,
+            max_num_seqs=4,
+            max_model_len=4096,
+            enable_chunked_prefill=True,
+            enable_lora=True,
+            max_loras=2,
+            max_lora_rank=32,
+            enable_tower_connector_lora=True,
+            mm_processor_cache_gb=0,
+            enable_prefix_caching=False,
+            compilation_config={"cudagraph_mm_encoder": cudagraph_mm_encoder},
+        ) as vllm_model:
+            # Load the adapter before submitting the mixed batch so the
+            # requests are scheduled together in the encoder.
+            vllm_model.generate_greedy(
+                [Qwen2VLTester.PROMPT_TEMPLATE],
+                max_tokens=1,
+                images=[warmup_image],
+                lora_request=lora_request,
+            )
+            outputs[cudagraph_mm_encoder] = vllm_model.generate_greedy(
+                prompts,
+                max_tokens=16,
+                images=images,
+                lora_request=lora_requests,
+            )
+
+    assert outputs[True] == outputs[False]
