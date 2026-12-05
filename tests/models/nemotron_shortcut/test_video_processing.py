@@ -17,6 +17,7 @@ from transformers import TokenizersBackend
 from transformers.models.pixtral import PixtralImageProcessor, PixtralProcessor
 
 from vllm.config import ModelConfig
+from vllm.models.nemotron_shortcut.nvidia import vision
 from vllm.models.nemotron_shortcut.nvidia.vision import (
     NemotronShortcutDummyInputsBuilder,
     NemotronShortcutForConditionalGeneration,
@@ -83,7 +84,7 @@ def processor(
             num_hidden_layers=1,
             num_attention_heads=1,
             patch_size=14,
-            image_size=56,
+            image_size=1540,
         ),
         image_token_id=1,
         spatial_merge_size=2,
@@ -250,11 +251,22 @@ def test_image_size_uses_checkpoint_and_explicit_override(
     assert result["prompt_token_ids"].count(1) == expected // 28 * (expected // 56)
 
 
-def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(tmp_path):
+@pytest.mark.parametrize("axial_rope", [False, True])
+def test_video_aspect_ratio_cannot_exceed_profiled_patch_budget(
+    tmp_path, monkeypatch, axial_rope
+):
+    monkeypatch.setattr(vision, "TRANSFORMERS_WITH_AXIAL_ROPE", axial_rope)
     mm_processor = processor(
         tmp_path, video_target_num_patches=1024, video_maintain_aspect_ratio=True
     )
     assert mm_processor.info.get_video_frame_size(1280, 720) == (588, 336)
+    # 512 x 2 patches fit the budget. Only the fixed RoPE table of
+    # transformers < 5.17 limits a side to 110 patches.
+    if axial_rope:
+        assert mm_processor.info.get_video_frame_size(1, 255) == (28, 7168)
+    else:
+        with pytest.raises(ValueError, match="position grid"):
+            mm_processor.info.get_video_frame_size(1, 255)
     with pytest.raises(ValueError, match="profiled frame patch budget"):
         mm_processor(
             "<video>",
@@ -326,18 +338,31 @@ def test_evs_embeds_each_tubelet_after_its_timestamp(tmp_path, temporal_patch_si
 
 
 @pytest.mark.parametrize("temporal_patch_size", [1, 2])
-@pytest.mark.parametrize("target", [512, 1000, 1024])
+@pytest.mark.parametrize("target", [512, 1000, 1024, 2048])
+@pytest.mark.parametrize(
+    "pruning_rate,frame_cap,axial_rope",
+    # At 0.9 with 2 frames EVS keeps one whole grid, more than the rate.
+    [(0.5, {}, False), (0.9, {"num_frames": 2}, False), (0.5, {}, True)],
+)
 def test_evs_profiled_video_bounds_every_frame_shape(
-    tmp_path, temporal_patch_size, target
+    tmp_path,
+    monkeypatch,
+    temporal_patch_size,
+    target,
+    pruning_rate,
+    frame_cap,
+    axial_rope,
 ):
     """With EVS row ends are embedded, so the profiled video must bound the
     placeholder of every frame shape the aspect-preserving resize accepts."""
+    monkeypatch.setattr(vision, "TRANSFORMERS_WITH_AXIAL_ROPE", axial_rope)
     mm_processor = processor(
         tmp_path,
         temporal_patch_size,
         video_target_num_patches=target,
         video_maintain_aspect_ratio=True,
-        video_pruning_rate=0.5,
+        video_pruning_rate=pruning_rate,
+        **frame_cap,
     )
     builder = NemotronShortcutDummyInputsBuilder(mm_processor.info)
     [(video, metadata)] = cast(
@@ -345,15 +370,39 @@ def test_evs_profiled_video_bounds_every_frame_shape(
     )
 
     def placeholder_length(frames):
-        items = mm_processor.info.parse_mm_data({"video": [(frames, metadata)]})
+        times = {**metadata, "frames_indices": [10**7 + i for i in range(len(frames))]}
+        items = mm_processor.info.parse_mm_data({"video": [(frames, times)]})
         out = mm_processor("<video>", mm_items=items)
         return out["mm_placeholders"]["video"][0].length
 
     profiled = placeholder_length(video)
-    for height, width in [(64, 64), (1080, 1920), (1920, 1080), (513, 2), (525, 2)]:
+    shapes = [(64, 64), (1080, 1920), (1920, 1080), (320, 30), (100, 10), (5, 23)]
+    shapes += [(4000, 400), (513, 2)]
+    for height, width in shapes:
         try:
             mm_processor.info.get_video_frame_size(width, height)
         except ValueError:
             continue  # The resize rejects this aspect ratio.
-        frames = np.zeros((len(video), height, width, 3), dtype=np.uint8)
-        assert placeholder_length(frames) <= profiled
+        # Another shape can fit more frames in the sequence than the dummy.
+        for num_frames in (len(video), len(video) + temporal_patch_size):
+            frames = np.zeros((num_frames, height, width, 3), dtype=np.uint8)
+            length = placeholder_length(frames)
+            assert length <= profiled or length > 2048
+    # EVS shrinks the video's token count, not its encoder work.
+    assert mm_processor.info.get_extra_profiled_modalities(["image", "video"]) == (
+        "video",
+    )
+
+
+def test_evs_rejects_frames_of_different_sizes(tmp_path):
+    """EVS rebuilds every grid of a video with the first frame's size."""
+    mm_processor = processor(
+        tmp_path, video_maintain_aspect_ratio=True, video_pruning_rate=0.5
+    )
+    frames = [np.zeros((56, 112, 3), np.uint8), np.zeros((112, 56, 3), np.uint8)]
+    metadata = {"fps": 1.0, "frames_indices": [0, 1]}
+    with pytest.raises(ValueError, match="same size"):
+        mm_processor(
+            "<video>",
+            mm_items=mm_processor.info.parse_mm_data({"video": [(frames, metadata)]}),
+        )
