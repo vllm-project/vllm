@@ -2771,6 +2771,7 @@ def test_engram_disk_offload_requires_cuda_qwen4exp(
     monkeypatch, architecture, layer_field, rocm, expect_error
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     model = cast(
         ModelConfig,
         SimpleNamespace(
