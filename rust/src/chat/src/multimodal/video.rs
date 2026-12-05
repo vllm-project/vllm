@@ -12,12 +12,12 @@ use llm_multimodal::{
 };
 use thiserror_ext::AsReport as _;
 use tracing::warn;
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargsItem, MmModality, MmSharedField,
     MmSlice, SliceSpec,
 };
 
+use super::tensor::TensorEncoding;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport,
@@ -48,7 +48,7 @@ impl MultimodalModelInfo {
         &self,
         clips: Vec<Arc<VideoClip>>,
         uuids: Vec<Option<String>>,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
@@ -60,8 +60,7 @@ impl MultimodalModelInfo {
         let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
             let mut computed = Vec::with_capacity(misses.len());
             for (clip, mm_hash) in misses {
-                computed
-                    .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
+                computed.push(self.preprocess_video_item(support, clip, mm_hash, encoding).await?);
             }
             Ok(computed.into_iter().unzip())
         };
@@ -81,7 +80,7 @@ impl MultimodalModelInfo {
         support: &VisionModalitySupport,
         clip: Arc<VideoClip>,
         mm_hash: String,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
@@ -104,7 +103,7 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
-        let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
+        let item = build_video_item(support, preprocessed, mm_hash, encoding)?;
         Ok((clip_replacements.pop().unwrap(), item))
     }
 
@@ -185,9 +184,9 @@ fn build_video_item(
     support: &VisionModalitySupport,
     preprocessed: PreprocessedEncoderInputs,
     mm_hash: String,
-    model_dtype: ModelDtype,
+    encoding: TensorEncoding,
 ) -> Result<PreparedItem> {
-    let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), model_dtype)?;
+    let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), encoding)?;
 
     let mut data = MmKwargsItem::new();
     for (key, tensor) in tensors {
@@ -242,6 +241,7 @@ mod tests {
 
     use llm_multimodal::ModelSpecificValue;
     use ndarray::ArrayD;
+    use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
 
     use super::super::tests::{
@@ -355,7 +355,7 @@ mod tests {
             info.video.as_ref().unwrap(),
             preprocessed,
             "<hash>".to_string(),
-            ModelDtype::Float32,
+            TensorEncoding::float(ModelDtype::Float32),
         )
         .unwrap();
 
@@ -418,13 +418,18 @@ mod tests {
                     frame_indices: vec![0, 8, 17, 26, 35, 44, 53, 62],
                 }))],
                 vec![None],
-                ModelDtype::Float32,
+                TensorEncoding::float(ModelDtype::Float32),
                 None,
             )
             .await
             .unwrap();
         let fallback = info
-            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(
+                vec![clip(None)],
+                vec![None],
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+            )
             .await
             .unwrap();
 
@@ -494,9 +499,14 @@ mod tests {
         )
         .with_sampling(clip.sampling.clone());
         let prepare = async |clip| {
-            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32, None)
-                .await
-                .unwrap()
+            info.prepare_videos(
+                vec![Arc::new(clip)],
+                vec![None],
+                TensorEncoding::float(ModelDtype::Float32),
+                None,
+            )
+            .await
+            .unwrap()
         };
         let from_images = prepare(image_clip).await;
         let prepared = prepare(clip).await;
@@ -545,5 +555,68 @@ mod tests {
         let mask = range.is_embed.as_ref().expect("video embedding mask");
         let expected = ids.iter().map(|&id| u8::from(id == 1018)).collect::<Vec<_>>();
         assert_eq!(mask.data.as_raw_view().unwrap(), expected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod device_normalization_tests {
+    use image::{DynamicImage, Rgb, RgbImage};
+    use llm_multimodal::VideoSource;
+    use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
+    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+    use super::super::tests::{glm53_flash_info, glm53_flash_video_config};
+    use super::*;
+
+    #[tokio::test]
+    async fn glm_videos_ship_raw_u8_and_keep_model_specific_float_tensors() {
+        let info = glm53_flash_info(glm53_flash_video_config());
+        info.validate_mm_device_do_normalize().unwrap();
+        let frames = (0..2)
+            .map(|_| DynamicImage::ImageRgb8(RgbImage::from_pixel(28, 28, Rgb([9, 18, 27]))))
+            .collect();
+        let clip = Arc::new(VideoClip::new(
+            frames,
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "video".to_string(),
+        ));
+        let prepared = info
+            .prepare_videos(
+                vec![clip],
+                vec![None],
+                TensorEncoding {
+                    float_dtype: ModelDtype::Float32,
+                    device_do_normalize: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let Some(MmKwargValue::Tensor(primary)) =
+            prepared.items[0].data[VIDEO_PRIMARY_KEY].data.as_ref()
+        else {
+            panic!("GLM video primary input should be a tensor");
+        };
+        assert_eq!(primary.dtype, TensorDtype::U8);
+        assert_eq!(primary.shape, [64, 3 * 2 * 14 * 14]);
+        let row = [
+            vec![9; 2 * 14 * 14],
+            vec![18; 2 * 14 * 14],
+            vec![27; 2 * 14 * 14],
+        ]
+        .concat();
+        assert_eq!(
+            primary.data.as_raw_view().unwrap().as_ref(),
+            row.repeat(64).as_slice()
+        );
+
+        let Some(MmKwargValue::Tensor(seconds_per_grid)) =
+            prepared.items[0].data["video_second_per_grid"].data.as_ref()
+        else {
+            panic!("video_second_per_grid should be a tensor");
+        };
+        assert_eq!(seconds_per_grid.dtype, TensorDtype::F32);
     }
 }

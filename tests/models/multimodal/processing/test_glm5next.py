@@ -50,13 +50,27 @@ def test_rust_engine_processor_rejects_python_media(monkeypatch, modality):
         processor.apply(inputs, TimingContext(enabled=False))
 
 
+@pytest.mark.parametrize(
+    ("mm_device_do_normalize", "expected_dtype"),
+    [(None, torch.float32), (True, torch.uint8)],
+)
 @pytest.mark.parametrize("modality,count", [("image", 2), ("video", 1)])
-def test_rust_engine_profiles_synthetic_patches(monkeypatch, modality, count):
+def test_rust_engine_profiles_synthetic_patches(
+    monkeypatch,
+    modality,
+    count,
+    mm_device_do_normalize,
+    expected_dtype,
+    default_vllm_config,
+):
     """Synthetic patch rows and placeholder lengths agree without HF media IO."""
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     ctx = build_model_context(
         "zai-org/GLM-5.3-Flash",
-        model_config_kwargs={"max_model_len": 256},
+        model_config_kwargs={
+            "max_model_len": 256,
+            "mm_device_do_normalize": mm_device_do_normalize,
+        },
         limit_mm_per_prompt={modality: count},
         mm_processor_kwargs={"max_pixels": 1568 * 100},
     )
@@ -80,7 +94,7 @@ def test_rust_engine_profiles_synthetic_patches(monkeypatch, modality, count):
             * vision_config.temporal_patch_size
             * vision_config.patch_size**2,
         )
-        assert pixels.dtype == torch.float32
+        assert pixels.dtype == expected_dtype
         assert torch.count_nonzero(pixels) == 0
         assert placeholder.length == num_patches // vision_config.spatial_merge_size**2
         assert placeholder.length <= 100

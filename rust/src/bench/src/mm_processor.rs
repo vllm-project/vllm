@@ -245,6 +245,7 @@ async fn run_mm_processor_with_engine(
         TextLlm::new(EngineCoreLlm::new(client), backends.text_backend),
         backends.chat_backend,
     );
+    chat.validate_mm_device_do_normalize()?;
 
     let semaphore = Arc::new(Semaphore::new(args.max_concurrency));
 

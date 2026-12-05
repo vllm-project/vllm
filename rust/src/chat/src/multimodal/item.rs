@@ -4,12 +4,12 @@
 //! Shared lowering from batched preprocessor output to per-item engine kwargs.
 
 use llm_multimodal::{FieldLayout, PreprocessedEncoderInputs};
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargsItem, MmSharedField, MmSlice,
     SliceSpec,
 };
 
+use super::tensor::TensorEncoding;
 use super::{PreparedItem, ResolvedMultimodalSpec, tensor};
 use crate::error::{Result, multimodal};
 
@@ -18,10 +18,10 @@ pub(super) fn build_batched_items(
     spec: &ResolvedMultimodalSpec,
     preprocessed: PreprocessedEncoderInputs,
     mm_hashes: Vec<String>,
-    float_dtype: ModelDtype,
+    encoding: TensorEncoding,
 ) -> Result<Vec<PreparedItem>> {
     let len = mm_hashes.len();
-    let tensors = tensor::collect_tensors(preprocessed, spec.primary_key(), float_dtype)?;
+    let tensors = tensor::collect_tensors(preprocessed, spec.primary_key(), encoding)?;
 
     let mut items = Vec::with_capacity(len);
     for (index, mm_hash) in mm_hashes.into_iter().enumerate() {

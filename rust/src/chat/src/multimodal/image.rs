@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPreprocessingContext};
-use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
+use super::tensor::TensorEncoding;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, VisionModalitySupport,
@@ -31,7 +31,7 @@ impl MultimodalModelInfo {
         &self,
         frames: Vec<Arc<ImageFrame>>,
         uuids: Vec<Option<String>>,
-        model_dtype: ModelDtype,
+        encoding: TensorEncoding,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
@@ -50,7 +50,7 @@ impl MultimodalModelInfo {
                 let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let preprocessed =
                     self.preprocess_images(support, &frames, preprocessing_context).await?;
-                support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+                support.spec.build_batch(&self.context, preprocessed, hashes, encoding)
             },
         )
         .await
@@ -81,5 +81,80 @@ impl MultimodalModelInfo {
         })
         .await
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{DynamicImage, Rgb, RgbImage};
+    use llm_multimodal::{ImageDetail, ImageSource};
+    use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
+    use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+
+    use super::super::tests::{glm53_flash_info, qwen3_vl_info};
+    use super::*;
+
+    fn solid_frame(pixel: [u8; 3]) -> Arc<ImageFrame> {
+        Arc::new(ImageFrame::new(
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(28, 28, Rgb(pixel))),
+            bytes::Bytes::new(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            "image".to_string(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn engine_capability_selects_raw_u8_or_float_images() {
+        let glm = glm53_flash_info(Default::default());
+        glm.validate_mm_device_do_normalize().unwrap();
+        let prepared = glm
+            .prepare_images(
+                vec![solid_frame([255, 128, 7])],
+                vec![None],
+                TensorEncoding {
+                    float_dtype: ModelDtype::Float32,
+                    device_do_normalize: true,
+                },
+                VisionPreprocessingContext::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let Some(MmKwargValue::Tensor(primary)) =
+            prepared.items[0].data[IMAGE_PRIMARY_KEY].data.as_ref()
+        else {
+            panic!("GLM image primary input should be a tensor");
+        };
+        assert_eq!(primary.dtype, TensorDtype::U8);
+        assert_eq!(primary.shape, [64, 3 * 2 * 14 * 14]);
+        let row = [
+            vec![255; 2 * 14 * 14],
+            vec![128; 2 * 14 * 14],
+            vec![7; 2 * 14 * 14],
+        ]
+        .concat();
+        assert_eq!(
+            primary.data.as_raw_view().unwrap().as_ref(),
+            row.repeat(64).as_slice()
+        );
+
+        let qwen = qwen3_vl_info();
+        let prepared = qwen
+            .prepare_images(
+                vec![solid_frame([255, 128, 7])],
+                vec![None],
+                TensorEncoding::float(ModelDtype::Float32),
+                VisionPreprocessingContext::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let Some(MmKwargValue::Tensor(primary)) =
+            prepared.items[0].data[IMAGE_PRIMARY_KEY].data.as_ref()
+        else {
+            panic!("Qwen image primary input should be a tensor");
+        };
+        assert_eq!(primary.dtype, TensorDtype::F32);
     }
 }

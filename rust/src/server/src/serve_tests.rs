@@ -40,6 +40,7 @@ impl TestLlm {
             info: LlmInfo {
                 max_model_len: 4096,
                 model_dtype: None,
+                mm_device_do_normalize: false,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
                 is_kv_consumer: false,

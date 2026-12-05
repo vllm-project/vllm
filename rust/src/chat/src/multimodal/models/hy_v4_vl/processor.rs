@@ -24,19 +24,17 @@
 //!   while this emission keeps shipping as the engine's `video_timestamps`
 //!   kwarg and as the fallback when no sampling info is available.
 //!
-//! Pixels are emitted NORMALIZED (rescale by 1/255, then CLIP mean/std) as
-//! f32: the Rust frontend always launches the engine with
-//! `VLLM_USE_RUST_FRONTEND=1`, which forces `mm_device_do_normalize=False`, so
-//! the model builds `IdentityInputNorm` and pixels would otherwise pass
-//! through unnormalized. Both lanes use the CLIP stats (OPENAI_CLIP_MEAN /
+//! Pixels are emitted as raw `u8` patch bytes paired with their [`PixelNorm`]
+//! ([`EncoderInput::U8`]): a frontend-normalizing engine materializes floats
+//! through the norm table, while a device-normalizing engine ships the raw
+//! bytes directly. Both lanes use the CLIP stats (OPENAI_CLIP_MEAN /
 //! OPENAI_CLIP_STD): in the Python serving path the on-device
 //! `FusedMMInputNorm` is built from the image processor config and applies to
 //! `pixel_values` and `pixel_values_videos` alike
 //! (`models/hy_v4/common/vision.py`, `vl_model.py`), and the video
-//! processor's own 0.5/0.5 class defaults are never exercised in serving
-//! (`do_normalize` is forced off, `config/multimodal.py`). A checkpoint's
-//! `image_mean`/`image_std`/`rescale_factor` still override the defaults,
-//! read from the preprocessor config.
+//! processor's own 0.5/0.5 class defaults are never exercised in serving.
+//! A checkpoint's `image_mean`/`image_std`/`rescale_factor` still override the
+//! defaults, read from the preprocessor config.
 //!
 //! Resampling note: the reference image processor is torchvision-backed and
 //! its resize is `torch.nn.functional.interpolate(mode="bicubic",
@@ -50,8 +48,8 @@ use llm_multimodal::vision::transforms::{
     resize_bicubic_torch_aa, resize_bicubic_torch_aa_rgb, round_half_to_even,
 };
 use llm_multimodal::{
-    ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs, RgbFrameRef,
-    TransformError, VideoClipOptions, VisionPreProcessor,
+    EncoderInput, ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs,
+    RgbFrameRef, TransformError, VideoClipOptions, VisionPreProcessor,
 };
 
 const DEFAULT_PATCH_SIZE: usize = 16;
@@ -297,14 +295,8 @@ fn adaptive_resize(
 /// Mirrors `patchify` in `transformers_utils/processors/hy_v4.py`: patches in
 /// row-major (h, w) order, channel-first within each `patch_size` square —
 /// row `ph * (w/p) + pw` holds `frame[c][ph*p + y][pw*p + x]` at
-/// `c*p*p + y*p + x`. Bytes map to normalized f32 through `table` (see the
-/// module docs: the frontend normalizes, the engine's norm is an identity).
-fn append_patchified(
-    rgb: &RgbImage,
-    patch_size: usize,
-    table: &[[f32; 256]; 3],
-    out: &mut Vec<f32>,
-) {
+/// `c*p*p + y*p + x`.
+fn append_patchified(rgb: &RgbImage, patch_size: usize, out: &mut Vec<u8>) {
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     debug_assert!(
         h % patch_size == 0 && w % patch_size == 0,
@@ -314,11 +306,11 @@ fn append_patchified(
     out.reserve((h / patch_size) * (w / patch_size) * 3 * patch_size * patch_size);
     for py in 0..h / patch_size {
         for px in 0..w / patch_size {
-            for (c, table) in table.iter().enumerate() {
+            for c in 0..3 {
                 for y in 0..patch_size {
                     let row = (py * patch_size + y) * w + px * patch_size;
                     for x in 0..patch_size {
-                        out.push(table[raw[(row + x) * 3 + c] as usize]);
+                        out.push(raw[(row + x) * 3 + c]);
                     }
                 }
             }
@@ -374,10 +366,10 @@ fn vision_token_count(
 ///
 /// Per image: `smart_resize` within the pixel budgets, torchvision-exact
 /// bicubic resize, then `patchify` into a flat `(n_patches, 3 * patch^2)`
-/// normalized f32 tensor. Emits `image_grid_thw` rows `[1, H/patch, W/patch]`,
-/// `image_patch_counts` (per-image patch rows, the flat-slicing sizes of the
-/// spec's `FieldLayout::Flat` primary), and the per-image embed-token count
-/// of [`vision_token_count`].
+/// raw `u8` tensor paired with [`PixelNorm`]. Emits `image_grid_thw` rows
+/// `[1, H/patch, W/patch]`, `image_patch_counts` (per-image patch rows, the
+/// flat-slicing sizes of the spec's `FieldLayout::Flat` primary), and the
+/// per-image embed-token count of [`vision_token_count`].
 #[derive(Debug, Clone)]
 pub struct HyV4VLImageProcessor {
     params: HyV4VisionParams,
@@ -401,6 +393,10 @@ impl HyV4VLImageProcessor {
 }
 
 impl VisionPreProcessor for HyV4VLImageProcessor {
+    fn emits_pixel_bytes(&self) -> bool {
+        true
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         // Reference `HYV4VLImageProcessor.image_mean` (OPENAI_CLIP_MEAN), the
         // stats `preprocess` normalizes with unless the checkpoint overrides
@@ -422,9 +418,8 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
         let params = &self.params;
         let factor = params.patch_size * params.merge_size;
         let patch_elems = 3 * params.patch_size * params.patch_size;
-        let table = self.norm.table_f32();
 
-        let mut pixels = Vec::new();
+        let mut pixel_bytes = Vec::new();
         let mut grids = Vec::with_capacity(images.len() * 3);
         let mut feature_token_counts = Vec::with_capacity(images.len());
         let mut item_sizes = Vec::with_capacity(images.len());
@@ -437,7 +432,7 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
             let (width, height) = rgb.dimensions();
             let (h, w) = smart_resize(height, width, factor, params.min_pixels, params.max_pixels)?;
             let resized = resize_bicubic_torch_aa(&DynamicImage::ImageRgb8(rgb), w, h).to_rgb8();
-            append_patchified(&resized, params.patch_size, &table, &mut pixels);
+            append_patchified(&resized, params.patch_size, &mut pixel_bytes);
 
             let grid_h = h as usize / params.patch_size;
             let grid_w = w as usize / params.patch_size;
@@ -448,12 +443,13 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
             item_sizes.push((width, height));
         }
 
-        let encoder_input = ndarray::Array2::from_shape_vec((total_patches, patch_elems), pixels)
+        let patches = ndarray::Array2::from_shape_vec((total_patches, patch_elems), pixel_bytes)
             .map_err(|error| {
-            TransformError::ShapeError(format!(
-                "failed to build HY4-VL image patches [{total_patches}, {patch_elems}]: {error}"
-            ))
-        })?;
+                TransformError::ShapeError(format!(
+                    "failed to build HY4-VL image patches [{total_patches}, {patch_elems}]: {error}"
+                ))
+            })?;
+        let encoder_input = EncoderInput::bytes(patches, self.norm);
 
         Ok(
             PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, item_sizes)
@@ -595,24 +591,24 @@ impl HyV4VLVideoProcessor {
             )));
         }
 
-        let mut pixels = Vec::new();
-        let table = self.norm.table_f32();
+        let mut pixel_bytes = Vec::new();
         for frame in frames {
             let resized =
                 resize_bicubic_torch_aa_rgb(frame.as_raw(), frame.width(), frame.height(), w, h)?;
-            append_patchified(&resized, params.patch_size, &table, &mut pixels);
+            append_patchified(&resized, params.patch_size, &mut pixel_bytes);
         }
 
         let grid_h = h as usize / params.patch_size;
         let grid_w = w as usize / params.patch_size;
         let patch_elems = 3 * params.patch_size * params.patch_size;
         let total_patches = t * grid_h * grid_w;
-        let encoder_input = ndarray::Array2::from_shape_vec((total_patches, patch_elems), pixels)
+        let patches = ndarray::Array2::from_shape_vec((total_patches, patch_elems), pixel_bytes)
             .map_err(|error| {
-            TransformError::ShapeError(format!(
-                "failed to build HY4-VL video patches [{total_patches}, {patch_elems}]: {error}"
-            ))
-        })?;
+                TransformError::ShapeError(format!(
+                    "failed to build HY4-VL video patches [{total_patches}, {patch_elems}]: {error}"
+                ))
+            })?;
+        let encoder_input = EncoderInput::bytes(patches, self.norm);
 
         // `video_timestamps` ships as a real 1-D tensor (not a `FloatVec`
         // passthrough) so the spec can declare it `FieldLayout::Flat`,
@@ -649,6 +645,10 @@ impl HyV4VLVideoProcessor {
 }
 
 impl VisionPreProcessor for HyV4VLVideoProcessor {
+    fn emits_pixel_bytes(&self) -> bool {
+        true
+    }
+
     fn default_mean(&self) -> [f64; 3] {
         // The reference `HYV4VLVideoProcessor.image_mean` is 0.5/0.5, but
         // serving normalizes both lanes with the image processor's CLIP stats

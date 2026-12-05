@@ -281,7 +281,7 @@ pub(super) mod tests {
                 .prepare_multimodal(
                     vec![media.clone(), media],
                     &mut tokens,
-                    ModelDtype::Float32,
+                    crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
                     None,
                     cache,
                 )
@@ -316,7 +316,7 @@ pub(super) mod tests {
                 .prepare_multimodal(
                     vec![media_part],
                     &mut tokens,
-                    ModelDtype::Float32,
+                    crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
                     None,
                     Some(&shm),
                 )
