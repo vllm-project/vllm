@@ -87,6 +87,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -113,6 +114,8 @@ from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     AsyncPoolingOutput,
     StepTimingCollector,
+    UvaOutputBuffers,
+    UvaOutputSlot,
     new_d2h_stream,
 )
 from vllm.v1.worker.gpu.attn_utils import (
@@ -371,6 +374,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
+        self.uva_output_buffers: UvaOutputBuffers | None = None
 
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
@@ -485,6 +489,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.num_speculative_steps
             + self.model_state.num_new_sampled_tokens_per_step
         )
+        if (
+            self.is_last_pp_rank
+            and not self.is_pooling_model
+            and is_uva_available()
+            and current_platform.is_cuda_alike()
+        ):
+            self.uva_output_buffers = UvaOutputBuffers(
+                max_num_reqs=self.max_num_reqs,
+                max_sampled_tokens=self.decode_query_len,
+                has_speculator=self.speculator is not None,
+                num_slots=max(2, self.vllm_config.max_concurrent_batches) + 1,
+            )
 
         draft_logits = (
             self.speculator.draft_logits
@@ -1838,12 +1854,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
+        uva_slot: UvaOutputSlot | None = None,
+        cu_num_logits: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
         output_bin_counts = None
         if self.is_last_pp_rank:
             assert self.sampler is not None
             output_bin_counts = self.sampler.penalties_state.output_bin_counts
+        uva_sampled_tokens = (
+            uva_slot.sampled_token_ids.uva() if uva_slot is not None else None
+        )
+        uva_num_sampled = uva_slot.num_sampled.uva() if uva_slot is not None else None
+        uva_num_drafted = None
+        uva_num_verified = None
+        if uva_slot is not None and cu_num_logits is not None:
+            assert (
+                uva_slot.num_drafted is not None and uva_slot.num_verified is not None
+            )
+            uva_num_drafted = uva_slot.num_drafted.uva()
+            uva_num_verified = uva_slot.num_verified.uva()
         post_update(
             idx_mapping,
             self.req_states.num_computed_tokens.gpu,
@@ -1857,6 +1887,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.total_len.gpu,
             draft_tokens,
             self.req_states.draft_tokens,
+            uva_sampled_tokens=uva_sampled_tokens,
+            uva_num_sampled=uva_num_sampled,
+            cu_num_logits=cu_num_logits,
+            num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
+            uva_num_drafted=uva_num_drafted,
+            uva_num_verified=uva_num_verified,
         )
 
         self.model_state.postprocess_state(
@@ -2397,22 +2433,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
-        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+        sampled_width = sampler_output.sampled_token_ids.shape[1]
+        use_uva_writeback = (
+            self.uva_output_buffers is not None
+            and input_batch.num_reqs <= self.uva_output_buffers.max_num_reqs
+            and sampled_width <= self.uva_output_buffers.max_sampled_tokens
         )
-        # Start async output copy here so that it can overlap with speculator proposal.
-        async_output = AsyncOutput(
-            model_runner_output=model_runner_output,
-            sampler_output=sampler_output,
-            num_sampled_tokens=num_sampled,
-            main_stream=self.main_stream,
-            copy_stream=self.output_copy_stream,
-            check_ep_fault=self.check_ep_fault,
-            pending_aux_output=pending_aux_output,
-            num_drafted_tokens_per_req=num_drafted_tokens_per_req,
-            num_verified_tokens_per_req=num_verified_tokens_per_req,
-            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
-        )
+        take_kv_transfer_results = self.kv_connector.transfer_results_taker()
+        async_output: AsyncOutput | None = None
+        if not use_uva_writeback:
+            num_drafted_tokens_per_req, num_verified_tokens_per_req = (
+                self._get_num_drafted_and_verified(input_batch)
+            )
+            # Start async output copy here so that it can overlap with
+            # kv_connector.post_forward, postprocess_sampled, and speculator
+            # proposal.
+            async_output = AsyncOutput(
+                model_runner_output=model_runner_output,
+                sampler_output=sampler_output,
+                num_sampled_tokens=num_sampled,
+                main_stream=self.main_stream,
+                copy_stream=self.output_copy_stream,
+                check_ep_fault=self.check_ep_fault,
+                pending_aux_output=pending_aux_output,
+                num_drafted_tokens_per_req=num_drafted_tokens_per_req,
+                num_verified_tokens_per_req=num_verified_tokens_per_req,
+                take_kv_transfer_results=take_kv_transfer_results,
+            )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
         defer_kv_finalize = self.speculator is not None
@@ -2438,18 +2485,58 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
-        # Postprocess results and update request states.
-        # NOTE: This is intentionally done after creating the AsyncOutput,
-        # ensuring that `copy_event` is recorded before calling postprocess.
-        # This sequencing may slightly reduce latency as async D2H copy does not
-        # need to wait for the postprocess to finish.
-        self.postprocess_sampled(
-            input_batch.idx_mapping,
-            sampler_output.sampled_token_ids,
-            num_sampled,
-            num_rejected,
-            input_batch.query_start_loc,
-        )
+        if use_uva_writeback:
+            assert self.uva_output_buffers is not None
+            has_draft_stats = (
+                self.speculator is not None
+                and input_batch.num_draft_tokens_per_req is not None
+            )
+            uva_slot = self.uva_output_buffers.acquire()
+            try:
+                # Fuse sampling output + spec-decode stats writeback into
+                # post_update on main_stream so the common decode path avoids
+                # per-step D2H memcpy launches and cross-stream waits.
+                self.postprocess_sampled(
+                    input_batch.idx_mapping,
+                    sampler_output.sampled_token_ids,
+                    num_sampled,
+                    num_rejected,
+                    input_batch.query_start_loc,
+                    uva_slot=uva_slot,
+                    cu_num_logits=(
+                        input_batch.cu_num_logits if has_draft_stats else None
+                    ),
+                )
+                async_output = AsyncOutput(
+                    model_runner_output=model_runner_output,
+                    sampler_output=sampler_output,
+                    num_sampled_tokens=num_sampled,
+                    main_stream=self.main_stream,
+                    copy_stream=self.output_copy_stream,
+                    check_ep_fault=self.check_ep_fault,
+                    pending_aux_output=pending_aux_output,
+                    take_kv_transfer_results=take_kv_transfer_results,
+                    uva_slot=uva_slot,
+                    has_draft_stats=has_draft_stats,
+                )
+            except Exception:
+                uva_slot.event.record(self.main_stream)
+                uva_slot.release()
+                raise
+        else:
+            # Postprocess results and update request states.
+            # NOTE: This is intentionally done after creating the AsyncOutput,
+            # ensuring that `copy_event` is recorded before calling postprocess.
+            # This sequencing may slightly reduce latency as async D2H copy does
+            # not need to wait for the postprocess to finish.
+            self.postprocess_sampled(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch.query_start_loc,
+            )
+        assert async_output is not None
 
         if self.speculator is not None:
             assert self.sampler is not None
