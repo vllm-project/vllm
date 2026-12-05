@@ -104,3 +104,26 @@ def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
         rtol=1e-2,
         atol=1e-4,
     )
+
+
+def test_modernbert_classifier_activation(hf_runner, vllm_runner) -> None:
+    """The ModernBERT seq-cls head must use `config.classifier_activation`
+    (`silu` in this checkpoint), not a hardcoded GELU."""
+    model = "ibm-granite/granite-embedding-reranker-english-r2"
+    query = "What is the capital of France?"
+    documents = [
+        "Paris is the capital and largest city of France.",
+        "France is a country in Western Europe.",
+        "Lyon is the third-largest city in France.",
+        "William Shakespeare wrote Hamlet in the early seventeenth century.",
+    ]
+
+    with hf_runner(model, dtype="float", is_cross_encoder=True) as hf_model:
+        hf_scores = hf_model.predict([[query, doc] for doc in documents]).cpu()
+
+    with vllm_runner(
+        model, runner="pooling", dtype="float", max_model_len=512
+    ) as vllm_model:
+        vllm_scores = torch.tensor(vllm_model.score(query, documents))
+
+    torch.testing.assert_close(vllm_scores, hf_scores, rtol=0, atol=1e-3)
