@@ -886,10 +886,15 @@ class Qwen3_VisionTransformer(nn.Module):
                 grid_thw_list = grid_thw
             else:
                 grid_thw_list = grid_thw.tolist()
-            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            local_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            pos_embeds = local_metadata.pop("pos_embeds")
+            encoder_metadata = local_metadata
+        else:
+            # Keep caller-owned metadata intact for CUDA graph replay.
+            pos_embeds = encoder_metadata["pos_embeds"]
 
-        pos_embeds = encoder_metadata["pos_embeds"]
         hidden_states = hidden_states + pos_embeds
+        del pos_embeds
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []
