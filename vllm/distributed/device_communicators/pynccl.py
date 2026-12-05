@@ -274,19 +274,46 @@ class PyNcclCommunicator:
             self.available = False
             self.disabled = True
 
-    def bind_stream(self, stream: torch.cuda.Stream) -> None:
-        """Give the collectives issued on `stream` their own communicator, so
-        they never share one with collectives on a concurrent stream. Collective."""
-        if self.disabled or stream.cuda_stream in self._stream_comms:
-            return
-        assert self.group is not None
-        self._stream_comms[stream.cuda_stream] = PyNcclCommunicator(
-            self.group, self.device
+    def _stream_handle(self, stream: torch.Stream) -> int:
+        if isinstance(stream, torch.Stream):
+            stream_device = stream.device
+            if stream_device != self.device:
+                raise ValueError(
+                    f"Stream device {stream_device} does not match "
+                    f"communicator device {self.device}"
+                )
+            handle = getattr(stream, "cuda_stream", None)
+            if handle is None:
+                handle = getattr(stream, "native_handle", None)
+            if handle is not None:
+                return int(handle)
+
+        raise TypeError(
+            f"Unsupported stream type: {type(stream)}. "
+            "Expected torch.cuda.Stream or torch.Stream."
         )
 
-    def _comm_for(self, stream) -> ncclComm_t:
-        stream_comm = self._stream_comms.get(stream.cuda_stream)
+    def bind_stream(self, stream: torch.Stream) -> None:
+        """Give the collectives issued on `stream` their own communicator, so
+        they never share one with collectives on a concurrent stream. Collective."""
+        if self.disabled:
+            return
+        stream_handle = self._stream_handle(stream)
+        if stream_handle in self._stream_comms:
+            return
+        assert self.group is not None
+        self._stream_comms[stream_handle] = PyNcclCommunicator(self.group, self.device)
+
+    def _comm_for(self, stream: torch.Stream | int) -> ncclComm_t:
+        handle = stream if type(stream) is int else self._stream_handle(stream)
+        stream_comm = self._stream_comms.get(handle)
         return self.comm if stream_comm is None else stream_comm.comm
+
+    def _resolve_stream(
+        self, stream: torch.Stream | None
+    ) -> tuple[ncclComm_t, cudaStream_t]:
+        handle = self._stream_handle(current_stream() if stream is None else stream)
+        return self._comm_for(handle), cudaStream_t(handle)
 
     def all_reduce(
         self,
@@ -308,16 +335,15 @@ class PyNcclCommunicator:
         if out_tensor is None:
             out_tensor = torch.empty_like(in_tensor)
 
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
             in_tensor.numel(),
             ncclDataTypeEnum.from_torch(in_tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
         return out_tensor
 
@@ -333,15 +359,14 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclAllGather(
             buffer_type(input_tensor.data_ptr()),
             buffer_type(output_tensor.data_ptr()),
             input_tensor.numel(),
             ncclDataTypeEnum.from_torch(input_tensor.dtype),
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
 
     def all_gatherv(
@@ -360,9 +385,8 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
         assert output_tensor.shape[0] == sum(sizes)
+        comm, nccl_stream = self._resolve_stream(stream)
         split_offset = 0
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
@@ -373,8 +397,8 @@ class PyNcclCommunicator:
                 dst_slice.numel(),
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),
                 root,
-                self._comm_for(stream),
-                cudaStream_t(stream.cuda_stream),
+                comm,
+                nccl_stream,
             )
             split_offset += split_size
         self.nccl.ncclGroupEnd()
@@ -395,16 +419,15 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclReduceScatter(
             buffer_type(input_tensor.data_ptr()),
             buffer_type(output_tensor.data_ptr()),
             output_tensor.numel(),
             ncclDataTypeEnum.from_torch(input_tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
 
     def reduce_scatterv(
@@ -424,9 +447,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
-
+        comm, nccl_stream = self._resolve_stream(stream)
         split_offset = 0
         self.nccl.ncclGroupStart()
         for root, split_size in enumerate(sizes):
@@ -438,8 +459,8 @@ class PyNcclCommunicator:
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),
                 ncclRedOpTypeEnum.from_torch(op),
                 root,
-                self._comm_for(stream),
-                cudaStream_t(stream.cuda_stream),
+                comm,
+                nccl_stream,
             )
             split_offset += split_size
         self.nccl.ncclGroupEnd()
@@ -458,8 +479,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclReduce(
             buffer_type(input_tensor.data_ptr()),
             buffer_type(output_tensor.data_ptr()),
@@ -467,8 +487,8 @@ class PyNcclCommunicator:
             ncclDataTypeEnum.from_torch(input_tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
             root,
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
 
     def scatter(
@@ -485,8 +505,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the output tensor is on {output_tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclGroupStart()
         if self.rank == root:
             split_offset = 0
@@ -498,10 +517,10 @@ class PyNcclCommunicator:
                 if dst == root:
                     output_tensor.copy_(chunk)
                 else:
-                    self.send(chunk, dst, stream)
+                    self._send(chunk, dst, comm, nccl_stream)
                 split_offset += split_size
         elif sizes[self.rank] > 0:
-            self.recv(output_tensor, root, stream)
+            self._recv(output_tensor, root, comm, nccl_stream)
         self.nccl.ncclGroupEnd()
 
     def all_to_all_single(
@@ -524,9 +543,7 @@ class PyNcclCommunicator:
             f"but the input tensor is on {input_tensor.device}"
         )
         assert input_tensor.is_contiguous() and output_tensor.is_contiguous()
-        if stream is None:
-            stream = current_stream()
-        nccl_stream = cudaStream_t(stream.cuda_stream)
+        comm, nccl_stream = self._resolve_stream(stream)
         nccl_dtype = ncclDataTypeEnum.from_torch(input_tensor.dtype)
         row_numel = input_tensor[0].numel() if input_tensor.dim() > 1 else 1
         row_bytes = row_numel * input_tensor.element_size()
@@ -542,7 +559,7 @@ class PyNcclCommunicator:
                     send_rows * row_numel,
                     nccl_dtype,
                     peer,
-                    self._comm_for(stream),
+                    comm,
                     nccl_stream,
                 )
             if recv_rows > 0:
@@ -551,22 +568,24 @@ class PyNcclCommunicator:
                     recv_rows * row_numel,
                     nccl_dtype,
                     peer,
-                    self._comm_for(stream),
+                    comm,
                     nccl_stream,
                 )
             send_ptr += send_rows * row_bytes
             recv_ptr += recv_rows * row_bytes
         self.nccl.ncclGroupEnd()
 
-    def send(self, tensor: torch.Tensor, dst: int, stream=None):
-        if self.disabled:
-            return
+    def _send(
+        self,
+        tensor: torch.Tensor,
+        dst: int,
+        comm: ncclComm_t,
+        nccl_stream: cudaStream_t,
+    ):
         assert tensor.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
         if tensor.dtype in [
             torch.float8_e5m2,
             torch.float8_e4m3fn,
@@ -581,19 +600,27 @@ class PyNcclCommunicator:
             tensor.numel(),
             nccl_dtype,
             dst,
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
 
-    def recv(self, tensor: torch.Tensor, src: int, stream=None):
+    def send(self, tensor: torch.Tensor, dst: int, stream=None):
         if self.disabled:
             return
+        comm, nccl_stream = self._resolve_stream(stream)
+        self._send(tensor, dst, comm, nccl_stream)
+
+    def _recv(
+        self,
+        tensor: torch.Tensor,
+        src: int,
+        comm: ncclComm_t,
+        nccl_stream: cudaStream_t,
+    ):
         assert tensor.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
         if tensor.dtype in [
             torch.float8_e5m2,
             torch.float8_e4m3fn,
@@ -608,9 +635,15 @@ class PyNcclCommunicator:
             tensor.numel(),
             nccl_dtype,
             src,
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
+
+    def recv(self, tensor: torch.Tensor, src: int, stream=None):
+        if self.disabled:
+            return
+        comm, nccl_stream = self._resolve_stream(stream)
+        self._recv(tensor, src, comm, nccl_stream)
 
     def broadcast(self, tensor: torch.Tensor, src: int, stream=None):
         if self.disabled:
@@ -619,8 +652,6 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        if stream is None:
-            stream = current_stream()
         if src == self.rank:
             sendbuff = buffer_type(tensor.data_ptr())
             # NCCL requires the sender also to have a receive buffer
@@ -628,14 +659,15 @@ class PyNcclCommunicator:
         else:
             sendbuff = buffer_type()
             recvbuff = buffer_type(tensor.data_ptr())
+        comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclBroadcast(
             sendbuff,
             recvbuff,
             tensor.numel(),
             ncclDataTypeEnum.from_torch(tensor.dtype),
             src,
-            self._comm_for(stream),
-            cudaStream_t(stream.cuda_stream),
+            comm,
+            nccl_stream,
         )
 
     def group_start(self):
@@ -686,13 +718,12 @@ class PyNcclCommunicator:
     def batch_isend_irecv(self, p2p_ops: list, stream=None):
         if self.disabled:
             return
-        if stream is None:
-            stream = current_stream()
+        comm, nccl_stream = self._resolve_stream(stream)
         self.group_start()
         for op in p2p_ops:
             if op.op is torch.distributed.isend:
-                self.send(op.tensor, op.group_peer, stream)
+                self._send(op.tensor, op.group_peer, comm, nccl_stream)
             elif op.op is torch.distributed.irecv:
-                self.recv(op.tensor, op.group_peer, stream)
+                self._recv(op.tensor, op.group_peer, comm, nccl_stream)
 
         self.group_end()
