@@ -33,9 +33,9 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
-use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
+use vllm_engine_core_client::{DataParallelLbPolicy, TransportMode};
 use vllm_managed_engine::ManagedEngineConfig;
 use vllm_managed_engine::cli::{
     ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
@@ -779,6 +779,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub disable_log_stats: bool,
 
+    /// How requests without an explicit data-parallel rank are spread over
+    /// the data-parallel engines: `load` sends each to the least-loaded
+    /// engine; `prefix-affinity` keeps requests that continue a prompt prefix
+    /// on the engine that was sent it unless that engine is overloaded.
+    #[arg(long, default_value_t)]
+    #[serde(default)]
+    pub data_parallel_lb_policy: DataParallelLbPolicy,
+
     /// Custom Prometheus histogram bucket boundaries, as a JSON mapping from
     /// bucket-family key to a list of strictly increasing, positive, finite
     /// upper bounds. When a family key is present, its list replaces the
@@ -1280,6 +1288,7 @@ impl SharedRuntimeArgs {
             disable_request_id_randomization: self.disable_request_id_randomization,
             manages_engine,
             profiler: self.profiler(),
+            data_parallel_lb_policy: self.data_parallel_lb_policy,
         }
     }
 

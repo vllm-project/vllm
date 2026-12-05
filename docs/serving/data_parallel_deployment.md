@@ -83,6 +83,8 @@ There are several notable differences when using Ray:
 
 Currently, the internal DP load balancing is done within the API server process(es) and is based on the running and waiting queues in each of the engines. This could be made more sophisticated in future by incorporating KV cache aware logic.
 
+With the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), `--data-parallel-lb-policy prefix-affinity` sends a request that continues a prompt prefix, such as the next turn of a multi-turn conversation, to the engine whose prefix cache already holds that prefix, unless that engine is short of KV cache space or far busier than the others; requests with a new prefix go to the engine with the fewest requests in flight. The default policy, `load`, balances by the engines' queues as described above.
+
 When deploying large DP sizes using this method, the API server process can become a bottleneck. In this case, the orthogonal `--api-server-count` command line option can be used to scale this out (for example `--api-server-count=4`). This is transparent to users - a single HTTP endpoint / port is still exposed. Note that this API server scale-out is "internal" and still confined to the "head" node.
 
 <figure markdown="1">

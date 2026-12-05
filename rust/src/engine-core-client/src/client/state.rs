@@ -4,11 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use tracing::trace;
+use tracing::{debug, info, trace, warn};
 
 use crate::EngineId;
+use crate::client::dp_affinity::{
+    AffinityConfig, AffinityKeys, AffinityRouter, Choice, EngineLoad, MAX_ENGINES,
+};
 use crate::client::output_channel::output_channel;
 pub(crate) use crate::client::output_channel::{OutputReceiver, OutputSender};
 use crate::client::stream::EngineCoreStreamOutput;
@@ -41,6 +45,9 @@ struct TrackedRequest {
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
     observer: Option<Box<dyn RequestObserver>>,
+    /// Prompt tokens counted in the engine's in-flight token load (DP
+    /// prefix affinity only; 0 otherwise).
+    prompt_tokens: u64,
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -90,6 +97,16 @@ struct EngineRoutingState {
     admitted_since_stats: usize,
     /// Identifies admissions made after the latest scheduler snapshot.
     stats_generation: u64,
+    /// DP prefix affinity only: prompt tokens of this frontend's in-flight
+    /// requests on the engine.
+    inflight_tokens: u64,
+    /// DP prefix affinity only: the engine's latest KV-cache usage and when
+    /// it arrived.
+    kv_cache_usage: Option<(f64, Instant)>,
+    /// The engine's KV capacity in tokens, if known.
+    capacity_tokens: Option<u64>,
+    /// The engine's `max_num_seqs`.
+    max_num_seqs: u64,
 }
 
 impl EngineRoutingState {
@@ -104,6 +121,20 @@ impl EngineRoutingState {
         };
 
         self.inflight.max(stats.running + stats.waiting + self.admitted_since_stats)
+    }
+
+    /// What DP prefix affinity sees of this engine at `now`. A KV-usage
+    /// report older than [`KV_USAGE_MAX_AGE`] is ignored.
+    fn engine_load(&self, now: Instant) -> EngineLoad {
+        EngineLoad {
+            tokens: self.inflight_tokens,
+            requests: self.routing_score() as u64,
+            kv_usage: (self.kv_cache_usage)
+                .filter(|(_, at)| now.saturating_duration_since(*at) <= KV_USAGE_MAX_AGE)
+                .map(|(usage, _)| usage),
+            capacity_tokens: self.capacity_tokens,
+            max_num_seqs: self.max_num_seqs,
+        }
     }
 
     /// Record one request admitted to this engine.
@@ -149,19 +180,160 @@ pub struct RequestRegistry {
     requests: HashMap<String, TrackedRequest>,
     active_lora_requests: usize,
     routing_per_engine: BTreeMap<EngineId, EngineRoutingState>,
+    /// Prefix affinity (`--data-parallel-lb-policy prefix-affinity` and more
+    /// than one engine); `None` = the least-loaded routing above.
+    affinity: Option<PrefixAffinity>,
+}
+
+/// A KV-usage report older than this is not used for routing.
+const KV_USAGE_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// DP prefix-affinity state of the registry: the router, the engine order
+/// its bit masks use, and its logs.
+#[derive(Debug)]
+struct PrefixAffinity {
+    router: AffinityRouter,
+    /// Engines in the router's order (the registry's map order).
+    engines: Vec<EngineId>,
+    start: Instant,
+    last_stats_log: Instant,
+}
+
+impl PrefixAffinity {
+    fn new(config: AffinityConfig, engines: Vec<EngineId>) -> Option<Self> {
+        if engines.len() < 2 {
+            info!("DP prefix affinity: one engine, nothing to route; off");
+            return None;
+        }
+        if engines.len() > MAX_ENGINES {
+            warn!(
+                engines = engines.len(),
+                "DP prefix affinity supports at most {MAX_ENGINES} engines; off"
+            );
+            return None;
+        }
+        info!(
+            engines = ?engines.iter().map(EngineId::engine_index).collect::<Vec<_>>(),
+            config = ?config,
+            "DP prefix affinity on"
+        );
+        let now = Instant::now();
+        Some(Self {
+            router: AffinityRouter::new(config),
+            engines,
+            start: now,
+            last_stats_log: now,
+        })
+    }
+
+    fn now_s(&self, now: Instant) -> u32 {
+        now.saturating_duration_since(self.start).as_secs().min(u32::MAX as u64) as u32
+    }
+
+    fn position(&self, engine_id: &EngineId) -> Option<usize> {
+        self.engines.iter().position(|id| id == engine_id)
+    }
+
+    /// Log the decision and, when due, the periodic summary (debug level).
+    fn log(
+        &mut self,
+        request_id: &str,
+        keys: &AffinityKeys,
+        choice: &Choice,
+        loads: &[EngineLoad],
+    ) {
+        let engine_index = |pos: usize| self.engines[pos].engine_index().unwrap_or(pos as u32);
+        debug!(
+            request_id,
+            engine = engine_index(choice.engine),
+            decision = choice.decision.as_str(),
+            by_requests = choice.rows_eligible.is_some_and(|m| m != 0),
+            prompt_tokens = keys.prompt_tokens,
+            matched_tokens = choice.matched_tokens,
+            best_matched_tokens = choice.best_matched_tokens,
+            "DP prefix affinity decision"
+        );
+        let interval = self.router.config.stats_interval;
+        let now = Instant::now();
+        if interval.is_zero() || now.saturating_duration_since(self.last_stats_log) < interval {
+            return;
+        }
+        self.last_stats_log = now;
+        let c = self.router.counters;
+        let per_engine = (loads.iter().enumerate())
+            .map(|(pos, l)| {
+                format!(
+                    "{}: {} tok {} req kv {:.3} load {:.3}",
+                    engine_index(pos),
+                    l.tokens,
+                    l.requests,
+                    l.kv_share(),
+                    l.load()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        debug!(
+            requests = c.total(),
+            sticky = c.sticky,
+            new = c.new,
+            new_by_requests = c.new_by_rows,
+            nokey = c.nokey,
+            spill_kv = c.spill_kv,
+            spill_load = c.spill_load,
+            stay_overloaded = c.stay_overloaded,
+            pinned = c.pinned,
+            matched_share = %format!(
+                "{:.4}",
+                c.matched_tokens as f64 / c.prompt_tokens.max(1) as f64
+            ),
+            table = self.router.table_len(),
+            engines = %per_engine,
+            "DP prefix affinity"
+        );
+    }
 }
 
 impl RequestRegistry {
     pub fn new(engines: &[ConnectedEngine]) -> Self {
+        Self::with_affinity(engines, None)
+    }
+
+    /// As [`Self::new`], routing by prefix affinity with the settings
+    /// `affinity` (`None` = least-loaded routing).
+    pub(crate) fn with_affinity(
+        engines: &[ConnectedEngine],
+        affinity: Option<AffinityConfig>,
+    ) -> Self {
+        let routing_per_engine: BTreeMap<EngineId, EngineRoutingState> = engines
+            .iter()
+            .map(|engine| {
+                let ready = &engine.ready_response;
+                let blocks = ready.num_gpu_blocks.checked_mul(ready.block_size).filter(|&t| t > 0);
+                let state = EngineRoutingState {
+                    capacity_tokens: ready.kv_cache_size_tokens.or(blocks),
+                    max_num_seqs: ready.max_num_seqs,
+                    ..EngineRoutingState::default()
+                };
+                (engine.engine_id.clone(), state)
+            })
+            .collect();
+        let affinity = affinity.and_then(|config| {
+            PrefixAffinity::new(config, routing_per_engine.keys().cloned().collect())
+        });
         Self {
             closed: false,
             requests: HashMap::default(),
             active_lora_requests: 0,
-            routing_per_engine: engines
-                .iter()
-                .map(|engine| (engine.engine_id.clone(), EngineRoutingState::default()))
-                .collect(),
+            routing_per_engine,
+            affinity,
         }
+    }
+
+    /// `(block_tokens, max_tokens)` of the affinity keys, or `None` when DP
+    /// prefix affinity is off.
+    pub fn affinity_key_settings(&self) -> Option<(usize, usize)> {
+        (self.affinity.as_ref()).map(|a| (a.router.config.block_tokens, a.router.config.max_tokens))
     }
 
     /// Register a newly added request. Create the per-request output channel
@@ -173,6 +345,7 @@ impl RequestRegistry {
     ///
     /// `stream_interval` sets how many new tokens the channel batches into one
     /// delivery after the first output; see [`OutputSender::send`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn register(
         &mut self,
         request_id: String,
@@ -180,11 +353,44 @@ impl RequestRegistry {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
     ) -> Result<(EngineId, OutputReceiver)> {
+        self.register_routed(
+            request_id,
+            lora_name,
+            data_parallel_rank,
+            stream_interval,
+            None,
+        )
+    }
+
+    /// As [`Self::register`], with the request's DP prefix-affinity keys.
+    /// With affinity on, a request without an explicit rank is placed by
+    /// [`AffinityRouter`] and its prompt tokens count in its engine's load;
+    /// with affinity off the keys are ignored.
+    pub fn register_routed(
+        &mut self,
+        request_id: String,
+        lora_name: Option<String>,
+        data_parallel_rank: Option<u32>,
+        stream_interval: NonZeroU32,
+        affinity_keys: Option<AffinityKeys>,
+    ) -> Result<(EngineId, OutputReceiver)> {
         if self.requests.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
         }
 
-        let engine_id = self.choose_engine_for_request(data_parallel_rank)?;
+        let (engine_id, prompt_tokens) = match affinity_keys.filter(|_| self.affinity.is_some()) {
+            // An explicit rank still wins; the router only records it.
+            Some(keys) if data_parallel_rank.is_some() => {
+                let engine_id = self.choose_engine_for_request(data_parallel_rank)?;
+                self.choose_engine_by_affinity(&request_id, &keys, Some(&engine_id));
+                (engine_id, keys.prompt_tokens)
+            }
+            Some(keys) => {
+                let engine_id = self.choose_engine_by_affinity(&request_id, &keys, None);
+                (engine_id, keys.prompt_tokens)
+            }
+            None => (self.choose_engine_for_request(data_parallel_rank)?, 0),
+        };
         let (tx, rx) = output_channel(stream_interval);
         let lora = lora_name.map(|adapter_name| LoraRequestState {
             adapter_name,
@@ -198,6 +404,7 @@ impl RequestRegistry {
             .get_mut(&engine_id)
             .expect("request registry must track all known engines");
         let admission_stats_generation = state.record_admission();
+        state.inflight_tokens += prompt_tokens;
 
         self.requests.insert(
             request_id,
@@ -207,6 +414,7 @@ impl RequestRegistry {
                 lora,
                 admission_stats_generation,
                 observer: None,
+                prompt_tokens,
             },
         );
 
@@ -241,6 +449,39 @@ impl RequestRegistry {
             .min_by_key(|(_, state)| state.routing_score())
             .map(|(engine_id, _)| engine_id.clone())
             .expect("request registry must contain at least one engine"))
+    }
+
+    /// DP prefix-affinity placement (see `dp_affinity.rs`). With `pinned`
+    /// (an explicit `X-data-parallel-rank`), only record that the request's
+    /// prefix went to that engine.
+    fn choose_engine_by_affinity(
+        &mut self,
+        request_id: &str,
+        keys: &AffinityKeys,
+        pinned: Option<&EngineId>,
+    ) -> EngineId {
+        let Self {
+            affinity,
+            routing_per_engine,
+            ..
+        } = self;
+        let affinity = affinity.as_mut().expect("DP prefix affinity is on");
+        let now = Instant::now();
+        let loads: Vec<EngineLoad> = (affinity.engines.iter())
+            .map(|id| routing_per_engine[id].engine_load(now))
+            .collect();
+        let now_s = affinity.now_s(now);
+        let choice = match pinned {
+            Some(id) => {
+                let Some(pos) = affinity.position(id) else {
+                    return id.clone();
+                };
+                affinity.router.record_pinned(keys, pos, loads.len(), now_s)
+            }
+            None => affinity.router.route(keys, &loads, now_s),
+        };
+        affinity.log(request_id, keys, &choice, &loads);
+        affinity.engines[choice.engine].clone()
     }
 
     /// Filter the given request IDs to the subset that are still tracked as
@@ -351,6 +592,13 @@ impl RequestRegistry {
     /// routing state. Returns `false` if the engine is unknown to the
     /// client.
     pub fn apply_scheduler_stats(&mut self, engine_index: u32, stats: &SchedulerStats) -> bool {
+        if self.affinity.is_some()
+            && let Ok(index) = u16::try_from(engine_index)
+            && let Some(state) =
+                self.routing_per_engine.get_mut(&EngineId::from_engine_index(index))
+        {
+            state.kv_cache_usage = Some((stats.kv_cache_usage, Instant::now()));
+        }
         self.apply_scheduler_counts(
             engine_index,
             EngineLoadSnapshot {
@@ -411,10 +659,12 @@ impl RequestRegistry {
         if tracked.lora.is_some() {
             self.active_lora_requests -= 1;
         }
-        self.routing_per_engine
+        let state = self
+            .routing_per_engine
             .get_mut(&tracked.engine_id)
-            .expect("request registry must track all known engines")
-            .record_removal(tracked.admission_stats_generation);
+            .expect("request registry must track all known engines");
+        state.record_removal(tracked.admission_stats_generation);
+        state.inflight_tokens = state.inflight_tokens.saturating_sub(tracked.prompt_tokens);
         Some((tracked.sender, tracked.engine_id))
     }
 
@@ -1392,5 +1642,160 @@ mod tests {
         registry.unregister_many([call_id, 42, 9999]);
 
         assert!(!registry.contains(call_id));
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use super::RequestRegistry;
+    use crate::EngineId;
+    use crate::client::dp_affinity::{AffinityConfig, AffinityKeys, prompt_keys};
+    use crate::mock_engine::default_ready_response;
+    use crate::protocol::stats::SchedulerStats;
+    use crate::transport::ConnectedEngine;
+
+    fn engines(ranks: &[u16]) -> Vec<ConnectedEngine> {
+        (ranks.iter())
+            .map(|&rank| ConnectedEngine {
+                engine_id: EngineId::from_engine_index(rank),
+                ready_response: default_ready_response(),
+            })
+            .collect()
+    }
+
+    fn affinity_registry(ranks: &[u16]) -> RequestRegistry {
+        let config = AffinityConfig {
+            block_tokens: 16,
+            stats_interval: Duration::ZERO,
+            slack: 0.05,
+            new_by_requests: false,
+            ..AffinityConfig::default()
+        };
+        RequestRegistry::with_affinity(&engines(ranks), Some(config))
+    }
+
+    /// Prompt of `len` tokens of session `session`: a unique first token,
+    /// then content that later turns extend.
+    fn keys(session: u32, len: usize) -> Option<AffinityKeys> {
+        let tokens: Vec<u32> = (0..len as u32)
+            .map(|i| match i {
+                0 => 1_000_000 + session,
+                _ => (i.wrapping_mul(7919) ^ session.wrapping_mul(104_729)) % 150_000,
+            })
+            .collect();
+        Some(prompt_keys(&tokens, &[], 16, 0))
+    }
+
+    fn route(
+        registry: &mut RequestRegistry,
+        id: &str,
+        rank: Option<u32>,
+        k: Option<AffinityKeys>,
+    ) -> EngineId {
+        registry
+            .register_routed(id.to_string(), None, rank, NonZeroU32::MIN, k)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn affinity_keeps_each_sessions_turns_on_one_engine() {
+        let mut registry = affinity_registry(&[0, 1]);
+        let a1 = route(&mut registry, "a1", None, keys(1, 100));
+        let b1 = route(&mut registry, "b1", None, keys(2, 100));
+        assert_ne!(a1, b1, "the second session goes to the idle engine");
+        drop(registry.finish_many(&["a1".to_string(), "b1".to_string()]));
+        // A pinned request makes a1's engine busier; both sessions come back.
+        route(&mut registry, "pin", a1.engine_index(), None);
+        let a2 = route(&mut registry, "a2", None, keys(1, 150));
+        let b2 = route(&mut registry, "b2", None, keys(2, 150));
+        assert_eq!((&a2, &b2), (&a1, &b1));
+        // In-flight prompt tokens are counted per engine and released.
+        assert_eq!(registry.routing_per_engine[&a1].inflight_tokens, 150);
+        drop(registry.remove("a2"));
+        assert_eq!(registry.routing_per_engine[&a1].inflight_tokens, 0);
+        let counters = registry.affinity.as_ref().unwrap().router.counters;
+        assert_eq!((counters.new, counters.sticky), (2, 2));
+    }
+
+    #[test]
+    fn affinity_explicit_rank_wins_and_is_followed() {
+        let mut registry = affinity_registry(&[0, 1, 2]);
+        let pinned = route(&mut registry, "p1", Some(2), keys(5, 64));
+        assert_eq!(pinned.engine_index(), Some(2));
+        drop(registry.remove("p1"));
+        let next = route(&mut registry, "p2", None, keys(5, 96));
+        assert_eq!(next.engine_index(), Some(2));
+        let unknown =
+            registry.register_routed("p3".into(), None, Some(7), NonZeroU32::MIN, keys(5, 96));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn affinity_off_ignores_keys() {
+        let engines = engines(&[0, 1]);
+        let mut with_keys = RequestRegistry::with_affinity(&engines, None);
+        let mut without = RequestRegistry::with_affinity(&engines, None);
+        assert!(with_keys.affinity_key_settings().is_none());
+        for i in 0..6u32 {
+            let a = route(&mut with_keys, &format!("r{i}"), None, keys(i, 100));
+            let (b, _) = without.register(format!("r{i}"), None, None, NonZeroU32::MIN).unwrap();
+            assert_eq!(a, b);
+        }
+        let tokens: u64 = with_keys.routing_per_engine.values().map(|s| s.inflight_tokens).sum();
+        assert_eq!(tokens, 0);
+    }
+
+    #[test]
+    fn affinity_places_new_sessions_by_reported_kv_usage() {
+        let mut registry = affinity_registry(&[0, 1]);
+        assert_eq!(registry.affinity_key_settings(), Some((16, 0)));
+        let stats = |kv_cache_usage| SchedulerStats {
+            kv_cache_usage,
+            ..SchedulerStats::default()
+        };
+        assert!(registry.apply_scheduler_stats(0, &stats(0.7)));
+        assert!(registry.apply_scheduler_stats(1, &stats(0.2)));
+        let engine = route(&mut registry, "n1", None, keys(9, 64));
+        assert_eq!(engine.engine_index(), Some(1));
+    }
+
+    #[test]
+    fn affinity_rows_places_new_sessions_on_the_fewest_requests() {
+        let stats = |kv_cache_usage, num_running_reqs| SchedulerStats {
+            kv_cache_usage,
+            num_running_reqs,
+            ..SchedulerStats::default()
+        };
+        // Engine 0: low KV, 40 requests running; engine 1: higher KV, 10.
+        for (rows, want) in [(false, 0), (true, 1)] {
+            let config = AffinityConfig {
+                block_tokens: 16,
+                stats_interval: Duration::ZERO,
+                new_by_requests: rows,
+                ..AffinityConfig::default()
+            };
+            let mut registry = RequestRegistry::with_affinity(&engines(&[0, 1]), Some(config));
+            assert!(registry.apply_scheduler_stats(0, &stats(0.2, 40)));
+            assert!(registry.apply_scheduler_stats(1, &stats(0.6, 10)));
+            let engine = route(&mut registry, "n1", None, keys(9, 64));
+            assert_eq!(engine.engine_index(), Some(want), "rows {rows}");
+            let counters = registry.affinity.as_ref().unwrap().router.counters;
+            assert_eq!(counters.new_by_rows, u64::from(rows));
+        }
+    }
+
+    #[test]
+    fn affinity_needs_two_engines() {
+        let config = Some(AffinityConfig::default());
+        assert!(
+            RequestRegistry::with_affinity(&engines(&[0]), config.clone())
+                .affinity
+                .is_none()
+        );
+        assert!(RequestRegistry::with_affinity(&engines(&[0, 1]), config).affinity.is_some());
     }
 }

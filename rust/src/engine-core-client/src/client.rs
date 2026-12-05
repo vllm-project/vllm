@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::num::NonZeroU32;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +12,7 @@ use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace};
@@ -29,6 +32,7 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod dp_affinity;
 mod health;
 pub(crate) mod imp;
 mod output_channel;
@@ -179,6 +183,50 @@ pub enum CoordinatorMode {
     External { address: String },
 }
 
+/// How the frontend spreads requests that carry no explicit data-parallel
+/// rank over the engines (`--data-parallel-lb-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, DeserializeFromStr, SerializeDisplay)]
+pub enum DataParallelLbPolicy {
+    /// The least-loaded engine.
+    #[default]
+    Load,
+    /// A request that continues a prompt prefix goes to the engine that was
+    /// sent that prefix, unless that engine is overloaded; other requests go
+    /// to a lightly loaded engine.
+    PrefixAffinity,
+}
+
+impl DataParallelLbPolicy {
+    pub const LOAD_LITERAL: &str = "load";
+    pub const PREFIX_AFFINITY_LITERAL: &str = "prefix-affinity";
+}
+
+impl FromStr for DataParallelLbPolicy {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case(Self::LOAD_LITERAL) {
+            Ok(Self::Load)
+        } else if value.eq_ignore_ascii_case(Self::PREFIX_AFFINITY_LITERAL) {
+            Ok(Self::PrefixAffinity)
+        } else {
+            Err(format!(
+                "data-parallel load-balancing policy `{value}` is not implemented \
+                 (expected one of: load, prefix-affinity)"
+            ))
+        }
+    }
+}
+
+impl fmt::Display for DataParallelLbPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Load => Self::LOAD_LITERAL,
+            Self::PrefixAffinity => Self::PREFIX_AFFINITY_LITERAL,
+        })
+    }
+}
+
 /// Configuration for connecting a Rust frontend client to an already running
 /// Python `EngineCoreProc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +249,9 @@ pub struct EngineCoreClientConfig {
     /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
     /// events to this frontend.
     pub assign_kv_event_addresses: bool,
+    /// How requests without an explicit data-parallel rank are spread over
+    /// the engines.
+    pub data_parallel_lb_policy: DataParallelLbPolicy,
 }
 
 impl EngineCoreClientConfig {
@@ -223,6 +274,7 @@ impl EngineCoreClientConfig {
             client_index: 0,
             engine_stats_enabled: true,
             assign_kv_event_addresses: false,
+            data_parallel_lb_policy: DataParallelLbPolicy::Load,
         }
     }
 
@@ -447,6 +499,7 @@ impl EngineCoreClient {
             config.model_name.clone(),
             config.client_index,
             config.engine_stats_enabled,
+            config.data_parallel_lb_policy,
             &engines,
         ));
         let input_watch_task =
@@ -816,12 +869,16 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        // `--data-parallel-lb-policy prefix-affinity`: hash the prompt here,
+        // before the request registry's lock is taken.
+        let affinity_keys = self.inner.affinity_keys(&req);
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
             observer,
+            affinity_keys,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

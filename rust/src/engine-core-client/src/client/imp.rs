@@ -17,6 +17,8 @@ use tracing::{debug, info, trace, warn};
 use vllm_metrics::{LoraInfoExporter, METRICS};
 use zeromq::RouterSendHalf;
 
+use crate::client::DataParallelLbPolicy;
+use crate::client::dp_affinity::{AffinityConfig, AffinityKeys, prompt_keys};
 use crate::client::health::HealthProbes;
 use crate::client::readiness::{Readiness, RecheckGuard};
 use crate::client::state::{
@@ -57,6 +59,9 @@ pub(crate) struct ClientInner {
     scheduler_stats_recorder: Option<SchedulerStatsRecorder>,
     iteration_metrics: BTreeMap<u32, IterationMetricHandles>,
     request_reg: Mutex<RequestRegistry>,
+    /// `(block_tokens, max_tokens)` of the prefix-affinity keys, or `None`
+    /// when the frontend balances by load only.
+    affinity_key_settings: Option<(usize, usize)>,
     utility_reg: Mutex<UtilityRegistry>,
     health_error: ArcSwapOption<Error>,
     health_tx: watch::Sender<bool>,
@@ -79,6 +84,7 @@ impl ClientInner {
         model_name: String,
         client_index: u32,
         engine_stats_enabled: bool,
+        data_parallel_lb_policy: DataParallelLbPolicy,
         engines: &[ConnectedEngine],
     ) -> Self {
         let scheduler_stats_recorder = engine_stats_enabled
@@ -94,6 +100,13 @@ impl ClientInner {
         // Every engine reports the same `max_loras`, validated before the
         // client is built.
         let max_loras = engines[0].ready_response.max_loras;
+        let request_reg = match data_parallel_lb_policy {
+            DataParallelLbPolicy::Load => RequestRegistry::new(engines),
+            DataParallelLbPolicy::PrefixAffinity => {
+                RequestRegistry::with_affinity(engines, Some(AffinityConfig::default()))
+            }
+        };
+        let affinity_key_settings = request_reg.affinity_key_settings();
         Self {
             input_send,
             handle,
@@ -105,7 +118,8 @@ impl ClientInner {
             max_loras,
             scheduler_stats_recorder,
             iteration_metrics,
-            request_reg: Mutex::new(RequestRegistry::new(engines)),
+            request_reg: Mutex::new(request_reg),
+            affinity_key_settings,
             utility_reg: Mutex::new(UtilityRegistry::default()),
             health_error: ArcSwapOption::empty(),
             health_tx: watch::Sender::new(true),
@@ -128,12 +142,29 @@ impl ClientInner {
         }
     }
 
+    /// The prefix-affinity routing keys of a request (its prompt's block
+    /// hashes, salted by its cache salt and LoRA), or `None` when the
+    /// frontend balances by load only. Hashes the whole prompt, so call it
+    /// before taking a lock.
+    pub fn affinity_keys(&self, req: &EngineCoreRequest) -> Option<AffinityKeys> {
+        let (block_tokens, max_tokens) = self.affinity_key_settings?;
+        let tokens = (req.prompt_token_ids.as_ref())
+            .and_then(|ids| ids.to_u32_vec())
+            .unwrap_or_default();
+        let cache_salt = req.cache_salt.as_deref().unwrap_or_default();
+        let lora_name = req.lora_request.as_ref().map_or("", |lora| lora.lora_name.as_str());
+        let salt: [&[u8]; 2] = [cache_salt.as_bytes(), lora_name.as_bytes()];
+        Some(prompt_keys(&tokens, &salt, block_tokens, max_tokens))
+    }
+
     /// Register a newly added request. Return the selected engine id and the
     /// per-request output channel bound to its `request_id`.
     ///
     /// When `data_parallel_rank` is provided, the request is routed to that
     /// specific engine rank, bypassing load balancing. `lora_name` is the
     /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// `affinity_keys` (from [`Self::affinity_keys`]) route it by prefix
+    /// affinity when that policy is on.
     pub fn register_request(
         &self,
         request_id: String,
@@ -141,16 +172,18 @@ impl ClientInner {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
+        affinity_keys: Option<AffinityKeys>,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
+        let registered = registry.register_routed(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
+            affinity_keys,
         )?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);
@@ -726,11 +759,79 @@ mod tests {
             "test-model".to_string(),
             0,
             true,
+            DataParallelLbPolicy::Load,
             &[ConnectedEngine {
                 engine_id: EngineId::from(b"engine-0"),
                 ready_response: default_ready_response(),
             }],
         )
+    }
+
+    /// A client of two engines balancing with `policy`.
+    async fn two_engine_inner(policy: DataParallelLbPolicy) -> ClientInner {
+        let mut socket = RouterSocket::new();
+        socket.bind("tcp://127.0.0.1:0").await.unwrap();
+        let (send, _) = socket.split();
+        let engines: Vec<ConnectedEngine> = (0..2u16)
+            .map(|rank| ConnectedEngine {
+                engine_id: EngineId::from_engine_index(rank),
+                ready_response: default_ready_response(),
+            })
+            .collect();
+        ClientInner::new(
+            send,
+            Handle::current(),
+            "test-model".to_string(),
+            0,
+            true,
+            policy,
+            &engines,
+        )
+    }
+
+    /// Prompt of `len` tokens of `session`: a unique first token, then
+    /// content that later turns extend.
+    fn turn(request_id: &str, session: u32, len: u32) -> EngineCoreRequest {
+        let tokens: Vec<u32> = (0..len)
+            .map(|i| {
+                if i == 0 {
+                    1_000_000 + session
+                } else {
+                    (i * 7919 + session) % 150_000
+                }
+            })
+            .collect();
+        EngineCoreRequest {
+            request_id: request_id.to_string(),
+            prompt_token_ids: Some(tokens.into()),
+            sampling_params: Some(EngineCoreSamplingParams::for_test()),
+            ..Default::default()
+        }
+    }
+
+    /// Route `req` the way `EngineCoreClient::add_request` does.
+    fn route(inner: &ClientInner, req: &EngineCoreRequest, rank: Option<u32>) -> EngineId {
+        let keys = inner.affinity_keys(req);
+        let id = req.request_id.clone();
+        inner.register_request(id, None, rank, NonZeroU32::MIN, None, keys).unwrap().0
+    }
+
+    #[tokio::test]
+    async fn prefix_affinity_policy_keeps_a_session_on_its_engine() {
+        for policy in [
+            DataParallelLbPolicy::Load,
+            DataParallelLbPolicy::PrefixAffinity,
+        ] {
+            let inner = two_engine_inner(policy).await;
+            let affinity = policy == DataParallelLbPolicy::PrefixAffinity;
+            assert_eq!(inner.affinity_keys(&turn("k", 1, 600)).is_some(), affinity);
+            let first = route(&inner, &turn("a1", 1, 600), None);
+            drop(inner.finish_requests(&["a1".to_string()]));
+            // A pinned request makes the first turn's engine the busier one.
+            route(&inner, &turn("pin", 9, 8), first.engine_index());
+            let next = route(&inner, &turn("a2", 1, 900), None);
+            assert_eq!(next == first, affinity, "{policy}");
+        }
     }
 
     #[test]
@@ -752,6 +853,7 @@ mod tests {
                 "test-model".to_string(),
                 0,
                 false,
+                DataParallelLbPolicy::Load,
                 &[ConnectedEngine {
                     engine_id: engine_id.clone(),
                     ready_response: default_ready_response(),

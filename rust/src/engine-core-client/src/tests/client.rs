@@ -340,6 +340,7 @@ fn handshake_test_config(
         client_index,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     }
 }
 
@@ -372,6 +373,7 @@ fn bootstrapped_test_config(
         client_index,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     }
 }
 
@@ -426,6 +428,7 @@ fn client_config_validates_bootstrapped_dp_range() {
         client_index: 0,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     };
     config.validate().expect("frontend may own a subset of global DP ranks");
 

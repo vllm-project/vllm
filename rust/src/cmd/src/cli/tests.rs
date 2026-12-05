@@ -8,7 +8,9 @@ use expect_test::expect;
 use vllm_chat::multimodal::MmModality;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
+use vllm_engine_core_client::{
+    CoordinatorMode as EngineCoreCoordinatorMode, DataParallelLbPolicy, TransportMode,
+};
 use vllm_managed_engine::data_parallel::DataParallelTopology;
 use vllm_server::{
     AdmissionLimits, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
@@ -369,6 +371,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        data_parallel_lb_policy: Load,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -1418,6 +1421,46 @@ fn args_json_reads_env_only_settings() {
     // Inside a flattened group such as `ModelArgs`, the field is named too.
     expect!["invalid JSON arguments: hf_token: hf_token=false is not supported"]
         .assert_eq(&parse(r#","hf_token":false"#).unwrap_err());
+}
+
+#[test]
+fn data_parallel_lb_policy_from_args_json_and_cli() {
+    let parse = |fields: &str| {
+        parse_runtime_args_json(&format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B"{fields}}}"#))
+    };
+    assert_eq!(
+        parse("").unwrap().data_parallel_lb_policy,
+        DataParallelLbPolicy::Load
+    );
+    let args = parse(r#","data_parallel_lb_policy":"prefix-affinity""#).unwrap();
+    assert_eq!(
+        args.data_parallel_lb_policy,
+        DataParallelLbPolicy::PrefixAffinity
+    );
+    assert_eq!(
+        parse(r#","data_parallel_lb_policy":"load""#).unwrap().data_parallel_lb_policy,
+        DataParallelLbPolicy::Load
+    );
+    let error = parse(r#","data_parallel_lb_policy":"round-robin""#).unwrap_err();
+    assert!(error.contains("round-robin"), "{error}");
+
+    let serve = |policy: &str| {
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--data-parallel-lb-policy",
+            policy,
+        ])
+    };
+    let Command::Serve(args) = serve("prefix-affinity").unwrap().command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(
+        args.runtime.data_parallel_lb_policy,
+        DataParallelLbPolicy::PrefixAffinity
+    );
+    assert!(serve("round-robin").is_err());
 }
 
 /// `--log-error-stack` falls back to `VLLM_SERVER_DEV_MODE`. Python leaves the
@@ -2620,6 +2663,7 @@ fn frontend_args_accept_json() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        data_parallel_lb_policy: Load,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -4207,6 +4251,7 @@ fn serve_args_accept_handshake_aliases() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        data_parallel_lb_policy: Load,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -4582,6 +4627,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]
@@ -4740,6 +4786,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 disable_request_id_randomization: false,
                 manages_engine: true,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]
@@ -5005,6 +5052,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 disable_request_id_randomization: false,
                 manages_engine: false,
                 profiler: None,
+                data_parallel_lb_policy: Load,
             },
         }
     "#]]
