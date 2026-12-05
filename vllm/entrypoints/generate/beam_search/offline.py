@@ -197,6 +197,11 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
         outputs = []
         for instance in instances:
+            # Beams still active after the max_tokens loop ran out their token
+            # budget without hitting EOS, a stop string, abort, or max_model_len.
+            for beam in instance.beams:
+                if beam.finish_reason is None:
+                    beam.finish_reason = "length"
             instance.completed.extend(instance.beams)
             sorted_completed = sorted(
                 instance.completed, key=sort_beams_key, reverse=True
