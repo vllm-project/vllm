@@ -25,6 +25,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+from vllm.models.inkling.nvidia.ops.sconv import sconv_commit_tail
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -485,6 +486,30 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 rel_threshold=self.rel_clip,
                 norm_eps=self.eps,
             )
+            if not conv_md.inline_write:
+                assert conv_md.query_start_loc is not None
+                k_off, k_w = conv_state.stream_ranges[K_STREAM]
+                v_off, v_w = conv_state.stream_ranges[V_STREAM]
+                sconv_commit_tail(
+                    k,
+                    positions,
+                    conv_md.query_start_loc,
+                    conv_md.block_table,
+                    conv_state.kv_cache,
+                    conv_md.max_reqs_bound,
+                    k_off,
+                    k_w,
+                )
+                sconv_commit_tail(
+                    v,
+                    positions,
+                    conv_md.query_start_loc,
+                    conv_md.block_table,
+                    conv_state.kv_cache,
+                    conv_md.max_reqs_bound,
+                    v_off,
+                    v_w,
+                )
         if decode_splits:
             assert md is not None
             self._decode_attention(

@@ -42,7 +42,10 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
 )
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+from vllm.models.inkling.nvidia.sconv_swa_attn import (
+    InklingConvModelState,
+    InklingConvState,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -187,6 +190,7 @@ class Inkling2DecoderLayer(nn.Module):
                 kernel_size=config.sconv_kernel_size,
                 prefix=f"{prefix}.conv_state" + (f".pass{p}" if p else ""),
                 replicate_hidden=True,
+                dedicated_pool=True,
             )
             for p in range(num_passes)
         )
@@ -735,6 +739,10 @@ class Inkling2ForConditionalGeneration(
             multimodal_embeddings=multimodal_embeddings,
             is_multimodal=is_multimodal,
         )
+
+    @classmethod
+    def get_model_state_cls(cls) -> type[InklingConvModelState]:
+        return InklingConvModelState
 
     def forward(
         self,
