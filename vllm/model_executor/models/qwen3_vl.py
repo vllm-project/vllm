@@ -29,7 +29,7 @@ from copy import copy
 from dataclasses import replace
 from functools import lru_cache, partial
 from itertools import islice
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import torch
@@ -123,6 +123,7 @@ from vllm.multimodal.video_prune.vidcom2 import (
 from vllm.multimodal.video_prune.vidcom2 import (
     compute_retention_mask as vidcom2_compute_retention_mask,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -447,7 +448,19 @@ class Qwen3_VisionMLP(nn.Module):
         self.act_fn = act_fn
 
     def forward(self, x: torch.Tensor):
-        mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+        hidden = self.linear_fc1(x)
+        if (
+            type(self.act_fn) is nn.GELU
+            and current_platform.is_cuda()
+            and not torch.is_grad_enabled()
+        ):
+            # FC1's private output is not needed after the pointwise activation.
+            hidden = torch.ops.aten.gelu.out(
+                hidden, approximate=cast(nn.GELU, self.act_fn).approximate, out=hidden
+            )
+        else:
+            hidden = self.act_fn(hidden)
+        mlp_output = self.linear_fc2(hidden)
         return mlp_output
 
 
