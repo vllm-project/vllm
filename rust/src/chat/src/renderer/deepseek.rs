@@ -168,7 +168,6 @@ pub(super) fn render_request_with_media_order(
     };
     let reasoning_effort_prompt = reasoning_prompt(reasoning, dialect);
     let request_tools = request.initial_tools();
-    let synthetic_tool_system = needs_synthetic_tool_system(request, request_tools);
     let drop_thinking = request.parse_template_bool("drop_thinking")?.unwrap_or(true)
         && !rendered_tools_present(request, request_tools);
     let drop_historical_developers = thinking_mode == ThinkingMode::Thinking && drop_thinking;
@@ -183,6 +182,57 @@ pub(super) fn render_request_with_media_order(
     let last_user_like_message_index = (0..request.messages.len())
         .rev()
         .find(|&index| starts_user_turn(&request.messages, index, index, dialect));
+    let mut normalized_request = Cow::Borrowed(request);
+    if drop_historical_developers {
+        let prefix_end = request
+            .messages
+            .iter()
+            .take_while(|message| {
+                matches!(
+                    message,
+                    ChatMessage::System { .. } | ChatMessage::Developer { .. }
+                )
+            })
+            .count();
+        for message_index in 0..prefix_end.min(last_user_like_message_index.unwrap_or(0)) {
+            if let ChatMessage::Developer { content, .. } = &request.messages[message_index] {
+                if content.is_empty() {
+                    continue;
+                }
+                let mut content = content.clone();
+                if dialect == DsDialect::V4 {
+                    let leading_gap = message_index > 0;
+                    let trailing_gap = matches!(
+                        request.messages.get(message_index + 1),
+                        Some(ChatMessage::System { .. })
+                    );
+                    match &mut content {
+                        ChatContent::Text(text) => {
+                            if leading_gap {
+                                text.insert_str(0, "\n\n");
+                            }
+                            if trailing_gap {
+                                text.push_str("\n\n");
+                            }
+                        }
+                        ChatContent::Parts(parts) => {
+                            // The writer joins parts with a blank line.
+                            if leading_gap {
+                                parts.insert(0, ChatContentPart::text(""));
+                            }
+                            if trailing_gap {
+                                parts.push(ChatContentPart::text(""));
+                            }
+                        }
+                    }
+                }
+                normalized_request.to_mut().messages[message_index] =
+                    ChatMessage::System { content };
+            }
+        }
+    }
+    let request = normalized_request.as_ref();
+    let synthetic_tool_system = needs_synthetic_tool_system(request, request_tools);
     let last_user_render_index = find_last_user_render_index(
         request.messages.as_slice(),
         synthetic_tool_system,
