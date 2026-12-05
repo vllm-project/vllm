@@ -17,6 +17,17 @@ from vllm.utils.system_utils import update_environment_variables
 from ..utils import multi_gpu_test
 
 
+def test_stateless_many_to_one_messages_keep_each_senders_rounds():
+    store = torch.distributed.HashStore()
+    groups = [StatelessProcessGroup(rank, 3, store) for rank in range(3)]
+    for round_id in range(2):
+        groups[1].send_obj((1, round_id), 0)
+        groups[2].send_obj((2, round_id), 0)
+    for round_id in range(2):
+        assert groups[0].recv_obj(1) == (1, round_id)
+        assert groups[0].recv_obj(2) == (2, round_id)
+
+
 @ray.remote
 class _CUDADeviceCountStatelessTestActor:
     def get_count(self):
