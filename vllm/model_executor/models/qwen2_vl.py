@@ -87,6 +87,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
+from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -1008,7 +1009,11 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         scoped_mm_kwargs = merged_mm_kwargs.get(scope, {})
         size = self._get_vision_size(
             scoped_mm_kwargs,
-            default_size=image_processor.size,
+            default_size=(
+                image_processor.size
+                if modality == "image"
+                else self._get_video_default_size()
+            ),
         )
 
         if do_resize:
@@ -1124,6 +1129,37 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
 
         return ImageSize(width=unit * width_factor, height=unit * height_factor)
 
+    def _get_video_size_with_most_features(self) -> ImageSize:
+        video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        if not self._get_video_do_resize() or (
+            video_options
+            and (video_options.width or video_options.height)
+            and dict(self._get_video_default_size())
+            == dict(self.get_image_processor().size)
+        ):
+            return self.get_image_size_with_most_features()
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs({})
+        size = self._get_vision_size(
+            merged_mm_kwargs.get("videos_kwargs", {}),
+            default_size=self._get_video_default_size(),
+        )
+        return self.get_image_size_with_most_features(max_pixels=size["longest_edge"])
+
+    def _get_video_default_size(self) -> Mapping[str, int]:
+        video_processor = getattr(self.get_hf_processor(), "video_processor", None)
+        if video_processor is None:
+            return self.get_image_processor().size
+        return video_processor.size
+
+    def _get_video_do_resize(self) -> bool:
+        video_processor = getattr(
+            self.get_hf_processor(), "video_processor", self.get_image_processor()
+        )
+        videos_kwargs = self._merge_and_resolve_mm_processor_kwargs({}).get(
+            "videos_kwargs", {}
+        )
+        return bool(videos_kwargs.get("do_resize", video_processor.do_resize))
+
     def get_max_image_tokens(self) -> int:
         image_processor = self.get_image_processor()
         target_width, target_height = self.get_image_size_with_most_features()
@@ -1136,19 +1172,32 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         )
 
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 1) -> int:
+        return self._get_max_video_frames_for_size(
+            self.get_image_size_with_most_features(), max_tokens, start_num_frames
+        )
+
+    def _get_max_video_frames_for_size(
+        self,
+        size: ImageSize,
+        max_tokens: int,
+        start_num_frames: int = 1,
+        do_resize: bool = True,
+    ) -> int:
         image_processor = self.get_image_processor()
-        target_width, target_height = self.get_image_size_with_most_features()
+        target_width, target_height = size
 
         num_frames = start_num_frames
 
         while True:
             next_num_frames = num_frames + 1
-            next_max_tokens = self.get_num_video_tokens(
+            _, next_max_tokens = self._get_vision_info(
                 image_width=target_width,
                 image_height=target_height,
                 num_frames=next_num_frames,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs={},
+                modality="video",
             )
 
             if next_max_tokens > max_tokens:
@@ -1175,72 +1224,227 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
+        *,
+        use_hints: bool = True,
+        use_pruning: bool = True,
     ) -> tuple[ImageSize, int]:
         vision_config = self.get_hf_config().vision_config
         unit = vision_config.patch_size * vision_config.spatial_merge_size
         temporal_patch_size = vision_config.temporal_patch_size
         image_processor = self.get_image_processor()
+        do_resize = self._get_video_do_resize()
 
         def num_tokens(size: ImageSize, num_frames: int) -> int:
-            return self.get_num_video_tokens(
+            _, tokens = self._get_vision_info(
                 image_width=size.width,
                 image_height=size.height,
                 num_frames=num_frames,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs={},
+                modality="video",
             )
+            return tokens
 
-        max_size = self.get_image_size_with_most_features()
-        max_size_frames = self.get_num_frames_with_most_features(
-            seq_len, mm_counts.get("video", 0)
-        )
-
-        max_frames = _MAX_FRAMES_PER_VIDEO
         mm_config = self.ctx.get_mm_config()
         video_options = mm_config.limit_per_prompt.get("video")
-        if mm_config.is_multimodal_pruning_enabled() or (
-            video_options and (video_options.width or video_options.height)
-        ):
-            return max_size, max_size_frames
-        if video_options and video_options.num_frames:
-            max_frames = min(max_frames, video_options.num_frames)
+        split_defaults = dict(self._get_video_default_size()) != dict(
+            image_processor.size
+        )
 
+        def frames_on_canvas(
+            frame_size: ImageSize, do_resize: bool = True
+        ) -> tuple[ImageSize, int]:
+            num_frames = self._get_max_video_frames_for_size(
+                frame_size, seq_len, do_resize=do_resize
+            )
+            num_frames //= max(mm_counts.get("video", 0), 1)
+            return frame_size, max(min(num_frames, _MAX_FRAMES_PER_VIDEO), 1)
+
+        def frames_on_smaller_canvas() -> tuple[ImageSize, int]:
+            return frames_on_canvas(
+                min(
+                    self.get_image_size_with_most_features(),
+                    self._get_video_size_with_most_features(),
+                    key=lambda size: (size.width // unit) * (size.height // unit),
+                )
+            )
+
+        if (
+            use_hints
+            and video_options
+            and (video_options.width or video_options.height)
+        ):
+            image_size = self.get_image_size_with_most_features()
+            if self._get_video_do_resize():
+                _, num_frames = frames_on_smaller_canvas()
+            else:
+                _, num_frames = frames_on_canvas(image_size, do_resize=False)
+            return image_size, num_frames
+
+        max_size = self._get_video_size_with_most_features()
+        _, max_size_frames = frames_on_canvas(max_size, do_resize=do_resize)
+        video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
+        if self._keeps_full_size_pruned_video():
+            return max_size, max_size_frames
+
+        pruning_rate = self.get_video_pruning_rate() if use_pruning else None
+
+        def admitted_tokens(size: ImageSize, num_frames: int) -> int:
+            if pruning_rate is None:
+                return num_tokens(size, num_frames)
+            return self._get_num_retained_video_tokens(size, num_frames)
+
+        def max_step_tokens_for(num_steps: int) -> int:
+            if pruning_rate is None:
+                return video_tokens // num_steps
+            step_tokens = min(
+                video_tokens, int(video_tokens / (num_steps * (1 - pruning_rate))) + 1
+            )
+            while (
+                compute_retained_tokens_count(step_tokens, num_steps, pruning_rate)
+                > video_tokens
+            ):
+                step_tokens -= 1
+            return step_tokens
+
+        max_frames = _MAX_FRAMES_PER_VIDEO
         max_step_tokens = num_tokens(max_size, temporal_patch_size)
         min_step_tokens = num_tokens(ImageSize(unit, unit), temporal_patch_size)
 
-        video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
-        num_steps = min(
-            cdiv(video_tokens, max_step_tokens),
-            cdiv(max_frames, temporal_patch_size),
-            video_tokens // min_step_tokens,
-        )
-        if num_steps > 1:
-            step_tokens = min(video_tokens // num_steps, max_step_tokens)
+        if video_options and video_options.num_frames:
+            max_frames = min(max_frames, video_options.num_frames)
+        if split_defaults:
+            merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs({})
+            image_size = self.get_image_size_with_most_features(
+                max_pixels=self._get_vision_size(
+                    merged_mm_kwargs.get("videos_kwargs", {}),
+                    default_size=image_processor.size,
+                )["longest_edge"]
+            )
+            image_tokens = (
+                (image_size.width // unit)
+                * (image_size.height // unit)
+                * cdiv(_MAX_FRAMES_PER_VIDEO, temporal_patch_size)
+            )
+            max_frames = max(
+                _MAX_FRAMES_PER_VIDEO,
+                cdiv(image_tokens, max_step_tokens) * temporal_patch_size,
+            )
+            if use_hints and video_options and video_options.num_frames:
+                max_frames = min(max_frames, video_options.num_frames)
+
+        best = (max_size, max_size_frames)
+        if admitted_tokens(*best) > video_tokens:
+            best = frames_on_smaller_canvas()
+        best_tokens = num_tokens(*best)
+        if admitted_tokens(*best) > video_tokens:
+            best_tokens = 0
+        for num_steps in range(1, cdiv(max_frames, temporal_patch_size) + 1):
+            step_tokens = min(max_step_tokens_for(num_steps), max_step_tokens)
+            if step_tokens < min_step_tokens:
+                break
             size = self.get_image_size_with_most_features(
                 max_pixels=step_tokens * unit * unit
             )
             num_frames = num_steps * temporal_patch_size
             tokens = num_tokens(size, num_frames)
-            if num_tokens(max_size, max_size_frames) < tokens <= video_tokens:
-                return size, num_frames
+            if best_tokens < tokens and admitted_tokens(size, num_frames) <= (
+                video_tokens
+            ):
+                best, best_tokens = (size, num_frames), tokens
+        return best
 
-        return max_size, max_size_frames
+    def _keeps_full_size_pruned_video(self) -> bool:
+        return (
+            self.ctx.get_mm_config().is_multimodal_pruning_enabled()
+            and dict(self._get_video_default_size())
+            == dict(self.get_image_processor().size)
+            and self._get_video_size_with_most_features()
+            == self.get_image_size_with_most_features()
+        )
+
+    def get_video_pruning_rate(self) -> float | None:
+        return None
+
+    def _get_num_retained_video_tokens(self, size: ImageSize, num_frames: int) -> int:
+        _, tokens = self._get_vision_info(
+            image_width=size.width,
+            image_height=size.height,
+            num_frames=num_frames,
+            do_resize=self._get_video_do_resize(),
+            image_processor=self.get_image_processor(),
+            mm_kwargs={},
+            modality="video",
+        )
+        num_groups = max(
+            cdiv(num_frames, self.get_hf_config().vision_config.temporal_patch_size), 1
+        )
+        pruning_rate = self.get_video_pruning_rate()
+        if pruning_rate is None:
+            return tokens
+        return compute_retained_tokens_count(
+            tokens // num_groups, num_groups, pruning_rate
+        )
 
     def get_max_video_tokens(
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> int:
-        size, num_frames = self.get_video_size_and_frames_with_most_features(
-            seq_len, mm_counts
+        image_processor = self.get_image_processor()
+        do_resize = self._get_video_do_resize()
+
+        def num_tokens(size: ImageSize, num_frames: int) -> int:
+            _, tokens = self._get_vision_info(
+                image_width=size.width,
+                image_height=size.height,
+                num_frames=num_frames,
+                do_resize=do_resize,
+                image_processor=image_processor,
+                mm_kwargs={},
+                modality="video",
+            )
+            return tokens
+
+        max_size, max_frames = self.get_video_size_and_frames_with_most_features(
+            seq_len, mm_counts, use_hints=False
         )
-        return self.get_num_video_tokens(
-            image_width=size.width,
-            image_height=size.height,
-            num_frames=num_frames,
-            image_processor=self.get_image_processor(),
-            mm_kwargs={},
-        )
+        max_tokens = num_tokens(max_size, max_frames)
+        if self.get_video_pruning_rate() is not None and not (
+            self._keeps_full_size_pruned_video()
+        ):
+            max_tokens = max(
+                num_tokens(
+                    *self.get_video_size_and_frames_with_most_features(
+                        seq_len, mm_counts, use_hints=False, use_pruning=False
+                    )
+                ),
+                self._get_num_retained_video_tokens(max_size, max_frames),
+            )
+        video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        if video_options and (video_options.width or video_options.height):
+            size, num_frames = self.get_video_size_and_frames_with_most_features(
+                seq_len, mm_counts
+            )
+            if dict(self._get_video_default_size()) == dict(image_processor.size):
+                max_tokens = min(max_tokens, num_tokens(size, num_frames))
+            dummy_size = ImageSize(
+                width=min(size.width, video_options.width or size.width),
+                height=min(size.height, video_options.height or size.height),
+            )
+            dummy_frames = min(num_frames, video_options.num_frames or num_frames)
+            _, dummy_tokens = self._get_vision_info(
+                image_width=dummy_size.width,
+                image_height=dummy_size.height,
+                num_frames=dummy_frames,
+                do_resize=self._get_video_do_resize(),
+                image_processor=image_processor,
+                mm_kwargs={},
+                modality="video",
+            )
+            max_tokens = max(max_tokens, dummy_tokens)
+        return max_tokens
 
 
 class Qwen2VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2VLProcessingInfo]):

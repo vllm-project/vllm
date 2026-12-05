@@ -31,10 +31,12 @@ block attention, 2-D RoPE, pixel-shuffle downsampling, and the two-layer
 adapter/projection stack.
 """
 
+import bisect
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
 from itertools import islice
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import torch
@@ -44,7 +46,11 @@ from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.config.multimodal import (
+    ImageDummyOptions,
+    MultiModalDummyOptions,
+    VideoDummyOptions,
+)
 from vllm.distributed import (
     divide,
     get_pp_group,
@@ -82,6 +88,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -115,8 +122,26 @@ def _muse_glimmer_has_vision(config) -> bool:
     return hasattr(config, "vision_config")
 
 
+def _get_canvas_with_most_tokens(
+    max_tokens: int,
+    factor: int,
+    overrides: ImageDummyOptions | VideoDummyOptions | None = None,
+) -> ImageSize:
+    if overrides is not None and (overrides.width or overrides.height):
+        side = factor * math.isqrt(max_tokens)
+        return ImageSize(width=side, height=side)
+    height = next(
+        h for h in range(math.isqrt(max_tokens), 0, -1) if max_tokens % h == 0
+    )
+    return ImageSize(width=factor * (max_tokens // height), height=factor * height)
+
+
 IMAGE_TOKEN = "<|patch|>"
 VIDEO_TOKEN = "<|video|>"
+
+
+def _video_timestamp_text(group_idx: int, temporal_patch_size: int, fps: float) -> str:
+    return f"Time: {group_idx * temporal_patch_size / fps:.1f}s"
 
 
 class MuseGlimmerImagePixelInputs(TensorSchema):
@@ -160,41 +185,102 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
-        processor = self.get_hf_processor()
-        image_processor = processor.image_processor
-        video_processor = processor.video_processor
-        num_frames = self.get_num_frames_with_most_features(
-            seq_len, mm_counts.get("video", 0)
+        mm_kwargs = self._get_effective_mm_processor_kwargs({})
+        num_groups, tokens_per_group = self._get_video_groups(
+            seq_len, mm_counts.get("video", 0), mm_kwargs["videos_kwargs"]
         )
         return {
-            "image": int(image_processor.max_image_tokens),
-            "video": (
-                num_frames
-                // int(video_processor.temporal_patch_size)
-                * int(video_processor.max_video_frame_tokens)
-            ),
+            "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
+            "video": num_groups * tokens_per_group,
         }
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        image_processor = self.get_hf_processor().image_processor
-        grid_size = math.isqrt(int(image_processor.max_image_tokens))
-        side = (
-            int(image_processor.patch_size)
-            * int(image_processor.merge_size)
-            * grid_size
+        image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
+        return _get_canvas_with_most_tokens(
+            int(image_kwargs["max_image_tokens"]),
+            int(image_kwargs["patch_size"]) * int(image_kwargs["merge_size"]),
         )
-        return ImageSize(width=side, height=side)
 
     def get_num_frames_with_most_features(self, seq_len: int, num_videos: int) -> int:
+        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+        num_groups, _ = self._get_video_groups(seq_len, num_videos, video_kwargs)
+        return num_groups * int(video_kwargs["temporal_patch_size"])
+
+    @cached_property
+    def _video_text_tokens(self) -> list[int]:
+        return [1]
+
+    def _get_video_limits(
+        self,
+        seq_len: int,
+        num_videos: int,
+        video_kwargs: Mapping[str, Any],
+    ) -> tuple[int, int, list[int]]:
         video_processor = self.get_hf_processor().video_processor
-        num_videos = max(num_videos, 1)
-        groups = max(
-            1,
-            seq_len // num_videos // int(video_processor.max_video_frame_tokens),
+        temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget = max(seq_len // max(num_videos, 1), max_group_tokens)
+        max_groups = budget
+        media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
+        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames", 0))
+        if loader_frames >= 0:
+            frames = max(int(video_processor.num_frames), loader_frames)
+            max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
+        tokenizer = self.get_tokenizer()
+        fps = float(video_processor.fps)
+        text_tokens = self._video_text_tokens
+        while len(text_tokens) <= max_groups * max_group_tokens and (
+            text_tokens[-1] + len(text_tokens) <= budget
+        ):
+            timestamp = _video_timestamp_text(
+                len(text_tokens) - 1, temporal_patch_size, fps
+            )
+            text_tokens.append(
+                text_tokens[-1]
+                + len(tokenizer.encode(timestamp, add_special_tokens=False))
+                + 1
+            )
+        return budget, max_groups, text_tokens
+
+    @staticmethod
+    def _get_fitting_groups(budget: int, text_tokens: list[int], tokens: int) -> int:
+        fits = bisect.bisect_right(
+            range(len(text_tokens)),
+            budget,
+            key=lambda groups: text_tokens[groups] + groups * tokens,
         )
-        temporal_patch_size = int(video_processor.temporal_patch_size)
-        max_groups = max(1, int(video_processor.num_frames) // temporal_patch_size)
-        return min(groups, max_groups) * temporal_patch_size
+        return max(1, fits - 1)
+
+    def _get_video_groups(
+        self,
+        seq_len: int,
+        num_videos: int,
+        video_kwargs: Mapping[str, Any],
+        max_frames: int | None = None,
+    ) -> tuple[int, int]:
+        temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget, max_groups, text_tokens = self._get_video_limits(
+            seq_len, num_videos, video_kwargs
+        )
+        max_tokens = max_groups * max_group_tokens
+        frame_groups = (
+            max_tokens if max_frames is None else -(-max_frames // temporal_patch_size)
+        )
+        return max(
+            (
+                (
+                    min(
+                        frame_groups,
+                        max_tokens // tokens,
+                        self._get_fitting_groups(budget, text_tokens, tokens),
+                    ),
+                    tokens,
+                )
+                for tokens in range(max_group_tokens, 0, -1)
+            ),
+            key=lambda groups_and_tokens: groups_and_tokens[0] * groups_and_tokens[1],
+        )
 
 
 class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessingInfo]):
@@ -209,30 +295,39 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        processor = self.info.get_hf_processor()
-        video_processor = processor.video_processor
-        image_width, image_height = self.info.get_image_size_with_most_features()
-        video_grid = math.isqrt(int(video_processor.max_video_frame_tokens))
-        video_size = (
-            int(video_processor.patch_size)
-            * int(video_processor.merge_size)
-            * video_grid
+        mm_kwargs = self.info._get_effective_mm_processor_kwargs({})
+        image_kwargs = mm_kwargs["images_kwargs"]
+        video_kwargs = mm_kwargs["videos_kwargs"]
+        image_size = _get_canvas_with_most_tokens(
+            int(image_kwargs["max_image_tokens"]),
+            int(image_kwargs["patch_size"]) * int(image_kwargs["merge_size"]),
+            mm_options.get("image"),
+        )
+        video_options = mm_options.get("video")
+        num_groups, tokens_per_group = self.info._get_video_groups(
+            seq_len,
+            mm_counts.get("video", 0),
+            video_kwargs,
+            getattr(video_options, "num_frames", None),
+        )
+        video_size = _get_canvas_with_most_tokens(
+            tokens_per_group,
+            int(video_kwargs["patch_size"]) * int(video_kwargs["merge_size"]),
+            video_options,
         )
         return {
             "image": self._get_dummy_images(
-                width=image_width,
-                height=image_height,
+                width=image_size.width,
+                height=image_size.height,
                 num_images=mm_counts.get("image", 0),
                 overrides=mm_options.get("image"),
             ),
             "video": self._get_dummy_videos(
-                width=video_size,
-                height=video_size,
-                num_frames=self.info.get_num_frames_with_most_features(
-                    seq_len, mm_counts.get("video", 0)
-                ),
+                width=video_size.width,
+                height=video_size.height,
+                num_frames=num_groups * int(video_kwargs["temporal_patch_size"]),
                 num_videos=mm_counts.get("video", 0),
-                overrides=mm_options.get("video"),
+                overrides=video_options,
             ),
         }
 
@@ -314,11 +409,11 @@ class MuseGlimmerMultiModalProcessor(
 
             replacement = [video_start_id]
             for group_idx in range(num_groups):
-                timestamp = group_idx * temporal_patch_size / sampling_fps
+                timestamp = _video_timestamp_text(
+                    group_idx, temporal_patch_size, sampling_fps
+                )
                 replacement.extend(
-                    tokenizer.encode(
-                        f"Time: {timestamp:.1f}s", add_special_tokens=False
-                    )
+                    tokenizer.encode(timestamp, add_special_tokens=False)
                 )
                 replacement.extend([config.video_token_id] * tokens_per_group)
                 replacement.append(
