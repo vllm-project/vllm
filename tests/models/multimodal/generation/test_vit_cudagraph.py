@@ -178,6 +178,14 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         dtype="bfloat16",
         max_model_len=4096,
     ),
+    "gemma3n": VitCudagraphTestConfig(
+        model="google/gemma-3n-E2B-it",
+        modalities=["image"],
+        image_prompt=gemma3_chat_template("<image_soft_token>What is in this image?"),
+        compilation_config_overrides={"encoder_cudagraph_token_budgets": [512]},
+        dtype="bfloat16",
+        max_model_len=4096,
+    ),
     "llama4": VitCudagraphTestConfig(
         model="meta-llama/Llama-4-Scout-17B-16E-Instruct",
         modalities=["image"],
@@ -1235,3 +1243,166 @@ def test_lfm3_vl_conv2d_gather_isolates_frames_and_tail_padding(dist_init):
         swapped_out = conv(padded_x, conv_indices=padded_idx)[:n_valid]
         torch.testing.assert_close(swapped_out, swapped_eager, rtol=1e-3, atol=1e-3)
         assert not torch.allclose(swapped_out, eager, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.core_model
+def test_gemma3n_encoder_cudagraph_offline(dist_init, monkeypatch):
+    """Exercise the real tower and manager without loading a checkpoint."""
+    from types import SimpleNamespace
+
+    import torch
+    from transformers import AutoModel, Gemma3nConfig
+
+    from vllm.model_executor.models.gemma3n_mm import (
+        Gemma3nForConditionalGeneration,
+        Gemma3nMultimodalEmbedder,
+    )
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    torch.manual_seed(42)
+    device = torch.device("cuda:0")
+    config = Gemma3nConfig()
+    mm_config = SimpleNamespace(
+        mm_processor_kwargs={"size": {"height": 256, "width": 256}},
+        mm_encoder_tp_mode="replicate",
+        get_limit_per_prompt=lambda modality: 0 if modality == "video" else 2,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=mm_config, max_model_len=512),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        compilation_config=SimpleNamespace(
+            encoder_cudagraph_token_budgets=[512],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+            encoder_cudagraph_max_frames_per_batch=None,
+            encoder_cudagraph_max_token_budget=None,
+        ),
+    )
+    model = Gemma3nForConditionalGeneration.__new__(Gemma3nForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.config = config
+    model.vllm_config = vllm_config
+    model.multimodal_config = mm_config
+    model.vision_tower = (
+        AutoModel.from_config(config.vision_config)
+        .to(device=device, dtype=torch.bfloat16)
+        .eval()
+    )
+    model.embed_vision = (
+        Gemma3nMultimodalEmbedder(config.vision_config, config.text_config)
+        .to(device=device, dtype=torch.bfloat16)
+        .eval()
+    )
+    with torch.no_grad():
+        for parameter in model.embed_vision.parameters():
+            parameter.normal_(std=0.02)
+
+    assert model._encoder_cudagraph_image_size == (256, 256)
+    manager = EncoderCudaGraphManager(vllm_config, device, torch.bfloat16, model)
+    assert not manager.supports_batch("audio", {"input_features_padded": None})
+    assert not manager.supports_batch("image", {"image_embeds": None})
+    assert model.get_input_modality({"input_features_padded": None}) == "audio"
+    assert model.get_encoder_cudagraph_budget_range(vllm_config) == (256, 512)
+    vllm_config.model_config.max_model_len = 128
+    assert model.get_encoder_cudagraph_budget_range(vllm_config) == (256, 256)
+    vllm_config.model_config.max_model_len = 512
+    pixels = torch.randn(2, 3, 256, 256, device=device)
+    assert model.select_encoder_cudagraph_items({"pixel_values": pixels}, [])[
+        "pixel_values"
+    ].shape == (0, 3, 256, 256)
+    assert (
+        model.select_encoder_cudagraph_items({"pixel_values": pixels}, [0, 1])[
+            "pixel_values"
+        ]
+        is pixels
+    )
+    torch.testing.assert_close(
+        model.select_encoder_cudagraph_items({"pixel_values": pixels}, [1, 0])[
+            "pixel_values"
+        ],
+        pixels[[1, 0]],
+    )
+    with torch.inference_mode():
+        assert (
+            model.encoder_eager_forward({"pixel_values": pixels}).dtype
+            == torch.bfloat16
+        )
+        empty = model.encoder_eager_forward({"pixel_values": pixels[:0]})
+        assert empty.shape == (0, config.text_config.hidden_size)
+        assert empty.dtype == torch.bfloat16
+        manager.capture(torch.cuda.graph_pool_handle())
+        retained = []
+        batches = [
+            torch.randn(1, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(2, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(3, 3, 256, 256, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 3, 512, 512, device=device, dtype=torch.bfloat16),
+            [
+                torch.randn(3, 256, 256, device=device, dtype=torch.bfloat16),
+                torch.randn(3, 512, 512, device=device, dtype=torch.bfloat16),
+            ],
+        ]
+        for index, pixels in enumerate(batches):
+            kwargs = {"pixel_values": pixels}
+            before = manager.get_cumulative_stats()
+            actual = manager.execute(kwargs)
+            after = manager.get_cumulative_stats()
+            expected = model.encoder_eager_forward(kwargs)
+            torch.testing.assert_close(
+                torch.cat(actual), expected, rtol=1e-3, atol=1e-3
+            )
+            count = len(pixels)
+            assert after["graph_hits"] - before["graph_hits"] == (
+                count if index < 3 else 0
+            )
+            assert after["graph_misses"] - before["graph_misses"] == (
+                0 if index < 3 else count
+            )
+            for previous, snapshot in retained:
+                torch.testing.assert_close(previous, snapshot, rtol=0, atol=0)
+            retained.extend((out, out.clone()) for out in actual)
+
+        empty = model.encoder_eager_forward({"pixel_values": batches[0][:0]})
+        assert empty.shape == (0, config.text_config.hidden_size)
+
+    # Discovery precedence and fallback use the same real tower's timm metadata.
+    mm_config.mm_processor_kwargs = {"size": {"shortest_edge": 384}}
+    del model.__dict__["_encoder_cudagraph_image_size"]
+    assert model._encoder_cudagraph_image_size == (384, 384)
+    mm_config.mm_processor_kwargs = {"size": 320}
+    del model.__dict__["_encoder_cudagraph_image_size"]
+    assert model._encoder_cudagraph_image_size == (320, 320)
+    mm_config.mm_processor_kwargs = {}
+    del model.__dict__["_encoder_cudagraph_image_size"]
+    monkeypatch.setattr(
+        "vllm.model_executor.models.gemma3n_mm.cached_image_processor_from_config",
+        lambda config: SimpleNamespace(size={"height": 448, "width": 512}),
+    )
+    assert model._encoder_cudagraph_image_size == (448, 512)
+    del model.__dict__["_encoder_cudagraph_image_size"]
+    monkeypatch.setattr(
+        "vllm.model_executor.models.gemma3n_mm.cached_image_processor_from_config",
+        lambda config: (_ for _ in ()).throw(OSError("offline")),
+    )
+    assert model._encoder_cudagraph_image_size == tuple(
+        model.vision_tower.timm_model.default_cfg["input_size"][-2:]
+    )
+    fallback_size = tuple(model.vision_tower.timm_model.default_cfg["input_size"][-2:])
+    for invalid in (True, 0, -16):
+        mm_config.mm_processor_kwargs = {"size": invalid}
+        model.__dict__.pop("_encoder_cudagraph_image_size", None)
+        assert model._encoder_cudagraph_image_size == fallback_size
+    model.multimodal_config = None
+    model.__dict__.pop("_encoder_cudagraph_image_size", None)
+    assert model._encoder_cudagraph_image_size == fallback_size
+    model.multimodal_config = mm_config
+    vllm_config.compilation_config.encoder_cudagraph_token_budgets = [128]
+    model.vision_tower = StageMissingLayer("image")
+    model.embed_vision = StageMissingLayer("image")
+    disabled = EncoderCudaGraphManager(vllm_config, device, torch.bfloat16, model)
+    assert disabled.config.modalities == []
+    disabled.capture(torch.cuda.graph_pool_handle())
+    assert disabled.get_cumulative_stats()["num_budgets"] == 0
