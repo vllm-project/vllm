@@ -66,6 +66,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseResidentManager,
     HiSparseSourceManager,
     MambaManager,
+    RSWAManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import SparseKVOffloadCommand, SparseKVPageTransfer
@@ -82,7 +83,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import full_layer, mamba_layer, new_kv_cache_group, sliding_window_layer
 
 pytestmark = pytest.mark.cpu_test
 
@@ -3399,6 +3400,109 @@ def test_decode():
         .block_hash
         is None
     )
+
+
+def _decode_skip_manager(layout: str, block_size: int = 4, **kwargs) -> KVCacheManager:
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    window = 2 * block_size - 1
+    full, swa = full_layer(spec), sliding_window_layer(spec, window)
+    layers = {
+        "full": [full],
+        "full_swa": [full, swa],
+        "swa_mtp": [sliding_window_layer(spec, window, extra_retained_tokens=3)],
+        "rswa": [RSWAManager.layer_config(spec, rswa_window=window + 1)],
+        "dflash_swa": [
+            DFlashSlidingWindowManager.layer_config(
+                spec, sliding_window=window, num_speculative_tokens=2
+            )
+        ],
+        "full_coarse": [full_layer(replace(spec, block_size=2 * block_size)), swa],
+    }[layout]
+    groups = [
+        new_kv_cache_group([f"layer{i}"], layer) for i, layer in enumerate(layers)
+    ]
+    return make_kv_cache_manager(
+        KVCacheConfig(num_blocks=200, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=64,
+        hash_block_size=block_size,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "layout,enable_caching",
+    [("rswa", True), ("dflash_swa", True), ("full_coarse", True), ("full", False)],
+)
+def test_decode_fast_path_excludes_unsupported_layouts(layout, enable_caching):
+    """Subclasses of the allowed managers, blocks coarser than the hash block
+    and disabled prefix caching keep the full allocation path."""
+    manager = _decode_skip_manager(layout, enable_caching=enable_caching)
+    assert not manager.decode_fast_path
+
+
+def _kv_state(manager: KVCacheManager, request_id: str) -> list:
+    return [
+        ([b.block_id for b in g.req_to_blocks[request_id]], g.num_cached_block)
+        for g in manager.coordinator.single_type_managers
+    ] + [
+        [(b.ref_cnt, b.block_hash) for b in manager.block_pool.blocks],
+        manager.block_pool.cached_block_hashes_by_block,
+    ]
+
+
+@pytest.mark.parametrize("num_spec_tokens,lookahead", [(0, 0), (3, 1)])
+@pytest.mark.parametrize("layout", ["full", "full_swa", "swa_mtp"])
+def test_decode_fast_path_matches_full_path(
+    layout, num_spec_tokens, lookahead, monkeypatch
+):
+    """Skipped running steps allocate, free and cache like the full path."""
+    block_size = 4
+    manager, reference = (
+        _decode_skip_manager(layout, block_size, num_hash_lookahead_tokens=lookahead)
+        for _ in range(2)
+    )
+    assert manager.decode_fast_path
+    request = make_request(
+        "0", list(range(22)), block_size, sha256, num_hash_lookahead_tokens=lookahead
+    )
+    for m in (manager, reference):
+        assert m.allocate_slots(request, request.num_prompt_tokens) is not None
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = request.num_prompt_tokens
+    request.append_output_token_ids(7)
+
+    full_path = MagicMock(wraps=manager.coordinator.allocate_new_blocks)
+    monkeypatch.setattr(manager.coordinator, "allocate_new_blocks", full_path)
+    num_steps = 0
+    num_new_tokens = 1 + num_spec_tokens
+    while request.num_computed_tokens + num_new_tokens < 64:
+        # The spec decode case also keeps a step in flight (async scheduling).
+        request.num_in_flight_tokens = num_new_tokens if num_spec_tokens else 0
+        actual = manager.allocate_slots(
+            request, num_new_tokens, num_lookahead_tokens=num_spec_tokens
+        )
+        # Supplying an empty computed-block list takes the full path.
+        expected = reference.allocate_slots(
+            request,
+            num_new_tokens,
+            new_computed_blocks=reference.empty_kv_cache_blocks,
+            num_lookahead_tokens=num_spec_tokens,
+        )
+        assert actual is not None and expected is not None
+        assert actual.get_block_ids() == expected.get_block_ids()
+        assert manager.take_new_block_ids() == reference.take_new_block_ids()
+        assert _kv_state(manager, "0") == _kv_state(reference, "0")
+        # Keep the accepted tokens, roll back rejected drafts, cache the rest.
+        num_accepted = num_steps % num_new_tokens
+        request.append_output_token_ids([7] * (num_accepted + 1))
+        request.num_computed_tokens += num_accepted + 1
+        manager.cache_blocks(request, request.num_computed_tokens)
+        reference.coordinator.cache_blocks(request, request.num_computed_tokens)
+        assert _kv_state(manager, "0") == _kv_state(reference, "0")
+        num_steps += 1
+    assert full_path.call_count < num_steps
 
 
 def test_evict():
