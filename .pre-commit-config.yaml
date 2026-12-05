@@ -54,6 +54,21 @@ repos:
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6
   hooks:
     - id: pip-compile
+      alias: pip-compile-cuda-runtime
+      name: pip-compile-cuda-runtime
+      args: [
+        --generate-hashes,
+        requirements/cuda.txt,
+        --override, requirements/cuda.overrides,
+        -o, requirements/cuda.lock.txt,
+        --index-strategy, unsafe-best-match,
+        --extra-index-url, "https://download.pytorch.org/whl/cu132",
+        --emit-index-url,
+        --python-platform, x86_64-manylinux_2_28,
+        --python-version, "3.14",
+      ]
+      files: ^(requirements/(common|cuda)\.(txt|overrides)|\.pre-commit-config\.yaml)$
+    - id: pip-compile
       args: [
         --generate-hashes,
         requirements/test/cuda.in,
