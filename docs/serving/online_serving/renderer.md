@@ -210,8 +210,8 @@ should split those fields:
 - Prefill requests may omit `kwargs_data` and send `mm_metadata` only when
   `ec_transfer_params` is also set, so embeddings are loaded by the EC
   connector.
-- A separate decode worker using Python Generate can receive the same
-  `token_ids` and `mm_metadata` with the prefill response's
+- A separate decode worker can receive the same `token_ids` and
+  `mm_metadata` with the prefill response's
   `kv_transfer_params` (`do_remote_prefill: true`) instead. The worker must
   be a multimodal KV consumer. Do not forward EC parameters or media tensors
   to it for this handoff. If remote KV does not cover an item and its encoder

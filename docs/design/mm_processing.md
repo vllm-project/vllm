@@ -80,18 +80,23 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 | name                       | Architecture                                  | Example HF Models                                     |
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
+| `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
+| `diffusiongemma`           | `DiffusionGemmaForConditionalGeneration`      | `google/diffusiongemma-26B-A4B-it`                    |
+| `embeddinggemma-2`         | `EmbeddingGemma2Model`                        | `google/embeddinggemma-2`                             |
 | `gemma-3`                  | `Gemma3ForConditionalGeneration`              | `google/gemma-3-4b-it`, etc.                          |
 | `gemma-4`                  | `Gemma4ForConditionalGeneration`              | `google/gemma-4-E2B-it`, etc.                         |
 | `glm-4v`                   | `Glm4vForConditionalGeneration`               | `zai-org/GLM-4.1V-9B-Thinking`, etc.                  |
 | `glm-ocr`                  | `GlmOcrForConditionalGeneration`              | `zai-org/GLM-OCR`                                     |
 | `intern-s1-pro`            | `InternS1ProForConditionalGeneration`         | `internlm/Intern-S1-Pro`                              |
 | `intern-s2-mobius`         | `InternS2MobiusForConditionalGeneration`      | `internlm/Intern-S2-Mobius`                           |
+| `internvl`                 | `InternVLChatModel`                           | `OpenGVLab/InternVL3-1B`, etc.                        |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
 | `llama-nemotron-vl-embed`  | `LlamaNemotronVLForEmbedding`                 | `nvidia/llama-nemotron-embed-vl-1b-v2`                |
 | `llama-nemotron-vl-rerank` | `LlamaNemotronVLForSequenceClassification`    | `nvidia/llama-nemotron-rerank-vl-1b-v2`               |
+| `llava`                    | `LlavaForConditionalGeneration`               | `llava-hf/llava-1.5-7b-hf`, etc.                      |
 | `llava-next`               | `LlavaNextForConditionalGeneration`           | `llava-hf/llava-v1.6-mistral-7b-hf`, etc.             |
 | `llava-next-video`         | `LlavaNextVideoForConditionalGeneration`      | `llava-hf/LLaVA-NeXT-Video-7B-hf`, etc.               |
 | `llava-onevision`          | `LlavaOnevisionForConditionalGeneration`      | `llava-hf/llava-onevision-qwen2-0.5b-ov-hf`, etc.     |

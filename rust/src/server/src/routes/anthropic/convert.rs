@@ -20,7 +20,9 @@ use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
-use crate::utils::{ResolvedRequestContext, resolve_session_id};
+use crate::utils::{
+    ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
+};
 
 pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
@@ -40,7 +42,13 @@ pub(in crate::routes) fn prepare_messages_request(
     request.sampling_params.top_p = body.top_p;
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
-    request.sampling_params.vllm_xargs = body.vllm_xargs.map(VllmXargs::into_inner);
+    request.sampling_params.vllm_xargs = merge_kv_transfer_params(
+        merge_ec_transfer_params(
+            body.vllm_xargs.map(VllmXargs::into_inner),
+            body.ec_transfer_params.as_ref(),
+        ),
+        body.kv_transfer_params.as_ref(),
+    );
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);
