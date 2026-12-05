@@ -89,6 +89,17 @@ vllm serve <model> --ec-transfer-config '{
 4. A `NACK_NOT_READY` means the producer announced the encoding but its GPU→mmap save has not landed yet. The consumer releases the in-flight entry without recording a failure and re-requests the read on a later step, so a save that lands a few steps late costs latency rather than a recompute.
 5. On any other NACK (`NACK_MISSING`, `NACK_INCOMPAT`, `NACK_VERSION`, `NACK_INTERNAL`), ack timeout, read timeout, or peer disconnect, the consumer discards the in-flight entry and falls back to local encoding for that `mm_hash` — a P2P failure never blocks the request indefinitely.
 
+Before starting READs, the consumer reserves space for a request's remaining
+remote encodings, counting each shared encoding once. Requests wait for capacity
+before starting their remote transfer timeout. Ready encodings in a reservation
+stay protected while the request needs them. If the required encodings exceed the
+entire CPU region, the consumer falls back when local input is available or fails
+the request when it only has placeholder metadata.
+
+A running request that loses a GPU encoder-cache hit can reclaim reservations from
+waiting requests. In-flight READs and H2D copies retain their blocks until their
+existing completion paths release them.
+
 ### Protocol
 
 - **Control plane**: ZMQ. By default, each producer binds a `ROUTER` socket on the local IP returned by vLLM's `get_ip()` with an OS-assigned port and advertises the bound port through `ec_transfer_params.peer_port`. Optional host and port overrides are listed below. Each consumer opens one `DEALER` connection per producer peer, with ZMQ heartbeating (2s interval, 4s timeout, 8s TTL) to detect a dead peer. `XferReq`/`XferAck` are `msgspec` msgpack structs, versioned by `EC_CONNECTOR_VERSION` (currently `1`) — a version mismatch is NACKed.

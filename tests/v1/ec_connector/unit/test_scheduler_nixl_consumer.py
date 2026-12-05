@@ -7,11 +7,20 @@ import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config.ec_transfer import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
+    EmbeddingCache,
+)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldElem,
@@ -20,6 +29,103 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.outputs import ECConnectorOutput
+from vllm.v1.request import RequestStatus
+
+
+def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
+    """A waiting READ owner must not block the only running request."""
+    session = _FakeSession()
+
+    def setup_transport(connector, config):
+        connector._transport = _FakeTransport()
+        connector._sessions["h", 1] = session
+
+    monkeypatch.setattr(
+        sched_mod,
+        "create_ec_shared_region",
+        lambda config: ECSharedRegion(str(uuid.uuid4()), _N, _BS),
+    )
+    monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
+    scheduler = create_scheduler(
+        use_ec_connector=ECTransferConfig(
+            ec_connector="ECCPUConnector",
+            ec_role="ec_consumer",
+            ec_connector_extra_config={"ec_enable_p2p": True},
+        ),
+        skip_tokenizer_init=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=4,
+        max_model_len=64,
+    )
+    connector = scheduler.get_ec_connector()
+    assert connector is not None
+    manager = EncoderCacheManager(cache_size=8)
+    scheduler.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = 8
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    waiting, running = create_requests(
+        num_requests=2,
+        num_tokens=16,
+        mm_hashes_list=[["waiting1", "waiting2"], ["first", "later"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=6),
+                PlaceholderRange(offset=8, length=6),
+            ],
+            [
+                PlaceholderRange(offset=0, length=4),
+                PlaceholderRange(offset=8, length=8),
+            ],
+        ],
+    )
+    waiting.ec_transfer_params = _params("waiting1", 6) | _params("waiting2", 6)
+    running.ec_transfer_params = _params("first", 4) | _params("later", 8)
+
+    initial_reads = ["waiting1", "waiting2", "first"]
+    try:
+        manager.allocate(running, 1)
+        manager.free(running)
+        scheduler.add_request(waiting)
+        scheduler.add_request(running)
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == initial_reads
+
+        session._results.completed.add("first")
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {running.request_id: 4}
+        assert running.status == RequestStatus.RUNNING
+        assert waiting.status == RequestStatus.WAITING
+        assert manager.get_cached_num_encoder_embeds(running, 1) is None
+
+        # The in-flight READ still owns its physical blocks.
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == initial_reads
+        meta = step.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        (transfer_id, _, _) = meta.loads["first"]
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_loads=[transfer_id]
+                )
+            )
+        )
+
+        session._results.completed.update(("waiting1", "waiting2"))
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert session.started == [*initial_reads, "later"]
+        session._results.completed.add("later")
+        assert scheduler.schedule().num_scheduled_tokens == {running.request_id: 4}
+        scheduler.finish_requests(running.request_id, RequestStatus.FINISHED_ABORTED)
+        assert not scheduler.schedule().num_scheduled_tokens
+        restarted = session.started[4:]
+        assert restarted and set(restarted) <= {"waiting1", "waiting2"}
+        session._results.completed.update(restarted)
+        assert scheduler.schedule().num_scheduled_tokens == {waiting.request_id: 4}
+    finally:
+        scheduler.shutdown()
+
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
 
@@ -41,6 +147,7 @@ class _Request:
         self.mm_features = features
         self.request_id = req_id
         self.ec_transfer_params = params
+        self.status = RequestStatus.WAITING
 
     def get_num_encoder_embeds(self, input_id):
         return self.mm_features[input_id].mm_position.get_num_embeds()
@@ -225,6 +332,7 @@ def test_runner_cache_hit_skips_remote_read(
         if not cpu_ready:
             assert s._cache.alloc("replacement", _N) is not None
             assert s._cache.get("cached") is None
+            s._cache.mark_ready("replacement")
         assert s.ensure_cache_available(req, 0) is (not missing_remote_item)
         assert started == (["missing"] if missing_remote_item else [])
         assert s.take_unavailable_requests() == (
@@ -279,6 +387,7 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     assert s._cache.get("h1") is None
     assert "h1" not in s._in_flight
     assert s.take_unavailable_requests() == (set() if can_fallback else {"r1"})
+    assert not s._cache._reservations
     # Drained by the read, so the scheduler cannot abort it twice.
     assert s.take_unavailable_requests() == set()
     if can_fallback:
@@ -556,3 +665,775 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     s.shutdown()
+
+
+@pytest.mark.parametrize("second_blocks", [4, 8])
+def test_admission_protects_partial_reads_and_preserves_parallelism(
+    monkeypatch, second_blocks
+):
+    """Reserve a complete request before starting any of its reads."""
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    first = _Request(
+        [_feature("a", 6), _feature("b", 6)],
+        _params("a", 6) | _params("b", 6),
+        "first",
+    )
+    second = _Request(
+        [_feature("c", second_blocks)],
+        _params("c", second_blocks),
+        "second",
+    )
+    fits = second_blocks == 4
+
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert session.started == ["a", "b"]
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+
+        assert not s.ensure_cache_available(second, 0)
+        assert s.has_cache_item("a")
+        assert session.started == (["a", "b", "c"] if fits else ["a", "b"])
+
+        session._results.completed.add("b")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert s.has_cache_item("a")
+        assert s.has_cache_item("b")
+        assert s.request_finished(first) == (False, None)
+
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+
+
+def test_shared_admission_keeps_cpu_hit_until_last_request_and_load_release(
+    monkeypatch,
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    assert s._cache.alloc("shared", 8, (8, _HID)) is not None
+    s._cache.mark_ready("shared")
+    first = _Request(
+        [_feature("shared", 8), _feature("shared", 8), _feature("a", 4)],
+        _params("shared", 8) | _params("a", 4),
+        "first",
+    )
+    second = _Request(
+        [_feature("shared", 8), _feature("b", 4)],
+        _params("shared", 8) | _params("b", 4),
+        "second",
+    )
+    third = _Request([_feature("c", 9)], _params("c", 9), "third")
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b"]
+        assert s.request_finished(first) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert s.has_cache_item("shared")
+        assert session.started == ["a", "b"]
+
+        session._results.completed.update(("a", "b"))
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(second, 0)
+        s.update_state_after_alloc(second, 0)
+        meta = s.build_connector_meta(scheduler_output=None)
+        transfer_id, _, _ = meta.loads["shared"]
+        assert s.request_finished(second) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert session.started == ["a", "b"]
+        assert s.has_cache_item("shared")
+
+        output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_loads=[transfer_id])
+        )
+        s.update_connector_output(output)
+        s.update_connector_output(output)
+        assert not s.ensure_cache_available(third, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+    assert not s._cache._reservations
+    assert not s._cache._reserved_missing_blocks
+
+
+def test_capacity_wait_is_fifo_and_does_not_spend_transfer_timeout(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    active = _Request([_feature("a", 8)], _params("a", 8), "active")
+    oldest = _Request([_feature("b", 9)], _params("b", 9), "oldest")
+    later = _Request([_feature("c", 1)], _params("c", 1), "later")
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    try:
+        assert not s.ensure_cache_available(active, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert not s.ensure_cache_available(later, 0)
+        assert session.started == ["a"]
+
+        now += 2 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(active, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert s.take_unavailable_requests() == set()
+        assert s.request_finished(active) == (False, None)
+        assert not s.ensure_cache_available(later, 0)
+        assert not s.ensure_cache_available(oldest, 0)
+        assert session.started == ["a", "b"]
+        assert not s.ensure_cache_available(later, 0)
+        assert session.started == ["a", "b", "c"]
+    finally:
+        s.shutdown()
+
+
+def test_continuous_small_replacement_does_not_starve_large_waiter(monkeypatch):
+    # A 16-block region starts with eight 1-block owners, so a 12-block
+    # waiter cannot fit and becomes the FIFO head. Every finished small is
+    # immediately replaced by a newcomer that individually fits. Without
+    # the FIFO gate the newcomers would keep starting and the large read
+    # would never begin; with it the head starts on the fourth release.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+
+    def req(name, blocks):
+        return _Request([_feature(name, blocks)], _params(name, blocks), name)
+
+    active = [req(f"seed{i}", 1) for i in range(8)]
+    large = req("large", 12)
+    try:
+        for owner in active:
+            assert not s.ensure_cache_available(owner, 0)
+            session._results.completed.add(owner.request_id)
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(large, 0)
+
+        queued = []
+        for replacements in range(1, 33):
+            incumbent = active.pop(0)
+            assert s.ensure_cache_available(incumbent, 0)
+            assert s.request_finished(incumbent) == (False, None)
+            assert not s.ensure_cache_available(large, 0)
+            if "large" in session.started:
+                # 16 blocks, 8 held, 12 needed: the fourth release admits it.
+                assert replacements == 4
+                break
+            newcomer = req(f"small{replacements}", 1)
+            assert not s.ensure_cache_available(newcomer, 0)
+            assert newcomer.request_id not in session.started
+            queued.append(newcomer)
+            s.build_connector_meta(scheduler_output=None)
+        else:
+            pytest.fail("large waiter never started under sustained replacement")
+
+        # Once the large request finishes and releases, smalls resume
+        # admission: the ones queued behind it in order, then fresh arrivals.
+        session._results.completed.add("large")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(large, 0)
+        assert s.request_finished(large) == (False, None)
+        for waiter in queued:
+            assert not s.ensure_cache_available(waiter, 0)
+            assert waiter.request_id in session.started
+        resumed = req("resumed", 1)
+        assert not s.ensure_cache_available(resumed, 0)
+        assert resumed.request_id in session.started
+        session._results.completed.add("resumed")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(resumed, 0)
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+    assert not s._cache._reservations
+    assert not s._cache._reserved_missing_blocks
+
+
+def _running_with_gpu_hit(name, blocks, gpu_blocks):
+    running = _Request(
+        [_feature(name, blocks), _feature("gpu", gpu_blocks)],
+        _params(name, blocks) | _params("gpu", gpu_blocks),
+        "running",
+    )
+    running.status = RequestStatus.RUNNING
+    return running
+
+
+def test_reclaim_does_not_reset_the_remote_wait_budget(monkeypatch):
+    # A running readmission reclaims a waiting owner's ready space while the
+    # owner's other READ is still pending. That pending transfer's wait
+    # budget must survive the revoke/re-acquire cycle; restarting it per
+    # tenure would let repeated reclaims mask a dead transfer indefinitely.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request(
+        [_feature("wr", 4), _feature("wp", 4)],
+        _params("wr", 4) | _params("wp", 4),
+        "owner",
+    )
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("wr")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(owner, 0)  # wp still pending
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        now += 0.5 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)  # reclaims wr's space
+        assert "gpu" in session.started
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # A fitting newcomer queues behind the revoked owner.
+        nxt = _Request([_feature("n", 1)], _params("n", 1), "next")
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" not in session.started
+
+        # The owner re-acquires capacity; wp's READ is still in flight, is
+        # not posted again, and keeps its original budget start.
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("wp") == 1
+
+        now += 0.7 * sched_mod._ADMIT_DEFER_TIMEOUT_S
+        assert not s.ensure_cache_available(owner, 0)
+        assert s.take_unavailable_requests() == {"owner"}
+        # The failed head is drained and the gate passes to the next waiter.
+        assert not s.ensure_cache_available(nxt, 0)
+        assert "n" in session.started
+    finally:
+        s.shutdown()
+
+
+def test_reclaim_may_evict_a_ready_entry_and_cause_one_refetch(monkeypatch):
+    # Reclaim releases the admission pin on a ready-but-unconsumed entry,
+    # and the expansion that needed the space may evict it. The revoked
+    # owner then re-reads the hash once it re-acquires capacity.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 8)
+    s.bind_encoder_cache_query(
+        lambda req, i: 8 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        assert s._cache.get("o") is None
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+
+
+def test_reclaimed_owner_requeues_first_and_waiters_keep_order(monkeypatch):
+    # A revoked owner requeues ahead of the ordinary waiters it was revoked
+    # for, and the remaining waiters keep their FIFO order behind it.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    big = _Request([_feature("h", 12)], _params("h", 12), "big")
+    second = _Request([_feature("s2", 1)], _params("s2", 1), "second")
+    third = _Request([_feature("s3", 1)], _params("s3", 1), "third")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert not s.ensure_cache_available(big, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert not s.ensure_cache_available(third, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # The revoked owner is the head again: fitting newcomers stay out.
+        assert not s.ensure_cache_available(second, 0)
+        assert "s2" not in session.started
+        assert not s.ensure_cache_available(big, 0)
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2  # the reclaim evicted its entry
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert s.request_finished(owner) == (False, None)
+
+        # big, then second, then third: the original order holds.
+        assert not s.ensure_cache_available(third, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert not s.ensure_cache_available(big, 0)
+        session._results.completed.add("h")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(big, 0)
+        assert s.request_finished(big) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert "s2" in session.started
+        session._results.completed.add("s2")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(second, 0)
+        assert s.request_finished(second) == (False, None)
+        assert not s.ensure_cache_available(third, 0)
+        assert "s3" in session.started
+    finally:
+        s.shutdown()
+
+
+def test_preempted_owner_is_revocable_for_running_readmission(monkeypatch):
+    # Preemption can leave an EC reservation in place. A RUNNING request
+    # that needs the space must reclaim it whether the owner is WAITING or
+    # PREEMPTED, and the preempted owner must be able to re-acquire after.
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    hit = True
+    running = _running_with_gpu_hit("r", 8, 4)
+    s.bind_encoder_cache_query(
+        lambda req, i: 4 if req is running and i == 1 and hit else None
+    )
+    owner = _Request([_feature("o", 6)], _params("o", 6), "owner")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        owner.status = RequestStatus.PREEMPTED
+        assert not s.ensure_cache_available(running, 0)
+        session._results.completed.add("r")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(running, 1)
+        assert not s.ensure_cache_available(running, 0)
+        assert "gpu" in session.started
+        assert owner not in s._admission_claims
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(running, 0)
+        assert s.request_finished(running) == (False, None)
+
+        # The preempted owner re-acquires and refetches its evicted entry.
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started.count("o") == 2
+        session._results.completed.add("o")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+        assert s.take_unavailable_requests() == set()
+    finally:
+        s.shutdown()
+
+
+def test_runner_hit_eviction_readmits_without_holding_partial_capacity(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    first = _Request(
+        [_feature("a", 6), _feature("gpu", 6)],
+        _params("a", 6) | _params("gpu", 6),
+        "first",
+    )
+    first.status = RequestStatus.RUNNING
+    second = _Request([_feature("b", 8)], _params("b", 8), "second")
+    second.status = RequestStatus.RUNNING
+    hit = True
+    s.bind_encoder_cache_query(
+        lambda req, i: 6 if req is first and i == 1 and hit else None
+    )
+    try:
+        assert not s.ensure_cache_available(first, 0)
+        assert not s.ensure_cache_available(second, 0)
+        assert session.started == ["a", "b"]
+        session._results.completed.update(("a", "b"))
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+
+        hit = False
+        assert s.requires_encoder_cache_readmission(first, 1)
+        assert not s.ensure_cache_available(first, 0)
+        assert s.ensure_cache_available(second, 0)
+        assert s._cache.get("a").evictable
+        assert s.request_finished(second) == (False, None)
+
+        assert not s.ensure_cache_available(first, 0)
+        assert session.started == ["a", "b", "gpu"]
+        session._results.completed.add("gpu")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(first, 0)
+    finally:
+        s.shutdown()
+
+
+def test_request_larger_than_region_fails_without_claiming_capacity(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    req = _Request(
+        [_feature("a", 9), _feature("b", 9)],
+        _params("a", 9) | _params("b", 9),
+    )
+    try:
+        assert not s.ensure_cache_available(req, 0)
+        assert s.take_unavailable_requests() == {req.request_id}
+        assert session.started == []
+        assert not s._cache.has_held_entries()
+        assert not s._cache._reservations
+    finally:
+        s.shutdown()
+
+
+# ── reset integration (#70949 x admission state) ────────────────────────────
+
+
+def _reset_cache(num_blocks: int = 8, *, events: bool = False) -> EmbeddingCache:
+    return EmbeddingCache(num_blocks, enable_events=events)
+
+
+def _producer_sched(monkeypatch):
+    def _region(cfg):
+        return ECSharedRegion(
+            engine_id="eng-" + str(uuid.uuid4()), num_blocks=_N, block_size_bytes=_BS
+        )
+
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", _region)
+    return ECCPUScheduler(
+        create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths={})
+    )
+
+
+def test_pre_reset_claim_release_lets_reset_free_the_entry():
+    # The scheduler releases every admission claim before staling the cache:
+    # the release unpins the live ready entry onto the free list, and the
+    # reset frees it from there. A stale entry carries no admission pin, so
+    # no release path exists for one (see the post-reset reservation tests).
+    cache = _reset_cache()
+    assert cache.alloc("k", 4) is not None
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})
+    pinned = cache.get("k")
+    assert pinned is not None and pinned._pin_count == 1
+    cache.release_reservation("k")
+    entry = cache.get("k")
+    assert entry is not None and entry.ready  # back on the free list
+    cache.reset()
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_shared_hash_releases_its_single_admission_pin_before_reset():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})
+    assert cache.reserve({"k": 4})
+    cache.release_reservation("k")  # shared ref: the pin stays
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1
+    cache.release_reservation("k")  # last ref: unpin -> free list
+    cache.reset()
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_reset_keeps_load_pinned_entry_until_the_load_releases():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.reserve({"k": 4})  # admission pin
+    cache.pin("k")  # a load pin, as pin_if_ready takes
+    cache.release_reservation("k")  # pre-reset: admission off, load holds
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1
+    cache.reset()
+    staled = cache.get("k")
+    assert staled is not None and staled._pin_count == 1 and staled.stale
+    assert len(cache._free_blocks) == 4  # blocks not reused while held
+    cache.unpin("k")
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_stale_read_completion_restores_charge_for_outstanding_reservations():
+    # A post-reset reservation counts no missing blocks while the staled
+    # entry is still held; the stale drop must restore the charge exactly
+    # once so a fresh READ's alloc consumes it exactly once.
+    cache = _reset_cache()
+    cache.alloc("k", 4)  # in-flight READ
+    cache.reset()  # the scheduler released every claim before this
+    assert cache.reserve({"k": 4})  # post-reset requester: no charge
+    assert cache._reserved_missing_blocks == 0
+    cache.mark_ready("k")  # the in-flight READ lands: stale -> drop
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    assert cache.alloc("k", 4) is not None  # fresh READ consumes the charge
+    assert cache._reserved_missing_blocks == 0
+    cache.release_reservation("k")
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_stale_drop_then_release_returns_charge_without_going_negative():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset reservation
+    cache.mark_ready("k")
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")  # the requester gives up instead
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_stale_removal_paths_agree_on_reservation_accounting():
+    # mark_ready (stale completion), last unpin and discard must all restore
+    # an outstanding charge exactly once, and never invent one for a
+    # reservation that was already released.
+    # Path A: stale READ/SAVE completion with a post-reset reservation.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.reset()
+    cache.reserve({"k": 4})
+    cache.mark_ready("k")
+    assert cache._reserved_missing_blocks == 4
+    # Path B: last unpin of a stale entry with a post-reset reservation
+    # outstanding. That reservation never acquired a pin, and the drop
+    # restores its missing-block charge exactly once.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    cache.reserve({"k": 4})  # post-reset reservation: no pin, no charge
+    cache.unpin("k")  # load release: 1 -> 0, stale -> drop, restore +4
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")
+    assert cache._reserved_missing_blocks == 0
+    # Path C: discard of a staled in-flight fill with a post-reset
+    # reservation (e.g. the READ failed after the reset).
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.reset()
+    cache.reserve({"k": 4})
+    cache.discard("k")
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")
+    assert cache._reserved_missing_blocks == 0
+
+
+def test_reset_suppresses_events_for_stale_settlements():
+    cache = _reset_cache(events=True)
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    assert cache.take_events()  # the ECStored for the live entry drains
+    cache.alloc("j", 2)
+    cache.reset()  # stales the in-flight entry; queued events cleared
+    cache.reserve({"j": 2})  # post-reset reservation
+    cache.mark_ready("j")  # stale completion: no ECStored, charge restored
+    assert cache.take_events() == []
+    assert cache._reserved_missing_blocks == 2
+
+
+def test_post_reset_reservation_cancel_keeps_the_foreign_load_pin():
+    # A reservation acquired after the reset never pinned the stale entry;
+    # cancelling it must not release the load's physical pin, or the entry
+    # would be dropped and its blocks reused while the H2D copy is still
+    # in flight.
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # H2D/load pin, as pin_if_ready takes
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset: no admission pin
+    cache.release_reservation("k")  # cancel before the load settles
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    assert len(cache._free_blocks) == 4  # blocks still physically owned
+    cache.unpin("k")  # the actual H2D completion
+    assert cache.get("k") is None
+    assert len(cache._free_blocks) == 8
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_post_reset_reservation_settlement_then_cancel_returns_charge():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset, no charge yet
+    cache.unpin("k")  # H2D settles: stale drop restores the charge
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 4
+    cache.release_reservation("k")  # cancel after settlement
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+
+
+def test_multiple_post_reset_owners_share_a_stale_hash():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # owner 1
+    assert cache.reserve({"k": 4})  # owner 2, shared
+    cache.release_reservation("k")  # owner 1 cancels: refs 2 -> 1
+    cache.release_reservation("k")  # owner 2 cancels: last ref, stale entry
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    cache.unpin("k")  # H2D settles: no reservation outstanding, no charge
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 0
+    assert len(cache._free_blocks) == 8
+
+
+def test_second_reset_with_outstanding_post_reset_reservation():
+    cache = _reset_cache()
+    cache.alloc("k", 4)
+    cache.mark_ready("k")
+    cache.pin("k")  # load pin
+    cache.reset()
+    assert cache.reserve({"k": 4})  # post-reset reservation
+    cache.release_reservation("k")  # the scheduler releases it before...
+    cache.reset()  # ...a second reset
+    entry = cache.get("k")
+    assert entry is not None and entry._pin_count == 1  # load pin intact
+    cache.unpin("k")
+    assert cache.get("k") is None
+    assert cache._reserved_missing_blocks == 0
+    assert not cache._reservations
+    assert len(cache._free_blocks) == 8
+
+
+def test_scheduler_reset_releases_claims_waiters_and_held_entries(
+    monkeypatch,
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    owner = _Request([_feature("a", 12)], _params("a", 12), "owner")
+    waiter = _Request([_feature("b", 12)], _params("b", 12), "waiter")
+    late = _Request([_feature("c", 4)], _params("c", 4), "late")
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started == ["a"]
+        # Admit the second read before the waiter queues: once a 12-block
+        # waiter is the FIFO head, a fitting late request is correctly held
+        # behind it (the documented FIFO trade-off).
+        assert not s.ensure_cache_available(late, 0)
+        assert session.started == ["a", "c"]
+        assert not s.ensure_cache_available(waiter, 0)
+        assert "b" not in session.started
+        # Settle the owner's READ so it is ready and admission-pinned at
+        # reset. Polling runs on the batch's first ensure, so re-evaluating
+        # the (still-blocked) waiter is what drains the completion.
+        session._results.completed.add("a")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(waiter, 0)
+        settled = s._cache.get("a")
+        assert settled is not None and settled.ready
+
+        s.reset()
+        assert not s._admission_claims
+        assert not s._capacity_waiters
+        assert not s._cache._reservations
+        assert s._cache._reserved_missing_blocks == 0
+        # The ready entry was released and freed; the in-flight one keeps its
+        # physical blocks until its transfer settles, then drops.
+        assert s._cache.get("a") is None
+        held = s._cache.get("c")
+        assert held is not None and held.stale
+        session._results.completed.add("c")
+        s.build_connector_meta(scheduler_output=None)
+        # Cancellation of an already-released owner is idempotent.
+        assert s.request_finished(owner) == (False, None)
+        # One ensure drains the settlement (stale entry dropped, blocks
+        # freed) and re-admits the cleared waiter on the freed capacity:
+        # the fresh READ is in flight, so this call still defers.
+        assert not s.ensure_cache_available(waiter, 0)
+        assert s._cache.get("c") is None
+        assert "b" in session.started
+        session._results.completed.add("b")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(waiter, 0)
+        assert s._cache._reserved_missing_blocks == 0
+    finally:
+        s.shutdown()
+
+
+def test_producer_announces_no_metadata_for_stale_entries(monkeypatch):
+    s = _producer_sched(monkeypatch)
+    s._nixl_enabled = True
+    try:
+        request = _Request([_feature("k", 4)], _params("k", 4), "r")
+        s._cache.alloc("k", 4)  # a save still in flight
+        s.reset()
+        _, items = s.request_finished(request)
+        # No descriptor is published for the stale entry, so the media is
+        # never rewritten into a reference no consumer can fetch.
+        assert items["k"]["metadata"] == {}
+    finally:
+        s.shutdown()
