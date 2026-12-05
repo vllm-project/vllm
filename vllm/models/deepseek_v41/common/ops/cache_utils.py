@@ -741,7 +741,7 @@ def compute_global_topk_indices_and_lens(
     Fuses three operations into a single kernel:
     1. Block-table lookup (local index → global slot id)
     2. Valid-entry counting (topk_lens per token)
-    3. Masking padding tokens to length 0
+    3. Padding tokens: no slots and length 0, without reading their top-k rows
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
@@ -787,9 +787,11 @@ def _compute_global_topk_indices_and_lens_kernel(
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         mask = offset < topk
 
+        # A padding token's top-k row need not hold valid indices, so it is not
+        # read: indexing block_table with it can fault.
         local_idx = tl.load(
             topk_indices_ptr + token_idx * topk_indices_stride + offset,
-            mask=mask,
+            mask=mask & is_valid_token,
             other=-1,
         )
         is_valid = local_idx >= 0
@@ -810,8 +812,8 @@ def _compute_global_topk_indices_and_lens_kernel(
         )
         count += tl.sum(is_valid.to(tl.int32), axis=0)
 
-    # Zero out length for padding tokens.
-    tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+    # Padding tokens read no indices above, so their length is 0.
+    tl.store(topk_lens_ptr + token_idx, count)
 
 
 # FlashMLA sparse prefill asserts `params.topk % B_TOPK == 0` (see
@@ -1334,7 +1336,9 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
             )
             if DECODE_COMPRESSED_INDICES_ARE_LOCAL:
                 token_valid = tl.load(decode_is_valid_token_ptr + token_idx)
-                is_valid = values >= 0
+                # As in _compute_global_topk_indices_and_lens_kernel: a padding
+                # token's row is not mapped through the block table.
+                is_valid = (values >= 0) & token_valid
                 req_idx = tl.load(token_to_req_indices_ptr + token_idx)
                 block_indices = values // compressed_block_size
                 block_numbers = tl.load(
@@ -1347,7 +1351,7 @@ def _build_flashinfer_mixed_sparse_indices_kernel(
                 block_offsets = values % compressed_block_size
                 values = block_numbers * compressed_block_size + block_offsets
                 values = tl.where(is_valid, values, -1)
-                compressed_len += tl.sum((is_valid & token_valid).to(tl.int32), axis=0)
+                compressed_len += tl.sum(is_valid.to(tl.int32), axis=0)
             values = remap_flashinfer_index(
                 values, compressed_block_size, compressed_block_span
             )
