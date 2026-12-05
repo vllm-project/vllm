@@ -25,10 +25,12 @@ new, reading vLLM's KV records and weights as loaded.
   the block's non-causal SWA rows).
   The paths interleave freely (same tensors at the layer boundary).
 - Steps: decode only (FULL graph or eager), M <= 48 rows (8 requests x 6
-  DSpark tokens), TP2 / TP4 / TP8 (gfx950), `fp8_ds_mla` KV records (ROCm), text tokens (the
-  routing bias is `e_score_correction_bias`).
-- Tuned builds (`MonoBuild.tuned`): the target's compress-ratio-2 layers at TP2
-  on gfx950 compile paths tuned for those step widths, bit-exact against the
+  DSpark tokens), TP2 / TP4 / TP8 (gfx950), KV caches of `fp8_ds_mla` records or, on gfx950
+  (`--kv-cache-dtype fp8_e4m3`), per-tensor fp8_e4m3 rows at unit scale (ROCm), text
+  tokens (the routing bias is `e_score_correction_bias`).
+- Tuned builds (`MonoBuild.tuned`): the target's layers whose (TP size, compress
+  ratio) is in `layer.TUNED_RATIOS` (TP2 ratio 2, TP4 and TP8 ratios 0, 1, 2) on
+  gfx950 compile paths tuned for those step widths, bit-exact against the
   generic code that every other build compiles unchanged; they have a scratch
   layout of their own. At TP4 and TP8 every layer's K1 (the DSpark draft's too)
   takes its tuned paths (`MonoBuild.tuned_front`), and so does the FFN seam of
@@ -51,7 +53,9 @@ new, reading vLLM's KV records and weights as loaded.
         attention front (attention/front.py): wqkv, q / kv norms + KV insert,
         wq_b + RoPE -> Q
     K2  attention back (attention/back.py): split attention, combine + inverse
-        RoPE, wo_a, wo_b; the bf16 wo_b partial pushed to every rank
+        RoPE (a window-only layer on TP4 / TP8, whose keys fit one split chunk,
+        merges, applies the sink and quantizes in the split unit itself:
+        `fuse_finish`), wo_a, wo_b; the bf16 wo_b partial pushed to every rank
         FFN seam: reduce (the ranks' partials summed in rank order, fp32 ->
         bf16: the attention output), slice, gate, norm -> the MoE input (a
         tuned seam: reduce fused into the slice, then norm, then gate)
@@ -64,6 +68,17 @@ new, reading vLLM's KV records and weights as loaded.
         unreduced wo_b output, as its bits, to every rank's attention region,
         then K2's FFN seam and MoE (the same code, `layer.run_ffn`)
 
+A layer's K2 and the next layer's K1 run as one launch (`layer.build_mono_k2k1`)
+at every step width of 1..8 requests (6 rows a request, 5 for the draft's
+layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8): the K2 body without its
+reduce stage, then the K1 body, whose seam slice takes the MoE's partials
+straight from the peers. The target layers take the tuned paths
+(`layer.TUNED_RATIOS`) at TP2 (ratio 2), TP4 and TP8, which are bit-exact
+against the generic ones. The FP4 groups an ug task takes are per TP size and
+step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
+(`moe.run_down_y`, `moe_plan.down_y` by TP size and width; `DSV41_MONO_DOWN_Y=0`
+or `1` forces it off or on).
+
 ## Execution model and hand-offs
 
 - Grid = 256 CTAs (one a CU, all resident), 512 threads a CTA, LDS a per-stage
@@ -75,12 +90,33 @@ new, reading vLLM's KV records and weights as loaded.
   flags, at device scope. The tag is the launch pair's epoch (K1 `2e + 1`,
   K2 or the FFN launch `2e + 2`), a device word their CTA 0 moves on once every
   CTA has marked the launch done: no clearing between steps, no host step hook, every argument
-  a fixed device pointer (graph-safe).
+  a fixed device pointer (graph-safe). K2 reads the epoch after its first split
+  loads are out (`split_head` / `split_rows`: a vLLM-written key table, q, the key rows) and marks
+  it done after the attention back stage: its first loads do not wait on the epoch /
+  peers round trip or on the mark store's ack.
 - Across ranks: one symmetric uncached buffer a rank (aiter `UncachedIpcHeap`),
   every rank holding every peer's address; pushes are system-scope stores of
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
   peer regions alternate by epoch parity, and a rank cannot run two steps ahead
   of a peer (each step's reduce waits on every rank's push).
+
+## DSpark draft head and glue (outside the layer launches)
+
+- `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
+  in one Triton launch (each rank's lm_head shard, the bias of the previous
+  token, a cross-rank argmax by tagged words in peer memory; no logits
+  all-gather). Probabilistic drafts keep `ops/fused_markov.py`: the rejection
+  sampler reads the full-vocabulary draft logits on every rank.
+- `draft_embed.py`: the block's embedding as one launch that reads each token's
+  row from the owner rank's copy of its vocab shard in peer memory (no TP
+  all-reduce, no flags), writing the rows and the hc_mult streams.
+- `draft_ctx.py`: `main_norm` and the MXFP8 quantization of `main_x` in one
+  kernel (the FULL graph's context step; elsewhere `main_x` is quantized once
+  for the three layers), the three layers' kv columns as one GEMM on stacked
+  weights, kv_norm + RoPE + insert of the three layers in one launch on fp8_e4m3 caches, and mHC
+  post + collapse + final norm as one kernel.
+  `VLLM_DSV41_MONO_DRAFT_GLUE=0`, `VLLM_DSV41_MONO_DRAFT_EMBED=0` and
+  `VLLM_DSV41_MONO_SHARDED_MARKOV=0` turn them off.
 
 ## Numerics (the vLLM path each stage reproduces)
 
@@ -90,7 +126,9 @@ new, reading vLLM's KV records and weights as loaded.
   `code = clamp(ceil(log2(amax / 448)) + 127, 0, 254)`; weights in vLLM's
   row-major e4m3 [N, K] with [N/32, K/32] E8M0 scales (one shared copy); KV
   records as vLLM's insert writes them (dims 0..447 e4m3 with a UE8M0 per 64,
-  RoPE dims bf16, 584 B); keys = the sliding window plus the top-k compressed
+  RoPE dims bf16, 584 B), or `kv_plain` rows (512 e4m3 at unit scale, RoPE dims
+  in the row, as `fused_deepseek_v4_kv_rope_insert` writes them: the rotated
+  pair is not rounded to bf16 first); keys = the sliding window plus the top-k compressed
   rows, softmax in base 2 with the attention sink folded in.
 - MoE: vLLM's router (bf16 gate GEMV, f32 logits, `topk_hash_softplus_sqrt`)
   and AITER a8w4 `fused_moe` (interleaved gate / up, swiglu limit 10, weights
@@ -106,3 +144,28 @@ new, reading vLLM's KV records and weights as loaded.
 - Bench: layers of one type back to back in one HIP graph, cold weights,
   us per layer, M = 1..48, TP2 / TP4; then e2e (AgentX, InferenceX#3690
   recipe).
+
+## Step glue and fused LM head (gfx950; `amd/model_state.py`, `glue.py`, `lm_head/`)
+
+`DeepseekV41RocmModelState` (the model's own `get_model_state_cls`) attaches
+these to the model state's existing methods; the model runner is not changed.
+Off gfx950, or without `--monokernel`, every override defers to the parent.
+
+- `_build_attn_metadata` writes the decode SWA metadata of every SWA group in
+  one launch (`swa_group_meta.py`) and makes the builders' own launches of those
+  groups return.
+- `custom_sampler` / `compute_sample_logits`: the fused LM head. On a decode
+  step it runs vLLM's local-shard GEMM, `lm_head/kernels.local_pick` (greedy
+  pick, vLLM's keyed Gumbel draw, or R draws for the top-p rejection test), one
+  all-gather of the per-row words and `kernels.verify` (cross-rank pick and
+  draft verification). A step that has logprobs, penalties, logit bias, bad
+  words, grammar, a per-request seed, top-k, min-p, masked token ids or more
+  than 48 rows takes vLLM's own sampler, and so does every step of an engine
+  with batch-sharded sampling, trace replay, sampling masks, fp64 Gumbel noise,
+  NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
+  temperature rows reproduce `gumbel_sample`'s noise.
+- `glue.py`: the Engram masks, the aux-layer hidden-state means and the
+  embedding gather as fewer launches (`amd/model.py`).
+
+`VLLM_DSV41_MONO_STEP_GLUE=0` turns the step glue off; `VLLM_DSV41_MONO_GLUE_OFF`
+takes a comma list of items (`swa_meta`, `glue`, `head`, `head_gather`).

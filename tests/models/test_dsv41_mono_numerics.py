@@ -8,6 +8,10 @@ formats, the step's KV caches as vLLM's insert writes them.
   the TP all-reduce and `DeepseekV4MoE`.
 - The FFN launch against the same FFN half, from wo_b's unreduced output.
 
+Both KV layouts run: fp8_ds_mla records, and the per-tensor fp8_e4m3 cache of
+`--kv-cache-dtype fp8_e4m3` (the reference then casts q to e4m3 and reads the
+cache through aiter's fp8 sparse MLA).
+
 Each stage is compared on its own input, so a failure names the stage; the MoE
 is checked on the kernels' own FFN input, where routing cannot differ.
 
@@ -39,6 +43,7 @@ HIDDEN, Q_RANK, HEAD_DIM, NOPE, ROPE = 5120, 1280, 512, 448, 64
 N_HEADS, O_GROUPS, O_RANK = 64, 8, 1024
 WINDOW, TOPK, SWA_BLOCK, CACHE_BLOCK = 128, 512, 32, 128
 RECORD, DATA, ALIGN = 584, 576, 576
+PLAIN_ROW = 512  # a row of the per-tensor fp8_e4m3 cache
 REPLAYS = 300
 HC = 4
 
@@ -74,9 +79,16 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
 # ---------------------------------------------------------------- caches
 
 
-def _paged_cache(num_blocks: int, block: int, device) -> torch.Tensor:
+def _paged_cache(
+    num_blocks: int, block: int, device, plain: bool = False
+) -> torch.Tensor:
     """[blocks, block, 584] u8 over pages of round_up(block * 584, 576) bytes,
-    the way vLLM binds a packed V4 cache."""
+    the way vLLM binds a packed V4 cache; `plain`: [blocks, block, 512] e4m3,
+    as `--kv-cache-dtype fp8_e4m3` binds it."""
+    if plain:
+        return torch.zeros(
+            num_blocks, block, PLAIN_ROW, dtype=torch.float8_e4m3fn, device=device
+        )
     page = -(-block * RECORD // ALIGN) * ALIGN
     raw = torch.zeros(num_blocks * page, dtype=torch.uint8, device=device)
     return torch.as_strided(raw, (num_blocks, block, RECORD), (page, RECORD, 1))
@@ -93,11 +105,23 @@ def _rope(kv: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor):
     return x.to(torch.bfloat16)
 
 
+def _u8(cache: torch.Tensor | None) -> torch.Tensor | None:
+    """The cache as the kernels take it: bytes."""
+    if cache is None or cache.dtype == torch.uint8:
+        return cache
+    return cache.view(torch.uint8)
+
+
 def _write_records(cache, block: int, slots, kv, fnuz: bool = False):
     """fp8_ds_mla records of roped bf16 kv rows at `slots`: the 448 nope dims
     in e4m3 with a UE8M0 per 64, the rope dims in bf16, as vLLM's insert.
     `fnuz`: the e4m3 bytes in FNUZ with a maximum of 224, as vLLM's gfx942
-    window cache holds them. In FNUZ the OCP -0 byte would be NaN."""
+    window cache holds them. In FNUZ the OCP -0 byte would be NaN. A plain
+    (e4m3) cache takes the rows at unit scale, saturating at 448."""
+    if cache.dtype == torch.float8_e4m3fn:
+        rows = kv.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+        cache.view(-1, PLAIN_ROW)[slots.to(kv.device).long()] = rows
+        return
     fp8, fp8_max = torch.float8_e4m3fn, 448.0
     if fnuz:
         fp8, fp8_max = torch.float8_e4m3fnuz, 224.0
@@ -133,7 +157,14 @@ def _normed_kv(n: int, kv_norm, g, device):
 
 
 def _decode_step(
-    ratio: int, R: int, T: int, kv_norm, cos_sin, seed: int, fnuz: bool = False
+    ratio: int,
+    R: int,
+    T: int,
+    kv_norm,
+    cos_sin,
+    seed: int,
+    fnuz: bool = False,
+    plain: bool = False,
 ):
     """R requests x T tokens past random contexts: the step's metadata as
     vLLM's builders lay it out, its window rows and (ratio > 0) the compressed
@@ -153,7 +184,7 @@ def _decode_step(
     for r, (lo, hi) in enumerate(spans):
         for lb in range(lo, hi + 1):
             bt[r, lb] = perm.pop()
-    swa = _paged_cache(n_swa, SWA_BLOCK, dev)
+    swa = _paged_cache(n_swa, SWA_BLOCK, dev, plain)
 
     def slot(r, p):
         return int(bt[r, p // SWA_BLOCK]) * SWA_BLOCK + p % SWA_BLOCK
@@ -199,7 +230,7 @@ def _decode_step(
         for r in range(R):
             for b in range(nblk[r]):
                 cbt[r, b] = perm.pop()
-        comp = _paged_cache(1 + sum(nblk), entries, dev)
+        comp = _paged_cache(1 + sum(nblk), entries, dev, plain)
         for r in range(R):
             idx = torch.arange(lens[r])
             slots = cbt[r, idx // entries].long() * entries + idx % entries
@@ -280,8 +311,9 @@ def _random_moe(moe, gd, gr, inter: int) -> None:
 # ---------------------------------------------------------------- the worker
 
 
-@ray.remote(num_gpus=1, max_calls=1)
-def _mono_numerics(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+def _mono_numerics_worker(
+    monkeypatch, tp_size, pp_size, rank, distributed_init_port, plain
+):
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -297,10 +329,27 @@ def _mono_numerics(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         init_workspace_manager(device)
-        _check_layers(rank, tp_size, device)
+        _check_layers(rank, tp_size, device, plain)
 
 
-def _check_layers(rank: int, tp: int, device) -> None:
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_numerics(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _mono_numerics_worker(
+        monkeypatch, tp_size, pp_size, rank, distributed_init_port, False
+    )
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_numerics_plain(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _mono_numerics_worker(
+        monkeypatch, tp_size, pp_size, rank, distributed_init_port, True
+    )
+
+
+def _check_layers(rank: int, tp: int, device, plain: bool = False) -> None:
+    """`plain`: both KV caches are per-tensor fp8_e4m3 (`--kv-cache-dtype
+    fp8_e4m3`) and the reference is that cache's insert and aiter's fp8 sparse
+    MLA."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
@@ -402,12 +451,14 @@ def _check_layers(rank: int, tp: int, device) -> None:
     e, sh = moe.experts.routed_experts, moe.shared_experts
     assert sh is not None
     u8 = lambda t: t.view(torch.uint8)  # noqa: E731
-    runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
+    runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, kv_plain=plain)
     # the tuned builds' reference (``MonoBuild.generic``): at TP2 the ratio-2
     # steps take the tuned paths, 12 rows the small-width ones, 36 a partial
     # last token tile; their outputs must match the generic builds' bit for bit.
     generic = (
-        DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, generic=True)
+        DSV41MonoLayer(
+            tp, rank, get_tp_group().cpu_group, device, generic=True, kv_plain=plain
+        )
         if runner.build(1, 2).tuned_front
         else None
     )
@@ -441,7 +492,7 @@ def _check_layers(rank: int, tp: int, device) -> None:
                 compress_ratio=ratio,
             )  # fmt: skip
         cos_sin = rope.cos_sin_cache.to(device=device, dtype=torch.float32)
-        s = _decode_step(ratio, R, T, kv_norm, cos_sin, seed=7 + ratio)
+        s = _decode_step(ratio, R, T, kv_norm, cos_sin, seed=7 + ratio, plain=plain)
         M = s["M"]
         mw = MonoLayerWeights(
             attn=AttnWeights(
@@ -495,20 +546,33 @@ def _check_layers(rank: int, tp: int, device) -> None:
         )
         q8, qs = mxfp8_e4m3_quantize(qr)
         q = rocm_mxfp8_block32_gemm(q8, qs, wq_b, wq_b_s, bf).view(M, H, HEAD_DIM)
-        swa2d = s["swa_cache"].view(s["swa_cache"].shape[0], -1)
         swa_pre = s["swa_cache"].clone()
-        q_roped = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-            q, kv, swa2d, s["slot_mapping"], s["positions"], cos_sin, H,
-            cfg.rms_norm_eps, SWA_BLOCK, False, False, True, False,
-        )  # fmt: skip
+        one = torch.ones(1, dtype=torch.float32, device=device)
+        if plain:
+            q_roped = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+            torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
+                q, kv, q_roped, s["swa_cache"], s["slot_mapping"], s["positions"],
+                cos_sin, one, one, cfg.rms_norm_eps, SWA_BLOCK, False,
+            )  # fmt: skip
+        else:
+            swa2d = s["swa_cache"].view(s["swa_cache"].shape[0], -1)
+            q_roped = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                q, kv, swa2d, s["slot_mapping"], s["positions"], cos_sin, H,
+                cfg.rms_norm_eps, SWA_BLOCK, False, False, True, False,
+            )  # fmt: skip
         swa_ref = s["swa_cache"].clone()
         # the step's rows are new: the reference's insert changed the cache
-        assert not torch.equal(swa_pre.view(torch.uint8), swa_ref.view(torch.uint8))
+        assert not torch.equal(_u8(swa_pre), _u8(swa_ref))
         attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
+        plain_kw = dict(
+            kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0, q_scale=one, kv_scale=one,
+            has_invalid=False, dot_precision="fp8",
+        )  # fmt: skip
         rocm_aiter_ops.triton_sparse_mla_fwd(
             q_roped, s["swa_cache"], attn, HEAD_DIM**-0.5, swa_ptr, swa_ind,
             attn_sink=sink, extra_kv_buffer=s["comp_cache"],
             extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
+            **(plain_kw if plain else {}),
         )  # fmt: skip
         a8 = torch.empty(M, H * HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
         a_s = torch.empty(M, H * HEAD_DIM // 32, dtype=torch.uint8, device=device)
@@ -535,13 +599,17 @@ def _check_layers(rank: int, tp: int, device) -> None:
             s["swa_cache"].copy_(swa_pre)
             o = r.forward(
                 mw, x0, res0, post0, comb0, pre0, s["positions"], s["slot_mapping"],
-                s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
-                topk_indices=s["topk"], comp_cache=s["comp_cache"],
+                _u8(s["swa_cache"]), s["swa_indices"], s["swa_lens"], s["token_to_req"],
+                topk_indices=s["topk"], comp_cache=_u8(s["comp_cache"]),
                 comp_block_table=s["comp_block_table"],
             )  # fmt: skip
             b = r.build(M, ratio)
-            off = scratch_layout(M, tp, tuned=b.tuned, front=b.tuned_front)["normed"][0]
-            normed = r.scratch(M, b.tuned, b.tuned_front)[off : off + M * HIDDEN * 2]
+            off = scratch_layout(
+                M, tp, ug_groups=b.ug_groups, tuned=b.tuned, front=b.tuned_front
+            )["normed"][0]
+            normed = r.scratch(M, b.tuned, b.tuned_front, b.ug_groups)[
+                off : off + M * HIDDEN * 2
+            ]
             mid = (r.res_mid, r.post_a, r.comb_a, r.pre_a)
             res_of[r] = [t.clone() for t in (*o, normed, *(t[:M] for t in mid))]
             swa_of[r] = s["swa_cache"].clone()
@@ -588,7 +656,7 @@ def _check_layers(rank: int, tp: int, device) -> None:
         )
         for r in runs:
             f = r.ffn(mw, part, res, post, comb, attn_pre)
-            normed = r.scratch(M)[off : off + M * HIDDEN * 2]
+            normed = r.scratch(M, ug_groups=2)[off : off + M * HIDDEN * 2]
             ffn_of[r] = [t.clone() for t in (*f, normed)]
         if generic in ffn_of:
             assert all(map(torch.equal, ffn_of[runner], ffn_of[generic])), tag
@@ -600,9 +668,11 @@ def _check_layers(rank: int, tp: int, device) -> None:
         torch.accelerator.synchronize()
 
         whole, ffn = runner._outs(M, res0), runner._outs(M, res)
-        args = (s["positions"], s["slot_mapping"], s["swa_cache"], s["swa_indices"])
+        args = (
+            s["positions"], s["slot_mapping"], _u8(s["swa_cache"]), s["swa_indices"]
+        )  # fmt: skip
         meta = dict(
-            topk_indices=s["topk"], comp_cache=s["comp_cache"],
+            topk_indices=s["topk"], comp_cache=_u8(s["comp_cache"]),
             comp_block_table=s["comp_block_table"],
         )  # fmt: skip
 
@@ -640,16 +710,21 @@ def _check_layers(rank: int, tp: int, device) -> None:
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.parametrize("tp", [2, 4, 8])
-def test_mono_decode_layer_matches_vllm(monkeypatch: pytest.MonkeyPatch, tp: int):
+@pytest.mark.parametrize("kv", ["fp8_ds_mla", "fp8_e4m3"])
+def test_mono_decode_layer_matches_vllm(
+    monkeypatch: pytest.MonkeyPatch, tp: int, kv: str
+):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
-    multi_process_parallel(monkeypatch, tp, 1, _mono_numerics)
+    worker = _mono_numerics if kv == "fp8_ds_mla" else _mono_numerics_plain
+    multi_process_parallel(monkeypatch, tp, 1, worker)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.skipif(not shutil.which("llvm-objdump"), reason="needs llvm-objdump")
-def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("kv_plain", [False, True])
+def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch, kv_plain: bool):
     """TP4 K2 at 14 rows, where the MoE push's peer bases spilled: no scratch."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, build_mono_k2
@@ -657,7 +732,7 @@ def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
-    k2 = build_mono_k2(MonoBuild(14, 4, 2))
+    k2 = build_mono_k2(MonoBuild(14, 4, 2, kv_plain=kv_plain))
     flyc.compile(k2, *[0] * (k2.func.__code__.co_argcount - 1))
     elf = code_object(k2._last_compiled[1]._ir_text)
     isa = subprocess.check_output(["llvm-objdump", "-d", "-"], input=elf)

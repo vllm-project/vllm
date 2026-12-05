@@ -34,6 +34,9 @@ MAX_TOKENS = 48
 # KV record (V4 fp8_ds_mla): 576 B data rows (448 e4m3 | 64 bf16), then 8 B of
 # scales a token (7 UE8M0 + pad) after the block's rows
 DATA = 576
+# KV row of the per-tensor fp8_e4m3 cache (kv_plain): 512 e4m3 (RoPE dims
+# 448.. included), no scales, at unit scale
+ROW = KV_DIM
 
 # attention: a split is 16 keys; a token has at most TOPK + WINDOW keys
 BK = 16
@@ -182,6 +185,13 @@ def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
             ("qrdy", (COPIES * flag_stride(s) if tuned else s) * PAIR),
         ]
     )
+
+
+def index_qx_bytes(s: int) -> int:
+    """The bytes of an index source's QX8B region (placed last in the scratch, so
+    no other region moves): QX8's group codes as bytes, row-major [s, Q_RANK /
+    32], the E8M0 scales vLLM's indexer wq_b reads with QX8 as its input."""
+    return s * Q_RANK // 32
 
 
 def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:

@@ -6,10 +6,12 @@ A decode step's backbone layer -- the attention seam, the attention, its TP
 all-reduce, the FFN seam, the MoE and its all-reduce -- runs as two persistent
 FlyDSL launches (`mono`, this directory) on the layer's loaded
 weights, the TP reductions inside the kernels. Every backbone layer of the
-checkpoint runs whole (compress ratio 0, 1 or 2 over `fp8_ds_mla` records):
+checkpoint runs whole (compress ratio 0, 1 or 2):
 the first layer and the Engram layers hand K1 a settled residual, and an index
-source runs vLLM's compressor and indexer between the two launches. A layer
-outside that (an MXFP8 KV cache, another indexer) keeps vLLM's attention seam
+source runs vLLM's compressor and indexer between the two launches. The KV
+caches are `fp8_ds_mla` records or, on gfx950, the per-tensor fp8_e4m3 rows of
+`--kv-cache-dtype fp8_e4m3`. A layer outside that (an MXFP8 KV cache, another
+indexer) keeps vLLM's attention seam
 and attention and runs the rest as one launch, the FFN launch, from wo_b's
 unreduced output. A step takes the kernels when it is decode only, at most
 `MAX_ROWS` rows (eager or a FULL CUDA graph: the model is not torch.compiled);
@@ -43,6 +45,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
 
@@ -55,6 +58,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RECORD = 584  # an fp8_ds_mla KV record: 576 data bytes, 8 scale bytes
+PLAIN_ROW = 512  # a per-tensor fp8_e4m3 KV row (``--kv-cache-dtype fp8_e4m3``)
 SWA_WIDTH = 128  # a causal decode token's window slots
 MAX_ROWS = 48  # the kernels' step rows at most: 8 requests x (1 + 5 DSpark drafts)
 # A gfx942 workgroup has 64 KB of LDS, not 160 KB as on gfx950. Its kernels
@@ -80,15 +84,27 @@ def _routed_inter_942() -> int:
     return Dims(get_tensor_model_parallel_world_size()).inter_real
 
 
+# Step widths whose K2 of one layer and K1 of the next run as one launch
+# (``DSV41MonoLayer.merges``), by (TP size, draft layers). A step is 6 rows a
+# request (the token and 5 drafts) for the target's layers, 5 for the DSpark
+# draft's, up to 8 requests; and, as before, the one and two request steps of 6
+# drafts (7 and 14 target rows, 6 and 12 draft rows). Every width compiles
+# (resources: the compile matrix) where ``SLICES + 2 * rows <= BLOCKS``.
+def _merge_widths(draft: bool) -> tuple[int, ...]:
+    five = 5 if draft else 6  # rows a request of 5 drafts
+    six = five + 1  # and of 6 drafts
+    return tuple(sorted({*range(five, MAX_ROWS + 1, five), six, 2 * six}))
+
+
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
-    (4, False): (7, 14),
-    (8, False): (7,),
-    (4, True): (6, 12),
-    (8, True): (6,),
+    (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
 
 _runner = None
 _draft_runner = None
+# The KV layout the runners read and write: fp8_e4m3 rows, not fp8_ds_mla
+# records. The process's layers share one cache dtype (set in `create`).
+_kv_plain = False
 
 
 def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
@@ -117,6 +133,7 @@ def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
                 ug_groups=DRAFT_UG_GROUPS,
                 swa_width=draft.swa_width,
                 merge_widths=MERGE_WIDTHS.get((tp, True), ()),
+                kv_plain=_kv_plain,
             )
         return _draft_runner
     if _runner is None:
@@ -137,6 +154,7 @@ def _mono_runner(device: torch.device, draft: "MonoDecodeLayer | None" = None):
             get_tp_group().cpu_group,
             device,
             merge_widths=MERGE_WIDTHS.get((tp, False), ()),
+            kv_plain=_kv_plain,
         )
     return _runner
 
@@ -180,12 +198,13 @@ def link_layers(
         mono.next_layer = nxt
 
 
-def _record_view(kv: torch.Tensor, block: int) -> torch.Tensor:
-    """A layer's fp8_ds_mla cache as [blocks, block, RECORD] bytes (a block's
-    data rows, then its scale words: the kernels index both from it)."""
+def _record_view(kv: torch.Tensor, block: int, row: int = RECORD) -> torch.Tensor:
+    """A layer's KV cache as [blocks, block, row] bytes: fp8_ds_mla records (a
+    block's data rows, then its scale words: the kernels index both from it) or,
+    with `row` PLAIN_ROW, fp8_e4m3 rows."""
     kv = kv if kv.dtype == torch.uint8 else kv.view(torch.uint8)
-    assert kv.stride(0) >= block * RECORD, (tuple(kv.shape), kv.stride(), block)
-    return torch.as_strided(kv, (kv.shape[0], block, RECORD), (kv.stride(0), RECORD, 1))
+    assert kv.stride(0) >= block * row, (tuple(kv.shape), kv.stride(), block)
+    return torch.as_strided(kv, (kv.shape[0], block, row), (kv.stride(0), row, 1))
 
 
 def _scale_bytes(scale: torch.Tensor) -> torch.Tensor:
@@ -418,27 +437,11 @@ def _select(
     positions: torch.Tensor,
     normed: torch.Tensor,
     qr: torch.Tensor,
+    qx: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """An index source's compressor and top-k selection, from K1's normed input
-    and bf16 qr: `_forward_csa2_full` / `_forward_csa2_reindex` and the
-    indexer op, serial."""
-    attn = layer.attn
-    comp, indexer = attn.compressor, attn.indexer
-    assert indexer is not None
-    if comp is not None:
-        kv_score = torch.mm(
-            normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
-        )
-        latent = comp(kv_score, positions, attn.rotary_emb)
-        indexer._produce_k(latent, positions, attn.indexer_rotary_emb)
-    weights, _ = indexer.weights_proj(normed)
-    q, q_scale, weights = indexer.forward_q(
-        qr, None, weights, positions, attn.indexer_rotary_emb
-    )
-    assert weights is not None
-    indexer.indexer_op(
-        normed, (q, q_scale) if q_scale is not None else q, None, weights
-    )
+    """An index layer's compressor and top-k selection, from K1's normed input,
+    bf16 qr and its MXFP8 form `qx` (`index_select.select`)."""
+    index_select.select(layer, positions, normed, qr, qx)
 
 
 class MonoDecodeLayer:
@@ -454,8 +457,11 @@ class MonoDecodeLayer:
         experts: int = 384,
         topk: int = 6,
         swa_width: int = SWA_WIDTH,
+        kv_plain: bool = False,
     ) -> None:
         self.ffn_only = ffn_only
+        # the KV caches' layout: fp8_e4m3 rows (True) or fp8_ds_mla records
+        self.kv_plain = kv_plain
         # a layer of the DSpark draft: its own routing and (non-causal) SWA rows
         self.draft, self.experts, self.topk, self.swa_width = (
             draft,
@@ -465,6 +471,7 @@ class MonoDecodeLayer:
         )
         self._weights: MonoLayerWeights | None = None
         self.next_layer: DeepseekV4DecoderLayer | None = None
+        self._attn: Any = None
 
     @staticmethod
     def create(
@@ -476,6 +483,10 @@ class MonoDecodeLayer:
         # current config is not set, so they read the flag recorded here.
         ops.record_monokernel(vllm_config)
         mono = MonoDecodeLayer._create(layer, vllm_config)
+        if mono is not None:
+            global _kv_plain
+            mono._attn = layer.attn
+            _kv_plain = mono.kv_plain
         if mono is not None and _on_gfx942():
             _copy_942_at_load(layer, mono.ffn_only)
         elif mono is not None:
@@ -590,13 +601,20 @@ class MonoDecodeLayer:
         # The indexer that _select drives. The MXFP4 indexer cache needs CDNA4,
         # so gfx942 has vLLM's FP8 indexer, whose wq_b also reads K1's bf16 qr.
         indexer_cls = DeepseekV4Indexer if gfx942 else DeepseekV41RocmMxfp4Indexer
+        # A per-tensor fp8_e4m3 cache (gfx950 and aiter's sparse MLA, which
+        # registers the unit scales the kernels assume: `build_runner`)
+        kv_plain = (
+            not gfx942
+            and attn.kv_cache_dtype == "fp8_e4m3"
+            and getattr(attn, "_plain_fp8_kv", False)
+        )
         if attn.compressor is not None and attn.indexer is None:
             why = "a compressor without an indexer"
         elif attn.indexer is not None and not isinstance(attn.indexer, indexer_cls):
             why = f"a {type(attn.indexer).__name__}"
         elif attn.compress_ratio not in (0, 1, 2):
             why = f"compress ratio {attn.compress_ratio}"
-        elif attn.kv_mxfp8 or attn.kv_cache_dtype != "fp8_ds_mla":
+        elif not kv_plain and (attn.kv_mxfp8 or attn.kv_cache_dtype != "fp8_ds_mla"):
             why = f"a {attn.kv_cache_dtype} KV cache"
         elif draft and (attn.compress_ratio or attn.indexer is not None):
             why = "a draft layer with compressed keys"
@@ -607,7 +625,7 @@ class MonoDecodeLayer:
             logger.info_once(
                 "DSv4.1 mono decode: the FFN launch for layers with %s", why
             )
-            return MonoDecodeLayer(ffn_only=True)
+            return MonoDecodeLayer(ffn_only=True, kv_plain=kv_plain)
         if draft:
             from vllm.v1.attention.backends.mla.compressor_utils import (
                 get_dspark_swa_index_width,
@@ -622,9 +640,10 @@ class MonoDecodeLayer:
                 swa_width=get_dspark_swa_index_width(
                     config.sliding_window, spec.num_speculative_tokens
                 ),
+                kv_plain=kv_plain,
             )
         logger.info_once("DSv4.1 mono decode: the whole standard backbone layers")
-        return MonoDecodeLayer()
+        return MonoDecodeLayer(kv_plain=kv_plain)
 
     def build_runner(
         self, device: torch.device, layer: "DeepseekV4DecoderLayer | None" = None
@@ -636,6 +655,13 @@ class MonoDecodeLayer:
         block for the decode steps above this layer's row limit
         (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
         made here."""
+        if self.kv_plain and not self.ffn_only:
+            # the kernels write and read the rows at unit scale
+            scale = self._attn._flashinfer_fp8_kv_scale
+            if scale.item() != 1.0:
+                raise ValueError(
+                    f"--monokernel needs a unit fp8_e4m3 KV scale, not {scale.item()}"
+                )
         _mono_runner(device, self if self.draft else None)
         if layer is not None:
             from vllm.models.deepseek_v41.amd.largestep import gate
@@ -891,7 +917,12 @@ class MonoDecodeLayer:
         fold = True
         if first:
             if self.draft:
-                residual, x = x, x[:, 0].contiguous()
+                # the draft's embedding launch hands the rows over (`dspark.py`)
+                first_row = getattr(x, "first_row", None)
+                residual, x = (
+                    x,
+                    x[:, 0].contiguous() if first_row is None else first_row,
+                )
             else:
                 residual = x.unsqueeze(1).expand(-1, layer.hc_mult, -1).contiguous()
             pre_mix = runner.first_pre_mix(x.shape[0])
@@ -904,14 +935,19 @@ class MonoDecodeLayer:
             residual = layer.engram(residual, hashes, engram_mask)
             fold = False
         kw: dict[str, Any] = {}
+        row = PLAIN_ROW if self.kv_plain else RECORD
         if attn.indexer is not None:
-            kw["select"] = lambda normed, qr: _select(layer, positions, normed, qr)
+            kw["select"] = lambda normed, qr, qx=None: _select(
+                layer, positions, normed, qr, qx
+            )
         if attn.compress_ratio:
             assert comp is not None
             kw.update(
                 topk_indices=attn.topk_indices_buffer,
                 comp_cache=_record_view(
-                    attn._compressed_kv_cache(), comp.block_size // attn.compress_ratio
+                    attn._compressed_kv_cache(),
+                    comp.block_size // attn.compress_ratio,
+                    row,
                 ),
                 comp_block_table=comp.block_table,
             )
@@ -924,7 +960,7 @@ class MonoDecodeLayer:
             pre_mix,
             positions,
             swa.slot_mapping,
-            _record_view(attn.swa_cache_layer.kv_cache, swa.block_size),
+            _record_view(attn.swa_cache_layer.kv_cache, swa.block_size, row),
             swa.decode_swa_indices,
             swa.decode_swa_lens,
             swa.token_to_req_indices,
