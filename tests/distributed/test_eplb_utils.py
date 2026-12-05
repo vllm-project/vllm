@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from pydantic import ValidationError
 
 import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
@@ -647,17 +648,23 @@ class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
 
 
 @pytest.mark.parametrize(
-    ("layer_loads", "expect_rearrange"),
+    ("layer_loads", "min_rearrange_gain", "expect_rearrange"),
     [
         # Each layer is 3:1 between the ranks, but the hot rank alternates, so
         # the layer-summed rank loads are equal. The swap balances every layer.
-        ([[3, 3, 1, 1], [1, 1, 3, 3]], True),
+        ([[3, 3, 1, 1], [1, 1, 3, 3]], 0.05, True),
         # Already balanced in every layer: the swap gains nothing.
-        ([[3, 1, 3, 1], [1, 3, 1, 3]], False),
+        ([[3, 1, 3, 1], [1, 3, 1, 3]], 0.05, False),
+        # The swap gains 1.4 -> 1.2 (14%): applied at the default 5%
+        # threshold, skipped at 20%.
+        ([[4, 3, 2, 1], [4, 3, 2, 1]], 0.05, True),
+        ([[4, 3, 2, 1], [4, 3, 2, 1]], 0.2, False),
+        # 0 turns the gate off: even a swap that does not help is applied.
+        ([[3, 1, 3, 1], [1, 3, 1, 3]], 0.0, True),
     ],
 )
 def test_rocm_rearrange_gate_uses_per_layer_imbalance(
-    monkeypatch, layer_loads, expect_rearrange
+    monkeypatch, layer_loads, min_rearrange_gain, expect_rearrange
 ):
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -668,7 +675,11 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
         enable_expert_parallel=True,
         enable_eplb=True,
         eplb_config=EPLBConfig(
-            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+            min_rearrange_gain=min_rearrange_gain,
         ),
     )
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
@@ -704,3 +715,11 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_min_rearrange_gain_bounds():
+    assert EPLBConfig().min_rearrange_gain == 0.05
+    assert EPLBConfig(min_rearrange_gain=0).min_rearrange_gain == 0
+    for bad in (-0.1, 1.0):
+        with pytest.raises(ValidationError):
+            EPLBConfig(min_rearrange_gain=bad)

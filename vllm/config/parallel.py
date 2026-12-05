@@ -233,6 +233,13 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    min_rearrange_gain: float = Field(default=0.05, ge=0.0, lt=1.0)
+    """ROCm, synchronous EPLB only: skip a rearrangement when the proposed
+    placement lowers the per-layer rank load imbalance (the sum over MoE layers
+    of the busiest rank's load over the load window, divided by the sum of the
+    mean rank loads) by less than this fraction. Set to 0 to always apply the
+    new placement."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
