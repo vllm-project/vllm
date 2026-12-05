@@ -12,6 +12,9 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fused_moe import (
+    fused_moe_make_expert_params_mapping,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -22,6 +25,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsLoRA,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
@@ -170,13 +174,20 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts):
+    is_non_gated_moe = True
+    packed_modules_mapping = {"wqkv": ["wqkv"]}
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",
             "norm.": "model.norm.",
             "output.": "lm_head.",
+        },
+        orig_to_new_substr={
+            ".feed_forward.shared.up.": ".feed_forward.shared_up_proj.",
+            ".feed_forward.shared.down.": ".feed_forward.shared_down_proj.",
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",
@@ -212,6 +223,16 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         # The shared expert is never a routed (EPLB) expert slot.
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
+
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        return fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="up",
+            ckpt_down_proj_name="down",
+            ckpt_up_proj_name=None,
+            num_experts=self.config.num_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
 
     def update_physical_experts_metadata(
         self,

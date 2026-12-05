@@ -260,6 +260,13 @@ class ErgoMoE(nn.Module):
                 "DeepGEMM, Marlin, Triton or TRTLLM-Gen MXFP4 experts; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
+        if self.experts.routed_experts.moe_config.is_lora_enabled and not isinstance(
+            experts, (TritonExperts, MarlinExperts)
+        ):
+            raise NotImplementedError(
+                "Ergo expert LoRA requires Triton or Marlin experts to apply "
+                "adapter deltas before per-expert normalization."
+            )
         experts.post_gemm2_hook = self._finalize_routes
 
     def _finalize_routes(

@@ -15,6 +15,7 @@ from vllm.lora.request import LoRARequest
 from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.models.ergo.nvidia.model import ErgoForCausalLM
 
 lora_lst = ["baichuan7B", "baichuan7B-zero", "baichuan7B-zero-regex", "chatglm3-6b"]
 BAICHUAN_LORA_MODULES = [
@@ -161,6 +162,82 @@ def test_gemma4_moe_lora_weights_mapping():
         "model.layers.9.experts.gate_up_proj",
         False,
     )
+
+
+@pytest.mark.parametrize("ep_rank", [None, 0, 1])
+def test_ergo_native_expert_adapter_loading(tmp_path, ep_rank):
+    """Read native expert/shared adapters without rewriting their checkpoint."""
+    modules = {
+        "layers.0.attention.wqkv": (8, 24),
+        "layers.0.attention.wo": (8, 8),
+        "layers.0.feed_forward.up": (8, 16),
+        "layers.0.feed_forward.down": (16, 8),
+        "layers.1.feed_forward.shared.up": (8, 16),
+        "layers.1.feed_forward.shared.down": (16, 8),
+        **{
+            f"layers.1.feed_forward.experts.{expert}.{projection}": shape
+            for expert in range(4)
+            for projection, shape in (("up", (8, 16)), ("down", (16, 8)))
+        },
+    }
+    tensors = {}
+    for index, (name, (n_in, n_out)) in enumerate(modules.items()):
+        prefix = f"base_model.model.{name}"
+        tensors[f"{prefix}.lora_A.weight"] = (
+            torch.arange(4 * n_in).reshape(4, n_in).float() + index
+        )
+        tensors[f"{prefix}.lora_B.weight"] = (
+            torch.arange(n_out * 4).reshape(n_out, 4).float() - index
+        )
+    save_file(tensors, tmp_path / "adapter_model.safetensors")
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": 4,
+                "lora_alpha": 8,
+                "target_modules": ["wqkv", "wo", "up", "down"],
+            }
+        )
+    )
+    expected_modules = {
+        "wqkv",
+        "wo",
+        "up",
+        "down",
+        "shared_up_proj",
+        "shared_down_proj",
+        *(
+            f"experts.{expert}.{projection}"
+            for expert in range(4)
+            for projection in ("up", "down")
+        ),
+    }
+    adapter = LoRAModel.from_local_checkpoint(
+        str(tmp_path),
+        expected_modules,
+        peft_helper=PEFTHelper.from_local_dir(str(tmp_path), 128),
+        lora_model_id=1,
+        device="cpu",
+        weights_mapper=ErgoForCausalLM.hf_to_vllm_mapper.get_rename_mapper(),
+        moe_ep_spec=None if ep_rank is None else MoEEPLoadSpec(ep_rank, 2, 4),
+    )
+    expected_names = set()
+    for name in modules:
+        if ".experts." in name and ep_rank is not None:
+            expert = int(name.split(".experts.")[1].split(".")[0])
+            if expert // 2 != ep_rank:
+                continue
+        mapped = "model." + name.replace(".shared.up", ".shared_up_proj").replace(
+            ".shared.down", ".shared_down_proj"
+        )
+        expected_names.add(mapped)
+        lora = adapter.loras[mapped]
+        assert lora.scaling == 2
+        prefix = f"base_model.model.{name}"
+        torch.testing.assert_close(lora.lora_a, tensors[f"{prefix}.lora_A.weight"])
+        torch.testing.assert_close(lora.lora_b, tensors[f"{prefix}.lora_B.weight"])
+    assert adapter.loras.keys() == expected_names
 
 
 @pytest.mark.parametrize("source", ["memory", "disk"])

@@ -746,24 +746,22 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         hidden_states = self._maybe_emulate_act_quant(hidden_states)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
-        if hooked and (apply_router_weight_on_input or ctx is not None):
+        if hooked and apply_router_weight_on_input:
             raise NotImplementedError(
-                "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
-                "router weights on the input nor LoRA."
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
             )
+
+        def finalize_expert_output(input, output, topk_ids, expert_map):
+            if hooked:
+                self._run_post_gemm2_hook(
+                    route_major_moe_output(input, topk_weights, topk_ids, expert_map),
+                    output,
+                )
+                return
+            self.moe_sum(input, output, topk_ids, expert_map)
+
         if ctx is None:
-
-            def finalize_expert_output(input, output, topk_ids, expert_map):
-                if hooked:
-                    self._run_post_gemm2_hook(
-                        route_major_moe_output(
-                            input, topk_weights, topk_ids, expert_map
-                        ),
-                        output,
-                    )
-                    return
-                self.moe_sum(input, output, topk_ids, expert_map)
-
             fused_marlin_moe(
                 hidden_states=hidden_states,
                 w1=w1,
@@ -851,6 +849,9 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             )
             lora_state["cache2"] = act_output
 
+        # Preserve the w2 activation layout while deferring router weights.
+        lora_topk_weights = torch.ones_like(topk_weights) if hooked else topk_weights
+
         def moe_sum_with_lora(
             moe_out: torch.Tensor,
             out: torch.Tensor,
@@ -862,7 +863,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 ctx,
                 y=moe_out,
                 x=lora_state["cache2"],
-                topk_weights=topk_weights,
+                topk_weights=lora_topk_weights,
                 sorted_token_ids_lora=lora_state["sorted"],
                 expert_ids_lora=lora_state["eids"],
                 num_tokens_post_padded_lora=lora_state["npad"],
@@ -872,7 +873,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 w2=w2,
                 top_k_num=top_k_num,
             )
-            self.moe_sum(moe_out, out, topk_ids, expert_map)
+            finalize_expert_output(moe_out, out, topk_ids, expert_map)
 
         return fused_marlin_moe(
             hidden_states=hidden_states,
@@ -899,6 +900,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             output=output,
             intermediate_cache13=workspace2,
             intermediate_cache2=workspace13,
+            mul_topk_weights_in_gemm2=not hooked,
         )
 
     def moe_sum(
