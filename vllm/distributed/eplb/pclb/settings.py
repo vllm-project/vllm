@@ -25,7 +25,6 @@ class PclbSettings:
     min_move_tokens: int
     swap_cost: int
     swap_cost_floor: int
-    forecast_decay: float
     router_block_m: int
     router_mtile: bool
     dp_timeout_us: int
@@ -59,11 +58,6 @@ def resolve_pclb_settings(
         )
     tp = data_parallel_size == 1
     swap_cost = pclb.swap_cost if pclb.swap_cost is not None else (320 if tp else 256)
-    forecast_decay = (
-        pclb.forecast_decay
-        if pclb.forecast_decay is not None
-        else (0.88 if tp else 0.80)
-    )
     return PclbSettings(
         mode="tp" if tp else "dp",
         ep_rank=ep_rank,
@@ -75,7 +69,6 @@ def resolve_pclb_settings(
         min_move_tokens=pclb.min_move_tokens,
         swap_cost=swap_cost,
         swap_cost_floor=pclb.swap_cost_floor,
-        forecast_decay=forecast_decay,
         router_block_m=128 if tp else 16,
         router_mtile=tp,
         dp_timeout_us=200_000,

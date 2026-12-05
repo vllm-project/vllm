@@ -400,7 +400,6 @@ class PclbRuntime:
                 settings.min_move_tokens,
                 settings.swap_cost,
                 settings.swap_cost_floor,
-                settings.forecast_decay,
             )
         self._plan_done.record(copy)
         self._plan_pending = True
