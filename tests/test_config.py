@@ -5205,9 +5205,48 @@ def test_pclb_config_and_redundant_slots(pclb_cuda_platform):
     assert cfg.pclb == PCLBConfig(
         min_move_tokens=32, swap_cost=48, swap_cost_floor=24, max_balanced_layers=20
     )
-    for bad in ({"min_move_tokens": 0}, {"swap_cost": -1}):
+    for bad in ({"min_move_tokens": 0}, {"swap_cost": -1}, {"forecast_decay": 0.8}):
         with pytest.raises(ValidationError):
             EPLBConfig(mode="pclb", pclb=bad)
+
+    from vllm.distributed.eplb.pclb.settings import resolve_pclb_settings
+
+    # Mode-resolved defaults match the benchmarked TP and DP recipes identically.
+    dp_minimal = resolve_pclb_settings(
+        PCLBConfig(max_balanced_layers=20),
+        ep_size=8,
+        ep_rank=0,
+        data_parallel_size=8,
+        num_layers=40,
+        replica_slots_per_rank=2,
+    )
+    dp_explicit = resolve_pclb_settings(
+        cfg.pclb,
+        ep_size=8,
+        ep_rank=0,
+        data_parallel_size=8,
+        num_layers=40,
+        replica_slots_per_rank=2,
+    )
+    assert dp_minimal == dp_explicit
+    assert (
+        dp_minimal.min_move_tokens,
+        dp_minimal.swap_cost,
+        dp_minimal.swap_cost_floor,
+    ) == (32, 48, 24)
+    tp_default = resolve_pclb_settings(
+        PCLBConfig(),
+        ep_size=8,
+        ep_rank=0,
+        data_parallel_size=1,
+        num_layers=63,
+        replica_slots_per_rank=2,
+    )
+    assert (
+        tp_default.min_move_tokens,
+        tp_default.swap_cost,
+        tp_default.swap_cost_floor,
+    ) == (128, 320, 128)
 
     for tp, dp in ((8, 1), (1, 8)):
         pc = _pclb_parallel_config(tensor_parallel_size=tp, data_parallel_size=dp)
