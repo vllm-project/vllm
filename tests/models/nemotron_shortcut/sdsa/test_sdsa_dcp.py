@@ -5,7 +5,7 @@ as threads, in lockstep, with emulated collectives (each rank deposits its
 input and reads every rank's; the combine merges as vLLM's DCP combine does).
 Rank r's caches hold the positions p with p % W == r, at local position
 p // W. tests/models/nemotron_shortcut/test_sdsa_engine.py runs the real
-collectives."""
+collectives, with BF16 and NVFP4 K/V, MTP and CUDA graphs."""
 
 import threading
 
