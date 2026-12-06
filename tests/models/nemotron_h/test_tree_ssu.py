@@ -45,6 +45,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (  # noqa: E402
 )
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (  # noqa: E402
     _TREE_SSU_KERNEL,
+    _smem_bytes,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
@@ -60,7 +61,7 @@ OUTPUT_MAX_DIFFERING = 2e-3
 # Shared memory per block of the largest tree's state update (31 nodes, 15
 # carry slots), and what a block of this GPU can have: the kernel refuses a
 # tree that does not fit (e.g. on compute capability 12.x, 101,376 bytes).
-LARGEST_TREE_SMEM_BYTES = 143_360
+LARGEST_TREE_SMEM_BYTES = _smem_bytes(STATE_SIZE, MAX_NUM_NODES, MAX_NUM_NODES // 2)
 SMEM_BYTES_PER_BLOCK = cutlass.memory.get_smem_capacity_in_bytes()
 LARGEST_TREE_FITS = SMEM_BYTES_PER_BLOCK >= LARGEST_TREE_SMEM_BYTES
 STATE_MAX_DIFFERING = 1e-3

@@ -17,6 +17,7 @@ the step.
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import cutlass
@@ -44,6 +45,29 @@ _THREADS = _ROWS_PER_BLOCK * _LANES_PER_ROW
 # Declared to the launch as the blocks that must fit one SM, which bounds the
 # registers and the shared memory the compiler may give a block. A speed hint.
 _MIN_BLOCKS_PER_SM = 4
+
+
+def _state_chunk(
+    state_chunks: cute.Tensor, head: Int32, row: Int32, slot: Int32, col: Int32
+) -> cute.Tensor:
+    """The 16-byte chunk `col` of a state row in pool slot `slot`. A plain
+    function: the kernel's trace calls it."""
+    return state_chunks[Int64(slot), head, row, (None, col)]
+
+
+def _smem_bytes(state_size: int, num_nodes: int, num_carry_slots: int) -> int:
+    """Shared memory of a block of the kernel: every array starts on a 16-byte
+    boundary."""
+
+    def aligned(width: int, *shape: int) -> int:
+        return -(-width * math.prod(shape) // 16) * 16
+
+    return (
+        aligned(4, _THREADS, state_size // _LANES_PER_ROW, num_carry_slots)
+        + 2 * aligned(2, state_size, num_nodes)
+        + 2 * aligned(4, _ROWS_PER_BLOCK, num_nodes)
+        + 5 * aligned(4, num_nodes)
+    )
 
 
 class TreeSelectiveStateUpdateKernel(
@@ -115,16 +139,7 @@ class TreeSelectiveStateUpdateKernel(
         x_values = num_nodes * _ROWS_PER_BLOCK
         out_stores = num_nodes * out_chunks
 
-        def aligned(width: int, *shape: int) -> int:
-            return -(-width * math.prod(shape) // 16) * 16
-
-        # Shared memory of a block: every array starts on a 16-byte boundary.
-        smem_bytes = (
-            aligned(4, _THREADS, values, num_carry_slots)
-            + 2 * aligned(2, state_size, num_nodes)
-            + 2 * aligned(4, _ROWS_PER_BLOCK, num_nodes)
-            + 5 * aligned(4, num_nodes)
-        )
+        smem_bytes = _smem_bytes(state_size, num_nodes, num_carry_slots)
         capacity = cutlass.memory.get_smem_capacity_in_bytes()
         if smem_bytes > capacity:
             raise ValueError(
@@ -220,6 +235,8 @@ class TreeSelectiveStateUpdateKernel(
             state_chunks = cute.logical_divide(
                 state, (None, None, None, 4 if fp32_state else 8)
             )
+            # The chunk `col` of this thread's state row in a pool slot.
+            chunk_at = partial(_state_chunk, state_chunks, head, row)
             b_chunks = cute.logical_divide(b, (None, None, 8))
             c_chunks = cute.logical_divide(c, (None, None, 8))
             out_row_chunks = cute.logical_divide(out, (None, None, 8))
@@ -299,22 +316,16 @@ class TreeSelectiveStateUpdateKernel(
                 for chunk in cutlass.range_constexpr(chunks):
                     if cutlass.const_expr(fp32_state):
                         for half in cutlass.range_constexpr(2):
-                            start_chunk = state_chunks[
-                                Int64(start_slot),
-                                head,
-                                row,
-                                (None, 2 * (chunk * _LANES_PER_ROW + lane) + half),
-                            ]
+                            start_chunk = chunk_at(
+                                start_slot, 2 * (chunk * _LANES_PER_ROW + lane) + half
+                            )
                             cute.copy(copy_fp32, start_chunk, fp32_words)
                             for i in cutlass.range_constexpr(4):
                                 h[chunk * 8 + 4 * half + i] = fp32_words[i]
                     else:
-                        start_chunk = state_chunks[
-                            Int64(start_slot),
-                            head,
-                            row,
-                            (None, chunk * _LANES_PER_ROW + lane),
-                        ]
+                        start_chunk = chunk_at(
+                            start_slot, chunk * _LANES_PER_ROW + lane
+                        )
                         cute.copy(
                             copy_chunk, cute.recast_tensor(start_chunk, Uint32), words
                         )
@@ -382,24 +393,16 @@ class TreeSelectiveStateUpdateKernel(
                             for half in cutlass.range_constexpr(2):
                                 for i in cutlass.range_constexpr(4):
                                     fp32_words[i] = h[chunk * 8 + 4 * half + i]
-                                node_chunk = state_chunks[
-                                    Int64(slot),
-                                    head,
-                                    row,
-                                    (None, 2 * (chunk * _LANES_PER_ROW + lane) + half),
-                                ]
+                                node_chunk = chunk_at(
+                                    slot, 2 * (chunk * _LANES_PER_ROW + lane) + half
+                                )
                                 cute.copy(copy_fp32, fp32_words, node_chunk)
                         else:
                             for pair in cutlass.range_constexpr(4):
                                 words[pair] = cvt.fp32x2_to_bf16x2(
                                     h[chunk * 8 + 2 * pair], h[chunk * 8 + 2 * pair + 1]
                                 )
-                            node_chunk = state_chunks[
-                                Int64(slot),
-                                head,
-                                row,
-                                (None, chunk * _LANES_PER_ROW + lane),
-                            ]
+                            node_chunk = chunk_at(slot, chunk * _LANES_PER_ROW + lane)
                             cute.copy(
                                 copy_chunk,
                                 words,
