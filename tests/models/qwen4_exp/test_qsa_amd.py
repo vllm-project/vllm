@@ -766,7 +766,7 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
-@pytest.mark.parametrize("use_fp8", [False, True])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp16", "fp8"])
 @pytest.mark.parametrize(
     "num_rows,num_query_heads,num_kv_heads,page_size",
     [
@@ -798,7 +798,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
     num_query_heads: int,
     num_kv_heads: int,
     page_size: int,
-    use_fp8: bool,
+    kv_dtype: str,
 ) -> None:
     # Every CDNA version's launch profile runs on any ROCm GPU.
     monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
@@ -811,18 +811,17 @@ def test_qsa_sparse_paged_attention_matches_reference(
     indexer_budget = 2048
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
-    q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    dtype = torch.float16 if kv_dtype == "fp16" else torch.bfloat16
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
     kv_cache = torch.randn(
         num_cache_blocks,
         page_size,
         num_kv_heads,
         2 * head_dim,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=dtype,
     )
-    if use_fp8:
+    if kv_dtype == "fp8":
         fp8_dtype = current_platform.fp8_dtype()
         # The kernel's contract is that the cache already holds values in
         # the attention dtype's numeric space; quantize the stored cache and
