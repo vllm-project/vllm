@@ -55,7 +55,7 @@ def _k_group_tile(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _k_group_kernel(
     X,
     W,
