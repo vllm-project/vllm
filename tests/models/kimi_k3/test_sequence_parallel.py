@@ -156,10 +156,11 @@ def test_moe_sequence_parallel_requires_data_parallel(
 
 
 def test_kimi_pipeline_stage_keeps_received_sequence_shard(monkeypatch):
-    """A later stage reads its TP rank's rows from the front of the full-size
-    input buffers instead of sharding them again."""
+    """A later stage allocates its TP rank's rows of the hidden states and
+    residual and takes them as received instead of sharding them again."""
     model = object.__new__(kimi_model.KimiLinearModel)
     nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=2)
     model.use_sequence_parallel = True
     model.use_attn_res = False
     model.start_layer = 0
@@ -181,11 +182,9 @@ def test_kimi_pipeline_stage_keeps_received_sequence_shard(monkeypatch):
     )
     monkeypatch.setattr(kimi_model.envs, "VLLM_MOE_SKIP_PADDING", False)
 
-    intermediate_tensors = kimi_model.IntermediateTensors(
-        {
-            "hidden_states": torch.arange(6, dtype=torch.float32).view(3, 2),
-            "residual": torch.ones(3, 2),
-        }
+    # This TP rank's 2 rows of a 3-token batch.
+    intermediate_tensors = model.make_empty_intermediate_tensors(
+        3, torch.float32, torch.device("cpu")
     )
     output = model(
         input_ids=None,
@@ -219,19 +218,20 @@ def test_kimi_pipeline_stage_sends_aux_hidden_states_unsharded(monkeypatch):
     monkeypatch.setattr(kimi_model.envs, "VLLM_MOE_SKIP_PADDING", False)
     gather = Mock(side_effect=lambda x: torch.cat([x, x + 100], dim=0))
     monkeypatch.setattr(kimi_model, "sp_all_gather", gather)
-    hidden = torch.arange(6, dtype=torch.float32).view(3, 2)
+    # This TP rank's 2 rows of a 3-token batch.
+    hidden = torch.arange(4, dtype=torch.float32).view(2, 2)
 
     output = model(
         input_ids=None,
         positions=torch.arange(3),
         intermediate_tensors=kimi_model.IntermediateTensors(
-            {"hidden_states": hidden, "residual": torch.ones(3, 2)}
+            {"hidden_states": hidden, "residual": torch.ones(2, 2)}
         ),
     )
 
-    local_aux = hidden[:2] + 1
+    local_aux = hidden + 1
     gather.assert_called_once()
-    torch.testing.assert_close(output["hidden_states"], hidden[:2])
+    torch.testing.assert_close(output["hidden_states"], hidden)
     torch.testing.assert_close(output["residual"], torch.ones(2, 2))
     torch.testing.assert_close(
         output["aux_hidden_states_0"], torch.cat([local_aux, local_aux + 100])[:3]
