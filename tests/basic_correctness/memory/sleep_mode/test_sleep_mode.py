@@ -110,8 +110,9 @@ def _release_kv_granule(worker, addr, size, handle):
     driver.release(handle)
 
 
-def test_retry_kv_wake_after_mapping_failure(vllm_runner, enable_pickle):
+def test_retry_kv_wake_after_mapping_failure(vllm_runner, enable_pickle, monkeypatch):
     """A failed wake must release partial mappings and preserve the retry target."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     with vllm_runner(
         "vllm/tiny-random-LlamaForCausalLM",
         enable_sleep_mode=True,
