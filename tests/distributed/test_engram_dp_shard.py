@@ -696,6 +696,18 @@ def _check_ple_shared_table(shm_fits):
     assert embedding.weight.is_pinned()
     assert torch.all(embedding.weight == expected)
     group.barrier()
+    if shm_fits:
+        # Rows the leader copies from the GPU are in the table once the loader
+        # returns, though its stream is still busy when it starts the copy.
+        rows = torch.full(
+            (8, DIM), 10.0 + group.rank_in_group, dtype=torch.bfloat16, device="cuda"
+        )
+        if group.rank_in_group == 0:
+            torch.cuda._sleep(2_000_000_000)
+        embedding.weight_loader(embedding.weight, rows, checkpoint_start=0)
+        local_rows = embedding.num_org_embeddings_per_partition
+        assert torch.all(embedding.weight[:local_rows] == 10.0)
+        group.barrier()
 
 
 def _check_cumem_host_table(failure, packed_fp4):

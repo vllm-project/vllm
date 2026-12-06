@@ -938,6 +938,9 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             return
         if self._shared_group.rank_in_group == 0:
             super().weight_loader(param, loaded_weight, checkpoint_start)
+            if loaded_weight.is_cuda:
+                # Peers read the table once past the barrier.
+                torch.cuda.current_stream(loaded_weight.device).synchronize()
         # Read order may differ across ranks. Equal load counts ensure all shared
         # tables are ready after the last weight-loader call returns.
         torch.distributed.barrier(group=self._shared_group.cpu_group)

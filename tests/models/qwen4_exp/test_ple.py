@@ -325,6 +325,23 @@ def test_ple_shard_copy_is_a_noop_without_overlap() -> None:
     assert torch.equal(destination, torch.ones_like(destination))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_ple_shard_copy_from_gpu_into_pinned_table_does_not_block() -> None:
+    embedding = _make_test_ple_embedding(tp_start=4, tp_end=8)
+    destination = torch.full((4, 2), -1.0, pin_memory=True)
+    loaded = torch.arange(10, dtype=torch.float32, device="cuda").reshape(5, 2)
+    stream = torch.cuda.current_stream()
+    # A copy that blocked the host would wait for this kernel.
+    torch.cuda._sleep(2_000_000_000)
+    copied = embedding._copy_embedding_shard_(destination, loaded, checkpoint_start=2)
+
+    assert copied == 3
+    assert not stream.query()
+    stream.synchronize()
+    torch.testing.assert_close(destination[:3], loaded[2:5].cpu(), atol=0, rtol=0)
+    assert torch.equal(destination[3], torch.tensor([-1.0, -1.0]))
+
+
 def test_ngram_embedding_loads_shards_and_ignores_legacy_token_lookup() -> None:
     module = _make_ngram_embedding_for_load_test()
     shard_0 = torch.arange(8, dtype=torch.float32).reshape(4, 2)

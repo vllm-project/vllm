@@ -87,7 +87,13 @@ class PLEVocabParallelEmbedding(VocabParallelEmbedding):
         source = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
         target = destination.narrow(0, overlap.destination_start, overlap.row_count)
         with torch.no_grad():
-            copy_weight_(target, source)
+            if source.is_cuda and target.is_pinned():
+                # A pinned table is read by GPU lookups ordered after this
+                # stream, as a GPU parameter is, so the host need not wait.
+                copy_weight_(target, source, non_blocking=True)
+                source.record_stream(torch.cuda.current_stream(source.device))
+            else:
+                copy_weight_(target, source)
         return overlap.row_count
 
     def weight_loader(
