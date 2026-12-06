@@ -79,6 +79,7 @@ def _capturer_with_buffer(
     )
     c.pcp_size = pcp_size
     c.pcp_rank = pcp_rank
+    c.pcp_uses_sequence_parallel_moe = False
     return c
 
 
@@ -192,7 +193,9 @@ def test_public_binding_binds_target_model_router(monkeypatch):
 
     monkeypatch.setattr(fused_moe_layer, "MoERunner", DummyFusedMoE)
     calls = []
-    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
+    capturer = types.SimpleNamespace(
+        capture=lambda *args: calls.append(args), pcp_uses_sequence_parallel_moe=False
+    )
 
     bind_routed_experts_capturer(
         types.SimpleNamespace(modules=lambda: [target_module]), capturer
@@ -213,7 +216,9 @@ def test_public_binding_supports_direct_capture_source():
 
     source = DirectCaptureSource()
     calls = []
-    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
+    capturer = types.SimpleNamespace(
+        capture=lambda *args: calls.append(args), pcp_uses_sequence_parallel_moe=False
+    )
 
     bind_routed_experts_capturer(source, capturer)
 
@@ -358,7 +363,8 @@ def _bind_monolithic(
     monkeypatch.setattr(fused_moe_layer, "MoERunner", _MonolithicMoE)
     layer = _MonolithicMoE(experts)
     bind_routed_experts_capturer(
-        SimpleNamespace(modules=lambda: [layer]), SimpleNamespace(capture=capture)
+        SimpleNamespace(modules=lambda: [layer]),
+        SimpleNamespace(capture=capture, pcp_uses_sequence_parallel_moe=False),
     )
     return layer
 
@@ -587,6 +593,7 @@ def test_routed_experts_capturer_exposes_output_profile(
             data_parallel_rank=0,
             tensor_parallel_size=1,
             prefill_context_parallel_size=pcp_size,
+            use_sequence_parallel_moe=False,
         ),
     )
 
@@ -963,6 +970,34 @@ def test_pcp_capture_keeps_no_state_across_layouts(monkeypatch):
         torch.testing.assert_close(
             capturers[0].device_buffer[:10], _expected_pcp_rows(10, 2)
         )
+
+
+@pytest.mark.parametrize("num_local_tokens", [0, 1, 3])
+def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens):
+    """Both producers restore the same rows, including one-token TP padding."""
+    capturer = _capturer_with_buffer(dp_rank=1, pcp_size=2, pcp_rank=1, tp_size=2)
+    metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, num_local_tokens]))
+    ctx = _forward_context(dp_metadata=metadata)
+    with metadata.sp_local_sizes(2, pcp_size=2, use_ep=True) as sizes:
+        # DP0 owns four shards of size 2. DP1's first PCP rank owns the next two.
+        shard_n = (num_local_tokens + 1) // 2
+        start = 8 + 2 * shard_n
+        rows = torch.arange(2 * sum(sizes), dtype=torch.int32).reshape(-1, 2)
+        tp_rows = rows[start : start + 2 * shard_n]
+        expected = tp_rows[:num_local_tokens]
+        with (
+            override_forward_context(ctx),
+            patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
+        ):
+            capturer.capture(0, rows, sequence_parallel_ep_gathered=True)
+            tp_group.assert_not_called()
+            tp_group.return_value.all_gather.return_value = tp_rows
+            capturer.capture(1, tp_rows[shard_n:], sequence_parallel_ep_gathered=False)
+            assert tp_group.call_count == int(shard_n > 0)
+
+    torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 0], expected)
+    torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 1], expected)
+    assert (capturer.device_buffer[num_local_tokens:] == -1).all()
 
 
 def test_pcp_capture_keeps_an_empty_dp_ranks_rows_empty():

@@ -29,6 +29,9 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+    MoEPrepareAndFinalizeNaiveDPEPMonolithic,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPMonolithic,
     _quantize_input,
@@ -860,6 +863,20 @@ class MoERunner(MoERunnerInterface):
         return (
             self.moe_config.dp_size > 1 or self.moe_config.is_sequence_parallel
         ) and not self._quant_method.supports_internal_mk
+
+    @property
+    def routing_rows_are_ep_gathered(self) -> bool:
+        """Whether sequence-parallel routing sees the expert-parallel batch."""
+        if self.do_naive_dispatch_combine:
+            return True
+        kernel = self._quant_method.moe_kernel
+        return (
+            self._quant_method.is_monolithic
+            and kernel is not None
+            and isinstance(
+                kernel.prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPMonolithic
+            )
+        )
 
     def _quantizes_before_pcp_gather(self) -> bool:
         """Whether the routed experts take input quantized row by row by a plain

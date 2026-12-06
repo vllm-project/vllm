@@ -126,8 +126,17 @@ class RoutedExpertsCapturer:
         )
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
+        self.pcp_uses_sequence_parallel_moe = (
+            self.pcp_size > 1 and vllm_config.parallel_config.use_sequence_parallel_moe
+        )
 
-    def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+    def capture(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+        *,
+        sequence_parallel_ep_gathered: bool | None = None,
+    ) -> None:
         if not 0 <= layer_id < self.device_buffer.shape[1]:
             raise IndexError(
                 f"routed-experts layer {layer_id} exceeds capture buffer "
@@ -135,7 +144,11 @@ class RoutedExpertsCapturer:
             )
 
         ctx = get_forward_context()
-        if self.pcp_size > 1:
+        if sequence_parallel_ep_gathered is not None:
+            local_topk_ids = self._restore_sequence_parallel_pcp_rank_topk_ids(
+                topk_ids, ctx, sequence_parallel_ep_gathered
+            )
+        elif self.pcp_size > 1:
             local_topk_ids = self._restore_pcp_rank_topk_ids(topk_ids, ctx)
         else:
             local_topk_ids = self.restore_rows(topk_ids, ctx)
@@ -179,6 +192,41 @@ class RoutedExpertsCapturer:
                 f"pcp_size={self.pcp_size}, dp_rank={self.dp_rank})"
             )
         return topk_ids[start : start + num_local_tokens]
+
+    def _restore_sequence_parallel_pcp_rank_topk_ids(
+        self, topk_ids: torch.Tensor, ctx: ForwardContext, gathered_across_ep: bool
+    ) -> torch.Tensor:
+        """Recover this PCP rank's rows before the per-step PCP gather."""
+        dp_metadata = ctx.dp_metadata
+        assert dp_metadata is not None, "Sequence-parallel PCP needs DP metadata"
+        num_tokens_dp = dp_metadata.num_tokens_across_dp_cpu
+        num_local_tokens = int(num_tokens_dp[self.dp_rank].item())
+        num_rows = topk_ids.shape[0]
+        if gathered_across_ep:
+            shard_sizes = dp_metadata.local_sizes
+            expected_shards = len(num_tokens_dp) * self.pcp_size * self.tp_size
+            assert (
+                shard_sizes is not None
+                and len(shard_sizes) == expected_shards
+                and num_rows == sum(shard_sizes)
+            ), (
+                "Unexpected EP-gathered routing rows for sequence-parallel PCP: "
+                f"{num_rows=}, {expected_shards=}, {shard_sizes=}."
+            )
+            # EP orders TP shards within each PCP rank, in DP-major order.
+            first_shard = (self.dp_rank * self.pcp_size + self.pcp_rank) * self.tp_size
+            start = sum(shard_sizes[:first_shard])
+            return topk_ids[start : start + num_local_tokens]
+
+        shard_n = (num_local_tokens + self.tp_size - 1) // self.tp_size
+        assert num_rows == shard_n, (
+            "Unexpected TP-sharded routing rows for sequence-parallel PCP: "
+            f"{num_rows=}, expected {shard_n}."
+        )
+        if shard_n == 0:
+            return topk_ids
+        gathered = get_tp_group().all_gather(topk_ids.contiguous(), dim=0)
+        return gathered[:num_local_tokens]
 
     def restore_pcp_rows(self, pcp_manager: PCPManager, write: bool) -> None:
         """Map the step's PCP rank rows to global batch order, written to
@@ -306,10 +354,32 @@ def bind_routed_experts_capturer(
             capturer.restore_rows = module.restore_routed_experts_rows
             restorer_bound = True
         if isinstance(module, RoutedExpertsCaptureSource):
+            if capturer.pcp_uses_sequence_parallel_moe:
+                raise ValueError(
+                    "Direct routed-experts capture sources do not support prefill "
+                    "context parallelism with sequence-parallel MoE."
+                )
             module.capture_fn = partial(capturer.capture, module.layer_id)
             num_bound += 1
             continue
-        capture_fn = partial(capturer.capture, module.layer_id)
+        capture_fn: Callable[[torch.Tensor], None]
+        if (
+            capturer.pcp_uses_sequence_parallel_moe
+            and module.moe_config.is_sequence_parallel
+        ):
+
+            def capture_sp_rows(
+                topk_ids: torch.Tensor, layer: MoERunner = module
+            ) -> None:
+                capturer.capture(
+                    layer.layer_id,
+                    topk_ids,
+                    sequence_parallel_ep_gathered=layer.routing_rows_are_ep_gathered,
+                )
+
+            capture_fn = capture_sp_rows
+        else:
+            capture_fn = partial(capturer.capture, module.layer_id)
         quant_method = module._quant_method
         if quant_method.is_monolithic:
             moe_kernel = getattr(quant_method, "moe_kernel", None)
