@@ -173,12 +173,12 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
 class PCLBConfig:
     """Predict-and-correct expert load balancing (EPLBConfig.mode == "pclb")."""
 
-    min_move_tokens: int = Field(default=128, ge=1, le=2**31 - 1)
-    """Smallest per-layer token count moved to a replica (planner in TP, both in DP)."""
+    min_move_tokens: int | None = Field(default=None, ge=1, le=2**31 - 1)
+    """Smallest per-layer token count moved to a replica (None: 128 TP, 32 DP)."""
     swap_cost: int | None = Field(default=None, ge=0, le=2**31 - 1)
-    """Pull cost in forecast tokens (None: 320 TP, 256 DP)."""
-    swap_cost_floor: int = Field(default=128, ge=0, le=2**31 - 1)
-    """Lower bound of the swap cost."""
+    """Pull cost in forecast tokens (None: 320 TP, 48 DP)."""
+    swap_cost_floor: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    """Lower bound of the swap cost (None: 128 TP, 24 DP)."""
     max_balanced_layers: int | None = Field(default=None, ge=1)
     """Balance only the first N MoE layers; None balances all."""
 
