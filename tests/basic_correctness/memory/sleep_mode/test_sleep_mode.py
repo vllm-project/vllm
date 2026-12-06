@@ -14,6 +14,7 @@ from vllm import LLM, AsyncEngineArgs, AsyncLLMEngine, SamplingParams
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.utils.vmm_driver import get_vmm_driver
 
 from ....utils import (
     create_new_process_for_each_test,
@@ -78,6 +79,71 @@ def test_end_to_end(model: str):
 
     # cmp output
     assert output[0].outputs[0].text == output3[0].outputs[0].text
+
+
+def _kv_mapping_state(worker):
+    cache = worker.model_runner.extensible_kv_cache
+    return {
+        "blocks": cache.num_committed_blocks,
+        "physical_bytes": cache.physical_bytes,
+    }
+
+
+def _occupy_last_kv_granule(worker):
+    buffer = worker.model_runner.extensible_kv_cache.buffer
+    size = buffer.granularity
+    offset = buffer.segment_offsets[-1]
+    addr = buffer.base_ptr + offset - offset % size
+    driver = get_vmm_driver()
+    handle = driver.create(size, torch.accelerator.current_device_index())
+    try:
+        driver.map(addr, size, handle)
+    except RuntimeError:
+        driver.release(handle)
+        raise
+    return addr, size, handle
+
+
+def _release_kv_granule(worker, addr, size, handle):
+    driver = get_vmm_driver()
+    driver.unmap(addr, size)
+    driver.release(handle)
+
+
+def test_retry_kv_wake_after_mapping_failure(vllm_runner, enable_pickle):
+    """A failed wake must release partial mappings and preserve the retry target."""
+    with vllm_runner(
+        "vllm/tiny-random-LlamaForCausalLM",
+        enable_sleep_mode=True,
+        enable_extensible_kv_cache=True,
+        enforce_eager=True,
+        attention_config={"backend": "TRITON_ATTN"},
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.2,
+        max_model_len=128,
+    ) as runner:
+        llm = runner.llm
+        (baseline,) = llm.collective_rpc(_kv_mapping_state)
+        prompts = ["How are you?"]
+        expected = runner.generate_greedy(prompts, max_tokens=4)
+        llm.sleep(level=0)
+        llm.release_kv_cache_memory()
+
+        # Occupy one granule in the last segment. The driver rejects its remap
+        # after any earlier segments have been restored, without exhausting VRAM.
+        (mapping,) = llm.collective_rpc(_occupy_last_kv_granule)
+        try:
+            with pytest.raises(Exception, match="GPU driver error"):
+                llm.wake_up(tags=["kv_cache"])
+        finally:
+            llm.collective_rpc(_release_kv_granule, args=mapping)
+
+        assert llm.collective_rpc(_kv_mapping_state) == [
+            {**baseline, "physical_bytes": 0}
+        ]
+        assert llm.wake_up(tags=["kv_cache"])
+        assert llm.collective_rpc(_kv_mapping_state) == [baseline]
+        assert runner.generate_greedy(prompts, max_tokens=4) == expected
 
 
 def _model_state(worker) -> dict[str, list]:

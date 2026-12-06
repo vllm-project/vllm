@@ -378,7 +378,13 @@ class ExtensibleKVCache:
         restore any allocator cap lifted by `release_physical`."""
         num_blocks = self.num_committed_blocks
         self.num_committed_blocks = 0
-        self.commit(num_blocks)
+        try:
+            self.commit(num_blocks)
+        except Exception:
+            # Keep the sleep target for retry and discard any partially mapped pages.
+            self.num_committed_blocks = num_blocks
+            self.buffer.release_physical()
+            raise
         if (limit := self._released_torch_memory_limit) is not None:
             self._released_torch_memory_limit = None
             self.set_torch_memory_limit(limit)
