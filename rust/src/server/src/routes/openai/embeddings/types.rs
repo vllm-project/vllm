@@ -44,6 +44,15 @@ pub(crate) enum Endianness {
     Little,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EmbedDtype {
+    #[default]
+    Float32,
+    Float16,
+    Bfloat16,
+}
+
 /// OpenAI-compatible embeddings request.
 ///
 /// Mirrors the completion-input variant of Python vLLM's `EmbeddingRequest`.
@@ -54,7 +63,7 @@ pub(crate) struct EmbeddingRequest {
     /// One text/token-ID prompt or a batch of homogeneous prompts.
     pub input: EmbeddingInput,
     /// Response encoding. `float` returns JSON numbers; `base64` returns the
-    /// requested float32 byte representation.
+    /// requested byte representation.
     #[serde(default)]
     pub encoding_format: EncodingFormat,
     /// Reduce the dimensions of embeddings for models that support
@@ -78,9 +87,9 @@ pub(crate) struct EmbeddingRequest {
     pub priority: Option<i32>,
     /// Random salt used to isolate prefix-cache entries across users.
     pub cache_salt: Option<String>,
-    /// Numeric type used for encoded output. The Rust endpoint currently
-    /// accepts only `float32`.
-    pub embed_dtype: Option<String>,
+    /// Numeric type used for base64-encoded output.
+    #[serde(default)]
+    pub embed_dtype: EmbedDtype,
     /// Byte order used for base64-encoded output.
     #[serde(default)]
     pub endianness: Endianness,

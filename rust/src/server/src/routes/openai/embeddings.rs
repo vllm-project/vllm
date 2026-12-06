@@ -15,8 +15,8 @@ use futures::future;
 use vllm_text::{EmbeddingParams, PromptTruncation, TruncationSide};
 
 use self::types::{
-    EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingResponseData, EncodingFormat,
-    Endianness,
+    EmbedDtype, EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingResponseData,
+    EncodingFormat, Endianness,
 };
 use super::utils::types::Usage;
 use crate::error::{ApiError, bail_invalid_request, engine_error, text_request_error};
@@ -34,7 +34,6 @@ pub async fn embeddings(
     let ctx = resolve_request_context(&headers, "embd-", request.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
     lora_resolution.model_names.check(request.model.as_deref())?;
-    reject_unsupported_fields(&request)?;
 
     let prompt_truncation = (request.truncate_prompt_tokens)
         .map(|limit| {
@@ -108,6 +107,7 @@ pub async fn embeddings(
             embedding: encode_embedding(
                 output.embedding,
                 request.encoding_format,
+                request.embed_dtype,
                 request.endianness,
             ),
         })
@@ -131,39 +131,42 @@ pub async fn embeddings(
     .into_response())
 }
 
-fn reject_unsupported_fields(request: &EmbeddingRequest) -> Result<(), ApiError> {
-    if request.embed_dtype.as_deref().is_some_and(|value| value != "float32") {
-        bail_invalid_request!(
-            param = "embed_dtype",
-            "The Rust frontend currently supports only embed_dtype=\"float32\"."
-        );
-    }
-    Ok(())
-}
-
 fn encode_embedding(
-    embedding: Vec<f32>,
+    mut embedding: Vec<f32>,
     format: EncodingFormat,
+    dtype: EmbedDtype,
     endianness: Endianness,
 ) -> EmbeddingData {
-    match format {
-        EncodingFormat::Float => EmbeddingData::Float(embedding),
-        EncodingFormat::Base64 => {
-            let native_bytes = || bytemuck::cast_slice::<f32, u8>(&embedding);
-            let bytes: &[u8] = match endianness {
-                Endianness::Native => native_bytes(),
-                Endianness::Little if cfg!(target_endian = "little") => native_bytes(),
-                Endianness::Big if cfg!(target_endian = "big") => native_bytes(),
-                Endianness::Little => {
-                    &embedding.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>()
-                }
-                Endianness::Big => {
-                    &embedding.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<_>>()
-                }
-            };
-            EmbeddingData::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+    if format == EncodingFormat::Float {
+        return EmbeddingData::Float(embedding);
+    }
+    let encoded = match dtype {
+        EmbedDtype::Float32 => encode_base64(&mut embedding, endianness),
+        EmbedDtype::Float16 => {
+            let mut values: Vec<_> = embedding.into_iter().map(half::f16::from_f32).collect();
+            encode_base64(&mut values, endianness)
+        }
+        EmbedDtype::Bfloat16 => {
+            let mut values: Vec<_> = embedding.into_iter().map(half::bf16::from_f32).collect();
+            encode_base64(&mut values, endianness)
+        }
+    };
+    EmbeddingData::Base64(encoded)
+}
+
+fn encode_base64<T: bytemuck::Pod>(values: &mut [T], endianness: Endianness) -> String {
+    let bytes = bytemuck::cast_slice_mut(values);
+    let swap = match endianness {
+        Endianness::Native => false,
+        Endianness::Little => cfg!(target_endian = "big"),
+        Endianness::Big => cfg!(target_endian = "little"),
+    };
+    if swap {
+        for value in bytes.chunks_exact_mut(size_of::<T>()) {
+            value.reverse();
         }
     }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(test)]
@@ -175,29 +178,34 @@ mod tests {
     #[test]
     fn base64_embedding_respects_endianness() {
         let values = [1.0_f32, -2.5];
-        let cases = [
+        for (dtype, little_endian, width) in [
             (
-                Endianness::Native,
-                values.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>(),
+                EmbedDtype::Float32,
+                &[0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x20, 0xc0][..],
+                4,
             ),
-            (
-                Endianness::Little,
-                values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(),
-            ),
-            (
-                Endianness::Big,
-                values.into_iter().flat_map(f32::to_be_bytes).collect::<Vec<_>>(),
-            ),
-        ];
-
-        for (endianness, expected) in cases {
-            let EmbeddingData::Base64(encoded) =
-                encode_embedding(values.to_vec(), EncodingFormat::Base64, endianness)
-            else {
-                panic!("expected base64 embedding")
-            };
-            let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
-            assert_eq!(decoded, expected);
+            (EmbedDtype::Float16, &[0x00, 0x3c, 0x00, 0xc1], 2),
+            (EmbedDtype::Bfloat16, &[0x80, 0x3f, 0x20, 0xc0], 2),
+        ] {
+            for order in [Endianness::Little, Endianness::Big, Endianness::Native] {
+                let EmbeddingData::Base64(encoded) =
+                    encode_embedding(values.to_vec(), EncodingFormat::Base64, dtype, order)
+                else {
+                    panic!("expected base64 embedding")
+                };
+                let expected = if order == Endianness::Big
+                    || (order == Endianness::Native && cfg!(target_endian = "big"))
+                {
+                    little_endian
+                        .chunks_exact(width)
+                        .flat_map(|v| v.iter().rev().copied())
+                        .collect()
+                } else {
+                    little_endian.to_vec()
+                };
+                let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+                assert_eq!(decoded, expected);
+            }
         }
     }
 }
