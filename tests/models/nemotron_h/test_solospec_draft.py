@@ -10,7 +10,9 @@ import safetensors.torch
 import torch
 from transformers import NemotronHConfig
 
+from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
@@ -23,6 +25,8 @@ from vllm.models.nemotron_h.common.solospec_draft import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.metrics.reader import Counter
+from vllm.v1.worker.gpu.spec_decode.solospec.config import SETTINGS_FILE
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
 
@@ -294,3 +298,64 @@ def test_adapted_fp8_layer_keeps_its_own_product(vllm_config):
     torch.testing.assert_close(
         adapted.float() - own.float(), update, rtol=1.6e-2, atol=3e-2
     )
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="SoloSpec's draft block needs a FULL CUDA graph of non-causal "
+    "attention, which FlashInfer has on compute capability 10.x and 12.x.",
+)
+def test_greedy_output_is_the_same_with_and_without_solospec(tmp_path):
+    """End to end, on a target with LIGHTNING's sizes and dummy weights: the
+    engine builds the SoloSpec speculator from a random adapter and drafts in
+    the decode steps, and greedy decoding gives the tokens that the target
+    gives alone."""
+    torch.manual_seed(0)
+    model, adapter = tmp_path / "target", tmp_path / "adapter"
+    adapter.mkdir()
+    config = NemotronHConfig(architectures=["NemotronHForCausalLM"], **LIGHTNING)
+    config.save_pretrained(model)
+    _write_adapter(adapter, _hf_sizes(config))
+    (adapter / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": 3}))
+    solospec = {
+        "method": "solospec",
+        "num_speculative_tokens": 3,
+        "speculator_options": {"adapter_path": str(adapter)},
+    }
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(start, start + length)))
+        for start, length in ((100, 24), (5000, 40))
+    ]
+    params = SamplingParams(
+        temperature=0.0, max_tokens=24, ignore_eos=True, detokenize=False
+    )
+    token_ids, num_drafts = [], 0
+    for speculative_config in (None, solospec):
+        llm = LLM(
+            model=str(model),
+            load_format="dummy",
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=1024,
+            enable_prefix_caching=False,
+            speculative_config=speculative_config,
+            disable_log_stats=False,
+            seed=0,
+        )
+        try:
+            outputs = llm.generate(prompts, params)
+            token_ids.append([list(output.outputs[0].token_ids) for output in outputs])
+            num_drafts = sum(
+                metric.value
+                for metric in llm.get_metrics()
+                if isinstance(metric, Counter)
+                and metric.name == "vllm:spec_decode_num_drafts"
+            )
+        finally:
+            del llm
+            cleanup_dist_env_and_memory()
+    assert num_drafts > 0
+    assert token_ids[0] == token_ids[1]
