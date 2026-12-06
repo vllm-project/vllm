@@ -37,7 +37,9 @@ def flydsl_ops(monkeypatch):
             q, *args, has_invalid=has_invalid, return_lse=return_lse, **kwargs
         )
 
-    supported, _, min_tokens = rocm_aiter_ops._flydsl_sparse_mla_ops()
+    flydsl_ops = rocm_aiter_ops._flydsl_sparse_mla_ops()
+    assert flydsl_ops is not None
+    supported, _, min_tokens = flydsl_ops
     monkeypatch.setattr(
         rocm_aiter_ops,
         "_flydsl_sparse_mla_ops",
