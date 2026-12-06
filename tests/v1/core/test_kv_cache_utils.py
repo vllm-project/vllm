@@ -599,6 +599,33 @@ def new_sliding_window_spec(
     )
 
 
+def test_disable_hybrid_promotes_dflash_without_speculative_fields():
+    common = dict(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float32,
+    )
+    full = FullAttentionSpec(**common)
+    specs = {
+        "full": full,
+        "dflash": SlidingWindowSpec(
+            **common,
+            sliding_window=128,
+            num_speculative_tokens=3,
+            max_in_flight_steps=4,
+            num_lookahead_tokens=11,
+        ),
+    }
+
+    kv_cache_utils.unify_hybrid_kv_cache_specs(specs)
+
+    promoted = specs["dflash"]
+    assert type(promoted) is FullAttentionSpec
+    assert promoted.sliding_window == 128
+    assert specs["full"] is full
+
+
 def new_chunked_local_attention_spec(
     block_size=16,
     num_kv_heads=2,

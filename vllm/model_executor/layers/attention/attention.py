@@ -656,6 +656,19 @@ class Attention(nn.Module, AttentionLayerBase):
                 block_size,
                 kv_cache_spec,
             )
+            spec_kwargs = {}
+            speculative_config = vllm_config.speculative_config
+            if (
+                self.is_draft_layer
+                and speculative_config is not None
+                and speculative_config.method in ("dflash", "dspark")
+            ):
+                # The DFlash context-KV writer skips null block-table entries.
+                spec_kwargs = dict(
+                    num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    max_in_flight_steps=vllm_config.max_concurrent_batches,
+                    num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                )
             return SlidingWindowSpec(
                 block_size=sw_block_size,
                 num_kv_heads=self.num_kv_heads,
@@ -665,6 +678,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_quant_mode=quant_mode,
                 sliding_window=self.sliding_window,
                 page_size_padded=shared_page,
+                **spec_kwargs,
             )
         else:
             return FullAttentionSpec(

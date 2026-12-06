@@ -1748,7 +1748,12 @@ def _promote_local_kv_cache_specs(
                 target_cls,
                 # Promoted specs allocate blocks for all tokens and never free
                 # below the window, so the trailing-edge extension is moot.
-                drop=("extra_retained_tokens",),
+                drop=(
+                    "extra_retained_tokens",
+                    "num_speculative_tokens",
+                    "max_in_flight_steps",
+                    "num_lookahead_tokens",
+                ),
                 block_size=block_size,
                 page_size_padded=promoted_page_size_padded(spec, block_size),
             )

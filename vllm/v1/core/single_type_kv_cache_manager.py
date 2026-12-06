@@ -4,6 +4,7 @@ import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -43,6 +44,14 @@ from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+
+
+# Out-of-tree coordinators may override the lookup method with the older
+# two-argument signature. Preserve that API while giving DFlash the exact
+# request length needed to locate its retained tail.
+request_num_tokens_context: ContextVar[int | None] = ContextVar(
+    "request_num_tokens_context", default=None
+)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -172,6 +181,10 @@ class SingleTypeKVCacheManager(ABC):
             and num_local_computed_tokens % self.block_size != 0
         )
 
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
+        """Return a reservation, or None to use the allocation-based check."""
+        return None
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -225,6 +238,7 @@ class SingleTypeKVCacheManager(ABC):
                 num_required_blocks, self.max_admission_blocks_per_request
             )
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
         if request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
@@ -232,7 +246,9 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            return max(
+                num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
+            )
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -243,7 +259,8 @@ class SingleTypeKVCacheManager(ABC):
         # local-computed blocks inside the window, they contribute to the
         # required capacity; otherwise, skipped blocks dominate.
         num_new_blocks = max(
-            num_required_blocks - max(num_skipped_blocks, num_local_computed_blocks),
+            num_required_blocks
+            - max(num_skipped_blocks, num_local_computed_blocks, num_unbacked_blocks),
             0,
         )
 
@@ -329,6 +346,7 @@ class SingleTypeKVCacheManager(ABC):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         """Allocate new blocks for external (KV-connector) computed tokens.
 
@@ -342,6 +360,7 @@ class SingleTypeKVCacheManager(ABC):
             num_external_computed_tokens: The number of external computed tokens.
             record_for_zeroing: Whether the new blocks need zeroing. False when
                 the load writes them after this step, which zeroing would race.
+            num_tokens_main_model: The number of tokens for the target model.
 
         """
         num_total_computed_tokens = (
@@ -358,9 +377,14 @@ class SingleTypeKVCacheManager(ABC):
             return
 
         req_blocks = self.req_to_blocks[request_id]
-        num_new_blocks = max(
-            0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
-        )
+        num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
+        # Connectors skip the nulls and load only the backed blocks.
+        num_null_blocks = min(
+            self._num_unbacked_leading_blocks(num_tokens_main_model),
+            num_computed_blocks,
+        ) - len(req_blocks)
+        req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
+        num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
         allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
@@ -397,16 +421,26 @@ class SingleTypeKVCacheManager(ABC):
             cow_blocks.append(cow_block)
 
         req_blocks = self.req_to_blocks[request_id]
+        # The nulls are new block-table entries the worker must append too.
+        null_blocks = [self._null_block] * max(
+            self._num_unbacked_leading_blocks(num_tokens_main_model) - len(req_blocks),
+            0,
+        )
+        req_blocks.extend(null_blocks)
         num_required_blocks = cdiv(num_tokens, self.block_size)
         num_new_blocks = num_required_blocks - len(req_blocks)
         if num_new_blocks <= 0:
-            return cow_blocks
+            return null_blocks + cow_blocks
         else:
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
-            return cow_blocks + new_blocks
+            return null_blocks + cow_blocks + new_blocks
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        """Leading blocks left null beyond the attention skip."""
+        return 0
 
     @property
     def records_new_block_ids(self) -> bool:
@@ -601,6 +635,7 @@ class SingleTypeKVCacheManager(ABC):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Get the longest cache hit prefix of the blocks that is not longer than
         `max_length`. The prefix should be a common prefix hit for all the
@@ -630,6 +665,7 @@ class SingleTypeKVCacheManager(ABC):
                 be set to the block_size.
             dcp_world_size: The world size of decode context parallelism.
             pcp_world_size: The world size of prefill context parallelism.
+            num_request_tokens: The request length used to locate the read window.
 
         Returns:
             A tuple containing cached blocks and the exact cache-hit length in
@@ -741,6 +777,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(
             kv_cache_spec, FullAttentionSpec | ChunkedLocalAttentionSpec
@@ -964,6 +1001,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(kv_cache_spec, SlidingWindowSpec), (
             "SlidingWindowManager can only be used for sliding window groups"
@@ -1170,6 +1208,155 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
 
+class DFlashSlidingWindowManager(SlidingWindowManager):
+    """Back only the tail of a DFlash/DSpark drafter's sliding-window KV.
+
+    Draft attention runs only past the last target token. Each allocation backs
+    only blocks a draft step can read; earlier blocks remain null. Prefix hits
+    likewise require cached drafter blocks only in the window before the
+    request's end, rather than in the window before the hit itself.
+    """
+
+    def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
+        super().__init__(kv_cache_spec, **kwargs)
+        self.tail_tokens = kv_cache_spec.tail_tokens
+        # req_id -> length of the block-table prefix known to be all null.
+        self._num_null_prefix_blocks: dict[str, int] = {}
+
+    def _remove_blocks_in_range(
+        self,
+        request_id: str,
+        first_block: int,
+        last_block: int,
+    ) -> None:
+        # Earlier chunks' tails sit above null runs, so unlike the base scan
+        # this one cannot stop at the first null block.
+        assert first_block == 0
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None:
+            return
+        last_block = min(last_block, len(blocks))
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        freed: list[KVCacheBlock] = []
+        for i in range(last_block - 1, start - 1, -1):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        if freed:
+            self.block_pool.free_blocks(freed)
+        self._num_null_prefix_blocks[request_id] = max(start, last_block)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._num_null_prefix_blocks.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
+        return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+        # The request span bounds short prompts; in-flight tails bound long ones.
+        assert self.max_admission_blocks_per_request is not None
+        blocks = self.req_to_blocks.get(request_id, ())
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
+        num_required_blocks = min(
+            cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
+        )
+        return max(num_required_blocks - num_held_blocks, 0)
+
+    @classmethod
+    def find_longest_cache_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: KVCacheSpec,
+        drop_eagle_block: bool,
+        alignment_tokens: int,
+        dcp_world_size: int = 1,
+        pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Find a hit with drafter KV in the window before the request end."""
+        assert isinstance(kv_cache_spec, SlidingWindowSpec)
+        assert kv_cache_spec.num_speculative_tokens is not None
+        assert not drop_eagle_block, "Drafter context KV needs no EAGLE drop."
+        assert dcp_world_size == 1 and pcp_world_size == 1
+        assert alignment_tokens % kv_cache_spec.block_size == 0
+        block_size = kv_cache_spec.block_size
+        block_hashes = resolve_block_hashes(
+            block_hashes,
+            block_pool.hash_block_size,
+            block_size,
+            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
+            alignment_tokens=alignment_tokens,
+        )
+        if num_request_tokens is None:
+            num_request_tokens = request_num_tokens_context.get()
+        if num_request_tokens is None:
+            num_request_tokens = max_length
+        max_num_blocks = max_length // block_size
+        num_retained_tokens = (
+            kv_cache_spec.sliding_window - 1 + kv_cache_spec.extra_retained_tokens
+        )
+        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
+            [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
+        )
+        num_blocks = min(first_block, max_num_blocks)
+        while num_blocks < max_num_blocks and (
+            cached_block := block_pool.get_cached_block(
+                block_hashes[num_blocks], kv_cache_group_ids
+            )
+        ):
+            for computed, cached in zip(computed_blocks, cached_block):
+                computed[num_blocks] = cached
+            num_blocks += 1
+        num_blocks = (
+            num_blocks
+            * block_size
+            // alignment_tokens
+            * (alignment_tokens // block_size)
+        )
+        for computed in computed_blocks:
+            del computed[num_blocks:]
+        return computed_blocks, num_blocks * block_size
+
+    @classmethod
+    def reachable_block_mask(
+        cls,
+        start_block: int,
+        end_block: int,
+        alignment_tokens: int | None,
+        kv_cache_spec: KVCacheSpec,
+        use_eagle: bool,
+        retention_interval: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
+        dcp_world_size: int = 1,
+        final_segment_end_block: int | None = None,
+    ) -> list[bool] | None:
+        assert isinstance(kv_cache_spec, SlidingWindowSpec)
+        assert kv_cache_spec.num_speculative_tokens is not None
+        if retention_interval is None or alignment_tokens is None:
+            # Dense: only tails are ever backed, so this caches all of them.
+            return None
+        block_size = kv_cache_spec.block_size * dcp_world_size
+        num_retained_tokens = (
+            kv_cache_spec.sliding_window - 1 + kv_cache_spec.extra_retained_tokens
+        )
+        mask = [False] * (end_block - start_block)
+        for boundary_tokens in reachable_boundaries:
+            hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens
+            first_read = max(boundary_tokens + 1 - num_retained_tokens, 0)
+            for j in range(
+                max(start_block, first_read // block_size),
+                min(end_block, hit_tokens // block_size),
+            ):
+                mask[j - start_block] = True
+        return mask
+
+
 class CircularBufferManager(FullAttentionManager):
     """Claims the ring's single block per request; prefix caching disabled."""
 
@@ -1211,6 +1398,7 @@ class CircularBufferManager(FullAttentionManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
@@ -1226,6 +1414,7 @@ class CircularBufferManager(FullAttentionManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
 
@@ -1277,6 +1466,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """For chunked local attention, we need to find the longest cache hit
         prefix of the blocks that is not longer than `max_length`. The prefix
@@ -1306,6 +1496,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             drop_eagle_block: Whether to drop the last matched block for EAGLE/MTP.
             dcp_world_size: The world size of decode context parallelism.
             pcp_world_size: The world size of prefill context parallelism.
+            num_request_tokens: The request length used to locate the read window.
             alignment_tokens: The returned cache hit length (in tokens) should
                 be a multiple of this value (in tokens).
 
@@ -1462,6 +1653,7 @@ class MambaManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(kv_cache_spec, MambaSpec), (
             "MambaManager can only be used for mamba groups"
@@ -2132,6 +2324,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         # Cross-attention does not use prefix caching / external KV loads.
         return
@@ -2160,6 +2353,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert isinstance(kv_cache_spec, CrossAttentionSpec), (
             "CrossAttentionManager can only be used for cross-attention groups"
@@ -2277,6 +2471,7 @@ class HiSparseSourceManager(FullAttentionManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         if num_external_computed_tokens <= 0:
             return
@@ -2291,6 +2486,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_local_computed_tokens,
             num_external_computed_tokens,
             record_for_zeroing,
+            num_tokens_main_model,
         )
 
     def cache_blocks(
@@ -2357,6 +2553,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         alignment_tokens: int,
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         return tuple([] for _ in kv_cache_group_ids), 0
 
@@ -2423,6 +2620,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         self.require_hot(request_id)
 
@@ -2490,6 +2688,7 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
     ) -> None:
         """Reserve a writable final page; earlier imported pages stay on host."""
         assert num_external_computed_tokens > 0
@@ -2606,7 +2805,14 @@ def get_manager_for_kv_cache_spec(
         An instance of the appropriate SingleTypeKVCacheManager subclass
 
     """
-    manager_class = KVCacheSpecRegistry.get_manager_class(kv_cache_spec, role)
+    if (
+        role in (None, KVCacheGroupRole.DEFAULT)
+        and isinstance(kv_cache_spec, SlidingWindowSpec)
+        and kv_cache_spec.num_speculative_tokens is not None
+    ):
+        manager_class = DFlashSlidingWindowManager
+    else:
+        manager_class = KVCacheSpecRegistry.get_manager_class(kv_cache_spec, role)
     assert manager_class is not None, (
         f"No manager registered for KVCacheSpec {type(kv_cache_spec)}"
     )

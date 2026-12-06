@@ -855,6 +855,19 @@ class SlidingWindowSpec(AttentionSpec):
     # re-prefill the last num_spec_prefill_tokens - 1 tokens from the end
     # of the sequence, and thus needs to delay freeing/caching of blocks.
     extra_retained_tokens: int = 0
+    # Keep DFlash on the base spec type: platform backends use exact-type
+    # checks when resolving their physical block size and page layout.
+    num_speculative_tokens: int | None = None
+    max_in_flight_steps: int = 1
+    num_lookahead_tokens: int = 0
+
+    @property
+    def tail_tokens(self) -> int:
+        """Tokens below the target end that a draft step can still read."""
+        assert self.num_speculative_tokens is not None
+        return (
+            self.sliding_window + self.num_speculative_tokens * self.max_in_flight_steps
+        )
 
     def max_admission_blocks_per_request(
         self, max_in_flight_tokens: int, max_model_len: int
@@ -870,6 +883,29 @@ class SlidingWindowSpec(AttentionSpec):
         `max_in_flight_tokens` is the max tokens scheduled but not yet settled
         (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`.
         """
+        if self.num_speculative_tokens is not None:
+            window_blocks = self._plain_max_admission_blocks(
+                max_in_flight_tokens + self.num_lookahead_tokens,
+                max_model_len,
+            )
+            tail_blocks = (
+                cdiv(
+                    self.tail_tokens
+                    + self.extra_retained_tokens
+                    + self.num_lookahead_tokens,
+                    self.block_size,
+                )
+                + 1
+            )
+            return min(
+                window_blocks,
+                (self.max_in_flight_steps + 1) * tail_blocks,
+            )
+        return self._plain_max_admission_blocks(max_in_flight_tokens, max_model_len)
+
+    def _plain_max_admission_blocks(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int:
         # During chunked prefill, we hold KV for the last `sliding_window-1`
         # computed tokens plus the in-flight tokens (frees happen on the
         # processed-token basis); never more than `max_model_len`. An additional

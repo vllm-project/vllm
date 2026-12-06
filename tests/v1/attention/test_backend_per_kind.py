@@ -6,15 +6,22 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.model_executor.layers.attention.attention import (
+    Attention,
     _largest_kernel_block_within,
 )
 from vllm.v1.attention.backend import AttentionType, MultipleOf
+from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_spec_kind
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    get_manager_for_kv_cache_spec,
+)
 from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
-from vllm.v1.kv_cache_interface import KVCacheSpecKind
+from vllm.v1.kv_cache_interface import KVCacheSpecKind, SlidingWindowSpec
 
 
 @pytest.mark.parametrize(
@@ -33,6 +40,65 @@ def test_largest_kernel_block_within(supported_sizes, expected):
             return supported_sizes
 
     assert _largest_kernel_block_within(Backend, 1024, 1024 * 1536, 2048) == expected
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark", "eagle"])
+def test_only_dflash_draft_sliding_window_uses_tail_manager(method):
+    """Only a DFlash-family drafter's own layers use tail-only allocation."""
+    config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.speculative_config = SimpleNamespace(
+        method=method,
+        num_speculative_tokens=3,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(sample_from_anchor=True)
+        ),
+        use_dflash=lambda: method == "dflash",
+        use_dspark=lambda: method == "dspark",
+        use_eagle=lambda: True,
+        uses_draft_model=lambda: False,
+    )
+    with set_current_vllm_config(config):
+        target = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=64,
+            prefix="layers.1",
+            attn_backend=CPUAttentionBackend,
+        )
+        draft = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            per_layer_sliding_window=64,
+            prefix="draft.0",
+            attn_backend=CPUAttentionBackend,
+        )
+        draft.is_draft_layer = True
+        target_spec = target.get_kv_cache_spec(config)
+        draft_spec = draft.get_kv_cache_spec(config)
+
+    assert type(target_spec) is SlidingWindowSpec
+    assert type(draft_spec) is SlidingWindowSpec
+    if method == "eagle":
+        assert draft_spec.num_speculative_tokens is None
+        return
+    assert draft_spec.num_speculative_tokens == 3
+    assert draft_spec.max_in_flight_steps == config.max_concurrent_batches
+    assert draft_spec.num_lookahead_tokens == config.num_lookahead_tokens
+    manager = get_manager_for_kv_cache_spec(
+        draft_spec,
+        max_in_flight_tokens=64,
+        max_model_len=config.model_config.max_model_len,
+        block_pool=SimpleNamespace(null_block=None),
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=draft_spec.block_size,
+    )
+    assert type(manager) is DFlashSlidingWindowManager
 
 
 @pytest.mark.parametrize(
