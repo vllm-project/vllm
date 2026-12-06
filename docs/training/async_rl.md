@@ -56,11 +56,12 @@ pause with `clear_cache=True` rather than reset them after the pause.
 
 A pause that drops the KV cache (`clear_cache=True`, `sleep` at level 1 or 2) waits for the KV
 transfers instead, and `release_kv_cache_memory` returns an error while any are left. A decode
-instance waits for the loads in flight; requests whose KV it has loaded recompute their prompt after
-the resume. A prefill instance waits until the decode instances read the KV of its finished
-requests, or its lease or timeout frees it. Paused decode instances read none, and those paused with
-`clear_cache=False` keep renewing the leases until they resume, so pause every instance with the
-same `clear_cache` (`True` by default). Once a pause drops the KV cache, later pauses before the resume do not keep it.
+instance waits for the loads in flight and releases the KV of queued requests that have yet to load
+it, also of requests it receives while paused. These requests, and those whose KV it has loaded,
+compute their prompt after the resume. A prefill instance waits until the decode instances read or
+release the KV of its finished requests, or its lease or timeout frees it. Decode instances paused
+with `clear_cache=False` read none and keep renewing the leases until they resume, so pause every
+instance with the same `clear_cache` (`True` by default). Once a pause drops the KV cache, later pauses before the resume do not keep it.
 If a decode instance can receive a request before the prefill instance computes its KV, as with the
 Mooncake example proxy, which sends each request to both, its load waits for the prefill instance:
 to drop the KV cache, pause the decode instances before the prefill instances.

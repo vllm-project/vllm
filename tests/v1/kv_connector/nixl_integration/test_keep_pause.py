@@ -164,6 +164,27 @@ def test_keep_pause_outlasts_kv_lease():
         assert _metric(decode, "vllm:nixl_num_failed_transfers_total") == failed
 
 
+def test_keep_pause_clearing_cache_releases_queued_kv():
+    with _busy_decode() as (prefill, decode, pool, generating):
+        transfers = _metric(decode, "vllm:nixl_bytes_transferred_count")
+        completions = decode.url_for("v1", "completions")
+        decoding = pool.submit(_post, completions, _prefill(prefill, _body(1)))
+        _wait_for(decode, "vllm:num_requests_waiting", 1)
+
+        start = time.monotonic()
+        for server in (decode, prefill):
+            _post(server.url_for("pause") + "?mode=keep&clear_cache=true")
+        # The decode released the KV of its queued request, so the prefill's
+        # pause did not wait for the lease to run out.
+        assert time.monotonic() - start < LEASE / 2
+        assert _metric(prefill, "vllm:nixl_num_kv_expired_reqs_total") == 0
+        assert not generating.done() and not decoding.done()
+
+        _resume_and_check(prefill, decode, generating, decoding)
+        # The decode computed the prompt instead of reading the KV.
+        assert _metric(decode, "vllm:nixl_bytes_transferred_count") == transfers
+
+
 def test_keep_pause_clearing_cache_drops_loaded_kv():
     # The cap lets a queued request load its KV while the decode is full.
     with _busy_decode("--max-num-inflight-kv-loads", "1") as (

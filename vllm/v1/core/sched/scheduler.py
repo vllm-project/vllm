@@ -772,6 +772,8 @@ class Scheduler(SchedulerInterface):
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
+        if self._pause_state != PauseState.UNPAUSED and not self._pause_keeps_kv:
+            self._drop_queued_kv_loads()
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
 
@@ -3610,15 +3612,13 @@ class Scheduler(SchedulerInterface):
         return self._idle_step is None and self.has_requests()
 
     def has_requests(self) -> bool:
-        # KV transfers need steps also while paused, and a pause that keeps the
-        # KV cache also renews the leases of the loads it keeps waiting.
+        # KV transfers need steps also while paused, as do queued loads: a pause
+        # that keeps the KV cache renews their leases, one that drops it
+        # releases their remote KV.
         return (
             self.has_work_to_drain()
             or self._has_kv_transfers()
-            or (
-                self._pause_keeps_kv
-                and self._kv_fetch_counts[KV_FETCH_WAITING_TO_START] > 0
-            )
+            or self._kv_fetch_counts[KV_FETCH_WAITING_TO_START] > 0
         )
 
     def _has_kv_transfers(self) -> bool:
@@ -3642,6 +3642,12 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector.has_pending_push_work()
             )
             or ((drop_kv or not self._pause_keeps_kv) and self._has_kv_transfers())
+            # Releasing the remote KV of queued loads takes a step. They hold no
+            # blocks, so the KV cache memory itself does not wait for them.
+            or (
+                not (drop_kv or self._pause_keeps_kv)
+                and self._kv_fetch_counts[KV_FETCH_WAITING_TO_START] > 0
+            )
         )
 
     def reset_prefix_cache(
@@ -3919,6 +3925,24 @@ class Scheduler(SchedulerInterface):
             if stage is not None:
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
+
+    def _drop_queued_kv_loads(self) -> None:
+        """A pause that drops the KV cache also drops the remote KV that queued
+        requests have yet to load: they compute it after the resume."""
+        if not self._kv_fetch_counts[KV_FETCH_WAITING_TO_START]:
+            return
+        assert self.connector is not None and self._kv_fetch_stages is not None
+        for request, stage in list(self._kv_fetch_stages.items()):
+            if stage != KV_FETCH_WAITING_TO_START:
+                continue
+            params = request.kv_transfer_params
+            if params and params.get("do_remote_prefill"):
+                # Load nothing, as on a full local prefix cache hit: the
+                # connector releases the remote KV.
+                self.connector.update_state_after_alloc(
+                    request, self.kv_cache_manager.empty_kv_cache_blocks, 0
+                )
+            self._set_kv_fetch_stage(request, None)
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""

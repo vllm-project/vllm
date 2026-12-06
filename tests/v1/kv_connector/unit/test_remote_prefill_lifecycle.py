@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnectorMetadata
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
@@ -432,7 +433,7 @@ def test_full_pause_steps_for_kv_transfers(keep_kv: bool):
     """A full pause steps while a KV load is in flight, but only one that drops
     the KV cache waits for it. One that keeps the KV cache also steps for queued
     P/D requests, whose KV leases the steps renew, also without stats, until a
-    later pause drops the KV cache."""
+    later pause drops the KV cache and releases it."""
     vllm_config = create_vllm_config()
     scheduler = create_scheduler(vllm_config, collect_stats=False)
     block_size = vllm_config.cache_config.block_size
@@ -460,7 +461,36 @@ def test_full_pause_steps_for_kv_transfers(keep_kv: bool):
     scheduler.set_pause_state(PauseState.PAUSED_ALL, keep_kv=True)
     assert scheduler.has_requests() == keep_kv
     scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.schedule()
     assert not scheduler.has_requests()
+
+
+def test_pause_dropping_kv_releases_queued_remote_kv():
+    """A pause that drops the KV cache takes a step to release the remote KV of
+    a queued P/D request, as on a full local prefix cache hit, before it
+    completes. After the resume the request computes its prompt."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.add_request(request)
+    assert scheduler.has_work_to_drain()
+
+    meta = scheduler.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not any(meta.reqs_to_recv[request.request_id].local_block_ids)
+    assert not scheduler.has_requests()
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler_output = scheduler.schedule()
+    num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+    assert num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
+    meta = scheduler_output.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert not meta.reqs_to_recv
 
 
 def test_cache_reset_recomputes_kv_loaded_while_paused():
