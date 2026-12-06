@@ -63,16 +63,18 @@ __device__ __forceinline__ float4 load_state4<float>(const float* state) {
 template <>
 __device__ __forceinline__ float4
 load_state4<__nv_bfloat16>(const __nv_bfloat16* state) {
-  const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(state);
-  const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(state + 2);
+  const uint2 raw = *reinterpret_cast<const uint2*>(state);
+  const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+  const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
   return make_float4(__bfloat162float(lo.x), __bfloat162float(lo.y),
                      __bfloat162float(hi.x), __bfloat162float(hi.y));
 }
 
 template <>
 __device__ __forceinline__ float4 load_state4<__half>(const __half* state) {
-  const __half2 lo = *reinterpret_cast<const __half2*>(state);
-  const __half2 hi = *reinterpret_cast<const __half2*>(state + 2);
+  const uint2 raw = *reinterpret_cast<const uint2*>(state);
+  const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
+  const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
   return make_float4(__half2float(lo.x), __half2float(lo.y), __half2float(hi.x),
                      __half2float(hi.y));
 }
@@ -89,17 +91,23 @@ __device__ __forceinline__ void store_state4<float>(float* state,
 template <>
 __device__ __forceinline__ void store_state4<__nv_bfloat16>(
     __nv_bfloat16* state, float4 value) {
-  *reinterpret_cast<__nv_bfloat162*>(state) =
-      __floats2bfloat162_rn(value.x, value.y);
-  *reinterpret_cast<__nv_bfloat162*>(state + 2) =
-      __floats2bfloat162_rn(value.z, value.w);
+  const __nv_bfloat162 lo = __floats2bfloat162_rn(value.x, value.y);
+  const __nv_bfloat162 hi = __floats2bfloat162_rn(value.z, value.w);
+  uint2 raw;
+  raw.x = *reinterpret_cast<const uint32_t*>(&lo);
+  raw.y = *reinterpret_cast<const uint32_t*>(&hi);
+  *reinterpret_cast<uint2*>(state) = raw;
 }
 
 template <>
 __device__ __forceinline__ void store_state4<__half>(__half* state,
                                                      float4 value) {
-  *reinterpret_cast<__half2*>(state) = __floats2half2_rn(value.x, value.y);
-  *reinterpret_cast<__half2*>(state + 2) = __floats2half2_rn(value.z, value.w);
+  const __half2 lo = __floats2half2_rn(value.x, value.y);
+  const __half2 hi = __floats2half2_rn(value.z, value.w);
+  uint2 raw;
+  raw.x = *reinterpret_cast<const uint32_t*>(&lo);
+  raw.y = *reinterpret_cast<const uint32_t*>(&hi);
+  *reinterpret_cast<uint2*>(state) = raw;
 }
 
 constexpr int kDimK = 128;
@@ -227,7 +235,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   }
 
   const int key_head = value_head / ValueHeadsPerKeyHead;
-  __shared__ StateT shared_state[2][kChunkV][kDimK];
+  __shared__ alignas(16) StateT shared_state[2][kChunkV][kDimK];
   extern __shared__ TokenSmem tokens[];
 
   StateT* source_state =
