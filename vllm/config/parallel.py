@@ -596,15 +596,17 @@ class ParallelConfig:
 
     Supports both:
     - **Dense MLA (`MLAAttention`) under TP + DCP (and PCP + DCP)**: overlaps
-      chunked-context KV gathers across chunks and layers (including layer 0
-      chunk 0 with new-token projections and suffix attention) for unquantized
-      BF16/FP16, `fp8_ds_mla`, and FP8 KV caches, across single- and
-      multi-request batches.
+      chunked-context KV gathers across chunks and layers with two-region
+      ping-pong buffering (including layer 0 chunk 0 with new-token projections
+      and suffix attention) for unquantized BF16/FP16, `fp8_ds_mla`, and FP8 KV
+      caches, across single- and multi-request batches.
     - **Sparse MLA (`FlashMLASparseImpl`) under PCP + DCP** with `fp8_ds_mla`:
-      transfers raw 656 B FP8 cache rows in <=16 MiB chunks, upconverts on the
-      receiver, and stages the current chunk's new rows locally (layer 0 keeps
-      the serial all-gather). Under pure TP + DCP (`PCP = 1`), sparse MLA
-      attends local shards directly without a KV gather.
+      starts the next layer's prefetch after attention to reuse a single
+      gathered context region, transfers raw 656 B FP8 cache rows in <=16 MiB
+      chunks, upconverts on the receiver, and stages the current chunk's new
+      rows locally (layer 0 keeps the serial all-gather). Under pure TP + DCP
+      (`PCP = 1`), sparse MLA attends local shards directly without a KV
+      gather.
 
     Requires symmetric memory across the DCP group and a single micro-batch;
     acts in eager mode and under piecewise/breakable CUDA graphs, falling back
