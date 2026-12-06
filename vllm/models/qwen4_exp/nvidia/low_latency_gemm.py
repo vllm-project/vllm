@@ -149,10 +149,8 @@ QWEN4_EXP_SM90_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=10),
         8: SkinnyGemmConfig(8, 128, 1, k_unroll=10),
     },
-    # --- Qwen4-35B-A3B (hidden_size=2048) TP=1 on H200. Token counts cover MTP=3
-    # verify (4c) and draft (c) steps up to c=4; the rest keep cuBLAS. Shared-expert
-    # GEMMs run on the aux stream next to the routed experts, so they only pay off
-    # at small M; shared_expert.down_proj (2048, 512) is slower there at every M. ---
+    # Qwen4-35B-A3B TP=1. Shared-expert GEMMs overlap the routed experts on the
+    # aux stream, so they only win at small M (down_proj never does).
     # linear_attn.in_proj_ba.
     (64, 2048): {
         1: SkinnyGemmConfig(1, 256, 1),
@@ -193,13 +191,13 @@ QWEN4_EXP_SM90_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         8: SkinnyGemmConfig(8, 128, 2, k_unroll=4, vector_width=4),
         12: SkinnyGemmConfig(12, 128, 2, k_unroll=2),
     },
-    # shared_expert.gate_up_proj (aux stream).
+    # shared_expert.gate_up_proj.
     (1024, 2048): {
         1: SkinnyGemmConfig(1, 256, 4, k_unroll=4),
         2: SkinnyGemmConfig(2, 256, 2, k_unroll=2, vector_width=4),
         4: SkinnyGemmConfig(4, 256, 2, vector_width=4),
     },
-    # mlp.shared_expert_gate (aux stream).
+    # mlp.shared_expert_gate.
     (1, 2048): {
         1: SkinnyGemmConfig(1, 64, 1, k_unroll=4),
         3: SkinnyGemmConfig(3, 128, 1, k_unroll=3, static_k=2048),
