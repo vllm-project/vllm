@@ -131,7 +131,7 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu_triton = (
                 not envs.VLLM_BATCH_INVARIANT
                 and current_platform.is_device_capability_family(80)
-                and weight.shape[1] % 1024 == 0  # split-K 16 x BLOCK_K 64
+                and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
             )
             # Tuned on SM86. On SM80 (CMP 170HX) cuBLAS wins from 48 tokens at
             # K = 10240 (hidden 2560); K = 8192 still wins at 64.

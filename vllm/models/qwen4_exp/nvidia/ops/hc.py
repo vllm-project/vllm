@@ -6,6 +6,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import num_compute_units
 
 
 @triton.jit
@@ -223,6 +224,25 @@ def hc_down_silu_sm100(
 HC_DOWN_TRITON_MAX_M = 64
 
 
+def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int, ...]:
+    """(SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages).
+
+    Tiles by M bucket (RTX 3080 sweep); SPLIT_K is the smallest power of two
+    that gives at least 2 programs per SM, so the weight read uses every SM.
+    """
+    block_m = min(triton.next_power_of_2(num_tokens), 32)
+    block_n, block_k, warps = (16, 128, 2) if num_tokens <= 8 else (32, 64, 4)
+    tiles = triton.cdiv(n, block_n) * triton.cdiv(num_tokens, block_m)
+    split_k = 1
+    while (
+        tiles * split_k < 2 * num_sms
+        and split_k < 32
+        and k % (2 * split_k * block_k) == 0
+    ):
+        split_k *= 2
+    return split_k, block_m, block_n, block_k, warps, 3
+
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _hc_down_partial_kernel(
     x_ptr,
@@ -237,7 +257,7 @@ def _hc_down_partial_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ) -> None:
-    offs_m = tl.arange(0, BLOCK_M)
+    offs_m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
     pid_k = tl.program_id(1)
@@ -289,11 +309,15 @@ def hc_down_silu_triton(
     accumulator) up to fp32 summation order. Pad rows of `w_down` are skipped.
     """
     num_tokens, K = xn.shape
-    n, split_k = rank + hc_count, 16
+    n = rank + hc_count
+    split_k, block_m, block_n, block_k, warps, stages = _hc_down_config(
+        num_tokens, n, K, num_compute_units(xn.device.index)
+    )
     ws = xn.new_empty(split_k, num_tokens, n, dtype=torch.float32)
     lowrank = xn.new_empty(num_tokens, rank)
     injection = xn.new_empty(num_tokens, hc_count)
-    _hc_down_partial_kernel[(triton.cdiv(n, 32), split_k)](
+    grid = (triton.cdiv(n, block_n), split_k, triton.cdiv(num_tokens, block_m))
+    _hc_down_partial_kernel[grid](
         xn,
         w_down,
         ws,
@@ -302,10 +326,11 @@ def hc_down_silu_triton(
         K=K,
         K_SPLIT=K // split_k,
         N=n,
-        BLOCK_M=max(16, triton.next_power_of_2(num_tokens)),
-        BLOCK_N=32,
-        BLOCK_K=64,
-        num_stages=3,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
     )
     _hc_down_silu_epilogue_kernel[(num_tokens,)](
         ws,
