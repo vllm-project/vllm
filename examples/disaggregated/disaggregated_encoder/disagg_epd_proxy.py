@@ -449,6 +449,9 @@ def validate_ec_consumer_routing(
 # Diagnostic switch: forward the original request to the decoder so the
 # only difference from the rewrite path is the rewrite itself.
 NO_REWRITE = False
+GENERATE_HANDOFF = False
+CHAT_PATH = "/v1/chat/completions"
+GENERATE_PATH = "/inference/v1/generate"
 # Maximum images per encoder subrequest; 0 leaves batches unlimited.
 ENCODER_MAX_BATCH_SIZE = int(os.getenv("ENCODER_MAX_BATCH_SIZE", "0"))
 if ENCODER_MAX_BATCH_SIZE < 0:
@@ -650,6 +653,12 @@ def _video_positions(req_data: dict) -> tuple[dict[int, int], int]:
 
 
 def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
+    if {
+        "epd_encode_image_fragments",
+        "epd_media_fragments",
+        "epd_layout_messages",
+    } & req_data.keys():
+        raise HTTPException(400, "EPD media-fragment fields are reserved by the proxy")
     mm_kwargs = req_data.get("mm_processor_kwargs")
     if isinstance(mm_kwargs, dict) and EPD_VIDEO_PARTITION_KEY in mm_kwargs:
         raise HTTPException(400, f"{EPD_VIDEO_PARTITION_KEY} is reserved by EPD")
@@ -659,7 +668,89 @@ def _validate_proxy_request(req_data: dict, enable_slicing: bool) -> None:
             _validate_per_video_kwargs(mm_kwargs, num_videos)
 
 
-EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
+_GENERATE_OPTIONS = {
+    "stream",
+    "stream_options",
+    "return_token_ids",
+    "cache_salt",
+    "priority",
+}
+_GENERATE_SAMPLING = {"temperature", "seed", "top_p", "max_tokens", "n", "stop"}
+
+
+class _GenerateBody(dict):
+    """A proxy-assembled body, never a client Chat request."""
+
+
+def _supports_generate(data: dict) -> bool:
+    # Chat-only options stay on the compatibility path.
+    return (
+        bool(data.get("model"))
+        and not data.keys()
+        - (
+            _GENERATE_OPTIONS
+            | _GENERATE_SAMPLING
+            | {"messages", "model", "max_completion_tokens"}
+        )
+        and all(
+            part.get("type") in ("text", "image_url")
+            for message in data["messages"]
+            if isinstance(content := message.get("content"), list)
+            for part in content
+        )
+    )
+
+
+def _assemble_generate(
+    request: dict, layout: dict, fragments: list[dict], ec_params: dict
+) -> dict:
+    skeleton = layout["token_ids"]
+    slots = layout["slots"]
+    if len(slots) != len(fragments):
+        raise ValueError("Missing EPD image slots")
+    ids: list[int] = []
+    features: dict[str, dict[str, list]] = {
+        key: {"image": []} for key in ("mm_hashes", "mm_placeholders", "mm_metadata")
+    }
+    cursor = 0
+    ordered_slots = sorted(enumerate(slots), key=lambda x: x[1][0])
+    for index, (start, end) in ordered_slots:
+        fragment = fragments[index]
+        if not cursor <= start < end <= len(skeleton) or (
+            skeleton[start:end] != fragment["anchor_token_ids"]
+        ):
+            raise ValueError("Invalid EPD image slot")
+        ids.extend(skeleton[cursor:start])
+        for key, values in features.items():
+            items = fragment["features"][key]["image"]
+            if key == "mm_placeholders":
+                items = [{**p, "offset": len(ids) + p["offset"]} for p in items]
+            values["image"].extend(items)
+        ids.extend(fragment["token_ids"])
+        cursor = end
+    ids.extend(skeleton[cursor:])
+    sampling = {
+        k: value for k in _GENERATE_SAMPLING if (value := request.get(k)) is not None
+    }
+    if request.get("max_completion_tokens") is not None:
+        sampling["max_tokens"] = request["max_completion_tokens"]
+    if items := ec_params.get("ec_items"):
+        ec_params = {**ec_params, "ec_items": [items[i] for i, _ in ordered_slots]}
+    return _GenerateBody(
+        {
+            **{k: request[k] for k in _GENERATE_OPTIONS if k in request},
+            "model": request["model"],
+            "token_ids": ids,
+            "features": features,
+            "ec_transfer_params": ec_params,
+            "sampling_params": sampling,
+            "output_mode": "derender",
+            "parse_context": {},
+        }
+    )
+
+
+EncoderResult = tuple[dict[int, list[dict]], dict[str, Any], list[dict], dict | None]
 
 
 async def fanout_encoder_primer(
@@ -688,7 +779,7 @@ async def fanout_encoder_primer(
     mm_items = extract_mm_items(orig_request)
     if not mm_items:
         logger.info("[%s] No multimodal items, skipping encoder", req_id)
-        return {}, {}  # nothing to do
+        return {}, {}, [], None
 
     logger.info("[%s] got %d multimodal items...", req_id, len(mm_items))
     mm_kwargs = orig_request.get("mm_processor_kwargs")
@@ -707,6 +798,23 @@ async def fanout_encoder_primer(
     item_meta: dict[int, list[dict]] = {}
     transfer_items: dict[int, list[dict[str, str]]] = {}
     ec_params: dict[str, Any] = {}
+    fragments: dict[int, dict] = {}
+    layout = None
+    offer_fragments = not NO_REWRITE and all(
+        item["type"] == "image_url" for item in mm_items
+    )
+    if GENERATE_HANDOFF:
+        offer_fragments = offer_fragments and _supports_generate(orig_request)
+    else:
+        offer_fragments = offer_fragments and not any(
+            orig_request.get(key)
+            for key in (
+                "chat_template",
+                "chat_template_kwargs",
+                "mm_processor_kwargs",
+                "media_io_kwargs",
+            )
+        )
 
     # Round-robin over encode servers to distribute load a bit. The cursor
     # persists across requests so fan-out doesn't restart at e_urls[0] every
@@ -763,6 +871,12 @@ async def fanout_encoder_primer(
             # once the prompt is encoded and its embeddings are published.
             "stream": False,
         }
+        if offer_fragments:
+            encoder_req["epd_encode_image_fragments"] = indices
+            if GENERATE_HANDOFF and indices[0] == 0:
+                encoder_req["epd_layout_messages"] = _without_image_urls(
+                    orig_request["messages"]
+                )
         if "mm_processor_kwargs" in orig_request:
             encoder_req["mm_processor_kwargs"] = mm_kwargs
         if indices[0] in video_positions and isinstance(mm_kwargs, dict) and mm_kwargs:
@@ -831,11 +945,27 @@ async def fanout_encoder_primer(
 
         # Each processed feature has its own hash, position and metadata.
         try:
-            params = msgspec.json.decode(await r.read()).get("ec_transfer_params") or {}
+            response = msgspec.json.decode(await r.read())
+            params = response.get("ec_transfer_params") or {}
         except Exception:
             logger.warning("[%s] Could not read encoder metadata #%d", req_id, idx)
             params = {}
         if params:
+            if offer_fragments and (
+                reported_fragments := response.get("epd_media_fragments")
+            ):
+                by_media_index = {
+                    fragment["media_index"]: fragment for fragment in reported_fragments
+                }
+                if len(reported_fragments) != len(
+                    indices
+                ) or by_media_index.keys() != set(indices):
+                    raise HTTPException(
+                        502, "Encoder returned mismatched media fragments"
+                    )
+                fragments.update(by_media_index)
+                if indices[0] == 0:
+                    layout = response.get("epd_prompt_layout")
             by_index = {}
             for mm_hash, reported in params.items():
                 if len(indices) == 1:
@@ -919,7 +1049,36 @@ async def fanout_encoder_primer(
     logger.info(
         "[%s] All %d encoder requests completed successfully", req_id, len(groups)
     )
-    return item_meta, ec_params
+    if len(fragments) != len(mm_items):
+        return item_meta, ec_params, [], None
+    if consumer_zmq is not None:
+        ec_params["ec_items"] = [
+            {"mm_hash": feature["mm_hash"], "transfer_id": feature["transfer_id"]}
+            for index in range(len(mm_items))
+            for feature in item_meta[index]
+        ]
+    return item_meta, ec_params, [fragments[i] for i in range(len(mm_items))], layout
+
+
+def _without_image_urls(messages: list[dict]) -> list[dict]:
+    return [
+        {
+            **message,
+            "content": [
+                {"image_url": None, "uuid": "epd-fragment"}
+                if part.get("type") == "image_url"
+                else part
+                for part in message["content"]
+            ],
+        }
+        if isinstance(message.get("content"), list)
+        else message
+        for message in messages
+    ]
+
+
+def _worker_path(body: dict) -> str:
+    return GENERATE_PATH if isinstance(body, _GenerateBody) else CHAT_PATH
 
 
 async def maybe_prefill(
@@ -943,7 +1102,15 @@ async def maybe_prefill(
         prefill_response_json = msgspec.json.decode(await prefill_response.read())
         kv_transfer_params = prefill_response_json.get("kv_transfer_params", {})
         if kv_transfer_params:
-            return {**req_data, "kv_transfer_params": kv_transfer_params}
+            prepared = type(req_data)(req_data, kv_transfer_params=kv_transfer_params)
+            if (
+                req_data.get("epd_media_fragments")
+                or _worker_path(req_data) == GENERATE_PATH
+            ):
+                prepared.pop("ec_transfer_params", None)
+            return prepared
+        if _worker_path(req_data) == GENERATE_PATH:
+            raise HTTPException(502, "Prefill did not return KV transfer parameters")
 
     return req_data
 
@@ -967,9 +1134,14 @@ async def process_prefill_stage(
         "remote_port": None,
     }
     prefill_request["stream"] = False
-    prefill_request["max_tokens"] = 1
-    if "max_completion_tokens" in prefill_request:
-        prefill_request["max_completion_tokens"] = 1
+    path = _worker_path(req_data)
+    if path == GENERATE_PATH:
+        prefill_request["sampling_params"] = {"max_tokens": 1}
+        prefill_request["output_mode"] = "tokens"
+    else:
+        prefill_request["max_tokens"] = 1
+        if "max_completion_tokens" in prefill_request:
+            prefill_request["max_completion_tokens"] = 1
     if "stream_options" in prefill_request:
         del prefill_request["stream_options"]
 
@@ -978,7 +1150,7 @@ async def process_prefill_stage(
         headers["X-data-parallel-rank"] = str(dp_rank)
     try:
         prefill_response = await prefill_session.post(
-            f"{p_url}/v1/chat/completions",
+            f"{p_url}{path}",
             data=msgspec.json.encode(prefill_request),
             headers=headers,
         )
@@ -1114,7 +1286,7 @@ async def prepare_for_decode(
     """
     if initial_encode is None:
         _t0 = time.perf_counter()
-        item_meta, ec_params = await fanout_encoder_primer(
+        item_meta, ec_params, fragments, layout = await fanout_encoder_primer(
             req_data,
             e_urls,
             req_id,
@@ -1123,10 +1295,27 @@ async def prepare_for_decode(
         )
         encode_s = time.perf_counter() - _t0
     else:
-        (item_meta, ec_params), encode_s = initial_encode
+        (item_meta, ec_params, fragments, layout), encode_s = initial_encode
     _t1 = time.perf_counter()
-    prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
-    if ec_params:
+    prepared = None
+    if GENERATE_HANDOFF and fragments and layout:
+        try:
+            prepared = _assemble_generate(req_data, layout, fragments, ec_params)
+        except (KeyError, TypeError, ValueError):
+            logger.warning("[%s] Invalid EPD layout; using metadata rewrite", req_id)
+        else:
+            logger.info(
+                "[%s] Assembled Generate from %d EPD fragments", req_id, len(fragments)
+            )
+    elif fragments and not GENERATE_HANDOFF:
+        prepared = {
+            **req_data,
+            "messages": _without_image_urls(req_data["messages"]),
+            "epd_media_fragments": fragments,
+        }
+    if prepared is None:
+        prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
+    if ec_params and _worker_path(prepared) == CHAT_PATH:
         # A fresh body every time: `rewrite_for_decode` hands back `req_data`
         # itself when it rewrote nothing, and this attempt's handles must not
         # outlive it into a retry.
@@ -1136,6 +1325,46 @@ async def prepare_for_decode(
     _t2 = time.perf_counter()
     prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
     return prepared, encode_s, _t2 - _t1
+
+
+def _generate_to_chat(output: dict, request: dict, created: int) -> dict:
+    if "error" in output or output.get("object") == "error":
+        return output
+    stream = request.get("stream", False)
+    request_id = output.pop("request_id").removeprefix("generate-tokens-")
+    output["id"] = "chatcmpl-" + request_id
+    output["object"] = "chat.completion.chunk" if stream else "chat.completion"
+    output.setdefault("model", request["model"])
+    output.setdefault("created", created)
+    for key in (
+        "output_mode",
+        "mm_hashes",
+        "mm_placeholders",
+        "prompt_token_id_logprobs",
+    ):
+        output.pop(key, None)
+    for choice in output["choices"]:
+        choice.pop("sampling_mask", None)
+        if stream:
+            choice.pop("routed_experts", None)
+        if not request.get("return_token_ids"):
+            choice.pop("token_ids", None)
+    return output
+
+
+async def _generate_stream_as_chat(
+    chunks: AsyncIterator[bytes], request: dict
+) -> AsyncIterator[bytes]:
+    created = int(time.time())
+    pending = b""
+    async for chunk in chunks:
+        *events, pending = (pending + chunk).split(b"\n\n")
+        for event in events:
+            if event == b"data: [DONE]" or not event.startswith(b"data: "):
+                yield event + b"\n\n"
+                continue
+            output = _generate_to_chat(msgspec.json.decode(event[6:]), request, created)
+            yield b"data: " + msgspec.json.encode(output) + b"\n\n"
 
 
 async def forward_non_stream(
@@ -1169,8 +1398,9 @@ async def forward_non_stream(
             if dp_rank is not None:
                 headers["X-data-parallel-rank"] = str(dp_rank)
 
+            path = _worker_path(prepared)
             async with decode_session.post(
-                f"{d_url}/v1/chat/completions",
+                f"{d_url}{path}",
                 data=msgspec.json.encode(prepared),
                 headers=headers,
             ) as resp:
@@ -1197,6 +1427,12 @@ async def forward_non_stream(
                     )
                     raise HTTPException(status_code=resp.status, detail=detail)
                 out = await resp.read()
+                if path == GENERATE_PATH:
+                    out = msgspec.json.encode(
+                        _generate_to_chat(
+                            msgspec.json.decode(out), prepared, int(time.time())
+                        )
+                    )
                 _t3 = time.perf_counter()
                 logger.info(
                     "STAGE %s encode=%.1f rewrite=%.1f decode=%.1f total=%.1f "
@@ -1320,8 +1556,9 @@ async def forward_stream(
                 headers["X-data-parallel-rank"] = str(dp_rank)
 
             _first = None
+            path = _worker_path(prepared)
             async with decode_session.post(
-                f"{d_url}/v1/chat/completions",
+                f"{d_url}{path}",
                 data=msgspec.json.encode(prepared),
                 headers=headers,
             ) as resp:
@@ -1339,7 +1576,10 @@ async def forward_stream(
                     )
                     continue
                 resp.raise_for_status()
-                async for chunk in resp.content.iter_any():
+                chunks = resp.content.iter_any()
+                if path == GENERATE_PATH:
+                    chunks = _generate_stream_as_chat(chunks, prepared)
+                async for chunk in chunks:
                     if chunk:
                         if _first is None:
                             _first = time.perf_counter()
@@ -1705,6 +1945,11 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
+        "--generate-handoff",
+        action="store_true",
+        help="Assemble image fragments in the proxy and hand off via Generate.",
+    )
+    parser.add_argument(
         "--dynamic-registration",
         action="store_true",
         help="Enable launcher-managed HTTP registration for E+PD or E+P+D.",
@@ -1793,6 +2038,7 @@ if __name__ == "__main__":
         logging.getLogger().setLevel(logging.DEBUG)
         app.middleware("http")(log_requests)
     NO_REWRITE = args.no_rewrite
+    GENERATE_HANDOFF = args.generate_handoff
     DECODE_RETRIES = max(0, args.decode_retries)
     if args.dynamic_registration:
         if not os.getenv("ADMIN_API_KEY"):
