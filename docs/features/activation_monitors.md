@@ -54,20 +54,16 @@ output:
 Responses without scores, and servers without a monitor, omit these fields, so
 existing clients see the same response shape as before.
 
-The column names and score types are listed once, on the base model in
-`GET /v1/models`:
+The columns follow the `outputs` of the monitor config, in order; responses do
+not repeat their names. In Python they are available as
+`llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
 
-```json
-{"id": "MODEL_ID", "activation_score_outputs": [{"name": "signal", "score_type": "logit"}]}
-```
-
-In Python they are available as `llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
-
-Streaming responses carry the rows for the tokens in each chunk. When a reasoning
-parser is configured and a chat request hides reasoning
-(`include_reasoning: false`), the response carries no scores at all, including
-for the visible answer, so no row describes a hidden token. A tool parser alone
-hides nothing, so scores are returned.
+Streaming responses carry the rows for the tokens in each chunk. Scores are
+hidden under the same rules as `token_ids`, so each row scores a token the
+response also returns. When a reasoning parser is configured and
+a chat request hides reasoning (`include_reasoning: false`), the response
+carries no `token_ids`, logprobs or scores, including for the visible answer. A
+tool parser alone hides nothing, so scores are returned.
 
 Row `i` scores the position that predicted token `i`, so the first row comes
 from the last prompt position. Scores are the probe's raw outputs; logits are

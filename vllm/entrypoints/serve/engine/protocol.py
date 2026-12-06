@@ -111,11 +111,6 @@ class ModelCard(OpenAIBaseModel):
     parent: str | None = None
     max_model_len: int | None = None
     permission: list[ModelPermission] = Field(default_factory=list)
-    # Name and score_type of each `activation_scores` column, when an
-    # activation monitor is configured; omitted otherwise.
-    activation_score_outputs: list[dict[str, str]] | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
 
 
 class ModelList(OpenAIBaseModel):

@@ -39,11 +39,9 @@ class OpenAIModelRegistry:
         self,
         model_config: ModelConfig,
         base_model_paths: list[BaseModelPath],
-        activation_score_outputs: list[dict[str, str]] | None = None,
     ) -> None:
         self.model_config = model_config
         self.base_model_paths = base_model_paths
-        self.activation_score_outputs = activation_score_outputs
         self.lora_requests: dict[str, LoRARequest] = {}
 
     def model_name(self, lora_request: LoRARequest | None = None) -> str:
@@ -73,7 +71,6 @@ class OpenAIModelRegistry:
                     max_model_len=max_model_len,
                     root=base_model.model_path,
                     permission=[ModelPermission()],
-                    activation_score_outputs=self.activation_score_outputs,
                 )
                 for base_model in self.base_model_paths
             ]
@@ -98,14 +95,12 @@ class OpenAIServingModels:
         base_model_paths: list[BaseModelPath],
         *,
         lora_modules: list[LoRAModulePath] | None = None,
-        activation_score_outputs: list[dict[str, str]] | None = None,
     ):
         super().__init__()
 
         self.registry = OpenAIModelRegistry(
             model_config=engine_client.model_config,
             base_model_paths=base_model_paths,
-            activation_score_outputs=activation_score_outputs,
         )
 
         self.engine_client = engine_client
