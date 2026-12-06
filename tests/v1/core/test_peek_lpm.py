@@ -141,3 +141,59 @@ def test_connector_none_hit_is_treated_as_zero():
     scheduler.connector = _Connector()
     scheduler._reorder_waiting_peek_lpm()
     assert _order(scheduler) == [ids[1], ids[0]]  # ranks by GPU hit alone
+
+
+def test_connector_error_falls_back_to_gpu_hit():
+    # A connector that raises must not crash the reorder; the request ranks by
+    # its GPU hit alone (the external tier simply does not contribute).
+    scheduler = _peek_scheduler()
+    reqs = create_requests(num_requests=2, num_tokens=40)
+    for r in reqs:
+        scheduler.add_request(r)
+    ids = [r.request_id for r in reqs]
+    _stub_hits(scheduler, {ids[0]: 5, ids[1]: 9})
+
+    class _Connector:
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            raise RuntimeError("connector unavailable")
+
+    scheduler.connector = _Connector()
+    scheduler._reorder_waiting_peek_lpm()  # must not raise
+    assert _order(scheduler) == [ids[1], ids[0]]  # GPU hit alone
+
+
+def test_live_connector_contributes_to_depth():
+    # Live wiring: a real KV connector built through vLLM's own factory (not a
+    # hand-rolled stub) is attached as scheduler.connector, and peek-lpm's depth
+    # helper adds its external hit to the GPU prefix.
+    from tests.v1.kv_connector.unit.utils import MockKVConfig
+
+    scheduler = create_scheduler(
+        scheduling_policy="peek-lpm",
+        enable_prefix_caching=True,
+        use_kv_connector=MockKVConfig(matched_tokens=32),
+    )
+    assert scheduler.connector is not None
+    assert type(scheduler.connector).__name__ == "MockKVConnector"
+    (req,) = create_requests(num_requests=1, num_tokens=40)
+    _stub_hits(scheduler, {req.request_id: 8})  # GPU prefix = 8
+    # Depth = GPU(8) + external(32), via the live connector call.
+    assert scheduler._peek_cached_tokens(req) == 40
+
+
+def test_live_connector_not_ready_contributes_zero():
+    # A live connector that needs more time (returns None) contributes 0, so the
+    # depth falls back to the GPU prefix; once it is ready, the tier is counted.
+    from tests.v1.kv_connector.unit.utils import MockKVConfig
+
+    scheduler = create_scheduler(
+        scheduling_policy="peek-lpm",
+        enable_prefix_caching=True,
+        use_kv_connector=MockKVConfig(
+            matched_tokens=32, num_defers_before_matching=1
+        ),
+    )
+    (req,) = create_requests(num_requests=1, num_tokens=40)
+    _stub_hits(scheduler, {req.request_id: 8})
+    assert scheduler._peek_cached_tokens(req) == 8  # first query defers (None)
+    assert scheduler._peek_cached_tokens(req) == 40  # now the tier is counted
