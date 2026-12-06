@@ -418,6 +418,7 @@ _MULTIMODAL_MODELS = {
         "DiffusionGemmaForConditionalGeneration",
     ),
     "Gemma4ForConditionalGeneration": ("gemma4_mm", "Gemma4ForConditionalGeneration"),
+    "Gemma4ForSlotDecision": ("gemma4_slot", "Gemma4ForSlotDecision"),
     "Gemma4UnifiedForConditionalGeneration": (
         "gemma4_unified",
         "Gemma4UnifiedForConditionalGeneration",
@@ -645,6 +646,10 @@ _MULTIMODAL_MODELS = {
         "Qwen3_5MoeForConditionalGeneration",
     ),
     "Qwen4ExpForConditionalGeneration": (
+        "vllm.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+    ),
+    "Qwen4MoeForConditionalGeneration": (
         "vllm.models.qwen4_exp",
         "Qwen4ExpForConditionalGeneration",
     ),

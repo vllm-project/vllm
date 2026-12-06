@@ -153,6 +153,7 @@ vllm/distributed/parallel_state.py:unused-method:GroupCoordinator.send_object
 vllm/distributed/stateless_coordinator.py:unused-attribute:StatelessGroupCoordinator.use_device_communicator
 vllm/distributed/stateless_coordinator.py:unused-method:StatelessGroupCoordinator.send_object
 vllm/distributed/weight_transfer/base.py:unused-attribute:TrainerWeightTransferEngine.init_info_cls
+vllm/distributed/weight_transfer/inproc_engine.py:unused-attribute:InprocTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/ipc_engine.py:unused-attribute:IPCTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/m2n_trainer.py:unused-attribute:M2NTrainerWeightTransferEngine.init_info_cls
 vllm/distributed/weight_transfer/nccl_engine.py:unused-attribute:NCCLTrainerWeightTransferEngine.init_info_cls
