@@ -222,6 +222,17 @@ def test_unset_max_tokens_rejects_oversized_min_tokens():
         _process_inputs_with_max_model_len(params)
 
 
+def test_lowered_max_tokens_rejects_min_tokens():
+    """The Responses built-in tool loop lowers max_tokens on later turns."""
+    params = SamplingParams(max_tokens=200, min_tokens=100, skip_clone=True)
+    params.max_tokens = 42
+    with pytest.raises(
+        VLLMValidationError,
+        match="min_tokens must be less than or equal to max_tokens=42",
+    ):
+        _process_inputs_with_max_model_len(params)
+
+
 def test_unset_max_tokens_accepts_min_tokens_within_filled_max():
     params = SamplingParams(max_tokens=None, min_tokens=10)
     request = _process_inputs_with_max_model_len(params)
