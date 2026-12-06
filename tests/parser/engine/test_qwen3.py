@@ -1534,3 +1534,34 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"name": "Charlie Ji"}',
+        '{"a": 1, "b": {"c": [true, null]}, "s": "x y"}',
+        '\n{"name": "Charlie Ji"}\n',
+    ],
+)
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_mimo_accepts_json_object_arguments(
+    mock_tokenizer, mock_request, body, chunk_size
+):
+    """The chat template writes string arguments verbatim inside
+    `<function=...>`, so a JSON object body is a valid call."""
+    from vllm.parser.mimo import MiMoParser
+
+    text = f"<tool_call><function=run>{body}</function></tool_call>"
+    expected = json.loads(body)
+    parser = MiMoParser(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+    result = parser.extract_tool_calls(text, mock_request)
+    assert json.loads(result.tool_calls[0].function.arguments) == expected
+    parser = MiMoParser(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+    results = simulate_tool_streaming(
+        parser,
+        mock_request,
+        [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)],
+    )
+    assert collect_function_name(results) == "run"
+    assert json.loads(collect_tool_arguments(results)) == expected
