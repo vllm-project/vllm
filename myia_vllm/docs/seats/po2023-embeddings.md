@@ -144,6 +144,47 @@ Trois points pour toute lane qui pose ou modifie un conteneur GPU sur ce siège.
    NVIDIA App ne prévient pas, et son dialogue de redémarrage peut rester ouvert
    des heures.
 
+## Coût mesuré du locataire `comfyui-qwen` sur GPU 0 (2026-12-05, c228)
+
+`comfyui-qwen` (CoursIA, Qwen-Image) partage GPU 0 avec l'embedder. Mesuré en lecture
+seule sur les journaux des deux conteneurs :
+
+- **Latence.** Une tâche de **33 min 44 s** (05/12 19:42:00→20:15:44Z) a multiplié la
+  latence de l'embedder par ×4 puis ×12 dès la première minute (médiane par minute :
+  16 s à 19:49Z, 30 s à 19:52Z, **52-71 s** de 19:53 à 19:57Z, 6-8 s à 20:04Z, puis
+  **111 s** à 20:11Z) sur un trafic modeste (4-17 requêtes/min, lots de 15-32
+  entrées). Le moteur n'a rendu **aucune erreur** (248 POST, tous 200) : il servait
+  lentement.
+- **Impact client.** ~30 min de latence dégradée, puis une coupure de **4 min 41 s**
+  (20:12:30→20:17:12Z) quand la garde a relancé le moteur (`DEGRADED`, 235,5 s) puis
+  le relais. Le relais avait déjà été relancé une fois à 19:58:50Z, sans effet sur la
+  cause.
+- **Rapprochement avec les incidents datés** (une tâche dure de son prompt à
+  « Prompt executed ») :
+
+  | Garde `DEGRADED` | Tâche `comfyui-qwen` | Rafale `nvlddmkm` ID 13 |
+  | --- | --- | --- |
+  | 30/11 13:47:02Z | 13:44:30→13:51:30Z | oui (272 erreurs) |
+  | 05/12 18:42:01Z | 18:38:33→18:44:29Z | oui (303 erreurs) |
+  | 05/12 20:12:03Z | 19:42:00→20:15:44Z | non |
+  | 03/12 15:42:01Z | aucune | oui (34 erreurs) |
+  | 04/12 05:17:02Z | aucune | non |
+
+  La tâche est donc une **co-cause suffisante, ni nécessaire ni suffisante à elle
+  seule** : une rafale est survenue sans tâche (03/12), et des tâches sont passées
+  sans incident (03/12 en soirée ; 05/12 23:31:58→23:36:04Z, en échec, passes de
+  garde à 0,5 s et 1,8 s). L'incident du 27/11 08:02Z n'a pas été rapproché.
+- **VRAM.** Après une tâche, le moniteur d'idle de ComfyUI garde ses modèles
+  résidents pendant **1 200 s** : GPU 0 est passé de 10 077 MiB (23:29:46Z) à
+  **16 025 MiB occupés, 149 libres** (23:52:09Z), puis à 9 909 MiB après le
+  déchargement (~23:56:06Z). Pendant ces ~20 min l'embedder n'est **pas garanti
+  redémarrable** (critère de la section VRAM ci-dessus). Une occurrence à ne pas
+  sur-interpréter : le redémarrage de la garde à 20:14:10Z a réussi pendant une tâche
+  (VRAM non mesurée à cet instant).
+- **Placement : la régie GPU décide** (`myia-ai-01:CoursIA-2`). Cette lane demande,
+  elle ne déplace ni n'arrête rien. En cas de latence qui monte, lire
+  `docker logs --since 10m comfyui-qwen` avant d'incriminer le moteur.
+
 ## Fix keep-alive sidecar (2026-10-20, PR #134)
 
 Les `ServerDisconnectedError` dans les logs du sidecar (9 111 du 13 au 20/10,
