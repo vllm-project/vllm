@@ -62,17 +62,36 @@ passent par le hub `192.168.0.50:3000`, qui route `frognano-4b → frognano@frog
 (`diagnostics.config_loaded.stale`) : une délégation qui doit prouver le câblage **courant** se
 joue depuis un **processus hôte neuf**, et la preuve se lit dans son journal
 (`Agent created: <preset> (model=frognano-4b-thinking, …)`, `12 models ready`).
-**Piste d'échantillonnage du 06/12 (mesurée sur UN item, à établir par le banc).** Même mission
-(filtrage à deux conditions sur 62 lignes du journal du hub, 6 réponses attendues), un hôte neuf
-par passe. Chaîne des presets : **1 passe exacte sur 3** — les 6 attendus sont toujours rendus,
-mais 2 puis 4 lignes **parasites**, toutes des lignes qui ne remplissent qu'une des deux
-conditions, et une passe au format ISO complet au lieu de `HH:MM:SS`. Même mission envoyée au
-moteur en direct : **3/3 sans parasite** aux réglages servis (`temp 1,0`, pas de pénalité),
-**1/4** avec `temperature 0,70` seule, 2/4 avec `presence_penalty 1,5` seule, 2/4 avec les deux.
-**SUPPOSÉ** (un item, 3-4 passes par bras) : l'échantillonnage des presets n'est pas le réglage
-sous lequel SenseNova a été adopté. Le banc 91 items doit porter un troisième bras (chaîne +
-réglages servis) pour séparer l'échantillonnage du prompt système. En pratique, la règle du
-29/11 tient toujours : **un seul critère par appel**.
+**Banc 3 bras du 06/12 — la piste d'échantillonnage est FERMÉE, et la chaîne n'est pas
+équivalente au direct.** Point de départ : une mission comptable sur un item (filtrage à deux
+conditions sur 62 lignes du journal du hub, 6 réponses attendues, un hôte neuf par passe)
+donnait **1 passe exacte sur 3** en chaîne de presets contre **3/3** en direct — rappel 6/6
+partout, mais 2 puis 4 lignes **parasites** dans la chaîne, toutes ne remplissant qu'une des deux
+conditions. Le banc a tranché sur les **76 items texte** (code 30, fr 15, qa 20, niah 11 ; les 15
+items outils exigent des définitions OpenAI `tools` que `call_agent` ne transporte pas),
+instrument figé `mech_bench_v3b_20261203.py` (sha256 `5f165ea4…`), 2 passes par bras, graines
+62/63, `--max-tokens` 4096 = le budget réel des presets, 1 worker, critère figé **avant** lecture
+des scores (« retenu si moyenne ≥ (a) − 7 **et** aucun `content` vide ») :
+
+| bras | passes | moyenne /76 | écart à (a) | vides | verdict |
+| --- | --- | --- | --- | --- | --- |
+| (a) direct aux réglages servis | 72 · 70 | 71,0 | — | 1 (f07 coupé) | référence |
+| (b) chaîne `mini-summarizer` telle quelle | 68 · 66 | 67,0 | −4,0 | 1 (f03) | WARN |
+| (c) chaîne + échantillonnage servi (T 1,0 / top_p 0,95 / pp 0) | 64 · 63 | 63,5 | −7,5 | 0 | WARN |
+
+L'échantillonnage n'est pas le frein : **remettre la chaîne aux réglages servis la rend pire de
+3,5 items**. Les écarts appariés ne sont pas significatifs (p = 0,34 / 0,39 / 0,057 / 0,092 ; le
+bruit du bras direct vaut déjà 2 items) — la chaîne n'est donc pas « mauvaise », elle n'est pas
+meilleure et porte un risque propre. Les pertes stables sont typées et se lisent dans les
+sorties : recopie d'une longue énumération ordonnée (table des chiffres romains corrompue dans
+**4/4** passes chaîne, juste 2/2 en direct), contraintes de comptage exact (5 mots, 10 voyelles),
+et un **refus** sur un NIAH (« je ne peux pas fournir le code d'accès ») en (c). Le seul
+`content` vide est un runaway qui a consommé les 4096 tokens en 96,4 s ; la même invite, autre
+passe, répond en 124 tokens et juste ⇒ **un vide se rejoue, ce n'est pas un échec qualité**.
+Reste à départager avant un repointage : le prompt système de résumeur et l'entrée de modèle
+(`frognano-4b-thinking`), que (b)/(c) changent tous deux à la fois — un bras (d) « même modèle,
+prompt neutre » le ferait. En pratique, la règle du 29/11 tient toujours : **un seul critère par
+appel**.
 **Thinking ON par défaut — deuxième mesure du 03/12, qui corrige le réglage de 06:20Z.** C'est
 le défaut du template vendeur (`chat_template.jinja:149` ne code que la branche `false`) et le
 **seul** mode où SenseNova bat FrogNano :
@@ -200,7 +219,8 @@ La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée e
     suivies d'un appel `voltron-harness/stage-c` vers `swift-1.5-27b`. Les rafales coïncident avec
     des condensations de dashboards (une occurrence recoupée dans le temps : 20 appels, puis la
     condensation de `workspace-roo-extensions` à 07:04:45Z) : qui appelle la façade est **SUPPOSÉ**.
-  - **Après 06:26:49Z, plus aucune condensation RSM sur le mini** (relevé à 09:4xZ) : celles vues
+  - **Après 06:26:49Z, plus aucune condensation RSM sur le mini** (relevé à 09:15Z, confirmé
+    jusqu'à 10:01Z) : celles vues
     sur le hub vont sur `glm-4.7` (08:09Z ×3) et `deepseek-v4-flash` (08:55Z ×2).
   - **Piège de lecture du journal du hub** : après la ligne `[Request]`, le hub recopie le corps de
     la requête (`[system]`, `[msg:0]`). Un prompt qui **cite** le journal du hub y fait donc
