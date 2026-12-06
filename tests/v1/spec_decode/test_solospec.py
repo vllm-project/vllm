@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_c
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
     SoloSpecSettings,
+    SoloSpecSpeculatorConfig,
     load_settings,
     unmet_requirements,
 )
@@ -134,6 +136,32 @@ def test_adapter_settings_keep_keys_of_other_draft_paths(tmp_path):
     }
     with pytest.raises(ValueError, match=SETTINGS_FILE):
         load_settings(str(tmp_path / "missing"))
+
+
+def test_hash_factors_follow_the_adapter_ranks_and_modules(tmp_path):
+    """The compile hash changes with the adapter's rank, scale and adapted
+    modules, which change the draft model's graph, and with nothing else in
+    the PEFT config."""
+    peft = {"r": 8, "lora_alpha": 16, "target_modules": ["in_proj", "out_proj"]}
+    changes: list[dict] = [
+        {},
+        {"r": 16},
+        {"lora_alpha": 32},
+        {"target_modules": ["in_proj"]},
+        {"rank_pattern": {"in_proj": 4}},
+        {"alpha_pattern": {"in_proj": 4}},
+        {"base_model_name_or_path": "other"},
+    ]
+    factors = []
+    for i, change in enumerate(changes):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        (folder / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": MASK}))
+        (folder / "adapter_config.json").write_text(json.dumps(peft | change))
+        spec = SimpleNamespace(speculator_options={"adapter_path": str(folder)})
+        factors.append(json.dumps(SoloSpecSpeculatorConfig(spec).hash_factors()))
+    assert len(set(factors[:-1])) == len(changes) - 1
+    assert factors[-1] == factors[0]
 
 
 @pytest.mark.parametrize(

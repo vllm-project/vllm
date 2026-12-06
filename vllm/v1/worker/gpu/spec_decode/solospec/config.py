@@ -164,9 +164,12 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """The adapter's skipped layers, which set the draft model's layers
-        (the adapter path is in the speculator options)."""
-        return [self.settings.skip_layers]
+        """What sets the draft model's graph: the adapter's skipped layers,
+        and the ranks, scales and adapted modules in its PEFT config (the
+        adapter path is in the speculator options)."""
+        peft = json.loads((Path(self.adapter_dir) / "adapter_config.json").read_text())
+        keys = ("r", "lora_alpha", "target_modules", "rank_pattern", "alpha_pattern")
+        return [self.settings.skip_layers, {key: peft.get(key) for key in keys}]
 
     @property
     def options(self) -> SoloSpecOptions:
