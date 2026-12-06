@@ -12448,6 +12448,55 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn weight_checker_rejects_changed_snapshot() {
+    let key = "dp0:pp0:pcp0:tp0:a";
+    let (mut app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
+        boxed_test_future(async move {
+            for (id, checksums) in [
+                ("a", json!({})),
+                ("a", json!({})),
+                ("a", json!({(key): "1"})),
+                ("b", json!({})),
+            ] {
+                let utility = recv_engine_message(dealer).await;
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                assert_eq!(array[2], Value::from("get_weight_checker_snapshot"));
+                let call_id = array[1].as_u64().expect("call id");
+                let result = rmpv::ext::to_value(
+                    json!({"dp_rank": 0, "snapshot_id": id, "checksums": checksums}),
+                )
+                .expect("encode engine snapshot");
+                let envelope = UtilityResultEnvelope::without_type_info(result);
+                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            }
+        })
+    })
+    .await;
+
+    let (status, identity) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({"action": "update_attempt_id"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({
+            "action": "compare",
+            "baseline": {(key): "1"},
+            "update_attempt_id": identity["update_attempt_id"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {

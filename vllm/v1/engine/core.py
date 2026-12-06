@@ -12,10 +12,11 @@ from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from enum import IntEnum
 from functools import partial
+from hashlib import sha256
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
-from typing import Any, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
@@ -122,6 +123,9 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.version import __version__ as VLLM_VERSION
+
+if TYPE_CHECKING:
+    from vllm.engine.protocol import WeightCheckerEngineSnapshot
 
 logger = init_logger(__name__)
 
@@ -1262,6 +1266,38 @@ class EngineCore:
 
     def compute_weight_checksums(self) -> list[dict[str, str]]:
         return self.collective_rpc("compute_weight_checksums")
+
+    def get_weight_checker_snapshot(
+        self, include_checksums: bool
+    ) -> "WeightCheckerEngineSnapshot | None":
+        parallel = self.vllm_config.parallel_config
+        dp = parallel.data_parallel_index
+        expected = {
+            f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
+            for pp in range(parallel.pipeline_parallel_size)
+            for pcp in range(parallel.prefill_context_parallel_size)
+            for tp in range(parallel.tensor_parallel_size)
+        }
+        workers: list[tuple[str, str | None, dict[str, str]]] = self.collective_rpc(
+            "get_weight_checker_snapshot", args=(include_checksums,)
+        )
+        if (
+            len(workers) != len(expected)
+            or {rank for rank, _, _ in workers} != expected
+        ):
+            return None
+        generations = sha256()
+        checksums: dict[str, str] = {}
+        for rank, generation, digests in sorted(workers):
+            if generation is None or any(not key.startswith(rank) for key in digests):
+                return None
+            generations.update(f"{rank}{generation}\n".encode())
+            checksums.update(digests)
+        return {
+            "dp_rank": dp,
+            "snapshot_id": generations.hexdigest(),
+            "checksums": checksums,
+        }
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)

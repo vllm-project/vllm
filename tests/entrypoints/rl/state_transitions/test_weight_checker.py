@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
 from functools import partial
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,7 @@ from tests.entrypoints.rl.conftest import (
     gen,
     health,
     ok,
+    pause,
     server,
 )
 from tests.utils import multi_gpu_test
@@ -25,10 +27,11 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.platforms import current_platform
+from vllm.v1.worker.worker_base import WorkerBase
 
 
-def weight_checker(url: str, action: str, baseline=None) -> requests.Response:
-    body = {"action": action}
+def weight_checker(url: str, action: str, baseline=None, **fields) -> requests.Response:
+    body = {"action": action, **fields}
     if baseline is not None:
         body["baseline"] = baseline
     return requests.post(f"{url}/weight_checker", json=body, timeout=300)
@@ -38,6 +41,19 @@ def checksums(url: str) -> dict[str, str]:
     response = weight_checker(url, "checksum")
     response.raise_for_status()
     return response.json()["checksums"]
+
+
+def update_attempt_id(url: str) -> str:
+    response = weight_checker(url, "update_attempt_id")
+    response.raise_for_status()
+    return response.json()["update_attempt_id"]
+
+
+class IPCWeightUpdateExtension:
+    def update_weights_from_ipc(self) -> None:
+        # A failed final bucket can leave partial writes and return normally.
+        with torch.no_grad():
+            next(cast(WorkerBase, self).get_model().parameters()).zero_()
 
 
 def ranks(keys) -> set[str]:
@@ -96,6 +112,55 @@ class TestSingleGPU:
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
         assert ok(gen(server_url))
+
+
+def test_custom_ipc_leaves_identity_unavailable():
+    args = [
+        "--no-enable-sleep-mode",
+        "--worker-extension-cls",
+        f"{IPCWeightUpdateExtension.__module__}.IPCWeightUpdateExtension",
+    ]
+    with server(extra_args=args) as url:
+        assert pause(url) == 200
+        baseline = checksums(url)
+        attempt = update_attempt_id(url)
+        response = weight_checker(url, "compare", baseline, update_attempt_id=attempt)
+        response.raise_for_status()
+        assert response.json() == {
+            "match": True,
+            "mismatches": [],
+            "update_attempt_id": attempt,
+        }
+
+        response = requests.post(
+            f"{url}/collective_rpc",
+            json={"method": "update_weights_from_ipc"},
+            timeout=300,
+        )
+        response.raise_for_status()
+        assert response.json() == {"results": [None]}
+        stale = weight_checker(url, "compare", baseline, update_attempt_id=attempt)
+        assert stale.status_code == 409, stale.text
+        assert weight_checker(url, "update_attempt_id").status_code == 409
+        comparison = weight_checker(url, "compare", baseline)
+        comparison.raise_for_status()
+        assert comparison.json()["match"] is False
+        requests.post(
+            f"{url}/collective_rpc",
+            json={"method": "reload_weights"},
+            timeout=300,
+        ).raise_for_status()
+        restored = update_attempt_id(url)
+        assert restored != attempt
+        assert (
+            weight_checker(
+                url, "compare", baseline, update_attempt_id=attempt
+            ).status_code
+            == 409
+        )
+        assert weight_checker(
+            url, "compare", baseline, update_attempt_id=restored
+        ).json()["match"]
 
 
 @pytest.mark.skipif(

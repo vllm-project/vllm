@@ -4,7 +4,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
@@ -38,6 +38,12 @@ class StreamingInput:
 
     prompt: PromptType | EngineInput
     sampling_params: SamplingParams | None = None
+
+
+class WeightCheckerEngineSnapshot(TypedDict):
+    dp_rank: int
+    snapshot_id: str
+    checksums: dict[str, str]
 
 
 class EngineClient(ABC):
@@ -307,6 +313,12 @@ class EngineClient(ABC):
 
     async def compute_weight_checksums(self) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
+        raise NotImplementedError
+
+    async def get_weight_checker_snapshot(
+        self, include_checksums: bool
+    ) -> list[WeightCheckerEngineSnapshot] | None:
+        """Read one complete snapshot from the managed engines."""
         raise NotImplementedError
 
     async def handle_fault(

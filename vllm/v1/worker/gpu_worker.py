@@ -6,12 +6,13 @@ import copy
 import gc
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import torch
 import torch.nn as nn
@@ -236,6 +237,8 @@ class Worker(WorkerBase):
         self._weight_update_active = False
         # Update targets (is_draft) whose weights may be incomplete.
         self._incomplete_weight_updates: set[bool] = set()
+        self._weight_update_attempt_id: str | None = None
+        self._loaded_with_ipc_cache = False
         self._weight_update_is_draft = False
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
@@ -320,6 +323,8 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        self._check_weight_update_idle()
+        self._weight_update_attempt_id = None
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -361,6 +366,9 @@ class Worker(WorkerBase):
         )
 
     def wake_up(self, tags: list[str] | None = None) -> None:
+        if tags is None or "weights" in tags:
+            self._check_weight_update_idle()
+            self._weight_update_attempt_id = None
         self.sleep_mode_backend.resume(tags)
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
@@ -378,6 +386,9 @@ class Worker(WorkerBase):
             loader.on_wake_up(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
+        if "weights" in tags:
+            self._check_weight_update_idle()
+            self._weight_update_attempt_id = None
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
         # Outside the allocator pool, like in sleep.
@@ -414,7 +425,48 @@ class Worker(WorkerBase):
         return {prefix + name: digest for name, digest in digests.items()}
 
     def reset_weights(self) -> None:
-        zero_weights(self.model_runner.get_model())
+        with self.track_weight_update():
+            zero_weights(self.model_runner.get_model())
+
+    def get_weight_update_attempt_id(self) -> str | None:
+        engram = self.vllm_config.engram_config
+        if (
+            self._incomplete_weight_updates
+            or self.parallel_config.enable_eplb
+            or self._loaded_with_ipc_cache
+            or (engram is not None and engram.dp_shared_memory)
+        ):
+            return None
+        return self._weight_update_attempt_id
+
+    def get_weight_checker_snapshot(
+        self, include_checksums: bool
+    ) -> tuple[str, str | None, dict[str, str]]:
+        generation = self.get_weight_update_attempt_id()
+        checksums = (
+            self.compute_weight_checksums()
+            if include_checksums and generation is not None
+            else {}
+        )
+        return self._weight_checksum_prefix(), generation, checksums
+
+    def _check_weight_update_idle(self) -> None:
+        if self._weight_update_active:
+            raise RuntimeError("Cannot write weights during an active weight update")
+
+    @contextmanager
+    def track_weight_update(self, *, publish: bool = True) -> Iterator[None]:
+        """Publish a new checker identity only after a one-shot write completes."""
+        self._check_weight_update_idle()
+        self._weight_update_attempt_id = None
+        try:
+            yield
+            if publish:
+                self.synchronize_device()
+        finally:
+            self._weight_update_attempt_id = None
+        if publish:
+            self._weight_update_attempt_id = uuid4().hex
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (
@@ -620,6 +672,10 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        self._check_weight_update_idle()
+        self._weight_update_attempt_id = None
+        uses_ipc_cache = self.vllm_config.load_config.load_format == "ipc_cache"
+        self._loaded_with_ipc_cache |= uses_ipc_cache
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -660,6 +716,9 @@ class Worker(WorkerBase):
         # for profiling and compilation so Dynamo's global-state guards remain
         # valid when requests arrive.
         set_torch_threads_for_runtime()
+        self.synchronize_device()
+        self._loaded_with_ipc_cache = uses_ipc_cache
+        self._weight_update_attempt_id = uuid4().hex
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
@@ -695,7 +754,11 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
-        with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+        with (
+            self.track_weight_update(),
+            kv_cache_loan,
+            set_current_vllm_config(self.vllm_config),
+        ):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
@@ -1756,13 +1819,14 @@ class Worker(WorkerBase):
         try:
             if is_draft:
                 self._set_draft_weight_update_target()
+            # Incomplete draft sessions hide the ID while shared weights may change.
+            if not is_draft:
+                self._weight_update_attempt_id = None
+            self._incomplete_weight_updates.add(is_draft)
             if draft_model is not None:
                 # Load through the unquantized target head, as without
                 # draft_lm_head_quantization; finish re-derives the copies.
                 share_source_lm_heads(draft_model)
-            # Starting may already move weights; only a successful finish
-            # restores them.
-            self._incomplete_weight_updates.add(is_draft)
             self.weight_transfer_engine.start_weight_update()
         except BaseException:
             self.weight_transfer_engine.reset_weight_update_target()
@@ -1849,11 +1913,14 @@ class Worker(WorkerBase):
             finally:
                 self._weight_update_kv_cache_loan.close()
             self._end_weight_update(refresh=True)
-            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
-        # Weight transfer bypasses GPUModelRunner.reload_weights().
-        if not self._weight_update_is_draft:
-            self.model_runner.on_target_weights_replaced()
+            # Weight transfer bypasses GPUModelRunner.reload_weights().
+            if not self._weight_update_is_draft:
+                self.model_runner.on_target_weights_replaced()
+            self.synchronize_device()
+            if not self._weight_update_is_draft or self._weight_update_attempt_id:
+                self._weight_update_attempt_id = uuid4().hex
+            self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (

@@ -22,7 +22,11 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateRequest,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.engine.protocol import EngineClient, StreamingInput
+from vllm.engine.protocol import (
+    EngineClient,
+    StreamingInput,
+    WeightCheckerEngineSnapshot,
+)
 from vllm.entrypoints.serve.elastic_ep.middleware import (
     get_elastic_ep_rank_retired,
     set_elastic_ep_rank_retired,
@@ -1367,6 +1371,22 @@ class AsyncLLM(EngineClient):
 
     async def compute_weight_checksums(self) -> list[dict[str, str]]:
         return await self.engine_core.compute_weight_checksums_async()
+
+    async def get_weight_checker_snapshot(
+        self, include_checksums: bool
+    ) -> list[WeightCheckerEngineSnapshot] | None:
+        ranks = self.engine_core.get_engine_ranks()
+        if len(set(ranks)) != len(ranks):
+            return None
+        snapshots = await self.engine_core.call_utility_all_async(
+            "get_weight_checker_snapshot", include_checksums
+        )
+        if self.engine_core.get_engine_ranks() != ranks or any(
+            snapshot is None or snapshot["dp_rank"] != rank
+            for rank, snapshot in zip(ranks, snapshots, strict=True)
+        ):
+            return None
+        return snapshots
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""

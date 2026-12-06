@@ -436,6 +436,17 @@ class WorkerWrapperBase:
     def __getattr__(self, attr: str):
         return getattr(self.worker, attr)
 
+    def update_weights_from_ipc(  # unref: ignore[unused-method]
+        self, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Track the checkpoint-engine extension's out-of-lifecycle weight write."""
+        update = self.worker.update_weights_from_ipc  # type: ignore[attr-defined]
+        if track := getattr(self.worker, "track_weight_update", None):
+            # Legacy IPC extensions may swallow a failed final bucket.
+            with track(publish=False):
+                return update(*args, **kwargs)
+        return update(*args, **kwargs)
+
     def _apply_mm_cache(self, scheduler_output: SchedulerOutput) -> None:
         mm_cache = self.mm_receiver_cache
         if mm_cache is None:
