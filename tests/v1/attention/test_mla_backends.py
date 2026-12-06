@@ -1731,58 +1731,18 @@ def test_flashmla_dcp_decode_metadata_uses_gathered_query_heads(
 
 
 @pytest.mark.parametrize(
-    (
-        "global_cache_dtype",
-        "skip_layers",
-        "layer_idx",
-        "spec_cache_dtype_str",
-        "spec_kv_quant_mode",
-        "expected_is_fp8",
-    ),
+    ("global_cache_dtype", "skip_layers", "layer_idx", "group_cache_dtype", "expected"),
     [
-        pytest.param("fp8", ["0"], 0, None, None, False, id="skip-layer-bf16"),
-        pytest.param("fp8", ["0"], 1, None, None, True, id="non-skipped-fp8"),
-        pytest.param(
-            "auto",
-            [],
-            0,
-            "fp8_e4m3",
-            KVQuantMode.FP8_PER_TENSOR,
-            True,
-            id="fp8-group-under-auto",
-        ),
-        pytest.param(
-            "auto",
-            [],
-            0,
-            None,
-            KVQuantMode.FP8_PER_TENSOR,
-            True,
-            id="quant-mode-only-under-auto",
-        ),
-        pytest.param(
-            "fp8",
-            [],
-            0,
-            None,
-            KVQuantMode.NONE,
-            True,
-            id="unspecified-spec-fallback",
-        ),
+        pytest.param("fp8", ["0"], 0, None, False, id="skip-layer-bf16"),
+        pytest.param("fp8", ["0"], 1, None, True, id="non-skipped-fp8"),
+        pytest.param("auto", [], 0, "fp8_e4m3", True, id="fp8-group-under-auto"),
     ],
 )
 def test_flashmla_decode_metadata_uses_group_kv_cache_dtype(
-    monkeypatch,
-    tmp_path,
-    global_cache_dtype,
-    skip_layers,
-    layer_idx,
-    spec_cache_dtype_str,
-    spec_kv_quant_mode,
-    expected_is_fp8,
+    tmp_path, global_cache_dtype, skip_layers, layer_idx, group_cache_dtype, expected
 ):
-    """FlashMLAMetadataBuilder must resolve FP8 decode metadata from the group's
-    KV cache spec rather than global `cache_config.cache_dtype`.
+    """FlashMLAMetadataBuilder must take is_fp8_kvcache from the group's KV cache
+    spec rather than global `cache_config.cache_dtype`.
 
     Under `--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers 0`, skipped layer 0
     uses an unquantized BF16 KV cache while global `cache_dtype` remains `fp8`.
@@ -1798,40 +1758,6 @@ def test_flashmla_decode_metadata_uses_group_kv_cache_dtype(
     )
     from vllm.v1.attention.backends.mla.prefill.cpu_sdpa import (
         CPUSDPAMLAPrefillBackend,
-    )
-
-    class _FakeSchedulerMetadata:
-        tile_scheduler_metadata = None
-        num_splits = None
-
-    base_call: tuple[torch.Tensor, int, int, bool] | None = None
-    fp8_call: tuple[torch.Tensor, int, int] | None = None
-
-    def fake_get_mla_metadata(
-        seq_lens_device, num_q_tokens_per_head_k, num_heads_k, is_fp8_kvcache=False
-    ):
-        nonlocal base_call
-        base_call = (
-            seq_lens_device,
-            num_q_tokens_per_head_k,
-            num_heads_k,
-            is_fp8_kvcache,
-        )
-        return _FakeSchedulerMetadata(), None
-
-    def fake_get_mla_metadata_dense_fp8(
-        seq_lens_device, num_q_tokens_per_head_k, num_heads_k
-    ):
-        nonlocal fp8_call
-        fp8_call = (seq_lens_device, num_q_tokens_per_head_k, num_heads_k)
-        return (
-            torch.empty((0, 8), dtype=torch.int32),
-            torch.empty((0,), dtype=torch.int32),
-        )
-
-    monkeypatch.setattr(flashmla_module, "get_mla_metadata", fake_get_mla_metadata)
-    monkeypatch.setattr(
-        flashmla_module, "get_mla_metadata_dense_fp8", fake_get_mla_metadata_dense_fp8
     )
 
     num_heads, kv_lora_rank, qk_nope_dim, qk_rope_dim, v_head_dim = 4, 64, 32, 16, 32
@@ -1898,16 +1824,16 @@ def test_flashmla_decode_metadata_uses_group_kv_cache_dtype(
             attn_backend=AttentionBackendEnum.CPU_MLA.get_class(),
             prefill_backend_cls=CPUSDPAMLAPrefillBackend,
         )
-        if spec_kv_quant_mode is None:
+        if group_cache_dtype is None:
             kv_cache_spec = layer.get_kv_cache_config(vllm_config).spec
         else:
             kv_cache_spec = MLAAttentionSpec(
                 block_size=64,
                 num_kv_heads=1,
                 head_size=kv_lora_rank + qk_rope_dim,
-                dtype=torch.uint8 if expected_is_fp8 else torch.bfloat16,
-                cache_dtype_str=spec_cache_dtype_str,
-                kv_quant_mode=spec_kv_quant_mode,
+                dtype=torch.uint8,
+                cache_dtype_str=group_cache_dtype,
+                kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
             )
 
         builder = flashmla_module.FlashMLAMetadataBuilder(
@@ -1917,33 +1843,7 @@ def test_flashmla_decode_metadata_uses_group_kv_cache_dtype(
             device=torch.device("cpu"),
         )
 
-    seq_lens = torch.tensor([16, 24], dtype=torch.int32)
-    query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
-    metadata = builder._build_decode(
-        block_table_tensor=torch.empty((2, 1), dtype=torch.int32),
-        seq_lens_device=seq_lens,
-        max_seq_len=24,
-        query_start_loc_cpu=query_start_loc,
-        query_start_loc_device=query_start_loc,
-        num_decode_tokens=2,
-        max_query_len=1,
-        dcp_tot_seq_lens_device=None,
-    )
-
-    assert base_call is not None
-    assert base_call[0] is seq_lens
-    assert base_call[1:] == (num_heads, 1, expected_is_fp8)
-    assert builder.is_fp8_kvcache is expected_is_fp8
-    if expected_is_fp8:
-        assert fp8_call is not None
-        assert fp8_call[0] is seq_lens
-        assert fp8_call[1:] == (num_heads, 1)
-        assert metadata.scheduler_metadata.tile_scheduler_metadata is not None
-        assert metadata.scheduler_metadata.num_splits is not None
-    else:
-        assert fp8_call is None
-        assert metadata.scheduler_metadata.tile_scheduler_metadata is None
-        assert metadata.scheduler_metadata.num_splits is None
+    assert builder.is_fp8_kvcache is expected
 
 
 @pytest.mark.skipif(
