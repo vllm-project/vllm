@@ -110,8 +110,16 @@ def _maybe_promote_torch_symbols_for_rocm():
 
     Best effort. If the library cannot be loaded early we leave the process
     exactly as it would have been, losing only GPU tracing.
+
+    Skipped when HSA_TOOLS_LIB is set (an external HSA profiling tool is
+    active).  Loading libtorch_cpu.so with RTLD_GLOBAL pulls
+    libhsa-runtime64 into the global symbol scope, which prevents the
+    external tool's OnLoad callback from firing — resulting in zero GPU
+    kernel records captured.
     """
     if _get_torch_version_attr("hip") is None:
+        return
+    if os.environ.get("HSA_TOOLS_LIB"):
         return
     try:
         import ctypes
@@ -149,10 +157,7 @@ _maybe_promote_torch_symbols_for_rocm()
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.utils.torch_version import is_torch_equal_or_newer
-
-logger = init_logger(__name__)
 
 # set some common config/environment variables that should be set
 # for all processes created by vllm and all processes
