@@ -45,11 +45,14 @@ staggered ring order and pipelining copy-engine DMA transfers with receiver
 upconversion:
 
 - **Dense MLA (`MLAAttention`) under TP + DCP (and PCP + DCP)**: overlaps
-  chunked-context KV gathers across both chunks and layers (starting layer 0
-  chunk 0 ahead of new-token projections and suffix attention) for BF16/FP16,
-  `fp8_ds_mla`, and FP8 KV caches, including multi-request and multi-chunk
-  batches.
+  chunked-context KV gathers across both chunks and layers using two-region
+  ping-pong buffering (starting layer 0 chunk 0 ahead of new-token projections
+  and suffix attention, and starting each next chunk before context attention)
+  for BF16/FP16, `fp8_ds_mla`, and FP8 KV caches, including multi-request and
+  multi-chunk batches.
 - **Sparse MLA (`FlashMLASparseImpl`) under PCP + DCP** with `fp8_ds_mla`:
+  starts each next layer's prefetch after attention (overlapping `o_proj`, MoE,
+  and the next layer's projections) to reuse a single gathered context region,
   transfers raw 656 B FP8 cache rows, upconverts on the receiver, and stages
   the current chunk's new rows locally (layer 0 keeps the serial all-gather).
 
