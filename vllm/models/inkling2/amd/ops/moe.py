@@ -535,29 +535,47 @@ def _route_tokens_kernel(
     TILE: tl.constexpr,
     max_ctas,
     CTAS_POW2: tl.constexpr,
+    BLOCK_T: tl.constexpr,
 ):
-    # Selects a token's experts (stores their local index, -1: not local or
-    # padding) and ranks its local rows within their experts (in ``Counts``,
-    # zeroed beforehand). The last program to finish lays out the experts'
-    # rows.
+    # Selects the experts of `BLOCK_T` tokens (stores their local index, -1:
+    # not local or padding) and ranks their local rows within their experts
+    # (in ``Counts``, zeroed beforehand). The last program to finish lays out
+    # the experts' rows.
     bias = _load_bias(Bias, E, E_POW2)
     lo = tl.load(ExpertBounds)
     hi = tl.load(ExpertBounds + 1)
-    token = tl.full((1,), tl.program_id(0), tl.int64)
-    padding = None
+    tokens = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    valid = tokens < T
+    tokens = tl.where(valid, tokens, 0)
+    padding = None if BLOCK_T == 1 else ~valid
     if Padding is not None:
-        padding = tl.load(Padding + token)
+        padding = tl.load(Padding + tokens)
+        if BLOCK_T > 1:
+            padding = padding | ~valid
     ids, weights = _select_experts(
-        Partials, bias, token, T, route_scale, E, E_POW2, GROUPS, TOPK, SORT
+        Partials, bias, tokens, T, route_scale, E, E_POW2, GROUPS, TOPK, SORT
     )
     local = _local_experts(ids, lo, hi, padding)
-    slots = token[:, None] * TOPK + tl.arange(0, TOPK)[None, :]
-    rank = tl.atomic_add(Counts + local, 1, mask=local >= 0, sem="relaxed")
-    tl.store(Ranks + slots, rank)
-    tl.store(Ids + slots, local)
-    tl.store(Weights + slots, weights)
+    slots = tokens[:, None] * TOPK + tl.arange(0, TOPK)[None, :]
+    if BLOCK_T == 1:
+        rank = tl.atomic_add(Counts + local, 1, mask=local >= 0, sem="relaxed")
+    else:
+        # One atomic per local expert per program: the block's rows take
+        # consecutive ranks per expert, in (token, slot) order.
+        flat = tl.reshape(local, (BLOCK_T * TOPK,))
+        experts = tl.arange(0, LOCAL_POW2)
+        hits = (flat[:, None] == experts[None, :]).to(tl.int32)
+        counts = tl.sum(hits, 0)
+        base = tl.atomic_add(Counts + experts, counts, mask=counts > 0, sem="relaxed")
+        before = tl.cumsum(hits, 0) - hits + tl.where(counts > 0, base, 0)[None, :]
+        rank = tl.reshape(tl.sum(hits * before, 1), (BLOCK_T, TOPK))
+    store = valid[:, None]
+    tl.store(Ranks + slots, rank, store)
+    tl.store(Ids + slots, local, store)
+    tl.store(Weights + slots, weights, store)
     tl.debug_barrier()
-    if tl.atomic_add(Counters + _TOKENS_DONE, 1, sem="acq_rel") == T - 1:
+    done = tl.atomic_add(Counters + _TOKENS_DONE, 1, sem="acq_rel")
+    if done == tl.num_programs(0) - 1:
         _place_experts(
             Counts, Starts, Tiles, NUM_LOCAL, LOCAL_POW2, TILE, max_ctas, CTAS_POW2
         )
@@ -687,10 +705,15 @@ def route(
         )
         return outputs, quantized
 
-    partials = k_group_partials(x, gate_weight)
+    # One partial per K group at every size: the routing kernel sums them in
+    # order, so the logits do not depend on the batch size.
+    partials = k_group_partials(x, gate_weight, split=True)
     local_pow2 = triton.next_power_of_2(num_local)
     starts = torch.empty(3 * local_pow2, dtype=torch.int32, device=device)
-    _route_tokens_kernel[(tokens,)](
+    # Above 128 tokens a routing program takes 16 tokens: one completion-
+    # counter atomic and one atomic per local expert per 16 tokens.
+    block_t = 16 if tokens > 128 else 1
+    _route_tokens_kernel[(triton.cdiv(tokens, block_t),)](
         partials,
         bias,
         expert_bounds,
@@ -714,7 +737,8 @@ def route(
         TILE=plan.tile,
         max_ctas=plan.max_ctas,
         CTAS_POW2=plan.ctas_pow2,
-        num_warps=4 if tokens <= 128 else 1,
+        BLOCK_T=block_t,
+        num_warps=4,
         enable_fp_fusion=False,
     )
     _scatter_kernel[(tokens,)](

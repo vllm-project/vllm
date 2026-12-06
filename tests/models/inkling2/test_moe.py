@@ -547,6 +547,25 @@ def test_linear_k_groups_fp32(tokens: int, hidden: int):
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm's split=True")
+@pytest.mark.parametrize("tokens", [33, 4100])
+def test_k_group_partials_split_at_every_size(tokens: int):
+    """`split=True` keeps one partial per 1024-wide K group at any batch
+    size (the router's logits, summed in order by the routing kernel): each
+    equals that group's own GEMM."""
+    from vllm.models.inkling2.amd.ops.linear import k_group_partials
+
+    torch.manual_seed(0)
+    x = torch.randn(tokens, 4608, device="cuda").bfloat16()
+    w = (torch.randn(384, 4608, device="cuda") * 0.02).bfloat16()
+    partials = k_group_partials(x, w, split=True)
+    assert partials.shape == (5, tokens, 384) and partials.dtype == torch.float32
+    for g, partial in enumerate(partials):
+        cols = slice(g * 1024, (g + 1) * 1024)
+        group = k_group_partials(x[:, cols].contiguous(), w[:, cols].contiguous())
+        torch.testing.assert_close(partial, group[0], atol=0, rtol=0)
+
+
 def _moe_reference(
     moe: "Inkling2MoE", weights: dict[str, torch.Tensor], x: torch.Tensor, cfg
 ) -> torch.Tensor:
