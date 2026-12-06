@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SDSA through the whole engine on a tiny random-weight Nemotron Shortcut, so
 no checkpoint is needed: build, compile, the KV cache shared with GDP layers,
-chunked prefill, CUDA graphs, TP2 and MTP. The sdsa/ tests check the selection."""
+chunked prefill, CUDA graphs, TP2, MTP, and decode context parallelism with
+BF16 and NVFP4 K/V. The sdsa/ tests check the selection."""
 
 import random
 from copy import deepcopy
 
+import pytest
 import torch
 
 from tests.conftest import VllmRunner
@@ -20,6 +22,10 @@ from tests.utils import multi_gpu_marks
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaAttentionImpl
+from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
+    has_nvfp4_kv_conversion,
+)
 
 pytestmark = multi_gpu_marks(num_gpus=2)
 
@@ -88,6 +94,20 @@ def refit_weight_buckets(worker) -> None:
             assert name in model.load_weights([(name, value)])
             torch.testing.assert_close(parameters[name], value, atol=0, rtol=0)
         assert model.load_weights([]) == set()
+
+
+def sdsa_decode_paths(model: torch.nn.Module) -> list[tuple[bool, bool, int]]:
+    """Each SDSA layer's decode path on this worker: NVFP4 K/V; their decode
+    from the cache, still on (a refusal turns it off for the layer); and the
+    attention requests per decode row under DCP (0 without DCP; 1 takes the
+    decode from the cache)."""
+    paths = []
+    for module in model.modules():
+        impl = getattr(module, "impl", None)
+        if isinstance(impl, SdsaAttentionImpl):
+            requests = getattr(impl, "dcp_requests_per_token", 0)
+            paths.append((impl.nvfp4_kv, impl.nvfp4_native, requests))
+    return paths
 
 
 def run(path, index_topk, **kwargs) -> tuple[list, dict]:
@@ -176,14 +196,20 @@ def long_then_shared(llm) -> list:
     return outputs
 
 
-def run_dcp(path, dcp: int) -> tuple[list, dict]:
-    """long_then_shared over `dcp` DCP ranks, with MTP, FULL decode CUDA
-    graphs and prefix caching."""
-    return run(
+def run_dcp(path, dcp: int, kv_cache_dtype: str) -> tuple[list, dict, list]:
+    """long_then_shared over `dcp` DCP ranks on `kv_cache_dtype` K/V, with
+    MTP, FULL decode CUDA graphs and prefix caching; and each worker's SDSA
+    decode paths after it."""
+
+    def generate(llm) -> tuple[list, list]:
+        return long_then_shared(llm), llm.apply_model(sdsa_decode_paths)
+
+    (outputs, paths), metrics = run(
         path,
         K,
-        generate=long_then_shared,
+        generate=generate,
         decode_context_parallel_size=dcp,
+        kv_cache_dtype=kv_cache_dtype,
         max_num_seqs=4,
         enable_prefix_caching=True,
         speculative_config={"method": "mtp", "num_speculative_tokens": 2},
@@ -194,6 +220,7 @@ def run_dcp(path, dcp: int) -> tuple[list, dict]:
         },
         kernel_config={"enable_jit_warmup": True},  # as served
     )
+    return outputs, metrics, paths
 
 
 def logprob_errors(a: list, b: list) -> tuple[torch.Tensor, torch.Tensor, list]:
@@ -214,7 +241,27 @@ def logprob_errors(a: list, b: list) -> tuple[torch.Tensor, torch.Tensor, list]:
     return prompt, torch.tensor(decode or [0.0]), agree
 
 
-def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
+# Past twice the floor, the largest and the mean |logprob| difference of DCP's
+# decode rows from TP's on the greedy tokens both runs agree on; and at least
+# 1 / n of the greedy tokens agree.
+DCP_DECODE_BOUNDS = {"auto": (0.1, 0.02, 2), "nvfp4": (0.5, 0.1, 4)}
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype",
+    [
+        "auto",
+        pytest.param(
+            "nvfp4",
+            marks=pytest.mark.skipif(
+                not has_nvfp4_kv_conversion(),
+                reason="needs FlashInfer's NVFP4 K/V conversion by key position",
+            ),
+        ),
+    ],
+    ids=["bf16", "nvfp4"],
+)
+def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype) -> None:
     """Two DCP ranks against tensor parallelism alone, bounded by two runs
     without DCP (the floor). The dense prefill selector and the union prefill
     core keep prefill selections the same run to run, under DCP as without
@@ -233,14 +280,30 @@ def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
     0.1 (0.02 on average) past twice the floor, on the greedy tokens both runs
     agree on: at least half of them. A near-tie parts two runs for the rest of
     a request, so each request takes a few tokens. Both runs hit the prefix
-    cache and accept drafts."""
+    cache and accept drafts.
+    NVFP4 K/V take the same steps through the same collectives: the FP8 query
+    is gathered, each rank's decode rows attend with every head straight from
+    its NVFP4 cache, and the ranks merge by LSE, in FULL decode CUDA graphs
+    with MTP. Only the token prefill core reads NVFP4 K/V, so the floor holds
+    its run-to-run differences. Each rank rounds P to E4M3 against the running
+    maxima of its own keys (BF16 K/V: to BF16), so decode rows move further:
+    at most 0.5 (0.1 on average) past twice the floor, with at least a quarter
+    of the greedy tokens agreeing. After the runs every worker's SDSA layers
+    still decode NVFP4 K/V from the cache, under DCP with every head of a row
+    in one request."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-    save_tiny_checkpoint(tmp_path, sdsa_prefill_fused=False, sdsa_prefill_core="union")
-    tp, tp_metrics = run_dcp(tmp_path, 1)
-    repeat, _ = run_dcp(tmp_path, 1)
-    dcp, dcp_metrics = run_dcp(tmp_path, 2)
+    nvfp4 = kv_cache_dtype == "nvfp4"
+    core = "token" if nvfp4 else "union"
+    save_tiny_checkpoint(tmp_path, sdsa_prefill_fused=False, sdsa_prefill_core=core)
+    tp, tp_metrics, tp_paths = run_dcp(tmp_path, 1, kv_cache_dtype)
+    repeat, _, _ = run_dcp(tmp_path, 1, kv_cache_dtype)
+    dcp, dcp_metrics, dcp_paths = run_dcp(tmp_path, 2, kv_cache_dtype)
 
+    for name, paths, requests in (("TP", tp_paths, 0), ("TP + DCP", dcp_paths, 1)):
+        layers = [layer for worker in paths for layer in worker]
+        print(f"{name}: {len(layers)} SDSA layers, decode paths {set(layers)}")
+        assert layers and set(layers) == {(nvfp4, nvfp4, requests)}
     generated = sum(len(o.outputs[0].token_ids) for o in tp[1:])
     errors = {
         "TP vs TP": logprob_errors(tp, repeat),
@@ -258,12 +321,13 @@ def test_sdsa_engine_dcp(tmp_path, monkeypatch) -> None:
         accepted = metrics["vllm:spec_decode_num_accepted_tokens"].value
         print(f"{name}: {hits} prefix cache hit tokens, {accepted} accepted drafts")
         assert hits > 0 and accepted > 0
+    max_error, mean_error, parts = DCP_DECODE_BOUNDS[kv_cache_dtype]
     (floor_prompt, floor_decode, _), (prompt, decode, agree) = errors.values()
     assert prompt.max() <= 2 * floor_prompt.max() + 0.1
     assert prompt.mean() <= 2 * floor_prompt.mean() + 0.002
-    assert 2 * sum(agree) >= generated
-    assert decode.max() <= 2 * floor_decode.max() + 0.1
-    assert decode.mean() <= 2 * floor_decode.mean() + 0.02
+    assert parts * sum(agree) >= generated
+    assert decode.max() <= 2 * floor_decode.max() + max_error
+    assert decode.mean() <= 2 * floor_decode.mean() + mean_error
 
 
 def test_mtp_index_sharing_preserves_target_outputs(tmp_path, monkeypatch) -> None:
