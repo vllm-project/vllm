@@ -1043,6 +1043,41 @@ class TestChatCompletionStreamToV2:
         }
 
     @pytest.mark.asyncio
+    async def test_logprobs_preserved_for_mixed_tool_plan_and_content_chunk(self):
+        serving = _serving(is_reasoning_model=False)
+        items = [
+            _make_chunk(role="assistant"),
+            _make_chunk(
+                reasoning="plan",
+                content="answer",
+                logprobs=[
+                    ("<|START_THINKING|>", -0.01),
+                    ("plan", -0.1),
+                    ("<|END_THINKING|>", -0.02),
+                    ("answer", -0.2),
+                ],
+                token_ids=[20, 21, 22, 23],
+            ),
+            _make_chunk(omit_choices=True),
+        ]
+
+        frames = await _drain(serving, items)
+        events = [_parse_event(frame) for frame in frames[:-1]]
+        tool_plan_events = [ev for ev in events if ev["type"] == "tool-plan-delta"]
+        content_deltas = [ev for ev in events if ev["type"] == "content-delta"]
+
+        assert len(tool_plan_events) == 1
+        assert tool_plan_events[0]["delta"]["message"]["tool_plan"] == "plan"
+        assert "logprobs" not in tool_plan_events[0]
+        assert len(content_deltas) == 1
+        assert content_deltas[0]["delta"]["message"]["content"]["text"] == "answer"
+        assert content_deltas[0]["logprobs"] == {
+            "text": "answer",
+            "token_ids": [22, 23],
+            "logprobs": [-0.02, -0.2],
+        }
+
+    @pytest.mark.asyncio
     async def test_logprobs_discarded_for_tool_plan_and_tool_calls(self):
         serving = _serving(is_reasoning_model=False)
         items = [
