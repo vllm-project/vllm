@@ -56,7 +56,8 @@ def ensure_divisibility(numerator, denominator):
     )
 
 
-# P2P tags [base, base + log2(group size) + 1] are reserved for cpu_all_reduce_.
+# P2P tag 27099 is reserved for one-time SHM rendezvous; tags
+# [base, base + log2(group size) + 1] are reserved for _gloo_cpu_all_reduce_.
 _CPU_ALL_REDUCE_TAG_BASE = 27100
 
 
@@ -72,19 +73,12 @@ def all_reduce_int(
     return int(tensor.item())
 
 
-def cpu_all_reduce_(
+def _gloo_cpu_all_reduce_(
     tensor: torch.Tensor,
     group: ProcessGroup,
     timeout: timedelta | None = None,
 ) -> torch.Tensor:
-    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
-
-    Recursive doubling within power-of-two blocks, then one concurrent exchange
-    between blocks. Results are bitwise identical across ranks. Works with
-    stateless (unregistered) process groups.
-
-    `timeout` bounds each p2p wait; None means no timeout.
-    """
+    """In-place SUM all-reduce of a small CPU tensor via Gloo P2P exchanges."""
     world_size = group.size()
     if world_size == 1:
         return tensor
@@ -138,6 +132,41 @@ def cpu_all_reduce_(
             total.add_(buf)
         tensor.copy_(total)
     return tensor
+
+
+def cpu_all_reduce_(
+    tensor: torch.Tensor,
+    group: ProcessGroup,
+    timeout: timedelta | None = None,
+) -> torch.Tensor:
+    """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+
+    Uses lock-free POSIX shared memory when all ranks share a node and the
+    tensor is small and contiguous, falling back transparently to Gloo P2P
+    recursive doubling across nodes or for unsupported tensors. Results are
+    bitwise identical across ranks. Works with stateless (unregistered)
+    process groups.
+
+    `timeout` bounds each wait; None means no timeout.
+    """
+    world_size = group.size()
+    if world_size == 1:
+        return tensor
+    if tensor.device.type != "cpu" or not tensor.is_contiguous():
+        torch.distributed.all_reduce(tensor, group=group)
+        return tensor
+
+    from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+        ShmCpuAllReduce,
+        get_shm_cpu_all_reduce,
+    )
+
+    if ShmCpuAllReduce.supports(tensor):
+        shm = get_shm_cpu_all_reduce(group, _gloo_cpu_all_reduce_, timeout=timeout)
+        if shm is not None:
+            return shm.all_reduce_(tensor, timeout=timeout)
+
+    return _gloo_cpu_all_reduce_(tensor, group, timeout=timeout)
 
 
 def divide(numerator, denominator):
@@ -825,6 +854,11 @@ def stateless_destroy_torch_distributed_process_group(pg: ProcessGroup) -> None:
     """Destroy ProcessGroup returned by
     stateless_init_torch_distributed_process_group().
     """
+    from vllm.distributed.device_communicators.shm_cpu_all_reduce import (
+        release_shm_cpu_all_reduce,
+    )
+
+    release_shm_cpu_all_reduce(pg)
     pg.shutdown()
     _unregister_process_group(pg.group_name)
 
