@@ -42,6 +42,7 @@ import vllm.envs as envs
 from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
 )
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -50,6 +51,7 @@ from vllm.entrypoints.generate.base.protocol import (
     RequestResponseMetadata,
 )
 from vllm.entrypoints.mcp.tool_server import ToolServer
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.context import (
     ConversationContext,
     HarmonyContext,
@@ -77,7 +79,7 @@ from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
-from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers import BaseRenderer, TokenizeParams, renderer_from_config
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
@@ -658,6 +660,29 @@ async def test_online_renderer_rejects_untrusted_responses_chat_template(
     assert result.error.code == 400
     assert "untrusted chat template" in result.error.message.lower()
     preprocess_chat.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_online_renderer_responses_prompt_has_single_bos():
+    """The chat template already emits BOS, so the Responses prompt must not
+    get a second one and must match Chat Completions."""
+    model_config = ModelConfig(model="Salesforce/Llama-xLAM-2-8B-fc-r")
+    renderer = OnlineRenderer(
+        model_config=model_config,
+        renderer=renderer_from_config(VllmConfig(model_config=model_config)),
+        request_logger=None,
+    )
+    messages = [{"role": "user", "content": "hello"}]
+    _, (chat_input,) = await renderer.render_chat(
+        ChatCompletionRequest(messages=messages)
+    )
+    result = await renderer.render_responses(ResponsesRequest(input=messages))
+
+    assert not isinstance(result, ErrorResponse)
+    prompt_token_ids = result.engine_input["prompt_token_ids"]
+    bos_token_id = renderer.renderer.get_tokenizer().bos_token_id
+    assert prompt_token_ids.count(bos_token_id) == 1
+    assert prompt_token_ids == chat_input["prompt_token_ids"]
 
 
 @pytest.mark.asyncio
