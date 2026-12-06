@@ -1783,7 +1783,7 @@ class TestArgDeltaWithConverter:
         original = ParserEngine._streamable_string_keys
         calls: list[dict] = []
 
-        def wrapped(properties: dict) -> set[str] | None:
+        def wrapped(properties: dict) -> dict[str, bool] | None:
             calls.append(properties)
             return original(properties)
 

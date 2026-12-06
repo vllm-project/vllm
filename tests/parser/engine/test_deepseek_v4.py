@@ -316,9 +316,9 @@ class TestNonStringArgValueConversions:
         calls = []
         original = ParserEngine._safe_arg_prefix
 
-        def counting(json_str, string_keys=None):
+        def counting(json_str, *args):
             calls.append(json_str)
-            return original(json_str, string_keys)
+            return original(json_str, *args)
 
         monkeypatch.setattr(ParserEngine, "_safe_arg_prefix", staticmethod(counting))
         return calls
