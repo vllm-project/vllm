@@ -4,6 +4,10 @@
 use super::*;
 use axum::response::Response;
 use futures::StreamExt as _;
+use vllm_chat::{ChatRequestProcessor, EffortValue};
+
+use crate::config::AnthropicDisabledThinkingEffort;
+use crate::routes::anthropic::resolve_disabled_thinking_effort;
 
 fn messages_request() -> serde_json::Value {
     json!({
@@ -540,6 +544,7 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
+        anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
     }));
     let mut render_body = body.clone();
     render_body["model"] = json!("render-model");
@@ -622,6 +627,104 @@ async fn thinking_controls_reach_renderer_and_engine() {
         engine_task.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
     }
+}
+
+const REJECTS_NONE_TEMPLATE: &str = concat!(
+    "{% if reasoning_effort not in ['low', 'medium', 'high'] %}",
+    "{{ raise_exception('unsupported reasoning effort') }}{% endif %}",
+    "{{ reasoning_effort }}|{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+);
+
+const IGNORES_NONE_TEMPLATE: &str = concat!(
+    "{% if reasoning_effort in ['low', 'medium', 'high'] %}{{ reasoning_effort }}{% else %}max{% endif %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+);
+
+#[tokio::test]
+async fn disabled_thinking_effort_resolves_like_python() {
+    for (template, effort, expected) in [
+        (
+            REASONING_TEMPLATE,
+            AnthropicDisabledThinkingEffort::Auto,
+            "none",
+        ),
+        (
+            REJECTS_NONE_TEMPLATE,
+            AnthropicDisabledThinkingEffort::Auto,
+            "low",
+        ),
+        (
+            IGNORES_NONE_TEMPLATE,
+            AnthropicDisabledThinkingEffort::Auto,
+            "low",
+        ),
+        (
+            REJECTS_NONE_TEMPLATE,
+            AnthropicDisabledThinkingEffort::None,
+            "none",
+        ),
+        (
+            REASONING_TEMPLATE,
+            AnthropicDisabledThinkingEffort::XHigh,
+            "xhigh",
+        ),
+    ] {
+        let processor = ChatRequestProcessor::new(hf_chat_backend(template).await, None, None);
+        assert_eq!(
+            resolve_disabled_thinking_effort(&processor, effort).await,
+            EffortValue::from(expected),
+            "{template} {effort}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn disabled_thinking_uses_low_when_the_template_rejects_none() {
+    let backend = hf_chat_backend(REJECTS_NONE_TEMPLATE).await;
+    let effort = resolve_disabled_thinking_effort(
+        &ChatRequestProcessor::new(backend.clone(), None, None),
+        AnthropicDisabledThinkingEffort::Auto,
+    )
+    .await;
+    let expected = token_ids("low|user:Hi;");
+    let expected_count = expected.len();
+    let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+        anthropic_disabled_thinking_effort: effort.clone(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    let (status, rendered) = post_json(&mut render_app, "/v1/messages/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["token_ids"], json!(expected));
+
+    let (mut app, engine_task) = test_app_with_ready_and_engine_request_check(
+        default_ready_response(),
+        move |llm| {
+            AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+            )
+            .with_anthropic_disabled_thinking_effort(effort)
+        },
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

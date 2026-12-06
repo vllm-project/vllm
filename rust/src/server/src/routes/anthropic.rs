@@ -14,8 +14,14 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use thiserror_ext::AsReport as _;
+use tracing::{debug, info};
 use tracing_futures::Instrument as _;
-use vllm_chat::ChatTokenUsage;
+use vllm_chat::{
+    ChatMessage, ChatOptions, ChatRequest, ChatRequestProcessor, ChatRole, ChatTokenUsage,
+    EffortValue, ResolvedToolContext, SamplingParams,
+};
+use vllm_text::{Prompt, TextDecodeOptions};
 
 use self::convert::prepare_chat_request;
 pub(super) use self::convert::prepare_messages_request;
@@ -23,8 +29,9 @@ use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_
 pub(super) use self::types::MessagesRequest;
 use self::types::{
     ContextManagement, CountTokensResponse, MessagesInput, MessagesResponse, MessagesStopReason,
+    OutputEffort,
 };
-use crate::config::ApiServerOptions;
+use crate::config::{AnthropicDisabledThinkingEffort, ApiServerOptions};
 use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
@@ -39,7 +46,12 @@ pub(super) async fn count_tokens(
     let Json(body) = body.map_err(ApiError::from)?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_chat_request(body, &model_resolution, ctx)?;
+    let request = prepare_chat_request(
+        body,
+        &model_resolution,
+        ctx,
+        &state.anthropic_disabled_thinking_effort,
+    )?;
     let text_request = state
         .chat
         .request_processor()
@@ -71,7 +83,12 @@ pub(super) async fn messages(
         .await;
     let options = state.api_server_options;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_messages_request(body, &model_resolution, ctx)?;
+    let request = prepare_messages_request(
+        body,
+        &model_resolution,
+        ctx,
+        &state.anthropic_disabled_thinking_effort,
+    )?;
     validate_max_output_tokens(
         "max_tokens",
         request.sampling_params.max_tokens,
@@ -156,4 +173,74 @@ fn log_message_completion(
     if let Some(text) = log_text.filter(|text| !text.is_empty()) {
         options.log_outputs.log(kind, text, token_ids, logged_reason);
     }
+}
+
+pub(crate) async fn resolve_disabled_thinking_effort(
+    processor: &ChatRequestProcessor,
+    effort: AnthropicDisabledThinkingEffort,
+) -> EffortValue {
+    let effort = match effort {
+        AnthropicDisabledThinkingEffort::Auto => {
+            let effort = probe_disabled_thinking_effort(processor).await;
+            info!(
+                "Anthropic thinking.type=disabled/between_tools maps to reasoning_effort={effort}"
+            );
+            effort
+        }
+        effort => effort,
+    };
+    EffortValue::from(<&str>::from(effort))
+}
+
+async fn probe_disabled_thinking_effort(
+    processor: &ChatRequestProcessor,
+) -> AnthropicDisabledThinkingEffort {
+    let Some(none_prompt) = render_probe_prompt(processor, EffortValue::from("none")).await else {
+        return AnthropicDisabledThinkingEffort::Low;
+    };
+    for effort in [
+        OutputEffort::Low,
+        OutputEffort::Medium,
+        OutputEffort::High,
+        OutputEffort::XHigh,
+        OutputEffort::Max,
+    ] {
+        if render_probe_prompt(processor, effort.into()).await.as_ref() == Some(&none_prompt) {
+            return AnthropicDisabledThinkingEffort::Low;
+        }
+    }
+    AnthropicDisabledThinkingEffort::None
+}
+
+async fn render_probe_prompt(
+    processor: &ChatRequestProcessor,
+    effort: EffortValue,
+) -> Option<Prompt> {
+    let request = ChatRequest {
+        request_id: "anthropic-disabled-thinking-probe".to_owned(),
+        messages: vec![ChatMessage::text(ChatRole::User, "Hi")],
+        sampling_params: SamplingParams::default(),
+        chat_options: ChatOptions {
+            reasoning_effort: Some(effort.clone()),
+            ..ChatOptions::default()
+        },
+        tool_context: ResolvedToolContext::default(),
+        decode_options: TextDecodeOptions::default(),
+        intermediate: false,
+        prompt_truncation: None,
+        priority: 0,
+        documents: None,
+        cache_salt: None,
+        add_special_tokens: false,
+        data_parallel_rank: None,
+        session_id: None,
+        lora_request: None,
+        return_prompt_text: false,
+    };
+    (processor.prepare_for_tokenization(request).await)
+        .inspect_err(|error| {
+            debug!(?effort, error = %error.as_report(), "rendering the reasoning effort failed");
+        })
+        .ok()
+        .map(|request| request.prompt)
 }

@@ -127,6 +127,33 @@ pub struct ApiServerOptions {
     /// accepts no other level there.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::Display,
+    strum::IntoStaticStr,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffort {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named
