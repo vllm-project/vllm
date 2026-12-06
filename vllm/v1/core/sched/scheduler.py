@@ -1568,8 +1568,8 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # manager. Encoder-decoder models allocate only after scheduling.
+                    if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break

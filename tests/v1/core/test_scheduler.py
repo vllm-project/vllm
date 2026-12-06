@@ -10547,3 +10547,32 @@ def test_waiting_skip_does_not_inflate_encoder_decoder_free_slots():
     assert list(output.num_scheduled_tokens.keys()) == [r1.request_id]
     assert r2 in scheduler.waiting
     assert manager.num_free_slots == cache_size
+
+
+@pytest.mark.parametrize(
+    ("num_blocks", "expect_scheduled"), [(10, False), (30, False), (10000, True)]
+)
+def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
+    num_blocks: int, expect_scheduled: bool
+):
+    """A waiting encoder-decoder request that fails KV allocation must not
+    call EncoderDecoderCacheManager.free() and inflate num_free_slots."""
+    scheduler = _create_encoder_decoder_scheduler(
+        num_blocks=num_blocks, max_num_batched_tokens=1000
+    )
+    manager = scheduler.encoder_cache_manager
+    cache_size = manager.cache_size
+
+    # 600 encoder tokens need 38 cross-attention blocks of size 16.
+    request = create_requests(
+        1,
+        num_tokens=10,
+        mm_hashes_list=[["enc"]],
+        mm_positions=[[PlaceholderRange(0, 600)]],
+    )[0]
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
+    assert (request in scheduler.waiting) != expect_scheduled
+    assert manager.num_free_slots == cache_size
