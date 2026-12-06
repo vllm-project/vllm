@@ -1488,12 +1488,6 @@ class ConformerEncoder(nn.Module):
             self._feat_out = d_model
         self.set_max_audio_length(self.pos_emb_max_len)
 
-    def get_num_encoder_cross_attn_tokens(self, num_encoder_input_tokens: int) -> int:
-        num_encoder_cross_attn_tokens = math.ceil(
-            num_encoder_input_tokens / self.subsampling_factor
-        )
-        return num_encoder_cross_attn_tokens
-
     def set_max_audio_length(self, max_audio_length: int) -> None:
         """Sets maximum input length.
         Pre-calculates internal seq_range mask.
@@ -2047,7 +2041,6 @@ class CohereAsrForConditionalGeneration(
 
     supports_transcription_only = True
     supported_languages = ISO639_1_SUPPORTED_LANGS
-    skip_warmup_audio_preprocessing = True
     no_space_languages = {"ja", "zh"}
     _default_prompt_token_ids_cache: ClassVar[
         dict[tuple[str | None, str | None, str], tuple[int, ...]]
@@ -2185,11 +2178,6 @@ class CohereAsrForConditionalGeneration(
         num_frames = int(audio_duration_s * sample_rate) // hop_length
         subsampling_factor = hf_config.encoder["subsampling_factor"]
         return math.ceil(num_frames / subsampling_factor)
-
-    def get_num_encoder_cross_attn_tokens(self, num_encoder_input_tokens: int) -> int:
-        return self.model.encoder.get_num_encoder_cross_attn_tokens(
-            num_encoder_input_tokens
-        )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
