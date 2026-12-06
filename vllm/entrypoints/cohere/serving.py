@@ -1493,7 +1493,7 @@ class CohereServingChatV2(OpenAIServingChat):
                 )
                 mixed_logprobs = None
                 if reasoning:
-                    if delta.content and self._is_reasoning_model:
+                    if delta.content:
                         mixed_logprobs = state.take_mixed_logprobs(
                             logprobs_start, reasoning, delta.content
                         )
