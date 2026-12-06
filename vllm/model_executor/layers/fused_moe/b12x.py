@@ -643,6 +643,18 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                         "per-rank intermediate size divisible by 32"
                     ),
                 )
+            # This size is repacked to compact N64 weights (see _prepare_experts).
+            if moe_config.intermediate_size_per_partition % 128 == 64 and (
+                moe_config.in_dtype != torch.bfloat16
+                or moe_config.activation != MoEActivation.SILU
+            ):
+                return (
+                    False,
+                    (
+                        "compact N64 MXFP4 W4A8 (per-rank intermediate size 64 "
+                        "modulo 128) supports only BF16 input and SiLU"
+                    ),
+                )
         return mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -862,6 +874,19 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         prepared = self._prepared()
         activation = layer.activation
         limit, alpha, beta = self._swiglu_params(activation)
+        if self._native_experts is not None:
+            # Counts above the maximum get exact-capacity plans. Plan them for
+            # every layer here, as the warmup compiles only one per unit key.
+            for tokens in sorted({int(c) for c in token_counts}):
+                if tokens > self.moe_config.max_num_tokens:
+                    self._plan(
+                        tokens=tokens,
+                        topk=int(self.moe_config.experts_per_token),
+                        activation=activation,
+                        apply_router_weight_on_input=bool(
+                            layer.apply_router_weight_on_input
+                        ),
+                    )
 
         def compile() -> None:
             self.warmup_launches(layer, token_counts=token_counts)

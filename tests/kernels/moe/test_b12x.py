@@ -400,6 +400,53 @@ def test_b12x_moe_config_support(
     assert (supported, reason) == (expected_reason is None, expected_reason)
 
 
+_COMPACT_N64_REASON = (
+    "compact N64 MXFP4 W4A8 (per-rank intermediate size 64 modulo 128) "
+    "supports only BF16 input and SiLU"
+)
+
+
+@pytest.mark.parametrize(
+    "intermediate_size,in_dtype,activation,expected_reason",
+    [
+        (192, torch.bfloat16, MoEActivation.SILU, None),
+        (192, torch.float16, MoEActivation.SILU, _COMPACT_N64_REASON),
+        (192, torch.bfloat16, MoEActivation.SITU, _COMPACT_N64_REASON),
+        (192, torch.float16, MoEActivation.SITU, _COMPACT_N64_REASON),
+        (256, torch.float16, MoEActivation.SILU, None),
+        (256, torch.bfloat16, MoEActivation.SITU, None),
+        (256, torch.float16, MoEActivation.SITU, None),
+    ],
+)
+def test_b12x_mxfp4_w4a8_compact_n64_support(
+    monkeypatch: pytest.MonkeyPatch,
+    intermediate_size: int,
+    in_dtype: torch.dtype,
+    activation: MoEActivation,
+    expected_reason: str | None,
+) -> None:
+    monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
+    config = make_dummy_moe_config(
+        hidden_dim=256,
+        intermediate_size=intermediate_size,
+        in_dtype=in_dtype,
+        activation=activation,
+    )
+    # The kernel supports SiTU only with these parameters.
+    config.activation_situ_beta = 4.0
+    config.activation_situ_linear_beta = 25.0
+
+    supported, reason = B12xExperts.is_supported_config(
+        B12xExperts,
+        config,
+        kMxfp4Static,
+        kMxfp8Dynamic,
+        mk.FusedMoEActivationFormat.Standard,
+    )
+
+    assert (supported, reason) == (expected_reason is None, expected_reason)
+
+
 @pytest.mark.parametrize(
     "activation_key,force_a16,expected_backend",
     [
@@ -892,6 +939,59 @@ def test_b12x_moe_warmup_runs_each_planner_regime_once(
     assert warmed == 3
     assert planned_tokens == [1, 3, 8]
     assert launched_tokens == planned_tokens
+
+
+def test_b12x_native_warmup_plans_counts_above_max_for_every_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=192,
+        w1_fp4=torch.empty(0),
+    )
+    prepared_capacities: list[list[int]] = []
+
+    def make_experts() -> B12xExperts:
+        experts = B12xExperts(
+            make_dummy_moe_config(
+                num_experts=4,
+                experts_per_token=2,
+                hidden_dim=128,
+                intermediate_size=192,
+                max_num_tokens=8,
+            ),
+            _quant_config("mxfp4", None),
+        )
+        experts._prepared_experts = prepared
+        experts._native_experts = object()
+
+        def prepare_native_plans(capacities, plan_key):
+            capacities = list(capacities)
+            prepared_capacities.append(capacities)
+            for count in capacities:
+                experts._plans[(count, *plan_key)] = object()
+
+        monkeypatch.setattr(experts, "_prepare_native_plans", prepare_native_plans)
+        return experts
+
+    monkeypatch.setattr(b12x, "_require_b12x_fused_moe", lambda: object())
+    monkeypatch.setattr(b12x, "_is_current_stream_capturing", lambda: False)
+    layer = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        apply_router_weight_on_input=False,
+    )
+    units = []
+    all_experts = [make_experts(), make_experts()]
+    for experts in all_experts:
+        units.append(experts.get_b12x_warmup_unit(layer, (1, 8, 12), torch.bfloat16))
+
+    assert units[0].key == units[1].key
+    for experts in all_experts:
+        assert (12, 2, MoEActivation.SILU, False) in experts._plans
+        assert (8, 2, MoEActivation.SILU, False) not in experts._plans
+    # Only the exact capacity above the maximum is planned.
+    assert prepared_capacities == [[12], [12]]
 
 
 def test_b12x_moe_reload_reprepares_current_parameters(
