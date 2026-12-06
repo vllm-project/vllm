@@ -393,6 +393,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.config = config
         self.quant_config = vllm_config.quant_config
+        if self.quant_config is not None:
+            # The weights of its FP8 linears are only read through their kernel or
+            # `get_and_maybe_dequant_weights`, so a kernel may shuffle them.
+            self.quant_config.allow_weight_preshuffle = True
 
         self.vocab_size = config.vocab_size
 
