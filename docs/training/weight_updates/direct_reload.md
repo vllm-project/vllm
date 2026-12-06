@@ -23,8 +23,8 @@ those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
 No layer is buffered and no tensor changes address, so captured CUDA graphs
 stay valid. Each update must send every weight.
 
-The [sharded RDT](engines/sharded_rdt.md) backend requires direct
-reload: it writes each worker's slices straight into the tensors the load plan
+The [sharded](engines/sharded.md) backends (`sharded_rdt` and `sharded_nixl`)
+require direct reload: they write each worker's slices straight into the tensors the load plan
 names. With `VLLM_RELOAD_MODE=layerwise`, or a configuration direct reload
 refuses, the server refuses to start.
 
@@ -67,4 +67,4 @@ arrives, and an update that delivers only one of them fails at finish.
   `VLLM_RELOAD_MODE=direct`.
 
 The NCCL weight transfer load plan (`use_load_plan`) and the `sharded_rdt`
-weight transfer backend require direct reload and refuse online quantization.
+and `sharded_nixl` weight transfer backends require direct reload and refuse online quantization.
