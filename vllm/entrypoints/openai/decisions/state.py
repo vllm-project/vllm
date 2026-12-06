@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from argparse import Namespace
-from typing import Any
-
 from starlette.datastructures import State
 
 from vllm.engine.protocol import EngineClient
@@ -19,10 +16,7 @@ logger = init_logger(__name__)
 def init_decisions_state(
     engine_client: EngineClient,
     state: State,
-    args: Namespace,
     request_logger: RequestLogger | None,
-    chat_template: str | None,
-    default_chat_template_kwargs: dict[str, Any],
     supported_tasks: tuple[SupportedTask, ...],
 ) -> ReadStrategy | None:
     state.openai_serving_decisions = None
@@ -35,9 +29,6 @@ def init_decisions_state(
             ReadContext(
                 engine_client=engine_client,
                 online_renderer=state.online_renderer,
-                chat_template=chat_template,
-                chat_template_content_format=args.chat_template_content_format,
-                default_chat_template_kwargs=default_chat_template_kwargs,
             )
         )
     except ValueError as e:

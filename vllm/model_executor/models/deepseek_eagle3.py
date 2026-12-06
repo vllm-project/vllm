@@ -374,7 +374,3 @@ class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, DeepseekV2ForCausalLM):
             model_weights.items(),
             mapper=WeightsMapper(orig_to_new_substr=orig_to_new_substr),
         )
-
-
-# Aliases for compatibility
-Eagle3DeepseekV3ForCausalLM = Eagle3DeepseekV2ForCausalLM
