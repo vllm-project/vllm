@@ -16,7 +16,7 @@ What it measures
      control that must answer 401.
   2. embeddings, LAN route (.46:8004) — same.
   3. Qdrant — /healthz on both routes, /readyz, collection metadata, ws-* counts,
-     then one bounded vector search on roo_tasks (cold, then warm).
+     then one vector search on roo_tasks, retried once later only when it fails.
   4. Mellum (seat model) — /models, one arithmetic generation, one no-key control.
   5. cadence — roo_tasks growth since the previous run, from a local state file.
 
@@ -25,8 +25,8 @@ Verdict (also the exit code)
            previous point exists, no ws_total collapse.
   1 JAUNE  one route down while the other serves; warm LAN latency (median of calls
            3-5) > --max-latency-ms;
-           cadence below floor; counter decreased; vector search slow (cold HTTP 500
-           or > --max-search-s cold, warm OK); Mellum unreachable or wrong answer.
+           cadence below floor; counter decreased; vector search slow (> --max-search-s)
+           or failing; Mellum unreachable or wrong answer.
   2 ROUGE  both embeddings routes down; Qdrant healthz down on BOTH routes;
            ws_total collapse (> 50 % loss vs previous point).
 
@@ -91,6 +91,13 @@ def req(method, url, headers=None, data=None, timeout=90, direct=True):
         return 0, repr(exc).encode(), time.perf_counter() - t0
 
 
+def hit_count(body):
+    try:
+        return len(json.loads(body).get('result', {}).get('points', []))
+    except Exception:  # noqa: BLE001 - an unparsable body reports no hit count
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--env-emb', default=DEFAULT_ENV_EMB)
@@ -102,7 +109,12 @@ def main():
     ap.add_argument('--min-cadence', type=float, default=100.0, help='pts/h below which the verdict is JAUNE')
     ap.add_argument('--max-latency-ms', type=float, default=300.0,
                     help='warm LAN latency ceiling: median of calls 3-5 (calls 1-2 are warm-up)')
-    ap.add_argument('--max-search-s', type=float, default=20.0, help='bounded vector-search ceiling (cold)')
+    ap.add_argument('--max-search-s', type=float, default=20.0,
+                    help='vector-search ceiling in seconds')
+    ap.add_argument('--search-retry-wait', type=float, default=600.0,
+                    help='seconds before the single retry of a failed vector search: the '
+                         'abandoned scan of the failed request slows the collection for '
+                         'about 10 minutes')
     args = ap.parse_args()
 
     emb = load_env(args.env_emb)
@@ -210,36 +222,35 @@ def main():
             hard.append('ws-total-zero')
 
     # --- vector search (the semantic path itself) ---------------------------
-    cold = warm = None
+    # One request per run. After hours without traffic it is the first one on the
+    # collection, so it pays the cold cost, which is reported, never hidden. It is
+    # retried once, later, only when it fails: a request sent right behind a failed
+    # one is slowed by its abandoned scan and measures nothing (45.6 s on 2026-12-05).
     if not args.skip_search:
-        s, b, _ = req('POST', LAN_EMB + '/v1/embeddings',
+        _, b, _ = req('POST', LAN_EMB + '/v1/embeddings',
                       {'Authorization': f'Bearer {vkey}', 'Content-Type': 'application/json'},
                       emb_payload('vector-search'), timeout=60)
         try:
             vec = json.loads(b)['data'][0]['embedding']
-            body = json.dumps({'query': vec, 'limit': 3, 'with_payload': False}).encode()
-            for label in ('cold', 'warm'):
-                s, b, dt = req('POST', QDRANT_LAN + '/collections/roo_tasks_semantic_index/points/query',
-                               qh, body, timeout=150)
-                hits = None
-                try:
-                    hits = len(json.loads(b).get('result', {}).get('points', []))
-                except Exception:  # noqa: BLE001
-                    pass
-                if label == 'cold':
-                    cold = dt
-                else:
-                    warm = dt
-                print(f'qdrant vector-search roo_tasks {label}: HTTP {s} {dt:.2f} s hits={hits}')
-                if s != 200 and label == 'warm':
-                    issues.append(('JAUNE', f'vector-search-{s}'))
-            if warm is not None and warm > args.max_search_s:
-                issues.append(('JAUNE', f'vector-search-warm-{warm:.1f}s'))
-            elif cold is not None and cold > args.max_search_s and warm is not None and warm <= args.max_search_s:
-                issues.append(('JAUNE', 'vector-search-cold-slow'))
         except Exception as exc:  # noqa: BLE001
             print(f'vector-search: embedding failed {exc} {b[:160]!r}')
             issues.append(('JAUNE', 'vector-search-embedding-failed'))
+        else:
+            body = json.dumps({'query': vec, 'limit': 3, 'with_payload': False}).encode()
+            url = f'{QDRANT_LAN}/collections/roo_tasks_semantic_index/points/query'
+            status, b, dt = req('POST', url, qh, body, timeout=150)
+            print(f'qdrant vector-search roo_tasks: HTTP {status} {dt:.2f} s hits={hit_count(b)}')
+            if status != 200:
+                first = status
+                time.sleep(args.search_retry_wait)
+                status, b, dt = req('POST', url, qh, body, timeout=150)
+                print(f'qdrant vector-search roo_tasks retry: HTTP {status} {dt:.2f} s '
+                      f'hits={hit_count(b)}')
+                issues.append(('JAUNE', f'vector-search-first-{first}'))
+            if status != 200:
+                issues.append(('JAUNE', f'vector-search-{status}'))
+            elif dt > args.max_search_s:
+                issues.append(('JAUNE', f'vector-search-slow-{dt:.1f}s'))
 
     # --- Mellum (seat model) ------------------------------------------------
     if not args.skip_mellum:
