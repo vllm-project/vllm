@@ -1,0 +1,30 @@
+== 3fe264dd2056_1.async_llm.1796578374441691657.pt.trace.json  events=7 kernels=0
+   no GPU kernel events (API-server/CPU trace)
+== rank0.1796578375800818887.pt.trace.json  events=289371 kernels=129002
+   span=1265.9 ms  kernel_sum=383.0 ms  busy=30.3%  per_token: span=9.890 ms kernels=2.992 ms  launches/token=1008
+   cat other           268.1 ms   70.0%
+   cat gemm             54.2 ms   14.2%
+   cat gguf/quant       50.6 ms   13.2%
+   cat attention         6.2 ms    1.6%
+   cat norm/act          3.2 ms    0.8%
+   cat sampling          0.6 ms    0.2%
+      112.5 ms  12446x   29.4%  void mul_mat_vec_q<(ggml_type)12, 1, false, true, false>(void const*, void const*, int const*, ggml_cuda_mm_fu
+       70.4 ms   3684x   18.4%  void mul_mat_vec_q<(ggml_type)14, 1, false, false, false>(void const*, void const*, int const*, ggml_cuda_mm_f
+       27.2 ms   3556x    7.1%  void flash::flash_fwd_splitkv_combine_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::b
+       26.8 ms   3556x    7.0%  void flash::flash_fwd_splitkv_kernel<Flash_fwd_kernel_traits<128, 64, 128, 4, false, false, cutlass::bfloat16_
+       22.0 ms   1778x    5.8%  void mul_mat_vec_q<(ggml_type)12, 1, false, false, false>(void const*, void const*, int const*, ggml_cuda_mm_f
+       21.9 ms  17908x    5.7%  quantize_q8_1(float const*, void*, long, long, long, long, long, unsigned int, uint3)
+       18.6 ms  18048x    4.9%  void gguf_cast<__nv_bfloat16, float>(__nv_bfloat16*, float const*, long)
+       18.0 ms  18048x    4.7%  void gguf_cast<float, __nv_bfloat16>(float*, __nv_bfloat16 const*, long)
+       17.2 ms  18444x    4.5%  void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul>, false>
+        6.2 ms   3584x    1.6%  void vllm::reshape_and_cache_flash_kernel<__nv_bfloat16, __nv_bfloat16, (vllm::Fp8KVCacheDataType)0>(__nv_bflo
+        5.7 ms   3584x    1.5%  triton_red_fused__fused_mul_mat_gguf_fused_add_rms_norm_0
+        5.3 ms   3456x    1.4%  triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_5
+        4.9 ms   3456x    1.3%  triton_poi_fused_add_cat_index_select_mul_split_split_with_sizes_sub_unsqueeze_view_3
+        4.3 ms   3584x    1.1%  triton_poi_fused__fused_mul_mat_gguf_mul_silu_slice_1
+        3.8 ms   3683x    1.0%  memcpy32_post
+   runtime cudaGraphLaunch: 156
+   runtime cudaLaunchKernel: 1723
+   runtime cudaMemcpyAsync: 684
+   runtime cudaEventSynchronize: 128
+exit=0
