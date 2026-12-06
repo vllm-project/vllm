@@ -146,6 +146,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
     "hpc",
@@ -386,6 +387,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
+      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
       (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
@@ -407,10 +410,12 @@ class KernelConfig:
     """
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
-    """Backend for the DSA sparse indexer decode top-k kernel. Available options:
+    """Backend for the DSA sparse indexer top-k kernel. Available options:
 
-    - "auto": The pre-existing chain (cooperative -> persistent -> per_row)
-      on CUDA and per_row on ROCm; the other backends are opt-in
+    - "auto": Decode uses the pre-existing chain (cooperative -> persistent ->
+      per_row) on CUDA and per_row on ROCm; prefill ranks BF16 logits with
+      DeepSelect on SM100a/SM103a (except under VLLM_BATCH_INVARIANT) and uses
+      top_k_per_row_prefill elsewhere. The other backends are opt-in
     - "deep_select": Use DeepSelect kernels (SM100a/SM103a only)
     - "cooperative": Use vLLM's cooperative_topk kernel
     - "persistent": Use vLLM's persistent_topk kernel (CUDA and ROCm)
