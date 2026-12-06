@@ -23,11 +23,11 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_text::{
-    DecodedPromptLogprobs, DecodedTextEvent, FinishReason, SampledDelta, TextOutputStream,
-    TextOutputStreamExt as _, TextRequest,
+    BeamSearchParams, DecodedPromptLogprobs, DecodedTextEvent, FinishReason, SampledDelta,
+    TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
 
-use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request};
+use self::convert::{PreparedPrompt, PreparedRequest, ResponseOptions, prepare_completion_request};
 pub(crate) use self::types::CompletionRequest;
 use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
@@ -119,6 +119,12 @@ pub async fn completions(
 
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
+    if let Some(params) = prepared.beam_search {
+        let response = beam_search_completion(&state, prepared, params, created)
+            .instrument(request_span)
+            .await?;
+        return Ok(Json(response).into_response());
+    }
     let tokenizer = state.chat.text().tokenizer();
     // A failed submission drops the streams of the earlier prompts, which
     // aborts them.
@@ -225,6 +231,49 @@ impl ChoiceChunk for CompletionSseChunk {
         let (Self::Chunk(chunk) | Self::Usage(chunk)) = self;
         chunk.metrics = None;
     }
+}
+
+async fn beam_search_completion(
+    state: &AppState,
+    prepared: PreparedRequest,
+    params: BeamSearchParams,
+    created: u64,
+) -> Result<CompletionResponse, ApiError> {
+    // Like Python, each prompt of a batch runs its own search.
+    let responses = future::try_join_all(prepared.prompts.into_iter().map(
+        |PreparedPrompt { text_request, echo }| {
+            let request_id = prepared.request_id.clone();
+            let response_model = prepared.response_model.clone();
+            let options = prepared.options.clone();
+            async move {
+                let (_, beams) = (state.chat.text().beam_search(text_request, params))
+                    .await
+                    .map_err(|error| text_request_error("failed to run beam search", error))?;
+                let tokenizer = state.chat.text().tokenizer();
+                future::try_join_all(beams.into_iter().map(|beam| {
+                    collect_completion(
+                        beam,
+                        echo.clone(),
+                        tokenizer.clone(),
+                        request_id.clone(),
+                        response_model.clone(),
+                        created,
+                        state.system_fingerprint.clone(),
+                        // A search spans many engine requests; Python reports
+                        // no metrics either.
+                        ApiServerOptions {
+                            enable_per_request_metrics: false,
+                            ..state.api_server_options
+                        },
+                        options.clone(),
+                    )
+                }))
+                .await
+            }
+        },
+    ))
+    .await?;
+    Ok(merge_batch_choice_responses(responses))
 }
 
 async fn collect_completion(

@@ -72,7 +72,7 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
 use vllm_metrics::{METRICS, RenderRequestType};
-use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
+use vllm_text::{BeamSearchParams, Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
@@ -582,6 +582,66 @@ impl ChatLlm {
             .map(|(output_processor, decoded_stream)| {
                 let structured_stream =
                     output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+                Ok(
+                    ChatEventStream::new(request_id.clone(), sampling, structured_stream)
+                        .with_prompt_text(prompt_text.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// Run beam search and return one finished chat stream per beam, best first.
+    pub async fn beam_search(
+        &self,
+        request: ChatRequest,
+        params: BeamSearchParams,
+    ) -> Result<Vec<ChatEventStream>> {
+        vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
+        let grammar_param = match request.tool_context.tool_choice {
+            ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
+            _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
+            _ => None,
+        };
+        // Like `chat_n`, record successful renders.
+        let render_start = Instant::now();
+        // Each step resubmits the prompt's media, but the workers count one
+        // read per shm handle, so a reused handle can be reclaimed mid-search:
+        // bypass the shm cache and send the features with their tensors.
+        let PreparedChatRequest {
+            text_request,
+            output_processors,
+            prompt_text,
+        } = (self.processor)
+            .prepare_with_mm_cache(
+                request,
+                params.beam_width,
+                self.text.request_processor(),
+                None,
+            )
+            .await?;
+        METRICS.renderer.observe_request_render_duration(
+            self.served_model_name(),
+            RenderRequestType::Chat,
+            render_start.elapsed(),
+        );
+        // The engine cannot resume a tool output grammar from a beam's
+        // tokens. TODO: enforce it per beam with a frontend grammar matcher, as
+        // Python's offline `LLM.beam_search` does.
+        if text_request.sampling_params.structured_outputs.is_some() {
+            return Err(Error::OutputGrammarWithBeamSearch {
+                param: grammar_param,
+            });
+        }
+        let request_id = text_request.request_id.clone();
+        let (sampling, beams) = self.text.beam_search_rendered(text_request, params).await?;
+
+        // A failed search returns fewer streams than processors.
+        beams
+            .into_iter()
+            .zip(output_processors)
+            .map(|(beam, output_processor)| {
+                let structured_stream =
+                    output_processor.process(beam.map_err(Error::from).boxed())?;
                 Ok(
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),
