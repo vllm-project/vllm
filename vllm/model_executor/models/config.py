@@ -1351,6 +1351,13 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
 
+        if cache_config.prefix_cache_retention_interval not in (0, None):
+            raise ValueError(
+                f"prefix_cache_retention_interval "
+                f"({cache_config.prefix_cache_retention_interval}) "
+                "must be 0 or None for Mamba and hybrid Mamba models."
+            )
+
         if cache_config.enable_prefix_caching:
             # By default, mamba block size will be set to max_model_len (see
             # below). When enabling prefix caching, we align mamba block size

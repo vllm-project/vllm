@@ -236,6 +236,16 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_producer
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        """Whether this connector may load KV into blocks without ordering the
+        writes after GPU work already enqueued on the compute stream.
+
+        If True, blocks must not be reused until the steps that write them have
+        completed, including the drafter. Defaults to the consumer role.
+        """
+        return self._kv_transfer_config.is_kv_consumer
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
