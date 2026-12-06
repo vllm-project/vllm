@@ -42,14 +42,15 @@ import cutlass.cute as cute
 import torch
 from cuda.bindings.driver import CUstream
 from cutlass import BFloat16, Float32, Int32, Int64
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_tensor
-from cutlass.cutlass_dsl import dsl_user_op
 
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     CuTeDSLLaunchSpec,
     VllmCuTeDSLJitKernel,
+)
+from vllm.models.common.ops.moe_tail_fusion.primitives import (
+    store_shared_cluster_f32,
 )
 
 # The layer shape that the thread layout holds: heads of 64 channels, state
@@ -69,24 +70,6 @@ def _exp(x: Float32) -> Float32:
 def _silu(x: Float32) -> Float32:
     """SiLU, x / (1 + exp(-x)), with the approximate exp and division."""
     return cute.math.div(x, 1.0 + _exp(-x), full=True)
-
-
-@dsl_user_op
-def _store_cluster(ptr: Any, value: Float32, *, loc=None, ip=None) -> None:
-    """Store to the shared memory of a block of the cluster (`map_dsmem_ptr`)."""
-    llvm.inline_asm(
-        None,
-        [
-            Int32(ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
-            Float32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.shared::cluster.f32 [$0], $1;",
-        "r,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
 
 
 class SoloSpecFusedMambaKernel(
@@ -443,9 +426,9 @@ class SoloSpecFusedMambaKernel(
             if tid < heads_per_group * rows:
                 dst = tid // rows
                 r = tid % rows
-                _store_cluster(
-                    cute.arch.map_dsmem_ptr(s_all.iterator + rank * rows + r, dst),
-                    s_sq[r, 0] + s_sq[r, 1],
+                slot = cute.arch.map_dsmem_ptr(s_all.iterator + rank * rows + r, dst)
+                store_shared_cluster_f32(
+                    Int32(slot.toint()), Float32(s_sq[r, 0] + s_sq[r, 1])
                 )
             cute.arch.cluster_arrive(aligned=True)
             cute.arch.cluster_wait()

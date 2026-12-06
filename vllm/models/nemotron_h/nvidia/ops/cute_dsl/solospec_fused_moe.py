@@ -67,12 +67,45 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
 
 # Chains of an item, in both launches.
 _CHAINS = 8
-# Items that overlap the chain range of one CTA. The caller keeps the chains of
-# a CTA at most 8 * (_MAX_ITEMS - 2).
+# Items that overlap the chain range of one CTA. `max_num_blocks` keeps the
+# chains of a CTA at most _CHAINS * (_MAX_ITEMS - 2).
 _MAX_ITEMS = 64
 # Warps of a CTA of the up and of the down launch.
 _UP_WARPS = 16
 _DOWN_WARPS = 18
+
+
+def _block_chains(hidden: int, top_k: int, width: int) -> tuple[int, int]:
+    """The chains of one draft block in the up and in the down launch."""
+    return _CHAINS * (top_k + 2) * width // 64, _CHAINS * (top_k + 2) * hidden // 64
+
+
+def max_num_blocks(hidden: int, top_k: int, width: int, grid: int) -> int:
+    """The draft blocks that a launch on `grid` CTAs holds: each launch cuts
+    its chains into one range for each CTA, of at most `_MAX_ITEMS - 2` whole
+    items."""
+    return _CHAINS * (_MAX_ITEMS - 2) * grid // max(_block_chains(hidden, top_k, width))
+
+
+def scratch_sizes(
+    hidden: int, top_k: int, width: int, block_len: int
+) -> tuple[tuple[torch.dtype, int], ...]:
+    """The dtype and the elements for each draft block of the `scratch`
+    buffers of `SoloSpecFusedMoEKernel.__call__`, in its order."""
+    groups = (block_len + 7) // 8
+    rows = 8 * groups
+    up_chains, down_chains = _block_chains(hidden, top_k, width)
+    return (
+        # The activations between the up and the down launch.
+        (torch.bfloat16, (top_k + 2) * width * rows),
+        # The partial sums of the chains of the up and of the down launch.
+        (torch.float32, up_chains * 512 * groups),
+        (torch.float32, down_chains * 512 * groups),
+        # The partial sums of the parts of the down launch.
+        (torch.float32, down_chains // _CHAINS * groups * rows * 64),
+        # Counters, which each launch leaves at zero.
+        (torch.int32, (up_chains + down_chains) // _CHAINS + hidden // 64),
+    )
 
 
 @dsl_user_op

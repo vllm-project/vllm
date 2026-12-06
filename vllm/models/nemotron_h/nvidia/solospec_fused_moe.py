@@ -57,12 +57,6 @@ _TOP_K = 6
 _ROUTED_WIDTH = 1856
 _SHARED_WIDTH = 2 * _ROUTED_WIDTH
 _MAX_BLOCK_LEN = 16
-# A launch cuts its chains into one range for each SM. A block has this many
-# chains in the up and in the down launch, and a range holds at most
-# `_MAX_CHAINS` of them.
-_UP_CHAINS = 8 * (_TOP_K * _ROUTED_WIDTH + _SHARED_WIDTH) // 64
-_DOWN_CHAINS = 8 * (_TOP_K + 2) * _HIDDEN // 64
-_MAX_CHAINS = 8 * 62
 
 
 @torch.no_grad()
@@ -116,13 +110,10 @@ def marlin_weights(
         return f"a draft block has more than {_MAX_BLOCK_LEN} rows"
     if top_k != _TOP_K:
         return f"a draft block uses {top_k} experts, not {_TOP_K}"
+    # Checked before the shared expert's weights are copied.
+    if _held_blocks(mixer.gate.weight.device)[1] == 0:
+        return "the GPU's SMs hold no draft block"
     runner = mixer.experts
-    config = runner.moe_config
-    if (
-        config.tp_size * config.dp_size * config.ep_size * config.pcp_size != 1
-        or config.is_sequence_parallel
-    ):
-        return "the layer runs on more than one device"
     if (
         runner.gate is not None
         or runner.shared_expert_gate is not None
@@ -148,11 +139,9 @@ def marlin_weights(
         or marlin.w1_zp is not None
         or marlin.w2_zp is not None
         or marlin.a1_gscale is not None
-        or marlin._lora_context is not None
         or experts.apply_router_weight_on_input
-        or experts.expert_map is not None
     ):
-        return "the routed experts have a bias, an expert map or a LoRA adapter"
+        return "the routed experts have a bias or weight their input"
     shared = mixer.shared_experts
     if not isinstance(getattr(shared, "act_fn", None), ReLUSquaredActivation):
         return "the shared expert's activation is not ReLU^2"
@@ -220,35 +209,28 @@ def _wrong_weight(
     return None
 
 
+def _held_blocks(device: torch.device) -> tuple[int, int]:
+    """The SMs of the GPU, each of which runs one CTA of a launch, and the
+    draft blocks that a launch then holds."""
+    # Imported here: the module needs CuTe DSL.
+    from .ops.cute_dsl.solospec_fused_moe import max_num_blocks
+
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return num_sms, max_num_blocks(_HIDDEN, _TOP_K, _ROUTED_WIDTH, num_sms)
+
+
 class FusedMoEScratch:
     """The buffers that the two launches of a layer use between them. The MoE
     layers of a model run one after the other, so they share one set."""
 
     def __init__(self, block_len: int, max_num_blocks: int, device: torch.device):
-        self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self.max_num_blocks = min(
-            max_num_blocks, _MAX_CHAINS * self.num_sms // _DOWN_CHAINS
-        )
-        num_blocks = self.max_num_blocks
-        # The kernels take the rows of a block in groups of 8, and split the
-        # down product in two for more than one group.
-        groups = 1 if block_len <= 8 else 2
-        rows = 8 * groups
-        width = _TOP_K * _ROUTED_WIDTH + _SHARED_WIDTH
+        from .ops.cute_dsl.solospec_fused_moe import scratch_sizes
 
-        def zeros(size: int, dtype: torch.dtype) -> torch.Tensor:
-            return torch.zeros(num_blocks * size, dtype=dtype, device=device)
-
-        self.buffers = (
-            # The activations between the up and the down launch.
-            zeros(width * rows, torch.bfloat16),
-            # The partial sums of the chains of the up and of the down launch.
-            zeros(_UP_CHAINS * 512 * groups, torch.float32),
-            zeros(_DOWN_CHAINS * 512 * groups, torch.float32),
-            # The partial sums of the parts of the down launch.
-            zeros(_DOWN_CHAINS // 8 * groups * rows * 64, torch.float32),
-            # Counters, which each launch leaves at zero.
-            zeros((_UP_CHAINS + _DOWN_CHAINS) // 8 + _HIDDEN // 64, torch.int32),
+        self.num_sms, held_blocks = _held_blocks(device)
+        self.max_num_blocks = min(max_num_blocks, held_blocks)
+        self.buffers = tuple(
+            torch.zeros(self.max_num_blocks * size, dtype=dtype, device=device)
+            for dtype, size in scratch_sizes(_HIDDEN, _TOP_K, _ROUTED_WIDTH, block_len)
         )
 
 

@@ -46,8 +46,6 @@ def unsupported_reason(mixer: MambaMixer2, block_len: int) -> str | None:
         return "the kernel runs on the SM100 family"
     if block_len not in _BLOCK_LENS:
         return f"a draft block has {block_len} rows, not one of {_BLOCK_LENS}"
-    if mixer.tp_size != 1:
-        return "the mixer runs on more than one device"
     shape = (
         mixer.num_heads,
         mixer.head_dim,
@@ -77,6 +75,10 @@ def unsupported_reason(mixer: MambaMixer2, block_len: int) -> str | None:
     conv_dtype, ssm_dtype = mixer.get_state_dtype()[:2]
     if conv_dtype != torch.bfloat16 or ssm_dtype != torch.float32:
         return f"the state is {conv_dtype} and {ssm_dtype}, not BF16 and FP32"
+    # A cluster holds the heads of one group.
+    heads_per_group = mixer.num_heads // mixer.n_groups
+    if max_active_clusters(heads_per_group, mixer.A.device.index) == 0:
+        return "the GPU holds no cluster of the heads of a group"
     return None
 
 
@@ -114,7 +116,6 @@ class FusedMambaCore:
             dt_bias_dtype=mixer.dt_bias.dtype,
             eps=mixer.norm.variance_epsilon,
         )
-        # A cluster holds the heads of one group.
         self.max_clusters = max_active_clusters(
             mixer.num_heads // mixer.n_groups, mixer.A.device.index
         )
