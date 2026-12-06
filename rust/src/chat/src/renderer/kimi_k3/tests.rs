@@ -18,7 +18,10 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
-use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatTool, ChatToolChoice, GenerationPromptMode,
+    ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const OPEN_ID: u32 = 256;
@@ -138,6 +141,8 @@ fn message_refusals_are_request_errors() {
             ChatMessage::tool_response("{}", "call-unknown"),
         ],
         vec![ChatMessage::user("hi"), call("[1]")],
+        vec![ChatMessage::user("hi"), call("\u{a0}[1]\u{a0}")],
+        vec![ChatMessage::user("hi"), call("\u{a0}123\u{a0}")],
     ] {
         let request = crate::request::ChatRequest {
             messages,
@@ -190,6 +195,26 @@ fn golden_tools_history_and_required() {
 #[test]
 fn golden_controls_thinking_off() {
     assert_golden("controls_thinking_off");
+}
+
+#[test]
+fn golden_history_encoding_parity() {
+    // moonshotai/Kimi-K3.1-Pro@d9e99b0792a5e93b78ea9bea62a68167e36ddd9e,
+    // encoding_k3.build_chat_segments(..., thinking_effort="max").
+    assert_golden("history_encoding_parity");
+}
+
+#[test]
+fn tool_free_requests_distinguish_explicit_none_from_the_default() {
+    for choice in [None, Some(ChatToolChoice::Auto), Some(ChatToolChoice::None)] {
+        let mut request = crate::ChatRequest::for_test();
+        request.tool_context =
+            ResolvedToolContext::new(&request.messages, vec![], choice.clone(), true).unwrap();
+        assert_eq!(
+            render_request(&request).contains("You MUST NOT call any tools in the next message."),
+            choice == Some(ChatToolChoice::None)
+        );
+    }
 }
 
 #[test]

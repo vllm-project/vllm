@@ -5,9 +5,11 @@
 //!
 //! Port of Moonshot remote-code `encoding_k3.py::build_chat_segments()`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json, value::RawValue};
 use vllm_tokenizer::Tokenizer;
 
 use super::super::MediaPartSource;
@@ -220,9 +222,10 @@ pub(super) fn render_request_with_media_order(
                  You MUST call tools in the next message.",
             )?;
         }
-        // Emit only when tools are present: Rust defaults tool_choice to None
-        // for tool-free requests, which must not inject a tool-choice message.
-        ChatToolChoice::None if !request.tools().is_empty() => {
+        // Only an explicit choice or declared tools warrants a control message.
+        ChatToolChoice::None
+            if request.tool_context.explicit_none || !request.tools().is_empty() =>
+        {
             write_internal_system(
                 &mut out,
                 "tool-choice",
@@ -416,7 +419,7 @@ fn write_assistant_message(
     // In non-thinking mode the channel is dropped entirely.
     if thinking {
         write_open_tag(out, "think", &[])?;
-        if !reasoning.trim().is_empty() {
+        if !reasoning.is_empty() {
             out.ordinary(&reasoning)?;
         }
         write_close_tag(out, "think")?;
@@ -456,13 +459,16 @@ fn write_assistant_tool_call(
     let (args, json_block) = normalize_tool_arguments(&tool_call.arguments)?;
     if let Some(raw) = json_block {
         write_open_tag(out, "json", &[("type", "object")])?;
-        out.ordinary(&raw)?;
+        out.ordinary(raw)?;
         write_close_tag(out, "json")?;
     } else {
-        for (key, value) in args {
-            let typ = xtml_type(&value);
-            write_open_tag(out, "argument", &[("key", key.as_str()), ("type", typ)])?;
-            out.ordinary(&xtml_value(&value))?;
+        for argument in args {
+            write_open_tag(
+                out,
+                "argument",
+                &[("key", argument.key.as_str()), ("type", argument.typ)],
+            )?;
+            out.ordinary(&argument.text)?;
             write_close_tag(out, "argument")?;
         }
     }
@@ -559,36 +565,69 @@ fn extract_response_schema(response_format: &Value) -> Option<Value> {
     Some(json_schema.clone())
 }
 
-fn normalize_tool_arguments(arguments: &str) -> Result<(Map<String, Value>, Option<String>)> {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return Ok((Map::new(), None));
+struct XtmlArgument<'a> {
+    key: String,
+    typ: &'static str,
+    text: Cow<'a, str>,
+}
+
+fn normalize_tool_arguments(arguments: &str) -> Result<(Vec<XtmlArgument<'_>>, Option<&str>)> {
+    if arguments.is_empty() {
+        return Ok((Vec::new(), None));
     }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(map)) => Ok((map, None)),
-        Ok(_) => Err(invalid_messages!(
+    if let Some(args) = parse_arguments_object(arguments) {
+        return Ok((args, None));
+    }
+    // Preserve the existing non-object rejection for surrounding Unicode whitespace.
+    if serde_json::from_str::<Value>(arguments.trim()).is_ok_and(|value| !value.is_object()) {
+        return Err(invalid_messages!(
             "Kimi K3 tool call arguments must be a JSON object"
-        )),
-        Err(_) => Ok((Map::new(), Some(arguments.to_string()))),
+        ));
+    }
+    Ok((Vec::new(), Some(arguments)))
+}
+
+/// Read one object level, preserving duplicate keys and non-string JSON text.
+/// Like the checkpoint encoder, ignore text after the closing brace.
+fn parse_arguments_object(arguments: &str) -> Option<Vec<XtmlArgument<'_>>> {
+    const WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    let mut rest = arguments.trim_start_matches(WHITESPACE).strip_prefix('{')?;
+    rest = rest.trim_start_matches(WHITESPACE);
+    let mut args = Vec::new();
+    if rest.starts_with('}') {
+        return Some(args);
+    }
+    loop {
+        if !rest.starts_with('"') {
+            return None;
+        }
+        let (key, after_key) = next_argument_value::<String>(rest)?;
+        rest = after_key.trim_start_matches(WHITESPACE).strip_prefix(':')?;
+        let (value, after_value) = next_argument_value::<&RawValue>(rest)?;
+        let raw = value.get();
+        let (typ, text) = match raw.as_bytes()[0] {
+            b'"' => ("string", Cow::Owned(serde_json::from_str(raw).ok()?)),
+            b'{' => ("object", Cow::Borrowed(raw)),
+            b'[' => ("array", Cow::Borrowed(raw)),
+            b't' | b'f' => ("boolean", Cow::Borrowed(raw)),
+            b'n' => ("null", Cow::Borrowed(raw)),
+            _ => ("number", Cow::Borrowed(raw)),
+        };
+        args.push(XtmlArgument { key, typ, text });
+        rest = after_value.trim_start_matches(WHITESPACE);
+        match rest.as_bytes().first()? {
+            b'}' => return Some(args),
+            b',' => rest = rest[1..].trim_start_matches(WHITESPACE),
+            _ => return None,
+        }
     }
 }
 
-fn xtml_type(value: &Value) -> &'static str {
-    match value {
-        Value::Bool(_) => "boolean",
-        Value::Null => "null",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Object(_) => "object",
-        Value::Array(_) => "array",
-    }
-}
-
-fn xtml_value(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => compact_json(other).unwrap_or_else(|_| other.to_string()),
-    }
+/// Deserialize one value and keep the unconsumed suffix.
+fn next_argument_value<'a, T: Deserialize<'a>>(input: &'a str) -> Option<(T, &'a str)> {
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<T>();
+    let value = values.next()?.ok()?;
+    Some((value, &input[values.byte_offset()..]))
 }
 
 fn write_open_tag(out: &mut K3TokenWriter<'_>, tag: &str, attrs: &[(&str, &str)]) -> Result<()> {

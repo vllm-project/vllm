@@ -21,7 +21,7 @@ ndarray.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_with.workspace = true
 strum.workspace = true
 subenum.workspace = true
@@ -51,7 +51,6 @@ clap.workspace = true
 expect-test.workspace = true
 paste.workspace = true
 rmp-serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
 serial_test.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

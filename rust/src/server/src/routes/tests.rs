@@ -3234,6 +3234,65 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn render_kimi_history_preserves_checkpoint_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"kimi_k31"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let mut tokenizer = TestTokenizer::new();
+    for (i, token) in ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"].into_iter().enumerate()
+    {
+        tokenizer = tokenizer.with_special_token(token, 256 + i as u32);
+    }
+    let backend = Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "kimi-test".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                renderer: vllm_chat::RendererSelection::KimiK3,
+                tool_call_parser: ParserSelection::Explicit("kimi_k3".into()),
+                reasoning_parser: ParserSelection::Explicit("kimi_k3".into()),
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(tokenizer.clone()),
+        )
+        .unwrap(),
+    );
+    let mut app = build_render_router(Arc::new(RenderState {
+        model: "kimi-test".into(),
+        served_model_names: ServedModelNames::new(vec!["kimi-test".into()]),
+        max_model_len: Some(4096),
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: vec![],
+    }));
+    let mut request: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../chat/src/renderer/kimi_k3/fixtures/history_encoding_parity_input.json"
+    ))
+    .unwrap();
+    request["model"] = json!("kimi-test");
+    request["chat_template_kwargs"] =
+        request.as_object_mut().unwrap().remove("template_kwargs").unwrap();
+    let (status, response) = post_json(&mut app, "/v1/chat/completions/render", request).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let ids: Vec<u32> = serde_json::from_value(response["token_ids"].clone()).unwrap();
+    assert_eq!(
+        tokenizer.decode(&ids, false).unwrap(),
+        include_str!(
+            "../../../chat/src/renderer/kimi_k3/fixtures/history_encoding_parity_output.txt"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     let mut render_app = test_render_app();
     let render_response = render_app

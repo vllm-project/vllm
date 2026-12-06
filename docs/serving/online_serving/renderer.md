@@ -26,6 +26,18 @@ vllm serve <model> --enable-scale-out
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
+## Rust Kimi K3 history rendering
+
+The native Rust Kimi K3/K3.1 renderer preserves historical tool-call arguments
+as the checkpoint encoder does: string values are decoded, while nested JSON
+and numeric literals keep their original text, including whitespace, key order,
+and number spellings. Whitespace-only arguments use a raw JSON block; empty
+arguments emit no argument block. Whitespace-only reasoning is preserved.
+
+An explicitly supplied `tool_choice="none"` adds the checkpoint's tool-choice
+control message even without tools. Omitting `tool_choice`, or using `"auto"`
+without tools, does not add that message.
+
 ## Rust raw-JSON gRPC rendering
 
 The experimental Rust frontend can render a raw OpenAI Chat Completions JSON
