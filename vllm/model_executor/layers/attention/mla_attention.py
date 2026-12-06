@@ -302,17 +302,17 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.attention_pcp import (
+    AttentionPCPBatch,
+    allocate_attention_pcp_buffers,
+    remap_parallelism,
+)
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.pcp import (
     finalize_mla_pcp_decode,
     maybe_gather_mla_latent_cache_inputs,
-)
-from vllm.v1.attention.ops.shardq import (
-    ShardQMetadata,
-    allocate_shardq_buffers,
-    remap_parallelism,
 )
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -334,7 +334,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
-    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
+    from vllm.v1.attention.ops.gathered_context.context import GatheredContext
 
 logger = init_logger(__name__)
 
@@ -484,7 +484,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         topk_indices_buffer: torch.Tensor | None = None,
         index_group_builder: "SparseMLAIndexGroupBuilder | None" = None,
         non_causal_multi_token_decode: bool = False,
-        shardq_eligible: bool = False,
         sliding_window: int | None = None,
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
         kv_sharing_target_layer_name: str | None = None,
@@ -637,22 +636,34 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.impl = impl  # type: ignore[assignment]
-        # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
-        self.use_shardq = shardq_eligible and getattr(impl, "use_shardq", False)
-        # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
-        self.shardq_index_entry_bytes = 0
-        # The layouts remap_parallelism moves ShardQ steps' activations between.
+        from vllm.v1.attention.ops.gathered_context.context import (
+            can_gather,
+            gathers_context,
+        )
+
+        # A layer whose impl can split prefill tokens by rank joins the
+        # attention group, and so do its indexer's (attention.indexer). Under
+        # DCP its rows attend a gathered context of the caches.
+        indexer_cache = getattr(getattr(indexer, "indexer_op", None), "k_cache", None)
+        self.use_attention_pcp = getattr(impl, "use_attention_pcp", False) and (
+            impl.dcp_world_size == 1 or can_gather(self, indexer_cache)
+        )
+        if self.use_attention_pcp:
+            self.parallel_group = ParallelGroup.ATTENTION
+        self.gathers_context = gathers_context(self, get_current_vllm_config())
+        # The layouts remap_parallelism moves attention PCP steps' activations
+        # between.
         for_group = get_current_vllm_config().parallel_config.for_group
         self.q_proj_parallel_config = for_group(ParallelGroup.Q_PROJ)
         self.attention_parallel_config = for_group(ParallelGroup.ATTENTION)
-        if self.use_shardq:
+        if self.use_attention_pcp:
             vllm_config = get_current_vllm_config()
             dtype = vllm_config.model_config.dtype
             fp8_query = (
                 is_quantized_kv_cache(self.kv_cache_dtype)
                 and self.impl.supports_quant_query_input
             )
-            allocate_shardq_buffers(
+            allocate_attention_pcp_buffers(
                 vllm_config,
                 self.num_heads,
                 self.kv_lora_rank + self.qk_rope_head_dim,
@@ -660,13 +671,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 current_platform.fp8_dtype() if fp8_query else dtype,
                 dtype,
             )
-            # The indexer follows the split (skip-topk layers have none).
-            indexer_op = getattr(indexer, "indexer_op", None)
-            if indexer_op is not None:
-                indexer_op.k_cache.use_shardq = True
-                # Under DCP the indexer gathers this layer's context too.
-                indexer_op.k_cache.shardq_layer_name = self.layer_name
-                self.shardq_index_entry_bytes = indexer_op.k_cache.head_dim
         index_group = getattr(impl, "index_group", None)
         self.hisparse_cache = (
             index_group.cache(cast(Any, impl).index_group_index)
@@ -1133,12 +1137,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dtype=k_c_normed.dtype,
             )
             self.impl.reserve_workspace()
-            if self.use_shardq and self.impl.dcp_world_size > 1:
-                from vllm.v1.attention.ops.dcp_shardq.context import (
-                    reserve_dcp_shardq,
+            if self.gathers_context:
+                from vllm.v1.attention.ops.gathered_context.context import (
+                    reserve_gathered_context,
                 )
 
-                reserve_dcp_shardq(self, k_c_normed.device)
+                reserve_gathered_context(self, k_c_normed.device)
 
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
@@ -1186,21 +1190,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 num_mqa_tokens = q.size(0)
                 num_mha_tokens = 0
 
-        shardq = getattr(attn_metadata, "shardq", None)
-        gathered_context = None if shardq is None else shardq.gathered_context
-        if gathered_context is not None:
-            # A DCP ShardQ step's prefill tokens attend a gathered copy of
-            # their context, which still lacks the step's new tokens; every
-            # rank writes all of them.
-            num_dcp_decode_tokens = gathered_context.num_decode_tokens
-            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                k_c_normed[num_dcp_decode_tokens:],
-                k_pe[num_dcp_decode_tokens:],
-                gathered_context.mla_view(kv_cache),
-                gathered_context.slot_mapping,
-                self.kv_cache_dtype,
-                self._k_scale,
-            )
+        prefill_rows: PrefillRows | None = getattr(attn_metadata, "prefill_rows", None)
+        # A DCP attention PCP step exchanges the local heads' query instead of
+        # gathering it.
+        exchanges_local_query = (
+            prefill_rows is not None
+            and prefill_rows.exchange is not None
+            and prefill_rows.context is not None
+        )
 
         mha_use_quant_output = (
             quant_key is not None
@@ -1239,71 +1236,37 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             use_fused_v_up_proj = (
-                self.W_UV_dcp is not None
-                and not has_mla_lora
-                and gathered_context is None
+                self.W_UV_dcp is not None and not has_mla_lora and prefill_rows is None
             )
             mqa_output_slice = output[:num_mqa_tokens]
             if mqa_q_prepared is not None:
                 mqa_q = mqa_q_prepared[:num_mqa_tokens]
-            elif q_dcp_replicated is not None and gathered_context is None:
+            elif q_dcp_replicated is not None and not exchanges_local_query:
                 mqa_q = self._prepare_mqa_query(
                     q_dcp_replicated[:num_mqa_tokens], qrep_decode=True
                 )
             else:
-                # A DCP ShardQ step remaps the local heads' query
-                # instead of gathering it.
                 mqa_q = self._prepare_mqa_query(
                     q[:num_mqa_tokens],
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
-                    gather_query=gathered_context is None,
+                    gather_query=not exchanges_local_query,
                 )
-            mqa_metadata = attn_metadata
-            mqa_kv_cache = kv_cache
-            if shardq is not None:
-                if isinstance(mqa_q, tuple):
-                    mqa_q = torch.cat(mqa_q, dim=-1)
-                decode_q = mqa_q[: shardq.num_decode_tokens]
-                mqa_q = remap_parallelism(
-                    mqa_q,
-                    self.q_proj_parallel_config,
-                    self.attention_parallel_config,
-                    shardq,
-                )
-                decode_out = None
-                if decode_q.shape[0] and gathered_context is not None:
-                    # Decode tokens keep the DCP path.
-                    decode_out = self._forward_dcp_decode(
-                        decode_q, kv_cache, attn_metadata, gathered_context
-                    )
-                elif decode_q.shape[0]:
-                    # Decode tokens attend head-sharded.
-                    decode_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                        decode_q, kv_cache, attn_metadata, self
-                    )
-                mqa_metadata = shardq.attn_metadata
-                if gathered_context is not None:
-                    mqa_kv_cache = gathered_context.mla_view(kv_cache)
 
             # call decode attn
             if not self.impl.is_sparse:
                 assert attn_metadata.decode is not None
-            attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                mqa_q, mqa_kv_cache, mqa_metadata, self
-            )
-            if shardq is not None:
-                attn_out = remap_parallelism(
-                    attn_out,
-                    self.attention_parallel_config,
-                    self._vllm_config.parallel_config,
-                    shardq,
+            if prefill_rows is not None:
+                attn_out, lse = self._forward_prefill_rows(
+                    mqa_q, kv_cache, attn_metadata, prefill_rows
                 )
-                if decode_out is not None:
-                    attn_out[: shardq.num_decode_tokens] = decode_out
+            else:
+                attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    mqa_q, kv_cache, attn_metadata, self
+                )
 
             # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1 and gathered_context is None:
+            if self.impl.dcp_world_size > 1:
                 assert lse is not None
                 assert self.dcp_manager is not None
                 decode_metadata = attn_metadata.decode
@@ -1321,8 +1284,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     query_start_loc = attn_metadata.query_start_loc[
                         : attn_metadata.num_decodes + 1
                     ]
-                # Under PCP+DCP the prefill rows attended over the gathered KV,
-                # so only the decode rows carry an LSE and take part in the merge.
+                # Prefill rows that attended separately have no LSE: only the
+                # decode rows that gathered their query take part in the merge.
                 num_merge_rows = lse.shape[0]
                 if use_fused_v_up_proj:
                     assert self.dcp_manager.v_up_proj_combine is not None
@@ -1403,19 +1366,85 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             output_padded[num_actual_toks:].zero_()
         return output_padded
 
+    def _forward_prefill_rows(
+        self,
+        mqa_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        prefill_rows: "PrefillRows",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The MQA of a step whose prefill rows attend as their own batch: the
+        decode rows keep their path, and the prefill rows, exchanged by token
+        under attention PCP, attend over the gathered context under DCP. Only
+        decode rows whose query was gathered for DCP have an LSE."""
+        num_decode_tokens = prefill_rows.num_decode_tokens
+        exchange = prefill_rows.exchange
+        if isinstance(mqa_q, tuple) and exchange is not None:
+            mqa_q = torch.cat(mqa_q, dim=-1)
+
+        def rows(rows: slice):
+            if isinstance(mqa_q, tuple):
+                return tuple(part[rows] for part in mqa_q)
+            return mqa_q[rows]
+
+        decode_out = lse = None
+        if num_decode_tokens:
+            decode_q = rows(slice(num_decode_tokens))
+            if exchange is not None and prefill_rows.context is not None:
+                # The DCP path from the local heads' query.
+                decode_out = self._forward_dcp_decode(
+                    decode_q, kv_cache, attn_metadata, exchange.num_decodes
+                )
+            else:
+                decode_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                    decode_q, kv_cache, attn_metadata, self
+                )
+                if exchange is not None:
+                    lse = None
+        if exchange is not None:
+            q = remap_parallelism(
+                mqa_q,
+                self.q_proj_parallel_config,
+                self.attention_parallel_config,
+                exchange,
+            )
+        else:
+            q = rows(slice(num_decode_tokens, None))
+        if prefill_rows.context is not None:
+            # Every rank's KV shard of the rows' requests, the step's new tokens
+            # included.
+            kv_cache = prefill_rows.context.gather(kv_cache)
+        # Last: the output may be a view of the backend's workspace.
+        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            q, kv_cache, prefill_rows.attn_metadata, self
+        )
+        if exchange is not None:
+            attn_out = remap_parallelism(
+                attn_out,
+                self.attention_parallel_config,
+                self._vllm_config.parallel_config,
+                exchange,
+            )
+            if decode_out is not None:
+                attn_out[:num_decode_tokens] = decode_out
+        elif decode_out is not None:
+            attn_out = torch.cat((decode_out, attn_out))
+        if lse is None:
+            lse = attn_out.new_empty((0, attn_out.shape[1]), dtype=torch.float32)
+        return attn_out, lse
+
     def _forward_dcp_decode(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         attn_metadata: "MLACommonMetadata",
-        gathered_context: "DcpShardQContext",
+        num_decodes: int,
     ) -> torch.Tensor:
-        """The attention output of a DCP ShardQ step's leading decode tokens
+        """The attention output of the leading `num_decodes` requests' tokens
         (head-sharded query) on the DCP path: query gather, the DCP-local
         partials, LSE combine."""
         assert self.dcp_manager is not None
         assert self.dcp_manager.query_gather is not None
-        num_decodes = gathered_context.num_decodes
         out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
             self.dcp_manager.query_gather(q), kv_cache, attn_metadata, self
         )
@@ -1443,8 +1472,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             assert self.dcp_manager is not None
             if q.shape[0] > self.dcp_manager.direct_query_gather_max_tokens:
                 return None
-            # DCP ShardQ steps do not gather the query.
-            if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
+            # DCP attention PCP steps do not gather the query.
+            if getattr(attn_metadata, "prefill_rows", None) is not None:
                 return None
         if self.kv_sharing_target_layer_name is None:
             torch.ops.vllm.unified_mla_kv_cache_update(
@@ -2107,6 +2136,19 @@ D = TypeVar("D", bound=MLACommonDecodeMetadata)
 
 
 @dataclass
+class PrefillRows:
+    """The rows after a step's `num_decode_tokens` decode tokens, attending
+    as their own batch: this rank's rows of an attention PCP step
+    (`exchange`), over every DCP rank's KV shard of their requests under DCP
+    (`context`, see vllm.v1.attention.ops.gathered_context)."""
+
+    num_decode_tokens: int
+    attn_metadata: Any
+    exchange: AttentionPCPBatch | None = None
+    context: "GatheredContext | None" = None
+
+
+@dataclass
 class MLACommonMetadata(AttentionMetadata, Generic[D]):
     """Metadata for MLACommon.
 
@@ -2143,13 +2185,8 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
 
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
-    # Set on token-sharded TP prefill steps (see vllm.v1.attention.ops.shardq).
-    shardq: ShardQMetadata | None = None
-
-    @property
-    def dcp_gathered_context(self) -> "DcpShardQContext | None":
-        """The gathered context of a DCP ShardQ step, or None."""
-        return None if self.shardq is None else self.shardq.gathered_context
+    # Set when the prefill rows attend as their own batch.
+    prefill_rows: "PrefillRows | None" = None
 
     def __post_init__(self):
         if self.head_dim is not None and not MLACommonBackend.supports_head_size(

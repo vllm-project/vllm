@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 import vllm.envs as envs
@@ -32,9 +31,7 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     native_next_n_supported,
 )
-from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -43,18 +40,26 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
 from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
+from vllm.v1.attention.ops.attention_pcp import (
+    AttentionPCPBatch,
+    make_rank_local_planner,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
     KVCacheSpec,
     MLAAttentionSpec,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.gathered_context.context import (
+        GatheredContext,
+        GatheredContextPlanner,
+    )
 
 logger = init_logger(__name__)
 
@@ -324,91 +329,6 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
         return [64 if current_platform.is_device_capability_family(90) else 128]
 
 
-@dataclass(frozen=True, slots=True)
-class PCPGlobalChunkPlan:
-    """PCP packing for one indexer prefill chunk under PCP + DCP."""
-
-    # [num_reqs+1] cumsum of the padded per-request context (shard rows x W):
-    # the global layout.
-    row_start_cu: torch.Tensor
-    # [num_reqs+1] like row_start_cu, but only a region's FIRST row carries its
-    # extent.
-    global_cu: torch.Tensor
-    # [num_reqs+1] cumsum of shard rows: this rank's padded layout.
-    padded_local_cu: torch.Tensor
-    padded_local_total: int
-    total: int
-    # [total] for each global row, its position in the rank-major gathered buffer.
-    deinterleave_idx: torch.Tensor
-
-
-def build_pcp_global_chunk_plan(
-    row_req_idx: np.ndarray,
-    row_shard_rows: np.ndarray,
-    dcp_world_size: int,
-    device: torch.device,
-    interleave: int = 1,
-) -> PCPGlobalChunkPlan:
-    """Plan the PCP packing for one chunk from its requests' KV shard rows.
-
-    The global layout is padded to `shard rows x W` per request. Positions
-    past a request's true extent lie beyond every token's causal bound, so
-    the kernel never reads them.
-    """
-    shard_rows = np.ascontiguousarray(row_shard_rows, dtype=np.int64)
-    assert row_req_idx.shape == shard_rows.shape
-    num_rows = len(shard_rows)
-
-    row_bounds = request_row_bounds(row_req_idx)
-    region_first_row = row_bounds[:-1]
-    region_of_row = np.repeat(np.arange(len(region_first_row)), np.diff(row_bounds))
-
-    region_padded = shard_rows[region_first_row]
-    assert np.all(region_padded > 0), (
-        f"PCP+DCP prefill got an empty context: {region_padded.tolist()}"
-    )
-
-    # Pinned host buffers, filled in place so the copies below are async.
-    cu = torch.zeros((3, num_rows + 1), dtype=torch.int32, pin_memory=PIN_MEMORY)
-    row_start_cu, global_cu, padded_cu = cu
-    # Only a region's first row carries its extent.
-    first_row = torch.from_numpy(region_first_row)
-    row_padded = torch.zeros(num_rows, dtype=torch.int32)
-    row_padded[first_row] = torch.from_numpy(region_padded).int()
-    torch.cumsum(row_padded * dcp_world_size, 0, out=global_cu[1:])
-    torch.cumsum(row_padded, 0, out=padded_cu[1:])
-    row_start_cu[:num_rows] = global_cu[first_row][torch.from_numpy(region_of_row)]
-    row_start_cu[num_rows] = global_cu[num_rows]
-    total = int(global_cu[num_rows])
-    padded_total = int(padded_cu[num_rows])
-
-    idx = torch.empty(total, dtype=torch.int64, pin_memory=PIN_MEMORY)
-    idx_np = idx.numpy()
-    region_start = global_cu[first_row].numpy()
-    region_padded_start = padded_cu[first_row].numpy()
-    for i in range(len(region_first_row)):
-        g = int(region_padded[i]) * dcp_world_size
-        t = np.arange(g, dtype=np.int64)
-        local = round_down(t // dcp_world_size, interleave) + t % interleave
-        # Padded positions are outside causal bounds but must remain in-bounds.
-        local = np.minimum(local, region_padded[i] - 1)
-        idx_np[region_start[i] : region_start[i] + g] = (
-            ((t // interleave) % dcp_world_size) * padded_total
-            + region_padded_start[i]
-            + local
-        )
-
-    cu = async_tensor_h2d(cu, device=device)
-    return PCPGlobalChunkPlan(
-        row_start_cu=cu[0],
-        global_cu=cu[1],
-        padded_local_cu=cu[2],
-        padded_local_total=padded_total,
-        total=total,
-        deinterleave_idx=async_tensor_h2d(idx, device=device),
-    )
-
-
 @dataclass(slots=True)
 class DeepseekV32IndexerPrefillChunkMetadata:
     block_table: torch.Tensor
@@ -432,8 +352,6 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     local_total_seq_lens: int = 0
     max_local_total_seq_lens: int = 0
 
-    pcp_deinterleave_idx: torch.Tensor | None = None
-
 
 class BuildPrefillChunkMetadataKernel(
     VllmTritonJitKernel["BuildPrefillChunkMetadataKernel.CompileKey"]
@@ -449,7 +367,6 @@ class BuildPrefillChunkMetadataKernel(
         dcp_interleave: int
         block_size: int
         compress_ratio: int
-        has_positions: bool
         input_variant: TritonPointerInputVariant
 
     @staticmethod
@@ -462,9 +379,6 @@ class BuildPrefillChunkMetadataKernel(
         # Row-start base for cu_seq_len_ks/ke: local cumulative lens under DCP,
         # aliases cu_compressed_seq_lens_ptr otherwise.
         row_start_cu_compressed_seq_lens_ptr,
-        # Each query token's position, when a request's tokens in
-        # query_start_loc are not its contiguous last ones (ShardQ).
-        positions_ptr,
         # Outputs
         token_to_seq_ptr,
         cu_compressed_seq_len_ks_ptr,
@@ -509,11 +423,7 @@ class BuildPrefillChunkMetadataKernel(
 
             # cu_seq_len_ke: row start + per-token context length. Under DCP the
             # global per-token length is sharded across ranks.
-            if positions_ptr is not None:
-                global_ctx = tl.load(positions_ptr + abs_pos, mask=mask) + 1
-            else:
-                global_ctx = start_pos + 1 + offset
-            len_per_token = global_ctx // COMPRESS_RATIO
+            len_per_token = (start_pos + 1 + offset) // COMPRESS_RATIO
             if DCP_WORLD > 1:
                 # Per-rank local context length under interleave-aware DCP, matching
                 # get_dcp_local_seq_lens. K == 1 reduces to (len + world-1-rank)//world.
@@ -545,7 +455,6 @@ class BuildPrefillChunkMetadataKernel(
         DCP_INTERLEAVE: int,
         BLOCK_SIZE: int,
         COMPRESS_RATIO: int,
-        HAS_POSITIONS: bool,
         input_variant: TritonPointerInputVariant,
     ) -> CompileKey:
         return self.CompileKey(
@@ -556,7 +465,6 @@ class BuildPrefillChunkMetadataKernel(
             dcp_interleave=triton_scalar_specialization_rep(DCP_INTERLEAVE),
             block_size=BLOCK_SIZE,
             compress_ratio=COMPRESS_RATIO,
-            has_positions=HAS_POSITIONS,
             input_variant=input_variant,
         )
 
@@ -570,7 +478,7 @@ class BuildPrefillChunkMetadataKernel(
             get_dcp_group(ParallelGroup.INDEXER).rank_in_group if dcp_world > 1 else 0
         )
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
-        # Prefill queries split by token: model-wide PCP or ShardQ.
+        # Prefill queries split by token: model-wide or attention PCP.
         query_split = (
             vllm_config.parallel_config.for_group(
                 ParallelGroup.ATTENTION
@@ -578,13 +486,10 @@ class BuildPrefillChunkMetadataKernel(
             > 1
         )
         if dcp_world > 1 and query_split:
-            # PCP+DCP prefill constructs a global PCP chunk plan and therefore
-            # dispatches this kernel with already-localized row starts, and a
-            # DCP ShardQ step plans its chunks over a gathered, non-DCP
-            # context. The runtime key is normalized to rank 0/world 1 in those
-            # paths; warm it explicitly so one rank cannot enter a collective
-            # while another rank is still compiling the first real inference
-            # batch.
+            # Under DCP, a rank-local batch plans its prefill chunks over a
+            # gathered, non-DCP context, at rank 0 / world 1. Warm it so one
+            # rank cannot enter a collective while another rank is still
+            # compiling the first real inference batch.
             dcp_cases.append(dict(DCP_RANK=0, DCP_WORLD=1))
         compress_ratios = tuple(
             dict.fromkeys(
@@ -614,8 +519,6 @@ class BuildPrefillChunkMetadataKernel(
             or [dcp_interleave],
             BLOCK_SIZE=self.BLOCK_SIZE,
             COMPRESS_RATIO=list(compress_ratios),
-            # ShardQ passes the query tokens' positions.
-            HAS_POSITIONS=[False, True] if query_split else [False],
             # PCP's global cumulative lengths are the second row of one packed
             # allocation, so their pointer is not always 16-byte aligned.
             # Prefill chunking can independently unalign uncompressed lengths.
@@ -660,7 +563,6 @@ class BuildPrefillChunkMetadataKernel(
             DCP_INTERLEAVE=compile_key.dcp_interleave,
             num_reqs=1,
             COMPRESS_RATIO=compile_key.compress_ratio,
-            positions=int32_ptr if compile_key.has_positions else None,
         )
 
     @kernel_launcher
@@ -681,7 +583,6 @@ class BuildPrefillChunkMetadataKernel(
         *,
         num_reqs: int,
         COMPRESS_RATIO: int,
-        positions: torch.Tensor | None = None,
     ) -> LaunchSpec:
         return (num_reqs,), dict(
             BLOCK_SIZE=self.BLOCK_SIZE,
@@ -693,16 +594,9 @@ class BuildPrefillChunkMetadataKernel(
 class DeepseekV32IndexerPrefillMetadata:
     chunks: list[DeepseekV32IndexerPrefillChunkMetadata]
     max_prefill_seq_len: int = -1
-    # Under ShardQ, the chunks cover the decode tokens and this TP rank's
-    # tokens, gathered compactly in the order their top-k is written: the
-    # indices of those tokens.
-    shardq_gather_indices: torch.Tensor | None = None
-    # The split behind shardq_gather_indices and the requests' query ranges
-    # over those tokens.
-    shardq_split: ShardQSplit | None = None
-    shardq_query_start_loc_cpu: torch.Tensor | None = None
-    # The tokens' rows on the device, uploaded by the first layer to exchange.
-    shardq_rows: torch.Tensor | None = None
+    # Under DCP, the context the chunks score over (see
+    # vllm.v1.attention.ops.gathered_context).
+    gathered_context: "GatheredContext | None" = None
 
 
 @dataclass(slots=True)
@@ -743,6 +637,15 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    # Under attention PCP, this rank's batch, whose rows these are.
+    attention_pcp: AttentionPCPBatch | None = None
+
+    @property
+    def query_rows(self) -> torch.Tensor | None:
+        """Under attention PCP, the step's tokens the rows query (decode tokens
+        in place, then this rank's); None when the query arrives in row
+        order."""
+        return None if self.attention_pcp is None else self.attention_pcp.query_rows
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -987,24 +890,6 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
-def upload_shardq_indices(
-    split: ShardQSplit, query_start_loc_cpu: torch.Tensor, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather indices on the device and query ranges renumbered over them.
-
-    Fresh host memory each step: async scheduling builds the next step before
-    this step's copy runs, which a reused pinned buffer would race with.
-    """
-    num_decode_tokens = split.num_decode_tokens
-    indices = np.concatenate(
-        (np.arange(num_decode_tokens), split.local_token_ids + num_decode_tokens)
-    ).astype(np.int32)
-    renumbered = torch.searchsorted(
-        torch.from_numpy(indices), query_start_loc_cpu, out_int32=True
-    )
-    return async_tensor_h2d(indices, device), renumbered
-
-
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # The indexer opts out of the shared reorder-threshold vote (see __init__),
     # so this is None; its own split uses self.decode_threshold.
@@ -1037,17 +922,26 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        # Whether a main MLA layer reads these indexers' top-k token-sharded.
-        # Under DCP the MLA layer's gathered context plans them instead
-        # (vllm.v1.attention.ops.dcp_shardq).
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq = self.dcp_world_size == 1 and any(
-            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
+        # Plans the rank-local batch when these indexers split prefill tokens
+        # (-pcp.attention).
+        self.plan_rank_local = make_rank_local_planner(
+            self.vllm_config, self.layer_names
         )
-        self.use_sp_shardq = all(
-            getattr(layers.get(name), "use_sp_shardq", False)
-            for name in self.layer_names
-        )
+        # Under DCP, the prefill rows of a rank-local batch score over a
+        # gathered copy of their keys.
+        self.plan_context: GatheredContextPlanner | None = None
+        if self.dcp_world_size > 1 and (self.use_pcp or self.plan_rank_local):
+            from vllm.v1.attention.ops.gathered_context.context import (
+                make_gathered_context_planner,
+            )
+
+            self.plan_context = make_gathered_context_planner(
+                self.kv_cache_spec, self.vllm_config, self.device
+            )
+            if self.plan_context is None:
+                raise NotImplementedError(
+                    "PCP+DCP sparse MLA needs the DCP gathered context."
+                )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1399,49 +1293,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.global_decode_seq_lens_buffer[actual_expanded:num_decode_tokens] = 0
         return self.global_decode_seq_lens_buffer[:num_decode_tokens]
 
-    def _split_pcp_dcp_prefill_chunks(
-        self,
-        row_req_idx: np.ndarray,
-        row_shard_rows: np.ndarray,
-        row_query_lens_cpu: torch.Tensor,
-        max_logits_bytes: int,
-        request_offset: int,
-    ) -> list[tuple[slice, slice]]:
-        """Chunk by request rather than by row, so a split prefill's two rows
-        charge their shared context once, then widen each chunk back to rows.
-
-        `row_shard_rows` holds the whole request's largest DCP shard on
-        every row, so the plan is identical on every PCP rank.
-        """
-        row_bounds = request_row_bounds(row_req_idx)
-        first_rows = row_bounds[:-1]
-        # Each request's context, padded to whole DCP shards.
-        seq_lens = row_shard_rows[first_rows] * self.dcp_world_size
-        # Every rank holds a full-size chunk of a split request (shorter ones
-        # are replicated), so rows x longest row is the same on every rank,
-        # whichever row holds the short tail.
-        row_query_lens = row_query_lens_cpu.numpy()
-        query_lens = np.diff(row_bounds) * np.maximum.reduceat(
-            row_query_lens, first_rows
-        )
-        chunk_specs = self._split_indexer_prefill_chunks(
-            torch.from_numpy(seq_lens.astype(np.int32)),
-            torch.from_numpy(query_lens.astype(np.int32)),
-            self.max_prefill_buffer_size,
-            max_logits_bytes,
-            fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
-        )
-        return [
-            (
-                slice(
-                    request_offset + int(row_bounds[request_slice.start]),
-                    request_offset + int(row_bounds[request_slice.stop]),
-                ),
-                query_slice,
-            )
-            for request_slice, query_slice in chunk_specs
-        ]
-
     def _prefill_split_seq_lens(self, seq_lens_cpu: torch.Tensor) -> torch.Tensor:
         """Per-request KV lengths the prefill chunker budgets logits with;
         subclasses whose logits rows are wider than the context override."""
@@ -1585,26 +1436,36 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode=None,
             )
 
+        batch = (
+            self.plan_rank_local(common_attn_metadata) if self.plan_rank_local else None
+        )
+        step = common_attn_metadata
+        if batch is not None:
+            # Score this rank's rows; every token's keys are written above.
+            common_attn_metadata = batch.common_attn_metadata
+            num_reqs = common_attn_metadata.num_reqs
+            num_tokens = common_attn_metadata.num_actual_tokens
+            query_start_loc = common_attn_metadata.query_start_loc
+            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+            seq_lens = common_attn_metadata.seq_lens
+            block_table = common_attn_metadata.block_table_tensor
+            dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
+
+        # A rank-local batch's prefill segments may be short.
+        rank_local = self.use_pcp or batch is not None
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not self.use_pcp,
+                treat_short_extends_as_decodes=not rank_local,
             )
         )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
-        split = (
-            build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
-            )
-            if self.use_shardq
-            else None
-        )
-        if split is not None and split.sequence_parallel:
+        if batch is not None and batch.sequence_parallel:
             # Score local decode rows through the same causal prefill chunks.
             num_decodes = num_decode_tokens = 0
             num_prefills, num_prefill_tokens = num_reqs, num_tokens
@@ -1624,30 +1485,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
-            positions = shardq_gather_indices = None
-            if split is not None:
-                # Tokens this builder counts as decodes stay in place there.
-                assert num_decode_tokens <= split.num_decode_tokens
-                # Every rank scores every decode token in place, then its own
-                # tokens compactly, in the order the token-sharded attention
-                # reads them.
-                shardq_gather_indices, query_start_loc_cpu = upload_shardq_indices(
-                    split, query_start_loc_cpu[: num_reqs + 1], self.device
-                )
-                # Chunk only these tokens, each at its position, and renumber
-                # the requests' query ranges (the decodes' stay put).
-                token_to_req = torch.searchsorted(
-                    query_start_loc[1 : num_reqs + 1], shardq_gather_indices, right=True
-                )
-                positions = (
-                    shardq_gather_indices
-                    + seq_lens[token_to_req]
-                    - query_start_loc[token_to_req + 1]
-                )
-                query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
-                if split.sequence_parallel:
-                    # Q and head weights already arrive in the local row order.
-                    shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
@@ -1656,54 +1493,33 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            req_idx = None
-            shard_rows = None
-            if self.use_pcp and self.dcp_world_size > 1:
-                # The gathered KV must be packed identically on every PCP rank:
-                # chunk by request from its DCP shard rows, which every rank
-                # holds. A dummy batch bypasses the PCP manager and has one
-                # row per request, so its own extent is the request's.
-                req_idx = common_attn_metadata.req_idx
-                if req_idx is None:
-                    req_idx = np.arange(num_reqs)
-                shard_rows_cpu = common_attn_metadata.dcp_local_seq_lens_cpu_upper_bound
-                if shard_rows_cpu is None:
-                    shard_rows_cpu = get_dcp_local_seq_lens(
-                        seq_lens_cpu,
-                        self.dcp_world_size,
-                        0,
-                        self.cp_kv_cache_interleave_size,
+            gathered_context = None
+            chunk_block_table, chunk_dcp_world_size = block_table, self.dcp_world_size
+            if self.plan_context is not None and rank_local:
+                # The rows score over a gathered, non-DCP copy of their keys.
+                assert self.compress_ratio == 1
+                step_rows = () if batch is None else (step, batch.row_requests)
+                gathered_context = self.plan_context(
+                    common_attn_metadata, num_decodes, *step_rows
+                )
+                if gathered_context is None:
+                    raise NotImplementedError(
+                        "The step's PCP+DCP prefill requests exceed the "
+                        "gathered-context workspace."
                     )
-                shard_rows = shard_rows_cpu.numpy()
-                chunk_specs = self._split_pcp_dcp_prefill_chunks(
-                    req_idx[num_decodes:],
-                    shard_rows[num_decodes:],
-                    prefill_query_lens_cpu,
-                    max_logits_bytes,
-                    request_offset=num_decodes,
-                )
-            else:
-                chunk_specs = self._split_indexer_prefill_chunks(
-                    self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:]),
-                    prefill_query_lens_cpu,
-                    self.max_prefill_buffer_size,
-                    max_logits_bytes,
-                    request_offset=num_decodes,
-                    fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
-                )
+                chunk_block_table = gathered_context.block_table
+                chunk_dcp_world_size = 1
+            chunk_specs = self._split_indexer_prefill_chunks(
+                self._prefill_split_seq_lens(compressed_seq_lens_cpu[num_decodes:]),
+                prefill_query_lens_cpu,
+                self.max_prefill_buffer_size,
+                max_logits_bytes,
+                request_offset=num_decodes,
+                fused_mqa_topk_eligible=self.fused_mqa_topk_eligible,
+            )
 
             chunks = []
             for req_slice, query_slice in chunk_specs:
-                pcp_plan = None
-                if req_idx is not None:
-                    assert shard_rows is not None
-                    pcp_plan = build_pcp_global_chunk_plan(
-                        req_idx[req_slice],
-                        shard_rows[req_slice],
-                        self.dcp_world_size,
-                        self.device,
-                        self.cp_kv_cache_interleave_size,
-                    )
                 metadata = build_prefill_chunk_metadata(
                     req_slice.start,
                     req_slice.stop,
@@ -1712,15 +1528,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     seq_lens,
                     compressed_seq_lens,
                     compressed_seq_lens_cpu,
-                    block_table,
+                    chunk_block_table,
                     self.compress_ratio,
                     query_slice=query_slice,
                     skip_kv_gather=query_slice.start > 0,
-                    dcp_rank=self.dcp_rank,
-                    dcp_world_size=self.dcp_world_size,
+                    dcp_rank=self.dcp_rank if chunk_dcp_world_size > 1 else 0,
+                    dcp_world_size=chunk_dcp_world_size,
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
-                    pcp_plan=pcp_plan,
-                    positions=positions,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -1732,11 +1546,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     if num_prefills > 0
                     else 0
                 ),
-                shardq_gather_indices=shardq_gather_indices,
-                shardq_split=split,
-                shardq_query_start_loc_cpu=query_start_loc_cpu
-                if split is not None
-                else None,
+                gathered_context=gathered_context,
             )
 
         decode_metadata = None
@@ -1938,6 +1748,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
+            attention_pcp=batch,
         )
 
         return attn_metadata
@@ -2012,13 +1823,8 @@ def build_prefill_chunk_metadata(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_kv_cache_interleave_size: int = 1,
-    pcp_plan: PCPGlobalChunkPlan | None = None,
-    positions: torch.Tensor | None = None,
 ) -> DeepseekV32IndexerPrefillChunkMetadata | None:
-    if pcp_plan is not None:
-        total_seq_lens = pcp_plan.total
-    else:
-        total_seq_lens = compressed_seq_lens_cpu[start_idx:end_idx].sum().item()
+    total_seq_lens = compressed_seq_lens_cpu[start_idx:end_idx].sum().item()
     if total_seq_lens == 0:
         return None
 
@@ -2026,22 +1832,15 @@ def build_prefill_chunk_metadata(
     device = block_table.device
     token_to_seq = torch.empty(total_seq_lens, dtype=torch.int32, device=device)
 
-    if pcp_plan is not None:
-        cu_seq_lens = pcp_plan.global_cu
-    else:
-        cu_seq_lens = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
-        # Assigning to slice avoids cpu sync.
-        cu_seq_lens[:1] = 0
-        torch.cumsum(compressed_seq_lens[start_idx:end_idx], dim=0, out=cu_seq_lens[1:])
+    cu_seq_lens = torch.empty(num_reqs + 1, dtype=torch.int32, device=device)
+    # Assigning to slice avoids cpu sync.
+    cu_seq_lens[:1] = 0
+    torch.cumsum(compressed_seq_lens[start_idx:end_idx], dim=0, out=cu_seq_lens[1:])
 
     local_cu_seq_lens = cu_seq_lens
     local_total_seq_lens = total_seq_lens
     max_local_total_seq_lens = total_seq_lens
-    if pcp_plan is not None:
-        local_cu_seq_lens = pcp_plan.padded_local_cu
-        local_total_seq_lens = pcp_plan.padded_local_total
-        max_local_total_seq_lens = pcp_plan.padded_local_total
-    elif dcp_world_size > 1:
+    if dcp_world_size > 1:
         # Per-rank local KV length under interleave-aware DCP sharding, shape
         # [num_reqs, dcp_world_size]. Reuse the canonical CP helper so the
         # sharding matches the rest of the DCP pipeline (decode/prefill).
@@ -2069,14 +1868,6 @@ def build_prefill_chunk_metadata(
     query_start_loc = (
         query_start_loc[start_idx : end_idx + 1] - query_start_loc[start_idx]
     )
-    if positions is not None:
-        positions = positions[
-            query_start_loc_cpu[start_idx] : query_start_loc_cpu[end_idx]
-        ]
-        if positions.data_ptr() % 16:
-            # The kernel is warmed up for a 16-byte aligned pointer; leading
-            # decode tokens shift a chunk's slice off it.
-            positions = positions.clone()
 
     total_query_len = int(
         (query_start_loc_cpu[end_idx] - query_start_loc_cpu[start_idx]).item()
@@ -2096,33 +1887,24 @@ def build_prefill_chunk_metadata(
     cu_seq_len_ks = torch.empty(output_query_len, dtype=torch.int32, device=device)
     cu_seq_len_ke = torch.empty(output_query_len, dtype=torch.int32, device=device)
 
-    if pcp_plan is not None:
-        row_start_cu = pcp_plan.row_start_cu
-        kernel_dcp_rank, kernel_dcp_world = 0, 1
-    else:
-        # Under DCP the kernel writes this rank's local row bounds into
-        # cu_seq_len_ks/ke; otherwise local_cu_seq_lens aliases cu_seq_lens.
-        row_start_cu = local_cu_seq_lens
-        kernel_dcp_rank, kernel_dcp_world = dcp_rank, dcp_world_size
+    # Under DCP the kernel writes this rank's local row bounds into
+    # cu_seq_len_ks/ke; otherwise local_cu_seq_lens aliases cu_seq_lens.
     _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
         query_start_loc,
         uncompressed_seq_lens[start_idx:end_idx],
         cu_seq_lens,
-        row_start_cu,
+        local_cu_seq_lens,
         token_to_seq,
         cu_seq_len_ks,
         cu_seq_len_ke,
         qs_start,
         qs_stop,
-        kernel_dcp_rank,
-        kernel_dcp_world,
+        dcp_rank,
+        dcp_world_size,
         cp_kv_cache_interleave_size,
         num_reqs=num_reqs,
         COMPRESS_RATIO=compress_ratio,
-        positions=positions,
     )
-
-    pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
@@ -2133,7 +1915,6 @@ def build_prefill_chunk_metadata(
         token_end = query_start_loc_cpu[end_idx].item()
 
     return DeepseekV32IndexerPrefillChunkMetadata(
-        pcp_deinterleave_idx=pcp_deinterleave_idx,
         cu_seqlen_ks=cu_seq_len_ks,
         cu_seqlen_ke=cu_seq_len_ke,
         cu_seq_lens=cu_seq_lens,

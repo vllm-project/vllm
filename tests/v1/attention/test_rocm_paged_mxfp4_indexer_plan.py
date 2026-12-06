@@ -456,25 +456,32 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         assert out.decode.requires_padding == ref.decode.requires_padding
 
 
-def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
-    """Under ShardQ the chunks cover this rank's tokens, so they are planned on
-    the renumbered query ranges; the rank holds none of the first request."""
+def test_prefill_plans_on_attention_pcp_rows(monkeypatch):
+    """Under attention PCP the chunks cover this rank's rows, so they are
+    planned on the rank-local batch's query ranges, not the step's; the rank
+    holds no row of the step's first request."""
     chunks = [
-        _chunk(BLOCK_TABLE[0:2], 0, 0, 3, [1, 2, 3]),
-        _chunk(BLOCK_TABLE[2:3], 2, 3, 7, [1, 2, 3, 4]),
+        _chunk(BLOCK_TABLE[0:1], 0, 0, 3, [1, 2, 3]),
+        _chunk(BLOCK_TABLE[1:2], 1, 3, 7, [1, 2, 3, 4]),
     ]
+    local_query_start_loc = torch.tensor([0, 3, 7], dtype=torch.int32)
+    local = types.SimpleNamespace(
+        num_reqs=2,
+        seq_lens=SEQ_LENS[1:3],
+        seq_lens_cpu_upper_bound=SEQ_LENS[1:3],
+        query_start_loc=local_query_start_loc,
+        query_start_loc_cpu=local_query_start_loc,
+    )
     base = DeepseekV32IndexerMetadata(
-        seq_lens=SEQ_LENS[:3],
+        seq_lens=SEQ_LENS[1:3],
         max_seq_len=64,
         slot_mapping=torch.zeros(16),
         num_decodes=0,
         num_decode_tokens=0,
-        num_prefills=3,
-        num_prefill_tokens=16,
-        prefill=types.SimpleNamespace(
-            chunks=chunks,
-            shardq_query_start_loc_cpu=torch.tensor([0, 0, 3, 7], dtype=torch.int32),
-        ),
+        num_prefills=2,
+        num_prefill_tokens=7,
+        prefill=types.SimpleNamespace(chunks=chunks),
+        attention_pcp=types.SimpleNamespace(common_attn_metadata=local),
     )
     monkeypatch.setattr(DeepseekV32IndexerMetadataBuilder, "build", lambda *a: base)
     builder = object.__new__(RocmMxfp4IndexerMetadataBuilder)
@@ -486,13 +493,14 @@ def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
         device=torch.device("cpu"),
     )
     query_start_loc = torch.tensor([0, 2, 8, 16], dtype=torch.int32)
-    cm = types.SimpleNamespace(
+    step = types.SimpleNamespace(
         num_reqs=3,
         seq_lens=SEQ_LENS[:3],
         seq_lens_cpu_upper_bound=SEQ_LENS[:3],
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
     )
-    plans = builder.build(0, cm).prefill_plans
-    assert [p.requests for p in plans] == [[(0, 3, 1)], [(0, 4, 0)]]
-    assert [p.query_start_loc.tolist() for p in plans] == [[0, 0, 3], [0, 4]]
+    plans = builder.build(0, step).prefill_plans
+    assert [p.requests for p in plans] == [[(0, 3, 0)], [(0, 4, 0)]]
+    assert [p.query_start_loc.tolist() for p in plans] == [[0, 3], [0, 4]]
+    assert [p.context_lens.tolist() for p in plans] == [[5], [6]]

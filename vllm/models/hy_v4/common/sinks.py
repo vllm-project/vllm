@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Full-head attention sinks for HY4 ShardQ prefill."""
+"""Full-head attention sinks for HY4 attention PCP prefill."""
 
 import torch
 

@@ -181,7 +181,6 @@ def _run_rank(config, spec, layer_name, group, rank, q, kv_cache_src, k_scale):
         slot_mapping=torch.arange(NUM_REQS * qlen, dtype=torch.int64, device=device),
         causal=True,
         dcp_local_seq_lens=local_lens.to(device),
-        dcp_local_seq_lens_cpu_upper_bound=local_lens,
     )
 
     group.rank_in_group = group.rank = group.local_rank = rank

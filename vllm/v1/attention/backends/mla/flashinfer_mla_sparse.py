@@ -793,8 +793,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
     lse_base_on_e: bool = False
-    supports_shardq: ClassVar[bool] = True
-    supports_dcp_shardq: ClassVar[bool] = True
+    supports_attention_pcp: ClassVar[bool] = True
+    supports_gathered_context: ClassVar[bool] = True
     # fp8 query quantization is required when using fp8 kv_cache,
     # as the TRTLLM-GEN sparse MLA kernel requires matching dtypes
     # for query and kv_cache (mixed bf16+fp8 is not supported).
@@ -899,12 +899,12 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         if not self.use_prims_ts:
             return
         heads = self.num_heads * self.dcp_world_size
-        # ShardQ steps attend their token slice with every PCP rank's heads.
+        # Attention PCP steps attend their rows with every PCP rank's heads.
         qp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
-        shardq_heads = self.num_heads * qp_size
+        rows_heads = self.num_heads * qp_size
         # Plan (and compile) every row capacity before serving starts.
         if self.topk_indices_buffer is not None:
-            for num_heads in {heads, shardq_heads} if self.use_shardq else {heads}:
+            for num_heads in {heads, rows_heads} if self.use_attention_pcp else {heads}:
                 self._get_prims_ts_plans(
                     torch.device(
                         current_platform.device_type,
@@ -916,16 +916,16 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # Claim the transient peak of one long prefill step in the profile run:
         # one chunk's query, output and LSE, and, for a step of
         # several chunks, the step output.
-        # A ShardQ step attends only this rank's token slice, with every head.
+        # An attention PCP step attends only this rank's rows, with every head.
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         steps = [(max_tokens, heads)]
-        if self.use_shardq:
+        if self.use_attention_pcp:
             # A rank owns at most two chunks of ceil(n / (2 * qp)) per
-            # request (allocate_shardq_buffers).
+            # request (allocate_attention_pcp_buffers).
             max_reqs = vllm_config.scheduler_config.max_num_seqs
             rank_tokens = min(max_tokens, -(-max_tokens // qp_size) + 2 * max_reqs)
-            steps.append((rank_tokens, shardq_heads))
+            steps.append((rank_tokens, rows_heads))
         peak = max(self._prims_ts_peak_bytes(*step) for step in steps)
         _ = torch.empty(peak, dtype=torch.uint8, device=current_platform.device_type)
 

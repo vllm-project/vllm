@@ -59,8 +59,8 @@ steps:
         tests/v1/attention/test_mla_backends.py
         tests/v1/attention/test_sparse_mla_backends.py
 
-- label: ":nvidia: (B200) ShardQ Metadata"
-  key: shardq-metadata-b200
+- label: ":nvidia: (B200) Attention PCP Metadata"
+  key: attention-pcp-metadata-b200
   automatic_shard: true
   device: b200-k8s
   num_gpus: 2
@@ -69,10 +69,10 @@ steps:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention/
     - vllm/v1/attention/
-    - tests/v1/attention/test_shardq.py
+    - tests/v1/attention/test_attention_pcp.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split
+    - pytest -v -s tests/v1/attention/test_attention_pcp.py -k builder_selects_mqa_for_attention_pcp_rows
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200

@@ -1808,7 +1808,6 @@ def common_metadata(contexts, q, table, slots, world=1, rank=0):
         slot_mapping=slots,
         seq_lens_cpu_upper_bound=seq_lens,
         dcp_local_seq_lens=None if local is None else local.cuda(),
-        dcp_local_seq_lens_cpu_upper_bound=local,
     )
 
 

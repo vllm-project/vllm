@@ -2067,13 +2067,13 @@ class VllmConfig:
             and self.model_config is not None
             and hasattr(self.model_config.hf_text_config, "index_topk")
             and parallel_config.prefill_context_parallel_size == 1
-            # DCP ShardQ splits the tokens across the DCP group, which the
+            # Under DCP the attention PCP group is the DCP group, which the
             # indexer's must match.
             and dcp in (1, tp)
             and indexer.decode_context_parallel_size == dcp
         ):
             # Sparse-MLA (DSA) attention splits prefill queries by token across
-            # the TP ranks (ShardQ).
+            # the TP ranks.
             parallel_config.prefill_context_parallel_group_sizes.setdefault(
                 ParallelGroup.ATTENTION, tp
             )

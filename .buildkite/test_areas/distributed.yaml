@@ -575,8 +575,8 @@ steps:
       - VLLM_LOGGING_LEVEL=DEBUG python3 examples/features/data_parallel/data_parallel_offline.py --model=Qwen/Qwen1.5-MoE-A2.7B -tp=1 -dp=2 --max-model-len=2048 --all2all-backend=deepep_high_throughput
       - VLLM_LOGGING_LEVEL=DEBUG python3 examples/features/data_parallel/data_parallel_offline.py --model=Qwen/Qwen1.5-MoE-A2.7B -tp=1 -dp=2 --max-model-len=2048 --all2all-backend=allgather_reducescatter --disable-nccl-for-dp-synchronization
 
-- label: ":nvidia: (H100) ShardQ Sequence Parallel"
-  key: deepseek-shardq-sequence-parallel
+- label: ":nvidia: (H100) Attention PCP Sequence Parallel"
+  key: deepseek-attention-pcp-sequence-parallel
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -594,20 +594,20 @@ steps:
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/layers/attention/
   - vllm/model_executor/models/deepseek_v2.py
-  - vllm/v1/attention/ops/shardq.py
+  - vllm/v1/attention/ops/attention_pcp.py
   - vllm/v1/attention/backends/mla/
   - vllm/lora/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/config/speculative.py
   - vllm/config/attention.py
-  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
-  - tests/models/hy_v4/test_shardq_sinks.py
+  - tests/models/deepseek_v32/test_attention_pcp_sequence_parallel.py
+  - tests/models/hy_v4/test_attention_pcp_sinks.py
   - tests/models/hy_v4/test_sequence_parallel.py
   commands:
   - >-
     pytest -v -s
-    tests/models/deepseek_v32/test_shardq_sequence_parallel.py
-    tests/models/hy_v4/test_shardq_sinks.py
+    tests/models/deepseek_v32/test_attention_pcp_sequence_parallel.py
+    tests/models/hy_v4/test_attention_pcp_sinks.py
     tests/models/hy_v4/test_sequence_parallel.py
   mirror:
     amd:
@@ -627,7 +627,7 @@ steps:
       - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
       - vllm/v1/attention/backends/mla/indexer.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
-      - vllm/v1/attention/ops/shardq.py
+      - vllm/v1/attention/ops/attention_pcp.py
       - vllm/v1/worker/gpu/spec_decode/dfly/
       - vllm/models/common/ops/sequence_parallel.py
       - vllm/config/attention.py
@@ -635,11 +635,11 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - tests/utils.py
-      - tests/models/hy_v4/test_shardq_sinks.py
+      - tests/models/hy_v4/test_attention_pcp_sinks.py
       - tests/models/hy_v4/test_sequence_parallel.py
       - tests/models/test_hyv4_rocm.py
       commands:
-      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_shardq_sinks.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_attention_pcp_sinks.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
 
@@ -654,7 +654,7 @@ steps:
   commands:
     - pytest -v -s tests/distributed/test_context_parallel.py
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
-    - pytest -v -s tests/v1/attention/test_shardq.py
+    - pytest -v -s tests/v1/attention/test_attention_pcp.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
     - pytest -v -s tests/v1/distributed/test_dbo.py
     - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py

@@ -433,7 +433,7 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
     }
 
 
-# PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
+# PCP+DCP and DCP attention PCP steps launch the normalized rank 0 / world 1 key.
 @pytest.mark.parametrize(
     "pcp,attention_pcp,normalized", [(4, None, True), (1, 4, True), (1, 1, False)]
 )
@@ -787,19 +787,6 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
         full_context=pcp > 1 or dcp == 1,
     )
     assert builder.fused_mqa_topk_eligible is eligible
-    if pcp > 1 and dcp > 1:
-        import numpy as np
-
-        context = max_model_len // compress_ratio
-        chunks = builder._split_pcp_dcp_prefill_chunks(
-            np.array([0]),
-            np.array([context // dcp]),
-            torch.tensor([64]),
-            max_logits_bytes=8 * context * 4,
-            request_offset=0,
-        )
-        lengths = [64] if eligible else [8] * 8
-        assert [q.stop - q.start for _, q in chunks] == lengths
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():

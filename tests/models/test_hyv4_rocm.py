@@ -237,7 +237,7 @@ def _small_hyv4_dfly_config(config):
 
 def _small_hyv4_long_config(config):
     _small_hyv4_dfly_config(config)
-    # ShardQ needs fewer than 16 heads per rank; 16 heads give 8 at TP2.
+    # Attention PCP needs fewer than 16 heads per rank; 16 heads give 8 at TP2.
     config.update({"num_attention_heads": 16})
     return config
 
@@ -359,8 +359,8 @@ _E2E_CASES["hy4-flash-fp8-ds-mla"] = replace(
     },
 )
 # TP2 only: the long prompt's second chunk has at least IHC_SP_MIN_TOKENS and
-# sparse_mla_shard_q_min_tokens tokens and runs past index_topk, so it engages
-# iHC SP and ShardQ.
+# sparse_mla_attention_pcp_min_tokens tokens and runs past index_topk, so it
+# engages iHC SP and attention PCP.
 _ALL_CASES = {
     **_E2E_CASES,
     "hy4-long": replace(

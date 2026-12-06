@@ -133,7 +133,7 @@ def test_rocm_index_conversion_respects_packed_valid_counts():
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def _cpu_token_to_req(metadata):
+def _cpu_token_to_req(metadata, rows=False):
     return torch.repeat_interleave(
         torch.arange(metadata.num_reqs, dtype=torch.int32),
         metadata.query_start_loc_cpu.diff(),
@@ -157,8 +157,8 @@ def _make_builder(max_num_batched_tokens: int = 8):
     # SparseMLACommonMetadataBuilder state consumed by its build() method.
     builder.cp_kv_cache_interleave_size = 1
     builder.use_pcp = False
-    builder.use_shardq = False
-    builder.dcp_shardq = None
+    builder.plan_rank_local = None
+    builder.plan_context = None
     builder._prefill_backend = None
 
     builder._build_req_id_per_token = _cpu_token_to_req  # type: ignore[method-assign]
@@ -557,7 +557,7 @@ def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
 
     monkeypatch.setattr(
         sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
+        "_build_batch",
         lambda *args, **kwargs: metadata,
     )
     sparse_call: dict[str, torch.Tensor] = {}
@@ -644,7 +644,7 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
 
     monkeypatch.setattr(
         sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
+        "_build_batch",
         lambda *args, **kwargs: metadata,
     )
     sparse_call: dict[str, torch.Tensor] = {}
@@ -889,7 +889,7 @@ def test_sparse_metadata_workload_length_dtype_matrix(
     )
     monkeypatch.setattr(
         sparse_mod.SparseMLACommonMetadataBuilder,
-        "build",
+        "_build_batch",
         lambda *args, **kwargs: metadata,
     )
     monkeypatch.setattr(

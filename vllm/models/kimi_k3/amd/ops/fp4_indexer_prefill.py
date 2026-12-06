@@ -94,7 +94,6 @@ def prepare_prefill_metadata(metadata, world, rank, interleave):
     return FP4PrefillMetadata(
         chunks=metadata.chunks,
         max_prefill_seq_len=metadata.max_prefill_seq_len,
-        shardq_gather_indices=metadata.shardq_gather_indices,
         plans=[
             _prepare_chunk(chunk, world, rank, interleave) for chunk in metadata.chunks
         ],

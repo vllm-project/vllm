@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ShardQ token split and exchanges (vllm/v1/attention/ops/shardq.py)."""
+"""Attention PCP batches and exchanges (vllm/v1/attention/ops/attention_pcp.py)."""
 
 from types import SimpleNamespace
 
@@ -30,12 +30,11 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.attention.ops import shardq
-from vllm.v1.attention.ops.shardq import (
-    ShardQMetadata,
-    allocate_shardq_buffers,
-    build_shardq_split,
-    can_use_sequence_parallel_shardq,
+from vllm.v1.attention.ops import attention_pcp
+from vllm.v1.attention.ops.attention_pcp import (
+    allocate_attention_pcp_buffers,
+    build_attention_pcp_batch,
+    can_use_sequence_parallel,
     remap_parallelism,
     sequence_parallel_split,
     zigzag_split,
@@ -46,18 +45,15 @@ from vllm.v1.attention.ops.shardq import (
 @pytest.mark.parametrize("world", [2, 4, 8])
 def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
     """No query may change owners between the SP projection and attention."""
-    split = sequence_parallel_split(num_tokens, world)
+    token_ids, num_tokens_per_rank = sequence_parallel_split(num_tokens, world)
     chunk = -(-num_tokens // world)
-    assert split.num_decode_tokens == 0
-    assert split.sequence_parallel
-    shards = np.split(split.token_ids, np.cumsum(split.num_tokens_per_rank)[:-1])
+    shards = np.split(token_ids, np.cumsum(num_tokens_per_rank)[:-1])
     for rank, ids in enumerate(shards):
         np.testing.assert_array_equal(
             ids, np.arange(num_tokens)[rank * chunk : (rank + 1) * chunk]
         )
 
 
-@pytest.mark.parametrize("sequence_parallel", [False, True])
 @pytest.mark.parametrize(
     "num_tokens,input_tokens,mode,prefill_limit,capture_limit,expected",
     [
@@ -72,8 +68,7 @@ def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
         (2048, 2048, CUDAGraphMode.NONE, 2048, 2048, True),
     ],
 )
-def test_sp_shardq_requires_matching_projection_layout(
-    sequence_parallel,
+def test_sp_requires_matching_projection_layout(
     num_tokens,
     input_tokens,
     mode,
@@ -95,9 +90,21 @@ def test_sp_shardq_requires_matching_projection_layout(
         max_prefill_cudagraph_capture_tokens=prefill_limit,
         max_cudagraph_capture_size=capture_limit,
     )
-    assert can_use_sequence_parallel_shardq(
-        sequence_parallel, metadata, compilation, 2
-    ) == (sequence_parallel and expected)
+    assert can_use_sequence_parallel(metadata, compilation, 2) == expected
+
+
+def _single_request(tokens: int, input_tokens: int):
+    """A step of one request past the top-k, its slot mapping padded to
+    `input_tokens` rows as DP padding leaves it."""
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[tokens + 128], query_lens=[tokens]),
+        block_size=16,
+        device=torch.device("cuda"),
+    )
+    common.slot_mapping = torch.nn.functional.pad(
+        common.slot_mapping, (0, input_tokens - tokens), value=-1
+    )
+    return common
 
 
 def _sp_projection_round_trip(rank, world, port, model_path):
@@ -107,7 +114,9 @@ def _sp_projection_round_trip(rank, world, port, model_path):
 
     torch.accelerator.set_device_index(rank)
     config = VllmConfig(model_config=ModelConfig(model=model_path))
-    config.attention_config.sparse_mla_shard_q_min_tokens = 1
+    config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
+    # Captured projections keep the full-token layout.
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world
@@ -140,19 +149,14 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                 torch.testing.assert_close(
                     sp_all_gather(local)[:tokens], hidden, rtol=0, atol=0
                 )
-                split = sequence_parallel_split(tokens, world)
-                metadata = ShardQMetadata(
-                    num_decode_tokens=0,
-                    num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
-                    token_ids=torch.from_numpy(split.token_ids).cuda(),
-                    rank_offsets=torch.from_numpy(
-                        np.r_[0, np.cumsum(split.num_tokens_per_rank)]
-                    ).cuda(),
-                    sequence_parallel=True,
+                batch = build_attention_pcp_batch(
+                    _single_request(tokens, tokens), config, sequence_parallel=True
                 )
+                assert batch is not None and batch.sequence_parallel
+                assert batch.query_rows is None
                 local_q = full_proj(local)[0].view(-1, 8, 4)
-                local_q = local_q[: split.num_tokens_per_rank[rank]]
-                restored = remap_parallelism(local_q, attention, q_proj, metadata)
+                local_q = local_q[: batch.num_tokens_per_rank[rank]]
+                restored = remap_parallelism(local_q, attention, q_proj, batch)
                 expected = head_proj(hidden)[0].view(tokens, 8 // world, 4)
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
 
@@ -207,41 +211,28 @@ def _sp_projection_round_trip(rank, world, port, model_path):
             # The last microbatch has 2000/3000 real tokens, respectively.
             # Also retain SP when extra padding leaves TP boundaries unchanged.
             for tokens, padded_tokens in ((2000, 3000), (3000, 3000), (2001, 2002)):
-                common = create_common_attn_metadata(
-                    BatchSpec(seq_lens=[tokens + 128], query_lens=[tokens]),
-                    block_size=16,
-                    device=torch.device("cpu"),
+                batch = build_attention_pcp_batch(
+                    _single_request(tokens, padded_tokens),
+                    config,
+                    sequence_parallel=True,
                 )
-                common.slot_mapping = torch.nn.functional.pad(
-                    common.slot_mapping, (0, padded_tokens - tokens), value=-1
-                )
-                split = build_shardq_split(common, config, sequence_parallel=True)
-                assert split is not None
-                metadata = ShardQMetadata(
-                    num_decode_tokens=split.num_decode_tokens,
-                    num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
-                    token_ids=torch.from_numpy(split.token_ids).cuda(),
-                    rank_offsets=torch.from_numpy(
-                        np.r_[0, np.cumsum(split.num_tokens_per_rank)]
-                    ).cuda(),
-                    sequence_parallel=split.sequence_parallel,
-                )
+                assert batch is not None
                 # Unique, exactly representable rows expose lost or mislabeled Q.
                 hidden = torch.arange(padded_tokens, device="cuda").float()
                 hidden[tokens:] = -1
                 hidden = hidden[:, None].expand(-1, 8).contiguous()
                 local = sp_shard(hidden)
-                if split.sequence_parallel:
+                if batch.sequence_parallel:
                     q = full_proj(local)[0].view(-1, 8, 4)
-                    q = q[: split.num_tokens_per_rank[rank]]
+                    q = q[: batch.num_tokens_per_rank[rank]]
                 else:
                     gathered = sp_all_gather(local)[:tokens]
                     q = head_proj(gathered)[0].view(tokens, 8 // world, 4)
-                    q = remap_parallelism(q, q_proj, attention, metadata)
-                restored = remap_parallelism(q, attention, q_proj, metadata)
+                    q = remap_parallelism(q, q_proj, attention, batch)
+                restored = remap_parallelism(q, attention, q_proj, batch)
                 expected = full_proj(hidden[:tokens])[0].view(tokens, 8, 4)
                 torch.testing.assert_close(
-                    q, expected[metadata.local_token_ids], rtol=0, atol=0
+                    q, expected[batch.local_token_ids], rtol=0, atol=0
                 )
                 torch.testing.assert_close(
                     restored,
@@ -249,7 +240,7 @@ def _sp_projection_round_trip(rank, world, port, model_path):
                     rtol=0,
                     atol=0,
                 )
-                assert split.sequence_parallel == (tokens != 2000)
+                assert batch.sequence_parallel == (tokens != 2000)
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
@@ -289,57 +280,133 @@ def test_zigzag_split_partitions_tokens(world, lens):
     assert max(positions) - min(positions) <= sum(4 * n for n in lens)
 
 
-@pytest.mark.parametrize("num_spec", [0, 2])
-def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
-    """The MLA and indexer builders derive the same split from the batch:
-    requests of at most 1 + num_spec tokens stay head-sharded, and the tokens
-    after them are split once they reach sparse_mla_shard_q_min_tokens and a
-    request is longer than the top-k."""
+def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
+    """A config for build_attention_pcp_batch, as rank `rank` of a `world`-rank
+    attention PCP group."""
     monkeypatch.setattr(
-        shardq,
+        attention_pcp,
         "get_pcp_group",
-        lambda _: SimpleNamespace(world_size=4, rank_in_group=1),
+        lambda _: SimpleNamespace(world_size=world, rank_in_group=rank),
     )
+    return SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+        speculative_config=(
+            SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+        ),
+        attention_config=SimpleNamespace(
+            sparse_mla_attention_pcp_min_tokens=min_tokens
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=index_topk)
+        ),
+    )
+
+
+@pytest.mark.parametrize("num_spec", [0, 2])
+def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
+    """The MLA and indexer builders derive the same batch from the step:
+    requests of at most 1 + num_spec tokens stay head-sharded, and the tokens
+    after them are split once they reach sparse_mla_attention_pcp_min_tokens,
+    a request is longer than the top-k and, under DCP, their requests fit the
+    gathered context's pages."""
+    vllm_config = _pcp_config(monkeypatch, 4, 1, 9100, 5299, num_spec)
     query_lens = [1 + num_spec] * 3 + [100, 5000, 4000]
     metadata = create_common_attn_metadata(
         BatchSpec(seq_lens=[q + 300 for q in query_lens], query_lens=query_lens),
         block_size=16,
         device=torch.device("cpu"),
     )
-    attention_config = SimpleNamespace(sparse_mla_shard_q_min_tokens=9100)
-    hf_config = SimpleNamespace(index_topk=5299)
-    vllm_config = SimpleNamespace(
-        compilation_config=CompilationConfig(),
-        speculative_config=(
-            SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
-        ),
-        attention_config=attention_config,
-        model_config=SimpleNamespace(hf_text_config=hf_config),
-    )
-    split = build_shardq_split(metadata, vllm_config)
-    assert split is not None
-    assert split.num_decode_tokens == 3 * (1 + num_spec)
-    assert split.num_tokens_per_rank.sum() == 9100
-    hf_config.index_topk = 5300
-    assert build_shardq_split(metadata, vllm_config) is None
-    hf_config.index_topk = 5299
-    attention_config.sparse_mla_shard_q_min_tokens = 9101
-    assert build_shardq_split(metadata, vllm_config) is None
+    batch = build_attention_pcp_batch(metadata, vllm_config)
+    assert batch is not None
+    assert batch.num_decodes == 3
+    assert batch.num_decode_tokens == 3 * (1 + num_spec)
+    assert sum(batch.num_tokens_per_rank) == 9100
+    # The prefill requests take 7 + 83 + 68 64-token pages.
+    for pages, fits in ((158, True), (157, False)):
+        batch = build_attention_pcp_batch(
+            metadata, vllm_config, max_context_pages=pages
+        )
+        assert (batch is not None) == fits
+    vllm_config.model_config.hf_text_config.index_topk = 5300
+    assert build_attention_pcp_batch(metadata, vllm_config) is None
+    vllm_config.model_config.hf_text_config.index_topk = 5299
+    vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens = 9101
+    assert build_attention_pcp_batch(metadata, vllm_config) is None
     # Five tokens split into eight chunks, three of them empty, leaving rank 2
     # without tokens.
-    attention_config.sparse_mla_shard_q_min_tokens = 1
+    vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
     short = create_common_attn_metadata(
         BatchSpec(seq_lens=[5300], query_lens=[5]),
         block_size=16,
         device=torch.device("cpu"),
     )
-    assert build_shardq_split(short, vllm_config) is None
+    assert build_attention_pcp_batch(short, vllm_config) is None
 
 
-def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
+# Two decodes, then requests of 8 tokens after 100 and 4 after 16.
+_STEP = BatchSpec(seq_lens=[50, 60, 108, 20], query_lens=[1, 1, 8, 4])
+
+
+@pytest.mark.parametrize(
+    "sequence_parallel,rows,query_start_loc,seq_lens,query_rows",
+    [
+        # Zigzag over 2 ranks: rank 0 owns the first and last quarter of each
+        # request, a row per contiguous run.
+        (
+            False,
+            [0, 1, 2, 2, 3, 3],
+            [0, 1, 2, 4, 6, 7, 8],
+            [50, 60, 102, 108, 17, 20],
+            [0, 1, 2, 3, 8, 9, 10, 13],
+        ),
+        # Sequence parallel: rank 0 owns the step's first half, decodes
+        # included, and the query arrives split.
+        (True, [0, 1, 2], [0, 1, 2, 7], [50, 60, 105], None),
+    ],
+)
+def test_attention_pcp_batch_rank_local_rows(
+    monkeypatch, sequence_parallel, rows, query_start_loc, seq_lens, query_rows
+):
+    """The rank-local batch keeps the decode rows, then a row per run of this
+    rank's tokens of a request, each attending its request's context up to its
+    last token, while the KV writes keep the step's slot mapping."""
+    vllm_config = _pcp_config(monkeypatch, 2, 0, 1, 64)
+    step = create_common_attn_metadata(_STEP, 16, torch.device("cpu"))
+    batch = build_attention_pcp_batch(step, vllm_config, sequence_parallel)
+    assert batch is not None and batch.sequence_parallel == sequence_parallel
+    num_decodes = 0 if sequence_parallel else 2
+    assert (batch.num_decodes, batch.num_decode_tokens) == (num_decodes,) * 2
+    assert batch.num_tokens_per_rank == ([7, 7] if sequence_parallel else [6, 6])
+    local = batch.common_attn_metadata
+    np.testing.assert_array_equal(batch.row_requests, rows)
+    np.testing.assert_array_equal(local.req_idx, rows)
+    assert local.num_reqs == len(rows)
+    assert local.num_actual_tokens == query_start_loc[-1]
+    assert local.max_query_len == max(np.diff(query_start_loc))
+    for qsl in (local.query_start_loc, local.query_start_loc_cpu):
+        assert qsl.tolist() == query_start_loc
+    for lens in (local.seq_lens, local.seq_lens_cpu_upper_bound):
+        assert lens is not None and lens.tolist() == seq_lens
+    np.testing.assert_array_equal(
+        local.request_seq_lens_cpu, np.array(_STEP.seq_lens)[rows]
+    )
+    assert torch.equal(local.block_table_tensor, step.block_table_tensor[rows])
+    assert local.slot_mapping is step.slot_mapping
+    if query_rows is None:
+        assert batch.query_rows is None
+    else:
+        assert batch.query_rows is not None
+        assert batch.query_rows.tolist() == query_rows
+        # The decode tokens stay in place, then this rank's.
+        assert (batch.local_token_ids + num_decodes).tolist() == query_rows[2:]
+
+
+def _round_trip(rank, world, port, model_path, use_sm, q_dtype, num_decode_tokens):
     torch.accelerator.set_device_index(rank)
     device = torch.device(current_platform.device_type, rank)
-    vllm_config = VllmConfig()
+    vllm_config = VllmConfig(model_config=ModelConfig(model=model_path))
+    vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
     vllm_config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world
@@ -360,33 +427,37 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
         num_tokens = num_decode_tokens + sum(lens)
         vllm_config.scheduler_config.max_num_batched_tokens = num_tokens
         if use_sm:
-            allocate_shardq_buffers(
+            allocate_attention_pcp_buffers(
                 vllm_config, heads, dim, 512, q_dtype, torch.bfloat16
             )
         all_heads = world * heads
         full = torch.randn(num_tokens, all_heads, dim, device=device).to(q_dtype)
-        token_ids, num_tokens_per_rank = zigzag_split(np.array(lens), world)
-        shardq = ShardQMetadata(
-            num_decode_tokens=num_decode_tokens,
-            num_tokens_per_rank=num_tokens_per_rank.tolist(),
-            token_ids=torch.from_numpy(token_ids).to(device),
-            rank_offsets=torch.from_numpy(np.r_[0, np.cumsum(num_tokens_per_rank)]).to(
-                device
+        # Single-token decodes, then prefills past the top-k.
+        step = create_common_attn_metadata(
+            BatchSpec(
+                seq_lens=[10] * num_decode_tokens + [n + 200 for n in lens],
+                query_lens=[1] * num_decode_tokens + lens,
             ),
+            64,
+            device,
         )
+        batch = build_attention_pcp_batch(step, vllm_config)
+        assert batch is not None
+        assert batch.num_decode_tokens == num_decode_tokens
         local_heads = full[:, rank * heads : (rank + 1) * heads].contiguous()
         for _ in range(2):  # The second pass reuses the symmetric buffers.
-            sharded = remap_parallelism(local_heads, q_proj, attention, shardq)
+            sharded = remap_parallelism(local_heads, q_proj, attention, batch)
             # Bitwise, as the exchanges only move bytes (and fp8 lacks
-            # torch.equal).
-            expected = full[num_decode_tokens:][shardq.local_token_ids]
+            # torch.equal). The rank-local batch queries the same tokens.
+            assert batch.query_rows is not None
+            expected = full[batch.query_rows[num_decode_tokens:]]
             assert torch.equal(sharded.view(torch.uint8), expected.view(torch.uint8))
             # Attention outputs are a head-padded slice; unshard reads its
             # strides.
             padded = torch.zeros(sharded.shape[0], all_heads + 8, 512, device=device)
             padded[:, :all_heads] = sharded[..., :512].float()
             out = padded.bfloat16()[:, :all_heads]
-            restored = remap_parallelism(out, attention, q_proj, shardq)
+            restored = remap_parallelism(out, attention, q_proj, batch)
             assert torch.equal(
                 restored[num_decode_tokens:],
                 local_heads[num_decode_tokens:, :, :512].bfloat16(),
@@ -398,15 +469,27 @@ def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("use_sm", [False, True])
 @pytest.mark.parametrize("num_decode_tokens", [0, 33])
-def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
+def test_attention_pcp_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     """The remaps move each rank's tokens to it with all heads and back,
     through symmetric memory or NCCL, after the decode tokens."""
     world = 2
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
+    from transformers import DeepseekV2Config
+
+    DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"], index_topk=128
+    ).save_pretrained(tmp_path)
     mp.spawn(
         _round_trip,
-        args=(world, get_open_port(), use_sm, q_dtype, num_decode_tokens),
+        args=(
+            world,
+            get_open_port(),
+            str(tmp_path),
+            use_sm,
+            q_dtype,
+            num_decode_tokens,
+        ),
         nprocs=world,
     )
 
@@ -423,10 +506,14 @@ def test_indexer_build_survives_next_build(monkeypatch):
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_shardq=True)
+        "indexer": SimpleNamespace(parallel_group=ParallelGroup.INDEXER),
+        "attn": SimpleNamespace(parallel_group=ParallelGroup.ATTENTION),
+    }
+    config.parallel_config.prefill_context_parallel_group_sizes = {
+        ParallelGroup.ATTENTION: 2
     }
     monkeypatch.setattr(
-        shardq,
+        attention_pcp,
         "get_pcp_group",
         lambda _: SimpleNamespace(world_size=2, rank_in_group=0),
     )
@@ -449,12 +536,12 @@ def test_indexer_build_survives_next_build(monkeypatch):
 
     def build_and_read(step):
         """What the step's forward reads, queued right behind its build."""
-        prefill = builder.build(0, step).prefill
-        assert prefill is not None
-        indices = prefill.shardq_gather_indices
-        assert indices is not None
-        chunk = prefill.chunks[0]
-        return [t.clone() for t in (indices, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)]
+        metadata = builder.build(0, step)
+        assert metadata.prefill is not None
+        rows = metadata.query_rows
+        assert rows is not None
+        chunk = metadata.prefill.chunks[0]
+        return [t.clone() for t in (rows, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)]
 
     expected = [t.cpu() for t in build_and_read(steps[0])]
     torch.cuda._sleep(1 << 30)  # keep the uploads queued
@@ -465,7 +552,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
         torch.testing.assert_close(got.cpu(), want)
 
 
-def _check_builder_shardq_route(rank, world, port):
+def _check_builder_attention_pcp_route(rank, world, port):
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
@@ -530,14 +617,15 @@ def _check_builder_shardq_route(rank, world, port):
                         topk_indices_buffer=torch.empty(
                             (2112, 2048), dtype=torch.int32
                         ),
-                        shardq_eligible=enabled,
                     )
+                # A draft layer stays out of the split.
+                layer.is_draft_layer = not enabled
                 builder = FlashMLASparseBackend.get_builder_cls()(
                     layer.get_kv_cache_config(config).spec, [prefix], config, device
                 )
-                assert layer.use_shardq == enabled
+                assert layer.parallel_group is ParallelGroup.ATTENTION
                 metadata = builder.build(0, common)
-                assert (metadata.shardq is not None) == enabled
+                assert (metadata.prefill_rows is not None) == enabled
                 assert metadata.prefill is not None
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
@@ -551,14 +639,17 @@ def _check_builder_shardq_route(rank, world, port):
             destroy_distributed_environment()
 
 
-def test_builder_selects_mqa_after_shardq_split():
-    """The real builder must select the route after computing the ShardQ split."""
+def test_builder_selects_mqa_for_attention_pcp_rows():
+    """The real builder must route the prefill of a step whose rows attend as
+    an attention PCP batch to forward_mqa."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
-        pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
+        pytest.skip("requires two CUDA GPUs for FlashMLA attention PCP")
     from vllm.v1.attention.ops import flashmla
 
     supported, reason = flashmla.is_flashmla_sparse_supported()
     if not supported:
         pytest.skip(reason)
-    mp.spawn(_check_builder_shardq_route, args=(world, get_open_port()), nprocs=world)
+    mp.spawn(
+        _check_builder_attention_pcp_route, args=(world, get_open_port()), nprocs=world
+    )

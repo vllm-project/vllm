@@ -289,7 +289,7 @@ class ParallelConfig:
     )
     """PCP size of a parallelism group's layers (`-pcp.<group>`). Unlike the
     model-wide size, it splits the prefill tokens across TP ranks. Only
-    `attention` takes one (ShardQ)."""
+    `attention` takes one."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""

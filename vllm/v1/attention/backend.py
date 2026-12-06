@@ -448,11 +448,9 @@ class CommonAttentionMetadata:
     dcp_local_seq_lens: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
-    """(batch_size,) CPU upper bound on dcp_local_seq_lens. Under PCP+DCP it
-    holds, on every row, the largest shard any DCP rank has of the row's
-    whole request, identical on every PCP rank, so the sparse backends pad
-    their KV gather to it."""
+    request_seq_lens_cpu: np.ndarray | None = None
+    """(batch_size,) Under PCP, the sequence length of each row's whole
+    request (exact for prefill rows)."""
 
     positions: torch.Tensor | None = None
     """(num_actual_tokens,) token positions.  Optional; set when the caller
@@ -551,9 +549,7 @@ class CommonAttentionMetadata:
             encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
             encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
-            dcp_local_seq_lens_cpu_upper_bound=maybe_slice_reqs(
-                self.dcp_local_seq_lens_cpu_upper_bound
-            ),
+            request_seq_lens_cpu=maybe_slice_reqs(self.request_seq_lens_cpu),
             seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),

@@ -33,19 +33,21 @@ from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_man
 
 _SINK_CASES = [(1, 64, False), (2, 32, True), (8, 64, False)]
 if current_platform.is_rocm():
-    # TP2 at 32 heads checks the head-tile gate; 16 keeps ShardQ on at TP2.
+    # TP2 at 32 heads checks the head-tile gate; 16 keeps attention PCP on at TP2.
     _SINK_CASES.append((2, 16, True))
 
 
 def _rocm_sink_check(layer, rank, world, device):
     """Returns a check that the real `forward_mqa` applies this rank's sinks to
     local heads and, from a graph captured once, the reloaded full sinks to
-    ShardQ's all-head query."""
+    attention PCP's all-head query."""
     from vllm import _custom_ops as ops
-    from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4ShardQAiterMLASparseImpl
+    from vllm.models.hy_v4.amd.aiter_mla_sparse import (
+        HYV4AttentionPCPAiterMLASparseImpl,
+    )
 
     impl = layer.mla_attn.impl
-    assert isinstance(impl, HYV4ShardQAiterMLASparseImpl)
+    assert isinstance(impl, HYV4AttentionPCPAiterMLASparseImpl)
     num_heads = impl.num_heads * world
     block_size, num_slots, rank_dim = 64, 128, impl.kv_lora_rank
     gen = torch.Generator(device).manual_seed(0)
@@ -182,9 +184,9 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
             )
         sinks = layer.learnable_sink_param
         impl = layer.mla_attn.impl
-        # ROCm turns ShardQ off when local heads fill AITER's 16-head tile.
+        # ROCm turns attention PCP off when local heads fill AITER's 16-head tile.
         gated = current_platform.is_rocm() and world > 1 and heads >= 16
-        assert layer.mla_attn.use_shardq == (world > 1 and not gated)
+        assert layer.mla_attn.use_attention_pcp == (world > 1 and not gated)
         rocm_check = None
         if current_platform.is_rocm() and not gated:
             with torch.device(device):
@@ -232,7 +234,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
 
 
 @pytest.mark.parametrize("world,num_heads,offload", _SINK_CASES)
-def test_local_and_shardq_sinks_follow_checkpoint_reload(
+def test_local_and_attention_pcp_sinks_follow_checkpoint_reload(
     world, num_heads, offload, tmp_path, monkeypatch
 ):
     if torch.accelerator.device_count() < world:

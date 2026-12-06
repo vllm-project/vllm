@@ -361,7 +361,6 @@ def _run_shard(
         slot_mapping=torch.arange(nr * qlen, dtype=torch.int64, device=device),
         causal=True,
         dcp_local_seq_lens=local_cpu.to(device),
-        dcp_local_seq_lens_cpu_upper_bound=local_cpu,
     )
 
     _install_fake_groups(dcp, kern_rank)
@@ -682,7 +681,6 @@ def test_adaptive_varlen_shards_match_reference(monkeypatch, asm, expected):
                 slot_mapping=torch.arange(num_tokens, dtype=torch.int64, device=device),
                 causal=True,
                 dcp_local_seq_lens=local.to(device),
-                dcp_local_seq_lens_cpu_upper_bound=local,
             )
             _install_fake_groups(DCP, r)
             builder = AiterMLAMetadataBuilder(spec, [layer_name], vllm_config, device)

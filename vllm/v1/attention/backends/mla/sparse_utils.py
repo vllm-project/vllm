@@ -109,7 +109,7 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_table_stride: int
 
     @staticmethod
-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
+    @triton.jit(do_not_specialize=["max_num_blocks_per_req"])
     def sparse_mla_index_remap_kernel(
         req_id_ptr,  # int32 [num_tokens]
         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
@@ -119,7 +119,6 @@ class ConvertReqIndexToGlobalIndexKernel(
         idx_mapping_ptr,  # int32 [num_requests] - block table row per request
         prefill_request_id_ptr,  # int32 [num_tokens], -1 for decode, >=0 for prefill
         workspace_starts_ptr,  # int32 [num_prefill_reqs+1] or nullptr
-        workspace_rank_stride,  # rows per DCP rank of a gathered prefill workspace
         # shapes (compile-time where possible)
         max_num_blocks_per_req,
         BLOCK_SIZE: tl.constexpr,
@@ -201,11 +200,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             workspace_start = tl.load(
                 workspace_starts_ptr + prefill_req_id, mask=is_prefill, other=0
             )
-            # Under DCP the prefill workspace is the all-gather of every rank's
-            # shard, rank-major. With DCP_SIZE == 1 this is workspace_start + tok.
-            prefill_out = (
-                owning_rank * workspace_rank_stride + workspace_start + local_idx
-            )
+            prefill_out = workspace_start + local_idx
             out_val = tl.where(is_prefill, prefill_out, out_val)
         out_val = tl.where(is_invalid_tok, -1, out_val)
 
@@ -397,10 +392,13 @@ class ConvertReqIndexToGlobalIndexKernel(
             ).prefill_context_parallel_size
             > 1
         ):
-            from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
+            from vllm.v1.attention.ops.gathered_context import (
+                PAGE_TOKENS,
+                TABLE_PAGES_ALIGN,
+            )
 
-            # DCP ShardQ steps remap onto the gathered context's pages, without
-            # DCP (vllm.v1.attention.ops.dcp_shardq).
+            # Prefill rows of rank-local batches remap onto the gathered
+            # context's pages, without DCP (vllm.v1.attention.ops.gathered_context).
             keys.append(
                 self.dispatch(
                     BLOCK_SIZE=PAGE_TOKENS,
@@ -448,7 +446,6 @@ class ConvertReqIndexToGlobalIndexKernel(
             ),
             idx_mapping=(int32_ptr if compile_key.has_idx_mapping else None),
             max_num_blocks_per_req=1,
-            workspace_rank_stride=1,
             BLOCK_SIZE=compile_key.block_size,
             BLOCK_STRIDE_ROWS=compile_key.block_stride_rows,
             BLOCK_N=compile_key.block_n,
@@ -474,7 +471,6 @@ class ConvertReqIndexToGlobalIndexKernel(
         prefill_workspace_starts: torch.Tensor | None,
         idx_mapping: torch.Tensor | None,
         *,
-        workspace_rank_stride: int,
         max_num_blocks_per_req: int,
         BLOCK_SIZE: int,
         BLOCK_STRIDE_ROWS: int,
@@ -546,7 +542,6 @@ def triton_convert_req_index_to_global_index(
     HAS_PREFILL_WORKSPACE: bool = False,
     prefill_workspace_request_ids: torch.Tensor | None = None,
     prefill_workspace_starts: torch.Tensor | None = None,
-    prefill_workspace_rank_stride: int | None = None,
     dcp_size: int = 1,
     dcp_rank: int = 0,
     cp_kv_cache_interleave_size: int = 1,
@@ -659,7 +654,6 @@ def triton_convert_req_index_to_global_index(
         prefill_workspace_starts,
         idx_mapping,
         # shapes / constexprs
-        workspace_rank_stride=prefill_workspace_rank_stride or 0,
         max_num_blocks_per_req=max_num_blocks_per_req,
         BLOCK_SIZE=BLOCK_SIZE,
         BLOCK_STRIDE_ROWS=(
@@ -768,7 +762,6 @@ def triton_filter_and_convert_dcp_index(
         None,
         None,
         None,
-        workspace_rank_stride=0,
         max_num_blocks_per_req=max_num_blocks_per_req,
         BLOCK_SIZE=BLOCK_SIZE,
         BLOCK_STRIDE_ROWS=(

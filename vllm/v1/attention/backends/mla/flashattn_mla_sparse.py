@@ -163,7 +163,7 @@ class FlashAttnMLASparseMetadataBuilder(
 
 class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
     group_conversion_decode_only: ClassVar[bool] = True
-    supports_shardq: ClassVar[bool] = True
+    supports_attention_pcp: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -231,7 +231,7 @@ class FlashAttnMLASparseImpl(SparseMLACommonImpl[FlashAttnMLASparseMetadata]):
         if isinstance(q, tuple):
             q_nope, q_rope = q
         else:
-            # ShardQ exchanges the absorbed query and RoPE columns together.
+            # Attention PCP exchanges the absorbed query and RoPE columns together.
             q_nope = q[..., : self.kv_lora_rank]
             q_rope = q[..., self.kv_lora_rank :]
         kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
@@ -370,7 +370,7 @@ def _fa4_varlen_scalars(
 class FlashAttnMLASparseFA4Impl(FlashInferMLASparseImpl):
     # FA4 emits a natural-log LSE; prefill converts trtllm-gen's log2 LSE.
     lse_base_on_e: bool = True
-    supports_dcp_shardq: ClassVar[bool] = False
+    supports_gathered_context: ClassVar[bool] = False
 
     def _forward_mqa_kernel(
         self,

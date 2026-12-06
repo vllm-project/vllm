@@ -10,7 +10,7 @@ count depends on the target's history. This backend packs every row in place
 and rebuilds `paged_kv_indptr` from the live counts before each layer reads it,
 without a host sync.
 
-`HYV4ShardQAiterMLASparseBackend` adds full-head sinks for ShardQ prefill.
+`HYV4AttentionPCPAiterMLASparseBackend` adds full-head sinks for attention PCP prefill.
 """
 
 from typing import ClassVar
@@ -114,10 +114,10 @@ class HYV4AiterMLASparseBackend(ROCMAiterMLASparseBackend):
         return False
 
 
-class HYV4ShardQAiterMLASparseImpl(ROCMAiterMLASparseImpl):
-    """Sparse MLA with full-head sinks for ShardQ prefill."""
+class HYV4AttentionPCPAiterMLASparseImpl(ROCMAiterMLASparseImpl):
+    """Sparse MLA with full-head sinks for attention PCP prefill."""
 
-    supports_shardq: ClassVar[bool] = True
+    supports_attention_pcp: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -125,7 +125,7 @@ class HYV4ShardQAiterMLASparseImpl(ROCMAiterMLASparseImpl):
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         super().process_weights_after_loading(act_dtype)
-        if self.sinks is None or not self.use_shardq:
+        if self.sinks is None or not self.use_attention_pcp:
             return
         self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 
@@ -133,7 +133,7 @@ class HYV4ShardQAiterMLASparseImpl(ROCMAiterMLASparseImpl):
         return self.sinks if q.shape[1] == self.num_heads else self._sinks_full
 
 
-class HYV4ShardQAiterMLASparseBackend(ROCMAiterMLASparseBackend):
+class HYV4AttentionPCPAiterMLASparseBackend(ROCMAiterMLASparseBackend):
     @staticmethod
     def get_impl_cls():
-        return HYV4ShardQAiterMLASparseImpl
+        return HYV4AttentionPCPAiterMLASparseImpl

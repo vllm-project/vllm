@@ -719,8 +719,8 @@ class ROCMAiterMLASparseMetadataBuilder(
         self.paged_kv_indptr = torch.zeros(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
-        if self.use_shardq:
-            self._shardq_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
+        if self.plan_rank_local:
+            self._rows_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
         # The aiter sparse decode kernel supports a "persistent" path that
@@ -806,15 +806,23 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         return min(ideal_splits, self._num_compute_units)
 
-    def build(
+    def _build_batch(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        prefill_rows_start: int | None = None,
+        rows_topk_start: int | None = None,
     ) -> ROCMAiterMLASparseMetadata:
-        metadata = super().build(
-            common_prefix_len, common_attn_metadata, fast_build=fast_build
+        metadata = super()._build_batch(
+            common_prefix_len,
+            common_attn_metadata,
+            fast_build,
+            prefill_rows_start,
+            rows_topk_start,
         )
+        if rows_topk_start is not None:
+            return self._build_rows_metadata(common_attn_metadata, metadata)
         use_dense_prefill = (
             metadata.prefill is not None
             and metadata.prefill.route is SparseMLAPrefillRoute.DENSE_MHA
@@ -977,30 +985,36 @@ class ROCMAiterMLASparseMetadataBuilder(
         metadata.reduce_indptr = reduce_indptr
         metadata.reduce_final_map = reduce_final_map
         metadata.reduce_partial_map = reduce_partial_map
-        if metadata.shardq is not None and not dcp:
-            self._build_shardq_metadata(metadata)
         return metadata
 
-    def _build_shardq_metadata(self, metadata: ROCMAiterMLASparseMetadata) -> None:
-        """Narrows the paged KV fields to this rank's ShardQ tokens."""
-        assert metadata.shardq is not None and metadata.paged_kv_indptr is not None
-        shard = metadata.shardq.attn_metadata
-        assert isinstance(shard, ROCMAiterMLASparseMetadata)
-        num_decode_tokens = metadata.shardq.num_decode_tokens
-        rows = metadata.shardq.local_token_ids + num_decode_tokens
-        num_rows = rows.shape[0]
-        indptr = self._shardq_kv_indptr[: num_rows + 1]
-        torch.cumsum(metadata.paged_kv_indptr.diff()[rows], dim=0, out=indptr[1:])
-        # Past the decode tokens' entries, which the decode call remaps.
-        start = num_decode_tokens * self.topk_tokens
-        shard.paged_kv_indices = self.paged_kv_indices[
+    def _build_rows_metadata(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        metadata: ROCMAiterMLASparseMetadata,
+    ) -> ROCMAiterMLASparseMetadata:
+        """The paged KV fields of attention PCP's rank-local rows, in their own
+        buffers past the decode tokens' entries, which the decode call
+        remaps."""
+        cam = common_attn_metadata
+        num_rows = int(cam.query_start_loc_cpu[cam.num_reqs])
+        indptr = self._rows_kv_indptr[: num_rows + 1]
+        sparse_seqlen = generate_sparse_seqlen_triton(
+            cam.seq_lens[: cam.num_reqs],
+            cam.query_start_loc[: cam.num_reqs + 1],
+            self.topk_tokens,
+            num_rows,
+            cam.max_query_len,
+        )
+        torch.cumsum(sparse_seqlen, dim=0, out=indptr[1:])
+        start = metadata.topk_start * self.topk_tokens
+        metadata.paged_kv_indices = self.paged_kv_indices[
             start : start + num_rows * self.topk_tokens
         ]
-        shard.paged_kv_indptr = indptr
-        shard.qo_indptr = self.qo_indptr[: num_rows + 1]
-        shard.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
-        shard.num_actual_tokens = num_rows
-        shard.attn_out_dtype = self.model_dtype
+        metadata.paged_kv_indptr = indptr
+        metadata.qo_indptr = self.qo_indptr[: num_rows + 1]
+        metadata.paged_kv_last_page_len = self.paged_kv_last_page_len[:num_rows]
+        metadata.attn_out_dtype = self.model_dtype
+        return metadata
 
 
 # Take from
@@ -1145,21 +1159,22 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     "using the default sparse MLA path instead.",
                     reason,
                 )
-        # ShardQ queries carry every rank's heads; only Triton takes any count.
-        self.use_shardq = self.use_shardq and (
+        # Attention PCP queries carry every rank's heads; only Triton takes any
+        # count.
+        self.use_attention_pcp = self.use_attention_pcp and (
             kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
         )
-        # Below this tile, ShardQ's all-head query covers more heads per KV
-        # read; at or above it, ShardQ only adds the exchange. Per-tensor fp8
+        # Below this tile, attention PCP's all-head query covers more heads per
+        # KV read; at or above it, it only adds the exchange. Per-tensor fp8
         # tiles wider and is unmeasured, so it stays off there too.
-        if self.use_shardq and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
+        if self.use_attention_pcp and self.num_heads >= AITER_SPARSE_MLA_HEAD_TILE:
             logger.info_once(
-                "Disabling sparse MLA ShardQ: %d local heads already fill "
-                "AITER's %d-head tile, so ShardQ adds only exchange cost.",
+                "Disabling sparse MLA attention PCP: %d local heads already fill "
+                "AITER's %d-head tile, so it adds only exchange cost.",
                 self.num_heads,
                 AITER_SPARSE_MLA_HEAD_TILE,
             )
-            self.use_shardq = False
+            self.use_attention_pcp = False
 
     def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
         """Returns the sinks for the heads of `q`."""

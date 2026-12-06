@@ -7,7 +7,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
 import vllm.envs as envs
@@ -41,7 +40,6 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
-from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -92,7 +90,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         DirectDCPTopKWorkspace,
     )
-    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 logger = init_logger(__name__)
 
@@ -237,26 +234,6 @@ def _merge_dcp_topk_global(
         out=topk_indices,
         score_bits=score_bits,
         id_bits=id_bits,
-    )
-
-
-def dcp_gather_kv_rows(
-    local_padded: torch.Tensor,
-    deinterleave_idx: torch.Tensor,
-    gathered_buf: torch.Tensor,
-    out_buf: torch.Tensor,
-) -> torch.Tensor:
-    """All-gather this rank's KV shard and return it in global token order."""
-    gathered = gathered_buf[
-        : get_dcp_group(ParallelGroup.INDEXER).world_size * local_padded.shape[0]
-    ]
-    dist.all_gather_into_tensor(
-        gathered,
-        local_padded.contiguous(),
-        group=get_dcp_group(ParallelGroup.INDEXER).device_group,
-    )
-    return torch.index_select(
-        gathered, 0, deinterleave_idx, out=out_buf[: deinterleave_idx.shape[0]]
     )
 
 
@@ -582,23 +559,6 @@ def kv_cache_as_quant_view(
     return kv_cache.unsqueeze(-2)
 
 
-def dcp_shardq_context(
-    forward_context, k_cache_prefix: str
-) -> "tuple[str, DcpShardQContext] | None":
-    """The MLA layer and gathered context of a DCP ShardQ step whose MLA
-    layer this indexer cache follows (`shardq_layer_name`), or None."""
-    k_cache = forward_context.no_compile_layers.get(k_cache_prefix)
-    mla_layer_name = getattr(k_cache, "shardq_layer_name", "")
-    if not mla_layer_name:
-        return None
-    mla_metadata = forward_context.attn_metadata[mla_layer_name]
-    assert isinstance(mla_metadata, MLACommonMetadata)
-    gathered_context = mla_metadata.dcp_gathered_context
-    if gathered_context is None:
-        return None
-    return mla_layer_name, gathered_context
-
-
 def should_skip_indexer_scoring(
     mla_metadata: object, cudagraph_runtime_mode: CUDAGraphMode
 ) -> bool:
@@ -697,13 +657,6 @@ def sparse_attn_indexer(
             scales_spec,
             ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
         ]
-        if use_pcp and dcp_world_size > 1:
-            # The PCP+DCP path takes an all-gather destination and a
-            # de-interleaved result.
-            gather_spec = _gather_workspace_shapes(
-                total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
-            )
-            profile_specs.extend(gather_spec * 2)
         current_workspace_manager().get_simultaneous(*profile_specs)
         if fused_mqa_topk:
             # Allocate the largest fused_mqa_topk workspaces so they are
@@ -853,24 +806,12 @@ def sparse_attn_indexer(
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
-        indices = prefill_metadata.shardq_gather_indices
-        if dcp_world_size > 1 and (
-            dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
-        ):
-            # A DCP ShardQ step scores its prefill tokens over a gathered copy
-            # of their keys, as a non-DCP ShardQ step does: no top-k merge
-            # across ranks. Its decode tokens keep the DCP decode path.
-            mla_layer_name, gathered_context = dcp_shardq
-            assert num_decode_tokens == gathered_context.num_decode_tokens
-            prefill_kv_cache = gathered_context.gather(
-                forward_context.no_compile_layers[mla_layer_name].kv_cache,
-                attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
-                kv_cache,
-                attn_metadata_narrowed.block_table,
-            )
-            prefill_chunks = gathered_context.indexer_chunks
+        if (gathered_context := prefill_metadata.gathered_context) is not None:
+            # The prefill rows score over a gathered copy of their keys, as
+            # without DCP: no top-k merge across ranks. The decode rows keep
+            # the DCP decode path.
+            prefill_kv_cache = gathered_context.gather(kv_cache)
             prefill_dcp_world_size = 1
-            indices = gathered_context.gather_indices
 
         # Get the shared workspace buffers once, sized for this batch's largest
         # chunk rather than the profiled bound (total_seq_lens), so the scratch
@@ -885,31 +826,13 @@ def sparse_attn_indexer(
             fp8_dtype,
             use_fp4_cache,
         )
-        # PCP + DCP needs two more pairs: the rank-major all-gather destination
-        # and the de-interleaved result.
-        pcp_chunks = [
-            (c, c.pcp_deinterleave_idx)
-            for c in prefill_chunks
-            if c.pcp_deinterleave_idx is not None
-        ]
-        gather_specs: list[tuple[tuple[int, int], torch.dtype]] = []
-        if pcp_chunks:
-            gathered_rows = max(
-                dcp_world_size * c.local_total_seq_lens for c, _ in pcp_chunks
-            )
-            deinterleaved_rows = max(idx.shape[0] for _, idx in pcp_chunks)
-            for rows in (gathered_rows, deinterleaved_rows):
-                gather_specs.extend(
-                    _gather_workspace_shapes(rows, head_dim, fp8_dtype, use_fp4_cache)
-                )
-        k_quant_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
-            values_spec,
-            scales_spec,
-            *gather_specs,
+        k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
+            values_spec, scales_spec
         )
-        # Under ShardQ the chunks index the shardq_gather_indices tokens. The
-        # caller may have computed the query and weights of just those.
+        # Under attention PCP the rows query the query_rows tokens. The caller
+        # may have computed the query and weights of just those.
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
+        indices = attn_metadata_narrowed.query_rows
         assert indices is None or candidate_blocks is None
         if indices is not None and q_quant.shape[0] != indices.shape[0]:
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
@@ -931,23 +854,6 @@ def sparse_attn_indexer(
                 )
 
             row_start, row_end = chunk.token_start, chunk.token_end
-
-            # PCP + DCP KV all-gather.
-            deinterleave_idx = chunk.pcp_deinterleave_idx
-            if deinterleave_idx is not None:
-                # local_total_seq_lens is the PCP-padded extent here, so every
-                # rank contributes an identically shaped shard.
-                gathered_values, gathered_scales, out_values, out_scales = gather_bufs
-                shard = k_quant[: chunk.local_total_seq_lens]
-                k_quant = dcp_gather_kv_rows(
-                    shard, deinterleave_idx, gathered_values, out_values
-                )
-                k_scale = dcp_gather_kv_rows(
-                    k_scale[: chunk.local_total_seq_lens],
-                    deinterleave_idx,
-                    gathered_scales,
-                    out_scales,
-                )
 
             q_slice = prefill_q[row_start:row_end]
             q_scale_slice = (
@@ -1087,21 +993,18 @@ def sparse_attn_indexer(
                             topk_tokens,
                         )
 
-            if deinterleave_idx is None:
-                # Under the PCP path the top-k already ran over the whole
-                # context.
-                _merge_dcp_topk_global(
-                    logits,
-                    topk_indices,
-                    topk_tokens,
-                    dcp_rank,
-                    prefill_dcp_world_size,
-                    cp_kv_cache_interleave_size,
-                    row_starts=row_starts,
-                    logits_dtype=logits_dtype,
-                    num_positions=max_model_len,
-                    direct_max_rows=dcp_direct_topk_max_rows,
-                )
+            _merge_dcp_topk_global(
+                logits,
+                topk_indices,
+                topk_tokens,
+                dcp_rank,
+                prefill_dcp_world_size,
+                cp_kv_cache_interleave_size,
+                row_starts=row_starts,
+                logits_dtype=logits_dtype,
+                num_positions=max_model_len,
+                direct_max_rows=dcp_direct_topk_max_rows,
+            )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
 

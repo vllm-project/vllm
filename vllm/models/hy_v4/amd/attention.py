@@ -4,13 +4,13 @@
 
 Reuses the NVIDIA layer and only drops the CUDA-only `FLASHMLA_SPARSE` sink
 fallback, so the learnable sink is applied only by a selected backend that
-supports `attn_sink`. `ROCM_AITER_MLA_SPARSE` binds the HY V4 ShardQ subclass.
+supports `attn_sink`. `ROCM_AITER_MLA_SPARSE` binds the HY V4 attention PCP subclass.
 """
 
 import torch
 
 from vllm.logger import init_logger
-from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4ShardQAiterMLASparseBackend
+from vllm.models.hy_v4.amd.aiter_mla_sparse import HYV4AttentionPCPAiterMLASparseBackend
 from vllm.models.hy_v4.nvidia.attention import (
     HYV4MLAAttention as _HYV4MLAAttention,
 )
@@ -65,7 +65,7 @@ class HYV4MLAAttention(_HYV4MLAAttention):
         if selected_cls.supports_sink():
             # Exact match: other ROCm sparse MLA subclasses keep their own impl.
             if selected_cls is ROCMAiterMLASparseBackend:
-                return HYV4ShardQAiterMLASparseBackend
+                return HYV4AttentionPCPAiterMLASparseBackend
             return selected_cls
 
         logger.warning_once(

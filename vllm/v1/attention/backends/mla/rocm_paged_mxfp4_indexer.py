@@ -21,7 +21,6 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
@@ -509,7 +508,12 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         metadata = RocmMxfp4IndexerMetadata(
             **{f.name: getattr(base, f.name) for f in fields(base)}
         )
-        cm = common_attn_metadata
+        # The batch the base planned: this rank's under attention PCP.
+        cm = (
+            common_attn_metadata
+            if base.attention_pcp is None
+            else base.attention_pcp.common_attn_metadata
+        )
         fused = base.decode is not None and self.should_build_custom_decode_rows(cm)
         context_lens = self.context_lens_buffer[: cm.num_reqs]
         if not fused:
@@ -565,19 +569,15 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             )
         if base.prefill is not None:
             assert cm.seq_lens_cpu_upper_bound is not None
-            qsl, qsl_cpu = cm.query_start_loc, cm.query_start_loc_cpu
-            if (shardq_qsl := base.prefill.shardq_query_start_loc_cpu) is not None:
-                # The chunks are over the ShardQ-gathered tokens.
-                qsl, qsl_cpu = async_tensor_h2d(shardq_qsl, self.device), shardq_qsl
             metadata.prefill_plans = plan_prefill_chunks(
                 base.prefill.chunks,
-                qsl_cpu.tolist(),
+                cm.query_start_loc_cpu.tolist(),
                 cm.seq_lens_cpu_upper_bound,
                 context_lens,
                 self.compress_ratio,
                 self.candidate_block_size,
                 self.min_gather_width,
-                qsl,
+                cm.query_start_loc,
             )
         return metadata
 
