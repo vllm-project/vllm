@@ -16,7 +16,11 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
-@triton.jit(do_not_specialize_on_alignment=["indices_ptr"])
+# See _gather_initial_states_kernel.
+@triton.jit(
+    do_not_specialize=["state_ptr", "stride_state_batch", "stride_indices"],
+    do_not_specialize_on_alignment=["indices_ptr"],
+)
 def _scatter_states_kernel(
     state_ptr,
     src_ptr,
@@ -44,7 +48,8 @@ def _scatter_states_kernel(
     # blocks, so it must not receive state.
     mask = mask & (state_idx != NULL_BLOCK_ID)
     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)
-    tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
+    state_row = tl.multiple_of(state_ptr + state_idx * stride_state_batch, 16)
+    tl.store(state_row + offsets, values, mask=mask)
 
 
 def _scatter_states_warmup_inputs(
@@ -100,6 +105,10 @@ def scatter_states(
     row_size = state[0].numel()
     assert state[0].is_contiguous()
     assert src[0].is_contiguous()
+    # The kernel hints 16-byte aligned state rows. (Warm-up passes fake
+    # tensors, which have no data_ptr; allocations are 16-byte aligned.)
+    assert state.storage_offset() * state.element_size() % 16 == 0
+    assert state.stride(0) * state.element_size() % 16 == 0
     block_size = min(triton.next_power_of_2(row_size), 1024)
     grid = (triton.cdiv(row_size, block_size), indices.numel())
     return grid, dict(
