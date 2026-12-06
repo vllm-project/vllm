@@ -809,6 +809,20 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # Compute padded head count for decode
         return 64 if num_heads <= 64 else 128
 
+    def _compute_fp8_mixed_batch(
+        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
+    ) -> bool:
+        """Return this layer's fp8 mixed-batch decision.
+
+        Overrides must match the metadata builder's decision: the impl uses
+        this value to reserve the prefill or mixed-batch workspace.
+        """
+        return use_fp8_mixed_batch(
+            num_heads,
+            vllm_config.attention_config.hisparse_config is not None,
+            self.pcp_dcp_kv_gather,
+        )
+
     def __init__(
         self,
         num_heads: int,
@@ -897,10 +911,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 and parallel_config.decode_context_parallel_size > 1
             )
             # Same decision as the metadata builder.
-            self.fp8_use_mixed_batch = use_fp8_mixed_batch(
-                num_heads,
-                vllm_config.attention_config.hisparse_config is not None,
-                self.pcp_dcp_kv_gather,
+            self.fp8_use_mixed_batch = self._compute_fp8_mixed_batch(
+                num_heads, vllm_config, sliding_window
             )
         if kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS and (
             not self.fp8_use_mixed_batch

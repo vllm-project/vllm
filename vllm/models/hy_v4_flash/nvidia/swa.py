@@ -6,15 +6,35 @@ from typing import Any
 
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+    HYV4FlashMLASparseBackend,
+    HYV4FlashMLASparseImpl,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
 
 
+class FlashSparseImpl(HYV4FlashMLASparseImpl):
+    def _compute_fp8_mixed_batch(
+        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
+    ) -> bool:
+        if sliding_window is not None:
+            return True
+        return super()._compute_fp8_mixed_batch(num_heads, vllm_config, sliding_window)
+
+
 class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
+    """Builder for HY4 Flash's full-attention sparse layers.
+
+    With a host-backed fp8 cache they take the separate prefill/decode route,
+    which gathers evicted pages; the mixed-batch kernel reads the cache
+    directly and cannot.
+    """
+
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     require_uniform_decodes = False
 
@@ -25,15 +45,31 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if self.use_hisparse and vllm_config.cache_config.cache_dtype == "nvfp4_ds_mla":
+            raise NotImplementedError(
+                "HY4 Flash + HiSparse does not support nvfp4_ds_mla; the host "
+                "gather is fp8-specific."
+            )
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
         self.topk_tokens_tensor.fill_(self.topk_tokens)
-        # The direct paged kernel never gathers evicted SWA history.
+
+
+class FlashSWAMetadataBuilder(FlashSparseMetadataBuilder):
+    """Builder for HY4 Flash's sliding-window sparse layers."""
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # SWA pages stay GPU-resident and are never HiSparse sources.
         self.fp8_use_mixed_batch = True
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
+    @staticmethod
+    def get_impl_cls():
+        return FlashSparseImpl
+
     @staticmethod
     def get_builder_cls():
         return FlashSparseMetadataBuilder
@@ -48,6 +84,10 @@ class FlashSparseBackend(HYV4FlashMLASparseBackend):
 
 
 class FlashSWABackend(FlashSparseBackend):
+    @staticmethod
+    def get_builder_cls():
+        return FlashSWAMetadataBuilder
+
     @classmethod
     def supports_sliding_window(cls):
         return True
