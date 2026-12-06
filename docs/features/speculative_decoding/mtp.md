@@ -67,42 +67,6 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
 
-## Nemotron Shortcut Index Sharing
-
-Nemotron Shortcut can reuse SDSA key selections across MTP draft steps. The
-first draft step after each target verification selects fresh keys; later
-steps reuse them. Sharing follows the checkpoint's
-`index_share_for_mtp_iteration` setting and is off when that setting is absent.
-
-Enable sharing with the speculative config below. Replace
-`your-org/Nemotron-Shortcut` with an SDSA checkpoint whose MTP head uses one
-block (`mtp_use_repeated_layer` checkpoints are also supported).
-
-```bash
-vllm serve your-org/Nemotron-Shortcut --trust-remote-code \
-    --speculative-config '{
-        "method": "mtp",
-        "num_speculative_tokens": 5,
-        "index_share_for_mtp_iteration": true
-    }'
-```
-
-Set `index_share_for_mtp_iteration` to `false` to disable sharing.
-
-By default, shared selections include new draft tokens so later draft steps
-can attend to them. New draft tokens fill unused selection slots, then replace
-the oldest selected tokens when the `index_topk` budget is full.
-
-To keep shared selections fixed until the next target verification, add this
-option to the command:
-
-```bash
---hf-overrides '{"text_config": {"sdsa_mtp_include_draft_tokens": false}}'
-```
-
-`sdsa_mtp_include_draft_tokens` defaults to `true` and only applies when index
-sharing is enabled.
-
 ## Notes
 
 - MTP only works for model families that support MTP in vLLM.
