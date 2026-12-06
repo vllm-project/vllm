@@ -134,6 +134,16 @@ Available Commands:
 vllm bench {forward, latency, serve, throughput}
 ```
 
+### draft-coverage
+
+Check whether an EAGLE-3 draft head can draft the languages you serve. Heads usually draft over a pruned vocabulary (`d2t`), and a head whose vocabulary was chosen from text in other languages can lack the tokens that start a character in your script, which can cap acceptance below two tokens per step. For each language, on text you provide (one text unit per line), it reports token coverage, character-start coverage and the ratio of the oracle tokens-per-step ceiling to the full-vocabulary one, and warns below `--warn-ratio` (0.5). A low ratio proves the head cannot draft the language; a high one does not prove it will.
+
+```bash
+vllm bench draft-coverage     --model Qwen/Qwen3-8B     --draft RedHatAI/Qwen3-8B-speculator.eagle3     --text en=en.txt --text ta=ta.txt
+```
+
+See [vllm bench draft-coverage](./bench/draft_coverage.md) for the full reference of all available arguments.
+
 ### forward
 
 Benchmark the model forward of exact batches: each case lists its requests as `[N*]Q[@K][c][:D]` (query length Q, KV length K including the query, D draft tokens). A prefill's prefix is a prefix-cache hit unless `c` marks a chunked prefill; they differ only on models with SWA bounded replay, which recompute the last window of a hit. Each request's prefix length varies by ±50% by default (`--kv-len-jitter`), identically on every DP rank. Each step (forward and target sampling) is captured as a one-shot CUDA graph; CPU overhead isn't measured. Requests use the model's default sampling parameters from `generation_config.json` (`--generation-config`, `--override-generation-config`), or temperature 1.0 without top-p/top-k if it sets none. Use `--exclude-sampler` to drop target sampling and rejection sampling from the timing. Use `torchrun`, one process per GPU, for DP/TP/EP/PCP/PP. CUDA only for now. Add `--profile-dir DIR` to write a Perfetto trace and a per-kernel GPU time summary of each case; `python -m vllm.benchmarks.forward.profile A.kernels.json [B.kernels.json]` prints a summary or compares two. Under Nsight Systems, `nsys profile --capture-range=cudaProfilerApi --capture-range-end=repeat --cuda-graph-trace=node` records just those replays, one report per case.

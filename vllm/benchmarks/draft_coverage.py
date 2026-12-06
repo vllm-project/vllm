@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Check whether an EAGLE-3 draft vocabulary can draft the languages you serve.
+
+EAGLE-3 heads usually draft over a pruned vocabulary (`d2t`, e.g. 32k of a 152k
+target vocabulary). A drafter can only propose tokens in it, so if a language's
+text needs tokens outside it, every accepted run ends at the first such token,
+whatever the draft length. For many non-Latin scripts the missing tokens are
+the ones that start a character, which can cap acceptance below two tokens per
+step.
+
+For each language this reports, on text you provide:
+
+- token coverage: share of the text's target tokens in the draft vocabulary;
+- character-start coverage: share of the tokens that start a non-ASCII
+  character (whole characters, or byte fragments that open one) that are in it;
+- the oracle ceiling ratio: tokens per verification step of a perfect drafter
+  restricted to the draft vocabulary, divided by the same with the full
+  vocabulary. The ratio does not depend on the length of the text units.
+
+A low ratio proves the head cannot draft the language. A high ratio does not
+prove that it will: acceptance also depends on what the head was trained on.
+If the draft declares its languages (`speculators_config.languages`), languages
+not in that list are flagged.
+"""
+
+import argparse
+import json
+import unicodedata
+from collections.abc import Iterable, Sequence
+from functools import cache
+from pathlib import Path
+from typing import Any
+
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+
+@cache
+def _byte_level_decoder() -> dict[str, int]:
+    """Inverse of the GPT-2 byte-to-unicode table used by byte-level BPE."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def token_bytes(token: str, byte_level: bool) -> bytes:
+    """Raw bytes of a vocabulary entry.
+
+    Handles byte-level BPE tokens (GPT-2 style alphabet) and SentencePiece
+    tokens, including byte-fallback tokens such as `<0xE0>`.
+    """
+    if len(token) == 6 and token.startswith("<0x") and token.endswith(">"):
+        try:
+            return bytes([int(token[3:5], 16)])
+        except ValueError:
+            pass
+    if byte_level:
+        decoder = _byte_level_decoder()
+        if all(c in decoder for c in token):
+            return bytes(decoder[c] for c in token)
+    return token.replace("▁", " ").encode("utf-8")
+
+
+def _is_ascii_or_punct(c: str) -> bool:
+    return ord(c) < 128 or unicodedata.category(c)[0] in "PS"
+
+
+def is_char_start(b: bytes) -> bool:
+    """Whether a token starts a non-ASCII character.
+
+    True for valid UTF-8 containing a non-ASCII character that is not
+    punctuation or a symbol (whole characters), and for invalid UTF-8 that
+    starts on a character boundary and ends with an incomplete multi-byte
+    sequence (a fragment that opens a character a later token completes).
+    ASCII words and punctuation are not character starts.
+    """
+    if not b or 0x80 <= b[0] <= 0xBF:
+        return False  # empty, or starts with a continuation byte
+    try:
+        text = b.decode("utf-8")
+    except UnicodeDecodeError:
+        # The token ends inside a character: find where that character starts.
+        for cut in range(1, min(3, len(b)) + 1):
+            try:
+                b[:-cut].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            # an opening lead byte (0xC2-0xF4), completed by a later token
+            return 0xC2 <= b[-cut] <= 0xF4
+        return False
+    return any(not c.isspace() and not _is_ascii_or_punct(c) for c in text)
+
+
+def char_start_ids(vocab: dict[str, int]) -> set[int]:
+    """Ids of the vocabulary entries that start a non-ASCII character."""
+    decoder = _byte_level_decoder()
+    byte_level = "Ġ" in "".join(vocab) and (
+        sum(all(c in decoder for c in t) for t in vocab) > 0.9 * len(vocab)
+    )
+    return {i for t, i in vocab.items() if is_char_start(token_bytes(t, byte_level))}
+
+
+def draft_target_ids(d2t: Sequence[int]) -> set[int]:
+    """Target ids of the draft vocabulary; `d2t` stores offsets (target - draft)."""
+    return {i + int(off) for i, off in enumerate(d2t)}
+
+
+def oracle_tokens_per_step(in_draft: Sequence[bool], k: int) -> float:
+    """Mean tokens per verification step of a perfect chain drafter.
+
+    Each step accepts the run of up to `k` next tokens that are in the draft
+    vocabulary, plus the target's own token. The last step of a sequence can be
+    shorter, which is why the absolute value depends on the text length.
+    """
+    steps = []
+    i, n = 0, len(in_draft)
+    while i < n:
+        run = 0
+        while run < k and i + run < n and in_draft[i + run]:
+            run += 1
+        emitted = min(run + 1, n - i)
+        steps.append(emitted)
+        i += emitted
+    return sum(steps) / len(steps) if steps else float("nan")
+
+
+def coverage_report(
+    sequences: Iterable[Sequence[int]],
+    draft_ids: set[int],
+    starts: set[int],
+    k: int,
+) -> dict[str, float]:
+    """Coverage and oracle-ceiling ratio of one language's token sequences."""
+    seqs = [s for s in sequences if s]
+    tokens = [t for s in seqs for t in s]
+    start_tokens = [t for t in tokens if t in starts]
+    ceil = [oracle_tokens_per_step([t in draft_ids for t in s], k) for s in seqs]
+    full = [oracle_tokens_per_step([True] * len(s), k) for s in seqs]
+    mean_ceil = sum(ceil) / len(ceil) if ceil else float("nan")
+    mean_full = sum(full) / len(full) if full else float("nan")
+    return {
+        "token_coverage": sum(t in draft_ids for t in tokens) / max(1, len(tokens)),
+        "char_start_coverage": (
+            sum(t in draft_ids for t in start_tokens) / len(start_tokens)
+            if start_tokens
+            else float("nan")
+        ),
+        "ceiling": mean_ceil,
+        "full_vocab_ceiling": mean_full,
+        "ceiling_ratio": mean_ceil / mean_full,
+    }
+
+
+def _resolve_dir(name_or_path: str, revision: str | None) -> Path:
+    path = Path(name_or_path).expanduser()
+    if path.is_dir():
+        return path
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            name_or_path,
+            revision=revision,
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+    )
+
+
+def load_draft(name_or_path: str, revision: str | None = None) -> dict[str, Any]:
+    """Draft vocabulary (target ids) and declared languages of a draft head.
+
+    Returns `draft_ids=None` when the head has no `d2t`, i.e. drafts over the
+    full target vocabulary.
+    """
+    from safetensors import safe_open
+
+    path = _resolve_dir(name_or_path, revision)
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    languages = (config.get("speculators_config") or {}).get("languages")
+    d2t = None
+    for file in sorted(path.glob("*.safetensors")):
+        with safe_open(file, framework="pt") as f:
+            names = list(f.keys())
+            key = next((n for n in names if n.split(".")[-1] == "d2t"), None)
+            if key is not None:
+                d2t = f.get_tensor(key).tolist()
+                break
+    return {
+        "draft_ids": draft_target_ids(d2t) if d2t is not None else None,
+        "languages": languages,
+    }
+
+
+def _read_texts(specs: Sequence[str]) -> dict[str, list[str]]:
+    texts: dict[str, list[str]] = {}
+    for spec in specs:
+        lang, sep, file = spec.partition("=")
+        if not sep or not lang or not file:
+            raise ValueError(f"--text expects LANG=FILE, got {spec!r}")
+        lines = Path(file).expanduser().read_text(encoding="utf-8").splitlines()
+        texts[lang] = [line for line in lines if line.strip()]
+    return texts
+
+
+def add_cli_args(parser: FlexibleArgumentParser) -> None:
+    parser.add_argument(
+        "--model", required=True, help="Target model (name or path) for its tokenizer."
+    )
+    parser.add_argument(
+        "--draft", required=True, help="EAGLE-3 draft head (name or path)."
+    )
+    parser.add_argument("--draft-revision", default=None)
+    parser.add_argument("--revision", default=None, help="Target model revision.")
+    parser.add_argument(
+        "--text",
+        action="append",
+        required=True,
+        metavar="LANG=FILE",
+        help="UTF-8 text in one language, one text unit per line. Repeat per "
+        "language, e.g. --text en=en.txt --text ta=ta.txt.",
+    )
+    parser.add_argument(
+        "--num-speculative-tokens",
+        type=int,
+        default=3,
+        help="Draft length k used for the oracle ceiling.",
+    )
+    parser.add_argument(
+        "--warn-ratio",
+        type=float,
+        default=0.5,
+        help="Warn when ceiling / full-vocabulary ceiling is below this.",
+    )
+    parser.add_argument(
+        "--output-json", default=None, help="Also write the results to this file."
+    )
+
+
+def main(args: argparse.Namespace) -> None:
+    from transformers import AutoTokenizer
+
+    texts = _read_texts(args.text)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+    draft = load_draft(args.draft, args.draft_revision)
+    draft_ids = draft["draft_ids"]
+    declared = draft["languages"]
+    vocab = tokenizer.get_vocab()
+    if draft_ids is None:
+        print("The draft has no d2t: it drafts over the full target vocabulary.")
+        draft_ids = set(vocab.values())
+    else:
+        print(f"Draft vocabulary: {len(draft_ids)} of {len(vocab)} target tokens.")
+    print(f"Declared languages: {declared if declared else 'none'}")
+    starts = char_start_ids(vocab)
+    k = args.num_speculative_tokens
+
+    results: dict[str, dict[str, Any]] = {}
+    header = "lang  tokens  char-starts  ceiling (full)  ratio"
+    print(header)
+    for lang, lines in texts.items():
+        seqs = [tokenizer.encode(line, add_special_tokens=False) for line in lines]
+        r = coverage_report(seqs, draft_ids, starts, k)
+        flags: list[str] = []
+        if r["ceiling_ratio"] < args.warn_ratio:
+            flags.append("WARN: the draft vocabulary cannot draft this language")
+        if declared and lang not in declared:
+            flags.append("not a declared language of the draft")
+        results[lang] = {**r, "flags": flags}
+        print(
+            f"{lang:5} {r['token_coverage']:6.1%}  {r['char_start_coverage']:11.1%}"
+            f"  {r['ceiling']:4.2f} ({r['full_vocab_ceiling']:4.2f})"
+            f"  {r['ceiling_ratio']:5.2f}  {'; '.join(flags)}"
+        )
+    if args.output_json:
+        Path(args.output_json).write_text(
+            json.dumps(
+                {"k": k, "declared_languages": declared, "results": results},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
