@@ -382,7 +382,10 @@ def _support_torch_compile(
             # the Transformers backend) can still be built outside vLLM, uncompiled
             elif (vllm_config := get_current_vllm_config_or_none()) is None:
                 old_init(self, *args, **kwargs)
-                self.do_not_compile = True
+                # NOTE: leave `do_not_compile` unset so `__call__` takes the
+                # `old_call` path (plain `nn.Module.__call__`) like instances
+                # built before the decoration; setting it would silently skip
+                # forward pre-hooks, forward hooks and backward hooks.
                 return
 
         # NOTE: to support multimodal models (such as encoder),
