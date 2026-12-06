@@ -7,9 +7,11 @@ without S3 credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -34,10 +37,15 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
+    ParentContext,
+    TransferJob,
+)
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
 from vllm.v1.kv_offload.tiering.obj.manager import (
@@ -45,10 +53,15 @@ from vllm.v1.kv_offload.tiering.obj.manager import (
     ObjectStoreSecondaryTierManager,
     _build_primary_dram_descriptors,
 )
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Shared stubs
 # ---------------------------------------------------------------------------
+
+
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
 
 
 def _make_offloading_config(
@@ -92,6 +105,7 @@ def _make_offloading_config(
 
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
+    async_init=False,
     blocks_per_chunk=1,
 )
 
@@ -119,7 +133,7 @@ def make_job(
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
-    return TransferJob(
+    return TieringTransferJob(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
@@ -232,6 +246,7 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
     """Offloading spec stub with an explicit global KV events flag."""
     return SimpleNamespace(
         config=_make_offloading_config(enable_kv_cache_events),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events,
@@ -242,9 +257,10 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
 
 def _make_tier(
     num_blocks: int = 4,
-    offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
+    offloading_spec: SimpleNamespace | TieringOffloadingSpec = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
+    lock=None,
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
@@ -265,7 +281,7 @@ def _make_tier(
     ):
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
-            primary_kv_view=primary_kv_view,
+            parent_ctx=_parent_ctx(primary_kv_view, lock),
             tier_type="obj",
             store_config=store_config or _STORE_CONFIG,
             prefix=_RUN_PREFIX,
@@ -313,6 +329,46 @@ def lookup_and_wait(
 def test_invalid_locality_raises_at_construction(locality):
     with pytest.raises(ValueError, match="Locality"):
         _make_tier(locality=locality)
+
+
+@pytest.mark.parametrize("async_init", [False, True])
+def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, async_init):
+    from vllm.v1.kv_offload.tiering.obj import manager as obj_module
+
+    agent = MagicMock()
+    registrations = set()
+
+    def register(*args, **kwargs):
+        handle = object()
+        registrations.add(handle)
+        return handle
+
+    agent.query_memory.return_value = [None]
+    agent.register_memory.side_effect = register
+    agent.deregister_memory.side_effect = registrations.remove
+    agent.prep_xfer_dlist.side_effect = RuntimeError("descriptor setup failed")
+    monkeypatch.setattr(obj_module, "nixl_agent", lambda *args: agent)
+    monkeypatch.setattr(obj_module, "nixl_agent_config", lambda **kwargs: None)
+    spec = TieringOffloadingSpec(make_offloading_config())
+    spec.async_init = async_init
+    with (
+        nullcontext()
+        if async_init
+        else pytest.raises(RuntimeError, match="descriptor setup failed")
+    ):
+        tier = ObjectStoreSecondaryTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(np.zeros((2, 1024), dtype=np.uint8))),
+            tier_type="obj",
+            store_config=_STORE_CONFIG,
+        )
+        if async_init:
+            assert not tier.is_ready()
+            tier.start_background_init()
+            tier.shutdown()
+            assert not tier.is_ready()
+    assert agent.register_memory.call_count == 1
+    assert not registrations
 
 
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
@@ -377,6 +433,26 @@ class TestMockObjTierBasic:
         self.tier.submit_store(make_job(1, [key(1)], [0]))
         drain(self.tier)
         assert lookup_and_wait(self.tier, [key(999)]) == [LookupResult.MISS]
+
+    def test_empty_promotion_completes_without_registering_memory(self):
+        """NIXL register_memory can raise index errors on empty key set."""
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[],
+            req_context=_CTX,
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+        )
+        register_memory = MagicMock(wraps=self.agent.register_memory)
+        self.agent.register_memory = register_memory
+
+        self.tier.submit_load(job)
+
+        assert job.is_materialized()
+        register_memory.assert_not_called()
+        assert list(self.tier.get_finished_jobs()) == [
+            JobResult(job_id=1, success=True)
+        ]
 
     def test_store_then_load_roundtrip(self):
         """Completed stores and loads report transfer timing without an env override."""
@@ -619,7 +695,9 @@ class TestMockObjTierFailures:
         assert not tier._transfers
         assert list(tier.get_finished_jobs()) == []
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(self, monkeypatch):
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        self, monkeypatch, manager_lock
+    ):
         num_blocks = 4
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
@@ -629,10 +707,12 @@ class TestMockObjTierFailures:
             num_chunks=num_blocks, mmap_region=mmap_region
         )
         obj_tier, agent = _make_tier(
-            num_blocks=num_blocks, primary_kv_view=primary_kv_view
+            num_blocks=num_blocks, primary_kv_view=primary_kv_view, lock=manager_lock
         )
         manager = TieringOffloadingManager(
-            primary_tier=primary_tier, secondary_tiers=[obj_tier]
+            lock=manager_lock,
+            primary_tier=primary_tier,
+            secondary_tiers=[obj_tier],
         )
 
         keys = [key(1)]
@@ -643,7 +723,8 @@ class TestMockObjTierFailures:
         primary_tier.complete_store(
             keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
-        job = manager.create_store_job(keys, _CTX)
+        job = manager._claim(keys, _CTX, 0).job
+        assert job is not None
         obj_tier.submit_store(job)
 
         block = primary_tier._policy.get(keys[0])
@@ -997,6 +1078,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=2, world_size=2, rank=1, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -1007,6 +1089,7 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=4, world_size=4, rank=3, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -1034,6 +1117,7 @@ def test_obj_tier_namespace_includes_blocks_per_chunk():
     for blocks_per_chunk in (1, 4):
         spec = SimpleNamespace(
             config=_make_offloading_config(False, blocks_per_chunk=blocks_per_chunk),
+            async_init=False,
             blocks_per_chunk=blocks_per_chunk,
         )
         tiers.append(_make_tier(offloading_spec=spec)[0])
