@@ -2484,6 +2484,97 @@ async def test_streaming_chat_derender_roundtrip(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--max-model-len", "8", "--max-logprobs", "2"]],
+    indirect=True,
+    scope="module",
+)
+@pytest.mark.parametrize(
+    ("endpoint", "field"),
+    [
+        ("completions", "token_ids"),
+        ("completions", "output_token_ids"),
+        ("completions", "prompt_token_ids"),
+        ("chat/completions", "prompt_token_ids"),
+        ("completions", "logprobs.content"),
+        ("chat/completions", "logprobs.content"),
+        ("completions", "top_logprobs"),
+        ("chat/completions", "top_logprobs"),
+    ],
+)
+async def test_streaming_derender_resource_bounds(client, tokenizer, endpoint, field):
+    token_id = tokenizer.convert_tokens_to_ids("▁true")
+    chunk = _make_stream_chunk(
+        [token_id], finish_reason="length", logprobs=_generate_logprobs([token_id])
+    ).model_dump(mode="json")
+    payload = {"stream": True, "generate_chunk": chunk}
+    choice = chunk["choices"][0]
+    content = choice["logprobs"]["content"]
+
+    if field == "token_ids":
+        entries = choice["token_ids"] = [token_id] * 8
+        extra_entry = token_id
+    elif field == "output_token_ids":
+        entries = [token_id] * 8
+        stream_state = {"output_token_ids": entries, "output_chunk_lens": [8]}
+        payload["stream_state"] = stream_state
+        extra_entry = token_id
+    elif field == "prompt_token_ids":
+        entries = chunk["prompt_token_ids"] = [token_id] * 8
+        choice.update(token_ids=[], logprobs=None)
+        extra_entry = token_id
+    elif field == "logprobs.content":
+        entries = content
+        extra_entry = content[0]
+    else:
+        # A sampled token outside the top k adds one entry to the top k.
+        content[0]["rank"] = 3
+        entries = content[0]["top_logprobs"] = [
+            {"token_id": token_id, "logprob": -0.5, "rank": 3},
+            {"token_id": token_id + 1, "logprob": -0.3, "rank": 1},
+            {"token_id": token_id + 2, "logprob": -0.4, "rank": 2},
+        ]
+        extra_entry = {"token_id": token_id + 3, "logprob": -0.6, "rank": 4}
+
+    path = f"/v1/{endpoint}/derender"
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+
+    entries.append(extra_entry)
+    if field == "output_token_ids":
+        stream_state["output_chunk_lens"] = [9]
+    response = await client.post(path, json=payload)
+    assert response.status_code == 400, response.text
+    assert field in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--max-logprobs", "-1", "--hf-overrides", '{"vocab_size": 4}']],
+    indirect=True,
+    scope="module",
+)
+async def test_streaming_derender_full_vocabulary_logprobs(client):
+    logprobs = _generate_logprobs([3])
+    logprobs["content"][0]["top_logprobs"] = [
+        {"token_id": token_id, "logprob": -0.5} for token_id in range(4)
+    ]
+    chunk = _make_stream_chunk([3], logprobs=logprobs).model_dump(mode="json")
+    payload = {"stream": True, "generate_chunk": chunk}
+    path = "/v1/chat/completions/derender"
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+
+    candidates = chunk["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+    candidates.append(candidates[0])
+    response = await client.post(path, json=payload)
+    assert response.status_code == 400, response.text
+    assert "top_logprobs" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_streaming_derender_invalid_body_returns_400(client):
     """Missing required field in streaming request returns 400."""
     r = await client.post(

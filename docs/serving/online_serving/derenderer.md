@@ -85,6 +85,11 @@ Streaming requests set `stream: true` and carry one generate chunk (`generate_ch
 Both return `{"chunk": ..., "stream_state": ...}`. `chunk` is a `ChatCompletionStreamResponse` or `CompletionStreamResponse` and `stream_state` goes with the next call.
 
 Oversized payloads are rejected with a `400` before any `tokenizer.decode()` or parser runs.
+For streaming derender, prompt, output, and replay token ID lists are limited by
+`max_model_len`. A chunk can carry at most one logprob entry per output token.
+Each entry can contain up to `max_logprobs` candidates plus the sampled token,
+capped at the model vocabulary size. Setting `--max-logprobs -1` permits the full
+vocabulary.
 
 ## Parser configuration
 
