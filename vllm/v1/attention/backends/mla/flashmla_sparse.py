@@ -988,13 +988,26 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             if parallel_config.dcp_kv_prefetch:
                 if self.pcp_dcp_kv_gather:
                     if kv_cache_dtype == "fp8_ds_mla":
+                        # Post-attention start reuses one gathered context
+                        # region sized for a single max-length request.
+                        max_single_shard = dcp_shard_rows(
+                            vllm_config.model_config.max_model_len,
+                            parallel_config.decode_context_parallel_size,
+                            0,
+                            parallel_config.cp_kv_cache_interleave_size,
+                        )
+                        overlap_gathered_rows = min(
+                            gathered_rows,
+                            parallel_config.decode_context_parallel_size
+                            * max_single_shard,
+                        )
                         self.kv_ce_overlap = get_kv_ce_overlap(
                             get_dcp_group(),
                             torch.device(
                                 "cuda", torch.accelerator.current_device_index()
                             ),
                             shard_rows,
-                            gathered_rows,
+                            overlap_gathered_rows,
                             self.q_head_size,
                             parallel_config.num_ubatches,
                             vllm_config.cache_config.block_size,
@@ -1012,9 +1025,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                         "KV shards without a DCP KV gather; leaving it inactive."
                     )
             if self.kv_ce_overlap is not None:
-                # Its own buffers replace both views. They cannot alias other
-                # scratch, so they add memory where the workspace is shared.
-                shard_rows = gathered_rows = 1
+                # Overlap owns the shard buffer and a single-request gathered
+                # region; keep the shared gathered workspace only when
+                # multi-request serial chunks can exceed that single region.
+                shard_rows = 1
+                if self.kv_ce_overlap.gathered_capacity >= gathered_rows:
+                    gathered_rows = 1
             self.workspace_specs.append(
                 ((shard_rows, self.q_head_size), torch.bfloat16)
             )
@@ -1233,7 +1249,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         shard_rows = int(chunk.chunk_tot_seqlen)
         gathered_kv = joined_kv
         if gathered_kv is None:
-            if self.kv_ce_overlap is not None:
+            if (
+                self.kv_ce_overlap is not None
+                and self.dcp_world_size * shard_rows
+                <= self.kv_ce_overlap.gathered_capacity
+            ):
                 gathered_kv = self.kv_ce_overlap.serial_region(chunk)
             else:
                 _, _, gathered_kv_workspace, *_ = (
@@ -1508,8 +1528,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     assert topk_length is not None
                     chunk_topk_length = topk_length[chunk.tokens_slice]
 
-                if overlap is not None:
-                    overlap.start_next()
                 chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
                     chunk_q,
                     chunk_workspace,
@@ -1517,6 +1535,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     chunk_topk_length,
                     out=padded_out[chunk.tokens_slice],
                 )
+                if overlap is not None:
+                    # Start the next layer after attention so the single
+                    # gathered context region can be reused safely while
+                    # overlapping o_proj, MoE, and the next layer's projections.
+                    overlap.start_next()
                 attn_out[chunk.tokens_slice].copy_(chunk_out)
                 del chunk_out, chunk_lse
 
