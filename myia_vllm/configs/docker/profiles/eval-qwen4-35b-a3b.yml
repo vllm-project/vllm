@@ -11,8 +11,18 @@
 #     (2 x 24.56 GiB - 2 x 2.02 GiB DXG tax). BF16 is 113.65 GB. Both cannot boot.
 #   - TP=3 is impossible (16 attention heads / 2 kv heads), so TP=2 is the only
 #     multi-GPU shape and the model must be 4-bit to leave any KV room.
-#   - the 4-bit candidates put the PLE table on the host: W4A16 + FP8 PLE is
-#     25.24 GB on the GPUs and 20.48 GB in host RAM.
+#   - the 4-bit candidate W4A16 + FP8 PLE (Tech2wild, revision ee8dacf4) is a
+#     45.7 GB checkpoint: 12.0 GiB of weights per GPU at TP=2, plus a 20.5 GB FP8
+#     n-gram (PLE) table. The engram default (`cpu_offload`) would copy that table
+#     into host RAM, where the host commit charge is our binding limit.
+#     `--engram-config.disk_offload true` keeps it in the checkpoint files and
+#     preads each step's distinct rows (`qwen4_exp/nvidia/ngram_embedding.py`,
+#     Qwen4ExpPLEDiskOffloadEmbedding, read in the pinned digest 2026-12-06).
+#     The HF bind is ext4 inside the WSL VM (`/dev/sde`, read from prod's
+#     /proc/mounts on 2026-12-06), not 9p, so those reads hit the guest page cache.
+#   - reference run (Tech2wild README, THIS digest, 2x RTX 3090 TP=2, P2P off,
+#     MTP off): 113 tok/s single stream, 330 tok/s aggregate; FP8 KV pool
+#     684,195 tokens at util 0.94. Not measured here yet: 4090 + WSL2 DXG tax.
 #   - the architecture Qwen4MoeForConditionalGeneration is carried by the
 #     dedicated image vllm/vllm-openai:qwen4 (built 2026-12-04T02:02:47Z) and by
 #     vLLM PR #71659 "[Model] Add Qwen4 MoE" (open, two APPROVED reviews on
@@ -37,15 +47,23 @@
 #      health + KV + decode, report on workspace-vllm
 #
 # FIRST-BOOT KNOBS (env only, no file edit needed):
-#   GPU_UTIL_QWEN4      0.90  — 12.6 GB of weights per GPU at TP=2; if the
-#                              startup free-memory check refuses, lower to 0.85
-#   MAXLEN_QWEN4       131072 — raise only once KV is read from the boot log
+#   GPU_UTIL_QWEN4      0.90  — 12.0 GiB of weights per GPU at TP=2; the 2.02 GiB
+#                              DXG tax caps the startup check near 0.91, and GPU 0
+#                              carries the desktop: if refused, lower to 0.85
+#   MAXLEN_QWEN4       131072 — raise to 262144 (prod's window) once the boot log
+#                              shows a KV pool of at least ~2x that
 #   KV_DTYPE_QWEN4      fp8 — nvfp4 is refused by the QSA path on anything but
 #                       Qwen4MoeForConditionalGeneration (measured 04/12:
 #                       "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"),
 #                       and the GGUF route loads a different class.
 #   VLLM_SPEC_CONFIG_QWEN4    null — the recipe proposes MTP k=3; the spec-dec
-#                              family is 0/5 here, so it stays OFF by default
+#                              family is 0/5 here, so it stays OFF by default.
+#                              Second phase only, after the spec-off baseline:
+#                              '{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}'
+#                              (fastest on 2x3090 single stream: 151 vs 113 tok/s)
+#
+# NOT TAKEN from the reference command: VLLM_USE_RUST_FRONTEND=1 (would bypass
+# the Python ASGI stack that carries our error_source_capture middleware).
 #
 # FLAGS PROBED IN THE PINNED DIGEST on 2026-12-04 (NOTES §7) — measured, not
 # assumed. `vllm serve --help` cannot run on a CPU-only container (the parser
@@ -55,7 +73,12 @@
 #   ✓ --attention-config            (EngineArgs.attention_config)
 #     `--attention-config.indexer_kv_dtype fp8` uses the dotted-override form,
 #     the one flag whose *syntax* is still to confirm on the first boot
-#   ✓ --language-model-only         (EngineArgs.language_model_only)
+#   ✓ --engram-config.disk_offload  (EngineArgs.engram_config, EngramConfig.disk_offload;
+#     re-read 2026-12-06 — it refuses anything but a PLE (Qwen4Exp) model on CUDA)
+#   ✓ --disable-custom-all-reduce   (EngineArgs.disable_custom_all_reduce)
+#   · vision stays on (`--limit-mm-per-prompt`, as in the reference run and in
+#     prod): a replacement for Swift must keep serving images, so
+#     `--language-model-only` was dropped on 2026-12-06
 #   ✓ --tool-call-parser qwen4 / --reasoning-parser qwen4 — both names are
 #     registered in this image (tool_parsers/__init__.py "qwen4" ->
 #     qwen4_engine_tool_parser, reasoning/__init__.py "qwen4" -> ..._reasoning_parser)
@@ -83,9 +106,10 @@ services:
     # before use (NOTES §9: a new digest means re-probing).
     image: ${VLLM_IMAGE_QWEN4:-vllm/vllm-openai@sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286}
     container_name: myia_vllm-eval-qwen4-35b-a3b
-    # 25.24 GB of weights + activations on the GPUs, 20.48 GB of PLE table in
-    # host RAM: the ceiling only has to stop runaway allocation, not size the
-    # table. Host commit must stay under the user's 90 % threshold.
+    # With disk_offload no PLE table is allocated on the host; what the cgroup
+    # sees is Python plus the reclaimable page cache of the checkpoint. The
+    # ceiling only stops runaway allocation. Host commit must stay under the
+    # user's 90 % threshold.
     mem_limit: 40g
     memswap_limit: 40g
     pids_limit: 512
@@ -121,8 +145,10 @@ services:
           --revision ${VLLM_REVISION_QWEN4:-ee8dacf40c7a45f43a4ede1843499e99cbfb09b1} \
           --served-model-name qwen4-35b-a3b \
           --tensor-parallel-size 2 \
+          --disable-custom-all-reduce \
+          --engram-config.disk_offload true \
           --trust-remote-code \
-          --language-model-only \
+          --limit-mm-per-prompt '{"image":4,"video":0}' \
           --dtype auto \
           --gpu-memory-utilization ${GPU_UTIL_QWEN4:-0.90} \
           --max-model-len ${MAXLEN_QWEN4:-131072} \
@@ -158,6 +184,8 @@ services:
       - NVIDIA_VISIBLE_DEVICES=0,1
       - CUDA_VISIBLE_DEVICES=0,1
       - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - NCCL_P2P_DISABLE=1
+      - NCCL_CUMEM_ENABLE=0
       - VLLM_WORKER_MULTIPROC_METHOD=spawn
       - OMP_NUM_THREADS=1
       - VLLM_LOG_DIR=/logs
