@@ -1502,8 +1502,13 @@ def test_slab_admission_counts_slabs_beyond_the_free_blocks_held():
     assert num_slabs(18, 10) == 1
 
 
-def test_slab_admission_counts_hit_blocks_of_a_free_slab_once():
-    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
+@pytest.mark.parametrize(
+    ("sharing", "expected"), [("exclusive", 2), ("shared", 1), ("prefer-exclusive", 1)]
+)
+def test_slab_admission_counts_hit_blocks_of_a_free_slab_once(sharing, expected):
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4), slab_sharing=sharing
+    )
     pool = manager.block_pool
     slab_blocks = pool.get_new_blocks(4)
     pool.free_blocks(slab_blocks)
@@ -1517,9 +1522,11 @@ def test_slab_admission_counts_hit_blocks_of_a_free_slab_once():
         num_tokens_main_model=8,
     )
 
-    # One slab for the two new blocks, one for the free slab the hits are in.
     assert num_blocks == 2
-    assert pool.get_num_slabs_to_allocate([(num_blocks, None)], slab_blocks[:2]) == 2
+    assert (
+        pool.get_num_slabs_to_allocate([(num_blocks, None)], slab_blocks[:2])
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -1657,5 +1664,5 @@ def test_slab_prefer_exclusive_borrows_from_multiple_pools_when_exhausted():
         pool.get_new_blocks(1)
     for pool in pools:
         assert pool.get_num_free_blocks() == 0
-        assert pool.get_num_slabs_to_allocate([(1, None)], (), sole_pool=False) == 0
+        assert pool.get_num_slabs_to_allocate([(1, None)], ()) == 0
         assert len(pool.get_new_blocks(1)) == 1

@@ -7687,3 +7687,47 @@ def test_slab_admission_admits_blocks_the_request_already_holds():
     blocks = manager.allocate_slots(req, 3 * 16)
 
     assert blocks is not None and blocks.get_block_ids() == ([9, 10, 11],)
+
+
+def test_slab_prefer_exclusive_preserves_reserved_headroom():
+    config = make_kv_cache_config(16, 3)
+    config.slab_sharing = "prefer-exclusive"
+    config.kv_cache_groups = [
+        replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, enable_caching=True, hash_block_size=16
+    )
+    first = make_request("first", [1] * 16, 16, sha256)
+    second = make_request("second", [2] * 16, 16, sha256)
+    assert manager.allocate_slots(first, 16) is not None
+
+    blocks = manager.allocate_slots(second, 16, reserved_blocks=1)
+
+    assert blocks is not None
+    assert blocks.get_block_ids() == ([5],)
+    assert manager.block_pool.get_num_free_blocks() == 1
+
+
+def test_slab_prefer_exclusive_leaves_each_pool_its_minimum():
+    config = make_kv_cache_config(16, 4)
+    config.slab_sharing = "prefer-exclusive"
+    (group,) = config.kv_cache_groups
+    config.kv_cache_groups = [
+        replace(group, blocks_per_slab=4),
+        new_kv_cache_group(["other"], group.distinct_specs[0]),
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, enable_caching=True, hash_block_size=16
+    )
+    first = make_request("first", [1] * 16, 16, sha256)
+    second = make_request("second", [2] * 16, 16, sha256)
+    assert manager.allocate_slots(first, 16) is not None
+    assert manager.block_pool.get_num_free_blocks() == 1
+
+    # The first group borrows a spare so the second can take the last slab.
+    blocks = manager.allocate_slots(second, 16)
+
+    assert blocks is not None
+    assert blocks.get_block_ids() == ([5], [3])
+    assert manager.block_pool.get_num_free_blocks() == 0

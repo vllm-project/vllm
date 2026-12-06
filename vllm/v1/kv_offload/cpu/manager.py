@@ -437,13 +437,15 @@ class CPUOffloadingManager(OffloadingManager):
 
         keys_to_retry: list[OffloadKey] = []
         slabs = self._slabs
+        slab_plan = None
         protected_slabs: set[int] = set()
         if slabs is not None:
             for key in ready_existing_keys:
                 chunk = self._policy.get(key)
                 assert chunk is not None
                 protected_slabs.add(slabs.slab(key, chunk.chunk_id))
-            num_storable_keys, _, _ = slabs.plan(keys_to_store, protected_slabs)
+            slab_plan = slabs.plan(keys_to_store, protected_slabs)
+            num_storable_keys = slab_plan[0]
         else:
             # Offered chunks are not evicted, so they are not room for the offer.
             num_storable_keys = (
@@ -485,11 +487,14 @@ class CPUOffloadingManager(OffloadingManager):
                     evicted_keys=[],
                     keys_to_retry=keys_to_retry,
                 )
+            slab_plan = None
 
         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
         evicted: list[tuple[OffloadKey, ChunkStatus]] | None
         if slabs is not None:
-            fitting, fresh, protected_slabs = slabs.plan(keys_to_store, protected_slabs)
+            if slab_plan is None:
+                slab_plan = slabs.plan(keys_to_store, protected_slabs)
+            fitting, fresh, protected_slabs = slab_plan
             if fitting < len(keys_to_store):
                 return None
             evicted = self._evict_slabs(fresh - slabs.num_free_slabs, protected_slabs)
