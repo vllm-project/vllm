@@ -545,8 +545,19 @@ def compare(session_a: Path, session_b: Path) -> None:
         results = data["results"] if isinstance(data, dict) else data
         return {r.get("name") or Scenario(**r["spec"]).name: r for r in results}
 
+    def counters(run: dict) -> dict:
+        return {
+            (counter["name"], tuple(sorted(counter["labels"].items()))): counter[
+                "delta"
+            ]
+            for counter in run.get("vllm_metrics", {}).get("counters", [])
+        }
+
     a, b = load(session_a), load(session_b)
-    print(f"{'run':<60} {'metric':<30} {session_a.name:>12} {session_b.name:>12}")
+    print(
+        f"{'run':<60} {'source':<8} {'metric':<30} "
+        f"{session_a.name:>12} {session_b.name:>12}"
+    )
     for name in sorted(set(a) & set(b)):
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
@@ -556,7 +567,19 @@ def compare(session_a: Path, session_b: Path) -> None:
                 if baseline != 0:
                     delta = (float(vb) - baseline) / baseline * 100
                     change = f"{delta:+.1f}%"
-                print(f"{name:<60} {metric:<30} {va:>12} {vb:>12}  ({change})")
+                print(
+                    f"{name:<60} {'GuideLLM':<8} {metric:<30} "
+                    f"{va:>12} {vb:>12}  ({change})"
+                )
+        counters_a, counters_b = counters(a[name]), counters(b[name])
+        for key in sorted(counters_a.keys() | counters_b.keys()):
+            metric, labels = key
+            if labels:
+                label_text = ",".join(f"{k}={json.dumps(v)}" for k, v in labels)
+                metric = f"{metric}{{{label_text}}}"
+            va = counters_a.get(key, "n/a")
+            vb = counters_b.get(key, "n/a")
+            print(f"{name:<60} {'vLLM':<8} {metric:<30} {va:>12} {vb:>12}")
 
 
 def preflight(port: int) -> None:
