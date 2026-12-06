@@ -15,9 +15,7 @@ DeepSeek-V3.2 / Kimi-K3 prefill takes: bf16 q, a 656 B fp8_ds_mla record
 cache, kv_lora_rank 512, rope 64, at most 16 heads, bf16 dots, no sink, no
 second segment, no split-K. `flydsl_sparse_mla_fp8ds_supported` says whether
 a call is in that slice; `rocm_aiter_ops` routes it here when
-`VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA=1`. Each arch has its own kernel
-(`flydsl_sparse_mla_gfx942.py`, `flydsl_sparse_mla_gfx950.py`) behind the
-same launch signature.
+`VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA=1`.
 """
 
 import functools
