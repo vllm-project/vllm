@@ -54,6 +54,17 @@ _BUILDERS = {
     3: flydsl_sparse_mla_gfx942.build_sparse_mla_fp8ds_module,
     4: build_sparse_mla_fp8ds_module,
 }
+# The host-side checks below serve both kernels.
+if (
+    flydsl_sparse_mla_gfx942.KV_LORA_RANK,
+    flydsl_sparse_mla_gfx942.QK_ROPE_HEAD_DIM,
+    flydsl_sparse_mla_gfx942.RECORD_BYTES,
+    flydsl_sparse_mla_gfx942.MAX_HEADS,
+) != (KV_LORA_RANK, QK_ROPE_HEAD_DIM, RECORD_BYTES, MAX_HEADS):
+    raise ImportError(
+        "The gfx942 and gfx950 FlyDSL sparse MLA kernels disagree on the "
+        "fp8_ds_mla record layout or head limit."
+    )
 # Smallest query batch rocm_aiter_ops sends here unless
 # VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS is set: the measured crossover
 # against Gluon for 2048-key rows at H 8..16. Below it (decode, small chunks)

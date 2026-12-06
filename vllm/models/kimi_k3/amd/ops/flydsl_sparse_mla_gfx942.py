@@ -76,13 +76,20 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from vllm.models.kimi_k3.amd.ops.flydsl_sparse_mla_gfx950 import (
-    KV_LORA_RANK,
-    MAX_HEADS,
-    RECORD_BYTES,
-)
+__all__ = [
+    "KV_LORA_RANK",
+    "MAX_HEADS",
+    "QK_ROPE_HEAD_DIM",
+    "RECORD_BYTES",
+    "build_sparse_mla_fp8ds_module",
+]
 
-__all__ = ["build_sparse_mla_fp8ds_module"]
+# The tiling below is built for this layout: 4 waves x 128 dims cover the
+# latent, and the heads fill one 16-wide MFMA.
+KV_LORA_RANK = 512
+QK_ROPE_HEAD_DIM = 64
+RECORD_BYTES = KV_LORA_RANK + 16 + 2 * QK_ROPE_HEAD_DIM  # 656
+MAX_HEADS = 16
 
 _L = KV_LORA_RANK
 _TILE = 64
