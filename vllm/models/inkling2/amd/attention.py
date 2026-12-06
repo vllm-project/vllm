@@ -9,6 +9,8 @@ from typing import cast
 import torch
 from torch import nn
 
+import vllm.envs as envs
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -22,8 +24,10 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.utils import rocm_unquantized_gemm
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.amd.sconv_swa_attn import InklingConvState
+from vllm.platforms.rocm import on_gfx950
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     kv_cache_dtype_str_to_dtype,
@@ -57,6 +61,28 @@ from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 logger = init_logger(__name__)
+
+
+def _linear(
+    x: torch.Tensor, weight: torch.Tensor, decode_only: bool = False
+) -> torch.Tensor:
+    """The attention projections through vLLM's ROCm GEMM dispatch, except
+    the wide (>= 1024-row) ones of pure-decode steps of 9-16 tokens on
+    gfx950: there AITER's Triton A16W16 GEMM measured faster than what the
+    dispatch picks, a split-K skinny kernel or hipBLASLt (the weights are
+    contiguous row slices)."""
+    if (
+        decode_only
+        and not envs.VLLM_BATCH_INVARIANT
+        and on_gfx950()
+        and 8 < x.shape[0] <= 16
+        and weight.shape[0] >= 1024
+        and rocm_aiter_ops.is_triton_gemm_enabled()
+    ):
+        from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
+
+        return gemm_a16w16(x.contiguous(), weight, None)
+    return rocm_unquantized_gemm(None, x, weight)
 
 
 class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -244,17 +270,17 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(spec)
 
     def _project(
-        self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
+        self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor, decode: bool
     ) -> list[torch.Tensor]:
         weight = self.qkvr.weight
         if self.is_local:
-            projected = nn.functional.linear(x_q, weight)
+            projected = _linear(x_q, weight, decode)
             return list(projected.split(self.split_sizes, dim=-1)[:6])
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
         k_end = q_side + kv_size
-        projected = nn.functional.linear(x_q, weight[: sum(self.q_side_splits)])
-        k = nn.functional.linear(x_k, weight[q_side:k_end])
-        v = nn.functional.linear(x_v, weight[k_end : k_end + kv_size])
+        projected = _linear(x_q, weight[: sum(self.q_side_splits)], decode)
+        k = _linear(x_k, weight[q_side:k_end], decode)
+        v = _linear(x_v, weight[k_end : k_end + kv_size], decode)
         return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
 
     def _split_kv_cache(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -283,7 +309,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if self.is_local:
             x_k = x_v = x_q
         assert x_k is not None and x_v is not None
-        q, r, gate, sinks, k, v = self._project(x_q, x_k, x_v)
+        # Without breakable CUDA graphs Inkling 2 graphs only uniform-decode
+        # batches, so this is the live step's value; with them it is fixed at
+        # capture, which changes only the GEMM kernel, not its operands.
+        md = get_forward_context().attn_metadata
+        layer_md = md.get(self.prefix) if isinstance(md, dict) else None
+        decode = layer_md is not None and layer_md.num_prefill_tokens == 0
+        q, r, gate, sinks, k, v = self._project(x_q, x_k, x_v, decode)
         output = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
         self._attention(
             positions,
@@ -298,7 +330,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             tau,
             output,
         )
-        return nn.functional.linear(output, self.wo_ud.weight)
+        return _linear(output, self.wo_ud.weight, decode)
 
     @eager_break_during_capture
     def _attention(

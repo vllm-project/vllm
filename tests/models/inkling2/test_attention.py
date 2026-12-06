@@ -913,3 +913,36 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@pytest.mark.parametrize("tokens", [8, 9, 16, 17])
+@pytest.mark.parametrize("rows", [1024, 512])
+@pytest.mark.parametrize("decode_only", [False, True])
+@torch.inference_mode()
+def test_inkling2_projection_gemm_matches_linear(
+    monkeypatch, tokens, rows, decode_only
+):
+    """The attention projections equal `F.linear` whichever GEMM runs; AITER's
+    Triton GEMM takes exactly the wide projections of 9-16-token decode steps
+    on gfx950, on row slices of a larger weight as the fused projections are."""
+    aiter_gemm = pytest.importorskip("aiter.ops.triton.gemm_a16w16")
+    from vllm.models.inkling2.amd import attention as amd_attention
+    from vllm.platforms.rocm import on_gfx950
+
+    calls = []
+    gemm = aiter_gemm.gemm_a16w16
+    monkeypatch.setattr(
+        aiter_gemm, "gemm_a16w16", lambda *a: calls.append(a) or gemm(*a)
+    )
+    monkeypatch.setattr(
+        amd_attention.rocm_aiter_ops, "is_triton_gemm_enabled", lambda: True
+    )
+    torch.manual_seed(0)
+    fused = (torch.randn(rows + 768, 4608, device="cuda") * 0.02).bfloat16()
+    weight = fused[256 : 256 + rows]
+    x = torch.randn(tokens, 4608, device="cuda").bfloat16()
+    out = amd_attention._linear(x, weight, decode_only)
+    torch.testing.assert_close(out, torch.nn.functional.linear(x, weight))
+    aiter = decode_only and on_gfx950() and 8 < tokens <= 16 and rows >= 1024
+    assert len(calls) == int(aiter)
