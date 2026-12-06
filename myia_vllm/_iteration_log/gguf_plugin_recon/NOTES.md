@@ -433,3 +433,36 @@ par vLLM avant tout code GGUF (§8.2), donc le profil d'éval `eval-qwen4-35b-a3
 de 8.4 est inchangé : image `qwen4` à re-tirer (~15-20 Go) sur C: à 10,7 % — **fenêtre escaladée
 (registre Q89), pas d'office.**
 
+### 8.6 Fenêtre GPU 2 du 06/12 01:00→02:10Z — correctif `_FLOAT_WEIGHT_TYPES` déployé, **runtime toujours non validé**
+
+Image `qwen4` épinglée déjà présente (plus de prérequis de tirage) ; fenêtre admise par `CoursIA-2`
+(ledger `#1454`, gardes commit 80,3 % et « pas d'entraînement avant 02:30Z »). Deux boots, un seul
+enseigne quelque chose.
+
+**Boot 1 (`gguf-serve-q4fix`, 01:07→01:24Z, plugin SANS le correctif)** — il **a servi** : `model loading
+took 11,11 GiB in 720 s`, KV alloué, puis `RuntimeError: ggml_dense … method cannot run this type/shape/
+device/storage` (`runtime_dense.cu:357`) à la première génération — c'est la reproduction du routage 0
+sur le `qkv_proj` QSA mixte (§8.3), et elle date le « la carte peut tenir ce modèle » à **card libre**.
+
+**Boot 2 (`gguf-serve-q4fix2`, 01:41→02:06Z, plugin AVEC `c4ac287` `_FLOAT_WEIGHT_TYPES`)** — jamais
+`health=200` :
+- `Model loading took 11,11 GiB in 1188,8 s` (le double du boot 1 : même image, même disque, seul le
+  cache de page du premier passage explique l'écart) ;
+- `Using BLNHC KV cache layout` puis **`Available KV cache memory: -7.97 GiB`** →
+  `ValueError: No available memory for the cache blocks … gpu_memory_utilization=0.52`.
+
+**Cause, mesurée et unique** : les poids font **11,11 GiB** et le co-tenant `tts-qwen` (autre workspace,
+intouché) tient **8 763 MiB** — 82,8 % d'une carte de 23,99 GiB **avant** activations et graphes. À
+`gpu-util 0.52` le budget vLLM est de 12,77 GiB, d'où le déficit. Le boot 1 avait servi parce que le
+co-tenant était **endormi** à ce moment (mesurable a posteriori : `nvidia-smi -i 2` = 9 263 MiB à 01:43Z,
+soit le seul co-tenant, alors qu'aucune ligne `Available KV cache memory` négative n'apparaît dans son
+log). Aucun paramètre de service n'a changé entre les deux (extrait identique : `max_model_len 4096`,
+`gpu_memory_utilization 0.52`, `max_num_seqs 16`).
+
+⇒ **Ce qui reste non établi, sans changement** : la sortie du noyau pour le shard bf16 d'une couche mixte,
+le remap `["q","k","v"]`, et donc la justesse du correctif. **Ce qui est maintenant établi** : le banc
+Qwen4 4 bits sur GPU 2 exige une carte **sans co-tenant résident** (ou `gpu-util ≈ 0,90` sans lui) —
+demande posée à `CoursIA-2`, pas un geste de cette lane. Fenêtre rendue à 02:10Z, `nvidia-smi -i 2` =
+8 763 MiB / 0 %, conteneur retiré, log conservé (`logs/vllm_server_q4fix2.log`, 708 lignes).
+
+
