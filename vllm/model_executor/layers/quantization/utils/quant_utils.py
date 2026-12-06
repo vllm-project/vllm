@@ -862,17 +862,13 @@ def pack_cols(
     pack_factor = get_pack_factor(num_bits)
     assert size_n % pack_factor == 0
 
-    orig_device = q_w.device
-
-    q_w = q_w.cpu().numpy().astype(numpy.uint32)
-
-    q_res = numpy.zeros((size_k, size_n // pack_factor), dtype=numpy.uint32)
-
+    # A shift into the sign bit wraps, so int32 holds the whole packed word.
+    q_w = q_w.to(torch.int32)
+    q_res = torch.zeros(
+        (size_k, size_n // pack_factor), dtype=torch.int32, device=q_w.device
+    )
     for i in range(pack_factor):
-        q_res |= q_w[:, i::pack_factor] << num_bits * i
-
-    q_res = torch.from_numpy(q_res.astype(numpy.int32)).to(orig_device)
-    q_res = q_res.contiguous()
+        q_res |= q_w[:, i::pack_factor] << (num_bits * i)
 
     return q_res
 
@@ -891,21 +887,10 @@ def unpack_cols(
         )
     )
 
-    orig_device = packed_q_w.device
+    shifts = torch.arange(0, 32, num_bits, device=packed_q_w.device, dtype=torch.int32)
+    q_res = (packed_q_w.to(torch.int32).unsqueeze(-1) >> shifts) & ((1 << num_bits) - 1)
 
-    packed_q_w_cpu = packed_q_w.cpu().numpy().astype(numpy.uint32)
-    q_res = numpy.zeros((size_k, size_n), dtype=numpy.uint32)
-
-    mask = (1 << num_bits) - 1
-    for i in range(pack_factor):
-        vals = packed_q_w_cpu & mask
-        packed_q_w_cpu >>= num_bits
-        q_res[:, i::pack_factor] = vals
-
-    q_res = torch.from_numpy(q_res.astype(numpy.int32)).to(orig_device)
-    q_res = q_res.contiguous()
-
-    return q_res
+    return q_res.reshape(size_k, size_n)
 
 
 def gptq_pack(

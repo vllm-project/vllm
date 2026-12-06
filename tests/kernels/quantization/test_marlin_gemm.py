@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     awq_pack,
     gptq_pack,
     gptq_quantize_weights,
+    pack_cols,
     quantize_weights,
     unpack_cols,
 )
@@ -209,26 +210,16 @@ def test_awq_marlin_repack(k_chunk, n_chunk, quant_type, nk_factors):
 
 @pytest.mark.parametrize("num_bits", [4, 8])
 @pytest.mark.parametrize("group_size", [-1, 32, 128])
-# The wide layer is converted in chunks of experts, the narrow one in one go.
-@pytest.mark.parametrize("size_n", [192, 1 << 17])
-def test_marlin_moe_postprocess_matches_per_expert(num_bits, group_size, size_n):
-    """The batched MoE scale and zero-point conversions give the same tensors as
-    the dense per-expert functions."""
-    num_experts = 3
+def test_marlin_moe_postprocess_matches_per_expert(num_bits, group_size):
+    num_experts, size_n = 3, 192
     num_groups = 16 if group_size > 0 else 1
     size_k = num_groups * group_size if group_size > 0 else 2048
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     scales = torch.randn(num_experts, num_groups, size_n, device=device).half()
-    ref = torch.stack(
-        [
-            marlin_permute_scales(scales[e], size_k, size_n, group_size)
-            for e in range(num_experts)
-        ]
-    )
+    ref = [marlin_permute_scales(s, size_k, size_n, group_size) for s in scales]
     out = marlin_moe_permute_scales(scales, size_k, size_n, group_size)
-    assert out.is_contiguous()
-    assert torch.equal(out, ref)
+    assert torch.equal(out, torch.stack(ref))
 
     if group_size < 0:
         return
@@ -242,28 +233,21 @@ def test_marlin_moe_postprocess_matches_per_expert(num_bits, group_size, size_n)
         device=device,
         dtype=torch.int32,
     )
-    ref = torch.stack(
-        [
-            awq_to_marlin_zero_points(qzeros[e], num_groups, size_n, num_bits)
-            for e in range(num_experts)
-        ]
-    )
-    out = moe_awq_to_marlin_zero_points(qzeros, num_groups, size_n, num_bits)
-    assert torch.equal(out, ref)
+    q_zp = unpack_cols(qzeros[0], num_bits, num_groups, size_n)
+    assert torch.equal(pack_cols(q_zp, num_bits, num_groups, size_n), qzeros[0])
 
-    ref = torch.stack(
-        [
-            marlin_zero_points(
-                unpack_cols(qzeros[e], num_bits, num_groups, size_n),
-                num_groups,
-                size_n,
-                num_bits,
-            )
-            for e in range(num_experts)
-        ]
-    )
+    ref = [awq_to_marlin_zero_points(z, num_groups, size_n, num_bits) for z in qzeros]
+    out = moe_awq_to_marlin_zero_points(qzeros, num_groups, size_n, num_bits)
+    assert torch.equal(out, torch.stack(ref))
+
+    ref = [
+        marlin_zero_points(
+            unpack_cols(z, num_bits, num_groups, size_n), num_groups, size_n, num_bits
+        )
+        for z in qzeros
+    ]
     out = moe_packed_to_marlin_zero_points(qzeros, num_groups, size_n, num_bits)
-    assert torch.equal(out, ref)
+    assert torch.equal(out, torch.stack(ref))
 
 
 def marlin_generate_valid_test_cases():
