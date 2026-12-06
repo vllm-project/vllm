@@ -89,7 +89,6 @@ class Gemma4UnifiedVisionEmbedder(nn.Module):
         patch_dim = config.model_patch_size**2 * 3
         mm_embed_dim = config.mm_embed_dim
 
-        self.patch_dim = patch_dim
         self.mm_embed_dim = mm_embed_dim
 
         self.patch_ln1 = nn.LayerNorm(patch_dim)
