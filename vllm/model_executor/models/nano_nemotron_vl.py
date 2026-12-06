@@ -1806,11 +1806,6 @@ class NemotronH_Nano_VL_V2(
 
         return RadioModel(config=radio_config)
 
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
-            input_buffers, **kwargs
-        )
-
     def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
         return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
             batch_size

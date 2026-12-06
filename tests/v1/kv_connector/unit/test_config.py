@@ -115,6 +115,7 @@ def _build_config(
     is_hybrid: bool = False,
     user_specified_block_size: bool = False,
     block_size: int = 16,
+    checkpoint_prepare_on_startup: bool = False,
 ) -> VllmConfig:
     """Build a VllmConfig that exercises _verify_kv_transfer_compat without
     requiring a real model (avoids HF downloads in CI)."""
@@ -142,6 +143,7 @@ def _build_config(
     cfg.cache_config = SimpleNamespace(
         user_specified_block_size=user_specified_block_size,
         block_size=block_size,
+        checkpoint_prepare_on_startup=checkpoint_prepare_on_startup,
     )
     cfg._verify_kv_transfer_compat()
     return cfg
@@ -181,6 +183,8 @@ def test_kv_connector_allows_expandable_segments_with_cumem_allocator(
     [
         ("NixlConnector", {"backends": ["LIBFABRIC"]}, None),
         ("NixlPushConnector", {}, None),
+        # Push mode, so process checkpoints, which need sleep mode, too.
+        ("NixlConnector", {"transfer_mode": "push"}, None),
         ("MooncakeConnector", {"mooncake_protocol": "tcp"}, None),
         ("MooncakeConnector", {}, "MC_USE_TENT"),
     ],
@@ -196,6 +200,35 @@ def test_sleep_mode_refuses_unsupported_kv_connector(
             kv_connector_extra_config=extra_config,
             enable_sleep_mode=True,
         )
+
+
+@pytest.mark.parametrize(
+    "kv_connector,extra_config,prepare_on_startup,supported",
+    [
+        ("NixlConnector", None, True, True),
+        # UCX state from an agent created before capture breaks the restore.
+        ("NixlConnector", None, False, False),
+        ("MooncakeConnector", None, True, False),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},
+            True,
+            False,
+        ),
+    ],
+)
+def test_kv_connectors_opt_in_to_process_checkpoints(
+    kv_connector, extra_config, prepare_on_startup, supported
+):
+    """The engine prepares only with connectors whose checkpoint restores."""
+    config = _build_config(
+        kv_connector=kv_connector,
+        kv_connector_extra_config=extra_config,
+        enable_sleep_mode=True,
+        checkpoint_prepare_on_startup=prepare_on_startup,
+    )
+    connector_cls = KVConnectorFactory.get_connector_class(config.kv_transfer_config)
+    assert connector_cls.supports_checkpoint(config) == supported
 
 
 def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):
