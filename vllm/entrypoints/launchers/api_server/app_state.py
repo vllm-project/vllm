@@ -80,14 +80,10 @@ async def init_app_state(
     )
     lora_modules = process_lora_modules(args.lora_modules, default_mm_loras)
 
-    monitor_config = vllm_config.activation_monitor_config
     state.openai_serving_models = OpenAIServingModels(
         engine_client=engine_client,
         base_model_paths=base_model_paths,
         lora_modules=lora_modules,
-        activation_score_outputs=(
-            monitor_config.outputs if monitor_config is not None else None
-        ),
     )
     await state.openai_serving_models.init_static_loras()
 

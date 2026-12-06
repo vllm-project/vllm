@@ -25,7 +25,7 @@ from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse, ModelCard
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs.engine import tokens_input
@@ -1499,11 +1499,10 @@ def test_activation_scores_rejected_for_prompt_only_echo():
             ),
             "activation_scores",
         ),
-        (ModelCard(id="m"), "activation_score_outputs"),
     ],
 )
 def test_activation_fields_omitted_when_absent(model, field):
     """Clients that never use activation monitors keep their response shape."""
     assert field not in json.loads(model.model_dump_json())
-    setattr(model, field, [[0.5]] if field == "activation_scores" else [])
+    setattr(model, field, [[0.5]])
     assert field in json.loads(model.model_dump_json())
