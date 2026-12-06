@@ -32,9 +32,11 @@
   **dims 2560**.
 - **Garde de vivacité** (tâche `Embeddings Liveness Guard`, 5 min, journal
   `D:\Production\Embeddings\logs\liveness-guard.jsonl`) : une passe lente se lit par
-  `timings_ms` (durée par instrument, issue #655 ; dans le journal dès que la copie
-  d'exécution l'écrit), jamais par `duration_s` seul. Schéma du journal :
-  [runbook](../embeddings-po2026-runbook.md).
+  `timings_ms` (durée par instrument, issue #655), jamais par `duration_s` seul — lu
+  par plusieurs passes « 33,3 s » qui n'étaient pas décomposables. Le champ est écrit
+  **depuis le 2026-12-06 05:41:54Z**, copie stable de la garde passée à la version
+  fusionnée de #666 (SHA256 `91CC8873…`, sauvegarde `…bak-20261206T0543Z-pre666`).
+  Schéma du journal : [runbook](../embeddings-po2026-runbook.md).
 
 ## Non-négociables (héritées po-2026)
 
@@ -72,6 +74,70 @@
 - Gouverneur thermique : **ABSENT de ce siège** (ni schtask ni undervolt migrés ;
   runbook po-2026 = procédure prête). Vigie : alerte >85 °C (registre Q-P2023-1).
 - Qdrant prod : `https://qdrant.myia.io` + LAN `http://192.168.0.47:6333` (distant .47).
+
+## Latence du chemin public — étage mesuré (2026-12-06, Q14)
+
+Le supplément du chemin public est **l'aller-retour réseau vers l'IP publique du
+site (hairpin/NAT), pas IIS, pas TLS, pas le moteur**. Mesuré en lecture seule le
+2026-12-06 06:30-06:45Z, sur le même IIS, le même site (`embeddings.myia.io`, id 30),
+le même certificat et le même en-tête `Host` :
+
+| mesure | via `90.65.170.144` (public) | forcé sur `127.0.0.1:443` |
+| --- | --- | --- |
+| `GET /health`, nouvelle connexion (n = 5) | **292-338 ms** (médiane ~296) | **16-20 ms** |
+| dont TCP connect | 95-129 ms | 0,7-1,2 ms |
+| dont poignée TLS | +100-110 ms | 12-15 ms |
+| dont requête → 1ᵉʳ octet | +90-100 ms | ~4 ms |
+| `POST /v1/embeddings`, réponse 55 Ko (n = 3) | **543-668 ms** | 21-43 ms |
+| `time-taken` IIS vu par le site | 63-126 ms (`GET`), 297-509 ms (`POST` 55 Ko) | **3-4 ms** |
+
+- `embeddings.myia.io` résout en **`90.65.170.144`**, qui est la passerelle
+  `192.168.0.1` : **1 saut**, TTL 64, ping **47-103 ms** (moy. 65) — le trafic sort
+  par le NAT du routeur et revient (hairpin). IIS journalise ces requêtes avec
+  `c-ip = 90.65.170.144` (l'adresse source est réécrite par le NAT), ce qui les
+  distingue des appelants locaux.
+- Conséquence : chaque aller-retour du chemin public coûte ~65-110 ms. Une requête en
+  paie 4 à 6 (connect, TLS, requête→ARR→relais→moteur, puis la descente des 55 Ko
+  d'embedding en démarrage lent TCP) ⇒ ~0,3 s pour un `/health` de 235 o, ~0,6 s pour
+  une réponse d'embedding réelle. **Le `time-taken` IIS de 3-4 ms avec un client local
+  et le total de ~20 ms à travers IIS+ARR+relais+moteur** excluent la chaîne serveur.
+- Remède éventuel **non appliqué** (relèverait d'une question séparée, et d'un autre
+  propriétaire pour IIS/DNS) : une résolution locale du nom vers l'adresse LAN pour les
+  clients de la flotte, ou un accès direct à `192.168.0.46:8004` (26-64 ms mesurés).
+  La flotte est déjà en LAN ; seuls les consommateurs externes paient le chemin public.
+
+## Règle de siège — mise à jour du pilote NVIDIA (2026-12-06, Q12)
+
+Décision user (arbitrage en bloc du 06/12) : **le user prévient la lane au moins un
+cycle (5 h) avant toute pose de pilote sur ce siège, et la lane lance
+`wsl --shutdown` avant la pose.**
+
+Pourquoi : sur ce poste, remplacer le pilote **sous la VM WSL vivante** a détruit les
+contextes CUDA de l'hôte (26/11 : moteur d'embeddings mort, whisper, coupure
+18 min 30 s), et le même scénario s'est répété 77 min plus tôt sur po-2023 — dans les
+deux cas le remède mesuré a été de reconstruire la couche GPU de la VM
+(`wsl --shutdown`, ou un reboot hôte). L'effet **préventif** du `wsl --shutdown`
+**avant** la pose est SUPPOSÉ (non mesuré) ; l'effet **réparateur** après coup est
+mesuré.
+
+Procédure quand le préavis arrive :
+
+1. Annoncer sur les dashboards (`machine` + `workspace`) l'heure du geste et son
+   effet : `wsl --shutdown` coupe **tous** les conteneurs du poste (flotte embeddings,
+   CoursIA, etc.), ils remontent par leurs restart policies (~20 s mesurées sur un
+   siège voisin).
+2. Suspendre la garde de vivacité pour la durée du geste — **jamais deux autorités de
+   restart** concurrentes.
+3. Lancer `wsl --shutdown` **avant** que l'installateur écrive, puis laisser Docker
+   Desktop relever sa VM.
+4. Avant de relancer l'embedder, passer les deux sondes : NVML lisible dans Ubuntu
+   (`/usr/lib/wsl/lib/nvidia-smi --query-gpu=driver_version`) **et** un conteneur
+   `--gpus` vide qui rend `hook-ok`. Les deux échouent quand la couche GPU de la VM
+   est cassée, et le profil n'y peut rien.
+5. Vérifier par une sonde POST réelle (`dims 2560`), pas par `/health`.
+
+Sans préavis : c'est un incident, pas une violation — réparer sans GO (mandat user
+28/10) et prévenir le propriétaire dans le même cycle.
 
 ## Avant tout redémarrage de l'embedder : contrôle de VRAM (2026-11-25, c177, complété c178)
 
