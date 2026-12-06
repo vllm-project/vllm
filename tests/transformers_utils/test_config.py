@@ -588,3 +588,82 @@ def test_mrope_num_dims_from_nested_rope_parameters():
 
 def test_mrope_num_dims_without_mrope():
     assert mrope_num_dims(PreTrainedConfig()) == 0
+
+
+def _install_fake_modelscope(
+    monkeypatch, *, return_value="/fake/snapshot", side_effect=None
+):
+    """Inject a fake ``modelscope.hub.snapshot_download`` module so
+    ``get_hf_image_processor_config`` can be tested without modelscope installed."""
+    import sys
+    import types
+
+    snapshot_download = MagicMock(
+        name="snapshot_download", return_value=return_value, side_effect=side_effect
+    )
+    sd = types.ModuleType("modelscope.hub.snapshot_download")
+    sd.snapshot_download = snapshot_download
+    hub = types.ModuleType("modelscope.hub")
+    hub.snapshot_download = sd
+    ms = types.ModuleType("modelscope")
+    ms.hub = hub
+    monkeypatch.setitem(sys.modules, "modelscope", ms)
+    monkeypatch.setitem(sys.modules, "modelscope.hub", hub)
+    monkeypatch.setitem(sys.modules, "modelscope.hub.snapshot_download", sd)
+    return snapshot_download
+
+
+def test_get_hf_image_processor_config_passthrough_when_modelscope_disabled(
+    monkeypatch,
+):
+    monkeypatch.setattr(config_module.envs, "VLLM_USE_MODELSCOPE", False)
+    sentinel = {"image_mean": [0.5, 0.5, 0.5]}
+    with patch.object(
+        config_module, "get_image_processor_config", return_value=sentinel
+    ) as mocked:
+        result = config_module.get_hf_image_processor_config("Qwen/Qwen4-35B-A3B-FP8")
+    assert result is sentinel
+    mocked.assert_called_once()
+    assert mocked.call_args.args[0] == "Qwen/Qwen4-35B-A3B-FP8"
+
+
+def test_get_hf_image_processor_config_modelscope_local_dir(tmp_path, monkeypatch):
+    # A local model dir is read directly; the snapshot downloader is not used.
+    monkeypatch.setattr(config_module.envs, "VLLM_USE_MODELSCOPE", True)
+    sentinel = {"image_mean": [0.5, 0.5, 0.5]}
+    snapshot_download = _install_fake_modelscope(monkeypatch)
+    with patch.object(
+        config_module, "get_image_processor_config", return_value=sentinel
+    ) as mocked:
+        result = config_module.get_hf_image_processor_config(str(tmp_path))
+    assert result is sentinel
+    mocked.assert_called_once()
+    assert mocked.call_args.args[0] == str(tmp_path)
+    snapshot_download.assert_not_called()
+
+
+def test_get_hf_image_processor_config_modelscope_remote_id(monkeypatch):
+    # A remote ModelScope id: fetch a config-only snapshot, then resolve locally.
+    monkeypatch.setattr(config_module.envs, "VLLM_USE_MODELSCOPE", True)
+    snapshot_download = _install_fake_modelscope(
+        monkeypatch, return_value="/fake/snapshot"
+    )
+    sentinel = {"image_mean": [0.5, 0.5, 0.5]}
+    with patch.object(
+        config_module, "get_image_processor_config", return_value=sentinel
+    ) as mocked:
+        result = config_module.get_hf_image_processor_config("Qwen/Qwen4-35B-A3B-FP8")
+    assert result is sentinel
+    snapshot_download.assert_called_once()
+    assert snapshot_download.call_args.kwargs.get("allow_patterns") == ["*config*.json"]
+    assert mocked.call_args.args[0] == "/fake/snapshot"
+
+
+def test_get_hf_image_processor_config_modelscope_remote_failure(monkeypatch):
+    # A downloader failure must degrade gracefully to an empty config.
+    monkeypatch.setattr(config_module.envs, "VLLM_USE_MODELSCOPE", True)
+    _install_fake_modelscope(monkeypatch, side_effect=OSError("network down"))
+    with patch.object(config_module, "get_image_processor_config") as mocked:
+        result = config_module.get_hf_image_processor_config("Qwen/Qwen4-35B-A3B-FP8")
+    assert result == {}
+    mocked.assert_not_called()

@@ -1363,12 +1363,35 @@ def get_hf_image_processor_config(
     revision: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
-    # ModelScope does not provide an interface for image_processor
-    if envs.VLLM_USE_MODELSCOPE:
+    if not envs.VLLM_USE_MODELSCOPE:
+        return get_image_processor_config(
+            model, token=hf_token, revision=revision, **kwargs
+        )
+    # huggingface_hub's `cached_file` cannot resolve ModelScope repositories,
+    # so it yields an empty config, which silently disables image input
+    # normalization downstream. Fetch the small config JSONs with ModelScope's
+    # native downloader instead; local model directories are read directly.
+    try:
+        if Path(model).is_dir():
+            local_dir = model
+        else:
+            from modelscope.hub.snapshot_download import snapshot_download
+
+            local_dir = snapshot_download(
+                model_id=model,
+                allow_patterns=["*config*.json"],
+            )
+        return get_image_processor_config(
+            local_dir, token=hf_token, revision=revision, **kwargs
+        )
+    except Exception:
+        logger.warning(
+            "Failed to resolve image processor config for ModelScope model %s; "
+            "returning an empty config.",
+            model,
+            exc_info=True,
+        )
         return dict()
-    return get_image_processor_config(
-        model, token=hf_token, revision=revision, **kwargs
-    )
 
 
 def get_hf_text_config(config: PreTrainedConfig):
