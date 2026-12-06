@@ -52,6 +52,16 @@ puis `… -f mini-frognano-4b-po2025.yml … up -d` (conteneur et volumes FrogNa
 **Alias servis** : `sensenova-9b`, `mini`, **`frognano-4b`** — les quatre presets flotte
 `mini-*` référencent ce dernier par son nom ; ils ne cassent pas à la bascule. À repointer
 vers `sensenova-9b` quand roo-extensions l'aura décidé.
+**État des presets au 06/12 (VÉRIFIÉ sur le config sk-agent en vigueur, lu depuis un hôte neuf)** :
+les quatre `mini-*` visent désormais `model=frognano-4b-thinking` — donc le nom servi
+`frognano-4b`, **thinking ON** — avec `max_tokens` global **4096** (la demande de relèvement
+depuis 2048 est satisfaite), `temp 0,70 / top_p 0,95 / presence_penalty 1,5 / top_k 20`. Ils
+passent par le hub `192.168.0.50:3000`, qui route `frognano-4b → frognano@frognano-4b`.
+**Piège d'hôte périmé** : sk-agent charge sa config **une fois**, à l'initialisation
+(`sk_agent.py:5244-5249`). Un hôte MCP démarré avant une édition garde l'ancien état
+(`diagnostics.config_loaded.stale`) : une délégation qui doit prouver le câblage **courant** se
+joue depuis un **processus hôte neuf**, et la preuve se lit dans son journal
+(`Agent created: <preset> (model=frognano-4b-thinking, …)`, `12 models ready`).
 **Thinking ON par défaut — deuxième mesure du 03/12, qui corrige le réglage de 06:20Z.** C'est
 le défaut du template vendeur (`chat_template.jinja:149` ne code que la branche `false`) et le
 **seul** mode où SenseNova bat FrogNano :
@@ -110,6 +120,39 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
   Détail et conditions de réouverture : mémoire `reference-sensenova-mtp-drafter-status`.
 - **Cron vigie ramené à 8 h** (décision user du 30/10) : il tournait à 5 h parce que le texte de
   `.claude/commands/vigie.md` portait encore l'ancienne cadence ; les deux sont alignés.
+
+### 05-06/12 — le seul consommateur externe réel échoue à 100 % : la condensation RSM
+
+Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux compteurs moteur.
+
+- **Qui** : la **condensation de dashboards du RooSync** (roo-extensions). Signature au hub :
+  `model=frognano-4b`, `src=direct`, `sync`, `msgs=1`, **`max_tokens=6400`**,
+  `ua=OpenAI/JS 4.104.0` ; le prompt système est celui du synthétiseur de dashboards
+  (« Tu es un expert en synthèse de dashboards de coordination multi-agents… »), et les dashboards
+  condensés sont identifiables dans la réponse capturée. ⇒ **`ua=OpenAI/JS 4.104.0` EST un
+  consommateur du mini** : 5 condensations le 05/12 au soir, une 6ᵉ le 06/12 à 01:19:47Z.
+- **Ce qui se passe** : le client appelle en **non-stream** ; le hub interroge le moteur **en flux**
+  et ne plafonne rien (aucun cap par modèle dans `customEndpoints.frognano`, et le plafond
+  dynamique #441 vaut ici ≈ 64 312 ≫ 6 400 — **zéro ligne de clamp** dans le journal). Le moteur
+  génère ~1 500 tokens à ~40 tok/s ; vers **36-39 s** le client est parti ; le hub annule l'amont et
+  journalise `[ClientGone] … upstream cancelled after 36 356-39 654 ms`. Côté moteur la requête est
+  **abandonnée** : `request_success_total` ne bouge pas.
+- **Le libellé trompe** : `openai-sse.ts:833-853` étiquette `max_tokens` tout tour sans
+  `finish_reason` mais avec du texte (`lastFinishReason == null && hasContent`). On lit donc
+  `stop=max_tokens` alors qu'aucun plafond n'a coupé quoi que ce soit — cela m'a fait chasser un cap
+  inexistant. Signalé à po-2025:claudish (propriétaire du hub), avec la suggestion de nommer
+  distinctement `client_gone` / `truncated`.
+- **Coût mesuré** : **6/6 sans aucune sortie utilisable** pour le consommateur, ~37 s de calcul
+  moteur par appel, ~35 s de latence ajoutée avant le repli cloud. Le 6ᵉ appel (06/12 01:19:47Z)
+  est chiffré par différence de compteurs, la délégation du cycle étant comptée exactement par
+  ailleurs (`usage` 1 557/447 = delta moteur) : ≈ **4 491 tokens de prompt + ≈ 1 488 générés**
+  brûlés pour rien. ⇒ **un abandon n'est pas gratuit côté moteur** — nuance à ma sonde du 05/12
+  qui, coupée à 4 s, ne bougeait aucun compteur (la part exacte du seul appel abandonné reste
+  SUPPOSÉE : elle est obtenue par soustraction, deux requêtes seulement étaient sur le fil).
+- **Ce qui est demandé, et à qui** : roo-extensions (propriétaire du RSM) — retirer le mini de
+  `FALLBACK_LLM_MODEL_ID` (le retrait demandé le 28/11 n'a pas tenu) ou relever le délai client
+  au-delà de la durée réelle de génération. **Je ne l'applique pas** : infra d'un autre workspace,
+  donc demande, pas geste.
 
 ## Identité
 
@@ -224,6 +267,13 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
   `completion_tokens` nettement au-dessus de la sortie visible, plus une sonde
   directe sur le moteur. Pass-through demandé à roo-extensions (propriétaire du
   sous-module).
+  **Précision du 06/12, qui corrige la portée de ma propre sonde.** La preuve « sk-agent ne rend
+  pas `reasoning` » repose sur le code (0 occurrence) **et** sur une mesure à hôte frais faite par
+  roo-extensions ; ma sonde de 16:3xZ du 05/12 tournait dans un hôte chargé à 15:36:48Z, donc
+  **passée par le bras thinking OFF** du config de l'époque — elle ne pouvait pas voir un
+  `reasoning`, et son « thinking perdu » ne prouve donc que ce que le code dit déjà. Et le hub rend
+  `completion_tokens_details: null` (mesuré sur un appel réel du 06/12) : l'absence de
+  `reasoning_tokens` n'ajoute rien à l'absence de `reasoning`.
 
 ## Non-négociables
 
