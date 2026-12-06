@@ -356,19 +356,18 @@ class Qwen3Parser(ParserEngine):
         **kwargs,
     ) -> None:
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
-        self.thinking_enabled = chat_kwargs.get("enable_thinking", True)
-        kwargs.setdefault(
-            "parser_engine_config",
-            qwen3_config(
-                thinking=self.thinking_enabled,
+        thinking = chat_kwargs.get("enable_thinking", True)
+        if "parser_engine_config" not in kwargs:
+            kwargs["parser_engine_config"] = qwen3_config(
+                thinking=thinking,
                 name=self.CONFIG_NAME,
                 think_start=self.THINK_START,
                 think_end=self.THINK_END,
                 tool_start=self.TOOL_START,
                 tool_end=self.TOOL_END,
                 turn_boundary_tokens=self.TURN_BOUNDARIES,
-            ),
-        )
+            )
+        self.thinking_enabled = thinking
         super().__init__(
             tokenizer,
             tools,
