@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeBERTa v1/v2 Transformers adapters for packed, bidirectional encoding."""
 
-from collections.abc import Callable
 from functools import partial
-from types import MethodType
 from typing import NamedTuple
 
 import torch
-from torch import Tensor, nn
+import torch.nn.functional as F
+from torch import Tensor
+from transformers.models.deberta_v2.modeling_deberta_v2 import (
+    ConvLayer,
+    make_log_bucket_position,
+)
 
 from vllm.config import VllmConfig
-from vllm.config.utils import getattr_iter
 from vllm.model_executor.models.transformers import TransformersEmbeddingModel
 from vllm.model_executor.models.transformers.packed_encoder import (
     PACKED_SEQUENCES,
@@ -25,169 +27,146 @@ class _RelativePositions(NamedTuple):
     rows: slice
 
 
-def _relative_position_indices(encoder, max_length: int) -> Tensor:
-    # One lookup per signed offset, not a max_length square table. HF's log
-    # bucket function uses CPU scalars, so never invoke it on device in forward.
-    with torch.device("cpu"):
-        offsets = torch.arange(1 - max_length, max_length)
-        span = encoder.max_relative_positions
-        if (buckets := getattr(encoder, "position_buckets", -1)) > 0:
-            from transformers.models.deberta_v2.modeling_deberta_v2 import (
-                make_log_bucket_position,
-            )
-
-            offsets = make_log_bucket_position(offsets, buckets, span).long()
-            span = buckets
-        return (offsets + span).clamp_(0, 2 * span - 1)
-
-
-def _packed_attention(
-    module: "DeBERTaAttention",
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
+def _packed_self_attention(
+    self,
+    hidden_states: Tensor,
     attention_mask: PackedSequences,
+    output_attentions=False,
     *,
-    relative_pos: _RelativePositions | None = None,
-    rel_embeddings: Tensor | None = None,
-) -> Tensor:
-    """Attend within each request; never materialize a packed-token square mask."""
-    attn = module.self
+    v1: bool,
+    relative_pos: _RelativePositions | None,
+    rel_embeddings,
+    query_states=None,
+) -> tuple[Tensor, None]:
+    """HF self-attention with SDPA applied within each packed request."""
+    heads = (self.num_attention_heads, -1)
+    if v1:  # v1 interleaves Q/K/V within each head.
+        q, k, v = self.in_proj(hidden_states).unflatten(-1, heads).chunk(3, -1)
+        q = q + self.q_bias.view(heads)
+        v = v + self.v_bias.view(heads)
+    else:
+        q = self.query_proj(hidden_states).unflatten(-1, heads)
+        k = self.key_proj(hidden_states).unflatten(-1, heads)
+        v = self.value_proj(hidden_states).unflatten(-1, heads)
+
+    pos_key = pos_query = None
     if relative_pos is not None:
-        assert rel_embeddings is not None
-        rel_embeddings = attn.pos_dropout(rel_embeddings[relative_pos.rows])
+        rows = rel_embeddings[relative_pos.rows]
+        if "c2p" in self.pos_att_type:
+            if v1:
+                proj = self.pos_proj
+            else:
+                proj = self.key_proj if self.share_att_key else self.pos_key_proj
+            pos_key = proj(rows).unflatten(-1, heads).transpose(0, 1)
+        if "p2c" in self.pos_att_type:
+            if v1:
+                proj = self.pos_q_proj
+            else:
+                proj = self.query_proj if self.share_att_key else self.pos_query_proj
+            pos_query = proj(rows).unflatten(-1, heads).transpose(0, 1) * self.scaling
 
-    def project(term: str, *names: str) -> Tensor | None:
-        if rel_embeddings is None or term not in attn.pos_att_type:
-            return None
-        return module.split_heads(getattr_iter(attn, names)(rel_embeddings))
-
-    # v1, v2 with dedicated projections, or v2 sharing its token projections.
-    pos_key = project("c2p", "pos_proj", "pos_key_proj", "key_proj")
-    pos_query = project("p2c", "pos_q_proj", "pos_query_proj", "query_proj")
-    if pos_query is not None:
-        pos_query = pos_query * module.scaling
-
-    def mix_heads(x: Tensor, name: str) -> Tensor:
-        if (proj := getattr(attn, name, None)) is not None:
-            x = proj(x.movedim(1, -1).contiguous()).movedim(-1, 1)
-        return x
+    talking_head = v1 and self.talking_head
 
     def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         q, k, v = (x.transpose(1, 2) for x in (q, k, v))
-        scores = q @ k.mT
-        if pos_key is not None or pos_query is not None:
-            assert relative_pos is not None
+        scores = q @ k.mT if talking_head else None
+        if relative_pos is not None:
             width = q.shape[-2]
-            indices = relative_pos.indices[:width, :width].expand_as(scores)
+            indices = relative_pos.indices[:width, :width].expand(*q.shape[:-1], width)
             if pos_key is not None:
-                scores.add_((q @ pos_key.mT).gather(-1, indices))
+                term = (q @ pos_key.mT).gather(-1, indices)
+                scores = term if scores is None else term.add_(scores)
             if pos_query is not None:
-                scores.add_((pos_query @ k.mT).gather(-2, indices))
-        scores = mix_heads(scores, "head_logits_proj")
-        probs = mix_heads(attn.dropout(scores.softmax(-1)), "head_weights_proj")
-        return (probs @ v).transpose(1, 2)
+                term = (pos_query @ k.mT).gather(-2, indices)
+                scores = term if scores is None else term.add_(scores)
 
-    packed = (x.transpose(1, 2) for x in (query * module.scaling, key, value))
-    return attention_mask.map(attend, *packed)
-
-
-class DeBERTaAttention(nn.Module):
-    """Apply packed attention using the HF projection weights."""
-
-    def __init__(self, attention: nn.Module):
-        super().__init__()
-        # Preserve the HF attention.self.* and attention.output.* checkpoint paths.
-        self.self = attention.self
-        self.output = attention.output
-        terms = self.self.pos_att_type
-        num_terms = (
-            len(terms)
-            if hasattr(self.self, "in_proj")
-            else sum(term in terms for term in ("c2p", "p2c"))
-        )
-        self.scaling = (self.self.attention_head_size * (1 + num_terms)) ** -0.5
-
-    def split_heads(self, x: Tensor) -> Tensor:
-        return x.unflatten(-1, (self.self.num_attention_heads, -1)).transpose(-3, -2)
-
-    def forward(
-        self,
-        hidden_states: Tensor,
-        attention_mask: PackedSequences,
-        output_attentions: bool = False,
-        query_states: Tensor | None = None,
-        **kwargs,
-    ) -> tuple[Tensor, None]:
-        assert query_states is None and not output_attentions
-        attn = self.self
-        heads = attn.num_attention_heads
-        if hasattr(attn, "in_proj"):  # v1 packs Q/K/V within each head.
-            q, k, v = self.split_heads(attn.in_proj(hidden_states)).chunk(3, dim=-1)
-            q = q + attn.q_bias.view(heads, 1, -1)
-            v = v + attn.v_bias.view(heads, 1, -1)
+        if talking_head and scores is not None:
+            logits = self.head_logits_proj(scores.movedim(1, -1).contiguous())
+            probs = logits.movedim(-1, 1).softmax(-1)
+            probs = self.head_weights_proj(probs.movedim(1, -1).contiguous())
+            context = probs.movedim(-1, 1) @ v
         else:
-            q = self.split_heads(attn.query_proj(hidden_states))
-            k = self.split_heads(attn.key_proj(hidden_states))
-            v = self.split_heads(attn.value_proj(hidden_states))
+            context = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=scores, scale=1.0
+            )
+        return context.transpose(1, 2)
 
-        context = _packed_attention(self, q, k, v, attention_mask, **kwargs)
-        return self.output(context.flatten(-2), hidden_states), None
-
-
-def _packed_attention_mask(attention_mask: Tensor) -> PackedSequences:
-    return PACKED_SEQUENCES.get()
+    context = attention_mask.map(attend, q * self.scaling, k, v)
+    return context.flatten(-2), None
 
 
-def _packed_relative_pos(encoder, hidden_states, query_states=None, relative_pos=None):
-    if encoder.relative_indices is None:
-        return None
-    width = PACKED_SEQUENCES.get().max_length
-    center = encoder.relative_indices.numel() // 2
-    rows = encoder.relative_rows[width - 1]
-    offsets = encoder.relative_indices[center + 1 - width : center + width] - rows.start
-    # bucket(query - key); shorter prompts use the top-left square.
-    return _RelativePositions(offsets.unfold(0, width, 1).flip([-1]), rows)
+class _PackedDebertaEncoderMixin:
+    """Hooks called by the Hugging Face v1 and v2 encoder forwards."""
+
+    relative_indices: Tensor | None
+    relative_rows: list[slice]
+
+    def get_attention_mask(  # unref: ignore[unused-method]
+        self, attention_mask: Tensor
+    ) -> PackedSequences:
+        return PACKED_SEQUENCES.get()
+
+    def get_rel_pos(  # unref: ignore[unused-method]
+        self, hidden_states: Tensor, query_states=None, relative_pos=None
+    ) -> _RelativePositions | None:
+        if (indices := self.relative_indices) is None:
+            return None
+        width = PACKED_SEQUENCES.get().max_length
+        center = indices.numel() // 2
+        rows = self.relative_rows[width - 1]
+        offsets = indices[center + 1 - width : center + width] - rows.start
+        # bucket(query - key); shorter prompts use the top-left square.
+        return _RelativePositions(offsets.unfold(0, width, 1).flip([-1]), rows)
 
 
-def _packed_conv_forward(
-    forward: Callable[..., Tensor],
-    hidden_states: Tensor,
-    residual_states: Tensor,
-    input_mask: Tensor,
-) -> Tensor:
-    # HF's ConvLayer subtracts the mask from one, which bool does not support.
-    return PACKED_SEQUENCES.get().map(
-        forward, hidden_states, residual_states, input_mask.to(torch.uint8)
-    )
+class _PackedDebertaV2ConvLayer(ConvLayer):
+    def forward(self, *inputs: Tensor) -> Tensor:
+        return PACKED_SEQUENCES.get().map(super().forward, *inputs)
 
 
 class DebertaEncoderMixin(PackedEncoderMixin):
     def _adapt_for_packed_sequences(self) -> None:
         encoder = self.model.encoder
+        v1 = self.text_config.model_type == "deberta"
         for layer in encoder.layer:
-            layer.attention = DeBERTaAttention(layer.attention)
+            attn = layer.attention.self
+            terms = attn.pos_att_type
+            if v1:
+                num_terms = len(terms)
+                # HF v1 creates these standalone parameters explicitly in float32.
+                for bias in (attn.q_bias, attn.v_bias):
+                    bias.data = bias.data.to(dtype=self.model_config.dtype)
+            else:
+                num_terms = ("c2p" in terms) + ("p2c" in terms)
+            attn.scaling = (attn.attention_head_size * (1 + num_terms)) ** -0.5
+            attn.forward = partial(_packed_self_attention, attn, v1=v1)
 
         indices = None
         if encoder.relative_attention and {"c2p", "p2c"}.intersection(
             self.text_config.pos_att_type or ()
         ):
-            max_length = self.model_config.max_model_len
-            indices = _relative_position_indices(encoder, max_length)
-            center = max_length - 1
-            # Cumulative bounds also cover custom bucket sizes and clipping.
-            right, left = indices[center:], indices[: center + 1].flip([0])
-            lo = torch.minimum(left, right).cummin(0).values.tolist()
-            hi = torch.maximum(left, right).cummax(0).values.tolist()
+            # HF buckets by absolute distance, then restores the sign.
+            with torch.device("cpu"):
+                distance = torch.arange(self.model_config.max_model_len)
+                span = encoder.max_relative_positions
+                if not v1 and encoder.position_buckets > 0:
+                    buckets = encoder.position_buckets
+                    distance = make_log_bucket_position(distance, buckets, span).long()
+                    span = buckets
+                radii = distance.abs().cummax(0).values.clamp_max_(span).tolist()
+                offsets = torch.cat((-distance[1:].flip([0]), distance))
+                indices = (offsets + span).clamp_(0, 2 * span - 1)
             encoder.relative_rows = [
-                slice(a, b + 1) for a, b in zip(lo, hi, strict=True)
+                slice(span - r, min(span + r + 1, 2 * span)) for r in radii
             ]
             indices = indices.to(self.device_config.device)
         encoder.register_buffer("relative_indices", indices, persistent=False)
-        encoder.get_rel_pos = MethodType(_packed_relative_pos, encoder)
-        encoder.get_attention_mask = _packed_attention_mask
-        if (conv := getattr(encoder, "conv", None)) is not None:
-            conv.forward = partial(_packed_conv_forward, conv.forward)
+        cls = type(encoder)
+        encoder.__class__ = type(
+            f"Packed{cls.__name__}", (_PackedDebertaEncoderMixin, cls), {}
+        )
+        if not v1 and encoder.conv is not None:
+            encoder.conv.__class__ = _PackedDebertaV2ConvLayer
 
 
 class DebertaModel(DebertaEncoderMixin, TransformersEmbeddingModel):
