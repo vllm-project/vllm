@@ -30,7 +30,16 @@ def _arch() -> str | None:
     return "cdna" if get_cdna_version() in (3, 4) else None
 
 
+def _is_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 ARCH = _arch()
+ON_GFX950 = _is_gfx950()
 pytestmark = pytest.mark.skipif(
     ARCH is None or (ARCH != "rdna4" and not hasattr(torch.ops._C, "octave_decode")),
     reason="Octave kernels need RDNA3, RDNA4, CDNA3 or CDNA4",
@@ -375,6 +384,8 @@ def test_rdna4_geometry_rejects_unsupported_head_and_rope(head_dim, rope_dim):
         ("octave_k3v3_compact", [256], 4, "packed"),
         ("octave_k3v3_compact", [256], 8, "packed"),
     ]
+    # Enough row tiles for the CDNA prefill's large-grid chunk kernel.
+    + ([("octave_k3v4", [8192], 8, "packed")] if ARCH == "cdna" else [])
     + (
         [
             (cache_dtype, query_lens, group, path)
@@ -1477,3 +1488,54 @@ def test_sparse_decode_matches_reference(
         indices[1, 0] = p
         graph.replay()
         torch.testing.assert_close(out[1], exact_v.expand_as(out[1]), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not ON_GFX950, reason="gfx950-only op")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("k_layout", [True, False])
+def test_gfx950_fused_rotate_qkv_matches_octave_rotate(dtype, k_layout):
+    """Fused QKV rotation + fp16 cast matches separate casts and octave_rotate,
+    including strided head slices and distinct K/V sign masks."""
+    torch.manual_seed(29)
+    dev, t, hq, hkv = "cuda", 131, 6, 2
+    k_signs = sq.sign_bits(HEAD).to(dev)
+    v_signs = ~k_signs
+    q = torch.randn(t, hq + 1, HEAD, device=dev, dtype=dtype)[:, :hq]
+    k = torch.randn(t, hkv + 1, HEAD, device=dev, dtype=dtype)[:, :hkv]
+    v = torch.randn(t, hkv + 1, HEAD, device=dev, dtype=dtype)[:, :hkv]
+
+    n_q, n_kv = q.numel(), k.numel()
+    buf = torch.empty(n_q + 2 * n_kv, dtype=torch.float16, device=dev)
+    qr = buf[:n_q].view(q.shape)
+    kr = buf[n_q : n_q + n_kv].view(k.shape)
+    vr = buf[n_q + n_kv :].view(v.shape)
+    torch.ops._C.octave_rotate_qkv(qr, kr, vr, q, k, v, k_signs, v_signs, k_layout)
+
+    qr_ref = q.to(torch.float16, copy=True)
+    kr_ref = k.to(torch.float16, copy=True)
+    vr_ref = v.to(torch.float16, copy=True)
+    torch.ops._C.octave_rotate(qr_ref, k_signs, k_layout, False)
+    torch.ops._C.octave_rotate(kr_ref, k_signs, k_layout, False)
+    torch.ops._C.octave_rotate(vr_ref, v_signs, False, False)
+
+    assert _rel(qr, qr_ref) < 1e-3
+    assert _rel(kr, kr_ref) < 1e-3
+    assert _rel(vr, vr_ref) < 1e-3
+
+
+@pytest.mark.skipif(not ON_GFX950, reason="gfx950-only op")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gfx950_rotate_out_matches_octave_rotate(dtype):
+    """Inverse V rotation + cast into a strided output matches octave_rotate
+    followed by a copy."""
+    torch.manual_seed(37)
+    dev, t, h = "cuda", 131, 6
+    signs = sq.sign_bits(HEAD).to(dev)
+    o = torch.randn(t, h, HEAD, device=dev, dtype=torch.float16)
+    out = torch.full((t, h + 1, HEAD), -7.0, device=dev, dtype=dtype)
+    torch.ops._C.octave_rotate_out(out[:, :h], o, signs)
+
+    ref = o.clone()
+    torch.ops._C.octave_rotate(ref, signs, False, True)
+    assert _rel(out[:, :h], ref) < 1e-2
+    assert torch.equal(out[:, h], torch.full_like(out[:, h], -7.0))

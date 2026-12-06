@@ -384,6 +384,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/attention/octave_decode_wmma_rdna3.cu"
       "csrc/attention/octave_prefill_rdna3.cu"
       "csrc/attention/octave_prefill_cdna.cu"
+      "csrc/attention/octave_prefill_gfx950.cu"
       "csrc/attention/octave_decode_mfma_cdna.cu"
     )
   endif()

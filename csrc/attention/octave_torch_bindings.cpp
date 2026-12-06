@@ -42,6 +42,13 @@ void octave_window_store(torch::Tensor key, torch::Tensor value,
 void octave_rotate(torch::Tensor x, torch::Tensor signs, bool k_layout,
                    bool inverse);
 
+void octave_rotate_qkv(torch::Tensor q_out, torch::Tensor k_out,
+                       torch::Tensor v_out, torch::Tensor q, torch::Tensor k,
+                       torch::Tensor v, torch::Tensor k_signs,
+                       torch::Tensor v_signs, bool k_layout);
+void octave_rotate_out(torch::Tensor out, torch::Tensor o,
+                       torch::Tensor v_signs);
+
 void octave_prefill(torch::Tensor out, torch::Tensor q, torch::Tensor k,
                     torch::Tensor v, torch::Tensor cache,
                     torch::Tensor block_table, torch::Tensor cu_seqlens_q,
@@ -75,6 +82,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "octave_rotate(Tensor! x, Tensor signs, bool k_layout, bool inverse) "
       "-> ()");
   ops.impl("octave_rotate", torch::kCUDA, &octave_rotate);
+  ops.def(
+      "octave_rotate_qkv(Tensor! q_out, Tensor! k_out, Tensor! v_out, "
+      "Tensor q, Tensor k, Tensor v, Tensor k_signs, Tensor v_signs, "
+      "bool k_layout) -> ()");
+  ops.impl("octave_rotate_qkv", torch::kCUDA, &octave_rotate_qkv);
+  ops.def("octave_rotate_out(Tensor! out, Tensor o, Tensor v_signs) -> ()");
+  ops.impl("octave_rotate_out", torch::kCUDA, &octave_rotate_out);
   ops.def(
       "octave_prefill(Tensor! out, Tensor q, Tensor k, Tensor v, Tensor cache, "
       "Tensor block_table, Tensor cu_seqlens_q, Tensor seq_lens, "

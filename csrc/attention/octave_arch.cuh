@@ -10,6 +10,7 @@
 //   prefill: octave_prefill_rdna3.cu (WMMA, gfx1100, gfx1151)
 //   decode, portable: octave_attn.cu decode_kernel (dot4, every target)
 //   decode and prefill, MFMA: octave_*_cdna.cu (gfx942, gfx950)
+//   prefill, CDNA4: octave_prefill_gfx950.cu (gfx950)
 //
 // The portable kernels are written for 32-lane logical waves: shuffles never
 // cross 32 lanes, so they are correct on wave64 (CDNA) as well.
@@ -30,6 +31,11 @@
   #define OCTAVE_MFMA_TARGET
 #endif
 
+// Target of the CDNA4-only kernels: gfx950.
+#if defined(__gfx950__)
+  #define OCTAVE_GFX950_TARGET
+#endif
+
 namespace octave {
 
 // Host twin of OCTAVE_WMMA_TARGET, on a gcnArchName. Keep the two lists equal:
@@ -41,6 +47,11 @@ inline bool is_wmma_arch(const std::string& arch) {
 // Host twin of OCTAVE_MFMA_TARGET; keep the two lists equal.
 inline bool is_mfma_arch(const std::string& arch) {
   return arch.rfind("gfx942", 0) == 0 || arch.rfind("gfx950", 0) == 0;
+}
+
+// Host twin of OCTAVE_GFX950_TARGET; keep equal.
+inline bool is_gfx950_arch(const std::string& arch) {
+  return arch.rfind("gfx950", 0) == 0;
 }
 
 // sum_i a.i8[i] * b.i8[i] + c, signed bytes on both sides.

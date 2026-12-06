@@ -52,6 +52,14 @@ def _on_rdna4() -> bool:
     return on_rdna4()
 
 
+def _on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 # Native kernel tier per architecture family; any other family is rejected at
 # selection (supports_compute_capability) until it is validated.
 def _kernel_tier() -> str:
@@ -326,6 +334,7 @@ class RocmOctaveAttentionImpl(AttentionImpl):
             )
         # The MFMA decode takes up to 256 splits (octave_decode_mfma_cdna.cu).
         self._split_cap = 256 if _kernel_tier() == "mfma" else None
+        self._on_gfx950 = _on_gfx950()
 
         self.max_num_kv_splits = (
             vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
@@ -495,14 +504,31 @@ class RocmOctaveAttentionImpl(AttentionImpl):
         if num_reqs - nd <= 0 or ndt >= n:
             return
         k_signs, v_signs = self._signs(q.device)
-        # The kernel runs in fp16; the rotated copies are made in fp16.
-        q_rot = q[ndt:n].to(torch.float16, copy=True)
-        k_rot = key[ndt:n].to(torch.float16, copy=True)
-        v_rot = value[ndt:n].to(torch.float16, copy=True)
         k_blocks = not self.fmt.compact
-        torch.ops._C.octave_rotate(q_rot, k_signs, k_blocks, False)
-        torch.ops._C.octave_rotate(k_rot, k_signs, k_blocks, False)
-        torch.ops._C.octave_rotate(v_rot, v_signs, False, False)
+        # The kernel runs in fp16; the rotated copies are made in fp16.
+        if self._on_gfx950:
+            q_rot, k_rot, v_rot = (
+                torch.empty(x[ndt:n].shape, dtype=torch.float16, device=q.device)
+                for x in (q, key, value)
+            )
+            torch.ops._C.octave_rotate_qkv(
+                q_rot,
+                k_rot,
+                v_rot,
+                q[ndt:n],
+                key[ndt:n],
+                value[ndt:n],
+                k_signs,
+                v_signs,
+                k_blocks,
+            )
+        else:
+            q_rot = q[ndt:n].to(torch.float16, copy=True)
+            k_rot = key[ndt:n].to(torch.float16, copy=True)
+            v_rot = value[ndt:n].to(torch.float16, copy=True)
+            torch.ops._C.octave_rotate(q_rot, k_signs, k_blocks, False)
+            torch.ops._C.octave_rotate(k_rot, k_signs, k_blocks, False)
+            torch.ops._C.octave_rotate(v_rot, v_signs, False, False)
         o_rot = torch.empty_like(q_rot)
         torch.ops._C.octave_prefill(
             o_rot,
@@ -517,5 +543,8 @@ class RocmOctaveAttentionImpl(AttentionImpl):
             self.scale,
             self.fmt.kernel_code,
         )
+        if self._on_gfx950:
+            torch.ops._C.octave_rotate_out(out[ndt:n], o_rot, v_signs)
+            return
         torch.ops._C.octave_rotate(o_rot, v_signs, False, True)
         out[ndt:n] = o_rot
