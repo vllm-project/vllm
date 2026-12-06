@@ -990,6 +990,19 @@ async def test_d3_rejects_instructions(d3):
         (
             build_question(
                 "q",
+                "choice",
+                "Which?",
+                {f"opt{i}": None for i in range(100)},
+                100,
+                labeled=False,
+            ),
+            "Which?\n\nOptions:\n"
+            + "\n".join(f"{i:02d} opt{i}" for i in range(100))
+            + "\n\nReply with the option code only.",
+        ),
+        (
+            build_question(
+                "q",
                 "noul",
                 "Which?",
                 {"true": "asks to cancel", "false": "anything else"},

@@ -163,7 +163,7 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 |
+| options per `choice` | 26 by default, 100 for [Liquid d1](#liquid-d1) |
 | levels per `score` | 10 |
 
 #### Joint reads
@@ -397,8 +397,9 @@ vllm serve LiquidAI/d1-3B
   or the question alone, as the prompt.
 - `images` are placed before the state and shrunk to at most 1024 x 1024
   pixels, as the reference does.
-- A `choice` whose option names are all single letters is labeled with those
-  letters.
+- A `choice` takes up to 100 options. Single-letter option names serve as
+  their own codes. Other choices use `A`–`Z` for up to 26 options and
+  two-digit codes starting at `00` for 27–100 options.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
 

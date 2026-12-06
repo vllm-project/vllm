@@ -83,8 +83,7 @@ class ReadContext:
 class DecisionLimits:
     max_questions: int
     max_options: int
-    #: Whether a read scores each option by its label's token, so a question
-    #: has at most as many options as its type has labels.
+    #: Whether the question type's label set limits the number of options.
     labeled: bool = True
 
 
@@ -767,6 +766,9 @@ class LiquidStrategy(NextTokenStrategy):
     # runner.py bounds every picture at 1024 x 1024 pixels before the processor.
     max_image_pixels = 1024 * 1024
 
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=100, labeled=False)
+
     def render_state(self, state: Any) -> str:
         if state is None:
             return ""
@@ -784,11 +786,12 @@ class LiquidStrategy(NextTokenStrategy):
 
     @staticmethod
     def _codes(question: Question) -> list[str]:
-        """A choice's codes are A to Z, or the option names when those are
-        already single letters."""
+        """Use letter names directly, otherwise A–Z or two-digit codes."""
         names = [o.name.strip() for o in question.options]
         if all(len(n) == 1 and n.isalpha() for n in names):
             return names
+        if len(names) > len(LABELS):
+            return [f"{i:02d}" for i in range(len(names))]
         return list(question.labels)
 
     def _label_groups(self, question: Question) -> list[list[int]]:
@@ -825,6 +828,11 @@ class LiquidStrategy(NextTokenStrategy):
             sides = f"\nYes: {yes}\nNo: {no}" if yes or no else ""
             ask = f"{q.instructions}{sides}\n\nReply with yes or no only."
         elif q.type.name == "score":
+            if len(q.options) > len(q.type.label_set):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: at most {len(q.type.label_set)} "
+                    "options for this model"
+                )
             legend = "\n".join(
                 f"{label} {o.text}" for label, o in zip(q.labels, q.options)
             )
