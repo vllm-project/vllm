@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Padding rows of a `MergedColumnParallelLinear(padding_size=...)` under
+quantization: every parameter with one row per output row gets zero padding
+rows (no init sentinel left for `process_weights_after_loading`), a per-shard
+scale gets no extra value from the padding pseudo-shard, and the first
+`sum(output_sizes)` output rows equal the same layer built without padding.
+
+CPU only: the quantized cases compare the dequantized weights after
+`process_weights_after_loading`, not a quantized GEMM.
+"""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+ROWS = (256, 4)  # the HC down + inject shards of Qwen4Exp's GatedResidual
+HIDDEN = 128
+PAD = (-sum(ROWS)) % 16  # 12, as GatedResidual pads
+
+
+def _config(key, group_size=None):
+    from vllm.model_executor.layers.linear import (
+        LinearMethodBase,
+        register_weight_loader_v2_supported_method,
+    )
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.modelopt import (
+        SCHEME_FOR,
+        WEIGHT,
+        CkptCtx,
+        Shapes,
+    )
+
+    scheme = SCHEME_FOR[key]
+    ctx = CkptCtx(group_size=group_size)
+
+    @register_weight_loader_v2_supported_method
+    class _WeightOnly(LinearMethodBase):
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra,
+        ):
+            layer.logical_widths = output_partition_sizes
+            shapes = Shapes(
+                output_partition_sizes, input_size_per_partition, params_dtype
+            )
+            scheme.create_weights(layer, WEIGHT, ctx, shapes, extra["weight_loader"])
+
+        def process_weights_after_loading(self, layer):
+            scheme.process(layer, WEIGHT)
+
+        def apply(self, layer, x, bias=None):
+            raise NotImplementedError
+
+    class _Config(QuantizationConfig):
+        def get_name(self):
+            return "padding_test"
+
+        def get_supported_act_dtypes(self):
+            return [torch.bfloat16]
+
+        @classmethod
+        def get_min_capability(cls):
+            return 0
+
+        @staticmethod
+        def get_config_filenames():
+            return []
+
+        @classmethod
+        def from_config(cls, config):
+            return cls()
+
+        def get_quant_method(self, layer, prefix):
+            return _WeightOnly()
+
+    return _Config()
+
+
+def _merged(quant_config, padding_size):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+
+    return MergedColumnParallelLinear(
+        HIDDEN,
+        list(ROWS),
+        padding_size=padding_size,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=quant_config,
+        prefix="layers.0.attn_hyper_connection.input_mix_weight_down_block_inject",
+        return_bias=False,
+        disable_tp=True,
+    )
+
+
+def _load(linear, shards):
+    for shard_id, tensors in enumerate(shards):
+        for name, tensor in tensors.items():
+            tensor = tensor.clone()
+            tensor.shard_id = shard_id
+            set(linear.load_weights([(name, tensor)]))
+    assert linear.pop_missing_shards() == []
+
+
+def _fp8_channel_shards():
+    torch.manual_seed(0)
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    shards = []
+    for rows in ROWS:
+        w = torch.randn(rows, HIDDEN)
+        scale = w.abs().amax(dim=1) / fp8_max
+        q = (w / scale[:, None]).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+        shards.append({"weight": q, "weight_scale": scale})
+    return shards
+
+
+def _fp8_dequant(linear):
+    # KFp8StaticChannel.process leaves weight as (K, N) and weight_scale (N,).
+    return linear.weight.t().float() * linear.weight_scale.float().view(-1)[:, None]
+
+
+def test_bf16_padding_rows_forward(dist_init) -> None:
+    """Unquantized: the padded layer's first rows equal the unpadded layer's
+    output, the padding rows are zero."""
+    torch.manual_seed(0)
+    shards = [{"weight": torch.randn(rows, HIDDEN).bfloat16()} for rows in ROWS]
+    padded, ref = _merged(None, PAD), _merged(None, 0)
+    _load(padded, shards)
+    _load(ref, shards)
+    assert not padded.weight[sum(ROWS) :].any()
+    for layer in (padded, ref):
+        layer.quant_method.process_weights_after_loading(layer)
+    x = torch.randn(7, HIDDEN).bfloat16()
+    out = padded(x)
+    assert out.shape[-1] == sum(ROWS) + PAD
+    torch.testing.assert_close(out[:, : sum(ROWS)], ref(x), atol=0, rtol=0)
+    assert not out[:, sum(ROWS) :].any()
+
+
+def test_fp8_channel_padding_rows_load(dist_init) -> None:
+    """FP8 per-channel weight (the FP8 HC checkpoints of #72110): the padding
+    rows of the channel scale are zero after the load, not the
+    FP8_SCALE_SENTINEL they are created with, and the dequantized weight equals
+    the unpadded layer's row for row."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        FP8_SCALE_SENTINEL,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticChannelSym,
+    )
+
+    shards = _fp8_channel_shards()
+    padded = _merged(_config(kFp8StaticChannelSym), PAD)
+    ref = _merged(_config(kFp8StaticChannelSym), 0)
+    assert padded.weight_scale.shape[0] == sum(ROWS) + PAD
+    assert (padded.weight_scale[-PAD:] != FP8_SCALE_SENTINEL).all()
+
+    _load(padded, shards)
+    _load(ref, shards)
+    assert not padded.weight_scale[sum(ROWS) :].any()
+    assert not padded.weight.float()[sum(ROWS) :].any()
+
+    padded.quant_method.process_weights_after_loading(padded)
+    ref.quant_method.process_weights_after_loading(ref)
+    w_pad, w_ref = _fp8_dequant(padded), _fp8_dequant(ref)
+    torch.testing.assert_close(w_pad[: sum(ROWS)], w_ref, atol=0, rtol=0)
+    assert not w_pad[sum(ROWS) :].any()
+    x = torch.randn(5, HIDDEN)
+    out = F.linear(x, w_pad)
+    torch.testing.assert_close(out[:, : sum(ROWS)], F.linear(x, w_ref))
+    assert not out[:, sum(ROWS) :].any()
+
+
+def test_int8_group_padding_rows_load(dist_init) -> None:
+    """INT8_PB_WO (another weight-only scheme with a NaN-initialised group
+    scale): the padding rows are zero and process() passes."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kInt8Static,
+    )
+
+    group = 32
+    torch.manual_seed(0)
+    shards = [
+        {
+            "weight": torch.randint(-127, 128, (rows, HIDDEN), dtype=torch.int8),
+            "weight_scale": torch.rand(rows, HIDDEN // group).half() + 0.01,
+        }
+        for rows in ROWS
+    ]
+    padded = _merged(_config(kInt8Static, group_size=group), PAD)
+    ref = _merged(_config(kInt8Static, group_size=group), 0)
+    _load(padded, shards)
+    _load(ref, shards)
+    assert not torch.isnan(padded.weight_scale.float()).any()
+    assert not padded.weight_scale[sum(ROWS) :].any()
+    padded.quant_method.process_weights_after_loading(padded)  # raised before
+    torch.testing.assert_close(
+        padded.weight_scale[: sum(ROWS)], ref.weight_scale, atol=0, rtol=0
+    )
+    torch.testing.assert_close(padded.weight[: sum(ROWS)], ref.weight, atol=0, rtol=0)
+
+
+def _nvfp4_shards(global_scales):
+    torch.manual_seed(0)
+    return [
+        {
+            "weight": torch.randint(0, 256, (rows, HIDDEN // 2), dtype=torch.uint8),
+            "weight_scale": torch.full((rows, HIDDEN // 16), 1.0).to(
+                torch.float8_e4m3fn
+            ),
+            "weight_scale_2": torch.tensor(gs),
+        }
+        for rows, gs in zip(ROWS, global_scales)
+    ]
+
+
+def test_nvfp4_padding_slot_follows_loaded_shards(dist_init) -> None:
+    """NVFP4 per-shard global scale: the padding slot is a copy of the last
+    loaded shard's scale, so max() is the checkpoint's max."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+
+    padded = _merged(_config(kNvfp4Static, group_size=16), PAD)
+    _load(padded, _nvfp4_shards((7.0e-4, 5.0e-4)))
+    assert padded.weight_scale_2.tolist() == pytest.approx([7.0e-4, 5.0e-4, 5.0e-4])
+    assert not padded.weight_scale.float()[sum(ROWS) :].any()
+    padded.quant_method.process_weights_after_loading(padded)
+    torch.testing.assert_close(padded.weight_global_scale, torch.tensor(7.0e-4))
+
+
+def test_nvfp4_fused_on_disk_fills_the_padding_slot(dist_init) -> None:
+    """A checkpoint that stores the merged layer fused (no shard id): one
+    global scale fills every slot, the padding slot included."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+
+    fused = {
+        name: torch.cat([s[name] for s in _nvfp4_shards((6.8e-4, 6.8e-4))])
+        for name in ("weight", "weight_scale")
+    }
+    fused["weight_scale_2"] = torch.tensor(6.8e-4)
+    padded = _merged(_config(kNvfp4Static, group_size=16), PAD)
+    for name, tensor in fused.items():
+        set(padded.load_weights([(name, tensor)]))
+    assert padded.pop_missing_shards() == []
+    assert (padded.weight_scale_2 == torch.tensor(6.8e-4)).all()
+    assert not torch.isnan(padded.weight_scale.float()).any()
+    assert not padded.weight_scale.float()[sum(ROWS) :].any()
+    padded.quant_method.process_weights_after_loading(padded)
+    torch.testing.assert_close(padded.weight_global_scale, torch.tensor(6.8e-4))

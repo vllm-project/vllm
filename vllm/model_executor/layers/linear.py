@@ -816,10 +816,27 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             return_bias=return_bias,
             disable_tp=disable_tp,
         )
+        # Parameters with one row per output row (weight, bias and the row-wise
+        # scales of a quant method, e.g. NVFP4 `weight_scale`), whose last
+        # `padding_size` rows are padding, and per-shard scales with a slot for
+        # the padding pseudo-shard (e.g. NVFP4 `weight_scale_2`).
+        self._row_padded_params: list[torch.Tensor] = []
+        self._shard_padded_params: list[torch.Tensor] = []
         if padding_size:
-            for param in (self.weight, self.bias):
-                if param is None:
-                    continue
+            for _, param in self.named_parameters(recurse=False):
+                if param is self.weight or param is self.bias:
+                    self._row_padded_params.append(param)
+                elif isinstance(param, PerTensorScaleParameter):
+                    if param.dim() == 1 and param.shape[0] == len(self.output_sizes):
+                        self._shard_padded_params.append(param)
+                elif (
+                    getattr(param, "output_dim", None) == 0
+                    and getattr(param, "packed_dim", None) != 0
+                    and param.dim() >= 1
+                    and param.shape[0] == self.output_size_per_partition
+                ):
+                    self._row_padded_params.append(param)
+            for param in self._row_padded_params:
                 self._zero_output_padding(param)
                 set_weight_attrs(
                     param, {"weight_loader_numel": param[:-padding_size].numel()}
@@ -827,10 +844,38 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 # The loader zeroes the padding too, but a load plan skips loader
                 # fills: direct reload zero-fills it at begin instead.
                 param.fill_on_reload = True
+            for param in self._shard_padded_params:
+                # The padding pseudo-shard has no checkpoint tensor. Its slot
+                # starts at zero; each shard load then copies that shard's
+                # scale into it (`_mirror_shard_padding`), and a fused-on-disk
+                # load fills every slot, so max() and the equal-scales check
+                # over shards see only checkpoint values.
+                param.data[-1:].zero_()
+                set_weight_attrs(param, {"weight_loader_numel": param.numel() - 1})
 
     def _zero_output_padding(self, param: torch.Tensor) -> None:
-        if self.padding_size and (param is self.weight or param is self.bias):
+        """Zero the padding rows of `param` if it has one row per output row.
+
+        Zero rows contribute nothing: a zero weight, and for a quantized weight
+        also a zero scale (an unloaded scale would keep its NaN sentinel).
+        """
+        if self.padding_size and any(param is p for p in self._row_padded_params):
             param.data[-self.padding_size :].zero_()
+
+    def _mirror_shard_padding(self, param: torch.Tensor, shard_id: Any) -> None:
+        """Copy a just-loaded per-shard scale into the padding shard's slot.
+
+        `shard_id` None (fused on disk) needs nothing: that branch fills every
+        slot, the padding one included, with the single checkpoint scale.
+        """
+        if isinstance(shard_id, tuple):
+            shard_id = shard_id[-1]
+        if (
+            self.padding_size
+            and isinstance(shard_id, int)
+            and any(param is p for p in self._shard_padded_params)
+        ):
+            param.data[-1] = param.data[shard_id]
 
     @property
     def _checkpoint_output_sizes(self) -> list[int]:
@@ -1013,6 +1058,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                         param.load_merged_column_weight(
                             loaded_weight=loaded_weight, shard_id=idx
                         )
+                    self._mirror_shard_padding(param, loaded_shard_id)
                 else:
                     # When weights are already fused on disk (e.g. Phi-3's
                     # gate_up_proj), there is only a single scale for the
@@ -1063,6 +1109,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             shard_offset=shard_offset,
             shard_size=shard_size,
         )
+        self._mirror_shard_padding(param, loaded_shard_id)
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
