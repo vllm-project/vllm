@@ -808,6 +808,8 @@ class EplbState:
 
         """
         if self._pclb_runtimes:
+            for pclb in self._pclb_runtimes:
+                pclb.poll_stats()
             return
         ep_group = get_ep_group().device_group
         if is_dummy:
