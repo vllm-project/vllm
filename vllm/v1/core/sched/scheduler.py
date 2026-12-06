@@ -3310,6 +3310,20 @@ class Scheduler(SchedulerInterface):
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return self.kv_cache_manager.usage
 
+    def get_num_uncomputed_prompt_tokens(self) -> int:
+        """Returns total uncomputed prompt tokens across running and waiting."""
+        total = 0
+        for queue in (
+            self.running,
+            self.waiting,
+            self.kv_holding_waiting,
+            self.async_kv_waiting,
+        ):
+            for req in queue:
+                if (rem := req.num_prompt_tokens - req.num_computed_tokens) > 0:
+                    total += rem
+        return total
+
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 

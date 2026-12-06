@@ -258,6 +258,10 @@ class SchedulerInterface(ABC):
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return 0.0
 
+    def get_num_uncomputed_prompt_tokens(self) -> int:
+        """Returns total uncomputed prompt tokens across running and waiting."""
+        return 0
+
     @abstractmethod
     def make_stats(self) -> "SchedulerStats | None":
         """Make a SchedulerStats object for logging.
