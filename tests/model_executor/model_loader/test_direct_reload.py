@@ -778,11 +778,11 @@ _IPC = SimpleNamespace(backend="ipc")
     "overrides,expected",
     [
         ({"weight_transfer_config": _IPC}, True),
-        ({}, True),
+        ({}, False),
         ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
         ({"lora_config": object()}, False),
     ],
-    ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
+    ids=["updates", "no-updates", "lora-with-updates", "lora"],
 )
 def test_direct_reload_enabled(monkeypatch, overrides, expected):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
