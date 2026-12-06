@@ -177,6 +177,7 @@ def test_reload_weights_reuses_loader_that_loaded_model(monkeypatch):
         weights_iterator=None,
         weights_path=None,
         is_checkpoint_format=True,
+        model_loader=loader,
     )
 
     assert FakeModelexpressLoader.calls[-1][0] == "reload_model"

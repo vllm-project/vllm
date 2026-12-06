@@ -63,7 +63,7 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
-from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader import BaseModelLoader, get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
@@ -228,6 +228,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
+        self.model_loader: BaseModelLoader | None = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -420,15 +421,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb.prepare_load()
         eplb_models_added = False
         with DeviceMemoryProfiler() as m:
-            model_loader = get_model_loader(self.vllm_config.load_config)
-            logger.info_once("Loading model from scratch...")
+            if model is None:
+                model_loader = get_model_loader(self.vllm_config.load_config)
+                self.model_loader = model_loader
+                logger.info_once("Loading model from scratch...")
 
-            # Capture warmup providers selected while constructing the model.
-            with self.jit_warmup_registry.activate():
-                self.model = model or model_loader.load_model(
-                    vllm_config=self.vllm_config,
-                    model_config=self.vllm_config.model_config,
-                )
+                # Capture warmup providers selected while constructing the model.
+                with self.jit_warmup_registry.activate():
+                    self.model = model_loader.load_model(
+                        vllm_config=self.vllm_config,
+                        model_config=self.vllm_config.model_config,
+                    )
+            else:
+                self.model_loader = None
+                self.model = model
             log_layer_backends(self.model, self.vllm_config.model_config)
             if self.lora_config:
                 self.model = self.load_lora_model(
@@ -654,7 +660,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         vllm_config = self.vllm_config
         model = self.get_model()
         reload_weights(
-            vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
+            vllm_config,
+            model,
+            weights_iterator,
+            weights_path,
+            is_checkpoint_format,
+            model_loader=getattr(self, "model_loader", None),
         )
         self.on_target_weights_replaced()
         self.reset_encoder_cache()
@@ -2599,6 +2610,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if speculator is not None:
             speculator.shutdown()
             self.speculator = None
+        self.model_loader = None
         if hasattr(self, "model"):
             clear_layer_kv_caches(self.model.modules())
             remove_bytecode_hooks(self.model)

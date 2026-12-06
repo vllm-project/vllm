@@ -216,6 +216,7 @@ def test_custom_loader_reload_reaches_the_loader_that_loaded_the_model(monkeypat
         weights_iterator=None,
         weights_path=None,
         is_checkpoint_format=True,
+        model_loader=loader,
     )
 
     assert loader.reloaded is model
