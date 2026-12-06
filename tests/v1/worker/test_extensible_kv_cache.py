@@ -298,6 +298,50 @@ def test_transient_peak_excludes_compilation():
     assert kv_cache.reserved_headroom_bytes == 512 * mib
 
 
+@pytest.mark.parametrize("skip_mm_profiling", [False, True])
+def test_sizing_warmup_measures_the_mm_encoder(monkeypatch, skip_mm_profiling):
+    """The multimodal encoder frees its activations before the language model
+    runs, so the text-only sizing steps never reach their peak. A step of its
+    own on the profiling inputs measures it."""
+    from vllm.v1.worker.gpu import warmup
+
+    mib = 1 << 20
+    kv_cache = ExtensibleKVCache.__new__(ExtensibleKVCache)
+    kv_cache.reserved_headroom_bytes = 0
+    kv_cache.torch_reserve_growth_bytes = 0
+    kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
+    dummy_mm_inputs = [("image", object())]
+    budget = SimpleNamespace(get_dummy_encoder_profile_inputs=lambda: dummy_mm_inputs)
+    monkeypatch.setattr(warmup, "MultiModalBudget", lambda *args, **kwargs: budget)
+
+    def execute_dummy_mm_encoder(mm_inputs, mm_budget):
+        assert (mm_inputs, mm_budget) == (dummy_mm_inputs, budget)
+        activations = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
+        del activations
+
+    runner = SimpleNamespace(
+        extensible_kv_cache=kv_cache,
+        device=torch.device("cuda"),
+        supports_mm_inputs=True,
+        is_first_pp_rank=True,
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(skip_mm_profiling=skip_mm_profiling)
+        ),
+        vllm_config=None,
+        mm_registry=None,
+        model_state=SimpleNamespace(
+            encoder_runner=SimpleNamespace(
+                execute_dummy_mm_encoder=execute_dummy_mm_encoder
+            )
+        ),
+    )
+    warmup._run_mm_encoder_sizing_step(runner)
+
+    expected = 0 if skip_mm_profiling else 512 * mib
+    assert kv_cache.reserved_headroom_bytes == expected
+    assert kv_cache.torch_reserve_growth_bytes == expected
+
+
 def test_measured_sizing_caps_torch_memory(monkeypatch):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,

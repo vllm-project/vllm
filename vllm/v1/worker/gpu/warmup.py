@@ -13,6 +13,7 @@ import torch
 from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
@@ -559,6 +560,24 @@ def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
     )
 
 
+def _run_mm_encoder_sizing_step(model_runner: GPUModelRunner) -> None:
+    """Encode the profiling run's dummy multimodal inputs, whose transient
+    the text-only sizing steps do not reach."""
+    if not (model_runner.supports_mm_inputs and model_runner.is_first_pp_rank):
+        return
+    mm_config = model_runner.model_config.multimodal_config
+    if mm_config is None or mm_config.skip_mm_profiling:
+        return
+    budget = MultiModalBudget(
+        model_runner.vllm_config, model_runner.mm_registry, enable_cache=False
+    )
+    if dummy_mm_inputs := budget.get_dummy_encoder_profile_inputs():
+        with _measure_sizing_step(model_runner):
+            model_runner.model_state.encoder_runner.execute_dummy_mm_encoder(
+                dummy_mm_inputs, budget
+            )
+
+
 @torch.inference_mode()
 def run_kv_cache_sizing_warmup(
     model_runner: GPUModelRunner,
@@ -615,6 +634,7 @@ def run_kv_cache_sizing_warmup(
         spread_prefills=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    _run_mm_encoder_sizing_step(model_runner)
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
