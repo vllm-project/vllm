@@ -49,10 +49,21 @@
 #     -p 8004:8004 --memory 256m --memory-swap 256m --pids-limit 128 \
 #     -v "D:\Production\Embeddings\scripts\embedding-proxy-logger.py:/app/proxy.py:ro" \
 #     -v "D:\Production\Embeddings\logs\capture-20261013:/app/logs" -w /app/logs \
+#     -v "D:\Production\Embeddings\compose\.env:/app/relay-keys.env:ro" \
 #     -e LISTEN_PORT=8004 -e TARGET_URL=http://qwen3_4b_awq_embedding_server:8000 \
-#     -e MAX_LOG=100000 -e PYTHONUNBUFFERED=1 --restart unless-stopped \
+#     -e MAX_LOG=100000 -e PYTHONUNBUFFERED=1 \
+#     -e DELEGATED_KEYS_FILE=/app/relay-keys.env --restart unless-stopped \
 #     --log-driver local --entrypoint python3 vllm/vllm-openai:v0.23.0 /app/proxy.py
 #   (sous Git Bash, MSYS_NO_PATHCONV=1 sur la commande entière.)
+#   DELEGATED_KEYS_FILE (depuis le 2026-12-06, #657 item 4) : le .env prod du moteur
+#   est monté en lecture seule dans le relais. VLLM_API_KEY y est la clé du moteur ;
+#   chaque VLLM_API_KEY_<ALIAS> est une clé DÉLÉGUÉE, que le relais échange contre la
+#   clé du moteur avant de joindre le moteur (qui n'en accepte qu'une). Retirer une
+#   ligne révoque sa clé sans redémarrer quoi que ce soit (relecture ≤ 30 s) : ni le
+#   moteur ni le relais n'ont besoin d'être re-créés pour une clé. Prix assumé : le
+#   relais peut lire tout le .env (jeton HF compris).
+#   ÉDITER LE .env EN PLACE (ouvrir/écrire), jamais par renommage : le montage d'un
+#   fichier unique suit le fichier, pas le chemin.
 #   AVANT de re-créer : arrêter le conteneur puis renommer
 #   logs\capture-20261013\embedding_requests.jsonl -- le relais le supprime à
 #   chaque démarrage du processus — donc aussi à chaque `docker restart` du

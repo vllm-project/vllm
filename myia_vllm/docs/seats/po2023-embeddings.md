@@ -40,7 +40,10 @@
 
 1. `https://embeddings.myia.io` + modèle `qwen3-4b-awq-embedding` + dims 2560 stables —
    tout changement = réindexation flotte (6,2M+ points).
-2. Clés uniquement dans les `.env` gitignored — jamais dans un commit, dashboard ou DM.
+2. Clés uniquement dans les `.env` gitignored — jamais dans un commit, un dashboard
+   ou le corps d'un DM. Seule exception, nominative : une clé **déléguée** va à son
+   destinataire désigné par pièce jointe autodestructrice (arbitrage user du 06/12,
+   accès EPITA), jamais en clair dans un message.
 3. Jamais de suppression sans preuve de préservation ; jamais de restart Docker
    automatisé sans cadre user (co-locataires sur po-2023 : claudish-proxy, comfyui,
    stacks TTS/whisper, searxng…).
@@ -78,6 +81,26 @@
   `ALLOWED_PATHS` (défaut `/v1/,/health` ; une règle finissant par `/` est un préfixe,
   toute autre est un chemin exact). `/_proxy_stats`, servi par le relais, expose
   `refused` et `allowed_paths`.
+- **Clés déléguées du relais (depuis le 2026-12-06, #657 — accès EPITA)** : le `.env`
+  prod ci-dessus est monté en lecture seule dans le relais (`DELEGATED_KEYS_FILE`).
+  `VLLM_API_KEY` y est la clé du moteur ; chaque ligne `VLLM_API_KEY_<ALIAS>` est une
+  clé **déléguée**, que le relais échange contre la clé du moteur avant de le joindre
+  — le moteur n'en accepte qu'une et n'est **jamais re-créé pour une clé**. Toute
+  autre clé arrive au moteur telle quelle et reçoit son 401. Le relais **lit donc
+  tout le `.env`** (jeton HF compris) : prix assumé d'une révocation sans
+  re-création de conteneur. Éditer le `.env` **en place** (ouvrir, écrire), jamais
+  par renommage : le montage d'un fichier unique suit le fichier, pas le chemin.
+  - **Ajouter ou révoquer** : ajouter ou retirer la ligne, rien d'autre — relecture
+    du fichier toutes les 30 s, sans redémarrage. Mesuré sur l'image de prod devant
+    un moteur factice (06/12) : révocation vue en 5,1 s, octroi en 31,4 s, rotation
+    en place en 30,4 s ; la clé de la flotte reste acceptée pendant la révocation.
+    Si le fichier devient illisible, le relais garde les dernières clés lues et
+    journalise `[KEYS ERROR]`.
+  - **Vérifier** : `/_proxy_stats` → `delegated` = un compteur par alias (des noms
+    et des nombres, jamais une clé) ; au démarrage du relais, la ligne
+    `[KEYS] delegated keys: …` ne nomme que les alias.
+  - **Ne s'applique pas au port publié `:8005`** : il mène au moteur sans passer par
+    le relais, donc une clé déléguée y reçoit 401 (#657 item 3 reste ouvert).
 - Gouverneur thermique : **ABSENT de ce siège** (ni schtask ni undervolt migrés ;
   runbook po-2026 = procédure prête). Vigie : alerte >85 °C (registre Q-P2023-1).
 - Qdrant prod : `https://qdrant.myia.io` + LAN `http://192.168.0.47:6333` (distant .47).
