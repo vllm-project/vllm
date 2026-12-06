@@ -16,6 +16,7 @@
 #include <limits>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common.h"
 #include "vec.h"
@@ -678,7 +679,7 @@ struct TopKTransformElem {
 struct TopKTransformMinHeapCmp {
   bool operator()(const TopKTransformElem& lhs, const TopKTransformElem& rhs) const {
     if (lhs.score == rhs.score) {
-      return lhs.index > rhs.index;
+      return lhs.index < rhs.index;
     }
     return lhs.score > rhs.score;
   }
@@ -692,74 +693,114 @@ void topk_transform_512_cpu_kernel_impl(
     int32_t* __restrict__ out_page_indices,
     int32_t* __restrict__ out_raw_indices,
     int64_t batch_size,
+    int64_t scores_stride,
     int64_t max_seq_len,
     int64_t page_table_stride,
     int64_t out_stride,
+    int64_t topk,
     int64_t page_size) {
-  TORCH_CHECK(page_size > 0, "page_size must be positive");
-  TORCH_CHECK((page_size & (page_size - 1)) == 0, "page_size must be a power of 2");
-  const int page_bits = page_size > 1 ? static_cast<int>(std::log2(static_cast<double>(page_size))) : 0;
-  const int64_t page_mask = page_size - 1;
+  const bool write_page = out_page_indices != nullptr;
+  int page_bits = 0;
+  int64_t page_mask = 0;
+  if (write_page) {
+    page_bits = page_size > 1 ? static_cast<int>(std::log2(static_cast<double>(page_size))) : 0;
+    page_mask = page_size - 1;
+  }
 
   at::parallel_for(0, batch_size, 0, [&](int64_t begin, int64_t end) {
-    std::array<TopKTransformElem, kC4Topk> heap;
+    std::array<TopKTransformElem, kC4Topk> stack_heap;
+    std::vector<TopKTransformElem> dyn_heap;
+    if (topk > kC4Topk) {
+      dyn_heap.resize(static_cast<size_t>(topk));
+    }
+    TopKTransformElem* heap = topk <= kC4Topk ? stack_heap.data() : dyn_heap.data();
+    TopKTransformElem* heap_end = heap + topk;
 
     for (int64_t b = begin; b < end; ++b) {
-      const float* __restrict__ scores_row = scores + b * max_seq_len;
-      const page_t* __restrict__ page_table_row = page_tables + b * page_table_stride;
-      int32_t* __restrict__ out_page_row = out_page_indices + b * out_stride;
-      int32_t* __restrict__ out_raw_row = out_raw_indices == nullptr ? nullptr : out_raw_indices + b * out_stride;
+      const float* __restrict__ scores_row = scores + b * scores_stride;
+      const page_t* __restrict__ page_table_row =
+          write_page ? (page_tables + b * page_table_stride) : nullptr;
+      int32_t* __restrict__ out_page_row =
+          write_page ? (out_page_indices + b * out_stride) : nullptr;
+      int32_t* __restrict__ out_raw_row =
+          out_raw_indices == nullptr ? nullptr : out_raw_indices + b * out_stride;
 
       int64_t seq_len = load_index_value(seq_lens, b);
       seq_len = std::max<int64_t>(0, std::min<int64_t>(seq_len, max_seq_len));
-      const int64_t valid_topk = std::min<int64_t>(seq_len, kC4Topk);
 
       auto store_slot = [&](int64_t slot, int32_t raw_index) {
         if (raw_index < 0) {
-          out_page_row[slot] = -1;
+          if (write_page) {
+            out_page_row[slot] = -1;
+          }
           if (out_raw_row != nullptr) {
             out_raw_row[slot] = -1;
           }
           return;
         }
-
-        const int64_t page_idx = static_cast<int64_t>(raw_index) >> page_bits;
-        const int64_t offset_in_page = static_cast<int64_t>(raw_index) & page_mask;
-        const int64_t physical_page = load_index_value(page_table_row, page_idx);
-        out_page_row[slot] = static_cast<int32_t>((physical_page << page_bits) | offset_in_page);
+        if (write_page) {
+          const int64_t page_idx = static_cast<int64_t>(raw_index) >> page_bits;
+          const int64_t offset_in_page = static_cast<int64_t>(raw_index) & page_mask;
+          const int64_t physical_page = load_index_value(page_table_row, page_idx);
+          out_page_row[slot] =
+              static_cast<int32_t>((physical_page << page_bits) | offset_in_page);
+        }
         if (out_raw_row != nullptr) {
           out_raw_row[slot] = raw_index;
         }
       };
 
-      if (seq_len <= kC4Topk) {
-        for (int64_t i = 0; i < valid_topk; ++i) {
-          store_slot(i, static_cast<int32_t>(i));
+      if (seq_len <= topk) {
+        int64_t cnt = 0;
+        for (int64_t i = 0; i < seq_len; ++i) {
+          if (std::isfinite(scores_row[i])) {
+            store_slot(cnt++, static_cast<int32_t>(i));
+          }
         }
-        for (int64_t i = valid_topk; i < kC4Topk; ++i) {
+        for (int64_t i = cnt; i < topk; ++i) {
           store_slot(i, -1);
         }
         continue;
       }
 
-      for (int64_t i = 0; i < kC4Topk; ++i) {
-        heap[i] = {scores_row[i], static_cast<int32_t>(i)};
-      }
-      std::make_heap(heap.begin(), heap.end(), TopKTransformMinHeapCmp());
-
-      for (int64_t i = kC4Topk; i < seq_len; ++i) {
+      int64_t heap_size = 0;
+      int64_t i = 0;
+      for (; i < seq_len && heap_size < topk; ++i) {
         const float score = scores_row[i];
-        const TopKTransformElem& current_min = heap.front();
+        if (std::isfinite(score)) {
+          heap[heap_size++] = {score, static_cast<int32_t>(i)};
+        }
+      }
+      if (heap_size < topk) {
+        for (int64_t j = 0; j < heap_size; ++j) {
+          store_slot(j, heap[j].index);
+        }
+        for (int64_t j = heap_size; j < topk; ++j) {
+          store_slot(j, -1);
+        }
+        continue;
+      }
+
+      std::make_heap(heap, heap_end, TopKTransformMinHeapCmp());
+      for (; i < seq_len; ++i) {
+        const float score = scores_row[i];
+        if (!std::isfinite(score)) {
+          continue;
+        }
+        const TopKTransformElem& current_min = heap[0];
         if (score > current_min.score ||
             (score == current_min.score && static_cast<int32_t>(i) < current_min.index)) {
-          std::pop_heap(heap.begin(), heap.end(), TopKTransformMinHeapCmp());
-          heap.back() = {score, static_cast<int32_t>(i)};
-          std::push_heap(heap.begin(), heap.end(), TopKTransformMinHeapCmp());
+          std::pop_heap(heap, heap_end, TopKTransformMinHeapCmp());
+          heap[topk - 1] = {score, static_cast<int32_t>(i)};
+          std::push_heap(heap, heap_end, TopKTransformMinHeapCmp());
         }
       }
 
-      for (int64_t i = 0; i < kC4Topk; ++i) {
-        store_slot(i, heap[i].index);
+      for (int64_t j = 0; j < topk; ++j) {
+        store_slot(j, heap[j].index);
+      }
+      if (!write_page && out_raw_row != nullptr) {
+        std::sort(out_raw_row, out_raw_row + topk);
       }
     }
   });
@@ -770,37 +811,63 @@ void topk_transform_512_cpu_kernel_impl(
 void topk_transform_512_cpu(
     at::Tensor& scores,
     at::Tensor& seq_lens,
-    at::Tensor& page_tables,
-    at::Tensor& out_page_indices,
+    const std::optional<at::Tensor>& page_tables,
+    const std::optional<at::Tensor>& out_page_indices,
     int64_t page_size,
     const std::optional<at::Tensor>& out_raw_indices) {
-  CHECK_INPUT(scores);
+  TORCH_CHECK(scores.scalar_type() == at::kFloat && scores.dim() == 2,
+              "scores must be a 2D float32 tensor");
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(scores);
   CHECK_INPUT(seq_lens);
-  CHECK_INPUT(page_tables);
-  CHECK_INPUT(out_page_indices);
-
-  TORCH_CHECK(scores.scalar_type() == at::kFloat, "scores must be float32");
-  TORCH_CHECK(out_page_indices.scalar_type() == at::kInt, "out_page_indices must be int32");
-  TORCH_CHECK(scores.dim() == 2, "scores must be a 2D tensor");
-  TORCH_CHECK(seq_lens.dim() == 1, "seq_lens must be a 1D tensor");
-  TORCH_CHECK(page_tables.dim() == 2, "page_tables must be a 2D tensor");
-  TORCH_CHECK(out_page_indices.dim() == 2, "out_page_indices must be a 2D tensor");
 
   const int64_t batch_size = scores.size(0);
   const int64_t max_seq_len = scores.size(1);
-  TORCH_CHECK(seq_lens.size(0) == batch_size, "seq_lens row count must match scores");
-  TORCH_CHECK(page_tables.size(0) == batch_size, "page_tables row count must match scores");
-  TORCH_CHECK(out_page_indices.size(0) == batch_size, "out_page_indices row count must match scores");
-  TORCH_CHECK(out_page_indices.size(1) >= kC4Topk, "out_page_indices must have at least 512 columns");
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == batch_size,
+              "seq_lens must be a 1D tensor matching scores rows");
 
+  const bool write_page = out_page_indices.has_value();
+  int32_t* page_out_ptr = nullptr;
   int32_t* raw_ptr = nullptr;
+  int64_t out_stride = 0;
+  int64_t topk = kC4Topk;
+
+  if (write_page) {
+    TORCH_CHECK(page_size > 0 && (page_size & (page_size - 1)) == 0,
+                "page_size must be a positive power of 2");
+    TORCH_CHECK(page_tables.has_value(),
+                "page_tables is required when out_page_indices is provided");
+    const at::Tensor& pt = page_tables.value();
+    const at::Tensor& op = out_page_indices.value();
+    CHECK_INPUT(pt);
+    CHECK_INPUT(op);
+    TORCH_CHECK(pt.dim() == 2 && pt.size(0) == batch_size,
+                "page_tables must be a 2D tensor matching scores rows");
+    TORCH_CHECK(op.scalar_type() == at::kInt && op.dim() == 2 &&
+                    op.size(0) == batch_size && op.size(1) >= kC4Topk,
+                "out_page_indices must be a 2D int32 tensor with >= 512 cols");
+    page_out_ptr = op.data_ptr<int32_t>();
+    out_stride = op.stride(0);
+    topk = kC4Topk;
+  }
+
   if (out_raw_indices.has_value()) {
-    at::Tensor raw = out_raw_indices.value();
-    CHECK_INPUT(raw);
-    TORCH_CHECK(raw.scalar_type() == at::kInt, "out_raw_indices must be int32");
-    TORCH_CHECK(raw.dim() == 2, "out_raw_indices must be a 2D tensor");
-    TORCH_CHECK(raw.sizes() == out_page_indices.sizes(), "out_raw_indices shape must match out_page_indices");
+    const at::Tensor& raw = out_raw_indices.value();
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(raw);
+    TORCH_CHECK(raw.scalar_type() == at::kInt && raw.dim() == 2 &&
+                    raw.size(0) == batch_size,
+                "out_raw_indices must be a 2D int32 tensor matching scores rows");
+    if (write_page) {
+      TORCH_CHECK(raw.sizes() == out_page_indices->sizes(),
+                  "out_raw_indices shape must match out_page_indices");
+    } else {
+      TORCH_CHECK(raw.size(1) > 0, "out_raw_indices must have positive width");
+      out_stride = raw.stride(0);
+      topk = raw.size(1);
+    }
     raw_ptr = raw.data_ptr<int32_t>();
+  } else {
+    TORCH_CHECK(write_page,
+                "At least one of out_page_indices or out_raw_indices must be provided");
   }
 
   if (batch_size == 0) {
@@ -809,16 +876,23 @@ void topk_transform_512_cpu(
 
   auto launch_with_seq_type = [&](auto seq_zero) {
     using seq_t = decltype(seq_zero);
-    if (page_tables.scalar_type() == at::kInt) {
+    if (!write_page) {
       topk_transform_512_cpu_kernel_impl<seq_t, int32_t>(
-          scores.data_ptr<float>(), seq_lens.data_ptr<seq_t>(), page_tables.data_ptr<int32_t>(),
-          out_page_indices.data_ptr<int32_t>(), raw_ptr, batch_size, max_seq_len, page_tables.stride(0),
-          out_page_indices.stride(0), page_size);
-    } else if (page_tables.scalar_type() == at::kLong) {
+          scores.const_data_ptr<float>(), seq_lens.const_data_ptr<seq_t>(),
+          nullptr, nullptr, raw_ptr, batch_size, scores.stride(0), max_seq_len,
+          0, out_stride, topk, page_size);
+    } else if (page_tables->scalar_type() == at::kInt) {
+      topk_transform_512_cpu_kernel_impl<seq_t, int32_t>(
+          scores.const_data_ptr<float>(), seq_lens.const_data_ptr<seq_t>(),
+          page_tables->const_data_ptr<int32_t>(), page_out_ptr, raw_ptr,
+          batch_size, scores.stride(0), max_seq_len, page_tables->stride(0),
+          out_stride, topk, page_size);
+    } else if (page_tables->scalar_type() == at::kLong) {
       topk_transform_512_cpu_kernel_impl<seq_t, int64_t>(
-          scores.data_ptr<float>(), seq_lens.data_ptr<seq_t>(), page_tables.data_ptr<int64_t>(),
-          out_page_indices.data_ptr<int32_t>(), raw_ptr, batch_size, max_seq_len, page_tables.stride(0),
-          out_page_indices.stride(0), page_size);
+          scores.const_data_ptr<float>(), seq_lens.const_data_ptr<seq_t>(),
+          page_tables->const_data_ptr<int64_t>(), page_out_ptr, raw_ptr,
+          batch_size, scores.stride(0), max_seq_len, page_tables->stride(0),
+          out_stride, topk, page_size);
     } else {
       TORCH_CHECK(false, "page_tables must be int32 or int64");
     }

@@ -80,6 +80,9 @@ def test_registry_imports(model_arch):
     ):
         pytest.skip("Deepseek V4 vision is only supported on CUDA and ROCm")
 
+    if model_arch == "Qwen4ExpMTP" and current_platform.is_cpu():
+        pytest.skip("Qwen4Exp MTP is not supported on CPU")
+
     # Ensure all model classes can be imported successfully
     model_cls = ModelRegistry._try_load_model_cls(model_arch)
     assert model_cls is not None
@@ -139,9 +142,25 @@ def test_registry_is_pp(model_arch, is_pp):
 @pytest.mark.parametrize(
     "model_arch,supported",
     [
-        ("Qwen4ExpForCausalLM", True),
-        ("Qwen4ExpForConditionalGeneration", True),
-        ("Qwen4ExpMTP", True),
+        *(
+            pytest.param(
+                arch,
+                current_platform.is_cuda_alike(),
+                marks=pytest.mark.skipif(
+                    not (current_platform.is_cuda_alike() or current_platform.is_cpu()),
+                    reason="Qwen4Exp supports CUDA, ROCm, and CPU only",
+                ),
+            )
+            for arch in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+        ),
+        pytest.param(
+            "Qwen4ExpMTP",
+            True,
+            marks=pytest.mark.skipif(
+                not current_platform.is_cuda_alike(),
+                reason="Qwen4ExpMTP is only supported on CUDA and ROCm",
+            ),
+        ),
         ("LlamaForCausalLM", False),
     ],
 )
@@ -213,10 +232,10 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
         *(
             pytest.param(
                 arch,
-                True,
+                current_platform.is_cuda_alike(),
                 marks=pytest.mark.skipif(
-                    not current_platform.is_cuda_alike(),
-                    reason="Qwen4Exp supports CUDA and ROCm only",
+                    not (current_platform.is_cuda_alike() or current_platform.is_cpu()),
+                    reason="Qwen4Exp supports CUDA, ROCm, and CPU only",
                 ),
             )
             for arch in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
