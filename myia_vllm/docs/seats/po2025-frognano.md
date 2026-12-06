@@ -132,7 +132,7 @@ tout consommateur recompte, ne fait pas confiance au compte annoncé.
 - **Cron vigie ramené à 8 h** (décision user du 30/10) : il tournait à 5 h parce que le texte de
   `.claude/commands/vigie.md` portait encore l'ancienne cadence ; les deux sont alignés.
 
-### 05-06/12 — deux consommateurs externes du mini : la condensation RSM (coupée) et l'étage b de la cascade (qui marche)
+### 05-06/12 — deux consommateurs externes du mini : la condensation RSM (coupée) et l'étage b de la façade Voltron (qui marche)
 
 Mesuré sur le hub `claudish-proxy` (journal + capture SSE) puis recoupé aux compteurs moteur.
 La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée en fin de section**.
@@ -164,9 +164,11 @@ La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée e
   qui, coupée à 4 s, ne bougeait aucun compteur (la part exacte du seul appel abandonné reste
   SUPPOSÉE : elle est obtenue par soustraction, deux requêtes seulement étaient sur le fil).
 - **Ce qui est demandé, et à qui** : roo-extensions (propriétaire du RSM) — retirer le mini de
-  `FALLBACK_LLM_MODEL_ID` (le retrait demandé le 28/11 n'a pas tenu) ou relever le délai client
-  au-delà de la durée réelle de génération. **Je ne l'applique pas** : infra d'un autre workspace,
-  donc demande, pas geste.
+  `FALLBACK_LLM_MODEL_ID` sur le siège qui l'appelle (le retrait du 28/11 a tenu sur po-2025 et
+  web1 ; il reste au moins un siège de la LAN, **SUPPOSÉ**) ou relever le délai client au-delà de
+  la durée réelle de génération (roo-extensions, 06/12 : il ne sera pas relevé, la décision user
+  garde le mini hors condensation). **Je ne l'applique pas** : infra d'un autre workspace, donc
+  demande, pas geste.
 - **06/12 08:xxZ — rectificatif mesuré (fenêtre 01:23→07:49Z, 62 requêtes sur le mini, 62 POST
   moteur, 1:1)** :
   - **La cause n'est pas le thinking.** La condensation du RSM envoie `enable_thinking:false`
@@ -189,11 +191,22 @@ La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée e
     55/55 JSON valides**, 11-63 tokens de sortie, 0,7-2,1 s par appel, aucun bloc de raisonnement
     dans les captures (arithmétique de tokens sur 2 échantillons : 50/51 et 28/29). Deux
     sous-tâches : classe thématique + ligne clé (32) et référence
-    GitHub `numero/genre/étiquette` (22), plus 1 montant. Trois rafales sont suivies d'un appel
-    `voltron-harness/stage-c` vers `swift-1.5-27b` : ce serait l'étage b d'une cascade de
-    dashboards (**SUPPOSÉ**, une occurrence recoupée dans le temps : 20 appels, puis la
-    condensation de `workspace-roo-extensions` à 07:04:45Z). Machine émettrice non identifiée
-    (`src=direct`, pas de champ `machine=`).
+    GitHub `numero/genre/étiquette` (22), plus 1 montant. Puis **10 appels** de plus à
+    08:41-08:42Z, 10/10 terminés ; au total **65 appels, 65 terminés**.
+  - **Qui appelle** : `voltron-harness/stage-b` est **l'étage b de la façade Voltron de po-2028**.
+    C'est le contrat d'en-tête que po-2028 a documenté sur jsboige/vllm#651 le 28/11 (la façade
+    demande `frognano-4b` au hub, réflexion coupée, quand l'étage a ne passe pas le gate), et les
+    tâches lues dans les captures sont ses contrats `classify` et `extract`. Trois rafales sont
+    suivies d'un appel `voltron-harness/stage-c` vers `swift-1.5-27b`. Les rafales coïncident avec
+    des condensations de dashboards (une occurrence recoupée dans le temps : 20 appels, puis la
+    condensation de `workspace-roo-extensions` à 07:04:45Z) : qui appelle la façade est **SUPPOSÉ**.
+  - **Après 06:26:49Z, plus aucune condensation RSM sur le mini** (relevé à 09:4xZ) : celles vues
+    sur le hub vont sur `glm-4.7` (08:09Z ×3) et `deepseek-v4-flash` (08:55Z ×2).
+  - **Piège de lecture du journal du hub** : après la ligne `[Request]`, le hub recopie le corps de
+    la requête (`[system]`, `[msg:0]`). Un prompt qui **cite** le journal du hub y fait donc
+    apparaître de fausses lignes `[Request] model=…` : mes 3 délégations ont ainsi produit 3
+    fausses « condensations » à 08:27:59, 08:29:20 et 08:29:32Z. Filtrer sur
+    `[claudish] [Request] model=`, et recouper aux POST du moteur avant de conclure.
 
 ## Identité
 
