@@ -770,7 +770,10 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     unless the full-budget step holds as many already."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+        get_vocab_size=lambda: 64,
+        max_logprobs=0,
+        max_prompt_logprobs=None,
+        use_mla=False,
     )
     runner.max_num_reqs = max_num_reqs
     runner.max_model_len = max_model_len
