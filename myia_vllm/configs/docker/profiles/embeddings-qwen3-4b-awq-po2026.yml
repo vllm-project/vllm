@@ -59,11 +59,13 @@
 #   est monté en lecture seule dans le relais. VLLM_API_KEY y est la clé du moteur ;
 #   chaque VLLM_API_KEY_<ALIAS> est une clé DÉLÉGUÉE, que le relais échange contre la
 #   clé du moteur avant de joindre le moteur (qui n'en accepte qu'une). Retirer une
-#   ligne révoque sa clé sans redémarrer quoi que ce soit (relecture ≤ 30 s) : ni le
-#   moteur ni le relais n'ont besoin d'être re-créés pour une clé. Prix assumé : le
-#   relais peut lire tout le .env (jeton HF compris).
-#   ÉDITER LE .env EN PLACE (ouvrir/écrire), jamais par renommage : le montage d'un
-#   fichier unique suit le fichier, pas le chemin.
+#   ligne révoque sa clé sans redémarrer quoi que ce soit : le .env est relu en
+#   entier toutes les 30 s (mesuré sur ce poste le 2026-12-06 : ligne retirée
+#   refusée 31,4 s plus tard, ligne ajoutée acceptée 30,5 s plus tard — le pire cas
+#   est une période de relecture). Ni le moteur ni le relais n'ont besoin d'être
+#   re-créés pour une clé. Prix assumé : le relais peut lire tout le .env (jeton HF
+#   compris). Édition en place et remplacement par renommage : les deux mesurés
+#   bons sur ce poste (le montage suit le chemin).
 #   AVANT de re-créer : arrêter le conteneur puis renommer
 #   logs\capture-20261013\embedding_requests.jsonl -- le relais le supprime à
 #   chaque démarrage du processus — donc aussi à chaque `docker restart` du

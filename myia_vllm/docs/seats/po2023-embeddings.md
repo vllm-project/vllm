@@ -88,14 +88,15 @@
   — le moteur n'en accepte qu'une et n'est **jamais re-créé pour une clé**. Toute
   autre clé arrive au moteur telle quelle et reçoit son 401. Le relais **lit donc
   tout le `.env`** (jeton HF compris) : prix assumé d'une révocation sans
-  re-création de conteneur. Éditer le `.env` **en place** (ouvrir, écrire), jamais
-  par renommage : le montage d'un fichier unique suit le fichier, pas le chemin.
+  re-création de conteneur.
   - **Ajouter ou révoquer** : ajouter ou retirer la ligne, rien d'autre — relecture
     du fichier toutes les 30 s, sans redémarrage. Mesuré sur l'image de prod devant
-    un moteur factice (06/12) : révocation vue en 5,1 s, octroi en 31,4 s, rotation
-    en place en 30,4 s ; la clé de la flotte reste acceptée pendant la révocation.
-    Si le fichier devient illisible, le relais garde les dernières clés lues et
-    journalise `[KEYS ERROR]`.
+    un moteur factice (06/12) : révocation vue en 5,1 s à 31,4 s et octroi en 30,5 s
+    à 31,4 s selon la phase de relecture (pire cas ≈ une période), rotation en place
+    en 30,4 s ; la clé de la flotte reste acceptée pendant la révocation. Édition en
+    place et remplacement par renommage : **les deux mesurés bons** sur ce poste (le
+    montage d'un fichier unique suit le chemin). Si le fichier devient illisible, le
+    relais garde les dernières clés lues et journalise `[KEYS ERROR]`.
   - **Vérifier** : `/_proxy_stats` → `delegated` = un compteur par alias (des noms
     et des nombres, jamais une clé) ; au démarrage du relais, la ligne
     `[KEYS] delegated keys: …` ne nomme que les alias.
