@@ -19,22 +19,26 @@ For each config, this records a reference on 3 freshly started servers, each wit
 
 ### Compare two builds
 
-Record on the reference build (for a PR, the merge-base), then compare on the candidate (the PR head), with the same model, server arguments and GPU type. Run both steps from the repository root. On the reference build:
+Record on the reference build (for a PR, the merge-base), then compare on the candidate (the PR head), with the same model, server arguments and GPU type. Run both steps from the repository root, with this version of `tests/evals/logprob_drift/` (a merge-base from before this eval was added has none). Switching builds means installing the other build into the environment that runs `vllm serve`. On the reference build:
 
 ```bash
 # 3 freshly started servers, each with new empty caches
 (
 set +e  # run the cleanup after a failed step
 for i in 1 2 3; do
+    curl -s --max-time 5 -o /dev/null localhost:8000; [ $? -eq 7 ] || { echo "port 8000 is in use"; exit 2; }
     C=$(mktemp -d)
     VLLM_CACHE_ROOT=$C TRITON_CACHE_DIR=$C/triton VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$C/flashinfer \
         vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 --enforce-eager &
     SERVER=$!
-    timeout 1200 sh -c 'until curl -sf localhost:8000/health > /dev/null; do sleep 5; done'
-    # If record warns that the passes differ, start again in a new file with the --num-runs it names for every server
+    trap '[ -n "$SERVER" ] && kill $SERVER 2> /dev/null && wait $SERVER 2> /dev/null; rm -rf "$C"' EXIT  # also stops the server and removes its caches on Ctrl-C or an early exit
+    timeout 1200 sh -c "until curl -sf --max-time 5 localhost:8000/health > /dev/null; do kill -0 $SERVER 2> /dev/null || exit; sleep 5; done"
+    kill -0 $SERVER 2> /dev/null || { echo "the server exited before it was ready"; exit 2; }
+    curl -sf --max-time 5 localhost:8000/health > /dev/null || { echo "the server was not ready in 20 minutes"; kill $SERVER; wait $SERVER; SERVER=; exit 2; }
+    # If record warns that the passes differ, start again in a new file and add the --num-runs N it names to every record command
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
-        --port 8000 --output reference.json $([ $i -gt 1 ] && echo --append)
-    RC=$?; kill $SERVER; wait $SERVER; [ $RC -eq 0 ] || exit $RC  # 2: an error; 3: these servers disagree (see "Server restarts")
+        --port 8000 --output "$HOME/reference.json" $([ $i -gt 1 ] && echo --append)
+    RC=$?; kill $SERVER; wait $SERVER; SERVER=; rm -rf "$C"; [ $RC -eq 0 ] || exit $RC  # 2: an error; 3: these servers disagree (see "Server restarts")
 done
 )
 ```
@@ -44,14 +48,18 @@ Then switch to the candidate build and compare on a freshly started server with 
 ```bash
 (
 set +e
+curl -s --max-time 5 -o /dev/null localhost:8000; [ $? -eq 7 ] || { echo "port 8000 is in use"; exit 2; }
 C=$(mktemp -d)
 VLLM_CACHE_ROOT=$C TRITON_CACHE_DIR=$C/triton VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$C/flashinfer \
     vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000 --enforce-eager &
 SERVER=$!
-timeout 1200 sh -c 'until curl -sf localhost:8000/health > /dev/null; do sleep 5; done'
+trap '[ -n "$SERVER" ] && kill $SERVER 2> /dev/null && wait $SERVER 2> /dev/null; rm -rf "$C"' EXIT  # also stops the server and removes its caches on Ctrl-C or an early exit
+timeout 1200 sh -c "until curl -sf --max-time 5 localhost:8000/health > /dev/null; do kill -0 $SERVER 2> /dev/null || exit; sleep 5; done"
+kill -0 $SERVER 2> /dev/null || { echo "the server exited before it was ready"; exit 2; }
+curl -sf --max-time 5 localhost:8000/health > /dev/null || { echo "the server was not ready in 20 minutes"; kill $SERVER; wait $SERVER; SERVER=; exit 2; }
 python -m tests.evals.logprob_drift.logprob_drift_eval compare \
-    --port 8000 --reference reference.json --save-results result.json
-RC=$?; kill $SERVER; wait $SERVER; exit $RC
+    --port 8000 --reference "$HOME/reference.json" --save-results result.json
+RC=$?; kill $SERVER; wait $SERVER; SERVER=; exit $RC
 )
 ```
 
@@ -59,7 +67,7 @@ RC=$?; kill $SERVER; wait $SERVER; exit $RC
 
 `--top-k` (default 20) must not exceed the server's `--max-logprobs`. The script stops with an error if the server does not return a position's own-token logprob, returns fewer than top-k logprobs, or returns values that cannot be logprobs (above 1e-4, or summing to more than probability 1, as raw logits often do). These checks catch many but not all non-default `--logprobs-mode` settings; serve both builds with the default.
 
-Exit codes: 0 when the gates pass, 1 when one fails, 2 on an error (server unreachable, missing logprobs or files, a different model, tokenization or dataset, or a reference with too few passes for its rerun noise), 3 when the reference's own servers disagree (restart noise, see below; it is checked first, so it wins over too few passes); `record --append` also exits 3 then, after saving the recording; such a reference cannot gate a candidate, so start a new file. When the servers' own passes differ, rerun noise alone can also make them disagree, and this check then reports it as restart noise.
+Exit codes: 0 when the gates pass, 1 when one fails, 2 on an error (server unreachable, missing logprobs or files, a different model, tokenization or dataset, or a reference with too few passes for its rerun noise), 3 when the reference's own servers disagree (restart noise, see below; it is checked first, so it wins over too few passes); `record --append` also exits 3 then, after saving the recording; such a reference cannot gate a candidate, so start a new file. A rerun noise that is not finite makes the reference unusable whatever its restarts: `compare` and `record` both exit 2 then, and `record` saves nothing. When the servers' own passes differ, rerun noise alone can also make them disagree, and this check then reports it as restart noise.
 
 ## Reading the output
 
@@ -113,6 +121,7 @@ In the 4-state row most servers differed from the first one by a few positions (
 
 - #65815 (open) measures the KL of a KV-cache dtype against the `auto` cache within one build, from the client side. This eval compares two builds at the same settings.
 - #35961 computes full-vocabulary KL divergence inside the engine against stored reference logits, which needs engine changes. This eval runs against an unmodified server, at the cost of the top-k estimate above.
+- #69278 (open) compares builds over repeated server starts, for the same catalog item. This eval is the exact comparison of one build against a reference; `recording_distance` gives the distance between two recordings, so that comparison can build on the same files.
 
 ## Configuration Format
 

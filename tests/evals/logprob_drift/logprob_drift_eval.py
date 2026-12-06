@@ -10,7 +10,7 @@ on the candidate build and reports how far its logprobs moved from the
 reference. No engine change is needed.
 
 Usage (from the repository root):
-    vllm serve <model> --port 8000          # reference build
+    vllm serve <model> --port 8000 --enforce-eager   # reference build
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
         --port 8000 --output reference.json
     # restart the reference build with empty caches, then add its recording;
@@ -18,7 +18,7 @@ Usage (from the repository root):
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
         --port 8000 --output reference.json --append
     # stop that server, then start the candidate build on the same GPU type
-    vllm serve <model> --port 8000
+    vllm serve <model> --port 8000 --enforce-eager
     python -m tests.evals.logprob_drift.logprob_drift_eval compare \
         --port 8000 --reference reference.json
 """
@@ -774,6 +774,9 @@ def main() -> int:
                     result = append_recording(json.load(f), result)
             servers = len(server_recordings(result))
             states = restart_states(result)
+            # Raises ValueError if any server's rerun noise is not finite;
+            # main then exits 2 and nothing is saved.
+            noise = worst_rerun_noise(result)
             # A partial write would lose the servers already in the reference.
             tmp = f"{args.output}.tmp"
             try:
@@ -791,7 +794,7 @@ def main() -> int:
             print(f"This server's rerun noise: {json.dumps(server_noise)}")
             print(f"Reference saved to {args.output}")
             try:
-                check_noise_sample(worst_rerun_noise(result))
+                check_noise_sample(noise)
             except ValueError as e:
                 print(f"Warning: with the default tolerances, {e}", file=sys.stderr)
             if servers == 1:
