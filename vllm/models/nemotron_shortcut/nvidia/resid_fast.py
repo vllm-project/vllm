@@ -64,7 +64,7 @@ except Exception:  # pragma: no cover - standalone kernel tests
 R0_DEFAULT = 1024
 R0_FP8 = 512
 
-B_BF16, B_FP8X3, B_FP32 = 0, 1, 2
+B_BF16, B_FP8X3 = 0, 1
 
 # Per-lane sum-of-squares order of read B (see _sumsq_step). Inductor computes
 # read B of its 2-read kernels in a separate pass that LLVM fully unrolls and

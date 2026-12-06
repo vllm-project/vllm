@@ -3,7 +3,8 @@
 # ruff: noqa
 # Generated from FlashInfer's flashinfer/gemm/kernels/dense_blockscaled_gemm_sm100.py
 # (sha256 1d4518fba16bd2f9a04b667ed36235b07ba50f0684d190dceb9e3db57f25191a; its license header
-# follows) by adding a fused clamped relu2 + NVFP4 quant epilogue (the Nemotron Shortcut parts below).
+# follows) by adding a fused clamped relu2 + NVFP4 quant epilogue (the Nemotron Shortcut parts below)
+# and dropping host attributes that nothing here reads.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -313,16 +314,6 @@ def _nemotron_shortcut_st_sf(addr, byte, pred, *, loc=None, ip=None):
 # paths are computed and the branch predicate selects one, so every value equals the branchy original's.
 #   small |x| < 0.6 (or NaN): s = x * x; p = ((((c4 s + c3) s + c2) s + c1) s + 0); r = p x + x   (fma.rn.ftz)
 #   else: r = 1 - 2 rcp.approx.ftz(ex2.approx.ftz(|x| * 2 log2 e) + 1); r = 1 if |x| >= 9.0109; copysign(r, x)
-NEMOTRON_SHORTCUT_TANH_PTX_CONSTS = (
-    "0f3F19999A",
-    "0fBD563CAE",
-    "0f3C80F082",
-    "0f3E085941",
-    "0fBEAAA9ED",
-    "0f4038AA3B",
-    "0f41102CB4",
-    "0fC0000000",
-)
 NEMOTRON_SHORTCUT_TANH_PTX = (
     "{ .reg .f32 a, s, p, c, e, d, q, r1, r2, one, m2; .reg .pred plt, pge; .reg .b32 sg, rb;"
     " abs.ftz.f32 a, $1; setp.ltu.f32 plt, a, 0f3F19999A;"
@@ -592,21 +583,13 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         self.cta_sync_bar_id = 0
         self.epilog_sync_bar_id = 1
         self.tmem_ptr_sync_bar_id = 2
-        # NamedBarrier equivalents of the two ids above, for subclasses written
-        # against the newer CuTe DSL API that take the object rather than the id.
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=self.epilog_sync_bar_id,
-            num_threads=32 * len(self.epilog_warp_id),
-        )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=self.tmem_ptr_sync_bar_id,
-            num_threads=32 * len((self.mma_warp_id, *self.epilog_warp_id)),
-        )
         self.smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
         SM100_TMEM_CAPACITY_COLUMNS = 512
         self.num_tmem_alloc_cols = SM100_TMEM_CAPACITY_COLUMNS
 
-    def _setup_attributes(self):
+    # FlashInfer's _Sm100BlockScaledGemmCommon._prepare_tma (the base class)
+    # calls this hook.
+    def _setup_attributes(self):  # unref: ignore[unused-method]
         """Set up configurations that are dependent on GEMM inputs
 
         This method configures various attributes based on the input tensor properties
@@ -700,10 +683,8 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         # Compute number of multicast CTAs for A/B
         self.num_mcast_ctas_a = cute.size(self.cluster_layout_vmnk.shape[2])
         self.num_mcast_ctas_b = cute.size(self.cluster_layout_vmnk.shape[1])
-        self.num_mcast_ctas_sfb = cute.size(self.cluster_layout_sfb_vmnk.shape[1])
         self.is_a_mcast = self.num_mcast_ctas_a > 1
         self.is_b_mcast = self.num_mcast_ctas_b > 1
-        self.is_sfb_mcast = self.num_mcast_ctas_sfb > 1
 
         # Compute epilogue subtile
         self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
@@ -858,10 +839,16 @@ class NemotronShortcutFc1Relu2QGemmKernel(_Sm100BlockScaledGemmCommon):
         # Define shared storage for kernel
         @cute.struct
         class SharedStorage:
+            # Each pipeline addresses its empty barriers right after its full ones
+            # (from the full field's pointer), so the empty fields reserve them.
             ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage]
-            ab_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage]
+            ab_empty_mbar_ptr: cute.struct.MemRange[  # unref: ignore[unused-attribute]
+                cutlass.Int64, self.num_ab_stage
+            ]
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
-            acc_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
+            acc_empty_mbar_ptr: cute.struct.MemRange[  # unref: ignore[unused-attribute]
+                cutlass.Int64, self.num_acc_stage
+            ]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
             # (EPI_TILE_M, EPI_TILE_N, STAGE)

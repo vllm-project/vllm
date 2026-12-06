@@ -579,7 +579,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             and get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
         )
 
-    def make_two_slot_state_copy(
+    # Called by the core's two-slot speculative state on the first two-slot
+    # layer; with a core that lacks it (TwoSlotStateCopy is None) nothing does.
+    def make_two_slot_state_copy(  # unref: ignore[unused-method]
         self,
         layers: list[tuple[MambaBase, int]],
         block_tables: list[torch.Tensor],

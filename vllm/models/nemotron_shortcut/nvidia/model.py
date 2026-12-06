@@ -789,10 +789,6 @@ class NemotronShortcutTextModel(nn.Module):
 
 
 class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
-    # The GDP layers export the prefix-cache prefill checkpoint from inside the
-    # prompt's final chunk, so a model state that passes each row's prefill
-    # length may keep the prefill checkpoints to that chunk.
-    single_pass_prefill_checkpoint = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
