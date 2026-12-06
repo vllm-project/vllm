@@ -30,8 +30,7 @@ void pclb_plan_and_pull(
     const torch::stable::Tensor& dst_ptrs,
     const torch::stable::Tensor& slot_nbytes, int64_t rank,
     int64_t active_layers, int64_t next_dir_epoch, int64_t block_m, bool mtile,
-    bool whole_expert, int64_t min_quota, int64_t swap_cost,
-    int64_t swap_cost_floor) {
+    bool whole_expert, int64_t min_quota, int64_t swap_cost) {
   const char* const op = "pclb_plan_and_pull";
   STD_TORCH_CHECK(cur_all.is_cuda() && cur_all.dim() == 2 &&
                       own_cur.dim() == 2 && cnt.dim() == 2 &&
@@ -97,8 +96,6 @@ void pclb_plan_and_pull(
       .block_m = static_cast<int32_t>(block_m),
       .min_quota = static_cast<int32_t>(min_quota),
       .swap_cost = static_cast<int32_t>(swap_cost > 0 ? swap_cost : 0),
-      .swap_cost_floor =
-          static_cast<int32_t>(swap_cost_floor > 0 ? swap_cost_floor : 0),
       .mtile = mtile,
       .whole_expert = whole_expert,
   };
@@ -130,7 +127,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, pclb_planner_ops) {
       "cur_all, Tensor! plan, Tensor! stats, Tensor(a!) own_dir, Tensor "
       "mirror_ptrs, Tensor dst_ptrs, Tensor slot_nbytes, int rank, int "
       "active_layers, int next_dir_epoch, int block_m, bool mtile, bool "
-      "whole_expert, int min_quota, int swap_cost, int swap_cost_floor) -> ()");
+      "whole_expert, int min_quota, int swap_cost) -> ()");
   pclb_planner_ops.def("pclb_supported(int ep_size, int num_experts) -> bool");
 }
 

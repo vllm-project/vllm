@@ -32,7 +32,6 @@ struct PlanParams {
   int32_t block_m;
   int32_t min_quota;
   int32_t swap_cost;
-  int32_t swap_cost_floor;
   bool mtile;
   bool whole_expert;
 };
@@ -232,7 +231,6 @@ __global__ void __launch_bounds__(kBlock, 1)
   __shared__ int32_t sCurH[kE];
   __shared__ int32_t sG[kE];
   __shared__ float sRed[5][kWarps];
-  __shared__ float sCosMatch;
   __shared__ float sHistWeight;
   __shared__ float sRescale;
   __shared__ int32_t sNonEmpty;
@@ -325,7 +323,6 @@ __global__ void __launch_bounds__(kBlock, 1)
         // caps steady-state history weight at 0.5.
         hist_w = 0.5f * fmaxf(0.0f, 2.0f * cv - 1.0f);
       }
-      sCosMatch = cv;
       sHistWeight = hist_w;
       // Counts are integers, so any count makes the float sum at least 1.
       sNonEmpty = (sct >= 0.5f) ? 1 : 0;
@@ -367,14 +364,7 @@ __global__ void __launch_bounds__(kBlock, 1)
   const bool is_empty = (sNonEmpty == 0);
   int32_t best_k = 0;
   if (!is_empty) {
-    int64_t eff_cost = static_cast<int64_t>(p.swap_cost_floor);
-    if (p.swap_cost > p.swap_cost_floor) {
-      const float cm = fminf(fmaxf(sCosMatch, 0.0f), 1.0f);
-      // Scale swap cost by cos^2: stable traffic resists churn, shifts react.
-      const int64_t scaled = static_cast<int64_t>(
-          lrintf(static_cast<float>(p.swap_cost) * cm * cm));
-      if (scaled > eff_cost) eff_cost = scaled;
-    }
+    const int64_t swap_cost = static_cast<int64_t>(p.swap_cost);
     const int64_t min_q = static_cast<int64_t>(p.min_quota);
 
     int64_t sum_l = 0;
@@ -594,7 +584,7 @@ __global__ void __launch_bounds__(kBlock, 1)
           cur_eff = best_c;
           cur_l2 = best_l2;
           const int64_t gain = base_eff - cur_eff;
-          const int64_t net = gain - static_cast<int64_t>(n_moves) * eff_cost;
+          const int64_t net = gain - static_cast<int64_t>(n_moves) * swap_cost;
           if (gain > 0 && net >= 0) {
             if (net > best_net || (net == best_net && cur_eff < best_mx)) {
               best_k = n_moves;
