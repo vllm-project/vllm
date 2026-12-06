@@ -51,9 +51,11 @@ from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -595,12 +597,13 @@ def _build_renderer(model_config: MockModelConfig):
 def _build_online_renderer(
     engine, model_registry: OpenAIModelRegistry
 ) -> OnlineRenderer:
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     return OnlineRenderer(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
     )
 
 
@@ -631,8 +634,6 @@ def _build_serving_chat(
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         reasoning_parser=reasoning_parser,
         tool_parser=tool_parser,
@@ -879,10 +880,13 @@ async def test_streaming_errors_preserve_envelope(
 
 def test_build_per_request_timing_metrics_valid_timestamps():
     metrics = build_per_request_timing_metrics(
-        _PER_REQUEST_STATS, num_generation_tokens=10
+        _PER_REQUEST_STATS,
+        num_generation_tokens=10,
+        first_content_token_ts=2.5,
     )
 
     assert metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert metrics.time_to_first_content_token_ms == pytest.approx(1000.0)
     assert metrics.generation_time_ms == pytest.approx(1000.0)
     assert metrics.queue_time_ms == pytest.approx(500.0)
     assert metrics.mean_itl_ms == pytest.approx(1000.0 / 9, rel=1e-4)
@@ -931,6 +935,7 @@ async def test_chat_per_request_metrics_follow_server_flag():
     assert not isinstance(enabled_response, ErrorResponse)
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert enabled_response.metrics.time_to_first_content_token_ms is None
 
 
 @pytest.mark.asyncio
@@ -978,10 +983,11 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
-    serving.chat_template = None
-    serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
-    serving.default_chat_template_kwargs = {}
-    serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.online_renderer = MagicMock()
+    serving.renderer = MagicMock(chat_template_config=None)
+    serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+        serving.renderer
+    )
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(
@@ -1031,6 +1037,9 @@ async def test_chat_streaming_metrics_ride_on_usage_chunk():
     usage_chunks = [chunk for chunk in chunks if chunk.get("usage")]
     assert usage_chunks
     assert usage_chunks[-1]["metrics"]["time_to_first_token_ms"] == pytest.approx(500.0)
+    assert usage_chunks[-1]["metrics"][
+        "time_to_first_content_token_ms"
+    ] == pytest.approx(1500.0)
 
 
 @pytest.mark.asyncio
@@ -1472,6 +1481,7 @@ class MockEngine:
 
 async def _async_serving_chat_init():
     engine = MockEngine()
+    engine.renderer = _build_renderer(engine.model_config)
 
     models = OpenAIServingModels(engine, BASE_MODEL_PATHS)
     online_renderer = _build_online_renderer(engine, models.registry)
@@ -1481,8 +1491,6 @@ async def _async_serving_chat_init():
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
     )
     return serving_completion
@@ -1490,7 +1498,10 @@ async def _async_serving_chat_init():
 
 def test_async_serving_chat_init():
     serving_completion = asyncio.run(_async_serving_chat_init())
-    assert serving_completion.chat_template == CHAT_TEMPLATE
+    assert (
+        serving_completion.online_renderer.chat_template_config.chat_template
+        == CHAT_TEMPLATE
+    )
     assert serving_completion._include_reasoning_tokens_details is False
 
 
@@ -2219,6 +2230,40 @@ async def test_beam_search_preserves_request_priority(header):
     assert priorities == [-9 if header is None else int(header)] * 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header,expected_rank", [(None, None), ("3", 3)])
+async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
+    """The X-data-parallel-rank header reaches every beam expansion."""
+    engine = _build_mock_engine()
+    ranks = []
+
+    async def generate(*args, data_parallel_rank=None, **kwargs):
+        ranks.append(data_parallel_rank)
+        output = _make_metrics_request_output()
+        output.outputs[0].logprobs = [{100: Logprob(-0.1), 101: Logprob(-0.2)}]
+        yield output
+
+    engine.generate = generate
+    serving = _build_serving_chat(engine)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test"}],
+        use_beam_search=True,
+        n=2,
+        max_tokens=2,
+        ignore_eos=True,
+        watermarking=False,
+    )
+    headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+    response = await serving.create_chat_completion(
+        request, Request({"type": "http", "headers": headers})
+    )
+
+    assert isinstance(response, ChatCompletionResponse)
+    assert len(response.choices) == 2
+    assert ranks == [expected_rank] * 3
+
+
 async def _render_chat_prompt_token_ids(
     serving_chat: OpenAIServingChat,
     messages: list[dict[str, str]],
@@ -2928,8 +2973,6 @@ async def test_tool_choice_validation_without_parser():
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         enable_auto_tools=False,  # No tool parser
     )
@@ -3009,8 +3052,6 @@ async def test_streaming_n_gt1_independent_tool_parsers(
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="hermes",
