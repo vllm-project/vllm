@@ -55,6 +55,25 @@ Known limits:
 
 Prod is changed only on a user GO, registered as Q90 on `global` (2026-12-06 15:50Z). Re-run this script on the same 3 h grid after the change. Remove the flag if aggregate decode drops.
 
+## Applied (user GO on Q90, 2026-12-06 18:11Z)
+
+Profile `medium-swift15-27b-fstier.yml`: `--long-prefill-token-threshold ${LONG_PREFILL_THRESHOLD_SWIFT15:-2048}`. Rollback: `LONG_PREFILL_THRESHOLD_SWIFT15=0` and recreate the engine.
+
+Baseline before the change, measured on the same grid (`stall_measure.py`, 5,000 engine log lines, 15:11→18:12Z):
+
+| Metric | Value |
+|---|---|
+| Samples with running decodes | 506 |
+| Starved samples (< 5 tok/s per stream) | **138 = 27.3 %** |
+| … during an in-flight prefill | 86 |
+| … during a deferred KV load | 44 |
+| … neither | 8 |
+| Longest starved run | ~80 s |
+| Per-stream decode during a prefill (p25 / median / p75) | 0.20 / 6.46 / 23.47 tok/s |
+| Max GPU KV usage | 99.8 % |
+
+Correction to the estimate above. On this hybrid model, `scheduler.py` aligns chunk ends to the mamba `block_size` (1,472 tokens here). An uncapped prefill chunk is therefore 7,360 tokens (5 blocks within 8,192), and a capped one is 1,472, not 2,048. Steps during a long prefill should be about **5× shorter**, not 4×. This is still a supposition until the post-change measurement.
+
 ## Out of scope here
 
 - The 21 % of stalls under `Deferred > 0` (async KV loads from the RAM/fs tier). `max_num_inflight_kv_loads` bounds those loads; it is not measured here.
