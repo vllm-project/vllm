@@ -1017,13 +1017,24 @@ class SamplingParams(
                 )
 
         # Validate prompt logprobs.
+        prompt_cap = model_config.max_prompt_logprobs
+        if prompt_cap == 0 and self.prompt_logprobs is not None:
+            raise VLLMValidationError(
+                "Prompt logprobs are disabled by --max-prompt-logprobs=0.",
+                parameter="prompt_logprobs",
+                value=self.prompt_logprobs,
+            )
+        if prompt_cap is None:
+            prompt_cap = max_logprobs
+        elif prompt_cap == -1:
+            prompt_cap = model_config.get_vocab_size()
         if num_prompt_logprobs := self.prompt_logprobs:
             if num_prompt_logprobs == -1:
                 num_prompt_logprobs = model_config.get_vocab_size()
-            if num_prompt_logprobs > max_logprobs:
+            if num_prompt_logprobs > prompt_cap:
                 raise VLLMValidationError(
                     f"Requested prompt logprobs of {num_prompt_logprobs}, "
-                    f"which is greater than max allowed: {max_logprobs}",
+                    f"which is greater than max allowed: {prompt_cap}",
                     parameter="prompt_logprobs",
                     value=num_prompt_logprobs,
                 )
@@ -1052,12 +1063,11 @@ class SamplingParams(
                     value=shape[0],
                 )
             num_ids = shape[1]
-            if num_ids > max_logprobs:
+            if num_ids > prompt_cap:
                 raise VLLMValidationError(
                     f"Requested {num_ids} token ids per row in "
                     f"prompt_logprob_token_ids, which is greater than max allowed: "
-                    f"{max_logprobs}. "
-                    f"Set max_logprobs (--max-logprobs) to at least {num_ids}.",
+                    f"{prompt_cap}. Set --max-prompt-logprobs to at least {num_ids}.",
                     parameter="prompt_logprob_token_ids",
                     value=num_ids,
                 )

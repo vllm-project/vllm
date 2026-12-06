@@ -242,6 +242,9 @@ pub struct RenderArgs {
     /// Maximum accepted logprobs count; -1 disables the cap.
     #[arg(long, value_parser = clap::value_parser!(i32).range(-1..), allow_negative_numbers = true)]
     max_logprobs: Option<i32>,
+    /// Maximum prompt logprobs per token. Zero disables prompt scoring.
+    #[arg(long, value_parser = clap::value_parser!(i32).range(-1..), allow_negative_numbers = true)]
+    max_prompt_logprobs: Option<i32>,
     /// LoRA adapters whose names are accepted as the request model, each as
     /// `name=path` or a JSON object: `{"name": "name", "path": "lora_path",
     /// "base_model_name": "id"}`. Rendering does not load adapter weights.
@@ -316,6 +319,7 @@ impl RenderArgs {
             chat_template_content_format: self.chat_template_content_format,
             max_model_len: self.max_model_len,
             max_logprobs: self.max_logprobs,
+            max_prompt_logprobs: self.max_prompt_logprobs,
             lora_modules: self.lora_modules,
             language_model_only: self.language_model_only,
             dtype: self.dtype.model_dtype(),
@@ -487,6 +491,10 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = clap::value_parser!(i32).range(-1..), allow_negative_numbers = true)]
     #[serde(default)]
     pub max_logprobs: Option<i32>,
+    /// Maximum prompt logprobs per token. Zero disables prompt scoring.
+    #[arg(long, value_parser = clap::value_parser!(i32).range(-1..), allow_negative_numbers = true)]
+    #[serde(default)]
+    pub max_prompt_logprobs: Option<i32>,
     /// The interval (or buffer size) for streaming in terms of token length.
     /// A smaller value (1) makes streaming smoother by sending each token
     /// immediately, while a larger value (e.g., 10) reduces host overhead and
@@ -1247,6 +1255,7 @@ impl SharedRuntimeArgs {
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
+            max_prompt_logprobs: self.max_prompt_logprobs,
             api_server_options: self.api_server_options(),
             fingerprint_mode: self.fingerprint_mode_config(),
             cors: self.cors_config(),
@@ -1928,6 +1937,7 @@ impl ServeArgs {
         managed_engine.into_config(
             self.runtime.model.id.clone(),
             self.runtime.max_logprobs,
+            self.runtime.max_prompt_logprobs,
             profiler_config,
             reasoning_parser.as_deref(),
             self.runtime.language_model_only,

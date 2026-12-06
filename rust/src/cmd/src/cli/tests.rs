@@ -323,6 +323,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         renderer: Auto,
                         language_model_only: false,
                         max_logprobs: None,
+                        max_prompt_logprobs: None,
                         stream_interval: 1,
                         max_num_queued_reqs: None,
                         max_num_queued_tokens: None,
@@ -1536,6 +1537,8 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
         "Qwen/Qwen3-0.6B",
         "--max-logprobs",
         "-1",
+        "--max-prompt-logprobs",
+        "0",
     ])
     .unwrap();
 
@@ -1546,12 +1549,15 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
 
     let server = args.to_server_config();
     assert_eq!(server.max_logprobs, Some(-1));
+    assert_eq!(server.max_prompt_logprobs, Some(0));
 
     let engine_config = args.to_managed_engine_config(5555, &topology(&args), None, None);
     expect![[r#"
         [
             "--max-logprobs",
             "-1",
+            "--max-prompt-logprobs",
+            "0",
             "--reasoning-parser",
             "qwen3",
         ]
@@ -2574,6 +2580,7 @@ fn frontend_args_accept_json() {
                         renderer: Auto,
                         language_model_only: false,
                         max_logprobs: None,
+                        max_prompt_logprobs: None,
                         stream_interval: 1,
                         max_num_queued_reqs: None,
                         max_num_queued_tokens: None,
@@ -4161,6 +4168,7 @@ fn serve_args_accept_handshake_aliases() {
                         renderer: Auto,
                         language_model_only: false,
                         max_logprobs: None,
+                        max_prompt_logprobs: None,
                         stream_interval: 1,
                         max_num_queued_reqs: None,
                         max_num_queued_tokens: None,
@@ -4501,6 +4509,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                max_prompt_logprobs: None,
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -4663,6 +4672,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                max_prompt_logprobs: None,
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {
@@ -4928,6 +4938,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 mm_processor_kwargs: {},
                 chat_template_content_format: Auto,
                 max_logprobs: None,
+                max_prompt_logprobs: None,
                 api_server_options: ApiServerOptions {
                     enable_log_requests: false,
                     log_outputs: OutputLogConfig {

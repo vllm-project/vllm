@@ -84,6 +84,7 @@ async fn main() -> Result<()> {
         mm_processor_kwargs: HashMap::new(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
+        max_prompt_logprobs: None,
         api_server_options: ApiServerOptions::default(),
         fingerprint_mode: Default::default(),
         cors: CorsConfig::default(),

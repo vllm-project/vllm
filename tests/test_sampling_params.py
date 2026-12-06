@@ -16,6 +16,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 class MockModelConfig:
     is_diffusion: bool = False
     max_logprobs: int = 20
+    max_prompt_logprobs: int | None = None
     logits_processors: list | None = None
     return_sampling_mask: bool = False
 

@@ -310,6 +310,11 @@ class ModelConfig:
     specified in `SamplingParams`. The default value comes the default for the
     OpenAI Chat Completions API. -1 means no cap, i.e. all (output_length *
     vocab_size) logprobs are allowed to be returned and it may cause OOM."""
+    max_prompt_logprobs: int | None = Field(default=None, ge=-1)
+    """Maximum number of prompt log probabilities per token, including the
+    width of a `prompt_logprob_token_ids` row. Defaults to `max_logprobs`.
+    Set to 0 to disable prompt scoring and its KV cache sizing warmup, or
+    -1 to allow the full vocabulary."""
     logprobs_mode: LogprobsMode = "raw_logprobs"
     """Indicates the content returned in the logprobs and prompt_logprobs.
     Supported mode:
@@ -513,6 +518,7 @@ class ModelConfig:
             "enforce_eager",
             "allow_deprecated_quantization",
             "return_sampling_mask",
+            "max_prompt_logprobs",
             "logprobs_mode",
             "use_fp64_gumbel",
             "enable_trace_replay",
@@ -1149,6 +1155,10 @@ class ModelConfig:
                 f"max_model_len must be a positive integer, "
                 f"got {type(self.max_model_len).__name__}: {self.max_model_len!r}. "
                 "Example: max_model_len=2048"
+            )
+        if self.max_prompt_logprobs is not None and self.max_prompt_logprobs > 0:
+            self.max_prompt_logprobs = min(
+                self.max_prompt_logprobs, self.get_vocab_size()
             )
         if self.enable_prompt_embeds and self.is_encoder_decoder:
             # No encoder-decoder model accepts `inputs_embeds`; their decoders

@@ -58,6 +58,7 @@ pub struct TextRequestProcessor {
     max_model_len: u32,
     /// Maximum number of top log probabilities accepted by this text facade.
     max_logprobs: i32,
+    max_prompt_logprobs: Option<i32>,
     /// Backend that compiles every structured-output constraint.
     structured_outputs_backend: StructuredOutputBackend,
 }
@@ -69,12 +70,18 @@ impl TextRequestProcessor {
             backend,
             max_model_len,
             max_logprobs: SamplingLimits::DEFAULT_MAX_LOGPROBS,
+            max_prompt_logprobs: None,
             structured_outputs_backend: StructuredOutputBackend::default(),
         }
     }
 
-    /// Override the maximum accepted logprobs count.
-    pub fn with_max_logprobs(mut self, max_logprobs: Option<i32>) -> Self {
+    /// Configure the sampled-token cap and the optional prompt-specific cap.
+    pub fn with_logprob_limits(
+        mut self,
+        max_logprobs: Option<i32>,
+        max_prompt_logprobs: Option<i32>,
+    ) -> Self {
+        self.max_prompt_logprobs = max_prompt_logprobs;
         if let Some(max_logprobs) = max_logprobs {
             self.max_logprobs = max_logprobs;
         }
@@ -180,6 +187,7 @@ impl TextRequestProcessor {
         let sampling_limits = SamplingLimits {
             max_model_len: self.max_model_len,
             max_logprobs: self.max_logprobs,
+            max_prompt_logprobs: self.max_prompt_logprobs,
             model_vocab_size: self.backend.model_vocab_size(),
             tokenizer_vocab_size: self.backend.tokenizer_vocab_size(),
         };
@@ -242,9 +250,13 @@ impl TextLlm {
         &self.served_model_name
     }
 
-    /// Override the maximum accepted logprobs count.
-    pub fn with_max_logprobs(mut self, max_logprobs: Option<i32>) -> Self {
-        self.processor = self.processor.with_max_logprobs(max_logprobs);
+    /// Configure the sampled-token cap and the optional prompt-specific cap.
+    pub fn with_logprob_limits(
+        mut self,
+        max_logprobs: Option<i32>,
+        max_prompt_logprobs: Option<i32>,
+    ) -> Self {
+        self.processor = self.processor.with_logprob_limits(max_logprobs, max_prompt_logprobs);
         self
     }
 

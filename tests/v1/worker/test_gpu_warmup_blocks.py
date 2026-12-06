@@ -615,9 +615,12 @@ def test_num_lookahead_tokens_without_speculation():
 
 
 @pytest.mark.parametrize("max_num_reqs", [4, 2, 1])
-@pytest.mark.parametrize("max_logprobs", [0, 5, -1])
+@pytest.mark.parametrize(
+    ("max_logprobs", "prompt_cap", "expected"),
+    [(0, None, None), (5, None, 5), (-1, 0, None), (0, 5, 5), (5, -1, -1)],
+)
 def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
-    max_logprobs, max_num_reqs
+    max_logprobs, prompt_cap, expected, max_num_reqs
 ):
     """Prompt logprobs materialize full-vocab logits a chunk at a time, which
     no other step reaches. The sizing step requests them on its real prefill,
@@ -629,7 +632,10 @@ def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
     prefill request runs one step."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 64, max_logprobs=max_logprobs, use_mla=False
+        get_vocab_size=lambda: 64,
+        max_logprobs=max_logprobs,
+        max_prompt_logprobs=prompt_cap,
+        use_mla=False,
     )
     runner.max_num_reqs = max_num_reqs
     recorder = _StepRecorder()
@@ -648,7 +654,6 @@ def test_sizing_warmup_requests_prompt_logprobs_on_its_prefill(
 
     warmup.run_kv_cache_sizing_warmup(runner, execute_model, recorder.sample_tokens)
 
-    expected = None if max_logprobs == 0 else max_logprobs
     if max_num_reqs == 1:
         assert steps == [(MAX_MODEL_LEN - 1, [expected])]
         return
@@ -666,7 +671,10 @@ def test_sizing_warmup_waits_for_each_step(monkeypatch):
     step outputs, so it must wait for each step before running the next."""
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+        get_vocab_size=lambda: 64,
+        max_logprobs=0,
+        max_prompt_logprobs=None,
+        use_mla=False,
     )
     events: list[str] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
@@ -702,7 +710,10 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
         [_attention_group()], num_lookahead_tokens=0, num_spec_steps=0
     )
     runner.model_config = SimpleNamespace(
-        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+        get_vocab_size=lambda: 64,
+        max_logprobs=0,
+        max_prompt_logprobs=None,
+        use_mla=False,
     )
     runner.max_num_reqs = max_num_reqs
     if committable_blocks is not None:

@@ -255,6 +255,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             quantization=spec.quantization,
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
+            max_prompt_logprobs=target.max_prompt_logprobs,
             hf_overrides=draft_hf_overrides,
             config_format=target.config_format,
         )

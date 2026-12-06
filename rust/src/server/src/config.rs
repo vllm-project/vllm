@@ -428,6 +428,8 @@ pub struct ServerConfig {
     /// Optional maximum number of top log probabilities accepted by the
     /// frontend. `None` delegates to the text layer default.
     pub max_logprobs: Option<i32>,
+    /// Prompt-specific cap; zero disables prompt scoring.
+    pub max_prompt_logprobs: Option<i32>,
     /// HTTP/API-server behavior switches.
     pub api_server_options: ApiServerOptions,
     /// What `system_fingerprint` reports on chat and completion responses.
@@ -534,6 +536,9 @@ impl ServerConfig {
         self.cors.validate()?;
         if let Some(tls) = &self.tls {
             tls.validate()?;
+        }
+        if self.max_prompt_logprobs.is_some_and(|cap| cap < -1) {
+            bail!("max_prompt_logprobs must be non-negative or -1");
         }
         if let Some(max_logprobs) = self.max_logprobs
             && max_logprobs < -1

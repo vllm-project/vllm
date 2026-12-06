@@ -186,7 +186,7 @@ async fn build_state(
     let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
     let text = TextLlm::from_boxed(llm, text_backend)
         .with_served_model_name(metrics_model_name)
-        .with_max_logprobs(config.max_logprobs)
+        .with_logprob_limits(config.max_logprobs, config.max_prompt_logprobs)
         .with_structured_outputs_backend(config.structured_outputs_backend);
 
     let chat = ChatLlm::new(text, chat_backend)

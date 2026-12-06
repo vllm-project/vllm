@@ -502,6 +502,7 @@ mod tests {
         SamplingLimits {
             max_model_len: 1_000_000,
             max_logprobs: SamplingLimits::DEFAULT_MAX_LOGPROBS,
+            max_prompt_logprobs: None,
             model_vocab_size: 1000,
             tokenizer_vocab_size: 2000,
         }
@@ -1086,6 +1087,7 @@ mod tests {
             SamplingLimits {
                 max_model_len: 40960,
                 max_logprobs: SamplingLimits::DEFAULT_MAX_LOGPROBS,
+                max_prompt_logprobs: None,
                 model_vocab_size: backend.model_vocab_size(),
                 tokenizer_vocab_size: backend.tokenizer_vocab_size(),
             },
@@ -1320,6 +1322,39 @@ mod tests {
 
         assert_eq!(params.logprobs, Some(3));
         assert_eq!(params.prompt_logprobs, Some(-1));
+    }
+
+    #[test]
+    fn explicit_zero_prompt_cap_allows_only_sampled_logprobs() {
+        let limits = SamplingLimits {
+            max_prompt_logprobs: Some(0),
+            ..sample_sampling_limits()
+        };
+        for (prompt_logprobs, prompt_logprob_token_ids) in [
+            (Some(0), None),
+            (Some(-1), None),
+            (None, Some(vec![vec![1]])),
+        ] {
+            let err = lower_sampling_params_with_limits(
+                SamplingParams {
+                    prompt_logprobs,
+                    prompt_logprob_token_ids,
+                    ..Default::default()
+                },
+                limits,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Logprobs(_)));
+        }
+        let params = lower_sampling_params_with_limits(
+            SamplingParams {
+                logprobs: Some(3),
+                ..Default::default()
+            },
+            limits,
+        )
+        .unwrap();
+        assert_eq!(params.logprobs, Some(3));
     }
 
     #[test]

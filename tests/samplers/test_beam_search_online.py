@@ -746,6 +746,7 @@ def test_beam_allowlist_rejects_unsupported_requests(case):
         model_config=SimpleNamespace(
             is_diffusion=case == "diffusion",
             max_logprobs=20,
+            max_prompt_logprobs=None,
             get_vocab_size=lambda: 256,
         ),
     )
