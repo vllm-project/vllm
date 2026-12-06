@@ -61,12 +61,10 @@ Config (`GraniteSwitchConfig`, `model_type: granite_switch`):
   `lora_target_modules`, `adapter_token_ids` (the control token id that
   fires each adapter) and `adapter_substitute_token_ids` (the in-distribution
   id each control token is rewritten to).
-* `projection_head_dim` - the attention head size, required whenever
-  `num_adapters > 0`.
-* `num_hidden_layers` is INFLATED by `SWITCH_CACHE_LAYERS` (2) when
-  `num_adapters > 0`: the switch's counting and memory heads are real
-  paged-KV attention layers and each consumes one KV-cache group. The model
-  subtracts the two to recover the decoder-layer count.
+* `num_hidden_layers` and `layer_types` on disk count `SWITCH_LAYER_SLOTS`
+  (2) extra layers when `num_adapters > 0`: the switch's counting and memory
+  heads are real paged-KV attention layers. The config drops them on load, so
+  in memory both describe the decoder layers only.
 * `fused_add_norm` records which RMSNorm residual-add reduction order the
   weights were fitted against; see `rms_norm_select`.
 * `cross_stream_rank` is set (an int) on a Shadow Residual checkpoint and
@@ -150,10 +148,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.granite_switch import (
-    SWITCH_CACHE_LAYERS,
-    GraniteSwitchConfig,
-)
+from vllm.transformers_utils.configs.granite_switch import GraniteSwitchConfig
 
 from .granite_switch_kernels import (
     BLOCK_M,
@@ -310,7 +305,6 @@ class SwitchedProbeHead(nn.Module):
     def __init__(self, hidden_size: int, num_probe_slots: int, max_num_labels: int):
         super().__init__()
         self.hidden_size = hidden_size
-        self.num_probe_slots = num_probe_slots
         self.num_labels = max_num_labels
         # weight: [num_slots, max_num_labels, hidden_size]
         # bias:   [num_slots, max_num_labels]
@@ -1053,9 +1047,8 @@ class MultiSwitch(nn.Module):
     decoder embeds a clean sequence and never knows a control token existed.
 
     Cache layers: this switch constructs two `Attention` layers (the counting
-    slot and the memory slot), each consuming one KV-cache group. That is why
-    `SWITCH_CACHE_LAYERS` is 2 and why the on-disk `num_hidden_layers` is
-    inflated by 2.
+    slot and the memory slot), each consuming one KV-cache group. They are the
+    `SWITCH_LAYER_SLOTS` the on-disk `num_hidden_layers` counts.
 
     Batching: the counting/memory attention runs over the flat token stream
     vLLM hands the model, and the counting anchor is derived from the
@@ -1133,12 +1126,11 @@ class MultiSwitch(nn.Module):
         # The memory head_size must hold the full code vector (>= memory_dim)
         # AND satisfy the >= 32 kernel constraint. Kerdock m=6 gives
         # memory_dim=64, so the code already exceeds 32; extra dims, if any, are
-        # zero-padded. Prefer aligning to the backbone projection_head_dim when
+        # zero-padded. Prefer aligning to the backbone head_dim when
         # that is >= memory_dim, so every Attention layer shares one head_size
         # (page-size compatibility); otherwise use memory_dim directly.
-        backbone_head_dim = config.projection_head_dim
-        if backbone_head_dim is not None and backbone_head_dim >= self.memory_dim:
-            self.memory_head_dim = backbone_head_dim
+        if config.head_dim >= self.memory_dim:
+            self.memory_head_dim = config.head_dim
         else:
             self.memory_head_dim = max(self.memory_dim, 32)
 
@@ -1198,16 +1190,6 @@ class MultiSwitch(nn.Module):
         See `split_adapter_indices`.
         """
         return split_adapter_indices(self.adapter_kind_lut, adapter_indices)
-
-    @property
-    def num_cache_layers(self) -> int:
-        """KV-cache slots this switch uses: the counting slot plus the memory slot.
-
-        One per `Attention` layer built above. `SWITCH_CACHE_LAYERS` is the
-        same number seen from the config side, where it is what
-        `num_hidden_layers` on disk is inflated by.
-        """
-        return SWITCH_CACHE_LAYERS
 
     def forward(
         self,
@@ -1383,8 +1365,6 @@ class GraniteLoRAEmbeddedAttention(nn.Module):
     adapter indices the switch produced.
     """
 
-    _lora_ctx: LoRAContext | None = None  # Wired post-init by GraniteSwitchModel
-
     def __init__(
         self,
         *,
@@ -1410,7 +1390,7 @@ class GraniteLoRAEmbeddedAttention(nn.Module):
         else:
             assert tp_size % self.total_num_kv_heads == 0
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = config.projection_head_dim
+        self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = config.attention_multiplier
@@ -1456,7 +1436,7 @@ class GraniteLoRAEmbeddedAttention(nn.Module):
             rope_parameters=config.rope_parameters,
         )
 
-        # head_size is the native projection_head_dim - token exchange does not
+        # head_size is the native head_dim - token exchange does not
         # widen the KV cache.
         self.attn = Attention(
             self.num_heads,
@@ -1526,14 +1506,10 @@ def rms_norm_select(
 def replace_shared_mlp_projections_with_lora(mlp, config):
     """Swap the shared MLP's projections for SwitchedLoRALinear, in place.
 
-    Operates on a `GraniteMoeSharedMLP`. Returns
-    `(has_input_lora, has_output_lora)`.
+    Operates on a `GraniteMoeSharedMLP`.
     """
     num_adapters = config.num_adapters
     max_lora_rank = max(config.adapter_ranks) if config.adapter_ranks else 0
-    has_input_lora = False
-    has_output_lora = False
-
     if "shared_input_linear" in config.lora_target_modules:
         base = mlp.input_linear
         mlp.input_linear = SwitchedLoRALinear(
@@ -1549,7 +1525,6 @@ def replace_shared_mlp_projections_with_lora(mlp, config):
         # That removes the separate SiluAndMul launch and its read of the
         # strided gate|up output (the contiguity hazard) entirely.
         mlp.act_fn = nn.Identity()
-        has_input_lora = True
 
     if "shared_output_linear" in config.lora_target_modules:
         base = mlp.output_linear
@@ -1558,9 +1533,6 @@ def replace_shared_mlp_projections_with_lora(mlp, config):
             num_adapters,
             max_lora_rank,
         )
-        has_output_lora = True
-
-    return has_input_lora, has_output_lora
 
 
 class GraniteSwitchDecoderLayer(nn.Module):
@@ -1571,8 +1543,6 @@ class GraniteSwitchDecoderLayer(nn.Module):
     and the expert bank alone (granitemoe, `shared_intermediate_size == 0`).
     The experts are never LoRA targets in any of them.
     """
-
-    _lora_ctx: LoRAContext | None = None  # Wired post-init by GraniteSwitchModel
 
     def __init__(
         self,
@@ -1615,9 +1585,7 @@ class GraniteSwitchDecoderLayer(nn.Module):
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.shared_mlp",
             )
-            self._has_shared_input_lora, self._has_shared_output_lora = (
-                replace_shared_mlp_projections_with_lora(shared_mlp, config)
-            )
+            replace_shared_mlp_projections_with_lora(shared_mlp, config)
             self.shared_mlp: GraniteMoeSharedMLP | None = shared_mlp
         else:
             if not self.has_experts:
@@ -1626,8 +1594,6 @@ class GraniteSwitchDecoderLayer(nn.Module):
                     "num_local_experts=0 and shared_intermediate_size=0."
                 )
             self.shared_mlp = None
-            self._has_shared_input_lora = False
-            self._has_shared_output_lora = False
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -1776,7 +1742,6 @@ class WCrossShunt(nn.Module):
         super().__init__()
         self.hidden_size = hidden_size
         self.num_adapters = num_adapters
-        self.cross_rank = cross_rank
         self._device = device
         self._dtype = dtype
 
@@ -2031,8 +1996,6 @@ class ShadowResidualAttention(nn.Module):
     adapter delta.
     """
 
-    _lora_ctx: SRLoRAContext | None = None  # Wired post-init by GraniteSwitchModel
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -2059,7 +2022,7 @@ class ShadowResidualAttention(nn.Module):
         else:
             assert tp_size % self.total_num_kv_heads == 0
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
-        self.head_dim = config.projection_head_dim
+        self.head_dim = config.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.total_q_size = self.total_num_heads * self.head_dim
@@ -2157,8 +2120,6 @@ class ShadowResidualDecoderLayer(nn.Module):
     assignment. Only *routing* is ever shared - the shared MLP, where one exists,
     always runs per-stream with its own adapter context.
     """
-
-    _lora_ctx: SRLoRAContext | None = None  # Wired post-init by GraniteSwitchModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -2568,11 +2529,7 @@ class LoRADecoderInterface(DecoderInterface):
         return GraniteSwitchDecoderLayer(vllm_config=vllm_config, prefix=prefix)
 
     def ctx_wire_types(self):
-        return (
-            SwitchedLoRALinear,
-            GraniteLoRAEmbeddedAttention,
-            GraniteSwitchDecoderLayer,
-        )
+        return (SwitchedLoRALinear,)
 
     def prepare_kernel_meta(self, lora_meta, adapter_indices, lora_ctx) -> None:
         lora_meta.prepare_and_store(adapter_indices, lora_ctx)
@@ -2982,20 +2939,11 @@ class GraniteSwitchModel(nn.Module):
                 else:
                     self._probe_layer_groups[layer] = name
 
-        # With adapters, config.num_hidden_layers counts the switch's KV-cache
-        # slots (2 for MultiSwitch) so a Transformers DynamicCache sizes
-        # correctly. vLLM auto-discovers Attention layers, so subtract them to
-        # get the decoder-layer count. The verifier enforces >= 1 remains.
-        if self.switch is not None:
-            num_decoder_layers = config.num_hidden_layers - self.switch.num_cache_layers
-        else:
-            num_decoder_layers = config.num_hidden_layers
-
         def _make_decoder_layer(prefix: str):
             return self.decoder_interface.make_decoder_layer(vllm_config, prefix)
 
         self.start_layer, self.end_layer, self.layers = make_layers(
-            num_decoder_layers,
+            config.num_hidden_layers,
             _make_decoder_layer,
             prefix=f"{prefix}.layers",
         )
@@ -3295,8 +3243,8 @@ class GraniteSwitchForCausalLM(nn.Module, SupportsPP):
     That is a silent-wrong-output failure gated on a detail of the installed
     Transformers version, so it is not left to coincidence:
     `GraniteSwitchConfigVerifier` (registered in `MODELS_CONFIG_MAP`)
-    recounts the attention layers the way vLLM will and raises at startup if the
-    count does not match `num_hidden_layers`.
+    raises at startup if vLLM reports the model as hybrid or attention-free, or
+    if any `layer_types` entry is not an attention type.
     """
 
     def __init__(

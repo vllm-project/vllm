@@ -1438,25 +1438,22 @@ class LoRAContext:
     """Shared per-forward LoRA kernel-metadata context.
 
     A single instance is created at model level and wired to every
-    SwitchedLoRALinear / GraniteLoRAEmbeddedAttention via `_lora_ctx`.
+    SwitchedLoRALinear via `_lora_ctx`.
     Written once per forward in GraniteSwitchModel; read by every layer.
     """
 
     __slots__ = (
-        "adapter_indices",
         "num_tokens",
         "per_module_bitmasks",
         "remapped_indices",
     )
 
     def __init__(self):
-        self.adapter_indices: torch.Tensor | None = None
         self.remapped_indices: torch.Tensor | None = None
         self.per_module_bitmasks: torch.Tensor | None = None
         self.num_tokens: int = 0
 
     def reset(self):
-        self.adapter_indices = None
         self.remapped_indices = None
         self.per_module_bitmasks = None
         self.num_tokens = 0
@@ -1537,7 +1534,6 @@ class FusedLoRAKernelMeta(nn.Module):
         ctx.remapped_indices = self._remap_tables_t[adapter_indices].T.contiguous()
 
         ctx.per_module_bitmasks = per_module_bitmasks  # [num_modules, num_tiles_M]
-        ctx.adapter_indices = adapter_indices
         ctx.num_tokens = M
 
 
@@ -1615,6 +1611,4 @@ class SRFusedLoRAKernelMeta(FusedLoRAKernelMeta):
             adapter_indices
         ].T.contiguous()  # [num_modules, M]
 
-        # Real ids, for the per-token head select.
-        ctx.adapter_indices = adapter_indices
         ctx.num_tokens = M

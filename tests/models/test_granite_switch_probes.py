@@ -22,7 +22,7 @@ from vllm.model_executor.models.granite_switch import (
     split_adapter_indices,
 )
 from vllm.transformers_utils.configs.granite_switch import (
-    SWITCH_CACHE_LAYERS,
+    SWITCH_LAYER_SLOTS,
     GraniteSwitchConfig,
 )
 
@@ -43,7 +43,7 @@ def _config(**overrides) -> GraniteSwitchConfig:
         intermediate_size=256,
         num_attention_heads=2,
         num_key_value_heads=2,
-        num_hidden_layers=NUM_DECODER_LAYERS + SWITCH_CACHE_LAYERS,
+        num_hidden_layers=NUM_DECODER_LAYERS + SWITCH_LAYER_SLOTS,
         vocab_size=128,
     )
     kwargs.update(overrides)

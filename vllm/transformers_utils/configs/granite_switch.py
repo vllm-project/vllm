@@ -14,12 +14,12 @@ from typing import Any
 
 from transformers import GraniteMoeHybridConfig
 
-# Decoder-layer cache slots the switch reserves at the front of the model when
-# adapters are present. The coded MultiSwitch engine owns two: a counting slot
-# and a memory slot. Single source of truth: ``num_hidden_layers`` on disk is
-# inflated by this count, and the model subtracts it to recover the physical
-# decoder-layer count.
-SWITCH_CACHE_LAYERS = 2
+# Layer slots the switch reserves at the front of `num_hidden_layers` and
+# `layer_types` on disk when adapters are present: the counting head and the
+# memory head, each a paged-KV attention layer. The config drops them on load,
+# so in memory both describe the decoder layers only, and `to_dict` puts them
+# back. Same name and convention as the Transformers config.
+SWITCH_LAYER_SLOTS = 2
 
 
 class GraniteSwitchConfig(GraniteMoeHybridConfig):
@@ -105,7 +105,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         """Reject SingleSwitch checkpoints; MultiSwitch is the only engine.
 
         A checkpoint built for the earlier SingleSwitch engine cannot run as
-        MultiSwitch: MultiSwitch reserves `SWITCH_CACHE_LAYERS == 2` cache
+        MultiSwitch: MultiSwitch reserves `SWITCH_LAYER_SLOTS == 2` cache
         slots where SingleSwitch reserved 1, so a single-sized checkpoint has
         one decoder layer too few and its weights cannot map. There is no
         auto-migration; it must be rebuilt.
@@ -175,17 +175,37 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
     ):
         # This model is attention-only, but the hybrid parent fills an unset
         # ``layer_types`` with all-mamba, which would size the per-layer cache
-        # wrongly. Pin it here. Length must equal ``num_hidden_layers`` (cache
+        # wrongly. Pin it here. Length must equal ``num_hidden_layers`` (switch
         # slots included - they are attention too) for the parent's check.
+        num_hidden_layers = kwargs.pop("num_hidden_layers", 32)
         if layer_types is None:
-            num_hidden_layers = kwargs.get("num_hidden_layers", 32)
             layer_types = ["full_attention"] * num_hidden_layers
+        if num_adapters > 0:
+            if num_hidden_layers <= SWITCH_LAYER_SLOTS:
+                raise ValueError(
+                    f"num_hidden_layers ({num_hidden_layers}) must exceed the "
+                    f"{SWITCH_LAYER_SLOTS} switch slots it counts, so that at "
+                    "least one decoder layer remains."
+                )
+            num_hidden_layers -= SWITCH_LAYER_SLOTS
+            layer_types = layer_types[SWITCH_LAYER_SLOTS:]
+        # Older checkpoints name the attention head size projection_head_dim.
+        projection_head_dim = kwargs.pop("projection_head_dim", None)
 
         super().__init__(
+            num_hidden_layers=num_hidden_layers,
             num_local_experts=num_local_experts,
             position_embedding_type=position_embedding_type,
             layer_types=layer_types,
             **kwargs,
+        )
+
+        # The fused QKV projection and the KV cache are sized from this; some
+        # bases set it apart from hidden_size // num_attention_heads.
+        self.head_dim = (
+            kwargs.get("head_dim")
+            or projection_head_dim
+            or self.hidden_size // self.num_attention_heads
         )
 
         # The parent's fixed 1024 default is the wrong width for dense bases and
@@ -293,17 +313,6 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
         self.adapter_names = adapter_names
 
-        # QKV outputs vectors of size projection_head_dim. Prefer the base
-        # model's explicit head_dim, since some models have
-        # head_dim != hidden_size // num_attention_heads. Kept separate from
-        # head_dim, which RoPE also reads.
-        explicit_head_dim = kwargs.get("head_dim")
-        self.projection_head_dim = (
-            explicit_head_dim
-            if explicit_head_dim is not None
-            else self.hidden_size // self.num_attention_heads
-        )
-
         if num_adapters > 0:
             if adapter_ranks is None:
                 raise ValueError("adapter_ranks must be provided when num_adapters > 0")
@@ -377,7 +386,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
                     f"probe_read_layers length ({len(probe_read_layers)}) must "
                     f"equal num_adapters ({num_adapters})."
                 )
-            num_decoder_layers = self.num_hidden_layers - SWITCH_CACHE_LAYERS
+            num_decoder_layers = self.num_hidden_layers
             for i, (kind, layer) in enumerate(zip(adapter_kinds, probe_read_layers)):
                 if layer is None:
                     continue
@@ -434,3 +443,13 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
                     )
 
         self.lora_target_modules = lora_target_modules
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize with the switch slots counted back in, as on disk."""
+        output = super().to_dict()
+        if self.num_adapters > 0:
+            output["num_hidden_layers"] = self.num_hidden_layers + SWITCH_LAYER_SLOTS
+            output["layer_types"] = ["full_attention"] * SWITCH_LAYER_SLOTS + list(
+                output["layer_types"]
+            )
+        return output

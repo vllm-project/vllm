@@ -2008,16 +2008,14 @@ class GraniteSwitchConfigVerifier(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.model_executor.models.granite_switch_kernels import SUPPORTED_RANKS
-        from vllm.transformers_utils.configs.granite_switch import SWITCH_CACHE_LAYERS
         from vllm.triton_utils import HAS_TRITON
 
         model_config = vllm_config.model_config
         hf_config = model_config.hf_config
-        num_layers = hf_config.num_hidden_layers
         num_adapters = getattr(hf_config, "num_adapters", 0)
 
-        # 1. Every layer must be counted as an attention layer, including the
-        # two switch cache layers. get_num_layers_by_block_type's hybrid branch
+        # 1. Every layer must be counted as an attention layer.
+        # get_num_layers_by_block_type's hybrid branch
         # sums layer_types entries equal to the literal "attention", which
         # Transformers normalizes to "full_attention": were this model ever
         # routed down that branch the count would be zero and vLLM would size
@@ -2041,11 +2039,6 @@ class GraniteSwitchConfigVerifier(VerifyAndUpdateConfig):
                     "Granite Switch requires every layer_types entry to be an "
                     f"attention type; got {sorted(set(non_attention))}."
                 )
-            if len(layer_types) != num_layers:
-                raise ValueError(
-                    f"layer_types has {len(layer_types)} entries but "
-                    f"num_hidden_layers is {num_layers}."
-                )
 
         # 2. Triton must be available, even at num_adapters == 0: the fused
         # expand+SwiGLU kernel computes the shared MLP's activation, not just
@@ -2064,30 +2057,7 @@ class GraniteSwitchConfigVerifier(VerifyAndUpdateConfig):
             # No adapters: a plain Granite base model. Nothing below applies.
             return
 
-        # 3. The switch's cache layers must leave at least one decoder layer.
-        # The model subtracts SWITCH_CACHE_LAYERS from num_hidden_layers to get
-        # its decoder-layer count; without this check an under-inflated config
-        # silently builds a zero-layer decoder.
-        if num_layers <= SWITCH_CACHE_LAYERS:
-            raise ValueError(
-                f"num_hidden_layers={num_layers} leaves no decoder layer after "
-                f"the switch's {SWITCH_CACHE_LAYERS} cache layers are "
-                "subtracted. A Granite Switch config inflates "
-                "num_hidden_layers by that many, so it must exceed it."
-            )
-
-        # 4. The attention head size must be known. Every LoRA-targeted QKV
-        # projection is sized from it, and the arch config convertor reports it
-        # as the KV-cache head size.
-        head_dim = getattr(hf_config, "projection_head_dim", None)
-        if not head_dim:
-            raise ValueError(
-                "projection_head_dim must be set when num_adapters > 0; it is "
-                "the attention head size that every LoRA-targeted QKV "
-                "projection and the KV cache are sized from."
-            )
-
-        # 5. Every adapter rank must land on a kernel tier.
+        # 3. Every adapter rank must land on a kernel tier.
         # The fused kernel specializes on SUPPORTED_RANKS as compile-time
         # constants, so an out-of-range rank fails inside a Triton compile -
         # deep in a worker, after weights are loaded. Snap it here instead.
@@ -2107,7 +2077,7 @@ class GraniteSwitchConfigVerifier(VerifyAndUpdateConfig):
                     "largest tier has nowhere to go."
                 )
 
-        # 6. The counting head's dtype bound. Both switch heads are paged-KV
+        # 4. The counting head's dtype bound. Both switch heads are paged-KV
         # attention layers, so the 1/(1 + n) counting signal takes the KV-cache
         # dtype. bfloat16 is reported rather than rejected: it is a capacity
         # limit, not a misconfiguration.

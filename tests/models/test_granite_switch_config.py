@@ -19,7 +19,10 @@ import pytest
 
 from vllm.model_executor.models.config import GraniteSwitchConfigVerifier
 from vllm.model_executor.models.granite_switch_kernels import SUPPORTED_RANKS
-from vllm.transformers_utils.configs.granite_switch import SWITCH_CACHE_LAYERS
+from vllm.transformers_utils.configs.granite_switch import (
+    SWITCH_LAYER_SLOTS,
+    GraniteSwitchConfig,
+)
 
 
 def _vllm_config(
@@ -27,7 +30,6 @@ def _vllm_config(
     num_hidden_layers: int = 6,
     num_adapters: int = 2,
     layer_types: list[str] | None = None,
-    projection_head_dim: int | None = 64,
     adapter_ranks: list[int] | None = None,
     adapter_names: list[str] | None = None,
     is_hybrid: bool = False,
@@ -45,7 +47,6 @@ def _vllm_config(
         num_hidden_layers=num_hidden_layers,
         num_adapters=num_adapters,
         layer_types=layer_types,
-        projection_head_dim=projection_head_dim,
         adapter_ranks=adapter_ranks,
         adapter_names=adapter_names,
     )
@@ -109,11 +110,6 @@ def test_accepts_either_attention_spelling() -> None:
     )
 
 
-def test_rejects_a_layer_types_length_mismatch() -> None:
-    with pytest.raises(ValueError, match="num_hidden_layers"):
-        _verify(_vllm_config(num_hidden_layers=6, layer_types=["full_attention"] * 4))
-
-
 @pytest.mark.parametrize("absent", [True, False])
 def test_accepts_an_absent_layer_types(absent) -> None:
     """A Granite base config need not carry layer_types at all; the check is
@@ -145,32 +141,10 @@ def test_requires_triton_even_with_no_adapters() -> None:
 
 
 def test_skips_adapter_checks_with_no_adapters() -> None:
-    _verify(_vllm_config(num_adapters=0, projection_head_dim=None))
+    _verify(_vllm_config(num_adapters=0, adapter_ranks=[0]))
 
 
-# 3. Layer count must survive the switch's cache layers.
-
-
-@pytest.mark.parametrize("num_hidden_layers", [SWITCH_CACHE_LAYERS, 1])
-def test_rejects_too_few_layers_for_the_switch(num_hidden_layers) -> None:
-    with pytest.raises(ValueError, match="no decoder layer"):
-        _verify(_vllm_config(num_hidden_layers=num_hidden_layers))
-
-
-def test_accepts_one_decoder_layer() -> None:
-    _verify(_vllm_config(num_hidden_layers=SWITCH_CACHE_LAYERS + 1))
-
-
-# 4. Head size.
-
-
-@pytest.mark.parametrize("projection_head_dim", [None, 0])
-def test_rejects_a_missing_projection_head_dim(projection_head_dim) -> None:
-    with pytest.raises(ValueError, match="projection_head_dim"):
-        _verify(_vllm_config(projection_head_dim=projection_head_dim))
-
-
-# 5. Adapter ranks must land on a kernel tier.
+# 3. Adapter ranks must land on a kernel tier.
 
 
 @pytest.mark.parametrize("rank", [0, -1, max(SUPPORTED_RANKS) + 1])
@@ -201,7 +175,7 @@ def test_names_the_offending_adapter() -> None:
         )
 
 
-# 6. KV-cache dtype and the counting head.
+# 4. KV-cache dtype and the counting head.
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
@@ -219,3 +193,89 @@ def test_accepts_every_non_fp8_kv_cache_dtype(dtype) -> None:
     a capacity limit rather than a misconfiguration, so it is logged, not
     raised."""
     _verify(_vllm_config(dtype=dtype))
+
+
+# The config class: the on-disk layer count includes the switch slots.
+
+
+def _config_dict(**overrides) -> dict:
+    """An on-disk config: 4 decoder layers plus the switch slots."""
+    config_dict = dict(
+        model_type="granite_switch",
+        num_adapters=2,
+        adapter_token_ids=[100, 101],
+        adapter_substitute_token_ids=[10, 11],
+        adapter_ranks=[8, 8],
+        max_lora_rank=8,
+        ms_code_m=6,
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=4 + SWITCH_LAYER_SLOTS,
+        layer_types=["full_attention"] * (4 + SWITCH_LAYER_SLOTS),
+        vocab_size=128,
+    )
+    config_dict.update(overrides)
+    return config_dict
+
+
+def test_config_drops_the_switch_slots_and_restores_them_on_save() -> None:
+    config = GraniteSwitchConfig.from_dict(_config_dict())
+    assert config.num_hidden_layers == 4
+    assert len(config.layer_types) == 4
+    saved = config.to_dict()
+    assert saved["num_hidden_layers"] == 4 + SWITCH_LAYER_SLOTS
+    assert len(saved["layer_types"]) == 4 + SWITCH_LAYER_SLOTS
+    assert GraniteSwitchConfig.from_dict(saved).num_hidden_layers == 4
+
+
+def test_config_keeps_every_layer_with_no_adapters() -> None:
+    config = GraniteSwitchConfig.from_dict(
+        _config_dict(
+            num_adapters=0,
+            adapter_token_ids=None,
+            adapter_substitute_token_ids=None,
+            adapter_ranks=None,
+        )
+    )
+    assert config.num_hidden_layers == 4 + SWITCH_LAYER_SLOTS
+    assert config.to_dict()["num_hidden_layers"] == 4 + SWITCH_LAYER_SLOTS
+
+
+@pytest.mark.parametrize("num_hidden_layers", [1, SWITCH_LAYER_SLOTS])
+def test_config_rejects_too_few_layers_for_the_switch(num_hidden_layers) -> None:
+    with pytest.raises(ValueError, match="at least one decoder layer"):
+        GraniteSwitchConfig.from_dict(
+            _config_dict(
+                num_hidden_layers=num_hidden_layers,
+                layer_types=["full_attention"] * num_hidden_layers,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "head_dim"),
+    [({}, 64), ({"head_dim": 32}, 32), ({"projection_head_dim": 16}, 16)],
+)
+def test_config_resolves_head_dim(overrides, head_dim) -> None:
+    """Older checkpoints name the head size projection_head_dim."""
+    config = GraniteSwitchConfig.from_dict(_config_dict(**overrides))
+    assert config.head_dim == head_dim
+    assert "projection_head_dim" not in config.to_dict()
+
+
+def test_config_loads_a_transformers_saved_config() -> None:
+    """Transformers serializes no ms_* fields and marks the engine instead."""
+    config_dict = _config_dict(switch_type="multi", head_dim=64)
+    del config_dict["ms_code_m"]
+    config = GraniteSwitchConfig.from_dict(config_dict)
+    assert config.num_hidden_layers == 4
+    assert config.ms_code_m == 6
+
+
+def test_config_rejects_a_single_switch_checkpoint() -> None:
+    config_dict = _config_dict()
+    del config_dict["ms_code_m"]
+    with pytest.raises(ValueError, match="SingleSwitch"):
+        GraniteSwitchConfig.from_dict(config_dict)
