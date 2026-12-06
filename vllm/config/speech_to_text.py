@@ -84,6 +84,10 @@ class SpeechToTextConfig:
     window to minimize cutting through speech. Default 1600 samples ≈ 100ms
     at 16kHz. If None, no chunking will be done."""
 
+    default_language: str | None = None
+    """Language assumed when a request doesn't specify one. If set, language
+    auto-detection is skipped, e.g. for single-language checkpoints."""
+
     @property
     def allow_audio_chunking(self) -> bool:
         return (

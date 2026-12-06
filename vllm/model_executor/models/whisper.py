@@ -89,6 +89,12 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _is_multilingual(model_config: ModelConfig) -> bool:
+    """English-only checkpoints (`*.en`) have a 51864-token vocabulary
+    (openai-whisper's `Whisper.is_multilingual`)."""
+    return model_config.hf_config.vocab_size >= 51865
+
+
 class WhisperPosEmbedType(enum.Enum):
     SINUSOIDAL = "sinusoidal"
     ROPE = "rope"
@@ -878,9 +884,15 @@ class WhisperForConditionalGeneration(
                 "Language must be specified when creating the Whisper prompt"
             )
 
+        # English-only checkpoints are trained without language and task tokens.
+        task_tokens = (
+            f"<|{language}|><|{task_type}|>"
+            if _is_multilingual(stt_params.model_config)
+            else ""
+        )
         decoder_text = (
             f"<|startofprev|> {request_prompt}" if request_prompt else ""
-        ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
+        ) + f"<|startoftranscript|>{task_tokens}<|notimestamps|>"
 
         return ExplicitEncoderDecoderPrompt(
             encoder_prompt=TextPrompt(
@@ -962,6 +974,8 @@ class WhisperForConditionalGeneration(
         return SpeechToTextConfig(
             max_audio_clip_s=processor.feature_extractor.chunk_length,
             sample_rate=processor.feature_extractor.sampling_rate,
+            # English-only checkpoints can't detect a language.
+            default_language=None if _is_multilingual(model_config) else "en",
         )
 
     @classmethod

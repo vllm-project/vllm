@@ -292,6 +292,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 chunk_start_offsets[-1] + chunk.shape[-1] / self.asr_config.sample_rate
             )
 
+        if request.language is None:
+            request.language = self.asr_config.default_language
         if request.language is None and getattr(
             self.model_cls, "supports_explicit_language_detection", False
         ):
