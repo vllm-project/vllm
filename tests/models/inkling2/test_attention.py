@@ -913,3 +913,49 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[nt:] == 0).all()
+
+
+@requires_rocm
+@torch.inference_mode()
+def test_inkling2_prefill_attention_reuses_compiled_kernels():
+    """Prefill batches of new sizes run the attention kernels compiled for
+    the first: no token count, request count, sequence-length pointer or LSE
+    stride is specialized."""
+    from vllm.models.inkling2.amd.ops import attention
+
+    kernels = [attention._rel_attention_kernel, attention._gate_sink_kernel]
+
+    def compiled() -> int:
+        return sum(len(c[0]) for k in kernels for c in k.device_caches.values())
+
+    def run(seqs):
+        batch = _paged_batch(seqs, 24, 8, 16)
+        out = torch.empty_like(batch.gate)
+        attention.gated_rel_attention(
+            batch.q,
+            batch.key_cache,
+            batch.value_cache,
+            shear_rel_logits(batch.rel_logits, seqs, 128, False),
+            batch.gate,
+            batch.sinks,
+            out,
+            block_table=batch.block_table,
+            cache_seqlens=batch.seq_lens,
+            cu_seqlens_q=batch.cu_seqlens_q,
+            max_seqlen_q=max(q for q, _ in seqs),
+            num_actual_tokens=batch.num_tokens,
+            softmax_scale=HEAD_DIM**-0.5,
+            window=-1,
+        )
+
+    torch.manual_seed(0)
+    run([(37, 37), (200, 1700)])
+    torch.accelerator.synchronize()
+    before = compiled()
+    # Token counts (LSE head strides) odd and a multiple of 16, all in one
+    # query-length class. The block tables stay of odd width (a serving
+    # engine's width is fixed).
+    for seqs in ([(41, 41)], [(130, 900), (7, 7), (300, 300)], [(32, 32), (16, 520)]):
+        run(seqs)
+    torch.accelerator.synchronize()
+    assert compiled() == before

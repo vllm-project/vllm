@@ -220,7 +220,10 @@ def fused_sconv(
     return out
 
 
-@triton.jit
+# No specialization on batch sizes: one compiled kernel serves every batch.
+@triton.jit(
+    do_not_specialize=["num_reqs", "num_actual_tokens", "num_padded_tokens", "n_iters"]
+)
 def _seq_metadata_kernel(
     qsl_ptr,  # [num_reqs + 1] int32 cumulative query start rows
     seq_idx_ptr,  # [T] int32 out: token -> owning request
