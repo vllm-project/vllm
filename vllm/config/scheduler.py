@@ -205,11 +205,11 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
-    - "peek-lpm" means longest-prefix-match: the whole waiting queue is
-      reordered each step so requests with the deepest cached prefix are
-      admitted first (ties by arrival). Applies above
-      `cache_aware_admission_threshold` KV usage; a request waiting longer
-      than `peek_lpm_max_wait_s` is admitted first. Needs prefix caching;
+    - "peek-lpm" means longest-prefix-match: when KV cache usage is at least
+      `cache_aware_admission_threshold`, the whole waiting queue is reordered
+      each step so requests with the deepest cached prefix are admitted first
+      (ties by arrival), except that requests older than
+      `peek_lpm_max_wait_s` go first, oldest first. Needs prefix caching;
       without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
@@ -305,11 +305,13 @@ class SchedulerConfig:
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
     peek_lpm_max_wait_s: float = Field(default=10.0, ge=0.0)
-    """Longest a request may wait before "peek-lpm" stops reordering past it.
+    """Age, in seconds since arrival, after which "peek-lpm" stops reordering
+    past a request.
 
-    A request that has waited longer is admitted ahead of the reorder, oldest
-    first, so a cold request cannot be passed over indefinitely by requests
-    with cached prefixes. 0 disables the bound. Only used by "peek-lpm"."""
+    Older requests go ahead of the reorder, oldest first, so a cold request
+    cannot be passed over indefinitely by requests with cached prefixes. When
+    the queue wait itself exceeds this, admission is effectively fcfs. 0
+    disables the bound. Only used by "peek-lpm"."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
@@ -406,6 +408,7 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "peek_lpm_max_wait_s",
             "async_scheduling",
             "stream_interval",
         }

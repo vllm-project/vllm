@@ -1135,7 +1135,15 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.peek_lpm and not defer_prefills:
+            if (
+                self.peek_lpm
+                and not defer_prefills
+                and self._pause_state == PauseState.UNPAUSED
+                and token_budget > 0
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+            ):
+                # Only when a waiting request can be admitted this step.
                 self._reorder_waiting_peek_lpm()
             elif self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -3190,9 +3198,9 @@ class Scheduler(SchedulerInterface):
     def _reorder_waiting_peek_lpm(self) -> None:
         """Reorder the whole waiting queue by longest-prefix-match.
 
-        Deepest cached prefix first, queue order breaking ties; a request that
-        has waited longer than `peek_lpm_max_wait_s` goes ahead of the rest,
-        oldest first. Only plain, not-yet-computed WAITING requests move;
+        Deepest cached prefix first, arrival order breaking ties; a request
+        that arrived more than `peek_lpm_max_wait_s` ago goes ahead of the
+        rest, oldest first. Only plain, not-yet-computed WAITING requests move;
         others keep their exact position. Skipped while KV usage is below the
         cache-aware threshold.
 
@@ -3219,11 +3227,11 @@ class Scheduler(SchedulerInterface):
         max_wait = self.peek_lpm_max_wait_s
         overdue_before = time.time() - max_wait if max_wait else float("-inf")
 
-        def rank(j: int) -> tuple[int, float, int]:
+        def rank(j: int) -> tuple[int, int, float, int]:
             request = reqs[j]
             if request.arrival_time < overdue_before:
-                return (0, request.arrival_time, j)
-            return (1, -get_num_cached(request), j)
+                return (0, 0, request.arrival_time, j)
+            return (1, -get_num_cached(request), request.arrival_time, j)
 
         order = sorted(range(len(reqs)), key=rank)
         if order == list(range(len(reqs))):

@@ -10,6 +10,7 @@ without having to populate the KV cache.
 import time
 
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
 
 from .utils import create_requests, create_scheduler
 
@@ -90,16 +91,15 @@ def test_reorder_does_not_query_kv_connector():
     # state), so ranking must not call them; admission does that once.
     from tests.v1.kv_connector.unit.utils import MockKVConfig
 
-    scheduler = create_scheduler(
-        scheduling_policy="peek-lpm",
-        enable_prefix_caching=True,
-        use_kv_connector=MockKVConfig(matched_tokens=32),
-    )
+    scheduler = _peek_scheduler(use_kv_connector=MockKVConfig(matched_tokens=32))
     calls = []
     scheduler.connector.get_num_new_matched_tokens = lambda *a: calls.append(a)
     for r in create_requests(num_requests=3, num_tokens=40):
         scheduler.add_request(r)
+    ids = [r.request_id for r in scheduler.waiting]
+    _stub_hits(scheduler, {ids[2]: 16})
     scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler)[0] == ids[2]  # the reorder did run
     assert calls == []
 
 
@@ -145,3 +145,58 @@ def test_max_wait_zero_disables_bound():
     _stub_hits(scheduler, {ids[1]: 16})
     scheduler._reorder_waiting_peek_lpm()
     assert _order(scheduler) == [ids[1], ids[0]]
+
+
+def test_ties_follow_arrival_not_a_previous_reorder():
+    # A request moved ahead by an earlier hit does not keep its place once the
+    # hit is gone: equal hits fall back to arrival order.
+    scheduler = _peek_scheduler()
+    old, new = create_requests(num_requests=2, num_tokens=40)
+    old.arrival_time, new.arrival_time = 1.0, 2.0
+    scheduler.peek_lpm_max_wait_s = 0.0
+    for r in (old, new):
+        scheduler.add_request(r)
+    _stub_hits(scheduler, {new.request_id: 16})
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == [new.request_id, old.request_id]
+    _stub_hits(scheduler, {})  # the hit was evicted
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == [old.request_id, new.request_id]
+
+
+def test_blocked_and_partial_requests_keep_their_slots():
+    scheduler = _peek_scheduler()
+    reqs = create_requests(num_requests=5, num_tokens=40)
+    for r in reqs:
+        scheduler.add_request(r)
+    ids = [r.request_id for r in reqs]
+    reqs[1].status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    reqs[3].num_computed_tokens = 16
+    _stub_hits(scheduler, {ids[4]: 32, ids[2]: 16})
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == [ids[4], ids[1], ids[2], ids[3], ids[0]]
+
+
+def test_schedule_admits_deepest_prefix_first():
+    # Through schedule(): with room for one request, the deepest hit is
+    # admitted even though it arrived last.
+    scheduler = _peek_scheduler(max_num_seqs=1)
+    reqs = create_requests(num_requests=3, num_tokens=40)
+    for r in reqs:
+        scheduler.add_request(r)
+    _stub_hits(scheduler, {reqs[2].request_id: 16})
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == [reqs[2].request_id]
+
+
+def test_schedule_skips_reorder_when_nothing_can_be_admitted():
+    scheduler = _peek_scheduler(max_num_seqs=1)
+    first, *rest = create_requests(num_requests=3, num_tokens=40)
+    scheduler.add_request(first)
+    scheduler.schedule()  # first now runs and fills the only slot
+    for r in rest:
+        scheduler.add_request(r)
+    probed = []
+    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
+    scheduler.schedule()
+    assert probed == []
