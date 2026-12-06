@@ -23,6 +23,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
+from vllm.model_executor import kernel_packages
 from vllm.platforms import current_platform
 
 try:
@@ -436,6 +437,7 @@ def compute_env_and_config_hashes(
     stay in sync.
     """
     env_factors = envs.compile_factors()
+    env_factors["kernel_packages"] = kernel_packages.compile_factors()
     env_hash = hash_factors(env_factors)
     config_factors = vllm_config.compile_factors()
     config_hash = hash_factors(config_factors)

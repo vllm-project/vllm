@@ -210,7 +210,8 @@ class IrOp:
 
         # By default, fake routes directly to native,
         # can be overridden by register_fake
-        self._fake_fn = native_impl
+        # unwrap: shape inference runs the function, not what a decorator picks
+        self._fake_fn = inspect.unwrap(native_impl)
 
         # torch registration (resolve ``torch.ops`` subtree from ``lib.ns``)
         lib = vllm_ir_torch_lib
@@ -658,9 +659,10 @@ class IrOpImpl:
         Source file contents do not change so we cache uuid.
         TODO(luka): Cache the file hash as multiple impls are likely in the same file.
         """
-        sources = [Path(inspect.getfile(self.impl_fn))]
+        # unwrap: a decorated implementation is hashed by its own file
+        sources = [Path(inspect.getfile(inspect.unwrap(self.impl_fn)))]
         if self.functional_impl is not None:
-            sources.append(Path(inspect.getfile(self.functional_impl)))
+            sources.append(Path(inspect.getfile(inspect.unwrap(self.functional_impl))))
         return hash_source(*sources)
 
     def func_impl_fn(self, *args, **kwargs) -> Any:
