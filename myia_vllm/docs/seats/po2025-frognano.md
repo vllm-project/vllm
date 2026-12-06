@@ -62,36 +62,52 @@ passent par le hub `192.168.0.50:3000`, qui route `frognano-4b → frognano@frog
 (`diagnostics.config_loaded.stale`) : une délégation qui doit prouver le câblage **courant** se
 joue depuis un **processus hôte neuf**, et la preuve se lit dans son journal
 (`Agent created: <preset> (model=frognano-4b-thinking, …)`, `12 models ready`).
-**Banc 3 bras du 06/12 — la piste d'échantillonnage est FERMÉE, et la chaîne n'est pas
-équivalente au direct.** Point de départ : une mission comptable sur un item (filtrage à deux
-conditions sur 62 lignes du journal du hub, 6 réponses attendues, un hôte neuf par passe)
-donnait **1 passe exacte sur 3** en chaîne de presets contre **3/3** en direct — rappel 6/6
-partout, mais 2 puis 4 lignes **parasites** dans la chaîne, toutes ne remplissant qu'une des deux
-conditions. Le banc a tranché sur les **76 items texte** (code 30, fr 15, qa 20, niah 11 ; les 15
-items outils exigent des définitions OpenAI `tools` que `call_agent` ne transporte pas),
-instrument figé `mech_bench_v3b_20261203.py` (sha256 `5f165ea4…`), 2 passes par bras, graines
-62/63, `--max-tokens` 4096 = le budget réel des presets, 1 worker, critère figé **avant** lecture
-des scores (« retenu si moyenne ≥ (a) − 7 **et** aucun `content` vide ») :
+**Banc 5 bras du 06/12 — le prompt de résumeur porte l'écart ; la chaîne atteint le direct dès
+qu'elle cesse de se présenter comme un résumeur.** Point de départ : une mission comptable sur un
+item (filtrage à deux conditions sur 62 lignes du journal du hub, 6 réponses attendues, un hôte
+neuf par passe) donnait **1 passe exacte sur 3** en chaîne de presets contre **3/3** en direct —
+rappel 6/6 partout, mais 2 puis 4 lignes **parasites** dans la chaîne, toutes ne remplissant
+qu'une des deux conditions. Le banc a tranché sur les **76 items texte** (code 30, fr 15, qa 20,
+niah 11 ; les 15 items outils exigent des définitions OpenAI `tools` que `call_agent` ne transporte
+pas), instrument figé `mech_bench_v3b_20261203.py` (sha256 `5f165ea4…`), 2 passes par bras,
+graines 62/63, `--max-tokens` 4096 = le budget réel des presets, 1 worker, critère figé **avant**
+lecture des scores (« retenu si moyenne ≥ (a) − 7 **et** aucun `content` vide ») :
 
-| bras | passes | moyenne /76 | écart à (a) | vides | verdict |
-| --- | --- | --- | --- | --- | --- |
-| (a) direct aux réglages servis | 72 · 70 | 71,0 | — | 1 (f07 coupé) | référence |
-| (b) chaîne `mini-summarizer` telle quelle | 68 · 66 | 67,0 | −4,0 | 1 (f03) | WARN |
-| (c) chaîne + échantillonnage servi (T 1,0 / top_p 0,95 / pp 0) | 64 · 63 | 63,5 | −7,5 | 0 | WARN |
+| bras | configuration de la chaîne | passes | moyenne /76 | écart à (a) | vides | verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| (a) direct aux réglages servis | — | 72 · 70 | 71,0 | — | 1 (f07 coupé) | référence |
+| (b) preset tel quel : prompt résumeur + T 0,70 / pp 1,5 | | 68 · 66 | 67,0 | −4,0 | 1 (f03) | WARN |
+| (c) prompt résumeur + échantillonnage servi (T 1,0 / top_p 0,95 / pp 0) | | 64 · 63 | 63,5 | −7,5 | 0 | WARN |
+| (d) prompt **neutre** + réglages du preset | | 70 · 70 | 70,0 | −1,0 | 3 (runaways) | WARN |
+| (e) prompt **neutre** + réglages servis | | 74 · 66 | **70,0** | −1,0 | **0** | **RETAINED** |
 
-L'échantillonnage n'est pas le frein : **remettre la chaîne aux réglages servis la rend pire de
-3,5 items**. Les écarts appariés ne sont pas significatifs (p = 0,34 / 0,39 / 0,057 / 0,092 ; le
-bruit du bras direct vaut déjà 2 items) — la chaîne n'est donc pas « mauvaise », elle n'est pas
-meilleure et porte un risque propre. Les pertes stables sont typées et se lisent dans les
-sorties : recopie d'une longue énumération ordonnée (table des chiffres romains corrompue dans
-**4/4** passes chaîne, juste 2/2 en direct), contraintes de comptage exact (5 mots, 10 voyelles),
-et un **refus** sur un NIAH (« je ne peux pas fournir le code d'accès ») en (c). Le seul
-`content` vide est un runaway qui a consommé les 4096 tokens en 96,4 s ; la même invite, autre
-passe, répond en 124 tokens et juste ⇒ **un vide se rejoue, ce n'est pas un échec qualité**.
-Reste à départager avant un repointage : le prompt système de résumeur et l'entrée de modèle
-(`frognano-4b-thinking`), que (b)/(c) changent tous deux à la fois — un bras (d) « même modèle,
-prompt neutre » le ferait. En pratique, la règle du 29/11 tient toujours : **un seul critère par
-appel**.
+**Les deux facteurs du preset se paient séparément.** Le **prompt système de résumeur** coûte
+3,0 items à réglages du preset ((b) → (d)) et 6,5 items à réglages servis ((c) → (e)) ; c'est
+**le** porteur de l'écart. L'**échantillonnage du preset** (`temperature 0,70` +
+`presence_penalty 1,5`) coûte 3,5 items sous le prompt de résumeur ((b) → (c)) et **0** avec un
+prompt neutre ((d) → (e)) — la piste d'échantillonnage seule était donc une fausse piste.
+**Mécanisme lu dans les sorties** : le prompt de résumeur **raccourcit** les réponses (p90 = 307
+tokens en (b) contre 577-645 en (d)/(e) ; total 14 849 tokens en (b) contre 22 401-28 715 en
+(d)/(e)), et c'est cette brièveté qui perd les items de recopie et de comptage : table des chiffres
+romains re-tapée avec « X » dupliqué dans les **quatre** bras à prompt résumeur ou à
+échantillonnage du preset (juste 2/2 en direct), comptage exact (5 mots, 10 voyelles) qui glisse
+sous le prompt de résumeur, hallucination factuelle (« la Terre ») à T 1,0 **sous** le prompt de
+résumeur, **refus** sur un NIAH (« je ne peux pas fournir le code d'accès ») en (c). Pertes
+stables (échec dans les 2 passes du bras, réussite dans les 2 passes directes) : (b) {c09, q16} ·
+(c) {c09, f06, f11, q11} · (d) {c09} · **(e) aucune**. Réserve de bruit : les 2 passes de (e) sont
+74 et 66 — écart 8, soit le plancher de bruit connu de 7 items ; « RETENU » est la lettre de la
+règle, la lecture honnête est « aucune perte stable, aucun vide », pas « égal au direct ». Un
+`content` vide reste un runaway qui a consommé les 4096 tokens (96-99 s) ; en (d) il ne se rejoue
+pas (c19 : 2/2), en (b) il se rejoue (f03 : answered en 124 tokens, autre passe).
+**Demande à roo-extensions (#362, leur infra)** : au repointage des 4 presets vers l'alias `mini`,
+mettre aussi leur prompt système en cohérence avec le rôle réel — un prompt **d'instruction**
+(« Answer the user's request exactly and concisely ») et `presence_penalty 0` pour les presets qui
+extraient des listes verbatim ; le prompt de résumeur et le `pp 1,5` restent justes pour un
+résumé. `top_k` n'est **pas** settable par `agent_spec` (`SamplingSpec` en `extra="forbid"`, et un
+`top_k` refusé **rejette le spec entier**) : il reste dans l'`extra_body` global (serveur en
+`top_k 20`). Portée : **seul `mini-summarizer` est mesuré** ; les 3 autres presets partagent le
+même prompt de résumeur, donc le constat leur est *probablement* applicable — inférence, pas
+mesure. En pratique, la règle du 29/11 tient toujours : **un seul critère par appel**.
 **Thinking ON par défaut — deuxième mesure du 03/12, qui corrige le réglage de 06:20Z.** C'est
 le défaut du template vendeur (`chat_template.jinja:149` ne code que la branche `false`) et le
 **seul** mode où SenseNova bat FrogNano :
