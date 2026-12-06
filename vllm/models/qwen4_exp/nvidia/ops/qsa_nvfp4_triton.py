@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton QSA attention over the NVFP4 KV cache for SM12x, where FlashInfer's
-release wheels have none. Reads the cache rows `qsa_nvfp4._store_qat_row`
-writes: packed E2M1, then one E4M3 scale per 16 values."""
+"""Triton QSA attention over the NVFP4 KV cache, used on SM12x. Reads the
+cache rows `qsa_nvfp4._store_qat_row` writes: packed E2M1, then one E4M3
+scale per 16 values."""
 
 import functools
 
@@ -49,9 +49,8 @@ def _e2m1_to_fp16(packed):
 
 @triton.jit
 def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
-    """Even- and odd-dim FP16 halves, `[len(rows), HEAD_DIM // 2]` each, of the
-    `_store_qat_row` rows at `rows`; invalid rows read as zeros. E2M1 times
-    E4M3 is exact in FP16."""
+    """Even- and odd-dim FP16 halves of the `_store_qat_row` rows at `rows`,
+    zeros where not `valid`. E2M1 times E4M3 is exact in FP16."""
     pairs = tl.arange(0, HEAD_DIM // 2)
     packed = tl.load(rows[:, None] + pairs[None, :], mask=valid[:, None], other=0)
     # One 16-byte load of the row's scales, broadcast to the 8 pairs each covers.
@@ -111,17 +110,14 @@ def _qsa_nvfp4_splitk_kernel(
     HEAD_DIM: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
-    NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
-    """Split-K sparse GQA over an NVFP4 cache, in even/odd-dim halves:
-    scores = Q_even K_even + Q_odd K_odd and O = [P V_even, P V_odd]. The
-    halves never go through a join/reshape before tl.dot, which Triton 3.8
-    lowers wrongly for P V with BLOCK_N = 16."""
+    """Split-K sparse GQA over an NVFP4 cache in even/odd-dim halves: scores =
+    Q_even K_even + Q_odd K_odd, O = [P V_even, P V_odd]. Joining the halves
+    before tl.dot(P, V) miscompiles in Triton 3.8 at BLOCK_N 16."""
     HALF: tl.constexpr = HEAD_DIM // 2
-    TOPK: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
@@ -155,8 +151,7 @@ def _qsa_nvfp4_splitk_kernel(
 
     k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
     v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
-    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
-    for tile in range(split_id, tile_end, NUM_SPLITS):
+    for tile in range(split_id, tl.cdiv(valid_count, BLOCK_N), NUM_SPLITS):
         selected_token = qsa_selected_tokens(
             block_ids_ptr + row * stride_block_ids_row,
             position,
@@ -257,29 +252,121 @@ def _qsa_nvfp4_splitk_kernel(
 
 
 _NUM_WARPS = 4
-_CTAS_PER_SM = 3  # at either BLOCK_N
-# Holds split launches to 3 CTAs per SM (the 32-split variant would take 172
-# registers); the single-split kernel is faster uncapped.
+_CTAS_PER_SM = 3
+# Keeps split launches at 3 CTAs per SM; the single-split kernel is faster
+# uncapped.
 _SPLIT_MAX_REGISTERS = 168
 
 
-@functools.cache
-def _device_config(device_index: int) -> tuple[int, int]:
-    """(BLOCK_N, SM count). GB10 (SM121, LPDDR5X) is faster with 16-token
-    tiles, the GDDR7 SM120 parts with 32."""
-    block_n = 16 if current_platform.is_device_capability(121, device_index) else 32
-    return block_n, current_platform.num_compute_units(device_index)
-
-
 def _launch_config(
-    num_rows: int, num_kv_heads: int, selection_width: int, device_index: int
-) -> tuple[int, int, int]:
-    """(BLOCK_N, num_tiles, num_splits): split the selection until the grid
-    fills one wave, in powers of two up to 64, then at most one split per tile."""
-    block_n, num_sms = _device_config(device_index)
-    num_tiles = cdiv(selection_width, block_n)
+    num_rows: int, num_kv_heads: int, selection_width: int
+) -> tuple[int, int]:
+    """(BLOCK_N, NUM_SPLITS): power-of-two splits, up to 64 and one per tile,
+    until the grid fills one wave."""
+    # GB10 (SM121, LPDDR5X) is faster with 16-token tiles, SM120 (GDDR7) with 32.
+    BLOCK_N = 16 if current_platform.is_device_capability(121) else 32
+    num_sms = current_platform.num_compute_units()
     target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
-    return block_n, num_tiles, min(1 << (target.bit_length() - 1), 64, num_tiles)
+    return BLOCK_N, min(
+        1 << (target.bit_length() - 1), 64, cdiv(selection_width, BLOCK_N)
+    )
+
+
+def _launch(
+    q,
+    k,
+    v,
+    block_ids,
+    table,
+    token_to_req,
+    positions,
+    compress_ratio,
+    out,
+    gate,
+    config: tuple[int, int],
+    warmup: bool = False,
+) -> None:
+    """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
+    split-K kernel and its merge."""
+    BLOCK_N, NUM_SPLITS = config
+    num_rows, NUM_QUERY_HEADS, HEAD_DIM = q.shape
+    num_kv_heads = k.shape[2]
+    GROUP_SIZE = NUM_QUERY_HEADS // num_kv_heads
+    partial_output = partial_lse = out
+    if NUM_SPLITS > 1:
+        partial_output, partial_lse = (
+            TritonWarmupTensor(torch.float32, shape=shape)
+            if warmup
+            else torch.empty(shape, dtype=torch.float32, device=q.device)
+            for shape in (
+                (NUM_SPLITS, *q.shape),
+                (NUM_SPLITS, num_rows, NUM_QUERY_HEADS),
+            )
+        )
+
+    def launcher(kernel, grid):
+        return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
+
+    use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
+    launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
+        q,
+        k,
+        v,
+        block_ids,
+        positions,
+        table,
+        token_to_req,
+        partial_output,
+        partial_lse,
+        out,
+        gate,
+        HEAD_DIM**-0.5,
+        q.stride(0),
+        q.stride(1),
+        *k.stride()[:3],
+        block_ids.stride(0),
+        table.stride(0),
+        out.stride(0),
+        out.stride(1),
+        gate.stride(0),
+        gate.stride(1),
+        num_rows,
+        k.shape[0],
+        table.shape[0],
+        BLOCK_TOPK=block_ids.shape[1],
+        COMPRESS_RATIO=compress_ratio,
+        PAGE_SIZE=k.shape[1],
+        PAGE_TABLE_WIDTH=table.shape[1],
+        GROUP_SIZE=GROUP_SIZE,
+        HEAD_DIM=HEAD_DIM,
+        NUM_QUERY_HEADS=NUM_QUERY_HEADS,
+        NUM_SPLITS=NUM_SPLITS,
+        BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
+        BLOCK_N=BLOCK_N,
+        num_warps=_NUM_WARPS,
+        num_stages=2,
+        maxnreg=_SPLIT_MAX_REGISTERS if NUM_SPLITS > 1 else None,
+        launch_pdl=use_pdl,
+    )
+    if NUM_SPLITS > 1:
+        launcher(_qsa_merge_splitk_kernel, (num_rows, NUM_QUERY_HEADS))(
+            partial_output,
+            partial_lse,
+            out,
+            gate,
+            out.stride(0),
+            out.stride(1),
+            gate.stride(0),
+            gate.stride(1),
+            num_rows,
+            HEAD_DIM=HEAD_DIM,
+            NUM_QUERY_HEADS=NUM_QUERY_HEADS,
+            NUM_SPLITS=NUM_SPLITS,
+            BLOCK_SPLITS=triton.next_power_of_2(NUM_SPLITS),
+            num_warps=2,
+            num_stages=1,
+            launch_pdl=use_pdl,
+        )
 
 
 def qsa_nvfp4_triton(
@@ -294,92 +381,27 @@ def qsa_nvfp4_triton(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention with the Triton split-K kernel (used on SM12x)."""
-    num_rows, num_heads, head_dim = q.shape
-    num_kv_heads = k.shape[2]
+    """NVFP4 QSA paged attention with the Triton split-K kernel."""
     assert k.stride() == v.stride() and k.stride(3) == 1
     assert positions.dtype == torch.int64
-    gate = gate.view_as(q)
-    if not num_rows:
+    if not q.shape[0]:
         return
-    block_topk = block_ids.shape[1]
-    block_n, num_tiles, num_splits = _launch_config(
-        num_rows,
-        num_kv_heads,
-        qsa_selection_width(block_topk, compress_ratio),
-        q.device.index,
-    )
-    if num_splits == 1:
-        partial_output = partial_lse = out
-    else:
-        partial_output = torch.empty(
-            (num_splits, *q.shape), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (num_splits, num_rows, num_heads), dtype=torch.float32, device=q.device
-        )
-    use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
-    group_size = num_heads // num_kv_heads
-    _qsa_nvfp4_splitk_kernel[(num_rows, num_kv_heads, num_splits)](
+    selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+    config = _launch_config(q.shape[0], k.shape[2], selection_width)
+    gate = gate.view_as(q)
+    _launch(
         q,
         k,
         v,
         block_ids,
-        positions,
         table,
         token_to_req,
-        partial_output,
-        partial_lse,
+        positions,
+        compress_ratio,
         out,
         gate,
-        head_dim**-0.5,
-        q.stride(0),
-        q.stride(1),
-        *k.stride()[:3],
-        block_ids.stride(0),
-        table.stride(0),
-        out.stride(0),
-        out.stride(1),
-        gate.stride(0),
-        gate.stride(1),
-        num_rows,
-        k.shape[0],
-        table.shape[0],
-        BLOCK_TOPK=block_topk,
-        COMPRESS_RATIO=compress_ratio,
-        PAGE_SIZE=k.shape[1],
-        PAGE_TABLE_WIDTH=table.shape[1],
-        GROUP_SIZE=group_size,
-        HEAD_DIM=head_dim,
-        NUM_QUERY_HEADS=num_heads,
-        NUM_SPLITS=num_splits,
-        NUM_TILES=num_tiles,
-        BLOCK_M=triton.next_power_of_2(group_size),
-        BLOCK_N=block_n,
-        num_warps=_NUM_WARPS,
-        num_stages=2,
-        maxnreg=_SPLIT_MAX_REGISTERS if num_splits > 1 else None,
-        launch_pdl=use_pdl,
+        config,
     )
-    if num_splits > 1:
-        _qsa_merge_splitk_kernel[(num_rows, num_heads)](
-            partial_output,
-            partial_lse,
-            out,
-            gate,
-            out.stride(0),
-            out.stride(1),
-            gate.stride(0),
-            gate.stride(1),
-            num_rows,
-            HEAD_DIM=head_dim,
-            NUM_QUERY_HEADS=num_heads,
-            NUM_SPLITS=num_splits,
-            BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-            num_warps=2,
-            num_stages=1,
-            launch_pdl=use_pdl,
-        )
 
 
 def warmup_qsa_nvfp4_triton(
@@ -390,22 +412,21 @@ def warmup_qsa_nvfp4_triton(
     block_topk: int,
     compress_ratio: int,
 ) -> tuple[int, ...]:
-    """Warm every split count qsa_nvfp4_triton can pick."""
+    """Compile every split count qsa_nvfp4_triton can pick."""
     cache_head_size = kv_cache.shape[-1] // 2
     head_dim = cache_head_size * 16 // 9  # inverts nvfp4_kv_cache_full_dim
     key_cache = kv_cache.transpose(1, 2)[..., :cache_head_size]
-    num_kv_heads = key_cache.shape[2]
-    group_size = num_query_heads // num_kv_heads
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    profiles = {
-        _launch_config(num_rows, num_kv_heads, selection_width, kv_cache.device.index)
-        for num_rows in range(1, 8193)
-    }
+    configs = sorted(
+        {
+            _launch_config(num_rows, key_cache.shape[2], selection_width)
+            for num_rows in range(1, 8193)
+        }
+    )
     # Batch and pool sizes are runtime bounds (do_not_specialize); strides and
     # dtypes match serving.
     num_rows = 16
-    q_shape = (num_rows, num_query_heads, head_dim)
-    q = TritonWarmupTensor(torch.bfloat16, shape=q_shape)
+    q = TritonWarmupTensor(torch.bfloat16, shape=(num_rows, num_query_heads, head_dim))
     cache = TritonWarmupTensor(
         torch.uint8, shape=tuple(key_cache.shape), strides=tuple(key_cache.stride())
     )
@@ -414,85 +435,22 @@ def warmup_qsa_nvfp4_triton(
         shape=tuple(block_table.shape),
         strides=tuple(block_table.stride()),
     )
-    out = TritonWarmupTensor(torch.bfloat16, shape=q_shape)
-    gate = TritonWarmupTensor(torch.bfloat16, shape=q_shape)
-    row_stride = num_query_heads * head_dim
-    warmed = []
-    for block_n, num_tiles, num_splits in sorted(profiles):
-        if num_splits == 1:
-            partial_output = partial_lse = out
-        else:
-            partial_output = TritonWarmupTensor(
-                torch.float32, shape=(num_splits, *q_shape)
-            )
-            partial_lse = TritonWarmupTensor(
-                torch.float32, shape=(num_splits, num_rows, num_query_heads)
-            )
-        use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
-        _qsa_nvfp4_splitk_kernel.warmup(
+    for config in configs:
+        _launch(
             q,
             cache,
             cache,
             TritonWarmupTensor(torch.int32, shape=(num_rows, block_topk)),
-            TritonWarmupTensor(torch.int64, shape=(num_rows,)),
             table,
             TritonWarmupTensor(torch.int32, shape=(num_rows,)),
-            partial_output,
-            partial_lse,
-            out,
-            gate,
-            head_dim**-0.5,
-            row_stride,
-            head_dim,
-            *key_cache.stride()[:3],
-            block_topk,
-            block_table.stride(0),
-            row_stride,
-            head_dim,
-            row_stride,
-            head_dim,
-            num_rows,
-            kv_cache.shape[0],
-            num_rows,
-            BLOCK_TOPK=block_topk,
-            COMPRESS_RATIO=compress_ratio,
-            PAGE_SIZE=key_cache.shape[1],
-            PAGE_TABLE_WIDTH=block_table.shape[1],
-            GROUP_SIZE=group_size,
-            HEAD_DIM=head_dim,
-            NUM_QUERY_HEADS=num_query_heads,
-            NUM_SPLITS=num_splits,
-            NUM_TILES=num_tiles,
-            BLOCK_M=triton.next_power_of_2(group_size),
-            BLOCK_N=block_n,
-            num_warps=_NUM_WARPS,
-            num_stages=2,
-            maxnreg=_SPLIT_MAX_REGISTERS if num_splits > 1 else None,
-            launch_pdl=use_pdl,
-            grid=(num_rows, num_kv_heads, num_splits),
+            TritonWarmupTensor(torch.int64, shape=(num_rows,)),
+            compress_ratio,
+            q,
+            q,
+            config,
+            warmup=True,
         )
-        if num_splits > 1:
-            _qsa_merge_splitk_kernel.warmup(
-                partial_output,
-                partial_lse,
-                out,
-                gate,
-                row_stride,
-                head_dim,
-                row_stride,
-                head_dim,
-                num_rows,
-                HEAD_DIM=head_dim,
-                NUM_QUERY_HEADS=num_query_heads,
-                NUM_SPLITS=num_splits,
-                BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-                num_warps=2,
-                num_stages=1,
-                launch_pdl=use_pdl,
-                grid=(num_rows, num_query_heads),
-            )
-        warmed.append(num_splits)
-    return tuple(warmed)
+    return tuple(NUM_SPLITS for _, NUM_SPLITS in configs)
 
 
 __all__ = [

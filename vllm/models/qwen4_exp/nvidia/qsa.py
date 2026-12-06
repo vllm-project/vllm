@@ -445,16 +445,12 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
-        # SM12x uses the Triton split-K kernel for NVFP4 KV: FlashInfer's
-        # release wheels have no NVFP4 QSA kernel there.
-        self.triton_nvfp4 = False
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
             if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10, 12):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
-            self.triton_nvfp4 = cap.major == 12
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
         )
@@ -527,7 +523,7 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
-            if self.triton_nvfp4:
+            if current_platform.is_device_capability_family(120):
                 qsa_nvfp4_triton(
                     query,
                     key_cache,

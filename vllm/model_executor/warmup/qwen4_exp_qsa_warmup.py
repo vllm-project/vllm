@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -30,10 +31,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
         elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
-            if layer.impl.triton_nvfp4:
-                nvfp4_owner = nvfp4_owner or layer
-            elif not layer.impl.is_nvfp4:
+            if not layer.impl.is_nvfp4:
                 owner = owner or layer
+            elif current_platform.is_device_capability_family(120):
+                nvfp4_owner = nvfp4_owner or layer
     if indexer is None:
         return
 

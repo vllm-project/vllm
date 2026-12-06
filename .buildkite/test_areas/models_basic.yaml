@@ -600,8 +600,10 @@ steps:
   depends_on:
   - arm64-image-build
   source_file_dependencies:
-  - vllm/models/qwen4_exp/nvidia/
-  - vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+  - vllm/models/qwen4_exp/nvidia/qsa.py
   - tests/models/qwen4_exp/test_qsa_reference.py
   working_dir: "/vllm-workspace/"
   commands:
