@@ -3377,6 +3377,29 @@ class rocm_aiter_ops:
 
         return "quant_dtype_a" in inspect.signature(fused_moe).parameters
 
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
+        """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
+
+        Added in https://github.com/ROCm/aiter/pull/7019 (block scales) and
+        https://github.com/ROCm/aiter/pull/7361 (per-tensor and per-channel
+        scales), both >=0.1.30. Older AITER accepts the argument and drops it.
+        """
+        try:
+            from aiter import QuantType
+            from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES
+        except ImportError:
+            return False
+
+        fp8_quant_types = {
+            QuantType.per_1x128,
+            QuantType.per_Token,
+            QuantType.per_Tensor,
+        }
+        return fp8_quant_types.issubset(RUNTIME_SILU_LIMIT_QUANT_TYPES)
+
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:
         """Probe AITER's CSV-backed DSV4 native-I384 FHMoE contract."""
