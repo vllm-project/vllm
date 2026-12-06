@@ -20,6 +20,9 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_sc
 
 from ..configs import ErgoConfig
 
+# Below this many rows GEMM-RS is no faster than `wo` + reduce-scatter.
+_GEMM_RS_MIN_ROWS = 768
+
 
 class ErgoAttention(nn.Module):
     def __init__(
@@ -30,7 +33,10 @@ class ErgoAttention(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
         sequence_parallel: bool = False,
+        gemm_rs: bool = False,
     ) -> None:
+        """With `gemm_rs`, `wo` runs fused with the sequence-parallel
+        reduce-scatter when the GEMM-RS kernel can run it."""
         super().__init__()
         self.head_dim = config.head_dim
         self.sequence_parallel = sequence_parallel
@@ -53,6 +59,17 @@ class ErgoAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.wo",
         )
+        self.gemm_rs = None
+        if gemm_rs:
+            from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
+                get_gemm_rs_ar,
+            )
+
+            kernel = get_gemm_rs_ar()
+            if kernel.can_run(self.wo):
+                self.gemm_rs = kernel
+            else:
+                kernel.warn_incompatible_projection()
         self.q_size = self.wqkv.num_heads * self.head_dim
         self.kv_size = self.wqkv.num_kv_heads * self.head_dim
         self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
@@ -109,5 +126,12 @@ class ErgoAttention(nn.Module):
             None if rope is None else positions,
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
+        output = self.attn(q, k, v)
+        if (
+            self.gemm_rs is not None
+            and output.shape[0] >= _GEMM_RS_MIN_ROWS
+            and self.gemm_rs.should_run(output)
+        ):
+            return self.gemm_rs.apply(output, self.wo)
+        output, _ = self.wo(output)
         return sp_reduce_scatter(output) if self.sequence_parallel else output

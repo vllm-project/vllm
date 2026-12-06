@@ -373,6 +373,7 @@ steps:
   - vllm/models/ergo/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/models/common/ops/sequence_parallel.py
+  - vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
   - tests/models/ergo/test_mega_moe.py
   working_dir: "/vllm-workspace/"
   commands:

@@ -8,7 +8,8 @@ projection inputs. Module names follow the checkpoint.
 On MegaMoE with TP > 1 the residual stream is token-sharded over the TP group:
 each rank holds its `sp_shard` rows of the batch padded to a multiple of the TP
 size. TP-sharded projections all-gather their normed input and reduce-scatter
-their output; the norms, residual mixes and MoE layers run on the shard.
+their output; the norms, residual mixes and MoE layers run on the shard. With
+`VLLM_ENABLE_GEMM_RS=1` attention's `wo` runs fused with the reduce-scatter.
 """
 
 from collections.abc import Iterable
@@ -64,6 +65,7 @@ class ErgoDecoderLayer(nn.Module):
         layer_id: int,
         prefix: str,
         sequence_parallel: bool,
+        gemm_rs: bool,
     ) -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -79,6 +81,7 @@ class ErgoDecoderLayer(nn.Module):
             linear_quant_config,
             prefix=f"{prefix}.attention",
             sequence_parallel=sequence_parallel,
+            gemm_rs=gemm_rs,
         )
         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
@@ -153,6 +156,16 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = use_sequence_parallel(vllm_config)
+        gemm_rs = self.sequence_parallel and envs.VLLM_ENABLE_GEMM_RS
+        if gemm_rs:
+            from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
+                maybe_init_gemm_rs_ar,
+            )
+
+            # Collective: every TP rank takes the same decision.
+            gemm_rs = maybe_init_gemm_rs_ar(
+                vllm_config, N=config.hidden_size, all_reduce=False
+            )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -165,6 +178,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
                 sequence_parallel=self.sequence_parallel,
+                gemm_rs=gemm_rs,
             )
             for layer_id in range(config.num_hidden_layers)
         )

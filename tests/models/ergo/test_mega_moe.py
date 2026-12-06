@@ -183,6 +183,51 @@ def _mega_moe_layout(model) -> tuple[bool, list[bool]]:
     ]
 
 
+def _binds_gemm_rs(model) -> list[bool]:
+    """Per layer, whether attention's `wo` is bound to the GEMM-RS kernel."""
+    return [layer.attention.gemm_rs is not None for layer in model.model.layers]
+
+
+def _count_gemm_rs_calls(model) -> None:
+    """Counts the fused `wo` launches from here on."""
+    kernel = model.model.layers[0].attention.gemm_rs
+    apply, kernel.calls = kernel.apply, 0
+
+    def counted(*args):
+        kernel.calls += 1
+        return apply(*args)
+
+    kernel.apply = counted
+
+
+def _gemm_rs_calls(model) -> int:
+    return model.model.layers[0].attention.gemm_rs.calls
+
+
+def _check_fused_wo(model) -> None:
+    """Every layer's fused `wo` matches `wo` + `sp_reduce_scatter` on this
+    rank's rows of an 800-row step."""
+    from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    for layer in model.model.layers:
+        attn = layer.attention
+        x = torch.randn(
+            800,
+            attn.wo.input_size_per_partition,
+            generator=g,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        # Unit-scale outputs; the two GEMMs round their partials differently.
+        torch.testing.assert_close(
+            attn.gemm_rs.apply(x, attn.wo),
+            sp_reduce_scatter(attn.wo(x)[0]),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+
 def _prompt_logprobs(request_outputs) -> torch.Tensor:
     """The logprob of every prompt token after the first, over all prompts."""
     return torch.tensor(
@@ -245,6 +290,43 @@ def test_mega_moe_matches_deep_gemm_experts(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
     _assert_close(outputs["deep_gemm"], outputs["deep_gemm_mega_moe"])
+
+
+@_spawned_multi_gpu_test(num_gpus=2)
+def test_gemm_rs_fuses_wo(vllm_runner, tmp_path: Path, monkeypatch):
+    """Under TP with `VLLM_ENABLE_GEMM_RS=1`, attention's `wo` runs fused with
+    the reduce-scatter on steps of at least 768 rows and matches the unfused
+    projection."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # In-process engine core: all prompts are queued before the first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_ENABLE_GEMM_RS", "1")
+    _write_checkpoint(tmp_path)
+    g = torch.Generator().manual_seed(1)
+    # Prefilled together: one step of 800 rows.
+    prompts = [
+        TokensPrompt(
+            prompt_token_ids=torch.randint(
+                2, CONFIG["vocab_size"], (100,), generator=g
+            ).tolist()
+        )
+        for _ in range(8)
+    ]
+    with vllm_runner(
+        str(tmp_path),
+        tensor_parallel_size=2,
+        enable_expert_parallel=True,
+        moe_backend="deep_gemm_mega_moe",
+        **ENGINE_ARGS,
+    ) as llm:
+        bound = llm.llm.apply_model(_binds_gemm_rs)
+        assert bound == [[True] * CONFIG["num_hidden_layers"]] * 2, bound
+        llm.llm.apply_model(_count_gemm_rs_calls)
+        llm.llm.generate(prompts, SAMPLING_PARAMS)
+        # Every layer of the one prefill step, on both ranks.
+        calls = llm.llm.apply_model(_gemm_rs_calls)
+        assert calls == [CONFIG["num_hidden_layers"]] * 2, calls
+        llm.llm.apply_model(_check_fused_wo)
 
 
 def _dp_prompt_logprobs(
