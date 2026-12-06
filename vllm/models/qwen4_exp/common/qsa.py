@@ -8,7 +8,9 @@ from typing import ClassVar
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim
 from vllm.v1.attention.backend import (
@@ -36,11 +38,14 @@ def packed_qsa_block_size(
 
     In block-outermost (`BLNHC` / `BLHNC`) layouts, `_get_packed_kv_cache_groups`
     packs every QSA layer's main KV and compressed indexer pages into one block
-    row (including MTP QSA draft layers when enabled) and splits GDN layers into
-    groups that fit that row. Size the row to fit one GDN cycle per QSA layer
-    (`cdiv(num_gdn, num_target_qsa)`, e.g. 3 GDN states for Qwen4's 3:1 ratio),
-    keeping GDN block fill >= 95% across NVFP4/FP8/BF16 while shrinking pool
-    blocks and avoiding per-layer Mamba padding.
+    row (including MTP QSA draft layers on the last pipeline stage when enabled)
+    and splits GDN layers into groups that fit that row. On PP=1, size the row
+    to fit one GDN cycle per QSA layer (`cdiv(num_gdn, num_target_qsa)`, e.g. 3
+    GDN states for Qwen4's 3:1 ratio). Under PP > 1, account for per-stage
+    layer partitioning so the bottleneck stage stays QSA-bound after global
+    group projection. If the user configured a larger `--block-size`, round it
+    up to `lcm(alignment, compress_ratio)` so checkpoint and indexer alignment
+    invariants still hold.
     """
     text_config = vllm_config.model_config.hf_text_config
     if getattr(text_config, "indexer_n_heads", None) is None:
@@ -70,7 +75,38 @@ def packed_qsa_block_size(
         if spec_config is not None and spec_config.method == "mtp"
         else 0
     )
-    num_row_qsa = num_target_qsa + num_mtp_qsa
+
+    # Mirror make_layers / get_pp_indices across all pipeline stages so every
+    # PP rank derives the identical block size deterministically.
+    pp_size = max(
+        1, int(getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1))
+    )
+    if pp_size == 1:
+        stage_slices = [(0, len(layer_types))]
+    elif envs.VLLM_PP_LAYER_PARTITION is not None:
+        stage_slices = [
+            get_pp_indices(len(layer_types), rank, pp_size) for rank in range(pp_size)
+        ]
+    else:
+        partitions = get_default_pp_partition(len(layer_types), pp_size)
+        stage_slices = []
+        start = 0
+        for count in partitions:
+            stage_slices.append((start, start + count))
+            start += count
+
+    stage_row_qsa = [
+        sum(1 for t in layer_types[start:end] if t in QSA_LAYER_TYPES)
+        + (num_mtp_qsa if rank == pp_size - 1 else 0)
+        for rank, (start, end) in enumerate(stage_slices)
+    ]
+    stage_gdn = [
+        sum(1 for t in layer_types[start:end] if t == "linear_attention")
+        for start, end in stage_slices
+    ]
+    total_row_qsa = sum(stage_row_qsa)
+    max_stage_row_qsa = max(stage_row_qsa)
+    max_stage_gdn = max(stage_gdn)
 
     # Price NVFP4 using QSA's exact side-by-side [K, V] layout
     # (2 * nvfp4_kv_cache_full_dim(head_dim) per KV head) so packed sizing
@@ -99,17 +135,43 @@ def packed_qsa_block_size(
     else:
         return None
 
-    row_bytes_per_group = num_row_qsa * (
+    per_gdn_bytes = mamba_page_size if gdn_state_bytes is None else gdn_state_bytes
+    if per_gdn_bytes <= 0:
+        return None
+    qsa_bytes_per_group = (
         main_bytes_per_token * compress_ratio + indexer_head_dim * indexer_elem_bytes
     )
-    states_per_row = cdiv(num_gdn, num_target_qsa)
-    per_gdn_bytes = mamba_page_size if gdn_state_bytes is None else gdn_state_bytes
-    # Cover states_per_row GDN states as well as any single larger Mamba state
-    # (e.g. TP-replicated PLE at high TP).
-    target_row_bytes = max(states_per_row * per_gdn_bytes, mamba_page_size)
+    stage_row_bytes_per_group = max_stage_row_qsa * qsa_bytes_per_group
+    total_row_bytes_per_group = total_row_qsa * qsa_bytes_per_group
     step = math.lcm(alignment, compress_ratio)
-    step_bytes = (step // compress_ratio) * row_bytes_per_group
-    return step * cdiv(target_row_bytes, step_bytes)
+    stage_step_bytes = (step // compress_ratio) * stage_row_bytes_per_group
+
+    # Scale per-stage GDN packing target by pp_size and iterate until the
+    # projected per-stage GDN group size fits inside the bottleneck stage's
+    # QSA row (terminates in at most max_stage_gdn steps).
+    stage_states = cdiv(cdiv(num_gdn, num_target_qsa), pp_size)
+    while True:
+        # Cover stage_states GDN states as well as any single larger Mamba
+        # state (e.g. TP-replicated PLE at high TP).
+        target_row_bytes = max(stage_states * per_gdn_bytes, mamba_page_size)
+        block_size = step * cdiv(target_row_bytes, stage_step_bytes)
+        if pp_size == 1:
+            break
+        global_anchor_bytes = max(
+            (block_size // compress_ratio) * total_row_bytes_per_group,
+            mamba_page_size,
+        )
+        global_states_per_block = max(global_anchor_bytes // per_gdn_bytes, 1)
+        num_gdn_groups = cdiv(num_gdn, global_states_per_block)
+        projected_stage_states = cdiv(max_stage_gdn, num_gdn_groups)
+        if projected_stage_states <= stage_states:
+            break
+        stage_states = projected_stage_states
+
+    # Preserve a larger user-configured --block-size while aligning it up to
+    # backend, checkpoint, and indexer-compression requirements.
+    user_block_size = cache_config.block_size or 0
+    return step * cdiv(max(block_size, user_block_size), step)
 
 
 @dataclass
