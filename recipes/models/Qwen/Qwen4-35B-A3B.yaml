@@ -19,10 +19,11 @@ meta:
     810e: bf16
   hardware:
     b300: verified
+    b200: verified
     gb200: verified
     h200: verified
     h100: supported
-    rtx_pro_6000: supported
+    rtx_pro_6000: verified
     rtx_5090: verified
     dgx_spark_gb10: verified
     mi350x: verified
