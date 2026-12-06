@@ -200,7 +200,9 @@ def test_request_only_uses_tiers_ready_at_admission(
             manager.complete_store(new_keys, new, trigger=StoreTrigger.ON_COMPUTE)
             for _ in range(2):
                 manager.on_schedule_end(
-                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                    ScheduleEndContext(
+                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                    )
                 )
             assert tier.lookup(new_keys[0], new) is LookupResult.HIT
             evicting_keys = to_keys([300, 400])
@@ -211,13 +213,17 @@ def test_request_only_uses_tiers_ready_at_admission(
             assert tuple(output.keys_to_store) == tuple(evicting_keys)
             manager.complete_store(evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE)
             manager.on_schedule_end(
-                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                )
             )
             assert manager.lookup(new_keys[0], old) is LookupResult.MISS
             assert manager.lookup(new_keys[0], new) is LookupResult.HIT_PENDING
             for _ in range(2):
                 manager.on_schedule_end(
-                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                    ScheduleEndContext(
+                        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                    )
                 )
             assert manager.lookup(new_keys[0], new) is LookupResult.HIT
             manager.on_request_finished(old)
@@ -301,7 +307,9 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
         assert manager.lookup(keys[0], new) is LookupResult.HIT_PENDING
         for _ in range(2):
             manager.on_schedule_end(
-                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                ScheduleEndContext(
+                    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+                )
             )
         assert manager.lookup(keys[0], new) is LookupResult.HIT
         manager.on_request_finished(new)
