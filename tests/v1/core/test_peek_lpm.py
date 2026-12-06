@@ -7,9 +7,15 @@ the tests stub it with known values so they assert ordering deterministically
 without having to populate the KV cache.
 """
 
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+import torch
 
-from .utils import create_requests, create_scheduler
+from vllm.multimodal.inputs import PlaceholderRange
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import Request
+
+from .utils import EOS_TOKEN_ID, create_requests, create_scheduler
 
 
 def _peek_scheduler(**kw):
@@ -24,8 +30,8 @@ def _order(scheduler):
 
 def _stub_hits(scheduler, hits_by_id):
     """Make get_num_cached_tokens return a fixed per-request hit."""
-    scheduler.kv_cache_manager.get_num_cached_tokens = (
-        lambda req: hits_by_id.get(req.request_id, 0)
+    scheduler.kv_cache_manager.get_num_cached_tokens = lambda req: hits_by_id.get(
+        req.request_id, 0
     )
 
 
@@ -67,26 +73,6 @@ def test_ties_keep_arrival_order():
     assert _order(scheduler) == ids  # stable: unchanged
 
 
-def test_in_batch_dedup_defers_cold_siblings():
-    # Three requests share a 40-token cold prefix; one distinct cold request.
-    # The shared group keeps its pioneer; the two siblings defer to the tail.
-    scheduler = _peek_scheduler()
-    # Three identical cold prompts (share their whole 48-token head) + one with
-    # a genuinely different prompt.
-    shared = create_requests(
-        num_requests=3, num_tokens=48, same_prompt=True, req_ids=["s0", "s1", "s2"]
-    )
-    (distinct,) = create_requests(num_requests=1, num_tokens=48, req_ids=["d0"])
-    distinct.prompt_token_ids = [7] * 48  # not the [0]*48 the group shares
-    for r in [shared[0], shared[1], shared[2], distinct]:
-        scheduler.add_request(r)
-    _stub_hits(scheduler, {i: 0 for i in ["s0", "s1", "s2", "d0"]})  # all cold
-    scheduler._reorder_waiting_peek_lpm()
-    # Pioneer s0 and the distinct d0 keep arrival order up front; the two
-    # siblings s1, s2 defer to the tail.
-    assert _order(scheduler) == ["s0", "d0", "s1", "s2"]
-
-
 def test_matches_cached_prefix_sort_reference():
     # peek-lpm (no dedup case) == sorted by (-hit, arrival), vLLM's own
     # cache-aware ordering.
@@ -102,70 +88,83 @@ def test_matches_cached_prefix_sort_reference():
     assert _order(scheduler) == [ids[i] for i in ref]
 
 
-def test_multi_tier_adds_connector_hit_to_rank():
-    # A KV connector (CPU offload / remote tier) contributes cache hits beyond
-    # the GPU prefix; peek-lpm must rank by the combined GPU+external depth.
+def _cold_group_and_distinct():
+    """Three requests with one prompt (s0..s2) and one with another (d0)."""
+    shared = create_requests(
+        num_requests=3, num_tokens=48, same_prompt=True, req_ids=["s0", "s1", "s2"]
+    )
+    # create_requests gives request i the prompt [i] * num_tokens.
+    distinct = create_requests(num_requests=2, num_tokens=48, req_ids=["x", "d0"])[1]
+    return shared, distinct
+
+
+def test_in_batch_dedup_defers_cold_siblings():
+    # Cold requests sharing a prefix keep their first (the pioneer) in place;
+    # the siblings defer to the tail, behind the distinct cold request.
     scheduler = _peek_scheduler()
-    reqs = create_requests(num_requests=3, num_tokens=40)
-    for r in reqs:
+    shared, distinct = _cold_group_and_distinct()
+    for r in [*shared, distinct]:
         scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    # GPU hits say r0 is deepest; the connector says r2 is actually deepest
-    # once its offloaded tier is counted.
-    gpu = {ids[0]: 16, ids[1]: 0, ids[2]: 8}
-    _stub_hits(scheduler, gpu)
-    ext = {ids[0]: 0, ids[1]: 4, ids[2]: 32}  # external beyond GPU
-
-    class _Connector:
-        def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            return ext[request.request_id], False
-
-    scheduler.connector = _Connector()
+    _stub_hits(scheduler, {})  # all cold
     scheduler._reorder_waiting_peek_lpm()
-    # Totals: r0=16, r1=4, r2=40 -> order r2, r0, r1.
-    assert _order(scheduler) == [ids[2], ids[0], ids[1]]
+    assert _order(scheduler) == ["s0", "d0", "s1", "s2"]
 
 
-def test_connector_none_hit_is_treated_as_zero():
+def test_in_batch_dedup_skips_warm_requests():
+    # A request whose shared prefix is already cached is not a sibling to
+    # defer: it ranks by its hit like any other.
     scheduler = _peek_scheduler()
-    reqs = create_requests(num_requests=2, num_tokens=40)
-    for r in reqs:
+    shared, distinct = _cold_group_and_distinct()
+    for r in [*shared, distinct]:
         scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    _stub_hits(scheduler, {ids[0]: 5, ids[1]: 9})
-
-    class _Connector:
-        def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            return None, False  # connector not ready yet
-
-    scheduler.connector = _Connector()
+    _stub_hits(scheduler, {"s0": 32, "s1": 32, "s2": 32})
     scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == [ids[1], ids[0]]  # ranks by GPU hit alone
+    assert _order(scheduler) == ["s0", "s1", "s2", "d0"]
 
 
-def test_connector_error_falls_back_to_gpu_hit():
-    # A connector that raises must not crash the reorder; the request ranks by
-    # its GPU hit alone (the external tier simply does not contribute).
+def test_in_batch_dedup_respects_multimodal_inputs():
+    # Same placeholder tokens but different images share no KV, so none of
+    # them is a sibling to defer.
     scheduler = _peek_scheduler()
-    reqs = create_requests(num_requests=2, num_tokens=40)
-    for r in reqs:
+    reqs = create_requests(
+        num_requests=3,
+        num_tokens=48,
+        same_prompt=True,
+        mm_hashes_list=[["imgA"], ["imgB"], ["imgC"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=40)]] * 3,
+    )
+    _, distinct = _cold_group_and_distinct()
+    for r in [*reqs, distinct]:
         scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    _stub_hits(scheduler, {ids[0]: 5, ids[1]: 9})
-
-    class _Connector:
-        def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            raise RuntimeError("connector unavailable")
-
-    scheduler.connector = _Connector()
-    scheduler._reorder_waiting_peek_lpm()  # must not raise
-    assert _order(scheduler) == [ids[1], ids[0]]  # GPU hit alone
+    _stub_hits(scheduler, {})
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == ["0", "1", "2", "d0"]
 
 
-def test_live_connector_contributes_to_depth():
-    # Live wiring: a real KV connector built through vLLM's own factory (not a
-    # hand-rolled stub) is attached as scheduler.connector, and peek-lpm's depth
-    # helper adds its external hit to the GPU prefix.
+def test_reorder_handles_prompt_embeds_request():
+    # A request without prompt token ids must not break the reorder.
+    scheduler = _peek_scheduler()
+    a, b = create_requests(num_requests=2, num_tokens=40)
+    params = SamplingParams(max_tokens=4)
+    params.update_from_generation_config({}, EOS_TOKEN_ID)
+    embeds = Request(
+        request_id="embeds",
+        prompt_token_ids=None,
+        prompt_embeds=torch.zeros(40, 8),
+        sampling_params=params,
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, lambda x: repr(x).encode()),
+    )
+    for r in (a, embeds, b):
+        scheduler.add_request(r)
+    _stub_hits(scheduler, {b.request_id: 16})
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == [b.request_id, a.request_id, "embeds"]
+
+
+def test_reorder_does_not_query_kv_connector():
+    # Connector lookups are not side-effect-free (pins, RPCs, per-request
+    # state), so ranking must not call them; admission does that once.
     from tests.v1.kv_connector.unit.utils import MockKVConfig
 
     scheduler = create_scheduler(
@@ -173,27 +172,9 @@ def test_live_connector_contributes_to_depth():
         enable_prefix_caching=True,
         use_kv_connector=MockKVConfig(matched_tokens=32),
     )
-    assert scheduler.connector is not None
-    assert type(scheduler.connector).__name__ == "MockKVConnector"
-    (req,) = create_requests(num_requests=1, num_tokens=40)
-    _stub_hits(scheduler, {req.request_id: 8})  # GPU prefix = 8
-    # Depth = GPU(8) + external(32), via the live connector call.
-    assert scheduler._peek_cached_tokens(req) == 40
-
-
-def test_live_connector_not_ready_contributes_zero():
-    # A live connector that needs more time (returns None) contributes 0, so the
-    # depth falls back to the GPU prefix; once it is ready, the tier is counted.
-    from tests.v1.kv_connector.unit.utils import MockKVConfig
-
-    scheduler = create_scheduler(
-        scheduling_policy="peek-lpm",
-        enable_prefix_caching=True,
-        use_kv_connector=MockKVConfig(
-            matched_tokens=32, num_defers_before_matching=1
-        ),
-    )
-    (req,) = create_requests(num_requests=1, num_tokens=40)
-    _stub_hits(scheduler, {req.request_id: 8})
-    assert scheduler._peek_cached_tokens(req) == 8  # first query defers (None)
-    assert scheduler._peek_cached_tokens(req) == 40  # now the tier is counted
+    calls = []
+    scheduler.connector.get_num_new_matched_tokens = lambda *a: calls.append(a)
+    for r in create_requests(num_requests=3, num_tokens=40):
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    assert calls == []

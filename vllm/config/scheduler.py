@@ -207,10 +207,9 @@ class SchedulerConfig:
       value means earlier handling) and time of arrival deciding any ties).
     - "peek-lpm" means longest-prefix-match: the whole waiting queue is
       reordered each step so requests with the deepest cached prefix are
-      admitted first (ties by arrival), with cold requests that share a head
-      deferred behind one of them (in-batch prefix caching) (PEEK, Xie et al.
-      2026). The depth spans every tier -- the GPU prefix plus any KV-connector
-      / CPU-offload hit. Needs prefix caching; without it, runs as fcfs."""
+      admitted first (ties by arrival), and cold requests that share a prefix
+      defer behind the first of them (in-batch prefix caching). Needs prefix
+      caching; without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

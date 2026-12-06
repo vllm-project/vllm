@@ -461,14 +461,24 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
-        # peek-lpm: reorder the whole waiting queue each step by cached-prefix
-        # depth (PEEK). Pure Python, no native dependency. Needs a prefix cache
-        # to consult; without it, it stays in arrival (fcfs) order. Only a
-        # FCFS-style deque is reorderable.
+        # peek-lpm reorders the whole waiting queue by cached-prefix depth each
+        # step, so it needs a prefix cache to consult; without one it runs as
+        # fcfs.
         self.peek_lpm = (
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
         )
+        if self.policy == SchedulingPolicy.PEEK_LPM:
+            if not self.peek_lpm:
+                logger.warning(
+                    "Scheduling policy 'peek-lpm' needs prefix caching; "
+                    "falling back to arrival (fcfs) order."
+                )
+            if self.scheduler_config.cache_aware_admission_window:
+                logger.warning(
+                    "cache_aware_admission_window is ignored with scheduling "
+                    "policy 'peek-lpm', which reorders the whole waiting queue."
+                )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3176,38 +3186,19 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
 
-    # In-batch prefix caching thresholds (PEEK / sglang lpm): a request with at
-    # most this many cached tokens is "cold"; cold requests that share at least
-    # this long a prefix defer behind the first of them.
-    _PEEK_IN_BATCH_THRESHOLD = 32
-
-    def _peek_cached_tokens(self, request: Request) -> int:
-        """Cached-prefix depth for ranking, across tiers.
-
-        The GPU prefix (``get_num_cached_tokens``) plus, when a KV connector is
-        attached, its external hit beyond the GPU prefix (CPU offload / remote
-        store) -- the multi-tier analogue of a HiCache host hit. Both are
-        side-effect-free probes (no references, no blocks, no load); a connector
-        that cannot answer yet (``None``) contributes 0.
-        """
-        gpu_hit = self.kv_cache_manager.get_num_cached_tokens(request)
-        connector = getattr(self, "connector", None)
-        if connector is None:
-            return gpu_hit
-        try:
-            external, _ = connector.get_num_new_matched_tokens(request, gpu_hit)
-        except Exception:
-            return gpu_hit
-        return gpu_hit + (external or 0)
+    # In-batch prefix caching: cold requests that share their first
+    # `_PEEK_IN_BATCH_TOKENS` tokens (rounded up to whole hash blocks) defer
+    # behind the first of them.
+    _PEEK_IN_BATCH_TOKENS = 32
 
     def _reorder_waiting_peek_lpm(self) -> None:
-        """Reorder the whole waiting queue by longest-prefix-match (PEEK).
+        """Reorder the whole waiting queue by longest-prefix-match.
 
         Deepest cached prefix first, arrival order breaking ties. Cold requests
-        (little cached) that share their first N tokens with an earlier waiting
-        request defer to the tail, so the first of them caches the shared prefix
-        and the rest then hit it (in-batch prefix caching). Only plain,
-        not-yet-computed WAITING requests move; others keep their exact position.
+        that share a prefix with an earlier cold waiting request defer to the
+        tail, so the first of them caches the shared prefix and the rest then
+        hit it (in-batch prefix caching). Only plain, not-yet-computed WAITING
+        requests move; others keep their exact position.
         """
         waiting = self.waiting
         if len(waiting) < 2:
@@ -3223,38 +3214,37 @@ class Scheduler(SchedulerInterface):
             return
         reqs = [head[i] for i in slots]
 
-        # Cached-prefix depth per request, across every tier (GPU plus any KV
-        # connector / CPU-offload tier).
-        hits = [self._peek_cached_tokens(request) for request in reqs]
+        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+        hits = [get_num_cached(request) for request in reqs]
 
-        # In-batch prefix caching: among the cold requests, keep only the first
-        # of each group that shares an N-token head (a fixed-length head makes
-        # "shares an N-prefix" exact-match, so a set suffices); the rest defer.
-        n = self._PEEK_IN_BATCH_THRESHOLD
-        seen_heads: set[tuple[int, ...]] = set()
-        deprioritized = [False] * len(reqs)
+        # Group cold requests by the block hash ending their shared prefix. A
+        # block hash chains over every earlier block and covers multimodal
+        # inputs, LoRA and cache salt, so equal hashes mean a reusable prefix.
+        num_blocks = -(-self._PEEK_IN_BATCH_TOKENS // self.hash_block_size)
+        cold_below = num_blocks * self.hash_block_size
+        seen: set[object] = set()
+        deferred = [False] * len(reqs)
         for j, request in enumerate(reqs):
-            if hits[j] > n:
+            if hits[j] >= cold_below or len(request.block_hashes) < num_blocks:
                 continue
-            head_tokens = tuple(request.prompt_token_ids[:n])
-            if len(head_tokens) < n:
-                continue
-            if head_tokens in seen_heads:
-                deprioritized[j] = True
+            key = request.block_hashes[num_blocks - 1]
+            if key in seen:
+                deferred[j] = True
             else:
-                seen_heads.add(head_tokens)
+                seen.add(key)
 
-        # Non-deprioritized first by descending hit; deprioritized at the tail;
-        # arrival order (stable) breaks ties within each.
+        # Non-deferred first by descending hit, deferred at the tail; arrival
+        # order (stable) breaks ties within each.
         order = sorted(
             range(len(reqs)),
-            key=lambda j: (1, j) if deprioritized[j] else (0, -hits[j], j),
+            key=lambda j: (1, 0, j) if deferred[j] else (0, -hits[j], j),
         )
         if order == list(range(len(reqs))):
             return
         reordered = list(head)
         for slot, k in zip(slots, order):
             reordered[slot] = reqs[k]
+        # One pass to drop the queue, then re-insert in the new order.
         waiting.remove_requests(head)
         for request in reversed(reordered):
             waiting.prepend_request(request)
