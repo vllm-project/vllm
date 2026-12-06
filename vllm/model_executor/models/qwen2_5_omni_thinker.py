@@ -119,7 +119,6 @@ from .utils import (
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
-    split_list_into_ranges,
 )
 
 try:
@@ -153,6 +152,42 @@ def unpad_and_flat_audio_features(
         for audio_feature, length in zip(input_audio_features, audio_feature_lengths)
     ]
     return torch.cat(unpadded_features, dim=-1)
+
+
+def get_audio_in_video_t_index(
+    grid_t: int, second_per_grid_t: float, tokens_per_second: int
+) -> list[int]:
+    """Temporal position of each video grid, computed as in HF `get_rope_index`.
+
+    The prompt and the M-RoPE positions of an audio-in-video item must use the
+    same values, as these decide which chunk each grid falls in.
+    """
+    t_index = torch.arange(grid_t, dtype=torch.float32) * second_per_grid_t
+    return (t_index * tokens_per_second).long().tolist()
+
+
+def get_audio_in_video_chunks(
+    values: Sequence[int], counts: Sequence[int], tokens_per_chunk: int
+) -> list[tuple[int, int]]:
+    """Split audio-in-video tokens into chunks the way HF `get_chunked_index` does.
+
+    `values[i]` is the temporal position shared by `counts[i]` consecutive tokens
+    (a video frame or one audio token). HF walks the tokens and starts at most one
+    new chunk per token, so a grid that skips a chunk boundary splits its frame
+    over two chunks instead of leaving an empty chunk.
+
+    Returns (start, end) token ranges, as HF does.
+    """
+    bounds = [0]
+    chunk = 1
+    start = 0
+    for value, count in zip(values, counts):
+        num_splits = min(count, max(0, int(value) // tokens_per_chunk - chunk + 1))
+        bounds.extend(range(start, start + num_splits))
+        chunk += num_splits
+        start += count
+    bounds.append(start)
+    return list(zip(bounds[:-1], bounds[1:]))
 
 
 def may_interleave_audio_video(multimodal_embeddings: Sequence[torch.Tensor]) -> bool:
@@ -898,28 +933,29 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
             thinker_config.vision_config, "tokens_per_second", 25
         )
 
-        grid_t = video_grid_thw[0]
-        grid_h = video_grid_thw[1]
-        grid_w = video_grid_thw[2]
+        grid_t = int(video_grid_thw[0])
+        grid_h = int(video_grid_thw[1])
+        grid_w = int(video_grid_thw[2])
         t_ntoken_per_chunk = int(tokens_per_second * seconds_per_chunk)
-        t_index = (
-            torch.arange(grid_t) * video_second_per_grid_t * tokens_per_second
-        ).long()
-        t_index_split_chunk = split_list_into_ranges(t_index, t_ntoken_per_chunk)
+        t_index = get_audio_in_video_t_index(
+            grid_t, video_second_per_grid_t, tokens_per_second
+        )
+        tokens_per_frame = grid_h * grid_w // (spatial_merge_size**2)
+        video_chunks = get_audio_in_video_chunks(
+            t_index, [tokens_per_frame] * grid_t, t_ntoken_per_chunk
+        )
+        audio_chunks = get_audio_in_video_chunks(
+            range(audio_len), [1] * audio_len, t_ntoken_per_chunk
+        )
 
         updates = [audio_start_token_id]
-        added_audio_len = 0
-        for t_chunk in t_index_split_chunk:
-            vision_ntoken_per_chunk = (
-                len(t_chunk) * grid_h * grid_w // (spatial_merge_size**2)
-            )
-            updates.extend([video_token_id] * vision_ntoken_per_chunk)
-
-            audio_chunk_size = min(t_ntoken_per_chunk, audio_len - added_audio_len)
-            updates.extend(audio_chunk_size * [audio_token_id])
-            added_audio_len += audio_chunk_size
-        if added_audio_len < audio_len:
-            updates.extend((audio_len - added_audio_len) * [audio_token_id])
+        for j in range(max(len(video_chunks), len(audio_chunks))):
+            if j < len(video_chunks):
+                start, end = video_chunks[j]
+                updates.extend([video_token_id] * (end - start))
+            if j < len(audio_chunks):
+                start, end = audio_chunks[j]
+                updates.extend([audio_token_id] * (end - start))
         updates.extend([audio_end_token_id])
 
         return updates
@@ -1407,7 +1443,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         Yields: (offset, modality, feature_data) where feature_data contains:
         - image: {"grid_t", "grid_h", "grid_w", "t_factor"}
-        - video: {"grid_t", "grid_h", "grid_w", "t_factor",
+        - video: {"grid_t", "grid_h", "grid_w", "t_factor", "second_per_grid_t",
                   "use_audio_in_video", "audio_feature_length"}
         - audio: {"audio_feature_length"}
         """
@@ -1461,6 +1497,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                         "grid_h": h // spatial_merge_size,
                         "grid_w": w // spatial_merge_size,
                         "t_factor": second_per_grid_ts * tokens_per_second,
+                        "second_per_grid_t": second_per_grid_ts,
                         "use_audio_in_video": use_audio_in_video,
                         "audio_feature_length": audio_for_video.get(offset),
                     },
@@ -1483,7 +1520,6 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         grid_t = data["grid_t"]
         grid_h = data["grid_h"]
         grid_w = data["grid_w"]
-        t_factor = data["t_factor"]
         audio_len = data["audio_feature_length"]
 
         thinker_config = self.config
@@ -1493,58 +1529,42 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         seconds_per_chunk = thinker_config.seconds_per_chunk
         t_ntoken_per_chunk = int(tokens_per_second * seconds_per_chunk)
 
-        # Temporal indices with scaling
-        t_index = (np.arange(grid_t) * t_factor).astype(np.int64)
-
-        # Split temporal indices into chunks
-        t_index_split_chunk: list[list[int]] = [
-            [] for _ in range((int(t_index.max()) // t_ntoken_per_chunk) + 1)
-        ]
-        for t_val in t_index:
-            idx = int(t_val) // t_ntoken_per_chunk
-            t_index_split_chunk[idx].append(int(t_val))
+        t_index = np.array(
+            get_audio_in_video_t_index(
+                grid_t, data["second_per_grid_t"], tokens_per_second
+            ),
+            dtype=np.int64,
+        )
+        h_indices = np.tile(
+            np.arange(grid_h).reshape(1, -1, 1), (grid_t, 1, grid_w)
+        ).flatten()
+        w_indices = np.tile(
+            np.arange(grid_w).reshape(1, 1, -1), (grid_t, grid_h, 1)
+        ).flatten()
+        t_indices = np.repeat(t_index, grid_h * grid_w)
+        vision_pos = np.stack([t_indices, h_indices, w_indices]) + start_idx
 
         pure_audio_len = self._compute_audio_token_count(audio_len)
-        added_audio_len = 0
+        audio_pos = (
+            np.broadcast_to(np.arange(pure_audio_len), (3, pure_audio_len)) + start_idx
+        )
+
+        # Interleave the chunks in the same order as the prompt
+        # (see `omni_get_updates_use_audio_in_video`) and HF `get_rope_index`.
+        video_chunks = get_audio_in_video_chunks(
+            t_index.tolist(), [grid_h * grid_w] * grid_t, t_ntoken_per_chunk
+        )
+        audio_chunks = get_audio_in_video_chunks(
+            range(pure_audio_len), [1] * pure_audio_len, t_ntoken_per_chunk
+        )
         pos_ids_list: list[np.ndarray] = []
-        audio_start_idx = start_idx
-
-        for t_chunk in t_index_split_chunk:
-            if not t_chunk:
-                continue
-
-            chunk_t = len(t_chunk)
-
-            # Build vision positions for this chunk
-            h_indices = np.tile(
-                np.arange(grid_h).reshape(1, -1, 1), (chunk_t, 1, grid_w)
-            ).flatten()
-            w_indices = np.tile(
-                np.arange(grid_w).reshape(1, 1, -1), (chunk_t, grid_h, 1)
-            ).flatten()
-            t_indices = np.repeat(np.array(t_chunk), grid_h * grid_w)
-
-            vision_pos = np.stack([t_indices, h_indices, w_indices]) + start_idx
-            pos_ids_list.append(vision_pos)
-
-            # Audio tokens for this chunk
-            audio_chunk_size = min(t_ntoken_per_chunk, pure_audio_len - added_audio_len)
-            if audio_chunk_size > 0:
-                audio_pos = (
-                    np.broadcast_to(np.arange(audio_chunk_size), (3, audio_chunk_size))
-                    + audio_start_idx
-                )
-                pos_ids_list.append(audio_pos)
-                audio_start_idx = audio_start_idx + audio_chunk_size
-                added_audio_len += audio_chunk_size
-
-        # Handle remaining audio that doesn't fit in chunks
-        if added_audio_len < pure_audio_len:
-            remaining = pure_audio_len - added_audio_len
-            remaining_audio_pos = (
-                np.broadcast_to(np.arange(remaining), (3, remaining)) + audio_start_idx
-            )
-            pos_ids_list.append(remaining_audio_pos)
+        for j in range(max(len(video_chunks), len(audio_chunks))):
+            if j < len(video_chunks):
+                start, end = video_chunks[j]
+                pos_ids_list.append(vision_pos[:, start:end])
+            if j < len(audio_chunks):
+                start, end = audio_chunks[j]
+                pos_ids_list.append(audio_pos[:, start:end])
 
         # Calculate total token count
         vision_tokens = grid_t * grid_h * grid_w
