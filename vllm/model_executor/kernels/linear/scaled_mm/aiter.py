@@ -290,13 +290,10 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 "requires per token activation scales and per channel weight scales.",
             )
 
-        if not (N >= 16 and N % 16 == 0 and K % 16 == 0):
+        if not (N % 16 == 0 and K % 16 == 0):
             return (
                 False,
-                (
-                    "requires N >= 16 and both N and K divisible by 16, "
-                    f"received N={N} and K={K}."
-                ),
+                f"requires both N and K divisible by 16, received N={N} and K={K}.",
             )
 
         return True, None
@@ -310,7 +307,11 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # The `.t()` on the shuffled weight is kept as a non-contiguous view —
         # materializing it with `.contiguous()` would re-arrange the bytes and
         # break the `bpreshuffle` layout.
-        shuffled_w = rocm_aiter_ops.shuffle_weight(w.t().contiguous())
+        w = w.t().contiguous()
+        # hipb_mm's FP8 preshuffle layout needs K % 64 == 0 (ROCm/aiter#8523).
+        if k_pad := -w.shape[1] % 64:
+            w = torch.nn.functional.pad(w, (0, k_pad))
+        shuffled_w = rocm_aiter_ops.shuffle_weight(w)
         replace_parameter(
             layer,
             w_name,
@@ -335,6 +336,9 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         output_shape[-1] = B.shape[1]
+        if B.shape[0] != A.shape[1]:
+            # B is padded past A's K (see process_weights_after_loading).
+            B = B[: A.shape[1]]
         return rocm_aiter_ops.hipb_mm_fp8(A, B, As, Bs, bias, out_dtype).view(
             *output_shape
         )
