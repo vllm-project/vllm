@@ -2064,7 +2064,11 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.prepare_write([resident], _CTX) is not None
         self.primary_tier.complete_write([resident], _CTX, success=True)
         writer = ReqContext(req_id="writer")
-        assert self.primary_tier.prepare_write([in_flight], writer) is not None
+        self._start_request(writer)
+        trigger = StoreTrigger.ON_COMPUTE
+        assert (
+            self.manager.prepare_store([in_flight], writer, trigger=trigger) is not None
+        )
         assert self.manager.commit_hits([resident, in_flight], _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
         assert state.commit_pins == {resident}
@@ -2075,7 +2079,10 @@ class TestTieringOffloadingManager:
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == {resident}
 
-        self.primary_tier.complete_write([in_flight], writer, success=True)
+        # The landing pins the key for the waiting plan; with nothing left
+        # pending, the unscheduled plan gives its pins back.
+        self.manager.complete_store([in_flight], writer, trigger=trigger)
+        assert state.commit_pins == {resident, in_flight}
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
