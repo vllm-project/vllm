@@ -209,6 +209,7 @@ def test_full_cuda_graph_replays_changed_lengths_and_pages():
         builder = layer.builder
         support = builder.get_cudagraph_support(config, layer.spec)
         assert support == AttentionCGSupport.UNIFORM_BATCH
+        assert not builder.supports_draft_decode_metadata_update
         metadata = builder.build(0, layer.prepare([3, 3], rows, causal=False, seed=0))
         layer.forward(metadata)
         graph = torch.cuda.CUDAGraph()
