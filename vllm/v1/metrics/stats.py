@@ -240,6 +240,7 @@ class SchedulerStats:
     # These are used for internal DP load-balancing.
     step_counter: int = 0
     current_wave: int = 0
+    num_uncomputed_prompt_tokens: int = 0
 
     kv_cache_usage: float = 0.0
     # Iterations to report: timed on the GPU by the output worker, or untimed
