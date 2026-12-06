@@ -15,7 +15,8 @@ def _attention_gate_kernel(
     OUT,
     GATE,
     RESULT,
-    N: tl.constexpr,
+    # Runtime value: a constexpr would compile a new kernel for every token count.
+    N,
     WIDTH: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     OUT_STRIDE_0: tl.constexpr,
