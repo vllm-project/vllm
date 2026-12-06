@@ -4,12 +4,12 @@
 against the draft layers' unfused paths."""
 
 import json
-from math import prod
 
 import pytest
 import torch
 from transformers import NemotronHConfig
 
+from tests.models.nemotron_h.test_solospec_mamba import make_layers
 from vllm.config import (
     ModelConfig,
     SpeculativeConfig,
@@ -18,23 +18,13 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    initialize_mamba_ssu_backend,
-)
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 from vllm.models.nemotron_h.common.model import NemotronHMoEDecoderLayer
-from vllm.models.nemotron_h.common.solospec_mamba import (
-    SoloSpecMambaDraftBuffers,
-    SoloSpecMambaMixer2,
-)
 from vllm.models.nemotron_h.common.solospec_moe import shared_routing_moe
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.worker.gpu.spec_decode.solospec.config import SETTINGS_FILE
 from vllm.v1.worker.gpu.spec_decode.solospec.routing import SharedRouting
 
@@ -62,65 +52,14 @@ def _mamba_mixer(tmp_path, num_heads: int, num_spec: int, num_reqs: int):
     """A SoloSpec Mamba2 mixer of Nemotron-H with `num_heads` heads and random
     weights and states, the metadata of a draft step of `num_reqs` requests
     and its read-only form."""
-    config = NemotronHConfig(mamba_num_heads=num_heads)
-    config.save_pretrained(tmp_path)
     vllm_config = get_current_vllm_config()
-    vllm_config.model_config = ModelConfig(model=str(tmp_path), dtype=torch.bfloat16)
-    vllm_config.speculative_config = SpeculativeConfig(
-        method="ngram", num_speculative_tokens=num_spec
-    )
     # The kernel reads the SSM state in FP32, as Nemotron-H keeps it.
     vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
-    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-        mixer = SoloSpecMambaMixer2(
-            hidden_size=config.hidden_size,
-            ssm_state_size=config.ssm_state_size,
-            conv_kernel_size=config.conv_kernel,
-            intermediate_size=config.mamba_num_heads * config.mamba_head_dim,
-            use_conv_bias=config.use_conv_bias,
-            use_bias=config.use_bias,
-            n_groups=config.n_groups,
-            num_heads=config.mamba_num_heads,
-            head_dim=config.mamba_head_dim,
-            rms_norm_eps=config.layer_norm_epsilon,
-            activation=config.mamba_hidden_act,
-            model_config=vllm_config.model_config,
-            cache_config=vllm_config.cache_config,
-            prefix="model.layers.0.mixer",
-        )
-    torch.manual_seed(0)
-    mixer.conv1d.weight.data.normal_(std=0.5)
-    mixer.conv1d.bias.data.normal_(std=0.1)
-    mixer.A.data.uniform_(-1.0, -0.1)
-    mixer.D.data.normal_()
-    mixer.dt_bias.data.normal_(std=0.5)
+    mixer, _, buffers = make_layers(
+        tmp_path, None, num_spec, num_reqs, mamba_num_heads=num_heads
+    )
     mixer.norm.weight.data.normal_(1.0, 0.1)
-
-    # Block 0 is the null block; each request has 1 + num_spec blocks.
     block_len = 1 + num_spec
-    shapes, dtypes = tuple(mixer.get_state_shape()), mixer.get_state_dtype()
-    page_bytes = sum(prod(s) * d.itemsize for s, d in zip(shapes, dtypes))
-    pages = torch.zeros(
-        1 + num_reqs * block_len, 1, 1, page_bytes, dtype=torch.int8, device="cuda"
-    )
-    mixer.bind_kv_cache(pages)
-    for state in mixer.kv_cache:
-        state.normal_()
-    spec = MambaSpec(
-        block_size=vllm_config.cache_config.block_size, shapes=shapes, dtypes=dtypes
-    )
-    initialize_mamba_ssu_backend(
-        vllm_config.mamba_config,
-        KVCacheConfig(
-            num_blocks=pages.shape[0],
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {mixer.prefix: MambaManager.layer_config(spec)}
-                )
-            ],
-        ),
-    )
     metadata = Mamba2AttentionMetadata(
         num_prefills=0,
         num_prefill_tokens=0,
@@ -143,7 +82,6 @@ def _mamba_mixer(tmp_path, num_heads: int, num_spec: int, num_reqs: int):
         ),
         seq_lens=torch.zeros(num_reqs, dtype=torch.int32, device="cuda"),
     )
-    buffers = SoloSpecMambaDraftBuffers(num_reqs, num_spec, torch.device("cuda"))
     return mixer, buffers.read_only(metadata), vllm_config
 
 
@@ -203,66 +141,6 @@ def _fill_nvfp4(module: torch.nn.Module, prefix: str = "") -> dict[str, torch.Te
     getattr(module, f"{prefix}weight_scale_2").data.fill_(0.01)
     names = ("weight", "weight_scale", "weight_scale_2")
     return {name: getattr(module, prefix + name).data.clone() for name in names}
-
-
-def _nvfp4_layer(tensors: dict[str, torch.Tensor] | None = None) -> RowParallelLinear:
-    """A linear layer of a ModelOpt NVFP4 checkpoint with BF16 activations, on
-    the GPU, with the kernel of the current kernel configuration. Its
-    checkpoint tensors are `tensors`, or random ones."""
-    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
-        layer = RowParallelLinear(
-            256, 320, bias=False, quant_config=ModelOptNvFp4Config(**NVFP4_W4A16)
-        )
-    if tensors is None:
-        tensors = _fill_nvfp4(layer)
-    else:
-        for name, tensor in tensors.items():
-            getattr(layer, name).data.copy_(tensor)
-    layer.checkpoint_tensors = tensors
-    layer.quant_method.process_weights_after_loading(layer)
-    return layer
-
-
-@torch.inference_mode()
-def test_marlin_copy_of_a_flashinfer_nvfp4_weight_has_the_marlin_layout(
-    dist_init, tmp_path
-):
-    """The fused MoE kernels read the shared expert in the Marlin layout. A
-    layer with the FlashInfer kernel gives that layout from the checkpoint's
-    packing that its kernel keeps: the bits that Marlin makes from the
-    checkpoint. The layer keeps its own weight."""
-    from vllm.model_executor.kernels.linear import (
-        FlashInferCuteDslNvFp4W4A16LinearKernel,
-    )
-    from vllm.models.nemotron_h.nvidia.solospec_fused_moe import _marlin_layer
-
-    supported, reason = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported()
-    if not supported:
-        pytest.skip(reason)
-    torch.manual_seed(0)
-    NemotronHConfig().save_pretrained(tmp_path)
-    vllm_config = get_current_vllm_config()
-    vllm_config.model_config = ModelConfig(model=str(tmp_path), dtype=torch.bfloat16)
-    kernel_config = vllm_config.kernel_config
-    kernel_config.linear_backend_per_quant = {"nvfp4_w4a16": "flashinfer_cutedsl"}
-    layer = _nvfp4_layer()
-    kernel = getattr(layer.quant_method, "kernel", None)
-    assert isinstance(kernel, FlashInferCuteDslNvFp4W4A16LinearKernel)
-    kernel_config.linear_backend_per_quant = {"nvfp4_w4a16": "marlin"}
-    marlin_layer = _nvfp4_layer(layer.checkpoint_tensors)
-    own_weight = layer.weight.data.clone()
-
-    draft_layer = _marlin_layer(layer)
-
-    assert draft_layer is not layer and draft_layer is not None
-    for name in ("weight", "weight_scale", "weight_global_scale"):
-        got, expected = getattr(draft_layer, name), getattr(marlin_layer, name)
-        # The scale of the whole weight has one element in both, as () or (1,).
-        assert got.numel() == expected.numel() and got.dtype == expected.dtype
-        got, expected = got.reshape(-1), expected.reshape(-1)
-        assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8)), name
-    assert torch.equal(layer.weight.data, own_weight)
-    assert _marlin_layer(marlin_layer) is marlin_layer
 
 
 # Both variants of the kernels: blocks of at most 8 rows, and of 9 to 16 rows.

@@ -35,19 +35,26 @@ BLOCK_LEN = 1 + NUM_SPEC
 NUM_ACCEPTED = [1, 3, 8, 5, 1]
 
 
-def _make_layers(
-    tmp_path, backend: MambaBackendEnum = MambaBackendEnum.TRITON
+def make_layers(
+    tmp_path,
+    backend: MambaBackendEnum | None = MambaBackendEnum.TRITON,
+    num_spec: int = NUM_SPEC,
+    num_reqs: int = len(NUM_ACCEPTED),
+    **hf_config,
 ) -> tuple[SoloSpecMambaMixer2, MambaMixer2, SoloSpecMambaDraftBuffers]:
-    """A SoloSpec and a stock Mamba2 layer of Nemotron-H with equal weights and
-    caches, and the draft buffers of their cache spec."""
-    config = NemotronHConfig()
+    """A SoloSpec and a stock Mamba2 layer of Nemotron-H (with `hf_config`)
+    with equal weights and caches for `num_reqs` requests of `num_spec`
+    drafts, and the draft buffers of their cache spec. `backend` None keeps
+    the Mamba backend of the current config."""
+    config = NemotronHConfig(**hf_config)
     config.save_pretrained(tmp_path)
     vllm_config = get_current_vllm_config()
     vllm_config.model_config = ModelConfig(model=str(tmp_path), dtype=torch.bfloat16)
     vllm_config.speculative_config = SpeculativeConfig(
-        method="ngram", num_speculative_tokens=NUM_SPEC
+        method="ngram", num_speculative_tokens=num_spec
     )
-    vllm_config.mamba_config = MambaConfig(backend=backend)
+    if backend is not None:
+        vllm_config.mamba_config = MambaConfig(backend=backend)
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
         draft, stock = (
             cls(
@@ -76,8 +83,8 @@ def _make_layers(
     draft.dt_bias.data.normal_(std=0.5)
     stock.load_state_dict(draft.state_dict())
 
-    # Block 0 is the null block; each request has 1 + NUM_SPEC blocks.
-    num_blocks = 1 + len(NUM_ACCEPTED) * BLOCK_LEN
+    # Block 0 is the null block; each request has 1 + num_spec blocks.
+    num_blocks = 1 + num_reqs * (1 + num_spec)
     shapes, dtypes = tuple(draft.get_state_shape()), draft.get_state_dtype()
     page_bytes = sum(prod(s) * d.itemsize for s, d in zip(shapes, dtypes))
     pages = torch.zeros(num_blocks, 1, 1, page_bytes, dtype=torch.int8, device="cuda")
@@ -102,7 +109,9 @@ def _make_layers(
         ),
     )
     buffers = SoloSpecMambaDraftBuffers(
-        max_num_reqs=8, num_spec_tokens=NUM_SPEC, device=torch.device("cuda")
+        max_num_reqs=max(8, num_reqs),
+        num_spec_tokens=num_spec,
+        device=torch.device("cuda"),
     )
     return draft, stock, buffers
 
@@ -168,7 +177,7 @@ def _run(layer: MambaMixer2, metadata, projected_states: torch.Tensor):
 def test_verification_equals_stock(dist_init, tmp_path):
     """Outside a read-only pass the layer is `MambaMixer2`: a verification step
     gives the same outputs and stores the same conv and SSM states."""
-    draft, stock, _ = _make_layers(tmp_path)
+    draft, stock, _ = make_layers(tmp_path)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     before = [state.clone() for state in draft.kv_cache]
@@ -203,7 +212,7 @@ def test_read_only_pass_equals_stock_and_keeps_the_cache(
     conv state layouts."""
     if backend == MambaBackendEnum.FLASHINFER:
         pytest.importorskip("flashinfer.mamba")
-    draft, stock, buffers = _make_layers(tmp_path, backend)
+    draft, stock, buffers = make_layers(tmp_path, backend)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     before = [state.clone() for state in draft.kv_cache]
@@ -222,7 +231,7 @@ def test_read_only_pass_in_a_cuda_graph(dist_init, tmp_path):
     """A captured read-only pass reads its persistent buffers: replayed with new
     inputs, committed counts, state blocks, padding and states, it still gives
     the stock outputs and stores nothing."""
-    draft, stock, buffers = _make_layers(tmp_path)
+    draft, stock, buffers = make_layers(tmp_path)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     output = _new_output(draft)
@@ -267,7 +276,7 @@ def test_read_only_pass_reads_the_ssm_state_from_other_blocks(dist_init, tmp_pat
     its own before the draft pass. A read-only pass that reads the SSM state
     from such blocks gives the outputs of one that reads the committed
     blocks."""
-    draft, _, buffers = _make_layers(tmp_path)
+    draft, _, buffers = make_layers(tmp_path)
     metadata = _verify_metadata()
     projected_states = _projected_states(draft)
     expected = _run(draft, buffers.read_only(metadata), projected_states)
