@@ -735,6 +735,30 @@ steps:
       tests/v1/spec_decode/test_litetree_head.py::test_draft_with_the_head_network
       tests/v1/spec_decode/test_litetree.py::test_tree_layers_are_built_only_with_litetree
 
+- label: ":nvidia: (DGX Spark) Nemotron-H LiteTree Kernels"
+  key: nemotron-h-litetree-kernels-dgx-spark
+  timeout_in_minutes: 30
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/models/nemotron_h/nvidia/tree_attention.py
+  - vllm/models/nemotron_h/nvidia/tree_mamba.py
+  - vllm/models/nemotron_h/nvidia/ops/cute_dsl/tree_ssu.py
+  - vllm/v1/attention/backends/flashinfer.py
+  - tests/models/nemotron_h/test_tree_attention.py
+  - tests/models/nemotron_h/test_tree_ssu.py
+  - tests/models/nemotron_h/utils.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    # Compute capability 12.x: tree attention on XQA decode, and the tree
+    # state update.
+    - >-
+      pytest -v -s tests/models/nemotron_h/test_tree_attention.py
+      tests/models/nemotron_h/test_tree_ssu.py
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true
