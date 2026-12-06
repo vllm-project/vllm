@@ -270,12 +270,16 @@ def test_route_dp(k_slots, num_experts, dtype):
             if peer != me:
                 boards.publish_hist(peer, layer, epoch, hists[peer])
         ids_dev = per_rank_ids[me].to(DEVICE)
+        cur_row = torch.full((EP_SIZE * k_slots,), -1, dtype=torch.int32, device=DEVICE)
         cnt = torch.zeros(topo.num_physical, dtype=torch.int32, device=DEVICE)
+        stats = torch.zeros(8, dtype=torch.int32, device=DEVICE)
         ws = _workspace(num_experts)
         route_dp(
             ids_dev,
             boards.ptrs,
+            cur_row,
             cnt,
+            stats,
             ws,
             me,
             layer,
@@ -289,6 +293,8 @@ def test_route_dp(k_slots, num_experts, dtype):
         _assert_valid_routing(ids_dev, per_rank_ids[me], cur_all, topo)
         _assert_workspace_clean(ws, num_experts)
         assert torch.equal(cnt.cpu()[home_slots], global_hist)
+        assert torch.equal(cur_row.cpu(), cur_all)
+        assert int(stats[5].item()) == 0
         routed_all.append(ids_dev.cpu())
 
     assert _peak_rank_load(torch.cat(routed_all), topo, True) < _peak_rank_load(
@@ -298,13 +304,192 @@ def test_route_dp(k_slots, num_experts, dtype):
     boards = _FakeBoards(num_layers, num_experts, k_slots)
     boards.publish_dir(layer, epoch, cur_all)
     ids_dev = per_rank_ids[0].to(DEVICE)
+    cur_row = cur_all.to(DEVICE)
     cnt = torch.zeros(topo.num_physical, dtype=torch.int32, device=DEVICE)
+    stats = torch.zeros(8, dtype=torch.int32, device=DEVICE)
     ws = _workspace(num_experts)
     route_dp(
-        ids_dev, boards.ptrs, cnt, ws, 0, layer, num_layers, epoch, epoch, 16, 32, 10
+        ids_dev,
+        boards.ptrs,
+        cur_row,
+        cnt,
+        stats,
+        ws,
+        0,
+        layer,
+        num_layers,
+        epoch,
+        epoch,
+        16,
+        32,
+        10,
     )
     assert torch.equal(ids_dev.cpu(), _home_expected(per_rank_ids[0], topo))
+    assert int(stats[5].item()) == 1
     _assert_workspace_clean(ws, num_experts)
+
+
+@pytest.mark.parametrize("k_slots", REPLICA_SLOTS)
+def test_dp_timeout_resyncs_cur_all_and_ema(k_slots: int):
+    """After one rank times out, the next synchronized step resyncs cur_all & ema."""
+    num_layers, num_experts, layer = 1, 256, 0
+    topo = PclbTopology(EP_SIZE, num_experts, num_layers, k_slots)
+    eh = topo.experts_per_rank
+    route_dp = torch.ops._moe_C.pclb_route_dp.default
+    plan_and_pull = torch.ops._moe_C.pclb_plan_and_pull.default
+
+    # Step 1: heavily skewed toward rank 0 so non-timed-out ranks commit swaps.
+    per_rank_ids_1 = [
+        _topk_ids(512, 6, num_experts, seed=100 + r, dtype=torch.int32)
+        for r in range(EP_SIZE)
+    ]
+    per_rank_ids_1[0][:, 0] = 0
+    per_rank_ids_1[0][:, 1] = 1
+    hists_1 = [_hist(x, num_experts) for x in per_rank_ids_1]
+    init_res = topo.initial_replica_residents()
+
+    ema_r = [
+        torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE)
+        for _ in range(EP_SIZE)
+    ]
+    cur_all_r = [
+        torch.tensor([init_res], dtype=torch.int32, device=DEVICE)
+        for _ in range(EP_SIZE)
+    ]
+    own_cur_r = [
+        cur_all_r[r][:, r * k_slots : (r + 1) * k_slots].clone() for r in range(EP_SIZE)
+    ]
+    own_dir_r = [
+        torch.zeros((2, 1, k_slots), dtype=torch.int64, device=DEVICE)
+        for _ in range(EP_SIZE)
+    ]
+    stats_r = [torch.zeros(8, dtype=torch.int32, device=DEVICE) for _ in range(EP_SIZE)]
+    plan_buf = torch.zeros((1, 8), dtype=torch.int32, device=DEVICE)
+    dummy_ptrs = torch.zeros((1, EP_SIZE, 1), dtype=torch.int64, device=DEVICE)
+    dummy_dst = torch.zeros((1, k_slots, 1), dtype=torch.int64, device=DEVICE)
+    dummy_nb = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+
+    # Step 1: rank 0 times out; ranks 1..7 observe all peers and commit swaps.
+    for r in range(EP_SIZE):
+        boards = _FakeBoards(num_layers, num_experts, k_slots)
+        boards.publish_dir(layer, 1, torch.tensor(init_res, dtype=torch.int32))
+        if r != 0:
+            for peer in range(EP_SIZE):
+                if peer != r:
+                    boards.publish_hist(peer, layer, 1, hists_1[peer])
+        cnt = torch.zeros((1, topo.num_physical), dtype=torch.int32, device=DEVICE)
+        ws = _workspace(num_experts)
+        route_dp(
+            per_rank_ids_1[r].to(DEVICE),
+            boards.ptrs,
+            cur_all_r[r][0],
+            cnt[0],
+            stats_r[r],
+            ws,
+            r,
+            layer,
+            num_layers,
+            1,
+            1,
+            16,
+            32,
+            10 if r == 0 else 200_000,
+        )
+        plan_and_pull(
+            cnt,
+            ema_r[r],
+            own_cur_r[r],
+            cur_all_r[r],
+            plan_buf,
+            stats_r[r],
+            own_dir_r[r],
+            dummy_ptrs,
+            dummy_dst,
+            dummy_nb,
+            r,
+            1,
+            2,
+            16,
+            False,
+            False,
+            32,
+            0,
+            0,
+        )
+
+    # Verify rank 0 timed out, flushed EMA, set bit 63, and diverged from peers.
+    assert int(stats_r[0][5].item()) == 1
+    assert all(int(stats_r[r][5].item()) == 0 for r in range(1, EP_SIZE))
+    assert not torch.equal(cur_all_r[0], cur_all_r[1])
+    assert not torch.equal(ema_r[0], ema_r[1])
+    assert (own_dir_r[0][2 & 1, 0] < 0).all()
+    assert (own_dir_r[1][2 & 1, 0] >= 0).all()
+
+    # Step 2: all ranks arrive with their published step-1 own_dir entries.
+    per_rank_ids_2 = [
+        _topk_ids(512, 6, num_experts, seed=200 + r, dtype=torch.int32)
+        for r in range(EP_SIZE)
+    ]
+    hists_2 = [_hist(x, num_experts) for x in per_rank_ids_2]
+    for r in range(EP_SIZE):
+        boards = _FakeBoards(num_layers, num_experts, k_slots)
+        d, dir_words = boards.layout.dir_offset, 2 * num_layers * k_slots * 2
+        for peer in range(EP_SIZE):
+            view = (
+                boards.words[peer, d : d + dir_words]
+                .view(torch.int64)
+                .view(2, num_layers, k_slots)
+            )
+            view[2 & 1, layer] = own_dir_r[peer][2 & 1, layer]
+            if peer != r:
+                boards.publish_hist(peer, layer, 2, hists_2[peer])
+        cnt = torch.zeros((1, topo.num_physical), dtype=torch.int32, device=DEVICE)
+        ws = _workspace(num_experts)
+        route_dp(
+            per_rank_ids_2[r].to(DEVICE),
+            boards.ptrs,
+            cur_all_r[r][0],
+            cnt[0],
+            stats_r[r],
+            ws,
+            r,
+            layer,
+            num_layers,
+            2,
+            2,
+            16,
+            32,
+            200_000,
+        )
+        assert int(cnt[0, eh].item()) == 1
+        plan_and_pull(
+            cnt,
+            ema_r[r],
+            own_cur_r[r],
+            cur_all_r[r],
+            plan_buf,
+            stats_r[r],
+            own_dir_r[r],
+            dummy_ptrs,
+            dummy_dst,
+            dummy_nb,
+            r,
+            1,
+            3,
+            16,
+            False,
+            False,
+            32,
+            0,
+            0,
+        )
+
+    # Every rank has bit-identical cur_all, EMA, and cleared bit 63 after step 2.
+    for r in range(1, EP_SIZE):
+        assert torch.equal(cur_all_r[r], cur_all_r[0])
+        assert torch.equal(ema_r[r], ema_r[0])
+        assert (own_dir_r[r][3 & 1, 0] >= 0).all()
+    assert (own_dir_r[0][3 & 1, 0] >= 0).all()
 
 
 @pytest.mark.parametrize("k_slots", REPLICA_SLOTS)
@@ -452,7 +637,20 @@ def test_cuda_graph_safety(k_slots, dtype):
             static_ids, cur_all, cnt, ws, 128, True
         ),
         lambda: torch.ops._moe_C.pclb_route_dp.default(
-            static_ids, boards.ptrs, cnt, ws, 0, 0, 1, 1, 1, 16, 32, 200_000
+            static_ids,
+            boards.ptrs,
+            cur_all.clone(),
+            cnt,
+            torch.zeros(8, dtype=torch.int32, device=DEVICE),
+            ws,
+            0,
+            0,
+            1,
+            1,
+            1,
+            16,
+            32,
+            200_000,
         ),
         lambda: torch.ops._moe_C.pclb_plan_and_pull.default(
             cnt.unsqueeze(0),
@@ -485,35 +683,31 @@ def test_cuda_graph_safety(k_slots, dtype):
             fn()
 
 
-def test_plan_linear_gate_and_heavy_hitter_tiebreak():
-    """Verify linear gate (0.5 * max(0, 2*cos - 1)) and heavy-hitter tie-break."""
-    num_experts = 256
-    k_slots = 2
-    topo = PclbTopology(EP_SIZE, num_experts, 1, k_slots)
-    eh = topo.experts_per_rank
+def _run_single_layer_plan(
+    hist: torch.Tensor,
+    *,
+    ema: torch.Tensor,
+    cur_all: torch.Tensor,
+    own_cur: torch.Tensor,
+    topo: PclbTopology,
+    epoch: int,
+    block_m: int,
+    mtile: bool,
+    whole_expert: bool,
+    min_quota: int,
+    swap_cost: int,
+    swap_cost_floor: int,
+) -> list[int]:
+    eh, k_slots = topo.experts_per_rank, topo.replica_slots_per_rank
     home_slots = torch.tensor(topo.home_slot_map(), dtype=torch.long, device=DEVICE)
-
     cnt = torch.zeros((1, topo.num_physical), dtype=torch.int32, device=DEVICE)
-    ema = torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE)
-    cur_all = torch.tensor(
-        [topo.initial_replica_residents()], dtype=torch.int32, device=DEVICE
-    )
-    own_cur = cur_all[:, :k_slots].clone()
+    cnt[0, home_slots] = hist
     plan = torch.zeros((1, 8), dtype=torch.int32, device=DEVICE)
     stats = torch.zeros(8, dtype=torch.int32, device=DEVICE)
     own_dir = torch.zeros((2, 1, k_slots), dtype=torch.int64, device=DEVICE)
     dummy_ptrs = torch.zeros((1, EP_SIZE, 1), dtype=torch.int64, device=DEVICE)
     dummy_dst = torch.zeros((1, k_slots, 1), dtype=torch.int64, device=DEVICE)
     dummy_nb = torch.zeros(1, dtype=torch.int64, device=DEVICE)
-
-    # Step 1: rank 0 has two experts both >= gap (~1050); heavy-hitter (e=5, 1600)
-    # must be chosen over the smaller sufficient expert (e=2, 1100).
-    hist1 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
-    hist1[2] = 1100
-    hist1[5] = 1600
-    for r in range(1, EP_SIZE):
-        hist1[r * eh] = 600
-    cnt[0, home_slots] = hist1
     torch.ops._moe_C.pclb_plan_and_pull.default(
         cnt,
         ema,
@@ -527,68 +721,143 @@ def test_plan_linear_gate_and_heavy_hitter_tiebreak():
         dummy_nb,
         0,
         1,
-        1,
-        16,
-        False,
-        False,
-        32,
-        0,
-        0,
+        epoch,
+        block_m,
+        mtile,
+        whole_expert,
+        min_quota,
+        swap_cost,
+        swap_cost_floor,
     )
-    replicated = [
+    return [
         e for q, e in enumerate(cur_all[0].cpu().tolist()) if e // eh != q // k_slots
     ]
-    assert 5 in replicated
-    assert torch.allclose(ema[0].cpu(), hist1.float().cpu())
 
-    # Step 2: identical histogram (cos == 1.0) => deff == 0.5, ema = 0.5 * ema + cnt.
-    cnt[0, home_slots] = hist1
-    torch.ops._moe_C.pclb_plan_and_pull.default(
-        cnt,
-        ema,
-        own_cur,
-        cur_all,
-        plan,
-        stats,
-        own_dir,
-        dummy_ptrs,
-        dummy_dst,
-        dummy_nb,
-        0,
-        1,
-        2,
-        16,
-        False,
-        False,
-        32,
-        0,
-        0,
-    )
-    assert torch.allclose(ema[0].cpu(), 1.5 * hist1.float().cpu(), atol=1e-3)
 
-    # Step 3: orthogonal shift (cos == 0.0 <= 0.5) => deff == 0.0, stale EMA flushed.
-    hist2 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
-    hist2[eh + 3] = 2000
-    cnt[0, home_slots] = hist2
-    torch.ops._moe_C.pclb_plan_and_pull.default(
-        cnt,
-        ema,
-        own_cur,
-        cur_all,
-        plan,
-        stats,
-        own_dir,
-        dummy_ptrs,
-        dummy_dst,
-        dummy_nb,
-        0,
-        1,
-        3,
-        16,
-        False,
-        False,
-        32,
-        0,
-        0,
+@pytest.mark.parametrize("k_slots", REPLICA_SLOTS)
+def test_plan_linear_gate(k_slots: int):
+    """Verify linear gate 0.5 * max(0, 2*cos - 1) across cos in [0, 1]."""
+    num_experts = 256
+    topo = PclbTopology(EP_SIZE, num_experts, 1, k_slots)
+    eh = topo.experts_per_rank
+
+    def _run_pair(
+        h1: list[tuple[int, int]], h2: list[tuple[int, int]], exp_deff: float
+    ):
+        ema = torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE)
+        cur_all = torch.tensor(
+            [topo.initial_replica_residents()], dtype=torch.int32, device=DEVICE
+        )
+        own_cur = cur_all[:, :k_slots].clone()
+        t1 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
+        for idx, val in h1:
+            t1[idx] = val
+        t2 = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
+        for idx, val in h2:
+            t2[idx] = val
+        _run_single_layer_plan(
+            t1,
+            ema=ema,
+            cur_all=cur_all,
+            own_cur=own_cur,
+            topo=topo,
+            epoch=1,
+            block_m=16,
+            mtile=False,
+            whole_expert=False,
+            min_quota=32,
+            swap_cost=0,
+            swap_cost_floor=0,
+        )
+        assert torch.allclose(ema[0].cpu(), t1.float().cpu(), atol=1e-4)
+        _run_single_layer_plan(
+            t2,
+            ema=ema,
+            cur_all=cur_all,
+            own_cur=own_cur,
+            topo=topo,
+            epoch=2,
+            block_m=16,
+            mtile=False,
+            whole_expert=False,
+            min_quota=32,
+            swap_cost=0,
+            swap_cost_floor=0,
+        )
+        expected = exp_deff * t1.float().cpu() + t2.float().cpu()
+        assert torch.allclose(ema[0].cpu(), expected, atol=1e-2)
+
+    # cos = 1.0 -> deff = 0.5
+    _run_pair([(0, 3000), (1, 4000)], [(0, 3000), (1, 4000)], 0.5)
+    # cos = 0.8 -> deff = 0.3
+    _run_pair([(0, 3000), (1, 4000)], [(1, 5000)], 0.3)
+    # cos = 0.6 -> deff = 0.1
+    _run_pair([(0, 3000), (1, 4000)], [(0, 3000)], 0.1)
+    # cos = 1/sqrt(5) ~= 0.447 <= 0.5 -> deff = 0.0 (stale EMA flushed)
+    _run_pair([(0, 1000), (1, 2000)], [(0, 1000)], 0.0)
+    # cos = 0.0 -> deff = 0.0 (orthogonal domain shift)
+    _run_pair([(0, 2000)], [(eh + 3, 2000)], 0.0)
+
+
+@pytest.mark.parametrize("k_slots", REPLICA_SLOTS)
+@pytest.mark.parametrize("mode", ["dp", "tp"])
+def test_plan_heavy_hitter_tiebreak(k_slots: int, mode: str):
+    """Craft an exact single-swap tie so only the heavy-hitter key picks e=5."""
+    num_experts = 256
+    topo = PclbTopology(EP_SIZE, num_experts, 1, k_slots)
+    eh = topo.experts_per_rank
+    ema = torch.zeros((1, num_experts), dtype=torch.float32, device=DEVICE)
+    cur_all = torch.tensor(
+        [topo.initial_replica_residents()], dtype=torch.int32, device=DEVICE
     )
-    assert torch.allclose(ema[0].cpu(), hist2.float().cpu(), atol=1e-4)
+    own_cur = cur_all[:, :k_slots].clone()
+    hist = torch.zeros(num_experts, dtype=torch.int32, device=DEVICE)
+
+    if mode == "dp":
+        # Rank 0 load = 2700, ranks 1..7 = 1700 => diff_tr = 1000, gap = 500.
+        # e=2 (1100) and e=5 (1600) both tie at rel = 500; swap_cost = 400
+        # commits exactly 1 swap (gain=500 > 400; 2nd swap gains <= 166 < 400).
+        hist[2] = 1100
+        hist[5] = 1600
+        for r in range(1, EP_SIZE):
+            hist[r * eh] = 1700
+        replicated = _run_single_layer_plan(
+            hist,
+            ema=ema,
+            cur_all=cur_all,
+            own_cur=own_cur,
+            topo=topo,
+            epoch=1,
+            block_m=16,
+            mtile=False,
+            whole_expert=False,
+            min_quota=32,
+            swap_cost=400,
+            swap_cost_floor=400,
+        )
+    else:
+        # TP whole-expert path (mtile=True, whole_expert=True, block_m=128):
+        # Rank 0 load = 1408, ranks 1..7 = 128 => diff_tr = 1280.
+        # e=2 (512) and e=5 (768) tie on whole-expert nd = min(g, 1280 - g) = 512
+        # and give identical (peak=896, l2). swap_cost = 400 commits 1 swap.
+        hist[0] = 128
+        hist[2] = 512
+        hist[5] = 768
+        for r in range(1, EP_SIZE):
+            hist[r * eh] = 128
+        replicated = _run_single_layer_plan(
+            hist,
+            ema=ema,
+            cur_all=cur_all,
+            own_cur=own_cur,
+            topo=topo,
+            epoch=1,
+            block_m=128,
+            mtile=True,
+            whole_expert=True,
+            min_quota=128,
+            swap_cost=400,
+            swap_cost_floor=400,
+        )
+
+    assert replicated == [5]
