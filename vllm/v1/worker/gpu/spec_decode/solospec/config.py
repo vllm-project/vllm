@@ -215,12 +215,19 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """The adapter's skipped layers and MoE routing, which set the draft
-        model's layers (the adapter path is in the speculator options), and
-        whether CuTe DSL is installed: with it, the draft model's graph can
-        call a fused kernel in place of a layer's own (the compiler's factors
-        have the GPU)."""
-        return [self.settings.skip_layers, self.settings.moe_routing, has_cutedsl()]
+        """What sets the draft model's graph: the adapter's skipped layers and
+        MoE routing, the ranks, scales and adapted modules in its PEFT config
+        (the adapter path is in the speculator options), and whether CuTe DSL
+        is installed: with it, the draft model's graph can call a fused kernel
+        in place of a layer's own (the compiler's factors have the GPU)."""
+        peft = json.loads((Path(self.adapter_dir) / "adapter_config.json").read_text())
+        keys = ("r", "lora_alpha", "target_modules", "rank_pattern", "alpha_pattern")
+        return [
+            self.settings.skip_layers,
+            self.settings.moe_routing,
+            {key: peft.get(key) for key in keys},
+            has_cutedsl(),
+        ]
 
     @property
     def options(self) -> SoloSpecOptions:
