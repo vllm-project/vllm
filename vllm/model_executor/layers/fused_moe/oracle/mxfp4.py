@@ -938,6 +938,28 @@ def select_deepseek_v4_mxfp4_moe_backend(
     else:
         priority_backends = _get_priority_backends()
 
+    parallel_config = config.moe_parallel_config
+    if (
+        config.routing_method == RoutingMethodType.DeepseekV4
+        and parallel_config.dp_size == 1
+        and parallel_config.pcp_size == 1
+        and not parallel_config.use_all2all_kernels
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(121)
+        and Mxfp4MoeBackend.HUMMING in priority_backends
+        and Mxfp4MoeBackend.DEEPGEMM_MXFP4 in priority_backends
+    ):
+        # Humming outperforms DeepGEMM on SM121 (DGX Spark) across prefill and
+        # decode batch sizes under TP or EP over TP ranks. DP/PCP keep DeepGEMM
+        # because inputs are all-gathered before the MoE kernel, where DeepGEMM
+        # sends FP8 while Humming receives BF16 and quantizes internally.
+        priority_backends = list(priority_backends)
+        priority_backends.remove(Mxfp4MoeBackend.HUMMING)
+        priority_backends.insert(
+            priority_backends.index(Mxfp4MoeBackend.DEEPGEMM_MXFP4),
+            Mxfp4MoeBackend.HUMMING,
+        )
+
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
     for backend in priority_backends:

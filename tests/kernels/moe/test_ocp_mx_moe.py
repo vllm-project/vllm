@@ -3007,6 +3007,105 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     assert backend.name == expected
 
 
+@pytest.mark.parametrize(
+    ("capability", "ep_config", "moe_backend", "expected"),
+    [
+        (121, {}, "auto", "HUMMING"),
+        (121, {"use_ep": True, "ep_size": 2}, "auto", "HUMMING"),
+        (121, {"use_ep": True, "dp_size": 2}, "auto", "DEEPGEMM_MXFP4"),
+        (121, {"dp_size": 2}, "auto", "DEEPGEMM_MXFP4"),
+        (121, {"pcp_size": 2}, "auto", "DEEPGEMM_MXFP4"),
+        (
+            121,
+            {"use_ep": True, "ep_size": 2, "sp_size": 2},
+            "auto",
+            "DEEPGEMM_MXFP4",
+        ),
+        (121, {}, "deep_gemm", "DEEPGEMM_MXFP4"),
+        (100, {}, "auto", "DEEPGEMM_MXFP4"),
+    ],
+    ids=[
+        "sm121_tp",
+        "sm121_ep",
+        "sm121_dp_ep",
+        "sm121_dp",
+        "sm121_pcp",
+        "sm121_all2all",
+        "sm121_explicit_deepgemm",
+        "sm100",
+    ],
+)
+def test_deepseek_v4_auto_backend_prefers_humming_on_sm121(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: int,
+    ep_config: dict,
+    moe_backend: str,
+    expected: str,
+):
+    """With DeepGEMM and Humming both available, DeepSeek-V4's auto MXFP4 MoE
+    selection prefers Humming on SM121 with TP or EP over TP ranks, and keeps
+    DeepGEMM under DP, PCP, dispatching all2all, or explicit --moe-backend."""
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+        DeepGemmFP4Experts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+        BatchedHummingGroupedExperts,
+        HummingExpertsBase,
+        HummingGroupedExperts,
+        HummingIndexedExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=6,
+        hidden_dim=4096,
+        intermediate_size=1024,
+        in_dtype=torch.bfloat16,
+    )
+    config = replace(
+        config,
+        routing_method=RoutingMethodType.DeepseekV4,
+        moe_backend=moe_backend,
+        moe_parallel_config=replace(config.moe_parallel_config, **ep_config),
+    )
+
+    # Trigger lazy imports under the real platform before mocking CUDA so
+    # non-CUDA CI (e.g. ROCm/CPU without _vllm_fa2_C) does not import CUDA FA.
+    mxfp4_oracle.Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
+
+    platform = mxfp4_oracle.current_platform
+    monkeypatch.setattr(platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        platform, "is_device_capability", lambda cap, device_id=0: cap == capability
+    )
+    monkeypatch.setattr(
+        platform, "is_device_capability_family", lambda cap, device_id=0: False
+    )
+    for experts in (DeepGemmFP4Experts, HummingExpertsBase):
+        monkeypatch.setattr(experts, "_supports_current_device", lambda: True)
+    # Stand in humming.config gemm types for non-Humming CI (e.g. ROCm).
+    for experts, gemm_type in (
+        (HummingIndexedExperts, "indexed"),
+        (HummingGroupedExperts, "grouped_contiguous"),
+        (BatchedHummingGroupedExperts, "grouped_masked"),
+    ):
+        gemm = SimpleNamespace(value=gemm_type)
+        monkeypatch.setattr(
+            experts, "humming_gemm_type", staticmethod(lambda g=gemm: g)
+        )
+
+    backend, _ = mxfp4_oracle.select_deepseek_v4_mxfp4_moe_backend(config)
+    assert backend.name == expected
+
+
 def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend):
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
