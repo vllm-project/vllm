@@ -1111,8 +1111,7 @@ class Worker(WorkerBase):
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
-            # The blocks warmup_kernels committed hold garbage and can take
-            # nearly all the memory warmup may commit: release them, so the
+            # Release whatever is committed beyond the null block, so the
             # sizing steps run beside only the blocks they address.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Null stale ids past each row's last block, which the shrink unmapped:
