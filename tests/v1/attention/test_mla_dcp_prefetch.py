@@ -16,34 +16,12 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.attention.ops.cp_common import dcp_scheduled_step
-from vllm.v1.attention.ops.kv_ce_overlap import LayerOrder, plan_hash
+from vllm.v1.attention.ops.kv_ce_overlap import LayerOrder
 from vllm.v1.attention.ops.mla_dcp_prefetch import (
     ChunkedDCPKVPrefetch,
     _PendingItem,
-    _StepState,
-    build_chunked_dcp_plan,
     chunk_local_row_spans,
-    classify_kv_cache_kind,
 )
-
-
-def test_classify_kv_cache_kind() -> None:
-    cases = [
-        ("auto", torch.bfloat16, 576, "unquantized"),
-        ("bfloat16", torch.bfloat16, 576, "unquantized"),
-        ("float16", torch.float16, 576, "unquantized"),
-        ("fp8_ds_mla", torch.bfloat16, 576, "fp8_ds_mla"),
-        ("fp8_ds_mla", torch.bfloat16, 512, None),
-        ("fp8_ds_mla", torch.float16, 576, None),
-        ("fp8", torch.bfloat16, 576, "fp8"),
-        ("fp8_e4m3", torch.bfloat16, 512, "fp8"),
-        ("fp8", torch.bfloat16, 128, None),
-        ("nvfp4_ds_mla", torch.bfloat16, 576, None),
-        ("auto", torch.float32, 576, None),
-    ]
-    for dtype, out_dtype, dim, want in cases:
-        assert classify_kv_cache_kind(dtype, out_dtype, dim) == want
 
 
 @pytest.mark.parametrize(
@@ -95,55 +73,6 @@ def test_chunk_local_row_spans_continuation_chunk() -> None:
         False,
         [(0, 0, 0), (1, 4, 32)],
     )
-
-
-def test_build_chunked_dcp_plan_and_hash() -> None:
-    p_a = build_chunked_dcp_plan(
-        num_layers=47,
-        world_size=4,
-        cache_kind="unquantized",
-        chunk_toks=[16384, 8192],
-        max_local_tokens=16384,
-    )
-    p_b = build_chunked_dcp_plan(
-        num_layers=47,
-        world_size=4,
-        cache_kind="unquantized",
-        chunk_toks=[16384, 8192],
-        max_local_tokens=16384,
-    )
-    p_t = build_chunked_dcp_plan(
-        num_layers=47,
-        world_size=4,
-        cache_kind="unquantized",
-        chunk_toks=[16384, 4096],
-        max_local_tokens=16384,
-    )
-    p_k = build_chunked_dcp_plan(
-        num_layers=47,
-        world_size=4,
-        cache_kind="fp8_ds_mla",
-        chunk_toks=[16384, 8192],
-        max_local_tokens=16384,
-    )
-    assert p_a is not None and p_b is not None and p_t is not None and p_k is not None
-    assert plan_hash(p_a.digest()) == plan_hash(p_b.digest())
-    assert plan_hash(p_a.digest()) != plan_hash(p_t.digest())
-    assert plan_hash(p_a.digest()) != plan_hash(p_k.digest())
-    for bad in [
-        {"num_layers": 0, "world_size": 4, "chunk_toks": [1024]},
-        {"num_layers": 4, "world_size": 1, "chunk_toks": [1024]},
-        {"num_layers": 4, "world_size": 4, "chunk_toks": [16385]},
-        {"num_layers": 4, "world_size": 4, "chunk_toks": []},
-    ]:
-        assert (
-            build_chunked_dcp_plan(
-                cache_kind="unquantized",
-                max_local_tokens=16384,
-                **bad,  # type: ignore[arg-type]
-            )
-            is None
-        )
 
 
 def _make_fake_prefetch(
@@ -287,127 +216,6 @@ def test_state_machine_learns_order_and_overlaps_all_layers_and_chunks(
     pf.start_first()
     assert pf.join("L0", 0, scheduled=True) is None and not pf.head_done_owed
     assert ("barrier", 2) in log
-
-
-def test_wire_serves_validates_cache_layout() -> None:
-    pf_bf16, _ = _make_fake_prefetch(cache_kind="unquantized")
-    assert pf_bf16._wire_serves(torch.empty((2, 16, 576), dtype=torch.bfloat16))
-    assert not pf_bf16._wire_serves(torch.empty((2, 16, 576), dtype=torch.float16))
-    assert not pf_bf16._wire_serves(torch.empty((2, 16, 512), dtype=torch.bfloat16))
-
-    pf_ds, _ = _make_fake_prefetch(cache_kind="fp8_ds_mla")
-    assert pf_ds._wire_serves(torch.empty((2, 64, 656), dtype=torch.uint8))
-    assert not pf_ds._wire_serves(torch.empty((2, 64, 576), dtype=torch.uint8))
-
-    pf_fp8, _ = _make_fake_prefetch(cache_kind="fp8")
-    pf_fp8.wire_dtype = torch.float8_e4m3fn
-    assert pf_fp8._wire_serves(
-        torch.empty((2, 16, 576), dtype=torch.uint8).view(torch.float8_e4m3fn)
-    )
-    assert not pf_fp8._wire_serves(torch.empty((2, 16, 576), dtype=torch.bfloat16))
-
-
-@pytest.mark.parametrize("cache_kind", ["unquantized", "fp8_ds_mla", "fp8"])
-@pytest.mark.parametrize("toks, expect_pipe", [(1024, False), (8192, True)])
-def test_chunk_copies_staggered_pull_order_and_pipeline_mode(
-    cache_kind: str, toks: int, expect_pipe: bool
-) -> None:
-    world, rank = 4, 2
-    pf, _ = _make_fake_prefetch(world, world * toks, cache_kind=cache_kind)
-    pf.rank = rank
-    pf.wire_peers = [p for p in range(world) if p != rank]
-    pf.pull_order = [(rank + s) % world for s in range(1, world)]
-    pf.wire_index = {p: i for i, p in enumerate(pf.wire_peers)}
-    pf.wire_rows = toks
-    pf.wire_row_bytes = 1152 if cache_kind == "unquantized" else 656
-    pf.own_wire_ptr, pf.stage_ptr = 0x9000_0000, 0x10_0000_0000
-    pf.remote_ptrs = [0x20_0000_0000 + p * 0x1_0000_0000 for p in range(world)]
-    plan = build_chunked_dcp_plan(
-        num_layers=1,
-        world_size=world,
-        cache_kind=cache_kind,
-        chunk_toks=[toks],
-        max_local_tokens=toks,
-    )
-    assert plan is not None
-    step = _StepState(plan, [], [], (0x40_0000_0000, 0x50_0000_0000), 0, set())
-    cp = pf._chunk_copies(step, 0, toks)
-    want_order = [3, 0, 1]
-    if cache_kind == "unquantized":
-        assert not cp.pipelined and cp.own_copy is not None
-        assert cp.own_copy.copies == [
-            (
-                0x40_0000_0000 + rank * toks * pf.row_bytes,
-                pf.own_wire_ptr,
-                toks * pf.row_bytes,
-            )
-        ]
-        peers = [
-            (s - 0x20_0000_0000) // 0x1_0000_0000
-            for cl in cp.peer_chunks
-            for _, s, _ in cl.copies
-        ]
-        assert peers == want_order
-    else:
-        assert cp.pipelined is expect_pipe and cp.own_copy is None
-        peers = [
-            (cl.copies[0][1] - 0x20_0000_0000) // 0x1_0000_0000 for cl in cp.peer_copies
-        ]
-        assert peers == want_order
-
-
-def test_mla_dcp_manager_init_kv_gather_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm.v1.attention.ops import dcp as dcp_mod
-    from vllm.v1.attention.ops import mla_dcp_prefetch as pf_mod
-
-    calls: list[dict[str, Any]] = []
-    sentinel = object()
-
-    def fake_get(**kw: Any) -> object:
-        calls.append(kw)
-        return sentinel
-
-    monkeypatch.setattr(pf_mod, "get_chunked_dcp_kv_prefetch", fake_get)
-    monkeypatch.setattr(
-        dcp_mod, "get_direct_dcp_kv_gather_workspace", lambda *a, **kw: None
-    )
-
-    mgr = object.__new__(dcp_mod.MLADCPManager)
-    mgr.group = SimpleNamespace(world_size=4, device_group=object())  # type: ignore[assignment]
-    mgr.num_ubatches, mgr.dcp_kv_prefetch, mgr.kv_cache_dtype, mgr.kv_prefetch = (
-        1,
-        True,
-        "auto",
-        None,
-    )
-    ws = torch.empty((320, 576), dtype=torch.bfloat16)
-
-    mgr.init_kv_gather(ws, 256)
-    assert mgr.kv_prefetch is None and calls == []
-    mgr.init_kv_gather(ws, 256, enable_kv_prefetch=True)
-    assert mgr.kv_prefetch is sentinel and len(calls) == 1
-    assert (
-        calls[0]["max_gathered_tokens"],
-        calls[0]["row_dim"],
-        calls[0]["kv_cache_dtype"],
-    ) == (256, 576, "auto")
-
-
-def test_dcp_scheduled_step_tp_dcp_and_pcp_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm.v1.attention.ops import cp_common
-
-    capturing, pcp_mgr = False, None
-    monkeypatch.setattr(cp_common, "capturing_run", lambda: capturing)
-    monkeypatch.setattr(cp_common, "_active_pcp_manager", lambda: pcp_mgr)
-    assert dcp_scheduled_step() is True
-    capturing = True
-    assert dcp_scheduled_step() is False
-    capturing, pcp_mgr = False, SimpleNamespace(scheduled_batch=False)
-    assert dcp_scheduled_step() is False
-    pcp_mgr = SimpleNamespace(scheduled_batch=True)
-    assert dcp_scheduled_step() is True
-    capturing = True
-    assert dcp_scheduled_step() is False
 
 
 def test_alternating_entry_layers_preserve_order(

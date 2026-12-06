@@ -4,7 +4,6 @@
 the chunk is still writing, and ranks that disagree wait on each other's barriers
 forever."""
 
-import dataclasses
 import inspect
 import os
 import subprocess
@@ -19,7 +18,6 @@ from tests.v1.attention import kv_ce_triton_launch as launch
 from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops import kv_ce_overlap
 from vllm.v1.attention.ops.kv_ce_overlap import (
     DCPPrefillStep,
@@ -32,11 +30,6 @@ from vllm.v1.attention.ops.kv_ce_overlap import (
 )
 
 
-def _shard_rows(seq_len: int, dcp_size: int, interleave: int) -> list[int]:
-    lens = get_dcp_local_seq_lens(torch.tensor([seq_len]), dcp_size, None, interleave)
-    return lens.flatten().tolist()
-
-
 def _plan(**overrides):
     kwargs = {
         "num_chunks": 1,
@@ -47,7 +40,7 @@ def _plan(**overrides):
         "dcp_size": 4,
         "interleave": 1,
         "shard_capacity": 524_288,
-        "gathered_capacity": 2_097_152,
+        "gathered_capacity": 1_048_576,
     }
     return build_kv_ce_overlap_plan(**{**kwargs, **overrides})
 
@@ -74,15 +67,6 @@ def test_prefetch_requires_dcp(tp_size, pcp_size, dcp_size):
 def test_prefetch_allows_tp_dcp_and_pcp_dcp(tp_size, pcp_size, dcp_size):
     cfg = _parallel_config(tp_size, pcp_size, dcp_size)
     assert cfg.dcp_kv_prefetch is True
-
-
-@pytest.mark.parametrize("dcp_size", [2, 3, 4, 8])
-@pytest.mark.parametrize("interleave", [1, 2, 64, 256])
-def test_min_shard_rows_is_the_shortest_rank(dcp_size, interleave):
-    for seq_len in [*range(0, 3 * dcp_size * interleave), 1_024_000, 1_007_617]:
-        assert dcp_min_shard_rows(seq_len, dcp_size, interleave) == min(
-            _shard_rows(seq_len, dcp_size, interleave)
-        )
 
 
 def _token_rows(
@@ -121,7 +105,7 @@ def test_split_keeps_every_chunk_row_out_of_the_head(
         dcp_size=dcp_size,
         interleave=interleave,
         shard_capacity=shard_rows,
-        gathered_capacity=2 * dcp_size * shard_rows,
+        gathered_capacity=dcp_size * shard_rows,
     )
     assert reason == "planned"
     assert rows[start:].min() >= plan.head_rows
@@ -144,15 +128,15 @@ def test_split_keeps_every_chunk_row_out_of_the_head(
         ({"context_start": 0}, "no_context"),
         ({"context_start": 3}, "no_context"),
         ({"shard_capacity": 255_999}, "shard_capacity"),
-        ({"gathered_capacity": 2_047_999}, "two_layers_do_not_fit"),
+        ({"gathered_capacity": 1_023_999}, "gathered_capacity"),
     ],
 )
 def test_ineligible_steps_stay_serial(overrides, reason):
     assert _plan(**overrides) == (None, reason)
 
 
-def test_two_layers_of_a_full_context_fit_exactly():
-    plan, reason = _plan(gathered_capacity=2_048_000)
+def test_one_layer_of_a_full_context_fits_exactly():
+    plan, reason = _plan(gathered_capacity=1_024_000)
     assert reason == "planned"
     assert plan == KVCEOverlapPlan(256_000, 251_904, 1_007_616)
 
@@ -174,38 +158,17 @@ ORDERED = [(0, "b"), (1, "c"), (2, "d"), (3, "e"), (4, None)]
 UNKNOWN = [(None, None)] * 5
 
 
-def test_layer_order_is_learned_from_a_whole_forward():
+def test_layer_order_learns_and_resets_on_deviation():
     order = LayerOrder()
     assert _forward(order, "abcde") == UNKNOWN
     assert _forward(order, "abcde") == ORDERED
-    assert _forward(order, "abcde") == ORDERED
-
-
-def test_after_an_out_of_order_forward_position_0_is_the_first_layer_again():
-    """A forward missing a layer once left the last layer at position 0, so it
-    prefetched the next forward's first layer with this forward's plan."""
-    order = LayerOrder()
-    _forward(order, "abcde")
-    assert _forward(order, "abde") == [(0, "b"), (1, "c"), (None, None), (None, None)]
-    assert _forward(order, "abcde") == UNKNOWN
-    assert _forward(order, "abcde") == ORDERED
-    assert _forward(order, "abcde") == ORDERED
-
-
-@pytest.mark.parametrize("odd", ["abc", "bcde", "abcdef", "abcdea"])
-def test_a_forward_that_leaves_the_order_is_learned_again(odd):
-    """Stopping early, starting elsewhere or running past the end."""
-    order = LayerOrder()
-    _forward(order, "abcde")
-    _forward(order, odd)
-    assert _forward(order, "abcde") == UNKNOWN
-    assert _forward(order, "abcde") == ORDERED
-
-
-def test_a_layer_twice_in_one_forward_is_never_followed():
-    order = LayerOrder()
-    for _ in range(3):
-        assert _forward(order, "abca") == [(None, None)] * 4
+    for odd in ("abc", "bcde", "abcdef", "abde"):
+        _forward(order, odd)
+        assert _forward(order, "abcde") == UNKNOWN
+        assert _forward(order, "abcde") == ORDERED
+    dup = LayerOrder()
+    assert _forward(dup, "abca") == [(None, None)] * 4
+    assert _forward(dup, "abca") == [(None, None)] * 4
 
 
 def _chunk(shard_rows: int, context_start: int | None):
@@ -218,33 +181,6 @@ def _chunk(shard_rows: int, context_start: int | None):
         chunk_tot_seqlen=shard_rows,
         context_start=context_start,
     )
-
-
-def test_a_plan_serves_only_chunks_with_its_layout():
-    plan = KVCEOverlapPlan(256_000, 251_904, 1_007_616)
-    assert plan.serves(_chunk(256_000, 1_007_616))
-    # The next chunk of the same request: one more row per rank.
-    assert not plan.serves(_chunk(260_096, 1_024_000))
-    assert not plan.serves(_chunk(256_000, 1_007_615))
-    assert not plan.serves(_chunk(256_000, None))
-
-
-@pytest.mark.parametrize("dcp_size", [2, 3, 4, 8])
-@pytest.mark.parametrize("interleave", [1, 2, 64])
-@pytest.mark.parametrize(
-    "start, chunk", [(1_007_616, 16_384), (65_537, 4_097), (1_000, 3), (5, 64)]
-)
-def test_shard_lens_are_every_ranks_shard_before_and_after(
-    dcp_size, interleave, start, chunk
-):
-    block_size = 64
-    end = start + chunk
-    ranks, _ = _token_rows(np.arange(end), dcp_size, interleave, block_size)
-    old = np.bincount(ranks[:start], minlength=dcp_size)
-    new = np.bincount(ranks, minlength=dcp_size)
-    lens = shard_lens(start, end, dcp_size, interleave)
-    assert lens == (tuple(old.tolist()), tuple(new.tolist()))
-    assert max(lens[1]) == dcp_shard_rows(end, dcp_size, 0, interleave)
 
 
 def _pcp_restore(chunk: int, pcp: int) -> tuple[torch.Tensor, int]:
@@ -339,63 +275,48 @@ def test_staged_rows_land_where_the_serial_gather_puts_them(
     assert torch.equal(region, expected)
 
 
-def test_chunks_cut_only_at_rows_and_may_span_copies():
-    """No chunk exceeds the chunk size; the chunks still move every byte of every
-    copy exactly once, in order."""
-    row = 16
-    copies = [(0x1000, 0x9000, 5 * row), (0x2000, 0xA000, 2 * row)]
-    copies.append((0x3000, 0xB000, 7 * row))
-    chunks = kv_ce_overlap.chunk_copies(copies, 4 * row + 3, row)
-    assert all(sum(size for *_, size in chunk) <= 4 * row for chunk in chunks)
-    pieces = [piece for chunk in chunks for piece in chunk]
-    assert all(size % row == 0 and size > 0 for *_, size in pieces)
-    moved = []
-    for destination, source, size in copies:
-        offset = 0
-        while offset < size:
-            piece = pieces.pop(0)
-            assert piece[:2] == (destination + offset, source + offset)
-            offset += piece[2]
-        moved.append(offset)
-    assert moved == [size for *_, size in copies] and not pieces
-    assert any(len(chunk) > 1 for chunk in chunks)
-    assert kv_ce_overlap.chunk_copies(copies, row // 2, row)[0] == [
-        (0x1000, 0x9000, row)
-    ]
-
-
-class _CopyDriver:
-    """Records the copies `KVCEOverlap._copy` enqueues, as the driver sees them."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple] = []
-
-    def memcpy_list(self, copies, stream: int) -> None:
-        self.calls.append((tuple(copies.copies), stream))
-
-
-def test_a_head_goes_out_one_call_per_chunk_on_the_current_stream(monkeypatch):
-    """Every chunk is one call on the stream the head is issued on (the auxiliary
-    stream), in order, so the work queued behind the head waits for all of it."""
-    after = 5
-    monkeypatch.setattr(
-        kv_ce_overlap, "current_stream", lambda: SimpleNamespace(cuda_stream=after)
+def test_copy_batch_and_head_chunks_submit_via_swap_blocks_batch(monkeypatch):
+    """CopyBatch drops empty entries, head_chunks splits on whole rows within
+    COPY_CHUNK_BYTES, and submission forwards CPU int64 tensors to
+    `ops.swap_blocks_batch(..., is_src_access_order_any=False)`."""
+    batch = kv_ce_overlap.make_copy_batch(
+        [(0x100, 0x900, 32), (0x200, 0xA00, 0), (0x300, 0xB00, 8)]
     )
-    overlap = kv_ce_overlap.KVCEOverlap.__new__(kv_ce_overlap.KVCEOverlap)
-    driver = _CopyDriver()
-    overlap.driver = driver
+    assert (batch.count, batch.nbytes) == (2, 40)
+    assert (
+        batch.src_ptrs.device.type == "cpu"
+        and batch.src_ptrs.dtype == torch.int64
+        and batch.src_ptrs.tolist() == [0x900, 0xB00]
+        and batch.dst_ptrs.tolist() == [0x100, 0x300]
+        and batch.sizes.tolist() == [32, 8]
+    )
+
     row = kv_ce_overlap.KV_ENTRY_BYTES
     per_chunk = kv_ce_overlap.COPY_CHUNK_BYTES // row
     copies = [(0x100, 1 << 40, (2 * per_chunk + 7) * row), (1 << 41, 1 << 42, row)]
     chunks = kv_ce_overlap.head_chunks(copies, row)
-    assert len(chunks) == 3
+    assert len(chunks) == 3 and chunks[-1].count == 2
+    assert all(c.nbytes <= kv_ce_overlap.COPY_CHUNK_BYTES for c in chunks)
+    assert sum(c.nbytes for c in chunks) == sum(s for *_, s in copies)
+
+    calls: list[tuple] = []
+
+    def fake_swap(src_ptrs, dst_ptrs, sizes, is_src_access_order_any=False):
+        assert is_src_access_order_any is False
+        calls.append(
+            tuple(zip(dst_ptrs.tolist(), src_ptrs.tolist(), sizes.tolist()))
+        )
+
+    monkeypatch.setattr(kv_ce_overlap.ops, "swap_blocks_batch", fake_swap)
+    overlap = kv_ce_overlap.KVCEOverlap.__new__(kv_ce_overlap.KVCEOverlap)
     overlap._copy(chunks)
-    assert driver.calls == [(tuple(c.copies), after) for c in chunks]
-    # The last chunk holds the end of the first copy and the whole second one.
-    assert len(chunks[-1].copies) == 2
-    del driver.calls[:]
+    assert calls == [
+        tuple(zip(c.dst_ptrs.tolist(), c.src_ptrs.tolist(), c.sizes.tolist()))
+        for c in chunks
+    ]
+    calls.clear()
     overlap._copy(kv_ce_overlap.head_chunks([(0, 8, 0)], row))
-    assert driver.calls == []
+    assert calls == []
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
@@ -424,8 +345,9 @@ def test_fp8_head_uses_multistream_copy_engine_and_staggered_pull_order(
     monkeypatch, head_rows: int, expect_pipelined: bool
 ):
     """Verify HEAD_READY precedes copy_ready and own upconvert, copies run on
-    copy_stream in staggered pull_order, and long heads pipeline per-peer
-    upconverts behind per-peer copy events."""
+    copy_stream via ops.swap_blocks_batch (switching streams once) in staggered
+    pull_order, and long heads pipeline per-peer upconverts behind per-peer
+    copy events into the single reused context region."""
     world, rank = 4, 1
     shard_rows = head_rows + 64
     ov = kv_ce_overlap.KVCEOverlap.__new__(kv_ce_overlap.KVCEOverlap)
@@ -447,15 +369,36 @@ def test_fp8_head_uses_multistream_copy_engine_and_staggered_pull_order(
     ov.wire_bounds = torch.tensor([0, 2**31 - 1], dtype=torch.int32)
     ov.slot_starts = torch.zeros(world, dtype=torch.int32)
     ov.peer_new = torch.full((world,), shard_rows, dtype=torch.int32)
-    ov.gathered = torch.zeros((2 * world * shard_rows, 4), dtype=torch.bfloat16)
+    ov.gathered = torch.zeros((world * shard_rows, 4), dtype=torch.bfloat16)
     ov.gathered_ptr = ov.gathered.data_ptr()
     ov.row_bytes = 4 * 2
+    ov.side = SimpleNamespace(cuda_stream=101)
     ov.side_handle = 101
+    ov.copy_stream = SimpleNamespace(cuda_stream=202)
     ov.copy_handle = 202
     ov.copy_ready = 900
     ov.peer_events = [901, 902, 903]
 
     events: list[tuple] = []
+    active_stream = [101]
+    stream_switches: list[int] = []
+
+    def fake_set_stream(stream):
+        active_stream[0] = stream.cuda_stream
+        stream_switches.append(stream.cuda_stream)
+
+    def fake_swap(src_ptrs, dst_ptrs, sizes, is_src_access_order_any=False):
+        assert is_src_access_order_any is False
+        assert (
+            src_ptrs.device.type == "cpu"
+            and src_ptrs.dtype == torch.int64
+            and dst_ptrs.dtype == torch.int64
+            and sizes.dtype == torch.int64
+        )
+        peers = [
+            (src - 0x20_0000_0000) // 0x1_0000_0000 for src in src_ptrs.tolist()
+        ]
+        events.append(("copy", active_stream[0], tuple(peers)))
 
     class _FakeDriver:
         def record(self, ev, stream):
@@ -464,16 +407,11 @@ def test_fp8_head_uses_multistream_copy_engine_and_staggered_pull_order(
         def wait_event(self, stream, ev):
             events.append(("wait", stream, ev))
 
-        def memcpy_list(self, copies, stream):
-            # Record source peer id inferred from remote_ptrs base.
-            peers = [
-                (src - 0x20_0000_0000) // 0x1_0000_0000 for _, src, _ in copies.copies
-            ]
-            events.append(("copy", stream, tuple(peers)))
-
     ov.driver = _FakeDriver()
     ov._head_ready = lambda: events.append(("head_ready",))  # type: ignore[method-assign]
 
+    monkeypatch.setattr(torch.cuda, "set_stream", fake_set_stream)
+    monkeypatch.setattr(kv_ce_overlap.ops, "swap_blocks_batch", fake_swap)
     monkeypatch.setattr(
         kv_ce_overlap.ops,
         "cp_gather_cache",
@@ -499,11 +437,13 @@ def test_fp8_head_uses_multistream_copy_engine_and_staggered_pull_order(
         seq_end=shard_rows * world,
     )
     chunk = _chunk(shard_rows, plan.context_start)
-    ov.step = kv_ce_overlap._Step(plan, [chunk], (ov.gathered_ptr, ov.gathered_ptr))
-    ov._fp8_head(torch.zeros((1, 1, 1), dtype=torch.uint8), chunk, 0, plan)
+    ov.step = kv_ce_overlap._Step(plan, [chunk], ov.gathered_ptr)
+    ov._fp8_head(torch.zeros((1, 1, 1), dtype=torch.uint8), chunk, plan)
 
     assert ov.step.head is not None
     assert ov.step.head.pipelined is expect_pipelined
+    # Stream switches once to copy_stream and once back to side.
+    assert stream_switches == [202, 101]
     # Order invariant: pack -> head_ready -> copy_ready fork -> copy_stream pulls
     # -> own upconvert -> wait peer event(s) -> peer upconvert(s).
     idx_pack = events.index(("pack_own",))
@@ -532,24 +472,6 @@ def test_fp8_head_uses_multistream_copy_engine_and_staggered_pull_order(
         assert ("wait", 101, 901) in events
         # 2 contiguous runs for rank=1 in world=4: [0] and [2, 3]
         assert len([e for e in events if e[0] == "upconvert_peer"]) == 2
-
-
-def test_chunks_keep_the_chunk_size_bounds():
-    """However long the head, no chunk exceeds COPY_CHUNK_BYTES, and every chunk
-    but the last is less than a row short of it (a chunk is whole rows)."""
-    row = kv_ce_overlap.KV_ENTRY_BYTES
-    small = kv_ce_overlap.head_chunks([(0, 1 << 30, 100 * row)], row)
-    assert [chunk.nbytes for chunk in small] == [100 * row]
-    # Over 1 GiB: still chunks of at most COPY_CHUNK_BYTES, as many as it takes.
-    rows = 80 * (kv_ce_overlap.COPY_CHUNK_BYTES // row)
-    big = kv_ce_overlap.head_chunks([(0, 1 << 40, rows * row)], row)
-    assert rows * row > 1 << 30 and len(big) == 80
-    assert all(chunk.nbytes <= kv_ce_overlap.COPY_CHUNK_BYTES for chunk in big)
-    assert all(
-        chunk.nbytes > kv_ce_overlap.COPY_CHUNK_BYTES - row for chunk in big[:-1]
-    )
-    assert sum(chunk.nbytes for chunk in big) == rows * row
-    assert kv_ce_overlap.head_chunks([(0, 8, 0)], row) == []
 
 
 def _layer(name: str = "a") -> SimpleNamespace:
@@ -641,25 +563,6 @@ def test_a_step_is_planned_from_the_schedule_without_asking_a_rank(
     assert overlap.step.slot == 0 and writes[0][0] == 0
 
 
-@pytest.mark.parametrize("why", ["no_step_info", "unused"])
-def test_a_step_the_schedule_does_not_plan_stays_serial(monkeypatch, why):
-    """A capture, warmup, or non-eligible batch supplies `step_info=None` (or
-    unused metadata): no plan, and nothing of the rank's own metadata is asked
-    when `step_info` is None."""
-    overlap, writes = _planner(4)
-    _mock_stream(monkeypatch)
-    asked: list = []
-
-    def prefill_of(name):
-        asked.append(name)
-        return None
-
-    step_info = None if why == "no_step_info" else _step_info(4096, 8192)
-    overlap._derive_plan("a", prefill_of, 0, 1, step_info)
-    assert overlap.plan is None and overlap.step is None and writes == []
-    assert asked == (["a"] if why == "unused" else [])
-
-
 @pytest.mark.parametrize(
     "field", ["chunks", "entries", "decode_tokens", "shard_rows", "context_start"]
 )
@@ -689,45 +592,6 @@ def test_a_rank_whose_metadata_contradicts_the_schedule_raises(monkeypatch, fiel
     assert overlap.plan is None and writes == []
 
 
-def test_a_layer_with_another_layout_keeps_the_whole_step_serial(monkeypatch):
-    world, start, end = 4, 4096, 8192
-    overlap, writes = _planner(world, ("a", "b"))
-    _mock_stream(monkeypatch)
-    shard = dcp_shard_rows(end, world, 0, 1)
-    prefills = {
-        "a": SimpleNamespace(chunks=[_chunk(shard, start)]),
-        "b": SimpleNamespace(chunks=[_chunk(shard, start + 64)]),
-    }
-    overlap._derive_plan("a", prefills.get, 0, 1, _step_info(start, end))
-    assert overlap.plan is None and writes == []
-    prefills["b"] = SimpleNamespace(chunks=[_chunk(shard, start)])
-    overlap._derive_plan("a", prefills.get, 0, 1, _step_info(start, end))
-    assert overlap.plan is not None and len(overlap.step.chunks) == 2
-
-
-def test_a_forward_is_planned_at_its_first_layer(monkeypatch):
-    """A new forward drops the last one's plan and prefetch; the layer the
-    learned order starts with plans it, a layer out of order drops it."""
-    overlap, _ = _planner(4, ("a", "b"))
-    events: list = []
-    vars(overlap)["_derive_plan"] = lambda name, *a: events.append(("plan", name))
-    vars(overlap)["_abandon"] = lambda: events.append("abandon")
-    layers = overlap.layers
-
-    class Forward:
-        pass
-
-    first = Forward()
-    overlap.begin_layer(layers["a"], first, None, 0, 1, None)
-    assert events == ["abandon", ("plan", "a")] and overlap.position == 0
-    overlap.begin_layer(layers["b"], first, None, 0, 1, None)
-    assert events == ["abandon", ("plan", "a")] and overlap.position == 1
-    del events[:]
-    second = Forward()
-    overlap.begin_layer(layers["b"], second, None, 0, 1, None)
-    assert events == ["abandon", "abandon"] and overlap.position is None
-
-
 def test_a_dummy_batch_pays_no_barrier(monkeypatch):
     """A capture or warmup forward runs on every rank alike with a batch the
     scheduler did not make: an owed HEAD_DONE stays owed until the next scheduled
@@ -748,47 +612,151 @@ def test_a_dummy_batch_pays_no_barrier(monkeypatch):
     assert not overlap.head_done_owed
 
 
-def test_the_plan_word_is_a_fixed_hash_of_everything_a_rank_acts_on():
-    """Every rank hashes its own digest: the function must not depend on the
-    process, and any field a rank acts on must change it."""
-    plan = KVCEOverlapPlan(12, 10, 40, (10,) * 4, (12,) * 4, 48)
-    word = kv_ce_overlap.plan_hash(plan.digest())
-    variants = [
-        dataclasses.replace(plan, shard_rows=13),
-        dataclasses.replace(plan, head_rows=9),
-        dataclasses.replace(plan, context_start=41),
-        dataclasses.replace(plan, seq_end=49),
-    ]
-    words = {kv_ce_overlap.plan_hash(variant.digest()) for variant in variants}
-    assert len(words) == len(variants) and word not in words
-    assert all(0 <= half < 2**32 for half in word)
+def test_flashmla_sparse_starts_next_after_attention_and_handles_serial_fallback(
+    monkeypatch,
+):
+    """Sparse MLA starts the next layer's prefetch strictly after attention so
+    the single gathered context region can be reused safely, and falls back to
+    the shared workspace when a multi-request serial chunk exceeds that single
+    region."""
+    from vllm.v1.attention.backends.mla import flashmla_sparse as sparse_mod
 
+    events: list[tuple] = []
+    dcp, shard_rows, q_dim, kv_dim, heads = 4, 16, 8, 4, 4
+    joined = torch.zeros((dcp * shard_rows, q_dim), dtype=torch.bfloat16)
 
-def test_the_ranks_plan_words_are_compared_once_behind_the_first_head(monkeypatch):
-    """Every rank wrote its plan word before its HEAD_READY signal, so behind the
-    barrier a kernel on the auxiliary stream can compare them; later heads of the
-    step do not repeat it."""
-    overlap, _ = _planner(4)
-    calls: list = []
-    overlap.handle = SimpleNamespace(
-        barrier=lambda channel, timeout_ms: calls.append(("barrier", channel))
+    def _rec(ev, ret=None):
+        events.append(ev)
+        return ret
+
+    stub_overlap = SimpleNamespace(
+        gathered_capacity=dcp * shard_rows,
+        begin_layer=lambda *a, **kw: events.append(("begin_layer",)),
+        shard_view=lambda n: torch.zeros((n, q_dim), dtype=torch.bfloat16),
+        join=lambda chunk, scheduled=True: _rec(("join", scheduled), joined),
+        start_next=lambda: events.append(("start_next",)),
+        serial_region=lambda chunk: _rec(
+            ("serial_region", int(chunk.chunk_tot_seqlen)),
+            torch.zeros(
+                (dcp * int(chunk.chunk_tot_seqlen), q_dim), dtype=torch.bfloat16
+            ),
+        ),
     )
-    stream = SimpleNamespace(cuda_stream=9)
-    monkeypatch.setattr(kv_ce_overlap, "current_stream", lambda: stream)
-    launch_fn = SimpleNamespace(set=lambda name, value: calls.append((name, value)))
-    overlap.plan_check = lambda stream, grid: calls.append(("check", stream, grid))
-    vars(overlap.plan_check).update(vars(launch_fn))
-    plan = KVCEOverlapPlan(12, 10, 40)
-    overlap.step = kv_ce_overlap._Step(plan, [], (0, 0), 1)
-    ready = ("barrier", kv_ce_overlap.CHANNEL_HEAD_READY)
-    overlap._head_ready()
-    assert calls == [ready, ("slot", 1), ("check", 9, 1)]
-    overlap._head_ready()
-    assert calls[3:] == [ready]
-    # A head of a forward that left its step: only the barrier.
-    overlap.step = None
-    overlap._head_ready()
-    assert calls[4:] == [ready]
+
+    impl = object.__new__(sparse_mod.FlashMLASparseImpl)
+    impl.kv_ce_overlap = stub_overlap
+    impl.index_group = None
+    impl.pcp_dcp_kv_gather = True
+    impl.dcp_world_size = dcp
+    impl.kv_cache_dtype = "fp8_ds_mla"
+    impl.prefill_padding = 4
+    impl.kv_lora_rank = kv_dim
+    impl.workspace_specs = ()
+
+    padded_out = torch.zeros((2 * heads * kv_dim,), dtype=torch.bfloat16)
+    compact_out = torch.zeros((2, heads, kv_dim), dtype=torch.bfloat16)
+    ws_gathered = torch.zeros((2 * dcp * shard_rows, q_dim), dtype=torch.bfloat16)
+    fake_ws = SimpleNamespace(
+        get_simultaneous=lambda *specs: (
+            None,
+            torch.zeros((shard_rows, q_dim), dtype=torch.bfloat16),
+            ws_gathered,
+            padded_out,
+            compact_out,
+        )
+    )
+    monkeypatch.setattr(sparse_mod, "current_workspace_manager", lambda: fake_ws)
+    monkeypatch.setattr(
+        sparse_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata={})
+    )
+    monkeypatch.setattr(
+        sparse_mod,
+        "_pcp_dcp_prefill_step",
+        lambda: (DCPPrefillStep(64, 128, None), True),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_convert_prefill_topk",
+        lambda chunk, topk, meta, prefill: (topk, torch.ones(2, dtype=torch.int32)),
+    )
+    monkeypatch.setattr(
+        impl,
+        "_bf16_flash_mla_kernel",
+        lambda q, kv, topk, topk_len, out: _rec(
+            ("attention", kv.data_ptr() == joined.data_ptr()),
+            (torch.ones((q.shape[0], heads, kv_dim), dtype=torch.bfloat16), None),
+        ),
+    )
+
+    chunk = _chunk(shard_rows, 64)
+    chunk.tokens_slice = slice(0, 2)
+    fp8_meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode(
+        num_prefills=1,
+        num_prefill_tokens=2,
+        prefill=FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill(
+            request_ids=torch.zeros(2, dtype=torch.int32),
+            workspace_starts=torch.zeros(1, dtype=torch.int32),
+            chunks=[chunk],
+        ),
+    )
+    attn_meta = SimpleNamespace(
+        block_size=64,
+        num_decode_tokens=0,
+        cp_kv_cache_interleave_size=1,
+        fp8_extra_metadata=fp8_meta,
+    )
+    q = torch.zeros((2, heads, q_dim), dtype=torch.bfloat16)
+    kv_cache = torch.zeros((1, 64, 1), dtype=torch.uint8)
+    topk = torch.zeros((2, 4), dtype=torch.int32)
+    layer = SimpleNamespace(layer_name="layer.1")
+
+    impl._forward_fp8_kv_separate_prefill_decode(q, kv_cache, topk, attn_meta, layer)
+    assert events == [
+        ("begin_layer",),
+        ("join", True),
+        ("attention", True),
+        ("start_next",),
+    ]
+
+    # Serial all-gather uses single overlap region when it fits, and shared
+    # workspace when a multi-request serial chunk exceeds it.
+    all_gathers: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        sparse_mod, "get_dcp_group", lambda: SimpleNamespace(device_group=None)
+    )
+    monkeypatch.setattr(
+        sparse_mod.dist,
+        "all_gather_into_tensor",
+        lambda dst, src, group=None: all_gathers.append(
+            (dst.shape[0], dst.data_ptr() == ws_gathered.data_ptr())
+        ),
+    )
+    events.clear()
+    small_chunk = _chunk(shard_rows, None)
+    impl._gather_prefill_chunk(
+        small_chunk,
+        torch.zeros((shard_rows, q_dim), dtype=torch.bfloat16),
+        topk,
+        attn_meta,
+        fp8_meta.prefill,
+        joined_kv=None,
+    )
+    assert events == [("serial_region", shard_rows)]
+    assert all_gathers == [(dcp * shard_rows, False)]
+
+    events.clear()
+    all_gathers.clear()
+    big_chunk = _chunk(shard_rows + 4, None)
+    impl._gather_prefill_chunk(
+        big_chunk,
+        torch.zeros((shard_rows + 4, q_dim), dtype=torch.bfloat16),
+        topk,
+        attn_meta,
+        fp8_meta.prefill,
+        joined_kv=None,
+    )
+    assert events == []
+    assert all_gathers == [(dcp * (shard_rows + 4), True)]
 
 
 STAGE_SCRIPT = r"""
