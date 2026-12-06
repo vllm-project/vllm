@@ -178,3 +178,63 @@ def test_mixed_lora_batch_adaptive_verification(
         required_matches=int(0.90 * len(prompts)) + 1,
         context="LoRA + eagle3 with and without adaptive verification",
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+def test_mixed_lora_batch_adaptive_verification_trimmed_budget(
+    monkeypatch: pytest.MonkeyPatch, vllm_runner
+):
+    """Same check as above with a larger batch of varied prompts, where the
+    draft budget regularly falls below the scheduled drafts and adaptive
+    verification trims requests of both kinds within a step."""
+    lora_path = "vllm/qwen-linear-algebra-coder"
+    topics = [
+        "the French revolution",
+        "photosynthesis",
+        "a haiku about rain",
+        "how to sort a list in python",
+        "quantum tunnelling",
+        "a recipe for pho",
+        "the history of Rome",
+        "TCP congestion control",
+    ]
+    prompts = [
+        f"Write about {topics[i % len(topics)]}, variant {i}." for i in range(128)
+    ]
+    lora_request = LoRARequest("adapter", 1, lora_path)
+    lora_requests = [lora_request if i % 2 else None for i in range(len(prompts))]
+    sampling_params = SamplingParams(temperature=0.0, seed=SEED, max_tokens=128)
+    outputs = []
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_BATCH_INVARIANT", "1")
+        m.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        for adaptive in (False, True):
+            set_random_seed(SEED)
+            with vllm_runner(
+                "Qwen/Qwen3-1.7B",
+                speculative_config={
+                    "method": "eagle3",
+                    "model": "AngelSlim/Qwen3-1.7B_eagle3",
+                    "num_speculative_tokens": 3,
+                    "enable_adaptive_verification": adaptive,
+                },
+                max_model_len=2048,
+                max_num_seqs=64,
+                enable_lora=True,
+                max_loras=1,
+                max_lora_rank=16,
+            ) as runner:
+                outputs.append(
+                    runner.llm.generate(
+                        prompts, sampling_params, lora_request=lora_requests
+                    )
+                )
+
+    assert_request_outputs_match(
+        outputs[0],
+        outputs[1],
+        required_matches=int(0.90 * len(prompts)) + 1,
+        context="LoRA + eagle3 with and without adaptive verification, trimmed",
+    )
