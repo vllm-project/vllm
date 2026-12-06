@@ -76,7 +76,7 @@ route = route_module.route
 # ROCm runs the experts in the checkpoint's layout (rows not shuffled, weight
 # scales not swizzled), on token tiles of 16 rows or more.
 FORMATS = ["nvfp4", "mxfp8"]
-# ROCm's activation modes: quantized as declared, and bf16 (the default).
+# ROCm's activation modes: quantized as declared, and bf16.
 A16 = [False, True] if _is_rocm else [False]
 MIN_TILE = 16 if _is_rocm else 8
 TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]

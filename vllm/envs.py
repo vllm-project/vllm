@@ -1825,10 +1825,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
     # Inkling2 on ROCm: None = per-format default; True = quantize all;
     # False = bf16 activations for all.
-    "VLLM_INKLING2_ROCM_ACT_QUANT": lambda: (
-        bool(int(v))
-        if (v := os.getenv("VLLM_INKLING2_ROCM_ACT_QUANT")) is not None
-        else None
+    "VLLM_INKLING2_ROCM_ACT_QUANT": lambda: maybe_convert_bool(
+        os.getenv("VLLM_INKLING2_ROCM_ACT_QUANT")
     ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).

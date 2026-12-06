@@ -64,10 +64,6 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
-    # Whether a shared-prefix junction's state is cached only if a prefill
-    # chunk ends there (tail-only allocation); the scheduler then splits there.
-    junction_needs_chunk_end: ClassVar[bool] = False
-
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -546,6 +542,11 @@ class SingleTypeKVCacheManager(ABC):
         """Leading blocks that allocations, including external-token ones,
         leave null beyond the attention skip."""
         return 0
+
+    def note_shared_prefix_boundary(self, request_id: str, boundary: int) -> None:
+        """Called before allocating for a request with a shared-prefix junction,
+        so a manager leaving blocks null can back those a hit there reads."""
+        return
 
     @property
     def records_new_block_ids(self) -> bool:

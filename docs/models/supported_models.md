@@ -789,18 +789,17 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     [examples/generate/multimodal/granite_docling_density_router_online.py](../../examples/generate/multimodal/granite_docling_density_router_online.py).
 
 !!! note
-    On ROCm, `Inkling2ForConditionalGeneration` requires CDNA3 (MI300 series) or CDNA4
-    (MI350 series) and a checkpoint whose routed experts are all MXFP8, such as
-    `thinkingmachines/Inkling-2-Small-MXFP8`: the NVFP4 experts of
-    `thinkingmachines/Inkling-2-Small` run on CUDA only. It is validated at
+    On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
+    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
+    NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.
-    Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`) runs on RDNA4
-    (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700). By default the routed
-    experts use bf16 activations with NVFP4/MXFP8 weights (W4A16/W8A16); set
-    `VLLM_INKLING2_ROCM_ACT_QUANT=1` to quantize activations to NVFP4/MXFP8
-    (W4A4/W8A8), matching the NVIDIA Blackwell path.
+    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
+    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Set
+    `VLLM_INKLING2_ROCM_ACT_QUANT=1` to quantize the activations of every expert
+    (matching the NVIDIA Blackwell path), or `0` to keep all of them in bf16.
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.

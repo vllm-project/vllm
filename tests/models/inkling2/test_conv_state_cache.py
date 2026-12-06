@@ -33,7 +33,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
-from vllm.v1.core.sched.scheduler import clip_chunk_at_shared_prefix_junction
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.request import Request
 
@@ -53,7 +52,7 @@ def plan_id(plan: tuple[int, int]) -> str:
     return f"tp{tp_size}-attn{attn_block_size}"
 
 
-@pytest.fixture(params=PLANS, ids=plan_id)
+@pytest.fixture
 def manager(request, tmp_path, monkeypatch):
     """A prefix-caching KV cache manager over one full-attention layer and one
     Inkling 2 conv state, as planned by the engine."""
@@ -134,26 +133,16 @@ def make_request(manager, request_id, token_ids):
 
 
 def prefill(manager, request):
-    """Prefill a request after its prefix hit in CHUNK-token steps, ending a
-    step at a shared-prefix junction as the scheduler does."""
+    """Prefill a request after its prefix hit in CHUNK-token steps."""
     kv_cache_manager = manager.kv
     computed, num_hit, request.shared_prefix_boundary = (
         kv_cache_manager.get_computed_blocks(request)
     )
-
-    def chunk(start):
-        return clip_chunk_at_shared_prefix_junction(
-            start,
-            min(CHUNK, request.num_tokens - start),
-            request.shared_prefix_boundary,
-            manager.alignment,
-        )
-
-    num_new = chunk(num_hit)
+    num_new = min(CHUNK, request.num_tokens - num_hit)
     assert kv_cache_manager.allocate_slots(request, num_new, num_hit, computed)
     request.num_computed_tokens = num_hit + num_new
     while request.num_computed_tokens < request.num_tokens:
-        num_new = chunk(request.num_computed_tokens)
+        num_new = min(CHUNK, request.num_tokens - request.num_computed_tokens)
         assert kv_cache_manager.allocate_slots(request, num_new)
         request.num_computed_tokens += num_new
     kv_cache_manager.free(request)
@@ -216,22 +205,26 @@ def test_mid_prompt_hit_reads_cached_conv_state(manager, num_shared):
     assert hit <= num_shared
 
 
+@pytest.mark.parametrize("manager", PLANS + WIDE_PLANS, ids=plan_id, indirect=True)
 @pytest.mark.parametrize("num_shared", [300, 700, 900])
 def test_shared_prompt_start_is_cached_at_the_junction(manager, num_shared):
     """Prompts sharing only their start: the first to share it finds the
-    junction (full attention hits further than the conv state) and caches the
-    conv state there by ending a chunk at it, so later ones hit at it."""
-    assert manager.kv.coordinator.single_type_managers[
-        manager.conv_group
-    ].junction_needs_chunk_end
+    junction (full attention hits further than the conv state) and backs the
+    conv state there inside its chunk, so later ones hit at it."""
+    pool = manager.kv.block_pool
     prompt = list(range(PROMPT))
     prefill(manager, make_request(manager, "0", prompt))
 
     junction = num_shared // manager.alignment * manager.alignment
+    # The first sibling hits only where the first prompt's last tail is cached.
+    first = (
+        junction if junction == PROMPT // manager.alignment * manager.alignment else 0
+    )
     for i in range(1, 4):
         request = make_request(
             manager, str(i), prompt[:num_shared] + [5000 + 100 * i] * 100
         )
         hit = assert_hit_reads_cached_conv_state(manager, request)
-        assert hit == (0 if i == 1 else junction)
+        assert hit == (first if i == 1 else junction)
         prefill(manager, request)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1

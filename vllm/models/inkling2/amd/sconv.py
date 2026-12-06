@@ -8,6 +8,7 @@ are TP-sharded with the KV heads; the attn-/mlp-output streams are replicated
 full-width on every rank.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -26,11 +27,12 @@ from vllm.models.inkling.amd.sconv_swa_attn import (
     InklingSconvMetadata,
 )
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, ManagerConfig
 
 from .ops.linear import linear_k_groups
 from .ops.sconv import short_conv
@@ -54,12 +56,10 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
     at `h` reads the positions just before `h`, so hits take the plain
     sliding-window rule (real cached blocks covering `[h - W + 1, h)`), and
     each allocation backs `tail_margin` more positions of its tail so that an
-    aligned hit below the end of an earlier prefill finds them. Only chunk
-    tails are backed, so the scheduler ends a chunk at a shared-prefix
-    junction for its state to be cached there.
+    aligned hit below the end of an earlier prefill finds them. It also backs
+    the blocks a hit at a request's (aligned) shared-prefix junction reads, so
+    prompts sharing only their start reuse it as with plain sliding window.
     """
-
-    junction_needs_chunk_end = True
 
     @dataclass(frozen=True, slots=True)
     class Params(DFlashSlidingWindowManager.Params):
@@ -78,6 +78,21 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
     find_longest_cache_hit = SlidingWindowManager.__dict__["find_longest_cache_hit"]
     reachable_block_mask = SlidingWindowManager.__dict__["reachable_block_mask"]
 
+    @classmethod
+    def max_admission_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        max_in_flight_tokens: int,
+        max_model_len: int,
+    ) -> int | None:
+        tails = super().max_admission_blocks(
+            config, block_size, max_in_flight_tokens, max_model_len
+        )
+        assert tails is not None
+        assert isinstance(config.params, Inkling2ConvStateManager.Params)
+        return tails + cdiv(config.params.sliding_window - 1, block_size)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         params = self.manager_config.params
@@ -94,6 +109,79 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
             self.max_admission_blocks_per_request += (
                 params.max_in_flight_steps + 1
             ) * cdiv(extra, self.group_block_size)
+        self._junction_need = cdiv(params.sliding_window - 1, self.block_size)
+        # req_id -> blocks a hit at its shared-prefix junction reads.
+        self._junction_blocks: dict[str, range] = {}
+
+    def note_shared_prefix_boundary(self, request_id: str, boundary: int) -> None:
+        align = self.cache_hit_alignment_tokens
+        end = boundary // align * align // self.block_size
+        self._junction_blocks[request_id] = range(
+            max(end - self._junction_need, 0), end
+        )
+
+    def _null_junction_blocks(
+        self, request_id: str, start: int, num_tokens: int, num_tokens_main_model: int
+    ) -> range:
+        """Junction blocks from `start` on that the tail leaves null."""
+        junction = self._junction_blocks.get(request_id, range(0))
+        end = min(
+            junction.stop,
+            self._num_unbacked_leading_blocks(num_tokens_main_model),
+            cdiv(num_tokens, self.block_size),
+        )
+        return range(max(junction.start, start), end)
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        start = len(self.req_to_blocks.get(request_id, ()))
+        if request_id not in self.num_cached_block:
+            start += len(new_computed_blocks)
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap,
+            prefill_end,
+        ) + len(
+            self._null_junction_blocks(
+                request_id, start, num_tokens, num_tokens_main_model
+            )
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        req_blocks = self.req_to_blocks[request_id]
+        start = len(req_blocks)
+        # The new block-table entries lead the returned list.
+        new_blocks = super().allocate_new_blocks(
+            request_id, num_tokens, num_tokens_main_model
+        )
+        junction = self._null_junction_blocks(
+            request_id, start, num_tokens, num_tokens_main_model
+        )
+        for i, block in zip(junction, self.block_pool.get_new_blocks(len(junction))):
+            req_blocks[i] = new_blocks[i - start] = block
+            if self._record_new_block_ids:
+                self.new_block_ids.append(block.block_id)
+        return new_blocks
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._junction_blocks.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
 
 
 class Inkling2ConvState(InklingConvState):
@@ -114,8 +202,7 @@ class Inkling2ConvState(InklingConvState):
         tail is a few blocks. The tail keeps one block-size alignment unit
         more, so a prefix hit at the last aligned position below the end of an
         earlier request's prefill (a chat follow-up) still finds its conv
-        state. A shared start of different prompts is cached at the junction
-        the scheduler ends a chunk at, as for plain sliding window.
+        state, and so does a hit at a shared-prefix junction.
         """
         spec = super().get_kv_cache_config(vllm_config).spec
         return Inkling2ConvStateManager.layer_config(

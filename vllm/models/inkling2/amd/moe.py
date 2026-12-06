@@ -36,17 +36,18 @@ def _bf16_activations(quant_format: QuantFormat) -> bool:
     W8A16) rather than quantizing them as the checkpoint's
     hf_quant_config.json declares (what NVIDIA Blackwell runs).
 
-    On GPUs without the format's MMA, bf16 is as fast and closer to the bf16
-    reference. gfx950's scaled MFMA takes MXFP8 (E8M0 scales per 32 values)
-    but not NVFP4 (E4M3 scales per 16), so only its MXFP8 experts quantize.
+    On RDNA4, bf16 is as fast and closer to the bf16 reference. On MI300/MI350,
+    MXFP8 experts quantize: gfx950's scaled MFMA takes MXFP8 (E8M0 scales per
+    32 values), and gfx942's MXFP8 GEMM still beats bf16 activations. NVFP4
+    (E4M3 scales per 16) has no such MFMA, so its experts stay on bf16.
     VLLM_INKLING2_ROCM_ACT_QUANT=1 quantizes every expert, =0 none.
     """
     override = envs.VLLM_INKLING2_ROCM_ACT_QUANT
     if override is not None:
         return not override
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_mi3xx
 
-    return quant_format == "nvfp4" or not on_gfx950()
+    return quant_format == "nvfp4" or not on_mi3xx()
 
 
 class Inkling2Gate(nn.Module):
