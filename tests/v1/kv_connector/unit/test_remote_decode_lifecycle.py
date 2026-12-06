@@ -5,7 +5,15 @@ import copy
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlBaseConnector,
+    NixlBaseConnectorScheduler,
+    NixlConnectorMetadata,
+)
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -282,6 +290,22 @@ def test_abort_during_kv_transfer():
     assert_scheduler_empty(scheduler)
 
 
+def _host_buffer_scheduler(scheduler: Scheduler) -> NixlBaseConnectorScheduler:
+    """Turn on host-buffer save in `scheduler`'s NIXL connector."""
+    connector = scheduler.get_kv_connector()
+    assert isinstance(connector, NixlBaseConnector)
+    assert connector.connector_scheduler is not None
+    connector.connector_scheduler.use_host_buffer = True
+    return connector.connector_scheduler
+
+
+def _saved_blocks(output: SchedulerOutput, req_id: str) -> BlockIds:
+    """The blocks `output` asks the NIXL workers to save for `req_id`."""
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    return meta.reqs_to_save[req_id].local_block_ids
+
+
 @pytest.mark.parametrize(
     "num_tokens,token_budget,num_lookahead_tokens",
     [
@@ -306,8 +330,7 @@ def test_host_buffer_save_resaves_block_straddling_chunk_boundary(
     )
     scheduler = create_scheduler(vllm_config)
     scheduler.num_lookahead_tokens = num_lookahead_tokens
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    connector_scheduler = _host_buffer_scheduler(scheduler)
     request = create_request(
         request_id=1,
         num_tokens=num_tokens,
@@ -318,7 +341,7 @@ def test_host_buffer_save_resaves_block_straddling_chunk_boundary(
     scheduler.add_request(request)
 
     out1 = scheduler.schedule()
-    (saved1,) = out1.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved1,) = _saved_blocks(out1, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     # Only the blocks holding tokens written in chunk 1.
     assert saved1 == table[: -(-token_budget // block_size)]
@@ -330,7 +353,7 @@ def test_host_buffer_save_resaves_block_straddling_chunk_boundary(
     straddling = table[first]
 
     out2 = scheduler.schedule()
-    (saved2,) = out2.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved2,) = _saved_blocks(out2, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert saved2[0] == straddling
     assert saved2 == table[first : -(-num_tokens // block_size)]
@@ -347,8 +370,7 @@ def test_host_buffer_save_includes_prefix_cache_hit_blocks():
         kv_role="kv_producer",
     )
     scheduler = create_scheduler(vllm_config)
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    connector_scheduler = _host_buffer_scheduler(scheduler)
 
     # Request 1 computes and caches a 32-token (2-block) prefix.
     first = create_request(
@@ -375,7 +397,7 @@ def test_host_buffer_save_includes_prefix_cache_hit_blocks():
     req_id = second.request_id
     scheduler.add_request(second)
     out1 = scheduler.schedule()
-    (saved1,) = out1.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved1,) = _saved_blocks(out1, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert table[:2] == cached_prefix  # the prefix came from the cache
     assert saved1 == table[: (32 + 64) // block_size]
@@ -384,7 +406,7 @@ def test_host_buffer_save_includes_prefix_cache_hit_blocks():
     scheduler.update_from_output(out1, model_output)
 
     out2 = scheduler.schedule()
-    (saved2,) = out2.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved2,) = _saved_blocks(out2, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert saved2 == table[96 // block_size : -(-110 // block_size)]
     assert req_id not in connector_scheduler._reqs_need_save
@@ -401,8 +423,7 @@ def test_host_buffer_save_restarts_after_preemption():
         kv_role="kv_producer",
     )
     scheduler = create_scheduler(vllm_config)
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    connector_scheduler = _host_buffer_scheduler(scheduler)
     request = create_request(
         request_id=1,
         num_tokens=40,
@@ -421,14 +442,14 @@ def test_host_buffer_save_restarts_after_preemption():
 
     out2 = scheduler.schedule()
     assert [r.req_id for r in out2.scheduled_new_reqs] == [req_id]
-    (saved2,) = out2.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved2,) = _saved_blocks(out2, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert saved2 == table[: -(-40 // block_size)]
     assert req_id not in connector_scheduler._reqs_need_save
 
 
 def test_host_buffer_save_hybrid_attention_and_mamba():
-    """Hybrid model with mamba_cache_mode="none" (one SSM state block per
+    """Hybrid model without prefix caching (one SSM state block per
     request). The attention group is saved by token position, so the block
     straddling the chunk boundary is copied again. Every chunk rewrites the SSM
     state block in place, so the last chunk must copy it."""
@@ -450,8 +471,7 @@ def test_host_buffer_save_hybrid_attention_and_mamba():
         kv_cache_config=kv_cache_config,
         scheduler_block_size=max_model_len,
     )
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    connector_scheduler = _host_buffer_scheduler(scheduler)
     request = create_request(
         request_id=1,
         num_tokens=num_tokens,
@@ -462,7 +482,7 @@ def test_host_buffer_save_hybrid_attention_and_mamba():
     scheduler.add_request(request)
 
     out1 = scheduler.schedule()
-    attn1, ssm1 = out1.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    attn1, ssm1 = _saved_blocks(out1, req_id)
     attn_table, ssm_table = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert attn1 == attn_table[: -(-token_budget // block_size)]
     assert ssm1 == []
@@ -472,7 +492,7 @@ def test_host_buffer_save_hybrid_attention_and_mamba():
     scheduler.update_from_output(out1, model_output)
 
     out2 = scheduler.schedule()
-    attn2, ssm2 = out2.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    attn2, ssm2 = _saved_blocks(out2, req_id)
     attn_table, _ = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert (
         attn2 == attn_table[token_budget // block_size : -(-num_tokens // block_size)]
@@ -481,8 +501,8 @@ def test_host_buffer_save_hybrid_attention_and_mamba():
     assert req_id not in connector_scheduler._reqs_need_save
 
 
-def test_host_buffer_save_hybrid_mamba_align_copies_new_blocks():
-    """With mamba_cache_mode="align" the SSM state moves to the blocks each
+def test_host_buffer_save_hybrid_mamba_prefix_caching_copies_new_blocks():
+    """With prefix caching the SSM state moves to the blocks each
     chunk allocates (the previous slot is nulled), so each chunk copies the SSM
     blocks allocated for it, as on main. The attention group is still saved by
     token position."""
@@ -493,14 +513,13 @@ def test_host_buffer_save_hybrid_mamba_align_copies_new_blocks():
         kv_role="kv_producer",
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.enable_prefix_caching = True
     kv_cache_config = make_kv_cache_config(
-        block_size, mamba_enabled=True, mamba_cache_mode="align"
+        block_size, mamba_enabled=True, enable_prefix_caching=True
     )
     kv_cache_config.hash_block_size = block_size
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    connector_scheduler = _host_buffer_scheduler(scheduler)
     request = create_request(
         request_id=1,
         num_tokens=num_tokens,
@@ -514,7 +533,7 @@ def test_host_buffer_save_hybrid_mamba_align_copies_new_blocks():
     while req_id in connector_scheduler._reqs_need_save or not ssm_saved:
         start = request.num_computed_tokens
         out = scheduler.schedule()
-        attn, ssm = out.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+        attn, ssm = _saved_blocks(out, req_id)
         if out.scheduled_new_reqs:
             new_blocks = out.scheduled_new_reqs[0].block_ids
         else:
@@ -568,8 +587,7 @@ def test_host_buffer_save_resaves_straddling_block_of_other_attention_groups(
         [KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=[group])]
     )
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
-    connector_scheduler = scheduler.get_kv_connector().connector_scheduler
-    connector_scheduler.use_host_buffer = True
+    _host_buffer_scheduler(scheduler)
     request = create_request(
         request_id=1,
         num_tokens=num_tokens,
@@ -585,7 +603,7 @@ def test_host_buffer_save_resaves_straddling_block_of_other_attention_groups(
     scheduler.update_from_output(out1, model_output)
 
     out2 = scheduler.schedule()
-    (saved2,) = out2.kv_connector_metadata.reqs_to_save[req_id].local_block_ids
+    (saved2,) = _saved_blocks(out2, req_id)
     (table,) = scheduler.kv_cache_manager.get_block_ids(req_id)
     assert saved2 == table[token_budget // block_size : -(-num_tokens // block_size)]
 
@@ -627,7 +645,7 @@ def _group(
             ("ssm_state", 2),
         ),
         (
-            _group(MambaSpec(**_MAMBA), MambaManager, mamba_cache_mode="align"),
+            _group(MambaSpec(**_MAMBA), MambaManager, enable_prefix_caching=True),
             ("allocated", 0),
         ),
     ],
@@ -650,3 +668,44 @@ def test_host_buffer_save_rule_rejects_unknown_manager(manager_cls):
 
     with pytest.raises(NotImplementedError, match=manager_cls.__name__):
         host_buffer_save_rule(_group(AttentionSpec(**_ATTN), manager_cls), dcp_size=1)
+
+
+def test_host_buffer_save_skips_groups_outside_the_transfer():
+    """A KV cache group that is not transferred, like HiSparse's hot and
+    resident groups, needs no host-buffer save rule: transfer-group selection
+    drops its blocks, so a manager without a rule must not stop the save."""
+    block_size, num_tokens = 16, 40
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_num_batched_tokens=64,
+        kv_role="kv_producer",
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    groups = [
+        make_kv_cache_group(["full"], AttentionSpec(**_ATTN)),
+        make_kv_cache_group(
+            ["tail"],
+            AttentionSpec(**_ATTN),
+            CircularBufferManager,
+            enable_kv_transfer=False,
+        ),
+    ]
+    kv_cache_config = generate_scheduler_kv_cache_config(
+        [KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups)]
+    )
+    kv_cache_config.hash_block_size = block_size
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+    _host_buffer_scheduler(scheduler)
+    request = create_request(
+        request_id=1,
+        num_tokens=num_tokens,
+        block_size=block_size,
+        do_remote_decode=True,
+    )
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    out = scheduler.schedule()
+    (saved,) = _saved_blocks(out, req_id)
+    full_table, _ = scheduler.kv_cache_manager.get_block_ids(req_id)
+    assert saved == full_table[: -(-num_tokens // block_size)]

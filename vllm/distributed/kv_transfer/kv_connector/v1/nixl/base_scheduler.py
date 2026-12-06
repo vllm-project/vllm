@@ -4,6 +4,7 @@
 
 import threading
 import time
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -69,9 +70,10 @@ def host_buffer_save_rule(group: "KVCacheGroup", dcp_size: int) -> HostBufferSav
         # Blocks map to token positions.
         return "position", group.block_size * (dcp_size if group.dcp_sharded else 1)
     if isinstance(params := group.manager_config.params, MambaManager.Params):
-        if params.mamba_cache_mode == "align":
-            # "align" groups null and relocate state blocks, so the state slot
-            # can't be found by position: copy the blocks allocated this step.
+        if params.enable_prefix_caching:
+            # With prefix caching, state blocks are nulled and relocated, so the
+            # state slot can't be found by position: copy the blocks allocated
+            # this step.
             return "allocated", 0
         # Each chunk rewrites the state in place: copy its slot once the last
         # chunk has written it.
@@ -169,6 +171,8 @@ class NixlBaseConnectorScheduler:
         # Reverse lookup: local req_id -> (engine_id, remote_req_id) for O(1) removal
         self._heartbeat_req_engine: dict[ReqId, tuple[EngineId, ReqId]] = {}
         self._last_heartbeat_time: float = 0.0
+        # Requests tracked since the last heartbeat round, sent right away.
+        self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
@@ -194,7 +198,8 @@ class NixlBaseConnectorScheduler:
             for g in kv_cache_config.transfer_groups
         ]
         if self.use_host_buffer:
-            # Fail at startup on a KV cache group host-buffer save can't handle.
+            # Fail at startup on a transferred KV cache group host-buffer save
+            # can't handle.
             _ = self._save_rules
 
         # Threshold to decide whether to compute kv cache locally
@@ -269,18 +274,26 @@ class NixlBaseConnectorScheduler:
                 dcp_size=dcp_size,
                 pp_size=pp_size,
             )
-        self._heartbeat_by_engine[remote_engine_id].req_ids.add(remote_request_id)
+        info = self._heartbeat_by_engine[remote_engine_id]
+        info.req_ids.add(remote_request_id)
+        expiry = params.get("remote_blocks_expiry_time")
+        extension = params.get("remote_lease_extension")
+        if expiry is not None and extension:
+            info.leases[remote_request_id] = (expiry, extension)
         self._heartbeat_req_engine[request.request_id] = (
             remote_engine_id,
             remote_request_id,
         )
+        self._new_heartbeat_reqs.add((remote_engine_id, remote_request_id))
 
     def _stop_heartbeat(self, req_id: ReqId) -> None:
         """Remove *req_id* from heartbeat tracking (if tracked)."""
         if key := self._heartbeat_req_engine.pop(req_id, None):
+            self._new_heartbeat_reqs.discard(key)
             engine_id, remote_id = key
             if info := self._heartbeat_by_engine.get(engine_id):
                 info.req_ids.discard(remote_id)
+                info.leases.pop(remote_id, None)
                 if not info.req_ids:
                     # Clean up empty engines so we don't leak a key when remote dies.
                     del self._heartbeat_by_engine[engine_id]
@@ -431,7 +444,7 @@ class NixlBaseConnectorScheduler:
         """
         return max(
             1 if self._has_mamba or self._bounded_replay else 0,
-            self.vllm_config.num_prefill_lookahead_tokens - 1,
+            self.vllm_config.num_reprefillable_tokens,
         )
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens: int) -> int:
@@ -481,12 +494,13 @@ class NixlBaseConnectorScheduler:
             params["_p_side_truncated"] = True
 
     @cached_property
-    def _save_rules(self) -> list[HostBufferSaveRule]:
+    def _save_rules(self) -> list[HostBufferSaveRule | None]:
         """Host-buffer save rule per KV cache group, before transfer-group
-        selection."""
+        selection. None for a group outside the transfer (e.g. HiSparse's hot
+        and resident groups), whose blocks that selection drops."""
         dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
         return [
-            host_buffer_save_rule(g, dcp_size)
+            host_buffer_save_rule(g, dcp_size) if g.enable_kv_transfer else None
             for g in self.kv_cache_config.kv_cache_groups
         ]
 
@@ -520,15 +534,19 @@ class NixlBaseConnectorScheduler:
             end = req.num_computed_tokens + num_scheduled_tokens
             last_chunk = end >= req.num_prompt_tokens
             to_save: list[list[int]] = []
-            for (rule, n), blocks, new_blocks in zip(
+            for rule, blocks, new_blocks in zip(
                 self._save_rules,
                 table,
                 new_block_id_groups or [[] for _ in table],
                 strict=True,
             ):
-                if rule == "position":
+                if rule is None:
+                    to_save.append([])
+                    continue
+                kind, n = rule
+                if kind == "position":
                     to_save.append(blocks[saved // n : cdiv(end, n)])
-                elif rule == "ssm_state":
+                elif kind == "ssm_state":
                     to_save.append(
                         clip_ssm_state_blocks(blocks, n) if last_chunk else []
                     )
@@ -587,6 +605,18 @@ class NixlBaseConnectorScheduler:
             if now - self._last_heartbeat_time >= self._heartbeat_interval:
                 self._last_heartbeat_time = now
                 meta.heartbeat_by_engine = self._heartbeat_by_engine
+            elif self._new_heartbeat_reqs:
+                # Renew new requests' leases now rather than at the next round:
+                # a router may have held the request for most of its lease.
+                for engine_id, remote_id in self._new_heartbeat_reqs:
+                    info = self._heartbeat_by_engine[engine_id]
+                    if (new := meta.heartbeat_by_engine.get(engine_id)) is None:
+                        new = replace(info, req_ids=set(), leases={})
+                        meta.heartbeat_by_engine[engine_id] = new
+                    new.req_ids.add(remote_id)
+                    if lease := info.leases.get(remote_id):
+                        new.leases[remote_id] = lease
+            self._new_heartbeat_reqs.clear()
 
         # Clear the list once workers start the transfers
         self._reqs_need_recv.clear()
