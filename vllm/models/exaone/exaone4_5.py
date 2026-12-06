@@ -245,7 +245,9 @@ class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        # Qwen2.5-VL's __init__ hard-codes its towers.
+        # Mirrors Qwen2_5_VLForConditionalGeneration.__init__, which hard-codes
+        # a Qwen2.5 vision tower and a Qwen2 language model; only the two
+        # towers differ. Keep the other attributes in sync with it.
         nn.Module.__init__(self)
         config: Exaone4_5_Config = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.get_multimodal_config()

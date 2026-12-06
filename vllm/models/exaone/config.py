@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Per-layer rules of EXAONE configs.
 
-MTP layers read the `mtp_*` variant of a per-layer list when the config has one.
+An MTP layer takes its sliding window from `mtp_layer_types` /
+`mtp_sliding_windows` when the config has them, and from the main layer with
+the same index otherwise; it always uses RoPE. Its `swiglu_limits` entry always
+comes from that main layer, and its MLP is always dense.
 """
 
 from dataclasses import dataclass

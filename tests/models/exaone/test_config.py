@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-layer layout rules of the EXAONE family (no GPU needed)."""
+"""Per-layer layout rules and MTP weight selection of the EXAONE family (no GPU
+needed)."""
 
 import pytest
 from transformers import Exaone4_5_Config, Exaone4Config, ExaoneMoeConfig
@@ -115,3 +116,37 @@ def test_mtp_draft_config_ignores_other_families():
     config = Exaone4Config()
     assert not maybe_convert_to_mtp_config(config)
     assert config.model_type == "exaone4"
+
+
+@pytest.mark.parametrize(
+    ("drafter", "embed_name"),
+    [
+        # Names from the released checkpoints' safetensors indexes.
+        ("ExaoneMoeMTP", "model.embed_tokens.weight"),
+        ("Exaone4_5_MTP", "model.language_model.embed_tokens.weight"),
+    ],
+)
+def test_mtp_drafter_selects_its_weights(drafter, embed_name):
+    import vllm.models.exaone as exaone
+
+    names = [
+        embed_name,
+        "lm_head.weight",
+        "mtp.fc.weight",
+        "mtp.fc.weight_scale",
+        "mtp.layers.0.self_attn.q_proj.weight",
+        # Target tensors the drafter must skip.
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.norm.weight",
+        "model.visual.blocks.0.attn.qkv.weight",
+    ]
+    selected = getattr(exaone, drafter)._select_mtp_weights(
+        (name, None) for name in names
+    )
+    assert [name for name, _ in selected] == [
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.fc.weight",
+        "model.fc.weight_scale",
+        "model.layers.0.self_attn.q_proj.weight",
+    ]

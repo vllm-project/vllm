@@ -117,6 +117,9 @@ class ExaoneMultiTokenPredictor(nn.Module):
 
 class ExaoneMTPBase(nn.Module):
     decoder_layer_cls: ClassVar[type[ExaoneDecoderLayer]]
+    # Where the target checkpoint keeps the text model whose embedding the
+    # drafter shares.
+    target_text_prefix: ClassVar[str] = "model."
 
     hf_to_vllm_mapper = ExaoneForCausalLMBase.hf_to_vllm_mapper
 
@@ -164,16 +167,20 @@ class ExaoneMTPBase(nn.Module):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
-    @staticmethod
+    @classmethod
     def _select_mtp_weights(
+        cls,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Keep the drafter's `mtp.*` tensors plus the target's embedding and
+        `lm_head`; skip every other target tensor."""
+        embed_prefix = f"{cls.target_text_prefix}embed_tokens."
         for name, weight in weights:
             if name.startswith("mtp."):
                 yield "model." + name.removeprefix("mtp."), weight
-            elif "embed_tokens" in name:
-                yield "model.embed_tokens" + name.split("embed_tokens", 1)[1], weight
-            elif "lm_head" in name:
+            elif name.startswith(embed_prefix):
+                yield "model.embed_tokens." + name.removeprefix(embed_prefix), weight
+            elif name.startswith("lm_head."):
                 yield name, weight
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -193,6 +200,7 @@ class Exaone4_5_MTP(ExaoneMTPBase, SupportsMultiModal):
     """Takes the target's merged multimodal embeddings; has no processor."""
 
     decoder_layer_cls = Exaone4DecoderLayer
+    target_text_prefix = "model.language_model."
 
     def embed_input_ids(
         self,
