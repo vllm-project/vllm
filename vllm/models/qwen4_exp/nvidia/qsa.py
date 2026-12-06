@@ -65,6 +65,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from ..common.qsa import (
+    Qwen4ExpQSAHiSparseMetadata,
+    Qwen4ExpQSAHiSparseMetadataBuilder,
+)
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
@@ -85,8 +89,6 @@ from .ops.qsa_nvfp4 import (
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
-    Qwen4ExpQSAHiSparseMetadata,
-    Qwen4ExpQSAHiSparseMetadataBuilder,
     build_qsa_hisparse_index_group,
     run_hisparse_qsa_attention,
 )

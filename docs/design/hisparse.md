@@ -281,9 +281,11 @@ allocation. Streams, ordinary events, current-stream queries, and synchronizatio
 use `torch.Stream`, `torch.Event`, and `torch.accelerator` directly. The backend
 provides IPC event creation/import/export only for shared host pools.
 Without HiSparse, sparse attention keeps its normal stream and event path.
-ROCm selects `ROCmHiSparseBackend` (gfx950 only) through
-`ROCM_AITER_MLA_SPARSE`, for bfloat16 models with the 512 + 64 MLA head layout,
-`auto`/`bfloat16`/`fp8` KV caches (not `fp8_ds_mla`) and no attention sinks.
+ROCm selects `ROCmHiSparseBackend` through `ROCM_AITER_MLA_SPARSE` (gfx950
+only, for bfloat16 models with the 512 + 64 MLA head layout,
+`auto`/`bfloat16`/`fp8` KV caches — not `fp8_ds_mla` — and no attention sinks)
+and through `Qwen4ExpQSAHiSparseBackend` for Qwen4Exp QSA models with
+`auto`/`bfloat16`/`float16`/`fp8`/`fp8_e4m3` KV caches (not Octave KV caches).
 ROCm keeps one private host pool per tensor-parallel rank, so physical host
 memory is `host_pool_gib` times the local TP size. HIP does provide interprocess
 events, but on ROCm 10 (HIP 7.15) a stream wait on one returns before an

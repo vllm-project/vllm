@@ -330,7 +330,7 @@ def _expand_qsa_indices_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"])
 def _qsa_sparse_paged_gqa_splitk_kernel(
     q_ptr,
     k_cache_ptr,
@@ -367,12 +367,14 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
-    request = tl.load(token_to_req_ptr + row)
-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    if not PHYSICAL_BLOCK_STRIDE:
+        request = tl.load(token_to_req_ptr + row)
+        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -397,34 +399,41 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
-        logical_token = tl.load(
+        selected_token = tl.load(
             indices_ptr + row * stride_indices_row + columns,
             mask=columns < TOPK,
             other=-1,
         )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
+        safe_token = tl.maximum(selected_token, 0)
+        if PHYSICAL_BLOCK_STRIDE:
+            # HiSparse encodes rows using the backing block stride, including padding.
+            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
+            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
+            valid = (selected_token >= 0) & (page_offset < PAGE_SIZE)
+        else:
+            selected_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (selected_token >= 0)
+                & (selected_page < PAGE_TABLE_WIDTH)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        safe_offset = page_offset.to(tl.int64)
         keys = tl.load(
             k_cache_ptr
             + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
+            + safe_offset[None, :] * stride_k_token
             + kv_head * stride_k_head
             + dim_offsets[:, None],
             mask=valid[None, :],
@@ -433,7 +442,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         values = tl.load(
             v_cache_ptr
             + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
+            + safe_offset[:, None] * stride_v_token
             + kv_head * stride_v_head
             + dim_offsets[None, :],
             mask=valid[:, None],
@@ -1203,23 +1212,32 @@ def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    logical_indices: torch.Tensor,
-    block_table: torch.Tensor,
-    token_to_req: torch.Tensor,
+    indices: torch.Tensor,
+    block_table: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    *,
+    physical_indices: bool = False,
+    physical_block_stride: int | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+    """Run sparse GQA directly over paged bf16, fp16, or fp8 K/V caches.
+
+    By default, `indices` holds request-relative logical token indices resolved
+    through `block_table`. With `physical_indices=True` (HiSparse), `indices`
+    holds resolved physical rows of the supplied cache view and ignores
+    `block_table` and `token_to_req`, decoding `(page, offset)` with
+    `physical_block_stride` (defaulting to
+    `k_cache.stride(0) // k_cache.stride(1)`).
+    """
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
-    if logical_indices.ndim != 2 or logical_indices.shape[0] != q.shape[0]:
+    if indices.ndim != 2 or indices.shape[0] != q.shape[0]:
         raise ValueError("QSA indices must have one row per query")
-    if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2:
-        raise ValueError("QSA sparse attention metadata has invalid shapes")
-    if not all(k_cache.shape[:3]) or not all(block_table.shape):
-        raise ValueError("QSA sparse attention cache and block table must be nonempty")
-    if logical_indices.shape[1] <= 0:
+    if not all(k_cache.shape[:3]):
+        raise ValueError("QSA sparse attention cache must be nonempty")
+    if indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
     if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
         raise ValueError("QSA sparse attention requires valid grouped-query heads")
@@ -1231,14 +1249,46 @@ def qsa_sparse_paged_attention(
     assert is_fp8 or k_cache.dtype == q.dtype, (
         "QSA sparse attention requires K/V in the query dtype or FP8-e4m3"
     )
-    assert logical_indices.dtype == block_table.dtype == torch.int32
-    assert token_to_req.dtype == torch.int32
-    assert q.device == k_cache.device == v_cache.device
-    assert q.device == logical_indices.device == block_table.device
-    assert q.device == token_to_req.device
+    assert indices.dtype == torch.int32
+    assert q.device == k_cache.device == v_cache.device == indices.device
     assert q.stride(2) == k_cache.stride(3) == v_cache.stride(3) == 1
-    assert logical_indices.stride(1) == block_table.stride(1) == 1
-    assert token_to_req.stride(0) == 1
+    assert indices.stride(1) == 1
+    if physical_indices:
+        if physical_block_stride is None:
+            assert k_cache.stride(0) % k_cache.stride(1) == 0
+            resolved_physical_stride = k_cache.stride(0) // k_cache.stride(1)
+        else:
+            resolved_physical_stride = physical_block_stride
+        if resolved_physical_stride < k_cache.shape[1]:
+            raise ValueError(
+                "QSA physical block stride must cover at least one cache page"
+            )
+        block_table_arg = None
+        token_to_req_arg = None
+        stride_table_req = 0
+        num_requests = 0
+        page_table_width = 0
+    else:
+        if block_table is None or token_to_req is None:
+            raise ValueError(
+                "QSA sparse attention requires block_table and token_to_req "
+                "for logical indices"
+            )
+        if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2:
+            raise ValueError("QSA sparse attention metadata has invalid shapes")
+        if not all(block_table.shape):
+            raise ValueError("QSA sparse attention block table must be nonempty")
+        assert block_table.dtype == torch.int32
+        assert token_to_req.dtype == torch.int32
+        assert q.device == block_table.device == token_to_req.device
+        assert block_table.stride(1) == 1
+        assert token_to_req.stride(0) == 1
+        resolved_physical_stride = 0
+        block_table_arg = block_table
+        token_to_req_arg = token_to_req
+        stride_table_req = block_table.stride(0)
+        num_requests = block_table.shape[0]
+        page_table_width = block_table.shape[1]
     if out is None:
         out = torch.empty_like(q)
     if out.shape != q.shape:
@@ -1287,7 +1337,7 @@ def qsa_sparse_paged_attention(
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
 
-    num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
+    num_tiles = triton.cdiv(indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
@@ -1313,9 +1363,9 @@ def qsa_sparse_paged_attention(
         q,
         k_cache,
         v_cache,
-        logical_indices,
-        block_table,
-        token_to_req,
+        indices,
+        block_table_arg,
+        token_to_req_arg,
         partial_output,
         partial_lse,
         out,
@@ -1327,16 +1377,16 @@ def qsa_sparse_paged_attention(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
-        logical_indices.stride(0),
-        block_table.stride(0),
+        indices.stride(0),
+        stride_table_req,
         out.stride(0),
         out.stride(1),
         q.shape[0],
         k_cache.shape[0],
-        block_table.shape[0],
-        TOPK=logical_indices.shape[1],
+        num_requests,
+        TOPK=indices.shape[1],
         PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=block_table.shape[1],
+        PAGE_TABLE_WIDTH=page_table_width,
         GROUP_SIZE=group_size,
         HEAD_DIM=q.shape[2],
         NUM_QUERY_HEADS=q.shape[1],
@@ -1345,6 +1395,7 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
+        PHYSICAL_BLOCK_STRIDE=resolved_physical_stride,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )

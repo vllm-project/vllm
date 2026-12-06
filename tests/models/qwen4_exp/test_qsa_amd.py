@@ -26,9 +26,13 @@ from vllm.models.qwen4_exp.amd.qsa_indexer import (
     apply_qsa_rmsnorm,
     apply_qsa_rope,
 )
+from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.kv_cache_interface import AttentionSpec
+
+from ...utils import create_new_process_for_each_test
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
@@ -910,3 +914,676 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+_HISPARSE_KV_TRANSFER_CONFIG = {
+    "kv_connector": "HiSparseConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {"host_pool_gib": 1 / 64},
+}
+_TINY_QSA_TEXT_CONFIG = {
+    "hidden_size": 256,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 2,
+    "head_dim": 64,
+    "num_experts": 4,
+    "num_experts_per_tok": 2,
+    "indexer_n_heads": 8,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+    "indexer_compress_ratio": 4,
+    "indexer_budget": 2048,
+}
+
+
+def test_qsa_hisparse_rejects_octave_kv_cache(tmp_path) -> None:
+    """HiSparse requires raw BF16 or FP8 rows, not packed Octave caches."""
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import AttentionConfig, HiSparseConfig, set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        intermediate_size=512,
+        partial_rotary_factor=1.0,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype="octave_k3v4",
+        block_size=16,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=2,
+        enforce_eager=True,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(),
+            indexer_kv_dtype="bf16",
+        ),
+        kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+    ).create_engine_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.raises(NotImplementedError, match="HiSparse"),
+    ):
+        Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            prefix="model.layers.0.self_attn",
+        )
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
+    """Resolved HiSparse rows bypass the logical block table on padded pages."""
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    torch.manual_seed(7)
+    num_blocks, block_size, num_kv_heads, head_dim = 4, 16, 2, 64
+    row_width = num_kv_heads * 2 * head_dim
+    block_stride = (2 * block_size + 1) * row_width
+    fp8_dtype = current_platform.fp8_dtype()
+    storage_dtype = torch.uint8 if fp8 else torch.bfloat16
+    backing = torch.full(
+        (num_blocks * block_stride,), 7, device="cuda", dtype=storage_dtype
+    )
+    view = PagedCacheView.bind(
+        backing.view(torch.uint8),
+        dtype=backing.dtype,
+        row_width=row_width,
+        byte_offset=block_size * row_width * backing.element_size(),
+        block_stride=block_stride * backing.element_size(),
+        num_blocks=num_blocks,
+        block_size=block_size,
+    )
+    original = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        2 * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    original_key, original_value = original.split(head_dim, dim=-1)
+    if fp8:
+        original_key = original_key.to(fp8_dtype)
+        original_value = original_value.to(fp8_dtype)
+    stored = torch.cat(
+        (original_key.view(storage_dtype), original_value.view(storage_dtype)), dim=-1
+    )
+    view.cache.copy_(stored.flatten(2))
+    attention_cache = view.attention_cache.unflatten(-1, (num_kv_heads, 2 * head_dim))
+    key_cache, value_cache = attention_cache.split(head_dim, dim=-1)
+    if fp8:
+        key_cache = key_cache.view(fp8_dtype)
+        value_cache = value_cache.view(fp8_dtype)
+    selected = torch.tensor(
+        [[55, 2, 43, -1, -1], [16, 63, 33, 6, 30], [-1, -1, -1, -1, -1]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    physical_rows = torch.where(
+        selected >= 0,
+        selected // block_size * view.attention_block_stride + selected % block_size,
+        -1,
+    )
+    num_rows = selected.shape[0]
+    q = torch.randn(num_rows, 24, head_dim, device="cuda", dtype=torch.bfloat16)
+    token_to_req = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+    identity = torch.arange(num_blocks, device="cuda", dtype=torch.int32)[None]
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        original_key.float() if fp8 else original_key,
+        original_value.float() if fp8 else original_value,
+        selected,
+        identity,
+        token_to_req,
+        head_dim**-0.5,
+    )
+
+    actual = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        key_cache,
+        value_cache,
+        physical_rows,
+        physical_indices=True,
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("kv_cache_dtype", ["bfloat16", "fp8_e4m3"])
+@pytest.mark.parametrize("all_context_pages_resident", [False, True])
+def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
+    tmp_path,
+    dist_init,
+    workspace_init,
+    kv_cache_dtype: str,
+    all_context_pages_resident: bool,
+) -> None:
+    """Unequal active lengths and reordered state slots keep the right KV rows."""
+    from dataclasses import replace
+
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import AttentionConfig, HiSparseConfig, set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.hisparse.runtime import (
+        allocate_pinned_host_pool,
+        release_pinned_state,
+    )
+
+    torch.manual_seed(7)
+    num_blocks, block_size, heads, dim = 8, 16, 2, 64
+    is_fp8 = kv_cache_dtype == "fp8_e4m3"
+    fp8_dtype = current_platform.fp8_dtype()
+    storage_dtype = torch.uint8 if is_fp8 else torch.bfloat16
+    config = Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        intermediate_size=512,
+        partial_rotary_factor=1.0,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype=kv_cache_dtype,
+        block_size=block_size,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        enforce_eager=True,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(),
+            indexer_kv_dtype="bf16",
+        ),
+        kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+    ).create_engine_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        owner = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            prefix="model.layers.0.self_attn",
+        )
+        owner.process_weights_after_loading()
+    row_width = heads * 2 * dim
+    original = torch.randn(
+        num_blocks, block_size, heads, 2 * dim, device="cuda", dtype=torch.bfloat16
+    )
+    original[6].fill_(17)
+    original[7].fill_(-19)
+    stored_original = original.to(fp8_dtype).view(storage_dtype) if is_fp8 else original
+    backing = stored_original.flatten().clone()
+    source_table = torch.tensor(
+        [[1, 2, 0], [3, 4, 5], [6, 6, 6], [7, 7, 7]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    resident_table = source_table.clone()
+    if not all_context_pages_resident:
+        resident_table[1, 0] = 0
+    # Residency uses persistent state rows, independent of this batch's order.
+    state_indices = torch.tensor([1, 0, 2, 3], device="cuda", dtype=torch.int32)
+    resident_table = resident_table.index_select(0, state_indices)
+    slots = torch.tensor([31, 32, 79, 80], device="cuda", dtype=torch.int64)
+    requests = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
+    positions = torch.tensor([15, 16, 31, 32], device="cuda", dtype=torch.int64)
+    selection = torch.arange(33, device="cuda", dtype=torch.int32).expand(4, -1)
+    selection = selection.masked_fill(selection > positions[:, None], -1)
+    q = torch.zeros(4, 24, dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.zeros(4, heads, dim, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    hidden = torch.eye(4, 256, device="cuda", dtype=torch.bfloat16)
+    # Real projections produce Q=K=gate=0 and the specified V rows. Output
+    # projection selects two Q heads from each KV head, exercising both shards.
+    output_columns = torch.cat((torch.arange(128), torch.arange(768, 896))).cuda()
+    with torch.no_grad():
+        for parameter in owner.parameters():
+            parameter.zero_()
+        owner.qkv_proj.weight[
+            2 * owner.q_size + owner.kv_size : 2 * owner.q_size + 2 * owner.kv_size,
+            :4,
+        ].copy_(value.flatten(1).transpose(0, 1))
+        owner.o_proj.weight[torch.arange(256, device="cuda"), output_columns] = 1
+    common = CommonAttentionMetadata(
+        num_actual_tokens=4,
+        num_reqs=2,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 2, 4], dtype=torch.int32),
+        max_seq_len=33,
+        seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
+        block_table_tensor=source_table[:2],
+        slot_mapping=slots,
+    )
+    builder = owner.get_attn_backend().get_builder_cls()(
+        owner.get_kv_cache_config(vllm_config).spec,
+        [owner.layer_name],
+        vllm_config,
+        torch.device("cuda"),
+    )
+    all_metadata = {owner.layer_name: builder.build(0, common)}
+    for side_cache, table in (
+        (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
+        (owner.indexer.compressed_key_cache, source_table[:2]),
+    ):
+        spec = side_cache.get_kv_cache_config(vllm_config).spec
+        assert isinstance(spec, AttentionSpec)
+        side_cache.bind_kv_cache(
+            torch.zeros(
+                num_blocks, 1, spec.num_states, 128, device="cuda", dtype=spec.dtype
+            )
+        )
+        all_metadata[side_cache.prefix] = QSAIndexerMetadataBuilder(
+            spec, [side_cache.prefix], vllm_config, torch.device("cuda")
+        ).build(0, replace(common, block_table_tensor=table.cuda()))
+    cache = owner.hisparse_cache
+    assert cache is not None
+    runtime = cache.runtime
+    cache.bind_cache(
+        backing.view(torch.uint8),
+        byte_offset=0,
+        block_stride=block_size * row_width * backing.element_size(),
+        num_blocks=num_blocks,
+        block_size=block_size,
+        block_table=resident_table,
+        slot_mapping=slots,
+    )
+    assert cache.view is not None
+    cache.source_block_table = source_table
+    runtime.request_state_indices = state_indices
+    cache.all_context_pages_resident = all_context_pages_resident
+    owner.bind_kv_cache(stored_original.transpose(1, 2))
+    host, registered = allocate_pinned_host_pool(stored_original.nbytes)
+    try:
+        host_rows = host.view(storage_dtype).view(-1, row_width)
+        host_rows.copy_(stored_original.flatten(2).reshape(-1, row_width).cpu())
+        runtime.bind_source_cache(host_rows, registered_host_pool=registered)
+        poison_val = 29
+        if not all_context_pages_resident:
+            # Only host retains this selected history page.
+            cache.view.cache[3].fill_(poison_val)
+        new_rows = torch.cat((key, value), dim=-1)
+        stored_new_rows = (
+            new_rows.to(fp8_dtype).view(storage_dtype) if is_fp8 else new_rows
+        )
+        reference = stored_original.clone()
+        reference[slots // block_size, slots % block_size] = stored_new_rows
+        reference_float = reference.view(fp8_dtype).float() if is_fp8 else reference
+        reference_k, reference_v = reference_float.split(dim, dim=-1)
+        expected = (
+            _qsa_sparse_paged_attention_reference(
+                q,
+                reference_k,
+                reference_v,
+                selection,
+                source_table[:2],
+                requests,
+                dim**-0.5,
+            )
+            * 0.5
+        )
+        expected = expected.flatten(1)[:, output_columns]
+        # Two active requests need five pages; max-length staging reserves six.
+        # The unused capacity must not index row 2 of the two-row seq_lens.
+        with (
+            torch.inference_mode(),
+            set_current_vllm_config(vllm_config),
+            set_forward_context(all_metadata, vllm_config, num_tokens=4),
+        ):
+            actual = owner(positions, hidden)
+        assert owner.use_fused_qsa_prepare
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        assert torch.equal(owner.kv_cache, stored_original.transpose(1, 2))
+        stored_rows = cache.view.cache[slots // block_size, slots % block_size]
+        stored_view = stored_rows.view(storage_dtype).reshape_as(stored_new_rows)
+        if is_fp8:
+            # Compare numerically so RoPE's `-0.0` (0x80) equals `+0.0` (0x00).
+            torch.testing.assert_close(
+                stored_view.view(fp8_dtype).float(),
+                stored_new_rows.view(fp8_dtype).float(),
+                rtol=0,
+                atol=0,
+            )
+        else:
+            torch.testing.assert_close(stored_view, stored_new_rows, rtol=0, atol=0)
+        if not all_context_pages_resident:
+            assert torch.all(cache.view.cache[3] == poison_val)
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("kv_cache_dtype", ["bfloat16", "fp8_e4m3"])
+def test_qsa_hisparse_mixed_decode_and_prefill_unfused_prepare(
+    tmp_path,
+    dist_init,
+    workspace_init,
+    kv_cache_dtype: str,
+) -> None:
+    """Mixed decode and host-staged prefill work with unfused prepare."""
+    from dataclasses import replace
+
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import AttentionConfig, HiSparseConfig, set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.hisparse.runtime import (
+        allocate_pinned_host_pool,
+        release_pinned_state,
+    )
+
+    torch.manual_seed(11)
+    num_resident_blocks, block_size, heads, dim = 8, 16, 2, 64
+    device_buffer_size = 64
+    hot_blocks_per_req = device_buffer_size // block_size
+    max_num_seqs = 2
+    num_total_blocks = num_resident_blocks + max_num_seqs * hot_blocks_per_req
+    is_fp8 = kv_cache_dtype == "fp8_e4m3"
+    fp8_dtype = current_platform.fp8_dtype()
+    storage_dtype = torch.uint8 if is_fp8 else torch.bfloat16
+    config = Qwen4ExpTextConfig(
+        **{**_TINY_QSA_TEXT_CONFIG, "indexer_budget": 32},
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        intermediate_size=512,
+        # Partial RoPE disables fused pre-indexer / prepare through real config.
+        partial_rotary_factor=0.5,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype=kv_cache_dtype,
+        block_size=block_size,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=max_num_seqs,
+        enforce_eager=True,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(device_buffer_size=device_buffer_size),
+            indexer_kv_dtype="bf16",
+        ),
+        kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+    ).create_engine_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        owner = Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            prefix="model.layers.0.self_attn",
+        )
+        owner.process_weights_after_loading()
+    assert not owner.use_fused_qsa_prepare
+
+    row_width = heads * 2 * dim
+    original = torch.randn(
+        num_resident_blocks,
+        block_size,
+        heads,
+        2 * dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    stored_original = original.to(fp8_dtype).view(storage_dtype) if is_fp8 else original
+    backing = torch.zeros(
+        num_total_blocks * block_size * row_width,
+        device="cuda",
+        dtype=storage_dtype,
+    )
+    backing[: stored_original.numel()].copy_(stored_original.flatten())
+
+    # Req 0 (decode, 1 token at pos 16): page 0 (block 1) host-only, page 1
+    # (block 2, slot 32) resident on GPU where this step writes its new KV.
+    # Req 1 (prefill, 2 tokens at pos 31, 32): page 0 (block 3) host-only,
+    # pages 1-2 (blocks 4, 5) resident on GPU.
+    source_table = torch.tensor(
+        [[1, 2, 0], [3, 4, 5]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    resident_table = torch.tensor(
+        [[0, 2, 0], [0, 4, 5]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    state_indices = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    resident_table = resident_table.index_select(0, state_indices)
+    hot_block_table = torch.arange(
+        num_resident_blocks,
+        num_total_blocks,
+        device="cuda",
+        dtype=torch.int32,
+    ).view(max_num_seqs, hot_blocks_per_req)
+
+    slots = torch.tensor([32, 79, 80], device="cuda", dtype=torch.int64)
+    requests = torch.tensor([0, 1, 1], device="cuda", dtype=torch.int32)
+    positions = torch.tensor([16, 31, 32], device="cuda", dtype=torch.int64)
+    selection = torch.arange(33, device="cuda", dtype=torch.int32).expand(3, -1)
+    selection = selection.masked_fill(selection > positions[:, None], -1)
+
+    q = torch.zeros(3, 24, dim, device="cuda", dtype=torch.bfloat16)
+    key = torch.zeros(3, heads, dim, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn_like(key) * 4.0
+    hidden = torch.eye(3, 256, device="cuda", dtype=torch.bfloat16)
+    output_columns = torch.cat((torch.arange(128), torch.arange(768, 896))).cuda()
+    with torch.no_grad():
+        for parameter in owner.parameters():
+            parameter.zero_()
+        owner.qkv_proj.weight[
+            2 * owner.q_size + owner.kv_size : 2 * owner.q_size + 2 * owner.kv_size,
+            :3,
+        ].copy_(value.flatten(1).transpose(0, 1))
+        owner.o_proj.weight[torch.arange(256, device="cuda"), output_columns] = 1
+
+    common = CommonAttentionMetadata(
+        num_actual_tokens=3,
+        num_reqs=2,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 1, 3], device="cuda", dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 3], dtype=torch.int32),
+        max_seq_len=33,
+        seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
+        block_table_tensor=source_table,
+        slot_mapping=slots,
+    )
+    builder = owner.get_attn_backend().get_builder_cls()(
+        owner.get_kv_cache_config(vllm_config).spec,
+        [owner.layer_name],
+        vllm_config,
+        torch.device("cuda"),
+    )
+    main_meta = builder.build(0, common)
+    assert main_meta.num_decodes == 1
+    assert main_meta.num_decode_tokens == 1
+    assert main_meta.prefill is not None
+    assert main_meta.prefill.host_staging_plan.first_request == 1
+    all_metadata = {owner.layer_name: main_meta}
+    for side_cache, table in (
+        (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
+        (owner.indexer.compressed_key_cache, source_table),
+    ):
+        spec = side_cache.get_kv_cache_config(vllm_config).spec
+        assert isinstance(spec, AttentionSpec)
+        side_cache.bind_kv_cache(
+            torch.zeros(
+                num_resident_blocks,
+                1,
+                spec.num_states,
+                128,
+                device="cuda",
+                dtype=spec.dtype,
+            )
+        )
+        all_metadata[side_cache.prefix] = QSAIndexerMetadataBuilder(
+            spec, [side_cache.prefix], vllm_config, torch.device("cuda")
+        ).build(0, replace(common, block_table_tensor=table.cuda()))
+
+    cache = owner.hisparse_cache
+    assert cache is not None
+    runtime = cache.runtime
+    block_stride_bytes = block_size * row_width * backing.element_size()
+    cache.bind_cache(
+        backing.view(torch.uint8),
+        byte_offset=0,
+        block_stride=block_stride_bytes,
+        num_blocks=num_total_blocks,
+        block_size=block_size,
+        block_table=resident_table,
+        slot_mapping=slots,
+    )
+    runtime.bind_hot_cache(
+        backing.view(torch.uint8),
+        byte_offset=0,
+        block_stride=block_stride_bytes,
+        num_blocks=num_total_blocks,
+        block_size=block_size,
+        block_table=hot_block_table,
+    )
+    assert cache.view is not None
+    cache.source_block_table = source_table
+    runtime.request_state_indices = state_indices
+    cache.all_context_pages_resident = False
+    owner.bind_kv_cache(stored_original.transpose(1, 2))
+    host, registered = allocate_pinned_host_pool(stored_original.nbytes)
+    try:
+        host_rows = host.view(storage_dtype).view(-1, row_width)
+        host_rows.copy_(stored_original.flatten(2).reshape(-1, row_width).cpu())
+        runtime.bind_source_cache(host_rows, registered_host_pool=registered)
+        # Poison the GPU copies of the host-only older pages (blocks 1 and 3).
+        cache.view.cache[1].fill_(23)
+        cache.view.cache[3].fill_(29)
+        new_rows = torch.cat((key, value), dim=-1)
+        stored_new_rows = (
+            new_rows.to(fp8_dtype).view(storage_dtype) if is_fp8 else new_rows
+        )
+        reference = stored_original.clone()
+        reference[slots // block_size, slots % block_size] = stored_new_rows
+        reference_float = reference.view(fp8_dtype).float() if is_fp8 else reference
+        reference_k, reference_v = reference_float.split(dim, dim=-1)
+        expected = (
+            _qsa_sparse_paged_attention_reference(
+                q,
+                reference_k,
+                reference_v,
+                selection,
+                source_table,
+                requests,
+                dim**-0.5,
+            )
+            * 0.5
+        )
+        expected = expected.flatten(1)[:, output_columns]
+        with (
+            torch.inference_mode(),
+            set_current_vllm_config(vllm_config),
+            set_forward_context(all_metadata, vllm_config, num_tokens=3),
+        ):
+            actual = owner(positions, hidden)
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        assert torch.equal(owner.kv_cache, stored_original.transpose(1, 2))
+        assert torch.all(cache.view.cache[1] == 23)
+        assert torch.all(cache.view.cache[3] == 29)
+    finally:
+        release_pinned_state([registered])
+
+
+@requires_qsa_kernels
+@create_new_process_for_each_test("spawn")
+def test_qsa_hisparse_starts_with_automatic_cache_layout(
+    tmp_path, vllm_runner, monkeypatch
+) -> None:
+    from transformers import Qwen4ExpConfig
+
+    from vllm import SamplingParams
+
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+    # DummyModelLoader randomizes `_k_scale`/`_v_scale` buffers, and AMD FP8
+    # QSA currently requires unit scales, so exercise E2E startup in BF16.
+    with vllm_runner(
+        str(tmp_path),
+        language_model_only=True,
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        attention_config={"hisparse_config": {}, "indexer_kv_dtype": "bf16"},
+        kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        async_scheduling=False,
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=128 * 1024**2,
+    ) as runner:
+        (result,) = runner.llm.generate(
+            {"prompt_token_ids": [1, 2, 3, 4]},
+            SamplingParams(
+                temperature=0, max_tokens=2, ignore_eos=True, detokenize=False
+            ),
+        )
+        assert len(result.outputs[0].token_ids) == 2
