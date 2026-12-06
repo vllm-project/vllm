@@ -255,11 +255,18 @@ def test_adapted_layer_equals_merged_weights(target, tmp_path, layer_name):
 
     x = torch.randn(48, layer.input_size_per_partition, device="cuda").bfloat16()
     load(merged=False)
+    weight = layer.weight.float()
     adapted = LoRALinear(layer, lora.factors[layer_name])(x)
     load(merged=True)
-    # The reference is in FP32: two BF16 products round differently.
-    merged = x.float() @ layer.weight.float().T
-    torch.testing.assert_close(adapted.float(), merged, rtol=1.6e-2, atol=3e-2)
+    # In FP32, the layer's product and the update's, which add up to the
+    # product with the merged weights. The adapted layer rounds each of them to
+    # BF16 before it adds them, so its error follows their sizes, not the size
+    # of their (possibly cancelling) sum.
+    own = x.float() @ weight.T
+    update = x.float() @ (layer.weight.float() - weight).T
+    error = (adapted.float() - (own + update)).abs()
+    bound = 2**-7 * (own.abs() + update.abs()) + 1e-2
+    assert (error <= bound).all(), f"largest error {error.max().item():.4f}"
 
 
 @pytest.mark.skipif(
