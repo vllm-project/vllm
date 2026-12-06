@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
+import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
@@ -32,6 +33,8 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_token_offsets",
     "prompt_is_token_ids",
+    "prompt_echo_mask",
+    "prompt_special_tokens_mask",
 )
 
 
@@ -89,7 +92,7 @@ def recursively_merge_kwargs(
     return merged
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChatParams:
     """Configuration to control how to parse chat messages."""
 
@@ -111,8 +114,14 @@ class ChatParams:
     tool_choice: Any | None = None
     """Request-level tool choice for renderers that need API metadata."""
 
+    parallel_tool_calls: bool = True
+    """Request-level `parallel_tool_calls` for renderers that need API metadata."""
+
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
+
+    reasoning_effort: str | None = None
+    """Raw request-level reasoning effort, resolved before rendering."""
 
     def with_defaults(
         self,
@@ -127,12 +136,10 @@ class ChatParams:
         ):
             return self
 
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
+        return replace(
+            self,
             chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs,
-                self.chat_template_kwargs,
+                default_chat_template_kwargs, self.chat_template_kwargs
             ),
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,
@@ -142,8 +149,6 @@ class ChatParams:
                 default_mm_processor_kwargs,
                 self.mm_processor_kwargs,
             ),
-            tool_choice=self.tool_choice,
-            response_format=self.response_format,
         )
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
@@ -154,19 +159,19 @@ class ChatParams:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TokenizeParams:
     """Configuration to control how prompts are tokenized."""
 
     max_total_tokens: int | None
     """
     Maximum allowed number of input + output tokens.
-    
+
     Usually, this refers to the model's context length.
     """
 
     max_output_tokens: int | None = 0
-    """Maximum requested output tokens; ``None`` means no explicit limit.
+    """Maximum requested output tokens; `None` means no explicit limit.
 
     Zero indicates a request that does not need generated tokens, such as pooling.
     """
@@ -187,10 +192,10 @@ class TokenizeParams:
 
     truncation_side: Literal["left", "right"] | None = None
     """
-    Which side to truncate from when ``truncate_prompt_tokens`` is active:
-    - ``"right"`` keeps the first N tokens (truncate from the end).
-    - ``"left"``  keeps the last  N tokens (truncate from the start).
-    - ``None``    falls back to the tokenizer default.
+    Which side to truncate from when `truncate_prompt_tokens` is active:
+    - `"right"` keeps the first N tokens (truncate from the end).
+    - `"left"`  keeps the last  N tokens (truncate from the start).
+    - `None`    falls back to the tokenizer default.
     """
 
     do_lower_case: bool = False
@@ -225,10 +230,10 @@ class TokenizeParams:
     def max_input_tokens(self) -> int | None:
         """Maximum allowed number of input tokens.
 
-        ``max_output_tokens`` is *not* subtracted here: the value represents the
+        `max_output_tokens` is *not* subtracted here: the value represents the
         actual model context length, not a reservation of output space.
-        Downstream clamping of the sampling ``max_tokens`` is handled by
-        ``get_max_tokens()`` in the entrypoint layer.
+        Downstream clamping of the sampling `max_tokens` is handled by
+        `get_max_tokens()` in the entrypoint layer.
         """
         if self.max_total_tokens is None:
             return None
@@ -424,7 +429,7 @@ class TokenizeParams:
     ) -> int:
         """Return the number of source characters removed from the left.
 
-        ``_text_len_check`` pre-truncates long text before tokenization when
+        `_text_len_check` pre-truncates long text before tokenization when
         an explicit truncation side is requested. Fast-tokenizer offsets are
         then relative to that shortened string, so callers need this prefix
         length to map them back to the original prompt.
@@ -520,6 +525,34 @@ class TokenizeParams:
 
         return slice(0, max_length)
 
+    def _tokenizer_truncation_probe(self, num_tokens: int) -> "TokenizeParams | None":
+        """Params to re-encode a text prompt with one more token of room.
+
+        Without an explicit `truncation_side` the tokenizer truncates by itself,
+        so a prompt cut to `max_length` tokens looks like one that fits exactly.
+        `None` unless `num_tokens == max_length`.
+        """
+        if (
+            not self.needs_detokenization
+            or self.truncation_side is not None
+            or self.truncate_prompt_tokens is None
+        ):
+            return None
+
+        max_length = self.get_encode_kwargs().get("max_length")
+        if num_tokens != max_length:
+            return None
+
+        # At the context limit, `None` makes `get_encode_kwargs` allow one more.
+        max_input_tokens = self.max_input_tokens
+        at_limit = max_input_tokens is not None and max_length >= max_input_tokens
+        return replace(
+            self,
+            truncate_prompt_tokens=None if at_limit else max_length + 1,
+            return_token_offsets=False,
+            needs_detokenization=False,
+        )
+
     def _token_truncation(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:
         """Apply truncation to prompt tokens if necessary."""
         truncation = self._truncation_slice(tokenizer, len(tokens))
@@ -611,3 +644,42 @@ class TokenizeParams:
                 prompt_dict[key] = parallel[truncation]
 
         return prompt
+
+
+def resolve_max_tokenize_tokens(
+    max_tokenize_tokens: int | None,
+    max_model_len: int,
+) -> int | None:
+    if max_tokenize_tokens is not None:
+        return None if max_tokenize_tokens <= 0 else max_tokenize_tokens
+    env_limit = envs.VLLM_MAX_TOKENIZE_TOKENS
+    if env_limit is not None:
+        return None if env_limit <= 0 else env_limit
+    return max(max_model_len * 2, 131072)
+
+
+def apply_max_tokenize_tokens(
+    tok_params: TokenizeParams,
+    max_tokenize_tokens: int | None,
+) -> TokenizeParams:
+    """Validate and apply the server's max_tokenize_tokens limit to TokenizeParams."""
+    if max_tokenize_tokens is None:
+        return tok_params
+
+    if (
+        tok_params.max_total_tokens is not None
+        and tok_params.max_total_tokens > max_tokenize_tokens
+    ):
+        raise VLLMValidationError(
+            f"Requested token limit ({tok_params.max_total_tokens}) "
+            f"cannot be greater than max_tokenize_tokens={max_tokenize_tokens}.",
+            parameter=tok_params.max_total_tokens_param,
+            value=tok_params.max_total_tokens,
+        )
+
+    new_limit = (
+        max_tokenize_tokens
+        if tok_params.max_total_tokens is None
+        else min(tok_params.max_total_tokens, max_tokenize_tokens)
+    )
+    return replace(tok_params, max_total_tokens=new_limit)

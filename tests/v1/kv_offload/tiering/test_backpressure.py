@@ -7,6 +7,7 @@ until explicitly released, allowing precise control over when the manager
 observes store completions and their apparent latency.
 """
 
+import threading
 import time
 from collections.abc import Iterable
 from unittest.mock import MagicMock, patch
@@ -19,8 +20,8 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     OffloadPolicy,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.tiering.backpressure import (
@@ -31,7 +32,9 @@ from vllm.v1.kv_offload.tiering.backpressure import (
 )
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -49,6 +52,10 @@ _BP_FAILURE_THRESHOLD = EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD
 
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
+
+
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
 
 
 def _mock_mmap_region(num_blocks: int, row_bytes: int = 16):
@@ -79,11 +86,11 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
     """
 
     def __init__(
-        self, offloading_spec, primary_kv_view, tier_type, backpressure_detector=None
+        self, offloading_spec, parent_ctx, tier_type, backpressure_detector=None
     ):
         super().__init__(
             offloading_spec,
-            primary_kv_view,
+            parent_ctx,
             tier_type,
             backpressure_detector=backpressure_detector,
         )
@@ -122,8 +129,8 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
 
     def on_new_request(self, req_context):
         if self._request_policy is not None:
-            return RequestOffloadingContext(policy=self._request_policy)
-        return RequestOffloadingContext()
+            return SecondaryTierRequestContext(policy=self._request_policy)
+        return SecondaryTierRequestContext()
 
     def drain_jobs(self):
         self.release_jobs()
@@ -245,10 +252,17 @@ class TestIdleDecay:
         bp.reset()
         assert bp._last_update == 0.0
 
+    def test_update_ignores_jobs_that_wrote_nothing(self):
+        """A store that wrote nothing is not a latency sample."""
+        bp = self._make_detector()
+        bp.update(time.monotonic() - 1.0, 0)
+        assert bp._completions == 0
+        assert bp.store_latency_ema == 0.0
+
 
 class TestBackpressure:
     @pytest.fixture
-    def setup(self):
+    def setup(self, manager_lock):
         mock_region = _mock_mmap_region(20)
         self.primary = CPUPrimaryTierOffloadingManager(
             num_chunks=20, mmap_region=mock_region
@@ -256,7 +270,7 @@ class TestBackpressure:
         mock_view = mock_region.create_kv_memoryview()
         self.tier = DelayedSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=_parent_ctx(mock_view, manager_lock),
             tier_type="delayed",
             backpressure_detector=EMABackpressureDetector(
                 high_water_s=_BP_HIGH_WATER_S,
@@ -265,6 +279,7 @@ class TestBackpressure:
             ),
         )
         self.manager = TieringOffloadingManager(
+            lock=manager_lock,
             primary_tier=self.primary,
             secondary_tiers=[self.tier],
         )
@@ -275,9 +290,11 @@ class TestBackpressure:
 
     def _store_blocks(self, keys, ctx=_CTX):
         self._start_request(ctx)
-        result = self.manager.prepare_store(keys, ctx)
+        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
         assert result is not None
-        self.manager.complete_store(keys, ctx, success=True)
+        self.manager.complete_store(
+            keys, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
 
     def _simulate_on_schedule_end(self):
         ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
@@ -285,10 +302,10 @@ class TestBackpressure:
 
     def _backdate_held_jobs(self, age_s: float):
         """Set submit_time on all in-flight store jobs so they appear
-        to have taken ``age_s`` seconds when completed."""
+        to have taken `age_s` seconds when completed."""
         self.manager._processed_jobs_this_step = False
         now = time.monotonic()
-        for job_id, meta in self.manager._jobs.items():
+        for meta in self.manager._jobs.values():
             tj = meta.transfer_job
             if not tj.is_promotion and tj.submit_time > 0:
                 tj.submit_time = now - age_s
@@ -321,8 +338,8 @@ class TestBackpressure:
         reduced = stats.reduce()
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
         blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
-        assert reduced["{}:('1:delayed',)".format(stores_key)] == 6
-        assert reduced["{}:('1:delayed',)".format(blocks_key)] == 12
+        assert reduced[f"{stores_key}:('1:delayed',)"] == 6
+        assert reduced[f"{blocks_key}:('1:delayed',)"] == 12
 
         self._backdate_held_jobs(0.001)
         self.tier.release_jobs()
@@ -443,8 +460,8 @@ class TestBackpressure:
         keys2 = to_keys(range(10, 12))
         # Force-submit since pressure is on (cascade would skip).
         for k in keys2:
-            self.primary.prepare_store([k], _CTX)
-            self.primary.complete_store([k], _CTX)
+            self.primary.prepare_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.primary.complete_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
         job_meta = self.manager.create_store_job(keys2, _CTX)
         job_meta.submit_time = time.monotonic() - mid_latency_s(len(keys2))
         self.tier.submit_store(job_meta)
@@ -556,7 +573,9 @@ class TestBackpressure:
         # prepare_store with existing + new blocks.
         new = to_keys(range(10, 12))
         all_keys = existing + new
-        result = self.manager.prepare_store(all_keys, ctx)
+        result = self.manager.prepare_store(
+            all_keys, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
 
         # Existing blocks would normally cascade to request-level tier,
@@ -574,6 +593,7 @@ class TestBackpressure:
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
 
         # Lookups should still initiate promotion.
+        self.manager.on_new_request(_CTX)
         for b in blocks:
             result = self.manager.lookup(b, _CTX)
             assert result is LookupResult.HIT_PENDING

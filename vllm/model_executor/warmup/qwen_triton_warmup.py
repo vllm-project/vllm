@@ -12,7 +12,7 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -32,7 +32,7 @@ _QWEN_MODEL_TYPES = frozenset(
 _FLA_POST_CONV_WARMUP_LENGTHS = (1, 2, 16)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _QwenGDNWarmupConfig:
     h: int
     hv: int
@@ -49,6 +49,8 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
+    # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
+    post_conv_g_exp: bool = False
 
     @property
     def conv_dim(self) -> int:
@@ -141,6 +143,7 @@ def _qwen_gdn_warmup_config(
             fused_spec_decode=bool(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
+            post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
         )
 
     if found_layer:
@@ -160,9 +163,12 @@ def _warm_gated_rms_norm_kernel(
         warmup_layer_norm_fwd,
     )
 
+    # _rms_norm_gated_cuda: a row per token; RMSNormGated: a row per head.
+    fused = config.fused_spec_decode
     warmup_layer_norm_fwd(
         max_num_tokens=max_num_tokens,
-        rows_per_token=config.hv,
+        rows_per_token=1 if fused else config.hv,
+        groups_per_row=config.hv if fused else 1,
         group_size=config.v,
         x_dtype=x_dtype,
         weight_dtype=config.norm_weight_dtype,
@@ -214,6 +220,7 @@ def _warm_fused_post_conv_kernel(
     device: torch.device, config: _QwenGDNWarmupConfig
 ) -> None:
     from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (  # noqa: E501
+        fused_post_conv_gating,
         fused_post_conv_prep,
     )
 
@@ -235,8 +242,11 @@ def _warm_fused_post_conv_kernel(
             config.k,
             config.v,
             apply_l2norm=True,
-            output_g_exp=False,
+            output_g_exp=config.post_conv_g_exp,
         )
+        if current_platform.is_rocm():
+            # g and beta of AITER's fused GDN prefill.
+            fused_post_conv_gating(a, b, config.a_log, config.dt_bias)
 
 
 def _warm_fused_sigmoid_gating_delta_rule_update_kernel(
@@ -349,6 +359,31 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
         )
 
 
+def _warm_state_gather_scatter_kernels(
+    device: torch.device, config: "_QwenGDNWarmupConfig"
+) -> None:
+    """Compile the gather/scatter dtype variants serving hits."""
+    from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
+        gather_initial_states,
+    )
+    from vllm.model_executor.layers.mamba.ops.scatter_states import (
+        scatter_states,
+    )
+
+    state = torch.zeros(
+        2, config.hv, config.v, config.k, dtype=config.state_dtype, device=device
+    )
+    idx = torch.zeros(1, dtype=torch.int32, device=device)
+    has = torch.zeros(1, dtype=torch.bool, device=device)
+    gathered = gather_initial_states(state, idx, has)
+    scatter_states(state, gathered.to(torch.float32), idx)
+    scatter_states(state, gathered, idx)
+    if current_platform.is_rocm():
+        # AITER's fused GDN prefill stages the state rows in bf16.
+        staged = gather_initial_states(state, idx, has, dtype=torch.bfloat16)
+        scatter_states(state, staged, idx)
+
+
 def _synchronize_device(device: torch.device) -> None:
     if device.type == "cuda":
         torch.accelerator.synchronize(device)
@@ -382,6 +417,7 @@ def qwen_triton_warmup(
     # Pooling only runs full prefills; the decode update kernel is unused.
     if not runner.is_pooling_model:
         _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
+    _warm_state_gather_scatter_kernels(device, gdn_config)
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
     if (
