@@ -66,7 +66,14 @@ def shear_rel_logits(
     )
 
 
-def _sm80_rel_attention(
+def use_triton_rel_attention() -> bool:
+    """FA4 has no paged relative-attention forward on SM8x or SM12x."""
+    return current_platform.is_device_capability_family(
+        80
+    ) or current_platform.is_device_capability_family(120)
+
+
+def _triton_rel_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
@@ -82,9 +89,9 @@ def _sm80_rel_attention(
     rel_logits: torch.Tensor,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Inkling relative attention on SM8x through Inkling 2's paged Triton
-    kernel, on a sheared copy of the bias. Covers prefill, decode and sliding
-    windows, and is CUDA-graph safe."""
+    """Inkling relative attention on SM8x and SM12x through Inkling 2's paged
+    Triton kernel, on a sheared copy of the bias. Covers prefill, decode and
+    sliding windows, and is CUDA-graph safe."""
     from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
         MODE_OUT_LSE,
         rel_attention,
@@ -250,8 +257,8 @@ class InklingFA4RelAttentionKernel(
 
         rel_logits = rel_logits.contiguous()
         flash_attn_varlen_func: Callable[..., Any]
-        if current_platform.is_device_capability_family(80):
-            return _sm80_rel_attention(
+        if use_triton_rel_attention():
+            return _triton_rel_attention(
                 q,
                 key_cache,
                 value_cache,
