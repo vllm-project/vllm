@@ -501,6 +501,11 @@ class TieringOffloadingManager(OffloadingManager):
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
 
+    @override
+    def on_workers_ready(self) -> None:
+        for tier in self.secondary_tiers:
+            tier.start_background_init()
+
     @property
     @override
     def lock(self) -> threading.Lock:
