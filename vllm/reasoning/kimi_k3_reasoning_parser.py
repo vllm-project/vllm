@@ -68,16 +68,6 @@ def _subseq_index(haystack: Sequence[int], needle: Sequence[int]) -> int:
     return -1
 
 
-def _newest_marker(haystack: Sequence[int], a: Sequence[int], b: Sequence[int]) -> int:
-    """Report which of *a* / *b* occurs last in *haystack*.
-
-    Returns 0 if *a* is the newest marker, 1 if *b* is, -1 if neither occurs.
-    Equivalent to comparing two `_subseq_index` results, but a single backward
-    pass that stops at the first hit instead of walking to index 0 twice.
-    """
-    return -1 if not a or not b else rfind_token_sequences(haystack, (a, b))[1]
-
-
 # Kinds of marker that leave the think channel.
 _THINK_CLOSE, _RESPONSE_OPEN, _RESPONSE_CLOSE = range(3)
 
@@ -259,8 +249,10 @@ class KimiK3ReasoningParser(ReasoningParser):
         `<|open|>think<|sep|>`, so a prior turn's markers kept in the prompt do
         not end the current turn's reasoning.
         """
-        open_ids = self._think_open_ids
-        return any(_newest_marker(window, ids, open_ids) == 0 for ids in self._exit_ids)
+        if not self._think_open_ids:
+            return False
+        _, kind = rfind_token_sequences(window, (*self._exit_ids, self._think_open_ids))
+        return 0 <= kind < len(self._exit_ids)
 
     def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
         from vllm.parser.engine.parser_engine import ReasoningEnd
