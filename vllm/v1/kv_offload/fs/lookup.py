@@ -20,15 +20,26 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
-    def __init__(self, file_mapper: FileMapper, tier_type: str) -> None:
+    def __init__(
+        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
+    ) -> None:
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
+        # Direct FS: each worker reads its own file, so a hit needs all of them.
+        self._all_ranks = all_ranks
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
-        paths = [self._file_mapper.get_file_name(k) for k in keys]
+        fm = self._file_mapper
+        groups = [
+            fm.get_all_rank_file_names(k) if self._all_ranks else [fm.get_file_name(k)]
+            for k in keys
+        ]
+        paths = [p for g in groups for p in g]
         if _HAS_BATCH_LOOKUP_C:
             # C extension: GIL released for the entire faccessat() batch.
-            return batch_lookup_C(paths)
-        return (os.path.exists(p) for p in paths)
+            found = iter(batch_lookup_C(paths))
+        else:
+            found = map(os.path.exists, paths)
+        return [all([next(found) for _ in g]) for g in groups]

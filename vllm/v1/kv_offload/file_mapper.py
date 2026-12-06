@@ -125,6 +125,17 @@ class FileMapper:
             f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
         )
 
+    def get_all_rank_file_names(self, key: OffloadKey) -> list[str]:
+        """File names of `key` for every rank sharing this folder."""
+        f = self.fields
+        num_ranks = f["tp_size"] * f["pp_size"] * f["pcp_size"]
+        name = self.get_file_name(key)
+        prefix = f"{self.base_path}_r{self.rank}/"
+        return [
+            f"{self.base_path}_r{r}/" + name.removeprefix(prefix)
+            for r in range(num_ranks)
+        ]
+
     def get_run_config(self) -> dict:
         return dict(self.fields)
 

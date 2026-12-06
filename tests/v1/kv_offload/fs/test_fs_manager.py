@@ -21,6 +21,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -33,17 +34,19 @@ def _key(i: int) -> OffloadKey:
     return make_offload_key(f"block-{i}".encode(), 0)
 
 
-def _file_mapper(root_dir: str) -> FileMapper:
+def _file_mapper(
+    root_dir: str, tp_size: int = 1, pp_size: int = 1, rank: int = 0
+) -> FileMapper:
     return FileMapper(
         root_dir=root_dir,
         model_name="test",
         tokens_per_hash=16,
         blocks_per_file=1,
-        tp_size=1,
-        pp_size=1,
+        tp_size=tp_size,
+        pp_size=pp_size,
         pcp_size=1,
         dcp_size=1,
-        rank=0,
+        rank=rank,
         dtype="float16",
     )
 
@@ -73,11 +76,14 @@ def _store(manager: FSOffloadingManager, key: OffloadKey, success=True) -> None:
 
 
 def _resolve(
-    manager: FSOffloadingManager, key: OffloadKey, timeout: float = 10.0
+    manager: FSOffloadingManager,
+    key: OffloadKey,
+    ctx: ReqContext = _CTX,
+    timeout: float = 10.0,
 ) -> LookupResult:
     """Drive scheduler steps until the async disk probe for key resolves."""
     deadline = time.monotonic() + timeout
-    while (result := manager.lookup(key, _CTX)) is LookupResult.RETRY:
+    while (result := manager.lookup(key, ctx)) is LookupResult.RETRY:
         assert time.monotonic() < deadline, "disk lookup did not resolve"
         manager.on_schedule_end(_STEP_END)
         time.sleep(0.01)
@@ -200,3 +206,58 @@ def test_on_step_end_completes_stores_and_ignores_loads(manager):
     assert result == StepResult()
     assert manager.lookup(stored, _CTX) is LookupResult.HIT
     assert _resolve(manager, failed) is LookupResult.MISS
+
+
+def test_failed_load_is_forgotten(manager, mapper):
+    """A key whose load failed (its file is gone) must not stay a HIT for
+    later requests, and must be stored again instead."""
+    key, other = _key(1), ReqContext(req_id="r2")
+    _write_file(mapper, key)
+    assert _resolve(manager, key) is LookupResult.HIT
+    os.remove(mapper.get_file_name(key))
+
+    manager.on_step_end(
+        StepEndContext(
+            transfers=[CompletedTransfer([key], _CTX, trigger=None, success=False)]
+        )
+    )
+
+    assert _resolve(manager, key, other) is LookupResult.MISS
+    output = manager.prepare_store([key], other, trigger=_TRIGGER)
+    assert output is not None and output.keys_to_store == [key]
+
+
+@pytest.mark.parametrize("tp_size,pp_size", [(2, 1), (1, 2), (2, 2)])
+def test_disk_hit_requires_every_rank_file(tmp_path, tp_size, pp_size):
+    """Each worker loads its own file, so the scheduler (rank 0) reports a disk
+    HIT only once every rank's file exists, e.g. not after one rank's store
+    failed or a crash between ranks' writes."""
+    root, key = str(tmp_path), _key(1)
+    num_ranks = tp_size * pp_size
+    rank_mappers = [
+        _file_mapper(root, tp_size, pp_size, rank) for rank in range(num_ranks)
+    ]
+    for rank_mapper in rank_mappers[:-1]:
+        _write_file(rank_mapper, key)
+
+    for complete in (False, True):
+        if complete:
+            _write_file(rank_mappers[-1], key)
+        manager = FSOffloadingManager(rank_mappers[0])
+        try:
+            expected = LookupResult.HIT if complete else LookupResult.MISS
+            assert _resolve(manager, key) is expected
+        finally:
+            manager.shutdown()
+
+
+def test_single_rank_lookup_ignores_other_ranks(tmp_path):
+    """Tiers that write one rank-0 file per chunk (the tiering FS tier) must
+    still hit at TP=2, as no other rank's file is ever written."""
+    mapper, key = _file_mapper(str(tmp_path), tp_size=2), _key(1)
+    _write_file(mapper, key)
+    lookup = FsAsyncLookupManager(mapper, tier_type="fs")
+    try:
+        assert list(lookup.batch_lookup([key], _CTX)) == [True]
+    finally:
+        lookup.shutdown()
