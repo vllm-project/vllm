@@ -405,7 +405,13 @@ class CanaryMultiModalProcessor(EncDecMultiModalProcessor[CanaryProcessingInfo])
         def get_replacement(item_idx: int) -> list[int]:
             audios = mm_items.get_items("audio", AudioProcessorItems)
             num_samples = audios.get_audio_length(item_idx)
-            return [0] * self.info.get_num_audio_tokens(num_samples)
+            num_tokens = self.info.get_num_audio_tokens(num_samples)
+            if num_tokens == 0:
+                raise ValueError(
+                    f"The audio (len={num_samples}) is too short "
+                    "to be represented inside the model"
+                )
+            return [0] * num_tokens
 
         return [
             PromptReplacement(modality="audio", target=[0], replacement=get_replacement)

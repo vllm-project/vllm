@@ -185,6 +185,24 @@ async def test_canary_translation(mary_had_lamb):
 
 
 @pytest.mark.asyncio
+async def test_canary_rejects_too_short_audio():
+    """Audio shorter than one encoder frame has nothing to transcribe, so the
+    request must fail as a client error, not as a server error."""
+    # NOTE - like the LoRA test above, run before the module scoped server.
+    model_name = "nvidia/canary-1b-v2"
+    too_short = io.BytesIO()
+    sf.write(too_short, np.zeros(100, dtype=np.float32), 16000, format="WAV")
+    too_short.seek(0)
+    too_short.name = "too_short.wav"
+    with RemoteOpenAIServer(model_name, SERVER_ARGS) as remote_server:
+        client = remote_server.get_async_client()
+        with pytest.raises(openai.BadRequestError, match="too short"):
+            await client.audio.transcriptions.create(
+                model=model_name, file=too_short, language="en", temperature=0.0
+            )
+
+
+@pytest.mark.asyncio
 async def test_transcription_only_model_rejects_translation(mary_had_lamb):
     """A model that cannot translate must not return a transcript as a translation."""
     # NOTE - like the LoRA test above, run before the module scoped server.
