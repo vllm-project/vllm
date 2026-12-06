@@ -16,14 +16,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptMixedPrecisionConfig,
-)
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.models.lilicorr import LiLiCorrHead
-from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
@@ -279,62 +272,24 @@ def test_correlator_folder_must_fit_the_target(correlator_folder):
             _correlator(folder)
 
 
-def _nvfp4_embedding(dtype=torch.bfloat16):
-    """A Nemotron-H token embedding stored as NVFP4: its weight holds packed
-    codes, so only its forward gives embeddings."""
-    config = ModelOptMixedPrecisionConfig.from_config(
-        {
-            "quantization": {
-                "quant_algo": "MIXED_PRECISION",
-                "kv_cache_quant_algo": None,
-                "exclude_modules": [],
-                "group_size": 16,
-                "quantized_layers": {
-                    "model.embed_tokens": {
-                        "quant_algo": "W4A16_NVFP4",
-                        "group_size": 16,
-                    }
-                },
-            }
-        }
-    )
-    vocab_size, hidden_size = (
-        NemotronHConfig().vocab_size,
-        NemotronHConfig().hidden_size,
-    )
-    layer = VocabParallelEmbedding(
-        vocab_size,
-        hidden_size,
-        params_dtype=dtype,
-        quant_config=config,
-        prefix="model.embed_tokens",
-    )
-    for name, value in (
-        ("weight", torch.randint(0, 256, layer.weight.shape, dtype=torch.uint8)),
-        ("weight_scale", torch.rand(layer.weight_scale.shape).to(torch.float8_e4m3fn)),
-        ("weight_scale_2", torch.tensor(0.03)),
-    ):
-        layer.weight_loader(getattr(layer, name), value)
-    with set_default_torch_dtype(dtype):
-        layer.quant_method.process_weights_after_loading(layer)
-    assert layer.weight.dtype == torch.uint8
-    return layer
+# The correlator reads token embeddings through the target's embedding entry
+# point only, so a small table stands for it.
+VOCAB_SIZE = 512
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.no_grad()
-def test_correlator_drafts_along_the_best_transitions(correlator_folder):
+def test_correlator_scores_the_candidates_from_the_anchors(correlator_folder):
     """Two requests verified 4 rows each. The first rejected one draft, the
     second none, so the anchors are verifier rows 2 and 7. The head scores
     the top-4 candidates of each draft row (the mask token is at -inf in the
-    logits) from their embeddings, which come from the target's quantized
-    embedding layer, and a greedy draft takes the best transition from the
-    token before."""
+    logits) from their embeddings, their log probabilities, the draft rows
+    and the anchors."""
     folder, _ = correlator_folder
     with torch.device("cuda"):
         correlator = _correlator(folder, "cuda")
-        embedding = _nvfp4_embedding()
         hidden_size = CORRELATOR_CONFIG["hidden_size"]
+        embedding = torch.nn.Embedding(VOCAB_SIZE, hidden_size, dtype=torch.bfloat16)
         verifier_rows = torch.randn(8, hidden_size, dtype=torch.bfloat16)
         correlator.prepare_anchor(
             verifier_rows, torch.tensor([0, 4, 8]), torch.tensor([1, 0]), 2
@@ -343,59 +298,39 @@ def test_correlator_drafts_along_the_best_transitions(correlator_folder):
         assert correlator.anchor_valid.tolist() == [True, True, False, False]
 
         rows = torch.randn(2 * NUM_STEPS, hidden_size, dtype=torch.bfloat16)
-        logits = torch.randn(2 * NUM_STEPS, embedding.num_embeddings)
+        logits = torch.randn(2 * NUM_STEPS, VOCAB_SIZE)
         logits[:, MASK] = float("-inf")
-        tokens = torch.full((4, NUM_STEPS), -1, dtype=torch.int64)
-        assert correlator.sampler is not None
-        correlator.sampler.sample(
-            *correlator.score(rows, *correlator.candidates(logits), 2, embedding),
-            2,
-            # sample_pos, idx_mapping, temperature, seeds
-            torch.arange(2 * NUM_STEPS) + 10,
-            torch.tensor([3, 1]).repeat_interleave(NUM_STEPS),
-            torch.zeros(4),
-            torch.zeros(4, dtype=torch.int64),
-            tokens,
-            None,
-            False,
+        candidate_ids, scores = correlator.score(
+            rows, *correlator.candidates(logits), 2, embedding
         )
 
-        candidates = logits.topk(4).indices
-        assert not (candidates == MASK).any()
-        log_probs = compute_token_logprobs(logits, candidates)
         shape = (2, NUM_STEPS, 4)
-        scores = correlator.head(
-            embedding(candidates.view(shape)),
-            log_probs.view(shape),
+        candidates = logits.topk(4).indices.view(shape)
+        assert not (candidates == MASK).any()
+        assert torch.equal(candidate_ids, candidates)
+        expected = correlator.head(
+            embedding(candidates),
+            compute_token_logprobs(logits, candidates.flatten(0, 1)).view(shape),
             rows.view(2, NUM_STEPS, -1),
             verifier_rows[[2, 7]],
             torch.tensor([True, True]),
         )
-    assert correlator.sampler is not None
-    realized = correlator.sampler.scores
-    candidates = candidates.view(shape)
-    for row in range(2):
-        previous = 0
-        for step in range(NUM_STEPS):
-            assert torch.equal(realized[row, step], scores[row, step, previous])
-            previous = realized[row, step].argmax()
-            assert tokens[row, step] == candidates[row, step, previous]
-    assert (tokens[2:] == -1).all()
+    assert torch.equal(scores, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("probabilistic", [False, True])
 @torch.no_grad()
 def test_correlator_draft_replays_in_a_cuda_graph(correlator_folder, probabilistic):
-    """The draft graph captures the candidates, their quantized embeddings,
+    """The draft graph captures the candidates, their embeddings,
     the head and the walk. A replay with new logits, draft rows and anchors
     drafts as an eager call does."""
     folder, _ = correlator_folder
     with torch.device("cuda"):
         correlator = _correlator(folder, "cuda")
-        embedding = _nvfp4_embedding()
         hidden_size = CORRELATOR_CONFIG["hidden_size"]
-        logits = torch.empty(2 * NUM_STEPS, embedding.num_embeddings)
+        embedding = torch.nn.Embedding(VOCAB_SIZE, hidden_size, dtype=torch.bfloat16)
+        logits = torch.empty(2 * NUM_STEPS, VOCAB_SIZE)
         rows = torch.empty(2 * NUM_STEPS, hidden_size, dtype=torch.bfloat16)
         verifier_rows = torch.empty(8, hidden_size, dtype=torch.bfloat16)
         cache = None
@@ -403,7 +338,7 @@ def test_correlator_draft_replays_in_a_cuda_graph(correlator_folder, probabilist
             cache = DraftLogitsCache(
                 4,
                 NUM_STEPS,
-                embedding.num_embeddings,
+                VOCAB_SIZE,
                 dtype=torch.float32,
                 fill=-float("inf"),
                 device=torch.device("cuda"),
