@@ -516,15 +516,63 @@ def _spec_ok(s, val):
     return True
 
 
+_SEP_MILLIERS = "    "  # espace, insécable, fine insécable, fine
+
+
+def _bornes_nombre(motif):
+    """Bornes d'un nombre dans du texte libre : ni chiffre/lettre/underscore
+    accolé, et surtout pas un morceau d'un AUTRE nombre. `(?<![.,])` refuse la
+    partie décimale servie seule (« 5 » dans « 12.5 », « 500 » dans « 1,500 ») ;
+    `(?![.,]\\d)` refuse le préfixe entier d'un décimal (« 12 » dans « 12.5 »).
+    Mesuré 05/12 (#705) : les deux passaient, donc `{"montant": 12}` et
+    `{"montant": 5}` étaient acceptés sur une source qui dit 12.5."""
+    return (rf"(?<![A-Za-z0-9_])(?<![.,]){motif}"
+            rf"(?![A-Za-z0-9_])(?![.,]\d)")
+
+
+def _motifs_milliers(v):
+    """Écritures d'un nombre avec séparateurs de MILLIERS par espace :
+    `1 250` pour 1250, `1 250,5` pour 1250.5, `1 234 567` pour 1234567.
+
+    Le point et la virgule ne sont PAS traités comme séparateurs de milliers :
+    « 1,250 » vaut 1.25 en français, et l'accepter comme 1250 laisserait passer
+    une valeur fausse — c'est le sens du gate. Décision consignée sur #705."""
+    s = str(v)
+    if "e" in s or "E" in s:
+        return []
+    negatif = s.startswith("-")
+    if negatif:
+        s = s[1:]
+    entier, _, frac = s.partition(".")
+    if not entier.isdigit() or len(entier) <= 3:
+        return []
+    groupes, i = [], len(entier)
+    while i > 3:
+        groupes.insert(0, entier[i - 3:i])
+        i -= 3
+    groupes.insert(0, entier[:i])
+    sep = "[" + re.escape(_SEP_MILLIERS) + "]+"
+    motif = ("-" if negatif else "") + groupes[0] + "".join(
+        sep + g for g in groupes[1:])
+    if frac:
+        motif += "[.,]" + frac
+    return [motif]
+
+
 def _number_in_data(v, data):
     """Un nombre extrait figure-t-il dans les Données ? Même règle de bornes
-    que le contrat `numbers` (aucun chiffre ni caractère d'identifiant accolé) ;
-    « . » et « , » sont acceptés comme séparateur décimal. `1250.0` = `1250`
-    (le JSON n'a qu'un type nombre)."""
+    que le contrat `numbers` (aucun chiffre ni caractère d'identifiant accolé),
+    plus les bornes décimales de `_bornes_nombre` ; « . » et « , » sont
+    acceptés comme séparateur décimal, et les séparateurs de milliers par
+    espace sont tolérés (`1 250` = 1250). `1250.0` = `1250` (le JSON n'a qu'un
+    type nombre)."""
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     motif = re.escape(str(v)).replace(r"\.", "[.,]")
-    return re.search(rf"(?<![A-Za-z0-9_]){motif}(?![A-Za-z0-9_])", data) is not None
+    if re.search(_bornes_nombre(motif), data):
+        return True
+    return any(re.search(_bornes_nombre(m), data)
+               for m in _motifs_milliers(v))
 
 
 def build_contract(t):
