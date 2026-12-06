@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import socket
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 import ray
@@ -139,3 +141,88 @@ def test_stateless_process_group(worker):
     for p in processes:
         assert not p.exitcode
     print("All processes finished.")
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("world_size", [1, 3])
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float32])
+@pytest.mark.parametrize(
+    "op,expected",
+    [
+        (torch.distributed.ReduceOp.SUM, 6),
+        (torch.distributed.ReduceOp.PRODUCT, 6),
+        (torch.distributed.ReduceOp.MAX, 3),
+        (torch.distributed.ReduceOp.MIN, 1),
+        (torch.distributed.ReduceOp.AVG, None),
+    ],
+)
+def test_stateless_all_reduce(world_size, dtype, op, expected):
+    """Reduce real rank tensors, or reject AVG instead of returning rank zero."""
+    store = torch.distributed.TCPStore(
+        "127.0.0.1",
+        0,
+        world_size,
+        True,
+        timeout=timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    stores = [store] + [
+        torch.distributed.TCPStore(
+            "127.0.0.1",
+            store.port,
+            world_size,
+            False,
+            timeout=timedelta(seconds=5),
+        )
+        for _ in range(1, world_size)
+    ]
+    groups = [
+        StatelessProcessGroup(rank, world_size, rank_store)
+        for rank, rank_store in enumerate(stores)
+    ]
+    inputs = [torch.tensor([rank + 1], dtype=dtype) for rank in range(world_size)]
+    with ThreadPoolExecutor(max_workers=world_size) as executor:
+        futures = [
+            executor.submit(group.all_reduce, tensor, op)
+            for group, tensor in zip(groups, inputs)
+        ]
+        if expected is None:
+            for future in futures:
+                with pytest.raises(ValueError, match="Unsupported reduction operation"):
+                    future.result(timeout=10)
+            futures = [
+                executor.submit(group.all_reduce, tensor)
+                for group, tensor in zip(groups, inputs)
+            ]
+            expected = 6
+        results = [future.result(timeout=10) for future in futures]
+    for rank, (tensor, result) in enumerate(zip(inputs, results)):
+        assert torch.equal(
+            result, torch.tensor([expected if world_size > 1 else 1], dtype=dtype)
+        )
+        assert torch.equal(tensor, torch.tensor([rank + 1], dtype=dtype))
+        assert result.data_ptr() != tensor.data_ptr()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("world_size", [1, 3])
+@pytest.mark.parametrize(
+    "op",
+    [
+        torch.distributed.ReduceOp.AVG,
+        torch.distributed.ReduceOp.PREMUL_SUM,
+        torch.distributed.ReduceOp.BAND,
+        torch.distributed.ReduceOp.BOR,
+        torch.distributed.ReduceOp.BXOR,
+    ],
+)
+def test_stateless_all_reduce_rejects_unsupported_before_gather(world_size, op):
+    """An invalid operation must not wait for peers or publish store entries."""
+    store = torch.distributed.HashStore()
+    store.set_timeout(timedelta(milliseconds=100))
+    group = StatelessProcessGroup(0, world_size, store)
+    tensor = torch.tensor([10.0])
+    with pytest.raises(ValueError, match="Unsupported reduction operation"):
+        group.all_reduce(tensor, op)
+    assert torch.equal(tensor, torch.tensor([10.0]))
+    assert store.num_keys() == 0
