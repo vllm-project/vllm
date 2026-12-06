@@ -28,6 +28,18 @@ def _order(scheduler):
     return [r.request_id for r in scheduler.waiting]
 
 
+def _record_probes(scheduler):
+    """Record every get_num_cached_tokens call (each returns 0)."""
+    probed = []
+
+    def probe(request):
+        probed.append(request)
+        return 0
+
+    scheduler.kv_cache_manager.get_num_cached_tokens = probe
+    return probed
+
+
 def _stub_hits(scheduler, hits_by_id):
     """Make get_num_cached_tokens return a fixed per-request hit."""
     scheduler.kv_cache_manager.get_num_cached_tokens = lambda req: hits_by_id.get(
@@ -126,8 +138,7 @@ def test_skipped_below_usage_threshold():
     for r in reqs:
         scheduler.add_request(r)
     ids = [r.request_id for r in reqs]
-    probed = []
-    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r)
+    probed = _record_probes(scheduler)
     scheduler._reorder_waiting_peek_lpm()
     assert probed == []
     assert _order(scheduler) == ids
@@ -211,8 +222,7 @@ def test_schedule_skips_reorder_when_nothing_can_be_admitted():
     scheduler.schedule()  # first now runs and fills the only slot
     for r in rest:
         scheduler.add_request(r)
-    probed = []
-    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
+    probed = _record_probes(scheduler)
     scheduler.schedule()
     assert probed == []
 
@@ -224,7 +234,6 @@ def test_schedule_skips_reorder_while_paused_for_new_requests():
     for r in create_requests(num_requests=3, num_tokens=40):
         scheduler.add_request(r)
     scheduler._pause_state = PauseState.PAUSED_NEW
-    probed = []
-    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
+    probed = _record_probes(scheduler)
     scheduler.schedule()
     assert probed == []
