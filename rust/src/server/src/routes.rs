@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod abort_requests;
-mod anthropic;
+pub(crate) mod anthropic;
 mod cache;
 mod checkpoint;
 mod collective_rpc;

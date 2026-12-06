@@ -29,6 +29,7 @@ pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
     model: &LoraModelResolution,
     mut request_context: ResolvedRequestContext,
+    disabled_thinking_effort: &EffortValue,
 ) -> Result<ChatRequest, ApiError> {
     validate_messages_request(&body)?;
     request_context.session_id = resolve_session_id(
@@ -36,7 +37,8 @@ pub(in crate::routes) fn prepare_messages_request(
         None,
         body.vllm_xargs.as_ref().map(VllmXargs::as_map),
     );
-    let mut request = prepare_chat_request(body.input, model, request_context)?;
+    let mut request =
+        prepare_chat_request(body.input, model, request_context, disabled_thinking_effort)?;
     request.sampling_params.max_tokens = Some(body.max_tokens);
     request.sampling_params.min_tokens = body.min_tokens;
     request.sampling_params.temperature = body.temperature;
@@ -61,6 +63,7 @@ pub(super) fn prepare_chat_request(
     mut input: MessagesInput,
     model: &LoraModelResolution,
     request_context: ResolvedRequestContext,
+    disabled_thinking_effort: &EffortValue,
 ) -> Result<ChatRequest, ApiError> {
     input.strip_system_billing_headers();
     validate_messages_input(&input)?;
@@ -84,7 +87,7 @@ pub(super) fn prepare_chat_request(
     let reasoning_effort = effort.map(EffortValue::from);
     let (reasoning_effort, thinking_token_budget) = match input.thinking {
         Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => {
-            (Some("none".into()), None)
+            (Some(disabled_thinking_effort.clone()), None)
         }
         Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
             (reasoning_effort, Some(budget_tokens))

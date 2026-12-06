@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
-use vllm_chat::ChatLlm;
+use vllm_chat::{ChatLlm, EffortValue};
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
@@ -69,6 +69,7 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    pub(crate) anthropic_disabled_thinking_effort: EffortValue,
 }
 
 impl AppState {
@@ -101,6 +102,7 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            anthropic_disabled_thinking_effort: EffortValue::from("none"),
         }
     }
 
@@ -119,6 +121,11 @@ impl AppState {
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     pub(crate) fn decisions(&self) -> Option<&NextTokenReads> {
         self.decisions.as_ref()
+    }
+
+    pub(crate) fn with_anthropic_disabled_thinking_effort(mut self, effort: EffortValue) -> Self {
+        self.anthropic_disabled_thinking_effort = effort;
+        self
     }
 
     /// Set the `system_fingerprint` of chat and completion responses.

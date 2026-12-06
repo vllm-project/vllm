@@ -1694,6 +1694,7 @@ async fn responses_render_matches_the_prompt_responses_prefills() {
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
+        anthropic_disabled_thinking_effort: vllm_chat::EffortValue::from("none"),
     }));
     let mut render_body = body.clone();
     render_body["model"] = json!("render-model");

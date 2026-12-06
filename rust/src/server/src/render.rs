@@ -11,16 +11,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
-    ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions, ModelRegistry,
-    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    ChatRequestProcessor, ChatTemplateContentFormatOption, EffortValue, LoadModelBackendsOptions,
+    ModelRegistry, ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
+use crate::config::AnthropicDisabledThinkingEffort;
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
+use crate::routes::anthropic::resolve_disabled_thinking_effort;
 use crate::state::AppState;
 use crate::tls::ServerTls;
 use crate::{
@@ -57,6 +59,7 @@ pub struct RenderConfig {
     pub reasoning_effort_map: HashMap<ReasoningEffort, String>,
     pub trust_request_chat_template: bool,
     pub exclude_tools_when_tool_choice_none: bool,
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     pub max_model_len: Option<u32>,
     pub max_logprobs: Option<i32>,
@@ -112,6 +115,7 @@ pub(crate) struct RenderState {
     pub(crate) text: TextRequestProcessor,
     pub(crate) chat: ChatRequestProcessor,
     pub(crate) lora_modules: Vec<LoraModulePath>,
+    pub(crate) anthropic_disabled_thinking_effort: EffortValue,
 }
 
 impl RenderState {
@@ -128,6 +132,7 @@ pub(crate) trait RenderContext: Send + Sync + 'static {
     fn text_processor(&self) -> &TextRequestProcessor;
     /// The primary served model name, the `model_name` label of frontend metrics.
     fn served_model_name(&self) -> &str;
+    fn anthropic_disabled_thinking_effort(&self) -> &EffortValue;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
         &self,
@@ -158,6 +163,10 @@ impl RenderContext for AppState {
         self.chat.served_model_name()
     }
 
+    fn anthropic_disabled_thinking_effort(&self) -> &EffortValue {
+        &self.anthropic_disabled_thinking_effort
+    }
+
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
         self.resolve_model_with_loras(model).await
     }
@@ -174,6 +183,10 @@ impl RenderContext for RenderState {
 
     fn served_model_name(&self) -> &str {
         self.served_model_names.primary()
+    }
+
+    fn anthropic_disabled_thinking_effort(&self) -> &EffortValue {
+        &self.anthropic_disabled_thinking_effort
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
@@ -261,6 +274,8 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
+    let anthropic_disabled_thinking_effort =
+        resolve_disabled_thinking_effort(&chat, config.anthropic_disabled_thinking_effort).await;
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,
@@ -268,6 +283,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
         text,
         chat,
         lora_modules: config.lora_modules.clone(),
+        anthropic_disabled_thinking_effort,
     }))
 }
 
@@ -368,6 +384,7 @@ mod tests {
             reasoning_effort_map: HashMap::new(),
             trust_request_chat_template: false,
             exclude_tools_when_tool_choice_none: false,
+            anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort::Auto,
             chat_template_content_format: ChatTemplateContentFormatOption::Auto,
             max_model_len: Some(128),
             max_logprobs: None,
