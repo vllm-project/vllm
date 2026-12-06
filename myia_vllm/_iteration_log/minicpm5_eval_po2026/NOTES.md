@@ -1,6 +1,8 @@
 # MiniCPM5-15B-A2.5B on a 16 GiB laptop GPU — evaluation and the GGUF/drafter question
 
-Seat `myia-po-2026:Embeddings`, 2026-12-06, GPU window 20:59Z–21:40Z (announced on the
+Seat `myia-po-2026:Embeddings`, 2026-12-06, two GPU windows: 20:59Z–21:40Z (llama.cpp route)
+and 22:38Z–23:09Z (stock vLLM nightly route, section "Route 2 measured" further down). The
+first was announced on the
 workspace `Embeddings` dashboard, cross-posted to `vllm`, DM to `myia-po-2025:claudish`
 because the `mellum` hub endpoint is a secondary endpoint on the same card).
 User request (verbatim, 06/12 20:11Z): « Est-ce que tu pourrais vérifier le modèle suivant,
@@ -122,7 +124,7 @@ by po-2025 against the incumbent with zero disagreement):
 - f08 (seed 42) and two `fr` items (seed 43): `finish=length` at 8 192 tokens — repetition or
   runaway reasoning, the one real weakness observed.
 
-## Route 2 — stock vLLM nightly (analysed in the tree, **not booted yet**)
+## Route 2 — stock vLLM nightly (analysed in the tree, then **MEASURED in a second window — see "Route 2 measured" below**)
 
 Read in our fork at `main` (`54c659e80f`) and in the nightly tag list:
 
@@ -144,6 +146,99 @@ Read in our fork at `main` (`54c659e80f`) and in the nightly tag list:
   the MoE expert layout loads through `RoutedExperts` + the `w13_`/`w2_` loader is UNKNOWN
   until a boot. First boot to try (16 GiB ⇒ `--max-model-len 32768` first):
   `vllm serve /models/model-gptq --served-model-name MiniCPM5 --speculative-config '{"method":"dspark","model":"/models/model-dspark","num_speculative_tokens":7}' --enable-auto-tool-choice --tool-call-parser minicpm5 --reasoning-parser qwen3`.
+
+## Route 2 measured — second window, 2026-12-06 22:38:36Z → 23:09:29Z
+
+Priority given by the fleet coordinator (ai-01:vllm, DM 22:33Z). Announced on `global`
+with cross-posts and by DM to `myia-po-2025:claudish`: the `mellum` hub endpoint was down
+for **30 min 53 s** and Mellum was restored and verified at the end (200 on loopback and
+LAN, `finish=stop`, 401 without key, key fingerprint unchanged).
+Image `vllm/vllm-openai:nightly-x86_64` = `0.35.0rc1.dev342+gc0e35334b`, digest
+`ad5d6334bac7…`.
+
+### Boot — the AWQ MoE layout loads
+
+Pre-flight read in the image: `MiniCPM5MoEForCausalLM` and `Qwen3DSparkModel` are
+registered, and `minicpm5` is one of the 63 tool parsers. The server:
+
+`vllm serve /models/model-gptq --served-model-name MiniCPM5 --max-model-len 32768 --gpu-memory-utilization 0.80 --max-num-seqs 8 --enable-auto-tool-choice --tool-call-parser minicpm5 --reasoning-parser qwen3`
+
+| | no drafter | + DSpark k=7 |
+|---|---:|---:|
+| boot (Mellum stopped → health 200) | 2 min 43 s | 2 min 49 s |
+| model load | 8.16 GiB, 106.6 s | 9.96 GiB, 90.2 s |
+| KV cache | **141,312 tokens** (4.25 GiB), 4.31× at 32K | **55,296 tokens** (2.41 GiB), 1.69× |
+| VRAM (bench `perf`) | 13,836 MiB | 13,872 MiB |
+| scheduler | — | `max_num_scheduled_tokens` capped at 2048 (logged warning) |
+
+Drafter flags, as printed in the vendor's README:
+`--speculative-config '{"method":"dspark","model":"/models/model-dspark","num_speculative_tokens":7}'`.
+Both boots log `Pinned host memory is not available on this platform; UVA buffers fall back
+to pageable host memory` — the automatic `NonUvaBuffer` fallback, with
+`VLLM_WSL2_ENABLE_PIN_MEMORY` left unset.
+
+### Load — same instrument as the llama.cpp table (bench `perf`: 1,000-token prompts, 800 output tokens, thinking on)
+
+| config | N=1 | N=4 | N=8 |
+|---|---:|---:|---:|
+| vLLM nightly, no drafter | 148.0 | **370.4** | **572.9** |
+| vLLM nightly + DSpark k=7 | 150.6 | **422.3** | 591.0 |
+| llama.cpp, no drafter (first window) | 152.4 | 246.7 | 281.1 |
+| llama.cpp + DSpark `n_max 2` | 147.1 | 192.7 | 251.4 |
+| Mellum (vLLM v0.23.0, reference) | 139.5 | 266–273 | 266–273 |
+
+**vLLM is 2.0× llama.cpp at N=8 and +49 % at N=4 on this model, equal at N=1**: the first
+window understated the model's serving capacity by half under load.
+
+Prefill, on fresh synthetic prompts (`mc5_prefill.py`): 2.9–3.2K tok/s at 1.8K tokens, 5.5K
+at 7.1K, 4.5–4.6K at 14.2K, 3.9K at 21.3K — **identical with and without the drafter**, so
+the 2048-token scheduler cap has no measured prefill cost at these sizes.
+
+### The drafter reverses sign on vLLM
+
+Single stream, greedy, 400 tokens (`mc5_probe.py`, 4 prompts × 2 runs): no drafter
+**149.2** tok/s (thinking off) / **149.9** (on); with DSpark **161.6** (94–208) /
+**228.0** (168–328). Acceptance read from the log (`SpecDecoding metrics`): mean acceptance
+length 1.64–3.96, mostly 2.1–3.4, against 1.55–2.56 on llama.cpp for the same 4-bit target.
+
+- Wins on the 800-token bench load at every N: **+1.8 % (N=1), +14.0 % (N=4), +3.2 % (N=8)**.
+- Loses on short 400-token bursts under load: N=4 342 vs 379 (−10 %), N=8 476 vs 619 (−23 %)
+  aggregate.
+- Costs **61 % of the KV cache** (141,312 → 55,296 tokens).
+
+So « the drafter never speeds anything up here » was a verdict on **llama.cpp's** DSpark,
+not on the drafter. On vLLM it is a per-workload choice: worth it for reasoning-heavy
+single-stream use and small batches, not for saturated ones.
+
+Greedy canary: the first 90 characters are identical on 8/8 prompts; all 8 texts diverge
+later (sha256 compared). Same family as the 2026-11-05 MTP canary (near-tie flip in batched
+verification); similarity over the full texts is **not measured**.
+
+### Quality — same bench, same profile `sense_fleet`
+
+| pass | total | code | tools | fr | qa | niah | truncated | wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| vLLM, seed 42 | **86/91** | 28/30 | **14/15** | 13/15 | 20/20 | 11/11 | 0 | 4.1 min |
+| vLLM, seed 43 | **86/91** | 28/30 | **14/15** | 13/15 | 20/20 | 11/11 | 1 | 5.0 min |
+| llama.cpp, seeds 42 / 43 (first window) | 86 / 85 | 29/30 | 14 / 13 | 12/15 | 20/20 | 11/11 | 1 / 2 | 9.3 / 8.9 min |
+
+Budget difference, stated: these two passes ran at the bench default `max_tokens` 16384;
+the llama.cpp passes ran at 8192. No item passes only thanks to the larger budget (the only
+outputs above 8192 are f08 at 8,626 tokens, a grammar failure, and c26 at 16,384,
+truncated), so the scores hold under an 8192 budget. Failures: c19 (ISO durations, the same
+`P…D` prefix bug), c27 (seed 42) and c26 (seed 43, truncated), t05 (calls `get_weather` for
+a city the simulator does not know — on llama.cpp too), f08 grammar, f09 future tense,
+f12 passive. Each pass takes half the llama.cpp wall time.
+
+### Verdict of the second window
+
+- To serve this model on this seat, **vLLM nightly is the right route**: same quality,
+  twice the aggregate of llama.cpp, with the tool parser and the Anthropic path.
+- The drafter is **no longer rejected**: +14 % at N=4 and +52 % single-stream with reasoning,
+  −10 to −23 % in short saturated bursts, against 61 % of the KV. Off by default where
+  concurrency matters; on for a reasoning-heavy single-user lane.
+- The nightly is not a release: pin it by digest. A release carrying `77b42a2849` is the
+  durable target.
 
 ## Route 3 — ai-01's GGUF plugin (the user's question)
 
@@ -188,11 +283,12 @@ the GGUF path only makes sense if the GGUF quant (9.1 GB) is what we want to ser
   in place (Mellum, 83.5 / 11.5) at similar speed. It cannot replace Mellum's 131 K context
   (the Q4_K_M build here ran at 32 K; KV is 28 672 B/token ⇒ 131 K would be 3.7 GiB, feasible
   on its own but not with Mellum resident), so the two complement each other.
-- **The DSpark drafter is not deployable here**: −3 to −22 % throughput, +1.6 GiB, acceptance
-  halved by the Q4 target. Keep it for a higher-precision target or another card.
-- **`llama.cpp` route is production-ready today**; the vLLM route is one boot away and would
-  bring the tool parser + the Anthropic path; the GGUF-plugin route costs an adapter and a
-  `gguf` rebuild.
+- **The DSpark drafter loses on llama.cpp** (−3 to −22 % throughput, +1.6 GiB, acceptance
+  halved by the Q4 target). **Superseded the same night**: on vLLM it wins at small batch
+  and single-stream reasoning — see "Route 2 measured".
+- **`llama.cpp` route is production-ready today**, and **vLLM nightly was measured next**:
+  same quality, 2× the aggregate at N=8, with the tool parser and the Anthropic path. The
+  GGUF-plugin route costs an adapter and a `gguf` rebuild.
 
 ## Reproduction
 
@@ -212,10 +308,20 @@ python -I .tmp/minicpm5-scripts/mc5_probe.py --base http://127.0.0.1:8089 --mode
 BENCH_HTTP_URL=http://127.0.0.1:8089/v1/chat/completions python -I \
   .tmp/minicpm5-scripts/bench91_wrap.py .tmp/mellum91/bench --profile sense_fleet \
   --served-name MiniCPM5 --out out.jsonl --sections code,tools,fr,qa,niah --seed 42
+# vLLM nightly (second window) — loopback only, no key on an evaluation server
+MSYS_NO_PATHCONV=1 bash .tmp/minicpm5-scripts/vllm_serve.sh vllm-plain 5028
+#   same server with the drafter:
+MSYS_NO_PATHCONV=1 bash .tmp/minicpm5-scripts/vllm_serve.sh vllm-dspark 5028 \
+  --speculative-config '{"method":"dspark","model":"/models/model-dspark","num_speculative_tokens":7}'
+# load on fresh prompts (prefill rate = prompt_tokens / ttft), then restore Mellum
+python -I .tmp/minicpm5-scripts/mc5_prefill.py --base http://127.0.0.1:5028 --label vllm-plain
+docker stop mc5-eval-vllm-plain && docker start po2026-mellum-awq
 ```
 
 Pitfalls met: the seat's Bash `$0`-relative paths break after an internal `cd` (absolute
 paths in the downloader); the bench prints its `perf` records truncated to 600 chars, so
 read the JSONL, never the log; `--reasoning-format deepseek` is needed to keep reasoning out
 of `content` for the non-streaming scorers; thinking-on answers can spend the whole budget
-in `reasoning_content`.
+in `reasoning_content`; `vllm serve --help` fails in a container without `--gpus` and its
+full form is `--help=all` in the nightly; the registered tool parser is `minicpm5` although
+its file is `minicpm5xml_tool_parser.py`.
