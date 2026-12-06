@@ -24,6 +24,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling.amd.sconv_swa_attn import InklingConvState
+from vllm.platforms.rocm import on_gfx950
 from vllm.utils.torch_utils import (
     canonicalize_singleton_dim_strides,
     kv_cache_dtype_str_to_dtype,
@@ -57,6 +58,19 @@ from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 logger = init_logger(__name__)
+
+
+def ua_supported(head_dim: int, num_heads: int, num_kv_heads: int, d_rel: int) -> bool:
+    """Whether the gfx950 unified-attention prefill kernel takes a layer's
+    shapes: its MFMA layouts assume head dim 128 and d_rel 16, and a tile of
+    128 rows holds at most 64 query tokens of a KV head's group (GQA ratio of
+    2 or more)."""
+    return (
+        on_gfx950()
+        and head_dim == 128
+        and d_rel == 16
+        and num_heads // num_kv_heads >= 2
+    )
 
 
 class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -127,6 +141,10 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         self.sliding_window = config.sliding_window_size
         self.rel_extent = config.sliding_window_size if is_local else config.rel_extent
         self.window = config.sliding_window_size - 1 if is_local else -1
+        # Pure-prefill batches run the unified-attention kernel where it applies.
+        self.use_ua = ua_supported(
+            self.head_dim, self.num_heads, self.num_kv_heads, self.d_rel
+        )
         self.qk_clip = config.qk_l2_clip_threshold
         self.rel_clip = config.rel_l2_clip_threshold
         self.eps = config.rms_norm_eps
@@ -217,6 +235,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         forward_context[prefix] = self
 
     def process_weights_after_loading(self) -> None:
+        # The unified-attention kernel computes the relative bias from r and
+        # this projection. Rebound, not refilled: it is read only inside the
+        # eager-break region, never by a captured graph.
+        if self.use_ua:
+            self.rel_proj_t = self.rel_logits_proj.t().contiguous()
         shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
         if getattr(self, "rel_proj_shifted", None) is None:
             self.rel_proj_shifted = shifted
@@ -325,12 +348,20 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         num_tokens = q.shape[0]
         q = q.view(num_tokens, self.num_heads, self.head_dim)
         attn_metadata = get_forward_context().attn_metadata
+        ua = (
+            self.use_ua
+            and isinstance(attn_metadata, dict)
+            and attn_metadata[self.prefix].num_decode_tokens == 0
+        )
         # Allocated before the metadata check: the memory profile's dummy run
         # has none and must still count these and `gated_rel_attention`'s.
         clipped_q = q.new_empty(q.shape)
-        # Sheared as `rel_attention` reads it (see attention_prologue).
+        # Sheared as `rel_attention` reads it (see attention_prologue); the
+        # clipped r for the UA kernel.
         rel_logits = q.new_empty(
-            (num_tokens + 128, self.num_heads, self.rel_extent + 256)
+            (num_tokens, self.num_heads, self.d_rel)
+            if ua
+            else (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
         if not isinstance(attn_metadata, dict) or self.kv_cache.numel() == 0:
             out = q.new_zeros(q.shape, dtype=torch.float32)
@@ -370,7 +401,30 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             clip_threshold=self.qk_clip,
             rel_threshold=self.rel_clip,
             norm_eps=self.eps,
+            fold=ua,
         )
+        if ua:
+            # gfx950 only: the Gluon kernel's imports are not needed elsewhere.
+            from .ops.ua_attention import ua_rel_attention
+
+            ua_rel_attention(
+                clipped_q,
+                key_cache,
+                value_cache,
+                md.block_table,
+                md.seq_lens,
+                md.query_start_loc,
+                self.window,
+                rel_logits,
+                self.rel_proj_t,
+                gate,
+                sinks,
+                self.scaling,
+                output,
+            )
+            # The kernel writes only the requests' tokens.
+            output[md.num_actual_tokens :].zero_()
+            return
         self._rel_attention(
             md, clipped_q, key_cache, value_cache, rel_logits, gate, sinks, output
         )

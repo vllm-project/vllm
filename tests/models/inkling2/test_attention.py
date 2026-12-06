@@ -8,6 +8,7 @@ The attention reference uses scale-after-add relative bias::
     rel_bias(i, j, h) = rel_logits[i, h, i - j] if 0 <= i - j < rel_extent else 0
 """
 
+from functools import partial
 from types import SimpleNamespace
 from typing import cast
 
@@ -24,6 +25,8 @@ requires_sm90 = pytest.mark.skipif(
     not _sm90, reason="Inkling2 attention requires Hopper or Blackwell"
 )
 _is_rocm = current_platform.is_rocm()
+if _is_rocm:
+    from vllm.platforms.rocm import on_gfx950
 _rocm_supported = _is_rocm and is_supported_rocm_arch()
 requires_rocm = pytest.mark.skipif(
     not _rocm_supported, reason="ROCm Triton attention requires gfx942 or gfx950"
@@ -718,13 +721,15 @@ def _gated_reference(batch, seqs, window_left):
 @torch.inference_mode()
 def test_inkling2_reload_refills_rel_proj(is_local):
     """Full CUDA graphs capture the address of `rel_proj_shifted`: a weight
-    reload refills it in place."""
+    reload refills it in place. The unified-attention kernel's transposed
+    projection follows the reload."""
     from vllm.models.inkling2 import shift_rel_proj
     from vllm.models.inkling2.amd.attention import Inkling2Attention
 
     proj = torch.randn(16, REL_EXTENT, device="cuda").bfloat16()
     layer = cast(
-        Inkling2Attention, SimpleNamespace(rel_logits_proj=proj, is_local=is_local)
+        Inkling2Attention,
+        SimpleNamespace(rel_logits_proj=proj, is_local=is_local, use_ua=True),
     )
     Inkling2Attention.process_weights_after_loading(layer)
     captured = layer.rel_proj_shifted
@@ -733,6 +738,7 @@ def test_inkling2_reload_refills_rel_proj(is_local):
     assert layer.rel_proj_shifted is captured
     expected = shift_rel_proj(proj, is_local)
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+    assert torch.equal(layer.rel_proj_t, proj.t())
 
 
 @requires_rocm
@@ -913,3 +919,286 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
     assert (out[nt:] == 0).all()
+
+
+_UA_DR, _UA_W, _UA_NC = 16, 4, 4
+
+
+def _ua_batch(reqs, heads, kv_heads, page, num_padding=0):
+    """Prologue inputs for `reqs` ((cached prefix, new tokens) per request),
+    with q/r/gate/sinks as row-strided views of one projection as in the
+    model, then `num_padding` CUDA-graph padding tokens (slots -1); prefix
+    keys and conv rows are random cache content."""
+    g = torch.Generator(device="cuda").manual_seed(0)
+
+    def rnd(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=g, device="cuda") * scale).bfloat16()
+
+    D, DR, NC = HEAD_DIM, _UA_DR, _UA_NC
+    max_blocks = max(-(-(p + n) // page) for p, n in reqs) + 1
+    bt = torch.arange(len(reqs) * max_blocks, dtype=torch.int32, device="cuda")
+    bt = bt.view(len(reqs), max_blocks) + 1
+    cmax = max(-(-(p + n) // NC) for p, n in reqs) + 1
+    cbt = torch.arange(len(reqs) * cmax, dtype=torch.int32, device="cuda")
+    cbt = cbt.view(len(reqs), cmax) + 1
+    pos, seq, slot, cslot, qs, cu, sl = [], [], [], [], [], [0], []
+    for i, (p, n) in enumerate(reqs):
+        for x in range(p, p + n):
+            pos.append(x)
+            seq.append(i)
+            qs.append(cu[-1])
+            slot.append(int(bt[i, x // page]) * page + x % page)
+            cslot.append(int(cbt[i, x // NC]) * NC + x % NC)
+        cu.append(cu[-1] + n)
+        sl.append(p + n)
+    T, H = cu[-1], heads
+    pos += [0] * num_padding
+    seq += [0] * num_padding
+    qs += [0] * num_padding
+    slot += [-1] * num_padding
+    cslot += [-1] * num_padding
+    N = T + num_padding
+    proj_out = rnd(N, 2 * H * D + H * DR + H + 2)  # q | r | gate | sinks | pad
+    kv = rnd(N, 2 * kv_heads * D)
+    t = lambda v, dtype: torch.tensor(v, dtype=dtype, device="cuda")  # noqa: E731
+    return dict(
+        T=T,
+        N=N,
+        heads=H,
+        q=proj_out[:, : H * D].view(N, H, D),
+        r=proj_out[:, H * D : H * D + H * DR].view(N, H, DR),
+        gate=proj_out[:, H * D + H * DR : 2 * H * D + H * DR],
+        sinks=proj_out[:, 2 * H * D + H * DR : 2 * H * D + H * DR + H],
+        k=kv[:, : kv_heads * D],
+        v=kv[:, kv_heads * D :],
+        kvc=rnd(len(reqs) * max_blocks + 1, kv_heads, page, 2 * D),
+        conv=rnd(len(reqs) * cmax + 1, kv_heads, NC, 2 * D),
+        bt=bt,
+        cbt=cbt,
+        pos=t(pos, torch.int64),
+        seq=t(seq, torch.int32),
+        slot=t(slot, torch.int64),
+        cslot=t(cslot, torch.int64),
+        qs=t(qs, torch.int32),
+        cu=t(cu, torch.int32),
+        sl=t(sl, torch.int32),
+        maxq=max(n for _, n in reqs),
+        q_scale=1 + 0.1 * rnd(H, D),
+        r_scale=1 + 0.1 * rnd(H, DR),
+        proj=rnd(DR, REL_EXTENT, scale=0.5),
+        kw=rnd(kv_heads * D, _UA_W, scale=0.3),
+        vw=rnd(kv_heads * D, _UA_W, scale=0.3),
+    )
+
+
+def _ua_run(c, ua: bool, local: bool):
+    """Prologue + `ua_rel_attention` (fold) or prologue +
+    `gated_rel_attention`, each on its own copy of the KV and conv caches."""
+    from vllm.models.inkling2.amd.ops.attention import (
+        compute_log_scaling_tau,
+        gated_rel_attention,
+    )
+    from vllm.models.inkling2.amd.ops.sconv import attention_prologue, shift_rel_proj
+    from vllm.models.inkling2.amd.ops.ua_attention import ua_rel_attention
+
+    T, H, D, E = c["T"], c["heads"], HEAD_DIM, REL_EXTENT
+    kvc, conv = c["kvc"].clone(), c["conv"].clone()
+    kc, vc = kvc.transpose(1, 2).split(D, dim=-1)
+    q_out = torch.empty(T, H, D, dtype=torch.bfloat16, device="cuda")
+    rel_shape = (T, H, _UA_DR) if ua else (T + 128, H, E + 256)
+    rel = torch.empty(rel_shape, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(T, H * D, dtype=torch.bfloat16, device="cuda")
+    tau = None if local else compute_log_scaling_tau(c["pos"], 8192, 0.1)
+    window = E - 1 if local else -1
+    attention_prologue(
+        c["q"], c["r"], c["k"], c["v"], c["q_scale"], c["r_scale"], tau,
+        shift_rel_proj(c["proj"], local), c["kw"], c["vw"], None, None, conv,
+        c["pos"], c["cbt"], c["seq"], c["cslot"], c["qs"], kc, vc, c["slot"],
+        q_out, rel, c["cu"], c["sl"],
+        clip_threshold=22.6, rel_threshold=8.0, norm_eps=1e-6, fold=ua,
+    )  # fmt: skip
+    if ua:
+        ua_rel_attention(
+            q_out, kc, vc, c["bt"], c["sl"], c["cu"], window, rel,
+            c["proj"].t().contiguous(), c["gate"], c["sinks"], D**-0.5, out,
+        )  # fmt: skip
+    else:
+        gated_rel_attention(
+            q_out, kc, vc, rel, c["gate"], c["sinks"], out,
+            block_table=c["bt"], cache_seqlens=c["sl"], cu_seqlens_q=c["cu"],
+            max_seqlen_q=c["maxq"], num_actual_tokens=T,
+            softmax_scale=D**-0.5, window=window,
+        )  # fmt: skip
+    return q_out, kvc, out
+
+
+@requires_rocm
+@pytest.mark.skipif(
+    not (_is_rocm and _rocm_supported and on_gfx950()),
+    reason="the unified-attention kernel is gfx950 only",
+)
+# One rank's heads at TP8 and TP2; the second with 64-key pages (one per tile).
+@pytest.mark.parametrize("heads,kv_heads,page", [(6, 1, 256), (24, 4, 64)])
+@pytest.mark.parametrize(
+    "reqs,local",
+    [
+        ([(0, 2048)], True),
+        # Requests after cached prefixes, one longer than the window.
+        ([(0, 3000), (700, 1500), (4000, 64)], True),
+        ([(0, 2048)], False),
+        # A prefix past the log-scaling floor (tau > 1).
+        ([(0, 3000), (9000, 2000)], False),
+    ],
+)
+@torch.inference_mode()
+def test_inkling2_ua_prefill_matches_gated_rel_attention(
+    heads, kv_heads, page, reqs, local
+):
+    """The gfx950 unified-attention prefill (prologue with `fold` +
+    `ua_rel_attention`) against prologue + `gated_rel_attention`: the same
+    clipped q and KV cache, bitwise; outputs within 2e-4 rel L2 (5-7e-5 on
+    MI350X, local and full layers alike: the kernels tile keys and order the
+    softmax reduction differently)."""
+    c = _ua_batch(reqs, heads, kv_heads, page)
+    q_ref, kv_ref, ref = _ua_run(c, ua=False, local=local)
+    q_ua, kv_ua, out = _ua_run(c, ua=True, local=local)
+    assert torch.equal(q_ua, q_ref) and torch.equal(kv_ua, kv_ref)
+    assert torch.isfinite(out).all()
+    err = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
+    assert err < 2e-4, err
+
+
+@requires_rocm
+@pytest.mark.skipif(
+    not (_is_rocm and _rocm_supported and on_gfx950()),
+    reason="the unified-attention kernel is gfx950 only",
+)
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("leading_decode", [False, True])
+@torch.inference_mode()
+def test_inkling2_attention_sends_pure_prefill_to_ua(
+    monkeypatch, local, leading_decode
+):
+    """`Inkling2Attention._attention` runs a pure-prefill batch on the
+    unified-attention kernel and a batch with a leading decode on the
+    existing path; either way the requests' output matches the existing path
+    and the CUDA-graph padding tail comes out zero."""
+    from vllm.models.inkling2.amd import attention as amd_attention
+    from vllm.models.inkling2.amd import sconv as amd_sconv
+    from vllm.models.inkling2.amd.ops import ua_attention
+    from vllm.models.inkling2.amd.ops.attention import compute_log_scaling_tau
+    from vllm.models.inkling2.amd.ops.sconv import shift_rel_proj
+
+    ua_calls: list[int] = []
+    ua_rel_attention = ua_attention.ua_rel_attention
+
+    def record(*args, **kwargs):
+        ua_calls.append(1)
+        ua_rel_attention(*args, **kwargs)
+
+    monkeypatch.setattr(ua_attention, "ua_rel_attention", record)
+    reqs = [(500, 1)] if leading_decode else []
+    reqs += [(0, 300), (700, 200)]
+    c = _ua_batch(reqs, 6, 1, 256, num_padding=5)
+    T, N, H, D = c["T"], c["N"], 6, HEAD_DIM
+    window = REL_EXTENT - 1 if local else -1
+    conv_md = SimpleNamespace(
+        block_table=c["cbt"],
+        seq_idx=c["seq"],
+        slot_mapping=c["cslot"],
+        query_start=c["qs"],
+    )
+    md = SimpleNamespace(
+        num_decode_reqs=int(leading_decode),
+        num_decode_tokens=int(leading_decode),
+        slot_mapping=c["slot"],
+        query_start_loc=c["cu"],
+        seq_lens=c["sl"],
+        block_table=c["bt"],
+        num_actual_tokens=T,
+        max_query_len=c["maxq"],
+        max_seq_len=int(c["sl"].max()),
+        seq_lens_np=c["sl"].cpu().numpy(),
+        query_start_loc_np=c["cu"].cpu().numpy(),
+        far_plan=None,
+        far_plan_built=False,
+    )
+    context = SimpleNamespace(attn_metadata={"attn": md, "conv": conv_md})
+    for module in (amd_attention, amd_sconv):
+        monkeypatch.setattr(module, "get_forward_context", lambda: context)
+    tau = None if local else compute_log_scaling_tau(c["pos"], 8192, 0.1)
+
+    def run(use_ua):
+        layer = SimpleNamespace(
+            prefix="attn", use_ua=use_ua, is_local=local, num_heads=H,
+            num_kv_heads=1, head_dim=D, d_rel=_UA_DR, rel_extent=REL_EXTENT,
+            window=window, scaling=D**-0.5, max_decode_query_len=8,
+            qk_clip=22.6, rel_clip=8.0, eps=1e-6, q_scale=c["q_scale"],
+            r_scale=c["r_scale"], rel_proj_shifted=shift_rel_proj(c["proj"], local),
+            rel_proj_t=c["proj"].t().contiguous(),
+            k_sconv=SimpleNamespace(conv_weight=c["kw"]),
+            v_sconv=SimpleNamespace(conv_weight=c["vw"]),
+            conv_state=SimpleNamespace(prefix="conv", kv_cache=c["conv"].clone()),
+            kv_cache=c["kvc"].clone(),
+        )  # fmt: skip
+        cls = amd_attention.Inkling2Attention
+        attn = cast(cls, layer)
+        layer._split_kv_cache = partial(cls._split_kv_cache, attn)
+        layer._rel_attention = partial(cls._rel_attention, attn)
+        out = torch.full((N, H * D), float("nan"), dtype=torch.bfloat16, device="cuda")
+        cls._attention(
+            attn, c["pos"], c["q"], c["r"], c["gate"], c["sinks"], c["k"], c["v"],
+            None, None, tau, out,
+        )  # fmt: skip
+        return out
+
+    ref = run(use_ua=False)
+    assert not ua_calls
+    out = run(use_ua=True)
+    assert len(ua_calls) == int(not leading_decode)
+    assert (out[T:] == 0).all() and (ref[T:] == 0).all()
+    if leading_decode:
+        assert torch.equal(out, ref)
+    err = ((out[:T].float() - ref[:T].float()).norm() / ref[:T].float().norm()).item()
+    assert err < 2e-4, err
+
+
+@requires_rocm
+@pytest.mark.skipif(
+    not (_is_rocm and _rocm_supported and on_gfx950()),
+    reason="the unified-attention kernel is gfx950 only",
+)
+@pytest.mark.parametrize("heads,kv_heads,page", [(6, 1, 256), (24, 4, 64)])
+@pytest.mark.parametrize("local", [True, False])
+@torch.inference_mode()
+def test_inkling2_ua_prefill_without_buffer_ops(
+    monkeypatch, heads, kv_heads, page, local
+):
+    """Caches past 32-bit buffer offsets use the kernel's global-load path
+    (forced here with a zero offset limit): same output as the existing path."""
+    from vllm.models.inkling2.amd.ops import ua_attention
+
+    monkeypatch.setattr(ua_attention, "_MAX_INT32", 0)
+    c = _ua_batch([(0, 3000), (9000, 2000)], heads, kv_heads, page)
+    _, kv_ref, ref = _ua_run(c, ua=False, local=local)
+    _, kv_ua, out = _ua_run(c, ua=True, local=local)
+    assert torch.equal(kv_ua, kv_ref) and torch.isfinite(out).all()
+    err = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
+    assert err < 2e-4, err
+
+
+@requires_rocm
+def test_inkling2_ua_supported_falls_back(monkeypatch):
+    """The unified-attention route takes head dim 128, d_rel 16 and a GQA
+    ratio of 2 or more, on gfx950 only; other layers keep the existing kernels
+    instead of failing to compile on their first prefill."""
+    from vllm.models.inkling2.amd import attention as amd_attention
+
+    monkeypatch.setattr(amd_attention, "on_gfx950", lambda: True)
+    supported = amd_attention.ua_supported
+    assert supported(128, 6, 1, 16) and supported(128, 24, 4, 16)
+    assert not supported(128, 4, 4, 16)  # GQA ratio 1
+    assert not supported(64, 6, 1, 16) and not supported(256, 6, 1, 16)
+    assert not supported(128, 6, 1, 32)
+    monkeypatch.setattr(amd_attention, "on_gfx950", lambda: False)
+    assert not supported(128, 6, 1, 16)

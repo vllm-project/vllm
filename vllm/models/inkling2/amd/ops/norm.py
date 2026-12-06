@@ -109,6 +109,7 @@ def qr_clip_rel_tokens(
     HAS_TAU: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    FOLD: tl.constexpr = False,
 ):
     """For tokens `[t0, t0 + num_t)`: per-head L2 clipping of `q * q_scale`
     (`chunk < 0`) or of `r * r_scale` and the `BLOCK_E` columns `chunk`
@@ -120,7 +121,10 @@ def qr_clip_rel_tokens(
     tiles: `E + 256` columns per head, column `c` holding
     key `c + (n_block_max - 10) * 128`, where `n_block_max` bounds the key
     blocks of the token's tile, plus the table's padding (keys right of the
-    diagonal, and for window layers those past the extent, are -inf)."""
+    diagonal, and for window layers those past the extent, are -inf).
+
+    With `FOLD` (chunk 0 only), stores the clipped r `[T, H, D_REL]` to
+    `RelOut` instead: the attention kernel computes the logits itself."""
     E_PAD: tl.constexpr = E + 256
     heads = tl.arange(0, BLOCK_H)[:, None]
     h_mask = heads < H
@@ -167,16 +171,23 @@ def qr_clip_rel_tokens(
                 tau,
                 HAS_TAU,
             )
-            # Distance diag - c of column c is column (c - diag8 + E + 256) of
-            # shifted table diag - diag8: 16-byte aligned loads.
-            diag8 = diag // 8 * 8
-            table = RelProj + (diag - diag8) * (D_REL + 1) * W + E + 256 - diag8
-            col = chunk * BLOCK_E + e_idx
-            proj = tl.load(table + tl.trans(r_cols) * W + col)
-            pad = tl.load(table + D_REL * W + col)
-            rel = tl.dot(r, proj) + pad.to(tl.float32)
-            tl.store(
-                RelOut + t * H * E_PAD + heads * E_PAD + col,
-                rel.to(RelOut.dtype.element_ty),
-                h_mask,
-            )
+            if FOLD:
+                tl.store(
+                    RelOut + t * H * D_REL + heads * D_REL + r_cols,
+                    r.to(RelOut.dtype.element_ty),
+                    h_mask,
+                )
+            else:
+                # Distance diag - c of column c is column (c - diag8 + E + 256)
+                # of shifted table diag - diag8: 16-byte aligned loads.
+                diag8 = diag // 8 * 8
+                table = RelProj + (diag - diag8) * (D_REL + 1) * W + E + 256 - diag8
+                col = chunk * BLOCK_E + e_idx
+                proj = tl.load(table + tl.trans(r_cols) * W + col)
+                pad = tl.load(table + D_REL * W + col)
+                rel = tl.dot(r, proj) + pad.to(tl.float32)
+                tl.store(
+                    RelOut + t * H * E_PAD + heads * E_PAD + col,
+                    rel.to(RelOut.dtype.element_ty),
+                    h_mask,
+                )
