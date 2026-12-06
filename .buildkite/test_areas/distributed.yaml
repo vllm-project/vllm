@@ -473,8 +473,6 @@ steps:
   mirror:
     amd:
       automatic_shard: true
-      # Run on PRs even when the H100 step is optional (nightly only).
-      optional: false
       label: ':amd: (MI355) Distributed xGMI Comm'
       dind: false
       device: mi355_4
