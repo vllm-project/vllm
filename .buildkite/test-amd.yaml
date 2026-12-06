@@ -1574,6 +1574,7 @@ steps:
   - vllm/config/model.py
   - vllm/model_executor
   - vllm/models/deepseek_v32
+  - vllm/preload/
   - tests/model_executor
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
@@ -2941,7 +2942,8 @@ steps:
   num_gpus: 2
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/model_executor/model_loader/weight_cache/
+  - vllm/preload/
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   - vllm/model_executor/layers/fused_moe/expert_map_manager.py
   - tests/model_executor/model_loader/test_weight_cache.py
   - vllm/platforms/rocm.py
@@ -5017,6 +5019,13 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py
+  # the --monokernel launches (gfx950 only, skipped elsewhere); named one by
+  # one so check_test_tethering.py sees each file
+  - >-
+    pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
 
 - label: ":amd: (MI355 DPX) Step5"
   timeout_in_minutes: 30

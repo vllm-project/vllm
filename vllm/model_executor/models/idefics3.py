@@ -522,8 +522,6 @@ class Idefics3Model(nn.Module):
 class Idefics3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsLoRA, SupportsEncoderCudaGraph
 ):
-    supports_encoder_cudagraph = True
-
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
