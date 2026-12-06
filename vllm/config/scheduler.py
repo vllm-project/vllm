@@ -205,12 +205,12 @@ class SchedulerConfig:
       of arrival.
     - "priority" means requests are handled based on given priority (lower
       value means earlier handling) and time of arrival deciding any ties).
-    - "peek-lpm" means longest-prefix-match: when KV cache usage is at least
+    - "peek-lpm" means longest-prefix-match: on each step that can admit a
+      request while KV cache usage is at least
       `cache_aware_admission_threshold`, the whole waiting queue is reordered
-      each step so requests with the deepest cached prefix are admitted first
-      (ties by arrival), except that requests older than
-      `peek_lpm_max_wait_s` go first, oldest first. Needs prefix caching;
-      without it, runs as fcfs."""
+      so requests with the deepest cached prefix are admitted first (ties by
+      arrival), except that requests older than `peek_lpm_max_wait_s` go
+      first, oldest first. Needs prefix caching; without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
