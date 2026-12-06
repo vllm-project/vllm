@@ -293,8 +293,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `mode` | `"periodic"` rearranges experts every `step_interval` steps; `"pclb"` re-places 1 or 2 redundant experts per EP rank on every prefill step | `"periodic"` |
 | `pclb.min_move_tokens` | Smallest per-layer token count moved to a replica (`null`: 128 TP, 32 DP) | `null` |
-| `pclb.swap_cost` | Pull cost in forecast tokens (`null`: 320 TP, 48 DP) | `null` |
-| `pclb.swap_cost_floor` | Lower bound of the swap cost (`null`: 128 TP, 24 DP) | `null` |
+| `pclb.swap_cost` | Fixed migration barrier per swap in forecast tokens (`null`: 256 TP, 64 DP) | `null` |
 | `pclb.max_balanced_layers` | Balance only the first N MoE layers (`null`: all) | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 
@@ -371,9 +370,8 @@ Requirements: single-node 8-GPU NVLink SM100 (CUDA >= 12.9), `--enable-expert-pa
 Inkling-FP8 (TP=8):
 
 ```bash
-vllm serve RedHatAI/Inkling-FP8-block \
+VLLM_MOE_USE_DEEP_GEMM=1 vllm serve RedHatAI/Inkling-FP8-block \
     --tensor-parallel-size 8 --enable-expert-parallel \
-    --moe-backend deep_gemm \
     --language-model-only \
     --enable-eplb --eplb-config '{"mode":"pclb"}' \
     --compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'
