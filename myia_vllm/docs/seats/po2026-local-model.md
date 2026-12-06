@@ -133,6 +133,26 @@ full pass rather than being one. What still fails is capability: `t05` (told not
 call the tool, calls it), `t13` (report a missing key), `t14` on two seeds (answers
 without the calculator).
 
+**Full 91-item re-pass on the running service, 2026-12-06 07:2xZ** (four seeds,
+sequential, same bench, same `sense_fleet` profile, `--max-tokens 8192`):
+
+| Seed | Score | code | tools | fr | qa | niah | truncated |
+|---|---|---|---|---|---|---|---|
+| 42 | 84/91 | 30/30 | 12/15 | 13/15 | 20/20 | 9/11 | 2 |
+| 43 | 83/91 | 30/30 | 11/15 | 12/15 | 19/20 | 11/11 | 0 |
+| 44 | 85/91 | 30/30 | 11/15 | 13/15 | 20/20 | 11/11 | 0 |
+| 45 | 82/91 | 28/30 | 12/15 | 12/15 | 20/20 | 10/11 | 1 |
+| **mean** | **83.5** | 29.5 | **11.5** | 12.5 | 19.75 | 10.25 | 0.75 |
+
+Against the 2026-12-05 baseline of the same bench (74 / 77 / 77 / 74 = **75.5**), the fix
+is worth **+8.0 points**, and **empty `content` on the tool items fell from 39 of 60 to
+0 of 60**. Every remaining tool failure carries a non-empty answer: `t05` (told not to
+call the tool, calls it), `t09` (misses one city), `t12` / `t15` (arithmetic over the
+tool output), `t13` (does not report the missing key), `t14`. po-2025's reopening bar
+("template fixed and a re-pass at >= 84.2 with tools >= 13/15") is **not met**: 83.5 and
+11.5 - short by 0.7 item overall and 1.5 on tools, with the routing defect gone. That is
+a capability ceiling, not the bug this section is about; do not read it as adoption.
+
 No consumer-side workaround is needed any more: the middleware applies to every request
 whatever the client sends. It deliberately overrules an explicit
 `enable_thinking: true` on a tool turn, because the flag cannot change generation there
