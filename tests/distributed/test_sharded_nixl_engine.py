@@ -296,7 +296,7 @@ def test_a_worker_registers_its_buckets_and_its_pinned_arena(startup):
     assert api.connect(info, 3) == 1
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]], None)
+    api.register([[[("w", ((0, 8),))]]])
     (bucket,) = server._buckets[3]
     assert bucket.pieces == (("w", (slice(0, 8),)),) and bucket.nbytes == 32
     # the blob the registration carried names the worker's receive arena
@@ -311,9 +311,9 @@ def test_a_refused_registration_raises_on_the_worker(startup):
     api.connect(info, 0)
     api.pin(torch.zeros(64, dtype=torch.uint8))
     with pytest.raises(ValueError, match="'nope' is not served by this trainer"):
-        api.register([[[("nope", ((0, 8),))]]], None)
+        api.register([[[("nope", ((0, 8),))]]])
     assert 0 not in server._buckets
-    api.register([[[("w", ((0, 8),))]]], None)  # the server still answers
+    api.register([[[("w", ((0, 8),))]]])  # the server still answers
     assert 0 in server._buckets
 
 
@@ -322,12 +322,12 @@ def test_a_pull_lands_in_its_slot_and_its_read_frees_the_block(startup):
     api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]], None)
+    api.register([[[("w", ((0, 8),))]]])
     weights = torch.arange(8, dtype=torch.float32)
     server.begin_sync([3], 0)
     target = arena[:32]
     # issued before its unit is gathered: the source answers once it is
-    pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target, None)
+    pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, target)
     server._publish(0, {"w": weights})
     assert api.wait([pull]) == [pull]
     api.get([pull], [target])
@@ -342,8 +342,8 @@ def test_a_pull_its_source_refuses_fails_on_the_worker(startup):
     api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
-    api.register([[[("w", ((0, 8),))]]], None)
-    pull = api.issue(SimpleNamespace(producer=0, seq=5), 0, arena[:32], None)
+    api.register([[[("w", ((0, 8),))]]])
+    pull = api.issue(SimpleNamespace(producer=0, seq=5), 0, arena[:32])
     with pytest.raises(RuntimeError, match="bucket 5 in sync 0 failed.*never regist"):
         api.wait([pull])
 
@@ -402,8 +402,8 @@ def test_a_failed_sync_stops_every_trainer_server_at_once(startup):
         )
         arena = torch.zeros(64, dtype=torch.uint8)
         api.pin(arena)
-        api.register([[[("w", ((0, 8),))]]], None)
-        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, arena[:32], None)
+        api.register([[[("w", ((0, 8),))]]])
+        pull = api.issue(SimpleNamespace(producer=0, seq=0), 0, arena[:32])
         first.fail_sync("update_weights failed: boom", 0)
         with pytest.raises(RuntimeError, match="boom"):
             second.wait_freed()
