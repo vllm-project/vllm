@@ -56,7 +56,55 @@ class JartAllReduce:
                 for r in range(self.world)
             ]
             self.ctx = self.ops.init(ptrs, self.rank)
+            # (upper bound in elements, algo), ascending; empty = always self.algo
+            self.by_size: list[tuple[int, int]] = []
+            if self.algo == 6 and os.environ.get("VLLM_JART_AR_TUNE", "1") == "1":
+                self.by_size = self._tune(cpu_group)
         self.disabled = False
+
+    def _tune(self, cpu_group: ProcessGroup) -> list[tuple[int, int]]:
+        """Time the candidate algos per message size on this box and keep the
+        fastest (worst rank). Which one wins depends on the PCIe topology: when
+        a GPU writing to its 3 peers at once is throttled (one GPU per root
+        complex), the turn-based rsag7t (14) wins; otherwise rsag/rsag7 do."""
+        algos = [1, 3, 14] + ([10] if envs.VLLM_JART_AR_INT8 else [])
+        sizes = [
+            s
+            for s in (2048, 4096, 8192, 16384, 24576, 32768, 65536, 131072)
+            if s < self.max_numel
+        ] or [self.max_numel - 8]
+        times = []
+        for n in sizes:
+            x = torch.randn(n, dtype=torch.float16, device=self.device)
+            out = torch.empty_like(x)
+            for a in algos:
+                for _ in range(3):
+                    self.ops.all_reduce(self.ctx, x, out, a)
+                torch.cuda.synchronize()
+                dist.barrier(group=cpu_group)
+                t0, t1 = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                t0.record()
+                for _ in range(20):
+                    self.ops.all_reduce(self.ctx, x, out, a)
+                t1.record()
+                t1.synchronize()
+                times.append(t0.elapsed_time(t1) / 20 * 1e3)
+        allt: list = [None] * self.world
+        dist.all_gather_object(allt, times, group=cpu_group)
+        worst = [max(t[i] for t in allt) for i in range(len(times))]
+        table, k = [], 0
+        for n in sizes:
+            row = worst[k : k + len(algos)]
+            k += len(algos)
+            table.append((n, algos[row.index(min(row))]))
+        logger.info("jart all-reduce tuned (elements -> algo): %s", table)
+        return table
+
+    def _algo_for(self, numel: int) -> int:
+        for bound, algo in self.by_size:
+            if numel <= bound:
+                return algo
+        return self.by_size[-1][1] if self.by_size else self.algo
 
     def should_use(self, inp: torch.Tensor) -> bool:
         return (
@@ -75,7 +123,10 @@ class JartAllReduce:
         if not inp.is_contiguous() or inp.data_ptr() % 16:
             inp = inp.clone(memory_format=torch.contiguous_format)
         out = torch.empty_like(inp)
-        self.ops.all_reduce(self.ctx, inp, out, self.algo)
+        algo = self._algo_for(inp.numel())
+        if algo == 10 and inp.dtype != torch.float16:
+            algo = 3
+        self.ops.all_reduce(self.ctx, inp, out, algo)
         return out
 
     def should_gather(self, inp: torch.Tensor, eager: bool = False) -> bool:

@@ -13,6 +13,8 @@
 //                     suma y reenvia el resultado a los 3. Mitad de bytes, 2 latencias.
 //   algo 3 = rsag LL128-lite (16 B: 7 valores + etiqueta) · algo 5 = oneshot LL128-lite
 //   algo 6 = auto (1 hasta 12k elementos, 3 por encima) · 8 = ping · 9 = kernel vacio
+//   algo 14 = rsag7 por turnos (un par cada vez): para cajas donde una GPU que
+//            escribe a sus 3 pares a la vez se frena (EPYC, una GPU por root complex)
 //   algo 10 = rsag LL128-lite INT8 (12 valores + escala por paquete); con
 //            VLLM_JART_AR_INT8=1 el auto y el fusionado lo usan en lugar del 3 (fp16).
 //   algo 2 = rsag_simple: lo mismo con datos EN CRUDO (1,5x el tamano, el minimo de
@@ -455,6 +457,67 @@ __global__ void __launch_bounds__(kThreads, 1)
   for (int i = first; i < pk; i += stride) {
     const int own = (i / kThreads) & 3;
     if (own != rank) store7(out, i, numel, get7(s7(P.p[rank], 1, own) + i, tag));
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) ep[blockIdx.x] = epoch + 1;
+}
+
+// ---------- algo 14: rsag7 por turnos. En un EPYC con una GPU por root complex, una GPU
+// que escribe a sus 3 pares a la vez se queda en ~2,3 GB/s; a un par cada vez, 2-3x mas.
+// Datos en cuartos contiguos por dueno; el envio al dueno y el reparto del resultado van
+// por turnos (r+1, r+2, r+3) separados por la confirmacion de los stores del bloque.
+__device__ __forceinline__ void fin_turno() {
+  asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+  __syncthreads();
+}
+
+template <typename T>
+__global__ void __launch_bounds__(kThreads, 1)
+    rsag7t(Ptrs P, const T* __restrict__ in, T* __restrict__ out, int rank, int numel) {
+  uint32_t* ep = P.ep;
+  const uint32_t epoch = ep[blockIdx.x];
+  const uint32_t tag = epoch % 65535u + 1;
+  const int par = epoch & 1;
+  const int pk = (numel + 6) / 7;
+  const int Q = (pk + 3) / 4;
+  const int first = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  auto s7 = [&](char* base, int fase, int src) {
+    return reinterpret_cast<v4*>(slot(base, par, fase, src));
+  };
+  // fase 0: mi aportacion al cuarto de cada dueno, un dueno por turno
+  for (int k = 1; k < kWorld; ++k) {
+    const int q = (rank + k) & 3;
+    const int b = min((q + 1) * Q, pk);
+    for (int i = q * Q + first; i < b; i += stride)
+      __builtin_nontemporal_store(load7(in, i, numel, tag), s7(P.p[q], 0, rank) + i);
+    fin_turno();
+  }
+  // mi cuarto: sumar en orden de rank, escribir en mi salida y mandar a r+1
+  const int a0 = rank * Q, b0 = min(a0 + Q, pk);
+  for (int i = a0 + first; i < b0; i += stride) {
+    v4 o[3];
+    get7_otros(s7(P.p[rank], 0, (rank + 1) & 3) + i, s7(P.p[rank], 0, (rank + 2) & 3) + i,
+               s7(P.p[rank], 0, (rank + 3) & 3) + i, tag, o);
+    float a[7] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kWorld; ++s)
+      acc7<T>(a, s == rank ? load7(in, i, numel, tag) : o[(s - rank + 3) & 3]);
+    const v4 r = pack7<T>(a, tag);
+    store7(out, i, numel, r);
+    __builtin_nontemporal_store(r, s7(P.p[(rank + 1) & 3], 1, rank) + i);
+  }
+  fin_turno();
+  for (int k = 2; k < kWorld; ++k) {
+    for (int i = a0 + first; i < b0; i += stride)
+      __builtin_nontemporal_store(load7(out, i, numel, tag), s7(P.p[(rank + k) & 3], 1, rank) + i);
+    fin_turno();
+  }
+  // los otros 3 cuartos llegan reducidos de su dueno, en el orden en que los manda
+  for (int k = 1; k < kWorld; ++k) {
+    const int q = (rank - k) & 3;
+    const int b = min((q + 1) * Q, pk);
+    for (int i = q * Q + first; i < b; i += stride) store7(out, i, numel, get7(s7(P.p[rank], 1, q) + i, tag));
   }
   __syncthreads();
   if (threadIdx.x == 0) ep[blockIdx.x] = epoch + 1;
@@ -1163,6 +1226,9 @@ void all_reduce(fptr_t ctx, at::Tensor& inp, at::Tensor& out, int64_t algo) {
   } else if (algo == 3) {                                                          \
     rsag7<T><<<blocks, kThreads, 0, stream>>>(c->ptrs, (const T*)inp.data_ptr(),   \
                                               (T*)out.data_ptr(), c->rank, n);     \
+  } else if (algo == 14) {                                                         \
+    rsag7t<T><<<blocks, kThreads, 0, stream>>>(c->ptrs, (const T*)inp.data_ptr(),  \
+                                               (T*)out.data_ptr(), c->rank, n);    \
   } else if (algo == 5) {                                                          \
     oneshot7<T><<<blocks, kThreads, 0, stream>>>(c->ptrs, (const T*)inp.data_ptr(), \
                                                  (T*)out.data_ptr(), c->rank, n);  \
