@@ -131,7 +131,7 @@ steps:
           DOCKER_BUILDKIT: "1"
 
       - label: "Build wheel - x86_64 - XPU"
-        depends_on: ~
+        depends_on: publish-xpu-deps
         id: build-wheel-x86-xpu
         agents:
           queue: cpu_queue_release
@@ -144,15 +144,14 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
-  - label: "Publish and stage XPU dependency wheels"
-    key: publish-xpu-deps
-    depends_on: ~
-    concurrency: 1
-    concurrency_group: vllm/release/xpu-wheel-index   # only one build updates the shared index at a time
-    agents:
-      queue: cpu_queue_release
-    commands:
-      - "bash .buildkite/scripts/xpu/publish-wheels.sh"
+      - label: "Publish and stage XPU dependency wheels"
+        key: publish-xpu-deps
+        concurrency: 1
+        concurrency_group: vllm/release/xpu-wheel-index   # only one build updates the shared index at a time
+        agents:
+          queue: cpu_queue_release
+        commands:
+          - "bash .buildkite/scripts/xpu/publish-wheels.sh"
 
   - label: "Generate and upload wheel indices"
     key: generate-wheel-indices
@@ -170,7 +169,6 @@ steps:
       - build-wheels
       - build-additional-wheels
       - generate-wheel-indices
-      - publish-xpu-deps
     allow_dependency_failure: true
     agents:
       queue: cpu_queue_release
