@@ -55,8 +55,8 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 requires_triton_nvfp4 = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(120),
-    reason="QSA uses the Triton NVFP4 kernel on SM12x only",
+    not current_platform.has_device_capability(110),
+    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
 )
 
 
@@ -793,8 +793,8 @@ def nvfp4_owner(tmp_path, dist_init):
         (10, 0),
         (10, 3),
         (10, 7),
-    ) and not current_platform.is_device_capability_family(120):
-        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM12x")
+    ) and not current_platform.has_device_capability(110):
+        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM11x-12x")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 

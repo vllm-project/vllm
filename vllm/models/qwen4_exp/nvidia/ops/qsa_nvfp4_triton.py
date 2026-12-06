@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Triton QSA attention over the NVFP4 KV cache, used on SM12x. Reads the
+"""Triton QSA attention over the NVFP4 KV cache, used on SM11x-12x. Reads the
 cache rows `qsa_nvfp4._store_qat_row` writes: packed E2M1, then one E4M3
 scale per 16 values."""
 
@@ -263,8 +263,9 @@ def _launch_config(
 ) -> tuple[int, int]:
     """(BLOCK_N, NUM_SPLITS): power-of-two splits, up to 64 and one per tile,
     until the grid fills one wave."""
-    # GB10 (SM121, LPDDR5X) is faster with 16-token tiles, SM120 (GDDR7) with 32.
-    BLOCK_N = 16 if current_platform.is_device_capability(121) else 32
+    # SM120 (GDDR7) is faster with 32-token tiles, GB10 (LPDDR5X) with 16. SM11x
+    # (LPDDR5X) is untuned; 32-token tiles spill there.
+    BLOCK_N = 32 if current_platform.is_device_capability(120) else 16
     num_sms = current_platform.num_compute_units()
     target = max(_CTAS_PER_SM * num_sms // (num_rows * num_kv_heads), 1)
     return BLOCK_N, min(

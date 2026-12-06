@@ -33,7 +33,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
             if not layer.impl.is_nvfp4:
                 owner = owner or layer
-            elif current_platform.is_device_capability_family(120):
+            elif current_platform.has_device_capability(110):
                 nvfp4_owner = nvfp4_owner or layer
     if indexer is None:
         return
