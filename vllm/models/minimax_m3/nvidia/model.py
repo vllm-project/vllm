@@ -35,6 +35,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_load_after_write,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
@@ -944,6 +951,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         # Attention-backend wiring.
         vllm_config = get_current_vllm_config()
+        self._has_kv_transfer = vllm_config.kv_transfer_config is not None
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype = (
             cache_config.cache_dtype if cache_config is not None else "auto"
@@ -1162,6 +1170,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             dtype=self.indexer.index_cache.query_dtype,
             device=device,
         )
+        # Wait for H2D layer loads BEFORE fused KV/index cache insertion so
+        # partial boundary blocks never race `h2d_stream` against `compute_stream`.
+        if self._has_kv_transfer:
+            self._wait_kv_layer_loads_before_write()
         if fused:
             self._qkv_proj_fused_epilogue(
                 hidden_states,
@@ -1214,6 +1226,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return output
 
     @eager_break_during_capture
+    def _wait_kv_layer_loads_before_write(self) -> None:
+        maybe_wait_kv_layer_load(self.indexer.index_cache.prefix)
+        maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=True)
+
+    @eager_break_during_capture
     def _run_attention(
         self,
         query: torch.Tensor,
@@ -1223,8 +1240,18 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # Single eager break around both: their split-K kernels read per-request
         # metadata and can't be captured into a cudagraph. The indexer writes its
         # top-k into the shared ``topk_indices_buffer``; the attend reads it back.
+        maybe_save_kv_layer_write(self.layer_name, self.kv_cache)
+        maybe_save_kv_layer_write(
+            self.indexer.index_cache.prefix, self.indexer.index_cache.kv_cache
+        )
         self.indexer(index_query)
-        return self.impl.forward(self, query, self.kv_cache, output)
+        maybe_wait_kv_layer_load_after_write(self.layer_name)
+        out = self.impl.forward(self, query, self.kv_cache, output)
+        maybe_save_kv_layer(
+            self.indexer.index_cache.prefix, self.indexer.index_cache.kv_cache
+        )
+        maybe_save_kv_layer(self.layer_name, self.kv_cache)
+        return out
 
 
 class MiniMaxM3DecoderLayer(nn.Module):

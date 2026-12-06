@@ -149,6 +149,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     """
 
     @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str | None:
+        """Forward a custom KV cache config builder from a child connector."""
+        ktc = vllm_config.kv_transfer_config
+        if ktc is None:
+            return None
+        connectors_config = (ktc.kv_connector_extra_config or {}).get("connectors", [])
+        found: list[str] = []
+        for conn_config in connectors_config:
+            child_ktc = KVTransferConfig(**{"engine_id": ktc.engine_id, **conn_config})
+            connector_cls = KVConnectorFactory.get_connector_class(child_ktc)
+            hook = getattr(connector_cls, "get_kv_cache_config_builder_cls", None)
+            if callable(hook):
+                child_vllm_cfg = copy.copy(vllm_config)
+                child_vllm_cfg.kv_transfer_config = child_ktc
+                res = hook(child_vllm_cfg)
+                if res and res not in found:
+                    found.append(res)
+        if len(found) > 1:
+            raise ValueError(
+                "Multiple child connectors declare get_kv_cache_config_builder_cls: "
+                f"{found}"
+            )
+        return found[0] if found else None
+
+    @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """MultiConnector requires PIECEWISE CUDA graph mode if any of its
         child connectors require it.
@@ -214,6 +239,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # a single connector to load.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        self._fallback_waited_subconnectors: set[tuple[int, str]] = set()
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -336,6 +362,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # always return False.
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
+        self._fallback_waited_subconnectors.clear()
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
         for c, cm in zip(self._connectors, connector_metadata.metadata):
@@ -343,6 +370,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         super().bind_connector_metadata(connector_metadata)
 
     def clear_connector_metadata(self) -> None:
+        self._fallback_waited_subconnectors.clear()
         for c in self._connectors:
             c.clear_connector_metadata()
         super().clear_connector_metadata()
@@ -401,7 +429,46 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         for c in self._connectors:
+            key = (id(c), layer_name)
+            if key in self._fallback_waited_subconnectors:
+                self._fallback_waited_subconnectors.discard(key)
+                continue
             c.wait_for_layer_load(layer_name)
+
+    @property
+    def supports_split_kv_write_hook(self) -> bool:  # type: ignore[override]
+        return any(
+            getattr(c, "supports_split_kv_write_hook", False) for c in self._connectors
+        )
+
+    def wait_for_layer_write(
+        self, layer_name: str, *, fallback_to_load: bool = False
+    ) -> None:
+        for c in self._connectors:
+            if getattr(c, "supports_split_kv_write_hook", False):
+                c.wait_for_layer_write(layer_name, fallback_to_load=fallback_to_load)
+            elif fallback_to_load:
+                self._fallback_waited_subconnectors.add((id(c), layer_name))
+                c.wait_for_layer_load(layer_name)
+
+    def wait_for_layer_load_after_write(self, layer_name: str) -> None:
+        for c in self._connectors:
+            if getattr(c, "supports_split_kv_write_hook", False):
+                after_fn = getattr(c, "wait_for_layer_load_after_write", None)
+                if callable(after_fn):
+                    after_fn(layer_name)
+                else:
+                    c.wait_for_layer_load(layer_name)
+
+    def save_kv_layer_write(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        **kwargs,
+    ) -> None:
+        for c in self._connectors:
+            c.save_kv_layer_write(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def save_kv_layer(
         self,
@@ -411,6 +478,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         **kwargs,
     ) -> None:
         for c in self._connectors:
+            self._fallback_waited_subconnectors.discard((id(c), layer_name))
             c.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def wait_for_save(self):

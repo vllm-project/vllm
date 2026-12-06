@@ -459,6 +459,8 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         attn_metadata = get_forward_context().attn_metadata
         indexer = self.indexer
         compressor = self.compressor
+        if self._has_kv_transfer:
+            self._wait_kv_layer_loads_before_write()
 
         q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_local_heads, self.head_dim)
         q = self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
@@ -503,15 +505,19 @@ class DeepseekV4CPUAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
-        """CPU override: identical body, minus `@eager_break_during_capture`
-        (this platform never captures a CUDA graph, so it was a no-op)."""
-        if self.indexer is not None and index_q is not None:
-            assert index_weights is not None
-            # index_q_scale is always None on CPU (FP8-only path).
-            assert index_q_scale is None
-            self.indexer.indexer_op(hidden_states, index_q, None, index_weights)
-
-        self.forward_mqa(q, kv, positions, out)
+        """CPU override: delegates to the undecorated base implementation
+        (this platform never captures a CUDA graph)."""
+        assert index_q_scale is None
+        self._sparse_indexer_and_attn_impl(
+            hidden_states,
+            index_q,
+            index_q_scale,
+            index_weights,
+            q,
+            kv,
+            positions,
+            out,
+        )
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:

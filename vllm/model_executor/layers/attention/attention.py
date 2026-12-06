@@ -17,6 +17,7 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
+    maybe_transfer_kv_write,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -794,6 +795,7 @@ def get_attention_context(
     return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
 
 
+@maybe_transfer_kv_write
 def unified_kv_cache_update(
     key: torch.Tensor,
     value: torch.Tensor,

@@ -7,7 +7,15 @@ import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_load_after_write,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
@@ -238,6 +246,15 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         kv_c_out = torch.empty_like(kv_c) if use_mha or self.use_pcp else None
         k_pe_out = torch.empty_like(k_pe) if use_mha or self.use_pcp else None
 
+        has_xfer = (
+            attn_metadata is not None and not self.use_pcp and has_kv_transfer_group()
+        )
+        if has_xfer:
+            if has_indexer and self.indexer is not None:
+                maybe_wait_kv_layer_load(self.indexer.k_cache.prefix)
+            if mla_slot is not None:
+                maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=True)
+
         q_c = fused_norm_rope(
             positions,
             q_c,
@@ -267,6 +284,14 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
         )
+
+        if has_xfer:
+            if mla_slot is not None:
+                maybe_save_kv_layer_write(self.layer_name, self.kv_cache)
+            if has_indexer and self.indexer is not None:
+                maybe_save_kv_layer_write(
+                    self.indexer.k_cache.prefix, self.indexer.k_cache.kv_cache
+                )
 
         if use_mha:
             q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
@@ -321,6 +346,17 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 output.zero_()
                 return
 
+        def _finish_kv_xfer() -> None:
+            if has_xfer:
+                if has_indexer and self.indexer is not None and index_q is None:
+                    maybe_save_kv_layer(
+                        self.indexer.k_cache.prefix, self.indexer.k_cache.kv_cache
+                    )
+                maybe_save_kv_layer(self.layer_name, self.kv_cache)
+
+        if has_xfer:
+            maybe_wait_kv_layer_load_after_write(self.layer_name)
+
         if use_mha:
             assert kv_c_out is not None and k_pe_out is not None
             mha_q = torch.cat((q_nope, mqa_q), dim=-1)
@@ -332,6 +368,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 attn_metadata,
                 output,
             )
+            _finish_kv_xfer()
             return
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
@@ -347,3 +384,4 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         self._compute_uv_out(attn_out, output, num_actual)
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()
+        _finish_kv_xfer()

@@ -11,6 +11,9 @@ import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_wait_kv_layer_load,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionType, MultipleOf
@@ -485,6 +488,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         if n < output.shape[0]:
             output[n:].zero_()
         if not n:
+            maybe_wait_kv_layer_load(layer.layer_name)
             return output
         # Uniform batches take the decode kernels, including MTP verify where
         # each request scores k + 1 tokens as independent rows. That path has
@@ -530,6 +534,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                 if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
                 else (None, None)
             )
+        maybe_wait_kv_layer_load(layer.layer_name)
         groups = kv_cache.shape[1]
         if not is_decode and attn_metadata.step5_runtime is None:
             # Fallback when the builder could not plan ahead: one host sync.

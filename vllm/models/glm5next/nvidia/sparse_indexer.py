@@ -20,6 +20,9 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_wait_kv_layer_load,
+)
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.model_executor.layers.sparse_attn_indexer import (
     _merge_dcp_topk_global,
@@ -31,6 +34,7 @@ from vllm.models.glm5next.common.sparse_indexer import (
     _decode_topk_seq_lens,
     _fill_causal_indices,
     _fill_short_decode_causal_indices,
+    _finish_kpool_kv_transfer,
     _gather_workspace_shapes,
     _scatter_decode_tokens_by_request,
     kv_cache_as_quant_view,
@@ -218,6 +222,11 @@ def sparse_attn_indexer_kpool(
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    if not skip_k_cache_insert:
+        maybe_wait_kv_layer_load(k_cache_prefix)
+        if tail_prefix is not None:
+            maybe_wait_kv_layer_load(tail_prefix)
+    raw_kv_cache = kv_cache
     slot_mapping = attn_metadata_narrowed.slot_mapping
     has_decode = attn_metadata_narrowed.num_decodes > 0
     has_prefill = attn_metadata_narrowed.num_prefills > 0
@@ -641,6 +650,9 @@ def sparse_attn_indexer_kpool(
             attn_metadata_narrowed.max_seq_len,
             topk_tokens,
         ):
+            _finish_kpool_kv_transfer(
+                k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache
+            )
             return topk_indices_buffer
         decode_lens = decode_metadata.decode_lens
         if decode_metadata.requires_padding:
@@ -753,6 +765,9 @@ def sparse_attn_indexer_kpool(
                 # writes the expansion straight into the output buffer.
                 if defer_topk:
                     kpool_stage.defer(pool_topk, positions[:n], index_kpool)
+                    _finish_kpool_kv_transfer(
+                        k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache
+                    )
                     return topk_indices_buffer
                 (
                     kpool_ops.expand_pools_and_append_tail
@@ -764,6 +779,9 @@ def sparse_attn_indexer_kpool(
                     index_kpool,
                     seq_offset=1,
                     out=topk_indices_buffer[:n],
+                )
+                _finish_kpool_kv_transfer(
+                    k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache
                 )
                 return topk_indices_buffer
             pool_ids = pool_topk
@@ -794,6 +812,7 @@ def sparse_attn_indexer_kpool(
             )
         topk_indices_buffer[: out.shape[0], : out.shape[-1]] = out
 
+    _finish_kpool_kv_transfer(k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache)
     return topk_indices_buffer
 
 

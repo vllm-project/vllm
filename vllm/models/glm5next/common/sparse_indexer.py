@@ -4,6 +4,10 @@
 
 import torch
 
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+)
+
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
@@ -187,3 +191,14 @@ def kv_cache_as_quant_view(
             stride=(page_bytes, fp4_bytes, fp4_bytes, 1),
         )
     return kv_cache.unsqueeze(-2)
+
+
+def _finish_kpool_kv_transfer(
+    k_cache_prefix: str,
+    raw_kv_cache: torch.Tensor,
+    tail_prefix: str | None,
+    tail_kv_cache: torch.Tensor | None,
+) -> None:
+    maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
+    if tail_prefix is not None and tail_kv_cache is not None:
+        maybe_save_kv_layer(tail_prefix, tail_kv_cache)

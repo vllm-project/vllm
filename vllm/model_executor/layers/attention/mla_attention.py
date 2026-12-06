@@ -245,7 +245,12 @@ from vllm.model_executor.layers.attention.attention import (
     should_load_quant_weights,
 )
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
     maybe_transfer_kv_layer,
+    maybe_transfer_kv_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
 )
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -1005,7 +1010,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             layer_slot_mapping = slot_mapping.get(self.layer_name)
             if mqa_q_prepared is None:
                 self.prepare_kv_cache_update(attn_metadata)
-            if self.kv_sharing_target_layer_name is None and mqa_q_prepared is None:
+            if (
+                self.kv_sharing_target_layer_name is None
+                and mqa_q_prepared is None
+                and layer_slot_mapping is not None
+            ):
+                maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=False)
                 self.update_kv_cache(
                     kv_c_normed,
                     k_pe,
@@ -1015,8 +1025,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self.kv_cache_dtype,
                     self._k_scale,
                 )
+                maybe_save_kv_layer_write(self.layer_name, self_kv_cache)
             if self.hisparse_cache is not None:
                 self.hisparse_cache.finish_kv_update()
+            maybe_wait_kv_layer_load(self.layer_name)
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             self.forward_impl(
                 q,
@@ -1028,6 +1040,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 q_dcp_replicated=q_dcp_replicated,
                 mqa_q_prepared=mqa_q_prepared,
             )
+            maybe_save_kv_layer(self.layer_name, self_kv_cache)
             return output
         else:
             encoded = _encode_layer_name(self.layer_name)
@@ -1733,6 +1746,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self._apply_lora_projection(lora_input, out, is_query=False)
 
 
+@maybe_transfer_kv_write
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,

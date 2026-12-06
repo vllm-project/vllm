@@ -9,6 +9,10 @@ from torch import nn
 from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_wait_kv_layer_load,
+)
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
@@ -101,6 +105,8 @@ class FlashCompressedIndexer(nn.Module):
         tokens = km.num_actual_tokens
         if tokens == 0 or km.seq_lens.numel() == 0:
             return output
+        maybe_wait_kv_layer_load(self.k_cache.prefix)
+        maybe_wait_kv_layer_load(self.tail_cache.prefix)
         keys = self.token_key_norm(
             self.token_key_projection(hidden_states)[0]
         ).bfloat16()
@@ -207,4 +213,6 @@ class FlashCompressedIndexer(nn.Module):
                     active=live[begin:end],
                 )
             )
+        maybe_save_kv_layer(self.k_cache.prefix, cache)
+        maybe_save_kv_layer(self.tail_cache.prefix, tail)
         return output

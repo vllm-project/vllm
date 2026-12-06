@@ -898,6 +898,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     if metadata.decode is not None:
         _dense_decode(_decode_rank_rows(layer), max_model_len, candidate_write)
         _exchange_decode_rows(layer)
+    _save_mxfp4_indexer_kv(k_cache_prefix, kv_cache)
     return topk_indices_buffer
 
 
@@ -958,4 +959,13 @@ def rocm_mxfp4_sparse_mqa_indexer(
         else:
             _dense_decode(decode, max_model_len, candidate_write=False)
         _exchange_decode_rows(layer)
+    _save_mxfp4_indexer_kv(k_cache_prefix, kv_cache)
     return topk_indices_buffer
+
+
+def _save_mxfp4_indexer_kv(k_cache_prefix: str, kv_cache: torch.Tensor) -> None:
+    from vllm.model_executor.layers.attention.kv_transfer_utils import (
+        maybe_save_kv_layer,
+    )
+
+    maybe_save_kv_layer(k_cache_prefix, kv_cache)

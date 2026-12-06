@@ -1076,6 +1076,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         indexer = self.indexer
         compressor = self.compressor
         assert compressor is not None
+        if self._has_kv_transfer:
+            self._wait_kv_layer_loads_before_write()
         # Static per captured graph: each capture size bakes its own order.
         default_first = hidden_states.shape[0] <= _default_first_token_threshold()
 

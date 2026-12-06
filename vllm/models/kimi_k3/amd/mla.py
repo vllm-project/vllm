@@ -10,6 +10,12 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention.mla_attention import split_kv_b_proj
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -281,6 +287,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         slot_mapping = slot_mapping.flatten()
         num_slots = slot_mapping.shape[0]
         assert num_slots <= self._zero_positions.shape[0]
+        maybe_wait_kv_layer_write(layer.layer_name, fallback_to_load=True)
         fused_qk_rope_concat_and_cache_mla(
             ql_nope,
             q_pe,
@@ -297,12 +304,15 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             is_neox=True,
             is_nope_first=True,
         )
+        maybe_save_kv_layer_write(layer.layer_name, kv_cache)
+        maybe_wait_kv_layer_load(layer.layer_name)
 
         # forward_mqa is MLA-specific and not on AttentionImpl; MLAAttention
         # annotates its own call to it the same way.
         attn_out, _ = attn.impl.forward_mqa(q_out, kv_cache, attn_metadata, attn)  # type: ignore[attr-defined]
         output = ql_nope.new_empty(output_shape)
         attn._v_up_proj(attn_out, out=output)
+        maybe_save_kv_layer(layer.layer_name, kv_cache)
         return output
 
     def forward(

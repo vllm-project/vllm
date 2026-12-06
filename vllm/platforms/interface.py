@@ -1712,6 +1712,23 @@ class Platform:
             Fully-qualified class path of a `KVCacheConfigBuilder` subclass.
 
         """
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_connector is not None
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+            builder_hook = getattr(
+                connector_cls, "get_kv_cache_config_builder_cls", None
+            )
+            if callable(builder_hook):
+                custom_cls = builder_hook(vllm_config)
+                if custom_cls:
+                    return custom_cls
         return "vllm.v1.core.kv_cache_planning.DefaultKVCacheConfigBuilder"
 
 

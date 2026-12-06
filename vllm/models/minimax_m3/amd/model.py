@@ -36,6 +36,7 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
@@ -48,6 +49,13 @@ from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_load_after_write,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     allreduce_gemma_rms_norm_mxfp8,
@@ -1252,6 +1260,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # Memory-profiling run: caches not yet bound, slot_mapping is empty.
             return qkv.new_zeros((num_tokens, self.hidden_size))
 
+        if has_kv_transfer_group():
+            self._wait_kv_layer_loads_before_write()
+
         if _USE_GFX942_NATIVE_QKNORM_ROPE:
             q, index_q = self._native_gfx942_qknorm_rope_cache(
                 qkv, positions, fwd_slot_mapping
@@ -1513,6 +1524,12 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         )
 
     @eager_break_during_capture
+    def _wait_kv_layer_loads_before_write(self) -> None:
+        if self.indexer is not None:
+            maybe_wait_kv_layer_load(self.indexer.index_cache.prefix)
+        maybe_wait_kv_layer_write(self.layer_name, fallback_to_load=True)
+
+    @eager_break_during_capture
     def _run_attention(
         self,
         query: torch.Tensor,
@@ -1526,6 +1543,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # top-k into the shared ``topk_indices_buffer``; the attend reads it back.
         # When skip_index_topk is set (ATOM index_topk_freq), reuse the selection
         # the preceding compute layer wrote into the shared buffer this forward.
+        maybe_save_kv_layer_write(self.layer_name, self.kv_cache)
+        if self.indexer is not None and (
+            not self.skip_index_topk or not _USE_GFX942_NATIVE_QKNORM_ROPE
+        ):
+            maybe_save_kv_layer_write(
+                self.indexer.index_cache.prefix, self.indexer.index_cache.kv_cache
+            )
         decode_sparse_table: tuple[torch.Tensor, torch.Tensor] | None = None
         if not self.skip_index_topk:
             assert index_query is not None
@@ -1580,23 +1604,37 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                         self.indexer(index_query)
                 else:
                     self.indexer(index_query)
+
+        def _save_kv_xfer() -> None:
+            if self.indexer is not None:
+                maybe_save_kv_layer(
+                    self.indexer.index_cache.prefix, self.indexer.index_cache.kv_cache
+                )
+            maybe_save_kv_layer(self.layer_name, self.kv_cache)
+
+        maybe_wait_kv_layer_load_after_write(self.layer_name)
         if out_q is not None:
             assert out_scale is not None
             self.impl.forward_decode_mxfp8(  # type: ignore[attr-defined]
                 self, query, self.kv_cache, out_q, out_scale
             )
+            _save_kv_xfer()
             return None
         assert output is not None
         if self.use_aiter_sparse_pa:
             assert isinstance(self.impl, MiniMaxM3SparseAiterPAImpl)
-            return self.impl.forward(
+            res = self.impl.forward(
                 self,
                 query,
                 self.kv_cache,
                 output,
                 decode_sparse_table=decode_sparse_table,
             )
-        return self.impl.forward(self, query, self.kv_cache, output)
+            _save_kv_xfer()
+            return res
+        res = self.impl.forward(self, query, self.kv_cache, output)
+        _save_kv_xfer()
+        return res
 
 
 def _mxfp8_linear_kernel(linear: nn.Module):
