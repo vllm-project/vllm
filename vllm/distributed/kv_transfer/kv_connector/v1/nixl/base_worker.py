@@ -2462,6 +2462,8 @@ class NixlBaseConnectorWorker:
         to track which workers are done.
         """
         assert self.transfer_topo is not None
+        if not self._has_agent:
+            return KVConnectorTransferResults()
         done_sending = self._get_new_notifs()
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
         if newly_failed:

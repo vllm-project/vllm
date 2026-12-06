@@ -132,6 +132,12 @@ def _check_pd(
     return engine_id
 
 
+def _check_rejected(server: RemoteOpenAIServer, kv_transfer_params: dict) -> None:
+    body = {"model": MODEL, "prompt": PROMPT, "kv_transfer_params": kv_transfer_params}
+    url = server.url_for("v1", "completions")
+    assert requests.post(url, json=body, timeout=300).status_code == 503
+
+
 def _restore(server: RemoteOpenAIServer) -> None:
     _post(server.url_for("checkpoint", "restore"))
     _wait_for_state(server, "running")
@@ -145,6 +151,21 @@ def test_checkpoint_restore():
         prefill, decode = servers
         for server in servers:
             _wait_for_state(server, "prepared")
+        # A prepared engine rejects P/D requests, and cleans them up without the
+        # NIXL agent.
+        _check_rejected(prefill, {"do_remote_decode": True})
+        _check_rejected(
+            decode,
+            {
+                "do_remote_prefill": True,
+                "remote_block_ids": [[0]],
+                "remote_engine_id": "prefill",
+                "remote_request_id": "prefill-request",
+                "remote_host": "localhost",
+                "remote_port": get_open_port(),
+            },
+        )
+        for server in servers:
             _restore(server)
 
         # The first restore creates each NIXL agent.
