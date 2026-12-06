@@ -1450,7 +1450,12 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
-            self.last_counts = (0, 0)
+            self.publish_dp_lb_uncomputed_tokens = (
+                internal_dp_balancing
+                and vllm_config.parallel_config.data_parallel_lb_mode
+                == "prefill_tokens"
+            )
+            self.last_counts: tuple[int, int, int] = (0, 0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1895,10 +1900,18 @@ class EngineCoreProc(EngineCore):
 
         # Publish our request counts (if they've changed).
         counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
+        uncomputed = (
+            self.scheduler.get_num_uncomputed_prompt_tokens()
+            if self.publish_dp_lb_uncomputed_tokens
+            else 0
+        )
+        state = (*counts, uncomputed)
+        if state != self.last_counts:
+            self.last_counts = state
             stats = SchedulerStats(
-                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
+                *counts,
+                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
+                num_uncomputed_prompt_tokens=uncomputed,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
@@ -2862,13 +2875,20 @@ class DPEngineCoreProc(EngineCoreProc):
         # Publish our request counts (if they've changed), stamped with the
         # lockstep-synchronized step counter and wave number.
         counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
+        uncomputed = (
+            self.scheduler.get_num_uncomputed_prompt_tokens()
+            if self.publish_dp_lb_uncomputed_tokens
+            else 0
+        )
+        state = (*counts, uncomputed)
+        if state != self.last_counts:
+            self.last_counts = state
             stats = SchedulerStats(
                 *counts,
                 kv_cache_usage=self.scheduler.get_kv_cache_usage(),
                 step_counter=self.step_counter,
                 current_wave=self.current_wave,
+                num_uncomputed_prompt_tokens=uncomputed,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
