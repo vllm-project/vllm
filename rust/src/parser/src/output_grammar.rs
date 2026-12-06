@@ -164,9 +164,13 @@ pub enum OutputGrammarError {
 /// `reasoning = false`, so the result describes only what follows the reasoning
 /// phase. It backs the default `ToolParser::build_visible_format` and the
 /// native unified parsers that have not yet grown their own builder.
+///
+/// `token_markers` binds the builder's declared marker strings to their
+/// dedicated tokens, for parsers that recognize those markers by token ID.
 pub(crate) fn visible_format_from_builder(
     builder: Option<&dyn StructuralTagBuilder>,
     ctx: &OutputGrammarContext<'_>,
+    token_markers: bool,
 ) -> Result<Option<Format>> {
     let Some(builder) = builder else {
         return Ok(None);
@@ -175,7 +179,9 @@ pub(crate) fn visible_format_from_builder(
     format_from_builder(
         builder,
         ctx,
-        StructuralTagOptions::default().with_reasoning(false),
+        StructuralTagOptions::default()
+            .with_reasoning(false)
+            .with_token_markers(token_markers),
     )
 }
 
@@ -309,6 +315,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
     }
@@ -336,6 +343,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
         .unwrap()
@@ -360,6 +368,7 @@ mod tests {
                     parallel_tool_calls,
                     answer: None,
                 },
+                false,
             )
             .unwrap()
         };
