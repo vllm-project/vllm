@@ -54,7 +54,7 @@ class Inkling2Experts(nn.Module):
     def __init__(self, config, nvfp4: bool = False) -> None:
         super().__init__()
         # NVFP4 checkpoint layers load as stored and are requantized to MXFP4
-        # (A8W4) in place by `process_weights_after_loading`, after every
+        # in place by `process_weights_after_loading`, after every
         # load or reload of their tensors.
         self.nvfp4 = nvfp4
         self._requantized = False
@@ -130,6 +130,12 @@ class Inkling2Experts(nn.Module):
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
 
+    def a4w4(self, plan: triton_bmm.ExpertPlan) -> bool:
+        """Prefill batches (token tiles of 128 rows and more) with MXFP4
+        weights quantize both expert GEMM inputs to MXFP4 (A4W4). The GEMM
+        takes A4W4 at any tile; 128 is where it pays."""
+        return plan.tile >= 128 and self.w13_weight.dtype == torch.uint8
+
     def _gemm(self, quantized, name: str, tiles, plan) -> torch.Tensor:
         act, act_scale = quantized
         scale = getattr(self, f"{name}_weight_scale")
@@ -157,6 +163,7 @@ class Inkling2Experts(nn.Module):
             self.up_cap,
             (rows, tiles[2 * plan.max_ctas + 2 :]),
             plan.tile,
+            self.a4w4(plan),
         )
         del gate_up
         down = self._gemm(activated, "w2", tiles, plan)
@@ -193,5 +200,6 @@ class Inkling2MoE(nn.Module):
             experts.expert_bounds,
             plan,
             is_padding,
+            experts.a4w4(plan),
         )
         return experts(x, routing, quantized, plan)

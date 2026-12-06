@@ -80,9 +80,12 @@ def _mxfp8_bmm_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     W_FMT: tl.constexpr = "e4m3",
+    A_FMT: tl.constexpr = "e4m3",
 ):
     # W_FMT "e2m1": MXFP4 weights packed two per byte along K (A8W4).
     WPACK: tl.constexpr = 2 if W_FMT == "e2m1" else 1
+    # A_FMT "e2m1": MXFP4 activations, packed the same way (A4W4).
+    APACK: tl.constexpr = 2 if A_FMT == "e2m1" else 1
     # Program (n, m) computes BM rows of token tile m // SUB: a part of it, or
     # (for tiles below BM rows) the whole tile. Only routed rows are read and
     # written: past them are the next tile's.
@@ -99,9 +102,9 @@ def _mxfp8_bmm_kernel(
     rows = row0 + tl.arange(0, BM)
     row_mask = (rows < row_end)[:, None]
     cols = tl.program_id(0) * BN + tl.arange(0, BN)
-    ks = tl.arange(0, BK)
+    ks = tl.arange(0, BK // APACK)
     groups = tl.arange(0, BK // 32)
-    a_ptrs = A + rows[:, None].to(tl.int64) * K + ks[None, :]
+    a_ptrs = A + rows[:, None].to(tl.int64) * (K // APACK) + ks[None, :]
     wks = tl.arange(0, BK // WPACK)
     w_ptrs = W + (expert * N + cols[:, None]) * (K // WPACK) + wks[None, :]
     ws_ptrs = WScale + (expert * N + cols[:, None]) * (K // 32) + groups[None, :]
@@ -109,11 +112,11 @@ def _mxfp8_bmm_kernel(
     for k in range(0, K, BK):
         scale_cols = k // 32 + groups[None, :]
         a_scale_ptrs = AScale + _scale_offsets(rows[:, None], scale_cols, K // 32, TILE)
-        a = tl.load(a_ptrs + k, row_mask, other=0.0)
+        a = tl.load(a_ptrs + k // APACK, row_mask, other=0.0)
         a_scale = tl.load(a_scale_ptrs, row_mask, other=0)
         w = tl.load(w_ptrs + k // WPACK)
         w_scale = tl.load(ws_ptrs + k // 32)
-        acc = tl.dot_scaled(a, a_scale, "e4m3", tl.trans(w), w_scale, W_FMT, acc)
+        acc = tl.dot_scaled(a, a_scale, A_FMT, tl.trans(w), w_scale, W_FMT, acc)
     out_ptrs = Out + rows[:, None].to(tl.int64) * N + cols[None, :]
     tl.store(out_ptrs, acc.to(tl.bfloat16), row_mask)
 
@@ -128,14 +131,17 @@ def bmm(
 ) -> torch.Tensor:
     """bf16 `[plan.rows, N]` expert GEMM of the tile-padded MXFP8 `act` rows
     with their swizzled block scales `act_scale`, by each tile's expert
-    (`tiles`: the `moe.route` metadata). Rows past each tile's routed rows
+    (`tiles`: the `moe.route` metadata). `act` may be MXFP4 (uint8, two per
+    byte) when the weights are. Rows past each tile's routed rows
     are left uninitialized."""
     # uint8 weights are MXFP4 (e2m1) packed two per byte along K.
     fp4 = weight.dtype == torch.uint8
+    a4 = act.dtype == torch.uint8
     num_experts, n, k_w = weight.shape
-    k = act.shape[1]
+    k = act.shape[1] * (2 if a4 else 1)
     # The kernel addresses every operand as packed rows.
-    assert act.shape == (plan.rows, k) and act.dtype == torch.float8_e4m3fn
+    assert act.shape[0] == plan.rows and (fp4 or not a4)
+    assert a4 or act.dtype == torch.float8_e4m3fn
     assert act_scale.shape == (plan.rows, k // 32) and act_scale.dtype == torch.uint8
     assert weight.dtype == torch.float8_e4m3fn or fp4
     assert k_w == (k // 2 if fp4 else k)
@@ -148,7 +154,8 @@ def bmm(
     gfx950 = on_gfx950()
     bn = 64 if n % 128 else 128
     bk = 256 if k % 256 == 0 and bm >= 64 else 128
-    warps = 8 if bm == 128 and bk == 256 else 4
+    # A4W4 runs its 128 x 128 x 256 tiles on 4 warps.
+    warps = 8 if bm == 128 and bk == 256 and not a4 else 4
     # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950 has
     # 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages, but they
     # slowed decode by 4-13% from 16 requests up on MI300X.
@@ -181,6 +188,7 @@ def bmm(
         BN=bn,
         BK=bk,
         W_FMT="e2m1" if fp4 else "e4m3",
+        A_FMT="e2m1" if a4 else "e4m3",
         num_warps=warps,
         num_stages=stages,
     )

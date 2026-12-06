@@ -150,7 +150,8 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        # NVFP4 experts are requantized to MXFP4 at load (A8W4), on gfx950.
+        # NVFP4 experts are requantized to MXFP4 at load, on gfx950 (A8W4;
+        # A4W4 for prefill tiles).
         nvfp4 = quant_config is not None and not quant_config.is_mxfp8_layer(layer_id)
         if quant_config is None or (nvfp4 and not on_gfx950()):
             raise ValueError(

@@ -300,8 +300,9 @@ requires_packed_experts = pytest.mark.skipif(
 
 
 @requires_packed_experts
-# "mxfp4": MXFP8 activations against MXFP4 weights (gfx950, A8W4).
-@pytest.mark.parametrize("fmt", FORMATS + (["mxfp4"] if _gfx950 else []))
+# "mxfp4": MXFP8 activations against MXFP4 weights (gfx950, A8W4); "a4w4":
+# MXFP4 activations too (gfx950 prefill tiles).
+@pytest.mark.parametrize("fmt", FORMATS + (["mxfp4", "a4w4"] if _gfx950 else []))
 @pytest.mark.parametrize("tile", TILES)
 @pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
 @pytest.mark.parametrize("counts", COUNTS)
@@ -313,14 +314,17 @@ def test_bmm_matches_dequantized_matmul(
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
-    random_w = random_mxfp4 if fmt == "mxfp4" else random_q
+    if fmt == "a4w4" and tile < 128:
+        pytest.skip("A4W4 runs prefill tiles only")
+    random_w = random_mxfp4 if fmt in ("mxfp4", "a4w4") else random_q
+    random_a = random_mxfp4 if fmt == "a4w4" else random_q
     weight, weight_scale = random_w(len(counts), n, k)
     if _is_rocm:
         plan = bmm_module.expert_plan(sum(counts), 1, len(counts), tile)
     else:
         shapes = ((n, k), (n, k))
         plan = bmm_module.expert_plan(sum(counts), 1, len(counts), nvfp4, shapes, tile)
-    act, act_scale = random_q(plan.rows, k)
+    act, act_scale = random_a(plan.rows, k)
     row_scale = torch.rand(plan.rows, device="cuda") if nvfp4 else None
     experts, limits, rows, start = [], [], [], 0
     for expert, count in enumerate(counts):
@@ -361,8 +365,9 @@ def test_bmm_matches_dequantized_matmul(
     dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
     index = torch.tensor([r for r, _ in rows], device="cuda")
     expert = torch.tensor([e for _, e in rows], device="cuda")
-    a = dequant(act, act_scale).double()[index]
-    dequant_w = dequant_mxfp4 if fmt == "mxfp4" else dequant
+    a = (dequant_mxfp4 if fmt == "a4w4" else dequant)(act, act_scale)
+    a = a.double()[index]
+    dequant_w = dequant_mxfp4 if fmt in ("mxfp4", "a4w4") else dequant
     w = dequant_w(weight, weight_scale).double()[expert]
     ref = torch.einsum("rk,rnk->rn", a, w)
     if row_scale is not None:
@@ -371,6 +376,72 @@ def test_bmm_matches_dequantized_matmul(
     torch.testing.assert_close(
         out[index].float(), ref, atol=1e-3 * ref.abs().max().item(), rtol=1e-2
     )
+
+
+def mxfp4_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP4 of fp32 rows: scale 2^ceil(log2(amax / 6)) per 32 values, e2m1
+    rounded to nearest even, packed two per byte."""
+    groups = x.float().reshape(x.shape[0], -1, 32)
+    raw = groups.abs().amax(-1) / 6.0
+    exponent = ((raw.view(torch.int32) + 0x7FFFFF) & 0x7F800000) >> 23
+    exponent = torch.where(raw <= 2.0**-127, 0, exponent.clamp(max=254))
+    scale = torch.exp2(exponent.float() - 127).clamp(min=2.0**-127)
+    inverse = torch.where(exponent == 0, 2.0**127, 1.0 / scale)
+    v = (groups * inverse[..., None]).clamp(-6, 6)
+    a = v.abs()
+    code = sum(
+        (cmp(a, t)).int()
+        for cmp, t in [
+            (torch.gt, 0.25), (torch.ge, 0.75), (torch.gt, 1.25), (torch.ge, 1.75),
+            (torch.gt, 2.5), (torch.ge, 3.5), (torch.gt, 5.0),
+        ]
+    ) | ((v < 0).int() << 3)  # fmt: skip
+    code = code.reshape(x.shape[0], -1)
+    packed = code[:, 0::2] | (code[:, 1::2] << 4)
+    return packed.to(torch.uint8), exponent.to(torch.uint8)
+
+
+@requires_gfx950
+def test_swiglu_quantize_mxfp4_matches_reference():
+    """`swiglu_quantize(fp4=True)` equals MXFP4 of the bf16 SiTU output:
+    bitwise values and (swizzled) scales."""
+    torch.manual_seed(0)
+    tile, n = 128, 2304
+    num_rows = 5 * tile
+    x = (torch.randn(num_rows, 2 * n, device="cuda") * 4).bfloat16()
+    gammas = torch.rand(num_rows, device="cuda")
+    routed = torch.randperm(num_rows, device="cuda")[: num_rows - 5].int()
+    num_routed = torch.tensor([routed.numel()], dtype=torch.int32, device="cuda")
+    values, scales = swiglu_quantize(
+        x, gammas, 4.0, 25.0, (routed, num_routed), tile, fp4=True
+    )
+    y = torch.empty((num_rows, n), dtype=torch.bfloat16, device="cuda")
+    _situ_reference_kernel[(num_rows, n // 128)](
+        x, gammas, y, n, 4.0, 25.0, enable_fp_fusion=False
+    )
+    rows = routed.long()
+    ref_values, ref_scales = mxfp4_reference(y[rows])
+    assert values.shape == (num_rows, n // 2) and values.dtype == torch.uint8
+    assert torch.equal(values[rows], ref_values)
+    assert torch.equal(_unswizzled_scales(scales, rows, tile), ref_scales)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("tokens", [200, 2100])
+def test_routing_quantizes_tokens_into_mxfp4_rows(dist_init, tokens: int):
+    """With `fp4`, the scatter routing writes each routed (token, slot) row as
+    MXFP4 of its token, bitwise."""
+    moe = _build_moe("mxfp8", _random_moe_weights("mxfp8"))
+    x = (torch.randn(tokens, 512, device="cuda") * 3).bfloat16()
+    plan = moe.experts.plan(tokens)
+    (src2dst, _, _, _), (values, scales) = _route(moe, x, plan, fp4=True)
+    routed = src2dst >= 0
+    rows = src2dst[routed].long()
+    token = torch.arange(src2dst.numel(), device="cuda")[routed] // 8
+    ref_values, ref_scales = mxfp4_reference(x[token])
+    assert values.shape == (plan.rows, 256) and values.dtype == torch.uint8
+    assert torch.equal(values[rows], ref_values)
+    assert torch.equal(_unswizzled_scales(scales, rows, plan.tile), ref_scales)
 
 
 @pytest.mark.skipif(
@@ -537,6 +608,7 @@ def _route(
     x: torch.Tensor,
     plan: "ExpertPlan",
     is_padding: torch.Tensor | None = None,
+    fp4: bool = False,
 ):
     gate, experts = moe.gate, moe.experts
     return route(
@@ -551,6 +623,7 @@ def _route(
         plan,
         *(() if _is_rocm else experts.scales("w13")),
         is_padding,
+        **({"fp4": True} if fp4 else {}),
     )
 
 
@@ -582,6 +655,8 @@ def _moe_reference(
     # ROCm's experts are MXFP8, or MXFP4 (uint8) requantized from NVFP4.
     nvfp4 = not _is_rocm and exp.nvfp4
     quantize = _is_rocm or exp.sm100 or exp.sm120
+    # ROCm prefill tiles with MXFP4 weights quantize activations to MXFP4.
+    a4w4 = _is_rocm and exp.a4w4(exp.plan(x.shape[0]))
 
     def linear(a, name, e):
         prefix = f"experts.{name}_weight"
@@ -596,7 +671,9 @@ def _moe_reference(
         else:
             dequant = dequant_mxfp4 if w.dtype == torch.uint8 else dequant_mxfp8
             w = dequant(w, s).double()
-            if quantize:
+            if a4w4:
+                a = dequant_mxfp4(*mxfp4_reference(a))
+            elif quantize:
                 a = dequant_mxfp8(*mxfp8_quantize(a))
         return (a.double() @ w.T).bfloat16()
 
@@ -752,6 +829,23 @@ def test_nvfp4_layer_runs_requantized_mxfp4_experts(dist_init, tokens: int):
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     out = moe(x)
     ref = _moe_reference(moe, mxfp4, x, MOE_CONFIG)
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
+
+
+@requires_gfx950
+def test_nvfp4_layer_runs_a4w4_prefill(dist_init):
+    """Prefill batches (token tiles of 128 rows and more) of an MXFP4 layer
+    quantize both GEMM inputs to MXFP4, as the reference does; smaller ones
+    keep MXFP8 activations."""
+    moe = _build_moe("nvfp4", _random_moe_weights("nvfp4"))
+    assert not moe.experts.a4w4(moe.experts.plan(33))
+    tokens = next(t for t in range(64, 4096) if moe.experts.plan(t).tile >= 128)
+    assert moe.experts.a4w4(moe.experts.plan(tokens))
+    x = torch.randn(tokens, 512, device="cuda").bfloat16()
+    out = moe(x)
+    ref = _moe_reference(moe, _mxfp4_weights(moe), x, MOE_CONFIG)
     scale = ref.abs().max().item()
     assert scale > 0.1
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
