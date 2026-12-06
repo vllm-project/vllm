@@ -1251,3 +1251,43 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+@pytest.mark.parametrize(
+    ("context_len", "explicit", "expected"),
+    [
+        (131072, None, 1024),
+        (262144, None, 512),
+        (1048576, None, 128),
+        (268435456, None, 1),
+        (1048576, 512, 512),
+    ],
+)
+def test_long_context_default_request_slots(
+    tmp_path, monkeypatch, context_len, explicit, expected
+):
+    from vllm.config import ParallelConfig
+    from vllm.platforms import current_platform
+    from vllm.usage.usage_lib import UsageContext
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "architectures": ["LlamaForCausalLM"],
+                "max_position_embeddings": context_len,
+            }
+        )
+    )
+    args = EngineArgs(model=str(tmp_path), max_num_seqs=explicit)
+    model = args.create_model_config()
+    parallel = ParallelConfig()
+    context = UsageContext.OPENAI_API_SERVER
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_tpu", lambda: False)
+    monkeypatch.setattr(current_platform, "get_device_total_memory", lambda: 96 << 30)
+    monkeypatch.setattr(current_platform, "get_device_name", lambda: "test GPU")
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap: False)
+    args._set_default_max_num_seqs_and_batched_tokens_args(context, model, parallel)
+    assert args.max_num_seqs == expected

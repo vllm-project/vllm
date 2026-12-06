@@ -3253,6 +3253,15 @@ class EngineArgs:
             if orig_max_num_seqs is None:
                 self.max_num_seqs *= 2
 
+        if orig_max_num_seqs is None and current_platform.is_cuda_alike():
+            # Dense token history and position buffers scale with slots x context.
+            # Budget 1024 slots at 128K context, or 128 slots at 1M.
+            token_slot_budget = 1024 * 128 * 1024
+            if self.max_num_seqs * model_config.max_model_len > token_slot_budget:
+                self.max_num_seqs = max(
+                    1, token_slot_budget // model_config.max_model_len
+                )
+
         if orig_max_num_batched_tokens is None:
             assert model_config.max_model_len is not None, (
                 "max_model_len must be set by this point"

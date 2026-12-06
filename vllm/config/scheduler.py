@@ -61,8 +61,9 @@ class SchedulerConfig:
     max_num_seqs: int = Field(default=DEFAULT_MAX_NUM_SEQS, ge=1)
     """Maximum number of sequences to be processed in a single iteration.
 
-    The default value here is mainly for convenience when testing.
-    In real usage, this should be set in `EngineArgs.create_engine_config`.
+    On CUDA and ROCm, the engine bounds the default so the sequence count
+    times the model context length fits a budget of 134,217,728 token slots
+    (at least one sequence). An explicit value overrides this memory budget.
     """
 
     max_num_active_seqs: int | None = Field(default=None, ge=1)

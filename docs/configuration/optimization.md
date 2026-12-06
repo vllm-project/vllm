@@ -62,6 +62,12 @@ with KV connectors that share or register the KV cache in ways it doesn't suppor
 (LMCache's multi-process connector; NIXL, Mooncake or MoRIIO on ROCm), and with NIXL
 within a host that has no IMEX channel.
 
+For long contexts, vLLM also limits the default `--max-num-seqs` on CUDA and
+ROCm to control per-request token and position buffers. For example, a GPU
+with a default of 1024 slots uses at most 512 at a 256K context and 128 at a
+1M context. Set `--max-num-seqs` explicitly if your workload needs more
+concurrent short requests.
+
 ## Preemption
 
 Due to the autoregressive nature of transformer architecture, there are times when KV cache space is insufficient to handle all batched requests.
