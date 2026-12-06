@@ -15,11 +15,34 @@ Enable it with `VLLM_SERVER_DEV_MODE=1`. All operations use
 | `{"action": "checksum"}` | `{"checksums": {key: sha256_hex}}` |
 | `{"action": "reset"}` | `{"status": "reset"}` |
 | `{"action": "compare", "baseline": {key: sha256_hex}}` | `{"match": bool, "mismatches": [key]}` |
+| `{"action": "update_attempt_id"}` | `{"update_attempt_id": id}` |
+| `{"action": "compare", "baseline": {key: sha256_hex}, "update_attempt_id": id}` | `{"match": bool, "mismatches": [key], "update_attempt_id": id}` |
 
 Keys have the form `dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:{tensor_name}`, so each
 shard is checked separately. All actions cover the target model's parameters,
-which is what weight loading writes; `reset` zeroes them. The endpoint keeps no
-state, so the caller holds the baseline. Invalid requests return HTTP 400.
+which is what weight loading writes. `reset` zeroes them. The caller holds the
+baseline. Invalid requests return HTTP 400.
+
+## Bind a verdict to a weight snapshot
+
+Pause serving and wait for every target rank to finish updating. Fetch
+`update_attempt_id`, then pass it with `compare` and the candidate's baseline.
+The ID covers the workers managed by that API server. A changed or unavailable
+snapshot returns HTTP 409. Tracked writes invalidate the previous ID even if
+`weight_version` and the bytes stay the same. The legacy `compare` and
+`finish_weight_update` checks provide content verdicts only.
+
+The controller serializes writers and confirms transfer completion. When reusing
+a saved passing verdict, re-read the ID from the same server and hold write
+exclusion through release. The controller also tracks direct and custom writes
+that bypass vLLM's update entry points.
+
+The custom `update_weights_from_ipc` RPC leaves the ID unavailable, because
+checkpoint-engine 0.4.2 can return normally after a final-bucket failure.
+Sleep and discarding weights also leave the ID unavailable until a successful
+tracked write. A draft-only update preserves target snapshot unavailability.
+Snapshot IDs are unavailable with EPLB (including Elastic EP),
+`ipc_cache`, and Engram with DP shared memory.
 
 ## RL weight-update check
 
