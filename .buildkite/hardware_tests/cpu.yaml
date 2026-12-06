@@ -216,6 +216,8 @@ steps:
   - vllm/distributed/
   - vllm/model_executor/
   - vllm/platforms/cpu.py
+  - vllm/utils/ompmultiprocessing.py
+  - vllm/v1/executor/multiproc_executor.py
   - vllm/v1/worker/
   - tests/distributed/test_cpu_tp_parity.py
   commands:
