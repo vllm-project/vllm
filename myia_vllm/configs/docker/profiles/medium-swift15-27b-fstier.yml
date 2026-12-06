@@ -149,14 +149,6 @@ services:
     mem_limit: 48g
     memswap_limit: 48g
     pids_limit: 512
-    # Q90 (user GO 2026-12-06): --long-prefill-token-threshold caps one
-    # prefill's tokens per step when >1 request is schedulable, so decodes
-    # keep getting steps during a 100-200K prefill. 27.3 % of 10 s samples
-    # starved (< 5 tok/s per stream) over 15:11->18:12Z without it. On this
-    # hybrid model chunk ends align to block_size, so 2048 -> 1472 tokens.
-    # Scheduler-only (ignored_factors): no recompile. Rollback:
-    # LONG_PREFILL_THRESHOLD_SWIFT15=0 + recreate. Record:
-    # myia_vllm/_iteration_log/decode_starvation_long_prefill/NOTES.md
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -208,7 +200,6 @@ services:
           --skip-mm-profiling \
           --max-num-batched-tokens 8192 \
           --max-num-seqs 48 \
-          --long-prefill-token-threshold ${LONG_PREFILL_THRESHOLD_SWIFT15:-2048} \
           --speculative-config '${VLLM_SPEC_CONFIG_SWIFT15:-null}' \
           --performance-mode interactivity \
           --enable-chunked-prefill \

@@ -74,6 +74,30 @@ Baseline before the change, measured on the same grid (`stall_measure.py`, 5,000
 
 Correction to the estimate above. On this hybrid model, `scheduler.py` aligns chunk ends to the mamba `block_size` (1,472 tokens here). An uncapped prefill chunk is therefore 7,360 tokens (5 blocks within 8,192), and a capped one is 1,472, not 2,048. Steps during a long prefill should be about **5× shorter**, not 4×. This is still a supposition until the post-change measurement.
 
+## Result: the cap made starvation worse — removed (2026-12-06 21:38Z)
+
+Same script, same 5,000-line grid. Before = the last engine without the cap (14:33→18:15Z); after = the whole run with it (18:21→21:23Z, about 3 h of wall time since the 18:16Z boot). The logger writes a line every 10 s only while the engine is busy, so sample counts differ from wall time.
+
+| Metric | Before (no cap) | After (cap 2048) |
+|---|---|---|
+| Logger samples | 718 | 521 |
+| Mean running requests | 4.90 | 4.93 |
+| Prompt tokens computed per busy hour | 2.05 M | 2.24 M |
+| Mean GPU KV usage | 73.9 % | 68.2 % |
+| **Aggregate decode, mean over busy samples** | **77.2 tok/s** | **60.1 tok/s (−22 %)** |
+| Per-stream decode, median | 20.1 tok/s | 8.45 tok/s |
+| **Starved samples** | **176 / 718 = 24.5 %** | **206 / 518 = 39.8 %** |
+| … during an in-flight prefill | 119 | 175 |
+| Longest starved run | ~140 s | ~350 s |
+| Per-stream decode during a prefill (p25 / median / p75) | 0.20 / 6.54 / 28.04 | 0.40 / 0.85 / 7.96 |
+| Preemptions since boot | — | 15 |
+
+The 27.3 % baseline above is the 15:11→18:12Z slice of the same engine; the full pre-change run reads 24.5 %.
+
+Load was comparable (same concurrency, +9 % computed prompt tokens), and both the aggregate and the starvation moved the wrong way. The likely mechanism, not measured: a capped long prefill takes about 5× more steps, so the share of time with a prefill in flight doubled (17 % → 34 % of samples), and each of those steps still pays the per-step cost that stalls decodes. The cap spreads the starvation over a longer time instead of shortening it.
+
+Decision, by the criterion registered with Q90: the flag is removed from the profile. The 21:38Z recreate used `LONG_PREFILL_THRESHOLD_SWIFT15=0` from the main clone (0 disables the cap, `vllm/config/scheduler.py` in the served image); after this PR the flag is gone and the env knob with it.
+
 ## Out of scope here
 
 - The 21 % of stalls under `Deferred > 0` (async KV loads from the RAM/fs tier). `max_num_inflight_kv_loads` bounds those loads; it is not measured here.
