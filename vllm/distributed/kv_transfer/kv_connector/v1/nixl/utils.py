@@ -12,8 +12,10 @@ import zmq
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheGroup,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 
@@ -68,9 +70,22 @@ def get_dcp_replicated_group_ids(groups: Sequence[KVCacheGroup]) -> set[int]:
     }
 
 
+def _is_attention_spec(spec_type: type[KVCacheSpec]) -> bool:
+    return issubclass(spec_type, AttentionSpec)
+
+
+def _is_ssm_spec(spec_type: type[KVCacheSpec]) -> bool:
+    return issubclass(spec_type, MambaSpec)
+
+
 # Trailing 8-hex randomization suffix appended by
 # ``input_processor.assign_request_id`` as ``-{random_uuid():.8}``.
 _RANDOM_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$", re.IGNORECASE)
+
+
+def kv_lease_extension(kv_lease_duration: int) -> int:
+    """Seconds a heartbeat extends a KV lease by (P's renewal and D's model)."""
+    return kv_lease_duration * 2 // 3
 
 
 def get_base_request_id(request_id: str) -> str:

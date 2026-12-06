@@ -121,6 +121,7 @@ class ExtensibleKVCache:
         # Bytes torch's caching allocator may reserve, set once the cache is
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
+        self._released_torch_memory_limit: int | None = None
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -365,14 +366,22 @@ class ExtensibleKVCache:
         return committed
 
     def release_physical(self) -> None:
-        """Drop physical pages for sleep; addresses and views stay valid."""
+        """Drop physical pages and lift the allocator cap; addresses and views
+        stay valid."""
         self.buffer.release_physical()
+        if self.torch_memory_limit is not None:
+            self._released_torch_memory_limit = self.torch_memory_limit
+            self.set_torch_memory_limit(None)
 
     def recommit(self) -> None:
-        """Map fresh zeroed pages for the blocks committed before release."""
+        """Map fresh zeroed pages for the blocks committed before release and
+        restore any allocator cap lifted by `release_physical`."""
         num_blocks = self.num_committed_blocks
         self.num_committed_blocks = 0
         self.commit(num_blocks)
+        if (limit := self._released_torch_memory_limit) is not None:
+            self._released_torch_memory_limit = None
+            self.set_torch_memory_limit(limit)
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
@@ -386,6 +395,7 @@ class ExtensibleKVCache:
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
+        self._released_torch_memory_limit = None
         if self.torch_memory_limit is not None:
             self.set_torch_memory_limit(None)
         self.buffer.free()
@@ -558,32 +568,29 @@ def extend_kv_cache(
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        bind_kv_caches(
-            committed,
-            forward_context,
+        # Host-resident layers do not move: they stay bound as at allocation,
+        # and their views resolve the layers sharing their KV.
+        host_resident_layers: set[str] = set()
+        for tensor in runner.kv_cache_config.kv_cache_tensors:
+            if tensor.host_resident:
+                host_resident_layers.update(tensor.layers)
+        layers_to_rebind = {
+            name: layer
+            for name, layer in forward_context.items()
+            if name not in host_resident_layers
+        }
+        runner.kv_caches_by_layer = bind_kv_caches(
+            runner.kv_caches_by_layer | committed,
+            layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches_by_layer = {
-            name: committed.get(name, view)
-            for name, view in runner.kv_caches_by_layer.items()
-        }
         runner.kv_caches = [
             cache
             for cache in runner.kv_caches_by_layer.values()
             if cache.device == runner.device
         ]
-        if runner.vllm_config.cache_config.use_replayssm:
-            from vllm.v1.worker.replayssm_utils import (
-                get_replayssm_block_copy_tensors,
-                initialize_replayssm_ring_trackers,
-            )
-
-            initialize_replayssm_ring_trackers(runner.kv_cache_config, forward_context)
-            runner.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
-                forward_context
-            )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )
