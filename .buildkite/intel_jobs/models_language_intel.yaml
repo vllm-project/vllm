@@ -20,6 +20,21 @@ steps:
       tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
       tests/models/qwen4_exp/test_qsa_xpu.py::test_xpu_qsa_selection_masks_invisible_and_pads_short_rows
 
+- label: ":intel: (BMG) Qwen4 TP2 Mono QSA"
+  key: qwen4-xpu-tp2-mono-qsa
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/xpu/
+  - tests/models/qwen4_exp/xpu/
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/xpu/test_mono_qsa_rope.py
+
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
   timeout_in_minutes: 40
