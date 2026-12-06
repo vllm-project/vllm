@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 
+from tests.models.utils import dummy_hf_overrides
 from vllm import LLM, SamplingParams
 from vllm.platforms import current_platform
 
@@ -20,6 +22,36 @@ model_config = {
     "bigcode/starcoder2-3b": TestConfig(4096, (800, 1100)),
     "google/gemma-3-1b-it": TestConfig(4096, (400, 800)),
 }
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(90),
+    reason="FLASHMLA_SPARSE_DSV41 requires SM90 or newer",
+)
+def test_deepseek_v41_prefix_hit_reuses_one_full_window(vllm_runner):
+    # A hit exactly one window long is discarded when bounded replay is on.
+    with vllm_runner(
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        hf_overrides=partial(
+            dummy_hf_overrides, model_arch="DeepseekV41ForCausalLM", num_hidden_layers=3
+        ),
+        load_format="dummy",
+        attention_backend="FLASHMLA_SPARSE_DSV41",
+        block_size=128,
+        enable_flashinfer_autotune=False,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        max_model_len=512,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 0},
+    ) as runner:
+        window = runner.llm.llm_engine.model_config.hf_text_config.sliding_window
+        prompt = {"prompt_token_ids": [42] * (window + 1)}
+        params = SamplingParams(temperature=0, max_tokens=1)
+        (cold,) = runner.llm.generate([prompt], params)
+        (warm,) = runner.llm.generate([prompt], params)
+    assert cold.num_cached_tokens == 0
+    assert warm.num_cached_tokens == window
 
 
 @pytest.mark.parametrize(

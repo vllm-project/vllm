@@ -373,12 +373,14 @@ class CacheConfig:
     batches without LoRA requests can still use fast prefill.
     """
 
-    swa_bounded_replay: bool = True
-    """Keep the sliding-window KV of models that support it (DeepSeek-V4.1)
-    out of prefix caching and rebuild it after a prefix hit by recomputing the
-    hit's last window. The layers past the last KV-source layer then also run
-    eager prefill steps on each request's trailing window only. Requires model
-    runner V2."""
+    swa_bounded_replay: bool | None = None
+    """Recompute the last sliding window on a prefix hit for models that
+    support it (DeepSeek-V4.1). This saves sliding-window KV cache space but
+    can change logprobs because earlier context is missing during replay.
+    Eager prefill can also skip earlier rows past the last KV-source layer.
+    With prefix caching, reuse the cached window by default unless prefill
+    context parallelism or the KV connector requires replay. Bounded replay
+    requires model runner V2."""
 
     kv_cache_memory_bytes: int | None = None
     """Size of KV Cache per GPU in bytes. By default, this is set to None

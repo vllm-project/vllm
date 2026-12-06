@@ -46,9 +46,8 @@ def dsv4_swa_replay_enabled(vllm_config: VllmConfig) -> bool:
     `rebuild_sliding_window: true`): the SWA cache and compressor states then
     stay out of prefix caching, so the connector stores just the compressed KV
     and the scheduler recomputes the last window of every hit. The ROCm sparse
-    SWA metadata clamps the window at `replay_start`. Unlike DeepSeek-V4.1,
-    V4 needs about `sliding_window * num_layers` replayed tokens for an exact
-    window state, so the one-window replay is an approximation.
+    SWA metadata clamps the window at `replay_start`. One-window replay is
+    approximate because later layers depend on earlier windows.
     """
     if not current_platform.is_rocm():
         return False
