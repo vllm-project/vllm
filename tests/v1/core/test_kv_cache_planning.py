@@ -2558,12 +2558,13 @@ def test_draft_kv_pool_is_sized_for_in_flight_tails_not_every_cap():
     tail, so the pool is far smaller than every request at its cap."""
     config = _draft_kv_pool_config()
     config.scheduler_config.max_num_seqs = 64
+    config.cache_config.draft_kv_pool_cache_fraction = 0
     (kv_cache_config,) = get_kv_cache_configs(
         config, [_draft_kv_pool_layers()], [2**30]
     )
     *_, draft_group = kv_cache_config.kv_cache_groups
     cap = draft_group.max_allocated_blocks_per_request(config)
-    every_cap = 1 + math.ceil(64 * cap * 1.5)
+    every_cap = 1 + 64 * cap
     num_pool_blocks = kv_cache_config.private_pool_num_blocks[1]
     assert num_pool_blocks == _expected_draft_pool_blocks(config, draft_group)
     assert num_pool_blocks < every_cap
@@ -2583,7 +2584,7 @@ def test_draft_kv_pool_never_exceeds_every_request_at_its_cap():
         draft_group.manager_config, draft_group.block_size
     )
     assert kv_cache_config.private_pool_num_blocks == {
-        1: 1 + cap + math.ceil(tail * 0.5)
+        1: 1 + cap + math.ceil(tail * config.cache_config.draft_kv_pool_cache_fraction)
     }
 
 

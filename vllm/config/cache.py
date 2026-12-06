@@ -424,7 +424,7 @@ class CacheConfig:
     max_num_batched_tokens per step), and --max-num-inflight-kv-loads async
     loads at their admission cap, so a KV consumer needs that cap."""
 
-    draft_kv_pool_cache_fraction: float = Field(default=0.5, ge=0)
+    draft_kv_pool_cache_fraction: float = Field(default=4.0, ge=0)
     """Extra drafter pool blocks for prefix-cached drafter KV, as a fraction of
     the window tails its running requests hold."""
 

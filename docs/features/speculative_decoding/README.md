@@ -78,13 +78,15 @@ enable [adaptive verification](adaptive_verification.md).
 
 `--draft-kv-pool` (off by default) gives a DFlash or DSpark drafter's
 sliding-window KV its own block pool, sized for the window each request keeps.
-Without it, the drafter takes blocks from the shared pool, which are as large
-as the target's widest KV cache group, so the target gets less KV cache.
-`--draft-kv-pool-cache-fraction` (default `0.5`) adds pool blocks for
-prefix-cached drafter KV. The flag requires the hybrid KV cache manager and a
-drafter with sliding-window layers. It does not support HiSparse. The only KV
-connector it supports is `NixlConnector`, and a KV consumer must also set
-`--max-num-inflight-kv-loads`.
+Without it, the drafter takes blocks from the shared pool, which are as large as
+the target's widest KV cache group, so each drafter window takes more memory.
+`--draft-kv-pool-cache-fraction` (default `4`) adds pool blocks for
+prefix-cached drafter KV, in window tails per running request. A prefix hit
+needs the drafter's window as well as the target's KV, so multi-turn workloads
+need enough cached tails for their idle sessions. The flag requires the hybrid
+KV cache manager and a drafter with sliding-window layers. It does not support
+HiSparse. The only KV connector it supports is `NixlConnector`, and a KV
+consumer must also set `--max-num-inflight-kv-loads`.
 
 ## Custom Speculators (Experimental)
 
