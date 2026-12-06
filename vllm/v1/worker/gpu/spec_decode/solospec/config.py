@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 import vllm.envs as envs
+from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
@@ -82,8 +83,10 @@ def adapter_dir(adapter_path: str) -> str:
     return get_adapter_absolute_path(adapter_path)
 
 
+@cache
 def load_settings(folder: str) -> SoloSpecSettings:
-    """The settings file of the adapter in `folder`."""
+    """The settings file of the adapter in `folder`. Read once for each
+    process: every MoE layer of the model asks for the settings."""
     path = Path(folder) / SETTINGS_FILE
     if not path.is_file():
         raise ValueError(
@@ -213,8 +216,11 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
 
     def hash_factors(self) -> list[Any]:
         """The adapter's skipped layers and MoE routing, which set the draft
-        model's layers (the adapter path is in the speculator options)."""
-        return [self.settings.skip_layers, self.settings.moe_routing]
+        model's layers (the adapter path is in the speculator options), and
+        whether CuTe DSL is installed: with it, the draft model's graph can
+        call a fused kernel in place of a layer's own (the compiler's factors
+        have the GPU)."""
+        return [self.settings.skip_layers, self.settings.moe_routing, has_cutedsl()]
 
     @property
     def options(self) -> SoloSpecOptions:

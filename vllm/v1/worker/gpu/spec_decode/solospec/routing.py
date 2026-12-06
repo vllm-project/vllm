@@ -89,47 +89,6 @@ def check_score_bias(bias: torch.Tensor, name: str) -> None:
         )
 
 
-def select_shared_experts_torch(
-    # [num_blocks * block_len, num_experts]
-    logits: torch.Tensor,
-    # [block_len]
-    row_weights: torch.Tensor,
-    # [num_experts]
-    bias: torch.Tensor,
-    # [num_pairs, 2] (row, count)
-    reserved: torch.Tensor,
-    top_k: int,
-    weight_power: float,
-    out_k: int,
-    indices_dtype: torch.dtype,
-    # [num_blocks * block_len]
-    is_padding: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The rule in torch operations: the reference of the kernel, and the
-    path of devices without Triton."""
-    block_len = row_weights.shape[0]
-    logits = logits.float().view(-1, block_len, logits.shape[-1])
-    probs = logits.sigmoid()
-    bias = bias.float()
-    score = (probs * row_weights[:, None]).sum(dim=1) + bias
-    bonus = torch.zeros_like(score)
-    pairs = reserved.tolist()
-    # Lowest priority first, so that a higher one replaces it.
-    for priority, (row, count) in reversed(list(enumerate(pairs))):
-        own = (probs[:, row] + bias).topk(count).indices
-        bonus.scatter_(1, own, RESERVED_BONUS * (len(pairs) - priority))
-    ids = (score + bonus).topk(top_k).indices[:, None].expand(-1, block_len, -1)
-    log_probs = torch.nn.functional.logsigmoid(logits.gather(2, ids))
-    weights = torch.softmax(weight_power * log_probs, dim=-1)
-    weights, ids = weights.reshape(-1, top_k), ids.reshape(-1, top_k)
-    if is_padding is not None:
-        weights = weights.masked_fill(is_padding[:, None], 0.0)
-        ids = ids.masked_fill(is_padding[:, None], -1)
-    weights = torch.nn.functional.pad(weights, (0, out_k - top_k), value=0.0)
-    ids = torch.nn.functional.pad(ids, (0, out_k - top_k), value=-1)
-    return weights, ids.to(indices_dtype)
-
-
 @triton.jit
 def _shared_experts_kernel(
     logits_ptr,
@@ -154,8 +113,7 @@ def _shared_experts_kernel(
 ):
     """Shared routing of one draft block for each program: scores the experts
     over the block's rows, selects the set (reserved places first), and writes
-    the weights of each row over the set. The rule is that of
-    `select_shared_experts_torch`."""
+    the weights of each row over the set (the rule of the module docstring)."""
     first_row = tl.program_id(0).to(tl.int64) * BLOCK_LEN
     rows = tl.arange(0, BLOCK_R)
     row_mask = rows < BLOCK_LEN
@@ -327,7 +285,7 @@ class SharedRouting:
         """Each row's weights (summing to 1) and its block's `top_k` expert
         ids, both `[num_rows, out_k]`, for whole draft blocks of `logits`.
         Slots past `top_k` and padding rows get expert -1 with weight 0."""
-        args = (
+        return select_shared_experts(
             logits,
             self.row_weights,
             bias,
@@ -337,7 +295,5 @@ class SharedRouting:
             out_k,
             indices_dtype,
             is_padding,
+            max_count=self.max_count,
         )
-        if not logits.is_cuda:
-            return select_shared_experts_torch(*args)
-        return select_shared_experts(*args, max_count=self.max_count)

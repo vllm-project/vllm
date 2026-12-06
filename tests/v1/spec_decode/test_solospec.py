@@ -18,8 +18,8 @@ from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     unmet_requirements,
 )
 from vllm.v1.worker.gpu.spec_decode.solospec.routing import (
+    RESERVED_BONUS,
     SharedRouting,
-    select_shared_experts_torch,
 )
 
 MASK = 3
@@ -145,14 +145,18 @@ def test_adapter_settings_load_with_unknown_keys(tmp_path):
         load_settings(str(tmp_path / "missing"))
     # A row weight and the weight power must be finite, a row weight
     # nonnegative.
-    for bad in (
+    bad_settings: list[dict[str, object]] = [
         {"moe_shared_row_weights": [1.0, -1.0]},
         {"moe_shared_row_weights": [1.0, float("nan")]},
         {"moe_shared_weight_power": float("inf")},
-    ):
-        (tmp_path / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": 18, **bad}))
+    ]
+    for i, bad in enumerate(bad_settings):
+        # A folder's settings are read once, so each file has its own folder.
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        (folder / SETTINGS_FILE).write_text(json.dumps({"mask_token_id": 18, **bad}))
         with pytest.raises(ValueError, match=next(iter(bad))):
-            load_settings(str(tmp_path))
+            load_settings(str(folder))
 
 
 # The shared routing of the Nemotron-3.5-Lightning adapter.
@@ -162,22 +166,66 @@ RESERVED = ((1, 2), (0, 2), (2, 1), (3, 1))
 BIAS_OFFSET = 50.0
 
 
+def select_shared_experts_torch(
+    # [num_blocks * block_len, num_experts]
+    logits: torch.Tensor,
+    # [block_len]
+    row_weights: torch.Tensor,
+    # [num_experts]
+    bias: torch.Tensor,
+    # [num_pairs, 2] (row, count)
+    reserved: torch.Tensor,
+    top_k: int,
+    weight_power: float,
+    out_k: int,
+    indices_dtype: torch.dtype,
+    # [num_blocks * block_len]
+    is_padding: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The shared routing rule (`routing.py`) in torch operations: the
+    reference of the kernel."""
+    block_len = row_weights.shape[0]
+    logits = logits.float().view(-1, block_len, logits.shape[-1])
+    probs = logits.sigmoid()
+    bias = bias.float()
+    score = (probs * row_weights[:, None]).sum(dim=1) + bias
+    bonus = torch.zeros_like(score)
+    pairs = reserved.tolist()
+    # Lowest priority first, so that a higher one replaces it.
+    for priority, (row, count) in reversed(list(enumerate(pairs))):
+        own = (probs[:, row] + bias).topk(count).indices
+        bonus.scatter_(1, own, RESERVED_BONUS * (len(pairs) - priority))
+    ids = (score + bonus).topk(top_k).indices[:, None].expand(-1, block_len, -1)
+    log_probs = torch.nn.functional.logsigmoid(logits.gather(2, ids))
+    weights = torch.softmax(weight_power * log_probs, dim=-1)
+    weights, ids = weights.reshape(-1, top_k), ids.reshape(-1, top_k)
+    if is_padding is not None:
+        weights = weights.masked_fill(is_padding[:, None], 0.0)
+        ids = ids.masked_fill(is_padding[:, None], -1)
+    weights = torch.nn.functional.pad(weights, (0, out_k - top_k), value=0.0)
+    ids = torch.nn.functional.pad(ids, (0, out_k - top_k), value=-1)
+    return weights, ids.to(indices_dtype)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
 def test_shared_routing_keeps_the_reserved_experts_of_the_first_rows():
     """The first rows of a block decide how many drafts are accepted, so an
     adapter's settings can reserve places in the block's set for their own
     best experts. The set holds them even when the later rows outvote them,
     also with a large score bias. Each row then weights the set by its own
     scores."""
-    routing = SharedRouting(8, torch.device("cpu"), reserved=RESERVED)
-    bias = torch.full((16,), BIAS_OFFSET)
-    logits = torch.full((16, 16), -5.0)
-    logits[:8, 8:] = torch.arange(8.0, 0.0, -1.0)
+    device = torch.device("cuda")
+    routing = SharedRouting(8, device, reserved=RESERVED)
+    bias = torch.full((16,), BIAS_OFFSET, device=device)
+    logits = torch.full((16, 16), -5.0, device=device)
+    logits[:8, 8:] = torch.arange(8.0, 0.0, -1.0, device=device)
     logits[0, 2], logits[0, 3] = 9.0, 9.5
     logits[1, 0], logits[1, 1] = 9.5, 9.0
     logits[2, 8] = logits[3, 9] = 9.0
     # The second block has no preferences of its own.
-    logits[8:] = torch.arange(16.0, 0.0, -1.0)
-    is_padding = torch.zeros(16, dtype=torch.bool)
+    logits[8:] = torch.arange(16.0, 0.0, -1.0, device=device)
+    is_padding = torch.zeros(16, dtype=torch.bool, device=device)
 
     weights, ids = routing.select(logits, bias, 6, 8, torch.int64, is_padding)
 
@@ -187,18 +235,19 @@ def test_shared_routing_keeps_the_reserved_experts_of_the_first_rows():
     assert ids[8:, :6].sort(dim=-1).values.tolist() == [[0, 1, 2, 3, 4, 5]] * 8
     # Slots past the set get expert -1 with weight 0.
     assert (ids[:, 6:] == -1).all() and not weights[:, 6:].any()
-    torch.testing.assert_close(weights.sum(dim=-1), torch.ones(16))
+    torch.testing.assert_close(weights.sum(dim=-1).cpu(), torch.ones(16))
     assert ids[1, weights[1].argmax()] == 0 and ids[0, weights[0].argmax()] == 3
 
     # Without reserved places, the rows after the first two outvote them.
-    plain = SharedRouting(8, torch.device("cpu"))
+    plain = SharedRouting(8, device)
     _, ids = plain.select(logits, bias, 6, 6, torch.int64, is_padding)
     assert ids[:8].sort(dim=-1).values.tolist() == [[8, 9, 10, 11, 12, 13]] * 8
 
     # Equal scores give equal weights, also with a large weight power.
-    flat = SharedRouting(8, torch.device("cpu"), weight_power=100.0)
-    weights, _ = flat.select(torch.zeros(8, 16), bias, 6, 6, torch.int64, None)
-    torch.testing.assert_close(weights, torch.full((8, 6), 1 / 6))
+    flat = SharedRouting(8, device, weight_power=100.0)
+    logits = torch.zeros(8, 16, device=device)
+    weights, _ = flat.select(logits, bias, 6, 6, torch.int64, None)
+    torch.testing.assert_close(weights.cpu(), torch.full((8, 6), 1 / 6))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -219,8 +268,7 @@ def test_shared_routing_keeps_the_reserved_experts_of_the_first_rows():
 def test_shared_routing_kernel_matches_torch(
     block_len, num_experts, top_k, out_k, reserved
 ):
-    """The Triton kernel computes the rule of `select_shared_experts_torch`,
-    which the draft pass runs on devices without Triton."""
+    """The Triton kernel computes the rule of `select_shared_experts_torch`."""
     torch.manual_seed(0)
     num_rows = 7 * block_len
     # A view at an offset into its buffer, with scores at both limits.
