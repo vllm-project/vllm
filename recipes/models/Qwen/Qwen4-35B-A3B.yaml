@@ -12,6 +12,7 @@ meta:
   performance_headline: "Native NVFP4 K/V cache, about 3.6x smaller than BF16 K/V, with 3B active parameters on a single GPU"
   default_hardware: b300
   default_variant:
+    rtx_5090: nvfp4
     mi350x: bf16
     mi355x: bf16
     m890: bf16
@@ -23,6 +24,7 @@ meta:
     h200: verified
     h100: supported
     rtx_pro_6000: supported
+    rtx_5090: verified
     dgx_spark_gb10: verified
     mi350x: verified
     mi355x: verified
@@ -81,9 +83,19 @@ features:
     description: "Skip the vision encoder for text-only workloads and leave more memory for KV cache"
     args:
       - "--language-model-only"
+  nvfp4_main_kv:
+    label: "NVFP4 main KV"
+    description: "Use FlashInfer Cake NVFP4 main KV on the RTX 5090"
+    hardware:
+      default: unsupported
+      rtx_5090: supported
+    args:
+      - "--kv-cache-dtype"
+      - "nvfp4"
 
 opt_in_features:
   - text_only
+  - nvfp4_main_kv
 
 # vram_minimum_gb: GPU-resident weights x 1.2. The N-gram table stays in host memory.
 variants:
@@ -129,6 +141,38 @@ variants:
           pip: false
           docker:
             vllm_version: "0.34.0"
+  nvfp4:
+    model_id: "RadixArk/Qwen4-35B-A3B-NVFP4"
+    precision: nvfp4
+    vram_minimum_gb: 32
+    supported_hardware: [rtx_5090]
+    supported_frontends: [python]
+    supported_features: [reasoning, spec_decoding, nvfp4_main_kv]
+    description: "RadixArk NVFP4 experts with FP8 N-gram embeddings offloaded to host RAM."
+    docker_image: "vllm/vllm-openai:qwen4@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae"
+    extra_args:
+      - "--revision"
+      - "7d83fac3c8f038eebf69d6373e332853fb5001a7"
+      - "--quantization"
+      - "modelopt_mixed"
+      - "--dtype"
+      - "bfloat16"
+      - "--tool-call-parser"
+      - "qwen4"
+    hardware_overrides:
+      blackwell:
+        extra_args:
+          - "--max-model-len"
+          - "32768"
+          - "--max-num-seqs"
+          - "1"
+          - "--max-num-batched-tokens"
+          - "2048"
+          # Leave headroom for desktop graphics and other GPU allocations.
+          - "--gpu-memory-utilization"
+          - "0.92"
+          - "--kv-cache-dtype"
+          - "fp8"
 default_strategy: single_node_tp
 
 compatible_strategies:
@@ -252,6 +296,23 @@ guide: |
     path, so it stays on for every workload.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
     810E (TP2 with expert parallelism) offers BF16 only.
+
+  ### Single RTX 5090
+
+  The RTX 5090 configuration uses the
+  [RadixArk NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
+  It serves one request at a time with a 32,768-token context, 3-token MTP,
+  and prefix caching. The vision tower stays loaded. The N-gram table takes
+  19.1 GiB of host RAM, with additional RAM needed for the runtime.
+
+  Verified on Linux with NVIDIA driver 595.71.05, CUDA graphs, and a 0.92 GPU
+  memory budget. Both main KV formats completed 32,704 input tokens and 64
+  output tokens per request, with about 2.5–2.9 GiB of device memory left at
+  the sampled peaks. FP8 main KV is the default at this budget because it
+  provided more KV tokens and used less GPU memory. It peaked at 29,636 MiB
+  with 59,941 KV tokens. The **NVFP4 main KV** option used FlashInfer Cake
+  and peaked at 30,044 MiB with 56,880 KV tokens. Both options keep the QSA
+  indexer in FP8.
 
   ## Client usage
 
