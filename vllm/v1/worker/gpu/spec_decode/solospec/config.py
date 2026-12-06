@@ -207,10 +207,16 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """What shapes the compiled draft graphs: the adapter's skipped
-        layers, and the correlator's config and draft length (the adapter path
-        is in the speculator options)."""
-        factors: list[Any] = [self.settings.skip_layers]
+        """What shapes the compiled draft graphs: the adapter's skipped layers,
+        the ranks, scales and adapted modules in its PEFT config (the adapter
+        path is in the speculator options), and the correlator's config and
+        draft length."""
+        peft = json.loads((Path(self.adapter_dir) / "adapter_config.json").read_text())
+        keys = ("r", "lora_alpha", "target_modules", "rank_pattern", "alpha_pattern")
+        factors: list[Any] = [
+            self.settings.skip_layers,
+            {key: peft.get(key) for key in keys},
+        ]
         if (folder := self.correlator_dir) is not None:
             factors += [load_correlator_config(folder), self.num_speculative_tokens]
         return factors
