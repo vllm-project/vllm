@@ -276,3 +276,35 @@ docker run --rm --entrypoint sh vllm/vllm-openai@sha256:63a160daa7b2… -c \
 - TP=3 as a way to make FP8 fit — 16 heads / 2 kv heads not divisible by 3.
 - Any checkpoint keeping the PLE table in bf16 (41 GB) — host-RAM wall on this machine
   (`ldd19`, `Vishva007`, `FlagRelease`, `primitive-ai` non-PLE variants).
+
+## 12. LoRA adapters on Qwen4 (read 2026-12-06 20:5xZ, code-level only, not run)
+
+Fine-tunes of the generation will keep arriving; the ones published as **LoRA adapters**
+can share one served base instead of each needing its own 4-bit checkpoint and window.
+First concrete case: `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` (repo sha
+`afb3ded620`, Apache-2.0, 17.7 MiB; PEFT `r=37`, `lora_alpha=37`,
+`target_modules=["lm_head"]` only, plus a GGUF copy for llama.cpp `--lora`). Its author
+reports fewer Hanzi / English-word slips in non-English answers (German: 1.79 → 0.64 per
+1,000 words), i.e. our old French-answer language-mixing symptom (Sampling section of the
+project CLAUDE.md, history file). Reported numbers, not measured here.
+
+What the pinned image says (CPU-only container, `sha256:63a160daa7b2…`, vLLM
+`0.1.dev26393+gf247de72b`):
+
+- `Qwen4MoeForConditionalGeneration` → `vllm.models.qwen4_exp`; the NVIDIA variant's
+  `Qwen4ExpForCausalLM` declares `SupportsLoRA`, and `Qwen4ExpForConditionalGeneration`
+  inherits from `Qwen3_5ForConditionalGeneration` (Qwen3-VL lineage).
+- `lm_head` LoRA goes through `LogitsProcessorWithLoRA`, which refuses vocabularies
+  above 258,048; Qwen4's is **248,320** (`Qwen/Qwen4-35B-A3B` config) → accepted.
+- The candidate checkpoint (`Tech2wild/…@ee8dacf40c`) lists `lm_head` and
+  `embed_tokens` in its compressed-tensors `ignore` → `lm_head` is plain bf16, so the
+  adapter applies on an unquantized layer. The same fact makes an **offline merge**
+  (`W + (alpha/r)·B·A` on one tensor) a zero-runtime-cost alternative when every request
+  should get it; runtime LoRA keeps it per-request (one served name per adapter).
+
+Test item for the Q87 window, after the acceptance order of §8 passes and never before:
+one extra boot with `--enable-lora --max-lora-rank 64 --lora-modules
+qwen4-mlfix=<adapter peft dir>`; check that it boots, the KV figure versus the boot
+without LoRA, single-stream decode both names, and a French language-leak probe
+(count CJK code points and English words over N answers, both names). Not run; if the
+window is short, it is the first item dropped.
