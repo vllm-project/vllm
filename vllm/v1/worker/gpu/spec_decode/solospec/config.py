@@ -21,6 +21,10 @@ SETTINGS_FILE = "solospec_config.json"
 CORRELATOR_CONFIG_FILE = "config.json"
 CORRELATOR_WEIGHTS_FILE = "model.safetensors"
 
+# The keys of the adapter's PEFT config that set the scale of a LoRA product.
+# The shapes of the factors give the ranks.
+_SCALE_KEYS = ("lora_alpha", "alpha_pattern", "use_rslora")
+
 
 class SoloSpecOptions(BaseModel):
     """The `speculator_options` of SoloSpec."""
@@ -212,19 +216,26 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         spec.speculator_options = options.model_dump()
 
     def hash_factors(self) -> list[Any]:
-        """What shapes the compiled draft graphs: the adapter's skipped layers,
-        the ranks, scales and adapted modules in its PEFT config (the adapter
-        path is in the speculator options), and the correlator's config and
-        draft length."""
-        peft = json.loads((Path(self.adapter_dir) / "adapter_config.json").read_text())
-        keys = ("r", "lora_alpha", "target_modules", "rank_pattern", "alpha_pattern")
-        factors: list[Any] = [
-            self.settings.skip_layers,
-            {key: peft.get(key) for key in keys},
-        ]
-        if (folder := self.correlator_dir) is not None:
-            factors += [load_correlator_config(folder), self.num_speculative_tokens]
-        return factors
+        """What sets the draft model: the adapter's skipped layers, the names
+        and shapes of its LoRA factors, which give the adapted layers and their
+        ranks, the scale settings of its PEFT config (the adapter path is in
+        the speculator options), and the correlator's config and draft length.
+        Reads the tensor file's header only."""
+        # Imported here, as in adapter_dir: every process imports this module.
+        import safetensors
+
+        folder = Path(self.adapter_dir)
+        peft = json.loads((folder / "adapter_config.json").read_text())
+        scale = {key: peft.get(key) for key in _SCALE_KEYS}
+        with safetensors.safe_open(
+            folder / "adapter_model.safetensors", framework="pt"
+        ) as f:
+            names = sorted(f.keys())
+            factors = [(name, f.get_slice(name).get_shape()) for name in names]
+        hashed: list[Any] = [self.settings.skip_layers, scale, factors]
+        if (correlator := self.correlator_dir) is not None:
+            hashed += [load_correlator_config(correlator), self.num_speculative_tokens]
+        return hashed
 
     @property
     def options(self) -> SoloSpecOptions:

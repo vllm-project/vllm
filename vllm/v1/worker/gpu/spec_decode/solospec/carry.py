@@ -48,6 +48,9 @@ class SoloSpecCarry:
             max_num_rows, top_k, dtype=torch.float32, device=device
         )
         self.steps = torch.arange(num_steps, device=device)
+        # The weights of a mask row: all on its first slot.
+        self.first_slot = torch.zeros(top_k, dtype=torch.float32, device=device)
+        self.first_slot[0] = 1.0
         # The logits rows of the current step.
         self.num_rows = 0
 
@@ -61,12 +64,14 @@ class SoloSpecCarry:
         assert n <= self.token_ids.shape[0]
         values, token_ids = torch.topk(logits, self.token_ids.shape[1], dim=-1)
         is_mask = token_ids == self.mask_token_id
-        probs = torch.softmax(values.float().masked_fill(is_mask, -torch.inf), dim=-1)
-        # With top_k=1 the only candidate can be the mask: the row stays a
-        # mask row.
-        only_mask = is_mask.all(dim=-1, keepdim=True)
-        self.token_ids[:n] = token_ids
-        self.probs[:n] = torch.where(only_mask, is_mask.float(), probs)
+        values = values.float().masked_fill(is_mask, -torch.inf)
+        # A row without a candidate other than the mask (top_k=1, or every
+        # other logit is -inf) stays a mask row: the mask token with weight 1.
+        no_candidate = values.isneginf().all(dim=-1, keepdim=True)
+        self.token_ids[:n] = token_ids.masked_fill(no_candidate, self.mask_token_id)
+        self.probs[:n] = torch.where(
+            no_candidate, self.first_slot, torch.softmax(values, dim=-1)
+        )
 
     def block_rows(
         self,
