@@ -414,7 +414,6 @@ def test_dp_timeout_resyncs_cur_all_and_ema(k_slots: int):
             False,
             32,
             0,
-            0,
         )
 
     # Verify rank 0 timed out, flushed EMA, set bit 63, and diverged from peers.
@@ -480,7 +479,6 @@ def test_dp_timeout_resyncs_cur_all_and_ema(k_slots: int):
             False,
             False,
             32,
-            0,
             0,
         )
 
@@ -573,7 +571,6 @@ def test_plan_and_pull(k_slots, mode, num_experts):
         tp,
         tp,
         32,
-        0,
         0,
     )
 
@@ -671,7 +668,6 @@ def test_cuda_graph_safety(k_slots, dtype):
             True,
             32,
             0,
-            0,
         ),
     ]
     for fn in calls:
@@ -696,7 +692,6 @@ def _run_single_layer_plan(
     whole_expert: bool,
     min_quota: int,
     swap_cost: int,
-    swap_cost_floor: int,
 ) -> list[int]:
     eh, k_slots = topo.experts_per_rank, topo.replica_slots_per_rank
     home_slots = torch.tensor(topo.home_slot_map(), dtype=torch.long, device=DEVICE)
@@ -727,7 +722,6 @@ def _run_single_layer_plan(
         whole_expert,
         min_quota,
         swap_cost,
-        swap_cost_floor,
     )
     return [
         e for q, e in enumerate(cur_all[0].cpu().tolist()) if e // eh != q // k_slots
@@ -767,7 +761,6 @@ def test_plan_linear_gate(k_slots: int):
             whole_expert=False,
             min_quota=32,
             swap_cost=0,
-            swap_cost_floor=0,
         )
         assert torch.allclose(ema[0].cpu(), t1.float().cpu(), atol=1e-4)
         _run_single_layer_plan(
@@ -782,7 +775,6 @@ def test_plan_linear_gate(k_slots: int):
             whole_expert=False,
             min_quota=32,
             swap_cost=0,
-            swap_cost_floor=0,
         )
         expected = exp_deff * t1.float().cpu() + t2.float().cpu()
         assert torch.allclose(ema[0].cpu(), expected, atol=1e-2)
@@ -833,7 +825,6 @@ def test_plan_heavy_hitter_tiebreak(k_slots: int, mode: str):
             whole_expert=False,
             min_quota=32,
             swap_cost=400,
-            swap_cost_floor=400,
         )
     else:
         # TP whole-expert path (mtile=True, whole_expert=True, block_m=128):
@@ -857,7 +848,6 @@ def test_plan_heavy_hitter_tiebreak(k_slots: int, mode: str):
             whole_expert=True,
             min_quota=128,
             swap_cost=400,
-            swap_cost_floor=400,
         )
 
     assert replicated == [5]

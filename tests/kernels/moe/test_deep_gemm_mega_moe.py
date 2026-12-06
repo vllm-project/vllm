@@ -11,6 +11,8 @@ import torch
 import torch.nn.functional as F
 
 from vllm.config.load import LoadConfig
+from vllm.config.parallel import EPLBConfig, EPLBMode
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
