@@ -179,8 +179,12 @@ class ErgoMoE(nn.Module):
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
+        ep_size = moe_parallel.ep_size if moe_parallel.ep_size >= 2 else None
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
-            num_experts, self.n_redundant_experts
+            num_experts,
+            self.n_redundant_experts,
+            parallel_config.eplb_config.mode,
+            ep_size=ep_size,
         )
         expert_map = routed_experts.expert_map
         local_physical = (
