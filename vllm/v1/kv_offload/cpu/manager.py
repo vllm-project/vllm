@@ -456,15 +456,15 @@ class CPUOffloadingManager(OffloadingManager):
 
         keys_to_retry: list[OffloadKey] = []
         slabs = self._slabs
-        slab_plan = None
         protected_slabs: set[int] = set()
         if slabs is not None:
             for key in ready_existing_keys:
                 chunk = self._policy.get(key)
                 assert chunk is not None
                 protected_slabs.add(slabs.slab(key, chunk.chunk_id))
-            slab_plan = slabs.plan(keys_to_store, protected_slabs)
-            num_storable_keys = slab_plan[0]
+            num_storable_keys, num_slabs_to_evict, slabs_to_keep = slabs.admit(
+                keys_to_store, protected_slabs
+            )
         else:
             # Offered chunks are not evicted, so they are not room for the offer.
             num_storable_keys = (
@@ -485,7 +485,9 @@ class CPUOffloadingManager(OffloadingManager):
             }
             keys_by_position = sorted(keys_to_store, key=order.__getitem__)
             if slabs is not None:
-                num_storable_keys, _, _ = slabs.plan(keys_by_position, protected_slabs)
+                num_storable_keys, num_slabs_to_evict, slabs_to_keep = slabs.admit(
+                    keys_by_position, protected_slabs
+                )
             # Retry each group from its first key that does not fit, resident
             # keys included, as the connector offers all of them again.
             group_cuts: dict[int, tuple[float, int]] = {}
@@ -506,17 +508,19 @@ class CPUOffloadingManager(OffloadingManager):
                     evicted_keys=[],
                     keys_to_retry=keys_to_retry,
                 )
-            slab_plan = None
+            # The same prefix needs the same slabs in offer order. A retry cut
+            # can remove more keys when it falls within repeated keys.
+            if slabs is not None and len(keys_to_store) != num_storable_keys:
+                num_storable_keys, num_slabs_to_evict, slabs_to_keep = slabs.admit(
+                    keys_to_store, protected_slabs
+                )
 
         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
         evicted: list[tuple[OffloadKey, ChunkStatus]] | None
         if slabs is not None:
-            if slab_plan is None:
-                slab_plan = slabs.plan(keys_to_store, protected_slabs)
-            fitting, fresh, protected_slabs = slab_plan
-            if fitting < len(keys_to_store):
+            if num_storable_keys < len(keys_to_store):
                 return None
-            evicted = self._evict_slabs(fresh - slabs.num_free_slabs, protected_slabs)
+            evicted = self._evict_slabs(num_slabs_to_evict, slabs_to_keep)
         else:
             needed = len(keys_to_store) - self._get_num_free_chunks()
             if needed > self._num_evictable_cache_chunks:

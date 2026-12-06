@@ -3155,7 +3155,7 @@ def test_hybrid_cache_mamba_align_shared_prefix_detection():
     # Create minimal mock with just the needed attributes
     mock = SimpleNamespace(
         block_size=block_size,
-        mamba_block_size=block_size,
+        kv_cache_manager=manager,
         max_num_scheduled_tokens=3 * block_size,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,

@@ -560,20 +560,27 @@ def test_cpu_manager_stores_the_leading_keys_that_fit():
     assert output.keys_to_retry == to_keys([7])
 
 
-def test_cpu_manager_trims_a_store_by_key_position():
+@pytest.mark.parametrize("packed", [False, True])
+def test_cpu_manager_trims_a_store_by_key_position(packed):
     """The keys of the lowest positions are stored, whatever the offer order,
     so that a trimmed store covers the same tokens in every group."""
-    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     ctx = make_req_context("two-groups")
-    keys = to_keys(range(6))
+    keys = to_keys(range(3)) + [make_offload_key(bytes([i]), 1) for i in range(3, 6)]
+    manager = CPUOffloadingManager(
+        num_chunks=2 if packed else 4,
+        cache_policy="lru",
+        slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1}) if packed else None,
+    )
     for key, position in zip(keys, [16, 32, 48, 16, 32, 48]):
         ctx.set_offload_key_position(key, position)
 
     output = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     assert output is not None
-    assert output.keys_to_store == to_keys([0, 1, 3, 4])
-    assert output.keys_to_retry == to_keys([2, 5])
+    stored = [0, 1, 3] if packed else [0, 1, 3, 4]
+    retried = [2, 4, 5] if packed else [2, 5]
+    assert output.keys_to_store == [keys[i] for i in stored]
+    assert output.keys_to_retry == [keys[i] for i in retried]
 
 
 def test_cpu_manager_reports_cache_write_and_read_usage_gauges():

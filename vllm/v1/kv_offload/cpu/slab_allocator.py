@@ -37,10 +37,6 @@ class CPUSlabAllocator:
     def slab(self, key: OffloadKey, slot: int) -> int:
         return slot // self._size_class(key)
 
-    @property
-    def num_free_slabs(self) -> int:
-        return self._pool.free_slab_queue.num_free_blocks
-
     def keys_in_slab(self, slab: int) -> Iterable[OffloadKey]:
         return self._keys[slab]
 
@@ -53,34 +49,30 @@ class CPUSlabAllocator:
         if not self._pins[slab]:
             del self._pins[slab]
 
-    def plan(
+    def admit(
         self, keys: Sequence[OffloadKey], protected_slabs: Iterable[int]
     ) -> tuple[int, int, set[int]]:
-        """Return the fitting prefix, fresh slab count, and slabs to keep."""
-        protected = set(protected_slabs)
-        protected.update(self._pins)
+        """Return how many leading keys fit, slabs to evict, and slabs to keep."""
+        protected = set(protected_slabs).union(self._pins)
         open_slabs = {n: iter(slabs.items()) for n, slabs in self._open.items()}
         remaining: Counter[int] = Counter()
-        fresh = 0
-        for idx, key in enumerate(keys):
+        fresh = admitted = 0
+        for key in keys:
             n = self._size_class(key)
             if not remaining[n]:
-                spare = next(open_slabs[n], None)
-                if spare is None:
-                    if fresh == self.num_slabs - len(protected):
-                        return idx, fresh, protected
+                slab, slots = next(open_slabs[n], (None, ()))
+                if slab not in protected and fresh + len(protected) == self.num_slabs:
+                    break
+                if slab is None:
                     fresh += 1
                     remaining[n] = n
                 else:
-                    slab, slots = spare
-                    if slab not in protected and fresh == self.num_slabs - len(
-                        protected
-                    ):
-                        return idx, fresh, protected
                     protected.add(slab)
                     remaining[n] = len(slots)
             remaining[n] -= 1
-        return len(keys), fresh, protected
+            admitted += 1
+        evictions = max(0, fresh - self._pool.free_slab_queue.num_free_blocks)
+        return admitted, evictions, protected
 
     def allocate(self, key: OffloadKey) -> int:
         n = self._size_class(key)

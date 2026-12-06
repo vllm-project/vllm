@@ -206,6 +206,14 @@ class KVCacheManager:
             if isinstance(manager, FullAttentionManager)
             and manager.block_size == hash_block_size
         ]
+        self.prefill_chunk_alignment = next(
+            (
+                manager.group_block_size
+                for manager in self.coordinator.single_type_managers
+                if isinstance(manager, MambaManager)
+            ),
+            scheduler_block_size,
+        )
         # Alignment of the prefix-cached Mamba states, or None without one.
         self.state_checkpoint_alignment = next(
             (
