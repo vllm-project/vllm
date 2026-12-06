@@ -1605,6 +1605,27 @@ class FlashAttentionImpl(AttentionImpl):
             layer._v_scale,
         )
 
+    def _dequantize_query_for_dcp(
+        self,
+        query: torch.Tensor,
+        q_descale: torch.Tensor | None,
+        cu_seqlens_q: torch.Tensor,
+    ) -> torch.Tensor:
+        # Dequantize the FP8 query back to the model dtype. Only used for
+        # the DCP calls that attend to the unquantized new K/V; the
+        # context part keeps the FP8 query for the FP8 KV cache.
+        if q_descale is None:
+            return query.to(self._dcp_dtype)
+        seq_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+        token_scales = torch.repeat_interleave(q_descale, seq_lens, dim=0)
+        if self.num_heads != self.num_kv_heads:
+            token_scales = token_scales.repeat_interleave(
+                self.num_heads // self.num_kv_heads, dim=1
+            )
+        return (query.to(torch.float32) * token_scales.unsqueeze(-1)).to(
+            self._dcp_dtype
+        )
+
     def _forward_with_dcp(
         self,
         query: torch.Tensor,
@@ -1627,9 +1648,24 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
+        if self.supports_quant_query_input:
+            # The FP8 query cannot attend to the unquantized new K/V
+            # (see #72141): dequantize it for the calls below. The
+            # context part still uses the FP8 query against the FP8
+            # cache. Descale factors only apply to FP8 inputs, so the
+            # dequantized calls pass none.
+            query_new_kv = self._dequantize_query_for_dcp(
+                query, q_descale, cu_seqlens_q
+            )
+            q_descale_new_kv = k_descale_new_kv = v_descale_new_kv = None
+        else:
+            query_new_kv = query
+            q_descale_new_kv = q_descale
+            k_descale_new_kv = k_descale
+            v_descale_new_kv = v_descale
         if attn_metadata.max_dcp_context_kv_len == 0:
             flash_attn_varlen_func(
-                q=query,
+                q=query_new_kv,
                 k=key,
                 v=value,
                 out=output,
@@ -1646,9 +1682,9 @@ class FlashAttentionImpl(AttentionImpl):
                 softcap=self.logits_soft_cap,
                 return_softmax_lse=True,
                 fa_version=self.vllm_flash_attn_version,
-                q_descale=q_descale,
-                k_descale=k_descale,
-                v_descale=v_descale,
+                q_descale=q_descale_new_kv,
+                k_descale=k_descale_new_kv,
+                v_descale=v_descale_new_kv,
                 num_splits=attn_metadata.max_num_splits,
             )
             return output
@@ -1751,7 +1787,7 @@ class FlashAttentionImpl(AttentionImpl):
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
         query_attn_out, query_lse = flash_attn_varlen_func(
-            q=query,
+            q=query_new_kv,
             k=key,
             v=value,
             out=output,
@@ -1766,9 +1802,9 @@ class FlashAttentionImpl(AttentionImpl):
             softcap=self.logits_soft_cap,
             return_softmax_lse=True,
             fa_version=self.vllm_flash_attn_version,
-            q_descale=q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
+            q_descale=q_descale_new_kv,
+            k_descale=k_descale_new_kv,
+            v_descale=v_descale_new_kv,
             num_splits=attn_metadata.max_num_splits,
         )
         assert context_attn_out_cor.shape == query_attn_out.shape
