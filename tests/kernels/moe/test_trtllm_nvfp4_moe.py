@@ -449,6 +449,10 @@ def test_trtllm_fp4_moe_padding_robust(
     inactive. Construct that layout directly, poison the padding rows with
     NaN, and check the valid outputs are finite, bit-identical to a
     zero-padding run, and bit-identical to the unpadded kernel run.
+
+    The kernel also skips single slots (`skips_invalid_expert_ids`): a row
+    whose tail slots are -1 gets the output of a kernel that takes only the
+    row's leading slots.
     """
     set_random_seed(7)
     with set_current_vllm_config(
@@ -581,6 +585,39 @@ def test_trtllm_fp4_moe_padding_robust(
         )
         torch.testing.assert_close(out_poison[:m], out_clean[:m], rtol=0, atol=0)
         torch.testing.assert_close(out_clean[:m], out_unpadded, rtol=0, atol=0)
+
+        assert kernel.fused_experts.skips_invalid_expert_ids()
+        short_topk = topk - 2
+        topk_ids_tail = topk_ids.clone()
+        topk_ids_tail[:, short_topk:] = -1
+        topk_weights_tail = topk_weights.clone()
+        topk_weights_tail[:, short_topk:] = 0
+        out_tail = _run_fp4_padded(
+            kernel,
+            hs_unpadded,
+            scale_unpadded,
+            w1_q,
+            w2_q,
+            topk_weights_tail,
+            topk_ids_tail,
+        )
+        short_kernel = _make_trtllm_fp4_moe_kernel(
+            replace(moe_config, experts_per_token=short_topk),
+            quant_config,
+            per_token_activation=per_token_activation,
+        )
+        out_short = _run_fp4_padded(
+            short_kernel,
+            hs_unpadded,
+            scale_unpadded,
+            w1_q,
+            w2_q,
+            topk_weights[:, :short_topk].contiguous(),
+            topk_ids[:, :short_topk].contiguous(),
+        )
+        assert torch.isfinite(out_tail).all()
+        error = (out_tail.float() - out_short.float()).norm() / out_short.float().norm()
+        assert error < 1e-2, error
 
 
 @torch.inference_mode()
