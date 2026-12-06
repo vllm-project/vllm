@@ -27,13 +27,13 @@ def _arch() -> str | None:
         return "rdna4"
     if 3 <= rdna < 4:  # RDNA3 and RDNA3.5 share the WMMA tier
         return "rdna3"
-    return "cdna3" if get_cdna_version() == 3 else None
+    return "cdna" if get_cdna_version() in (3, 4) else None
 
 
 ARCH = _arch()
 pytestmark = pytest.mark.skipif(
     ARCH is None or (ARCH != "rdna4" and not hasattr(torch.ops._C, "octave_decode")),
-    reason="Octave kernels need RDNA3, RDNA4 or CDNA3",
+    reason="Octave kernels need RDNA3, RDNA4, CDNA3 or CDNA4",
 )
 
 HEAD, ROPE, BLOCK = 256, 64, 16

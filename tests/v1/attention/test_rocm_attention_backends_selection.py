@@ -311,6 +311,22 @@ def test_rdna4_octave_advertises_only_the_supported_head_size(monkeypatch):
     assert RocmOctaveAttentionBackend.get_supported_head_sizes() == [256]
 
 
+@pytest.mark.parametrize("cdna", [3, 4])
+def test_cdna_octave_selects_mfma_tier(monkeypatch, cdna):
+    """CDNA3 (gfx942) and CDNA4 (gfx950) share the MFMA kernels."""
+    from vllm.platforms import rocm
+    from vllm.v1.attention.backends import rocm_octave_attn
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: cdna)
+    monkeypatch.setattr(rocm, "get_rdna_version", lambda: 0.0)
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: False)
+    backend = rocm_octave_attn.RocmOctaveAttentionBackend
+    assert backend.supports_compute_capability(None)
+    assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBHNC,)
+    assert rocm_octave_attn._kernel_tier() == "mfma"
+
+
 @pytest.mark.parametrize("head_dim,rope_dim", [(128, 32), (256, 32), (256, 128)])
 def test_qsa_octave_spec_selection_rejects_unsupported_geometry(
     monkeypatch, head_dim, rope_dim

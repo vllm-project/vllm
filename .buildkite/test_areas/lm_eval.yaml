@@ -1280,7 +1280,7 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-turboquant-t3nc-rocm.txt
 
-# Octave kernels are built only for gfx942 and gfx1100, so this runs on MI300.
+# Octave kernels are built only for gfx942, gfx950, gfx1100 and gfx1151.
 - label: ":amd: (MI300 DPX) LM Eval Octave KV Cache"
   key: amd-lm-eval-octave-mi300
   automatic_shard: true
@@ -1300,6 +1300,30 @@ steps:
   - vllm/v1/attention/selector.py
   - vllm/platforms/rocm.py
   commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-octave.txt
+
+- label: ":amd: (MI355) Octave KV Cache Kernels and LM Eval"
+  key: amd-lm-eval-octave-mi355
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 45
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - csrc/attention/octave
+  - tests/kernels/attention/test_rocm_octave.py
+  - tests/evals/gsm8k/
+  - tests/utils.py
+  - tests/conftest.py
+  - vllm/v1/attention/backends/rocm_octave_attn.py
+  - vllm/v1/attention/ops/rocm_octave.py
+  - vllm/v1/attention/selector.py
+  - vllm/platforms/rocm.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_octave.py
   - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=tests/evals/gsm8k/configs/models-octave.txt
 
 - label: ":nvidia: (H100) [Nightly] GPQA Eval (GPT-OSS)"
