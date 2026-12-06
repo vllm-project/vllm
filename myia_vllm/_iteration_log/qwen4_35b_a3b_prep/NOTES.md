@@ -247,7 +247,7 @@ path. Those are window facts, and the profile keeps them as first-boot knobs
 
 | What | How to see it | Wake-up criterion |
 |---|---|---|
-| A release carrying `Qwen4MoeForConditionalGeneration` | `gh api search/code -f q='Qwen4Moe repo:vllm-project/vllm'`; releases list | total_count > 0 on main, or a release tag > v0.34.0 whose notes mention Qwen4 |
+| A release carrying `Qwen4MoeForConditionalGeneration` | `gh api repos/vllm-project/vllm/releases?per_page=3` | a release tag > v0.34.0 (none on 2026-12-06 20:4xZ). **On main since 2026-12-04 17:23:16Z**: #71659 merged as `937ab3837e` (read 2026-12-06; this row said "open" until then). Our fork `main` predates it (it has the `Qwen4Exp*` classes only, 197 commits behind `upstream/main`), so a fork sync brings the alias; nightly images built after the merge carry it |
 | A Qwen4 ~27B (or any smaller/dense Qwen4) | `curl 'https://huggingface.co/api/models?author=Qwen&search=Qwen4'` | any new Qwen4 repo under author `Qwen` |
 | An NVIDIA AWQ/W4A16 with provenance (RedHatAI, cyankiwi, unsloth) | same search, filter `compressed-tensors`/`awq`/`nvfp4` | a 4-bit checkpoint whose README states the calibration and tool |
 | The `qwen4` image rebuild | `curl https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/qwen4` | digest != `sha256:63a160daa7b2…` ⇒ re-probe before any use |
@@ -308,3 +308,12 @@ qwen4-mlfix=<adapter peft dir>`; check that it boots, the KV figure versus the b
 without LoRA, single-stream decode both names, and a French language-leak probe
 (count CJK code points and English words over N answers, both names). Not run; if the
 window is short, it is the first item dropped.
+
+## 13. Second W4A16 candidate seen (2026-12-06 20:4xZ, config read only)
+
+`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` @ `784582e8f6` (created
+2026-12-04 20:19Z, 97 downloads): `quant_method=auto-round` 0.17.0, int4 sym, group 128,
+`packing_format=auto_round:auto_gptq`, gates and hyper-connection weights kept at 16 bit.
+Unlike the Tech2wild candidate it names its tool. It would go through vLLM's
+auto-round/GPTQ-Marlin path rather than compressed-tensors. Not downloaded and not
+probed in the pinned image. It is the fallback if Tech2wild fails gate 2 of §8.
