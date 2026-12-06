@@ -9343,3 +9343,86 @@ def test_scheduler_budget_rpcs_need_dev_mode(monkeypatch):
     executor.collective_rpc.assert_called_once_with(
         "drain_flight_recorder", None, (), None
     )
+
+
+def test_cached_kv_waiting_request_reserves_its_tail_budget():
+    """A waiting request with cached KV must get enough budget to be admitted
+    mid-prefill instead of waiting for the running chunked prefill to finish."""
+    scheduler = create_scheduler(max_num_batched_tokens=1024, max_model_len=2048)
+    long_req = create_requests(num_requests=1, num_tokens=2048)[0]
+    scheduler.add_request(long_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[long_req.request_id] == 1024
+
+    cached_req = create_requests(num_requests=1, num_tokens=10, req_ids=["cached"])[0]
+    cached_req.num_computed_tokens = 5
+    scheduler.add_request(cached_req)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[long_req.request_id] == 1019
+    assert output.num_scheduled_tokens["cached"] == 5
+
+
+def test_waiting_reservation_never_starves_running_decode():
+    """Running decode requests must keep their full token budget even when many
+    waiting requests are queued behind a running chunked prefill."""
+    scheduler = create_scheduler(
+        max_num_seqs=8, max_num_batched_tokens=512, max_model_len=2048
+    )
+    decode_req = create_requests(num_requests=1, num_tokens=16, req_ids=["dec"])[0]
+    prefill_req = create_requests(num_requests=1, num_tokens=1500, req_ids=["pf"])[0]
+    scheduler.add_request(decode_req)
+    scheduler.add_request(prefill_req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["dec"] == 16
+    assert output.num_scheduled_tokens["pf"] == 496
+    # Advance decode_req into decode phase (is_prefill_chunk == False).
+    decode_req.append_output_token_ids(1)
+
+    for i in range(6):
+        w = create_requests(num_requests=1, num_tokens=256, req_ids=[f"w{i}"])[0]
+        scheduler.add_request(w)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["dec"] == 1
+    assert any(f"w{i}" in output.num_scheduled_tokens for i in range(6))
+
+
+def test_inflight_remote_kv_load_does_not_reserve_budget():
+    """An in-flight async KV load not yet in finished_recving_kv_req_ids cannot
+    be promoted this step and must not reserve budget from a running prefill."""
+    scheduler = create_scheduler(max_num_batched_tokens=1024, max_model_len=2048)
+    long_req = create_requests(num_requests=1, num_tokens=2048)[0]
+    scheduler.add_request(long_req)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[long_req.request_id] == 1024
+
+    inflight = create_requests(num_requests=1, num_tokens=64, req_ids=["inflight"])[0]
+    inflight.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.waiting.add_request(inflight)
+
+    output = scheduler.schedule()
+    # Model len cap leaves 1 token out (2048 - 1024 - 1 = 1023).
+    assert output.num_scheduled_tokens[long_req.request_id] == 1023
+    assert "inflight" not in output.num_scheduled_tokens
+
+
+def test_reply_first_held_warmup_does_not_reserve_budget():
+    """Under reply_first, a held-back warm-up request must not reserve budget
+    away from a running reply's prefill."""
+    scheduler = create_scheduler(max_num_batched_tokens=1024, max_model_len=2048)
+    assert scheduler.reply_first
+    scheduler.prefill_graph_sizes = ()
+    budgets.set_scheduler_budgets(scheduler, holdback_s=60.0)
+    long_reply = create_requests(num_requests=1, num_tokens=2048, req_ids=["reply"])[0]
+    scheduler.add_request(long_reply)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["reply"] == 1024
+
+    (warmup,) = _warmups("warmup", num_tokens=256)
+    scheduler.add_request(warmup)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["reply"] == 1023
+    assert "warmup" not in output.num_scheduled_tokens

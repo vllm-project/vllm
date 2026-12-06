@@ -887,3 +887,21 @@ def test_stale_prebuilt_cuda_so_falls_through_to_versioned_symbol(tmp_path):
     loaded = fns["_load_cuda_launcher"]()
     assert loaded is rebuilt_fn
     assert len(loaded.argtypes) == 10
+
+
+def test_gemma4_post_attn_nvfp4_fusion_packaged_and_not_splitting_op():
+    cu_path = KERNEL_PATH.with_name("gemma4_post_attn_nvfp4_fusion.cu")
+    py_path = KERNEL_PATH.with_name("gemma4_post_attn_nvfp4_fusion.py")
+    assert cu_path.is_file(), f"Missing {cu_path}"
+    assert py_path.is_file(), f"Missing {py_path}"
+    symbol = next(
+        ast.literal_eval(n.value)
+        for n in ast.parse(py_path.read_text()).body
+        if isinstance(n, ast.Assign)
+        and getattr(n.targets[0], "id", "") == "_CUDA_LAUNCHER_SYMBOL"
+    )
+    assert symbol == "launch_gemma4_post_attn_pre_ff_nvfp4_v1"
+    assert f"int {symbol}(" in cu_path.read_text()
+    # Must never split PIECEWISE CUDA graphs.
+    comp_text = (ROOT / "vllm/config/compilation.py").read_text()
+    assert "gemma4_post_attn_pre_ff_nvfp4" not in comp_text

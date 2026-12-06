@@ -20,6 +20,7 @@ import os
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_scaled_fp4_mm
@@ -1159,13 +1160,18 @@ def _build_kernel_cls():
 _COMPILED_CACHE: dict[tuple, object] = {}
 
 
+def _gemma4_pdl_enabled() -> bool:
+    return envs.VLLM_GEMMA4_PDL
+
+
 def _get_compiled_gelu_nvfp4_gemm(
     mma_tiler_mn: tuple[int, int],
     cluster_shape_mn: tuple[int, int],
     l2_policy: str | None,
     device_index: int,
 ):
-    key = (device_index, mma_tiler_mn, cluster_shape_mn, l2_policy)
+    enable_pdl = _gemma4_pdl_enabled()
+    key = (device_index, mma_tiler_mn, cluster_shape_mn, l2_policy, enable_pdl)
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1181,7 +1187,7 @@ def _get_compiled_gelu_nvfp4_gemm(
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         use_prefetch=False,
-        enable_pdl=False,
+        enable_pdl=enable_pdl,
         mma_inst_tile_k=4,
         b_l2_evict_first=(l2_policy == "b_ef"),
         a_l2_evict_last=(l2_policy == "ab_el"),
@@ -1230,10 +1236,11 @@ def _get_compiled_gelu_nvfp4_gemm(
         )
 
     l2_tag = l2_policy or "none"
+    pdl_tag = "pdl1" if enable_pdl else "pdl0"
     disk_name = (
         f"gelu_nvfp4_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
-        f"_l2{l2_tag}_mac{max_active_clusters}"
+        f"_l2{l2_tag}_{pdl_tag}_mac{max_active_clusters}"
     )
     compiled = build_and_load_cute_dsl_kernel(
         "mallow_gelu_nvfp4_gemm",

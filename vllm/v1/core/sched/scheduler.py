@@ -953,6 +953,85 @@ class Scheduler(SchedulerInterface):
             else min(512, max(1, token_budget // 16))
         )
 
+        # A running chunked prefill spends the whole step budget every step, so
+        # the waiting loop is skipped until it ends. Reserve min(uncached
+        # tokens, one share) per waiting request that can actually be admitted
+        # this step (capped at available active-request slots), and apply the
+        # reservation only to running prefill chunks so active decode requests
+        # are never starved.
+        reserved_budget = 0
+        num_active_reqs = len(self.running) + self.num_waiting_for_streaming_input
+        admittable_slots = self.max_num_active_reqs - num_active_reqs
+        if (
+            admittable_slots > 0
+            and token_budget > 0
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
+            # Under PAUSED_NEW only KV-holding requests drain; queued ones stay put.
+            reservation_queues: tuple[tuple[RequestQueue, bool], ...] = (
+                ((self.kv_holding_waiting, True), (self.waiting, False))
+                if self._pause_state == PauseState.UNPAUSED
+                else ((self.kv_holding_waiting, True),)
+            )
+            running_loras: set[int] = set()
+            if self.lora_config:
+                running_loras = {
+                    req.lora_request.lora_int_id
+                    for req in self.running
+                    if req.lora_request and req.lora_request.lora_int_id > 0
+                }
+            res_warmup_slots = (
+                sum(
+                    req.prefill_only
+                    for req in itertools.chain(self.running, self.kv_holding_waiting)
+                )
+                if self.reply_first
+                else 0
+            )
+            reservable_reqs: list[Request] = []
+            for queue, from_kv_holding in reservation_queues:
+                for request in queue:
+                    if not self._is_reservable_waiting_request(
+                        request,
+                        running_loras=running_loras,
+                        from_kv_holding=from_kv_holding,
+                        reply_work=reply_work,
+                        warmup_slots=res_warmup_slots,
+                        warmup_tokens=warmup_tokens,
+                        holdback_s=holdback_s,
+                        scheduled_timestamp=scheduled_timestamp,
+                    ):
+                        continue
+                    reservable_reqs.append(request)
+                    if (
+                        self.reply_first
+                        and request.prefill_only
+                        and not from_kv_holding
+                    ):
+                        res_warmup_slots += 1
+                    if len(reservable_reqs) >= admittable_slots:
+                        break
+                if len(reservable_reqs) >= admittable_slots:
+                    break
+            if reservable_reqs:
+                fair_share = input_budget // (num_running + len(reservable_reqs))
+                for request in reservable_reqs:
+                    remaining = max(
+                        0, request.num_tokens_with_spec - request.num_computed_tokens
+                    )
+                    cap = (
+                        min(fair_share, warmup_tokens)
+                        if (self.reply_first and reply_work and request.prefill_only)
+                        else fair_share
+                    )
+                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        # A load that finished this step can only be promoted if
+                        # the waiting loop runs, which needs a nonzero budget.
+                        reserved_budget += max(1, min(remaining, cap))
+                    else:
+                        reserved_budget += min(remaining, cap)
+                reserved_budget = min(reserved_budget, token_budget)
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -1019,6 +1098,10 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - request_draft_slots
             )
+            if reserved_budget > 0 and request.is_prefill_chunk:
+                num_new_tokens = min(
+                    num_new_tokens, max(0, token_budget - reserved_budget)
+                )
 
             if limit_warmup:
                 num_new_tokens = min(num_new_tokens, warmup_tokens)
@@ -4062,6 +4145,57 @@ class Scheduler(SchedulerInterface):
                 owners.discard(req_id)
                 if not owners:
                     del self._inflight_kv_load_hashes[h]
+
+    def _is_reservable_waiting_request(
+        self,
+        request: Request,
+        *,
+        running_loras: set[int],
+        from_kv_holding: bool,
+        reply_work: bool,
+        warmup_slots: int,
+        warmup_tokens: int,
+        holdback_s: float,
+        scheduled_timestamp: float,
+    ) -> bool:
+        """Whether the waiting loop could schedule this request in this step.
+
+        Read-only mirror of the skips the waiting loop applies; promoting a
+        blocked request there mutates its state, so it cannot be reused here.
+        Reserving budget for a request the loop will skip only starves running
+        prefills.
+        """
+        if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            return False
+        if (
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and request.request_id not in self.finished_recving_kv_req_ids
+        ):
+            return False
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            struct_output_req = request.structured_output_request
+            if (
+                not struct_output_req
+                or struct_output_req.grammar is None
+                or isinstance(struct_output_req.grammar, Exception)
+            ):
+                return False
+        if self.reply_first and request.prefill_only:
+            if not from_kv_holding and warmup_slots >= self.reply_first_prefill_slots:
+                return False
+            if reply_work and (
+                not warmup_tokens
+                or scheduled_timestamp - request.reply_first_queued_at < holdback_s
+            ):
+                return False
+        if request.num_stale_output_tokens and not request.drop_stale_output:
+            return False
+        return not (
+            self.lora_config
+            and request.lora_request
+            and len(running_loras) == self.lora_config.max_loras
+            and request.lora_request.lora_int_id not in running_loras
+        )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if

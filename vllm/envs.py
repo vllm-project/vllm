@@ -181,6 +181,8 @@ if TYPE_CHECKING:
     VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = False
     VLLM_GEMMA4_K_EQ_V_SINGLE_STORE: bool = False
     VLLM_GEMMA4_H512_2CTA_PREFILL: bool = False
+    VLLM_GEMMA4_PDL: bool = True
+    VLLM_GEMMA4_FUSE_A8_NVFP4: bool = True
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1597,6 +1599,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GEMMA4_H512_2CTA_PREFILL": lambda: bool(
         int(os.getenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0"))
     ),
+    # Enable SM100 Programmatic Dependent Launch (PDL) on Gemma 4 custom
+    # fusion kernels (default on; set 0 to disable for A/B debugging).
+    "VLLM_GEMMA4_PDL": lambda: os.getenv("VLLM_GEMMA4_PDL", "1") != "0",
+    # Fuse Gemma 4 post_attention_layernorm + residual_add +
+    # pre_feedforward_layernorm + NVFP4 activation quantization into one
+    # SM100+ CUDA+PDL kernel feeding NVFP4 gate_up_proj (default on).
+    "VLLM_GEMMA4_FUSE_A8_NVFP4": lambda: (
+        os.getenv("VLLM_GEMMA4_FUSE_A8_NVFP4", "1") != "0"
+    ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high
@@ -2562,6 +2573,8 @@ def compile_factors() -> dict[str, object]:
         # Picks a kernel inside the attention op, which compiled graphs call
         # opaquely; the dev-mode switch changes it at runtime anyway.
         "VLLM_GEMMA4_H512_2CTA_PREFILL",
+        # Runtime CUDA/CuTe-DSL launch attribute only; FX graph is unchanged.
+        "VLLM_GEMMA4_PDL",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",

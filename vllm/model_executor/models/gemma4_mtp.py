@@ -34,6 +34,10 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.fusion.gemma4_post_attn_nvfp4_fusion import (
+    is_gemma4_post_attn_pre_ff_nvfp4_available,
+    maybe_gemma4_post_attn_pre_ff_nvfp4,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -357,6 +361,9 @@ class Gemma4MTPDecoderLayer(nn.Module):
         )
 
         self.register_buffer("layer_scalar", torch.ones(1))
+        self._fuse_post_attn_nvfp4 = is_gemma4_post_attn_pre_ff_nvfp4_available(
+            self.hidden_size
+        )
 
     def forward(
         self,
@@ -374,11 +381,21 @@ class Gemma4MTPDecoderLayer(nn.Module):
             **kwargs,
         )
 
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states, residual = self.pre_feedforward_layernorm(
-            hidden_states, residual
-        )
-        hidden_states = self.mlp(hidden_states)
+        if self._fuse_post_attn_nvfp4:
+            mlp_input, residual = maybe_gemma4_post_attn_pre_ff_nvfp4(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+                self.mlp.gate_up_proj,
+            )
+            hidden_states = self.mlp(mlp_input)
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states, residual = self.pre_feedforward_layernorm(
+                hidden_states, residual
+            )
+            hidden_states = self.mlp(hidden_states)
 
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = hidden_states + residual

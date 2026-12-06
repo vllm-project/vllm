@@ -11,8 +11,17 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 namespace {
+
+static bool gemma4_pdl_enabled() {
+    static const bool enabled = []() {
+        const char* env = getenv("VLLM_GEMMA4_PDL");
+        return env == nullptr || env[0] != '0';
+    }();
+    return enabled;
+}
 
 __device__ __forceinline__ float rcp_approx(float x) {
     float out;
@@ -74,6 +83,10 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
     const int64_t group = (k_tile << 2) + tx;
     const int64_t num_groups = d >> 4;
     const bool valid_group = group < num_groups;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
 
     const float global_scale = __ldg(global_scale_ptr);
     const float rcp_global_scale = rcp_approx(global_scale);
@@ -163,6 +176,57 @@ __global__ void gelu_tanh_mul_nvfp4_quant_kernel(
         reinterpret_cast<uint4*>(tile_ptr)[ty] =
             make_uint4(sf_words[0], sf_words[1], sf_words[2], sf_words[3]);
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <bool APPROX_TANH>
+static void launch_gelu_impl(
+    const dim3& grid,
+    const dim3& block,
+    cudaStream_t stream,
+    const __nv_bfloat16* x_ptr,
+    uint8_t* packed_ptr,
+    uint8_t* sf_ptr,
+    const float* global_scale_ptr,
+    int64_t num_rows,
+    int64_t d,
+    int64_t num_k_tiles,
+    bool gate_up_interleaved) {
+    if (gemma4_pdl_enabled()) {
+        cudaLaunchConfig_t config{};
+        config.gridDim = grid;
+        config.blockDim = block;
+        config.dynamicSmemBytes = 0;
+        config.stream = stream;
+        cudaLaunchAttribute attrs[1];
+        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[0].val.programmaticStreamSerializationAllowed = 1;
+        config.attrs = attrs;
+        config.numAttrs = 1;
+        cudaLaunchKernelEx(
+            &config,
+            gelu_tanh_mul_nvfp4_quant_kernel<APPROX_TANH>,
+            x_ptr,
+            packed_ptr,
+            sf_ptr,
+            global_scale_ptr,
+            num_rows,
+            d,
+            num_k_tiles,
+            gate_up_interleaved);
+    } else {
+        gelu_tanh_mul_nvfp4_quant_kernel<APPROX_TANH><<<grid, block, 0, stream>>>(
+            x_ptr,
+            packed_ptr,
+            sf_ptr,
+            global_scale_ptr,
+            num_rows,
+            d,
+            num_k_tiles,
+            gate_up_interleaved);
+    }
 }
 
 }  // namespace
@@ -187,24 +251,20 @@ extern "C" void launch_gelu_tanh_mul_nvfp4_quant_v2(
                     1);
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (approx_tanh) {
-        gelu_tanh_mul_nvfp4_quant_kernel<true><<<grid, block, 0, stream>>>(
+        launch_gelu_impl<true>(
+            grid, block, stream,
             reinterpret_cast<const __nv_bfloat16*>(x_ptr),
             reinterpret_cast<uint8_t*>(packed_ptr),
             reinterpret_cast<uint8_t*>(sf_ptr),
             global_scale_ptr,
-            num_rows,
-            d,
-            num_k_tiles,
-            gate_up_interleaved != 0);
+            num_rows, d, num_k_tiles, gate_up_interleaved != 0);
     } else {
-        gelu_tanh_mul_nvfp4_quant_kernel<false><<<grid, block, 0, stream>>>(
+        launch_gelu_impl<false>(
+            grid, block, stream,
             reinterpret_cast<const __nv_bfloat16*>(x_ptr),
             reinterpret_cast<uint8_t*>(packed_ptr),
             reinterpret_cast<uint8_t*>(sf_ptr),
             global_scale_ptr,
-            num_rows,
-            d,
-            num_k_tiles,
-            gate_up_interleaved != 0);
+            num_rows, d, num_k_tiles, gate_up_interleaved != 0);
     }
 }

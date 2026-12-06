@@ -57,6 +57,10 @@ from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_qu
 from vllm.model_executor.layers.fusion.gelu_nvfp4_gemm_cute_dsl import (
     is_fused_gate_up_gelu_nvfp4_supported,
 )
+from vllm.model_executor.layers.fusion.gemma4_post_attn_nvfp4_fusion import (
+    is_gemma4_post_attn_pre_ff_nvfp4_available,
+    maybe_gemma4_post_attn_pre_ff_nvfp4,
+)
 from vllm.model_executor.layers.fusion.gemma4_qkv_fusion import (
     _load_qkv_single_store_launcher,
     is_gemma4_qkv_fusion_supported,
@@ -476,7 +480,7 @@ class Gemma4MLP(nn.Module):
         ):
             self.gate_up_proj._interleave_gate_up_16 = True
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         if getattr(self.gate_up_proj, "_gate_up_interleaved_16", False):
             qa_in = as_quantized_activation(x, kNvfp4Dynamic)
             if qa_in is not None:
@@ -1152,6 +1156,10 @@ class Gemma4DecoderLayer(nn.Module):
 
         # Layer scalar (loaded from checkpoint) — applies to ALL text layers
         self.register_buffer("layer_scalar", torch.ones(1))
+        # Resolve SM100 CUDA post-attn+pre-ff+NVFP4 kernel outside torch.compile.
+        self._fuse_post_attn_nvfp4 = is_gemma4_post_attn_pre_ff_nvfp4_available(
+            self.hidden_size
+        )
 
     def forward(
         self,
@@ -1198,13 +1206,22 @@ class Gemma4DecoderLayer(nn.Module):
         residual: torch.Tensor,
         per_layer_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        hidden_states = self.post_attention_layernorm(hidden_states)
-
         # MLP runs unconditionally (same inputs for MoE and non-MoE).
-        hidden_states, residual = self.pre_feedforward_layernorm(
-            hidden_states, residual
-        )
-        hidden_states = self.mlp(hidden_states)
+        if self._fuse_post_attn_nvfp4:
+            mlp_input, residual = maybe_gemma4_post_attn_pre_ff_nvfp4(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+                self.mlp.gate_up_proj,
+            )
+            hidden_states = self.mlp(mlp_input)
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states, residual = self.pre_feedforward_layernorm(
+                hidden_states, residual
+            )
+            hidden_states = self.mlp(hidden_states)
 
         if self.enable_moe_block:
             assert self.post_feedforward_layernorm_1 is not None
