@@ -17,12 +17,12 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
-    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     RocmDotScaledMxfp8LinearKernel,
@@ -135,7 +135,12 @@ def takes_rocm_mxfp8_input(linear: nn.Module) -> bool:
     return (
         get_input_quant_key(linear) == kMxfp8Dynamic
         and isinstance(
-            kernel, (RocmDotScaledMxfp8LinearKernel, AiterFlyDSLMxfp8LinearKernel)
+            kernel,
+            (
+                RocmDotScaledMxfp8LinearKernel,
+                AiterFlyDSLMxfp8LinearKernel,
+                AiterTritonMxfp8LinearKernel,
+            ),
         )
         and kernel.supports_quantized_input(linear)
     )
@@ -477,7 +482,9 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
         quant_method = super()._get_quant_method(prefix, quant_config, moe_config)
         if not isinstance(quant_method, Mxfp4MoEMethod):
             raise ValueError("Heterogeneous fusion requires MXFP4 routed experts.")
-        return DeepseekV4HeterogeneousMxfp4MoEMethod(moe_config)
+        return DeepseekV4HeterogeneousMxfp4MoEMethod(
+            moe_config, activation_key=quant_method.activation_key
+        )
 
     @torch.no_grad()
     def prepare_heterogeneous_shared_expert(self) -> None:
@@ -787,12 +794,8 @@ class DeepseekV4MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
-        self.tp_rank = get_tensor_model_parallel_rank()
         assert config.n_routed_experts % self.tp_size == 0
-
         self.n_local_experts = config.n_routed_experts // self.tp_size
-        self.experts_start_idx = self.tp_rank * self.n_local_experts
-        self.experts_end_idx = self.experts_start_idx + self.n_local_experts
 
         if self.use_mega_moe:
             parallel_config = vllm_config.parallel_config

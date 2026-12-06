@@ -305,7 +305,6 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size

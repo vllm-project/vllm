@@ -956,6 +956,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: Some("hash-1".to_string()),
+            is_metadata_only: false,
         }];
         let mut request = sample_request();
         request.mm_features = Some(features.clone());
@@ -994,6 +995,7 @@ mod tests {
                         is_embed: None,
                     },
                     mm_hash: Some("hash-1".to_string()),
+                    is_metadata_only: false,
                 }]);
             }
             lower_text_request(

@@ -331,8 +331,7 @@ def workspace_init():
     reset_workspace_manager()
 
 
-@pytest.fixture
-def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+def narrow_dummy_fp8_init(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep dummy FP8 weights within +-1, as before full-range dummy FP8 codes.
 
     For tests that compare dummy-weight outputs of paths that are not bitwise
@@ -355,6 +354,11 @@ def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(dummy_loader, "initialize_single_dummy_weight", initialize)
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+
+@pytest.fixture
+def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    narrow_dummy_fp8_init(monkeypatch)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -606,6 +610,11 @@ class HfRunner:
                         "cuda", torch.accelerator.current_device_index()
                     ),
                 }
+
+            # aiter-rope launches on the wrong GPU when the model is split across
+            # devices: https://github.com/huggingface/kernels-community/pull/1406
+            if current_platform.is_rocm() and model_kwargs.get("device_map") == "auto":
+                model_kwargs = {**model_kwargs, "use_kernels": False}
 
             model = cast(
                 nn.Module,
@@ -1796,6 +1805,30 @@ def _find_free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@pytest.fixture
+def reserve_ports():
+    """Return a function that holds free loopback ports until teardown.
+
+    Releasing a probe socket before the engine binds lets any other
+    ephemeral bind or connect (NIXL/UCX, torch.distributed, another engine)
+    take the port. The held sockets set `SO_REUSEADDR` and never listen, so
+    the kernel skips their ports for ephemeral allocation while libzmq, which
+    also sets `SO_REUSEADDR`, can still bind them.
+    """
+    with contextlib.ExitStack() as stack:
+
+        def reserve(count: int) -> list[int]:
+            ports = []
+            for _ in range(count):
+                sock = stack.enter_context(socket.socket())
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", 0))
+                ports.append(sock.getsockname()[1])
+            return ports
+
+        yield reserve
 
 
 class LocalAssetServer:
