@@ -188,8 +188,10 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
-        # Called when an allocation is short; returns True only if it can now proceed.
-        self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        # On a shortfall, return the planned primary-pool slabs fulfilled or None.
+        self.reclaim_blocks: Callable[[str, int, int, int, int], int | None] | None = (
+            None
+        )
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -631,40 +633,42 @@ class KVCacheManager:
 
         # Keep reserved blocks and the watermark free for other requests.
         headroom = reserved_blocks + watermark_blocks
-        reclaim_blocks = self.reclaim_blocks
-        while True:
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=num_tokens_need_slot,
-                new_computed_blocks=new_computed_block_list,
-                num_encoder_tokens=num_encoder_tokens,
-                total_computed_tokens=num_local_computed_tokens
-                + num_external_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                prefill_end=prefill_end,
-                num_prompt_tokens=request.num_prompt_tokens,
-                slab_reservations=slab_reservations,
-            )
-            available_blocks = self.block_pool.get_num_free_blocks() - headroom
-            deficit = max(
-                num_blocks_to_allocate - available_blocks, full_sequence_shortfall
-            )
-            if deficit <= 0:
-                break
+        computed_tokens = num_local_computed_tokens + num_external_computed_tokens
+        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=num_tokens_need_slot,
+            new_computed_blocks=new_computed_block_list,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=computed_tokens,
+            num_local_computed_tokens=num_local_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            prefill_end=prefill_end,
+            num_prompt_tokens=request.num_prompt_tokens,
+            slab_reservations=slab_reservations,
+        )
+        available_blocks = self.block_pool.get_num_free_blocks() - headroom
+        deficit = max(
+            num_blocks_to_allocate - available_blocks, full_sequence_shortfall
+        )
+        if deficit > 0:
             # Blocks taken by the hook could evict this request's untouched hits.
-            if (
-                reclaim_blocks is None
-                or any(new_computed_block_list)
-                or not reclaim_blocks(request.request_id, deficit, available_blocks)
-            ):
+            if self.reclaim_blocks is None or any(new_computed_block_list):
                 return None
-            if slab_reservations is None:
-                break
-
-            # Recount once with the updated open slabs and full sequence funded.
-            reclaim_blocks = None
-            full_sequence_shortfall = 0
+            fulfilled = self.reclaim_blocks(
+                request.request_id,
+                deficit,
+                available_blocks,
+                computed_tokens,
+                num_local_computed_tokens,
+            )
+            if fulfilled is None:
+                return None
+            if slab_reservations is not None:
+                slab_reservations[self.block_pool.blocks_per_slab] -= fulfilled
+                num_blocks_to_allocate -= fulfilled
+                available_blocks = self.block_pool.get_num_free_blocks() - headroom
+                if num_blocks_to_allocate > available_blocks:
+                    return None
 
         budget = (
             self.block_pool.slab_pool.limit_allocations(
