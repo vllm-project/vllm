@@ -243,7 +243,7 @@ def logprob_errors(a: list, b: list) -> tuple[torch.Tensor, torch.Tensor, list]:
 # Past twice the floor, the largest and the mean |logprob| difference of DCP's
 # decode rows from TP's on the greedy tokens both runs agree on; and at least
 # 1 / n of the greedy tokens agree.
-DCP_DECODE_BOUNDS = {"auto": (0.1, 0.02, 2), "nvfp4": (0.5, 0.1, 4)}
+DCP_DECODE_BOUNDS = {"auto": (0.1, 0.02, 2), "nvfp4": (0.1, 0.02, 2)}
 
 
 @pytest.mark.parametrize(
@@ -285,11 +285,11 @@ def test_sdsa_engine_dcp(tmp_path, monkeypatch, kv_cache_dtype) -> None:
     its NVFP4 cache, and the ranks merge by LSE, in FULL decode CUDA graphs
     with MTP. Only the token prefill core reads NVFP4 K/V, so the floor holds
     its run-to-run differences. Each rank rounds P to E4M3 against the running
-    maxima of its own keys (BF16 K/V: to BF16), so decode rows move further:
-    at most 0.5 (0.1 on average) past twice the floor, with at least a quarter
-    of the greedy tokens agreeing. After the runs every worker's SDSA layers
-    still decode NVFP4 K/V from the cache, under DCP with every head of a row
-    in one request."""
+    maxima of its own keys (BF16 K/V: to BF16), yet its decode rows stay within
+    the BF16 bounds: 0.1 (0.02 on average) past twice the floor, with at least
+    half of the greedy tokens agreeing. After the runs every worker's SDSA
+    layers still decode NVFP4 K/V from the cache, under DCP with every head of
+    a row in one request."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     nvfp4 = kv_cache_dtype == "nvfp4"
