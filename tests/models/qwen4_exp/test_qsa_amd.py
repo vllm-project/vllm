@@ -923,20 +923,21 @@ class _SplitKLaunchSpy:
     "num_rows,num_query_heads,num_kv_heads,rdna4_profile,shared_profile",
     [
         # Ids give programs (rows x KV heads); profiles are (block_n, warps,
-        # splits). RDNA4: decode (<= 32 programs) aims at 256 programs with
-        # four warps, larger sizes at 2048 programs with two warps, 64 splits
-        # at most, rounded up to a power of two.
+        # splits). RDNA4: up to 128 programs aims at 256 programs (four warps
+        # up to 32 programs, two above), larger sizes at 2048 programs with
+        # two warps, 64 splits at most, rounded up to a power of two.
         pytest.param(1, 8, 1, (16, 4, 64), (16, 4, 64), id="tp2_p1"),
         pytest.param(8, 8, 1, (16, 4, 32), (16, 4, 64), id="tp2_p8"),
         pytest.param(32, 8, 1, (16, 4, 8), (64, 2, 8), id="tp2_p32"),
-        pytest.param(128, 8, 1, (16, 2, 16), (64, 2, 8), id="tp2_p128"),
+        pytest.param(64, 8, 1, (16, 2, 4), (64, 2, 8), id="tp2_p64"),
+        pytest.param(128, 8, 1, (16, 2, 2), (64, 2, 8), id="tp2_p128"),
         pytest.param(256, 8, 1, (16, 2, 8), (64, 2, 8), id="tp2_p256"),
         pytest.param(512, 8, 1, (16, 2, 4), (64, 2, 4), id="tp2_p512"),
         pytest.param(520, 8, 1, (16, 2, 4), (64, 2, 1), id="tp2_p520"),
         pytest.param(1024, 8, 1, (16, 2, 2), (64, 2, 1), id="tp2_p1024"),
         pytest.param(2048, 8, 1, (16, 2, 1), (64, 2, 1), id="tp2_p2048"),
         pytest.param(8, 16, 2, (16, 4, 16), (16, 4, 32), id="tp1_p16"),
-        pytest.param(64, 4, 1, (16, 2, 32), (64, 2, 8), id="tp4_p64"),
+        pytest.param(64, 4, 1, (16, 2, 4), (64, 2, 8), id="tp4_p64"),
     ],
 )
 def test_qsa_sparse_paged_attention_rdna4_launch_profile(

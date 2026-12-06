@@ -1259,13 +1259,13 @@ def qsa_sparse_paged_attention(
             target_splits = triton.next_power_of_2(-(-1024 // base_programs))
             partial_warps = 4
     elif on_rdna4():
-        # Measured on R9700 (gfx1201): 16-wide tiles win at every size, decode
-        # (<= 32 programs) wants about 256 programs, prefill about 2048.
+        # Measured on R9700 (gfx1201): 16-wide tiles win at every size, up to
+        # 128 programs (batched decode) want about 256 programs, prefill about
+        # 2048; four warps only pay off up to 32 programs.
         block_n = 16
-        decode = base_programs <= 32
-        programs = 256 if decode else 2048
+        programs = 256 if base_programs <= 128 else 2048
         target_splits = min(64, triton.next_power_of_2(-(-programs // base_programs)))
-        partial_warps = 4 if decode else 2
+        partial_warps = 4 if base_programs <= 32 else 2
     # The shared profiles were tuned on GB300 for the Qwen-Air TP1, TP2, and TP4
     # attention shapes. Narrow tiles favor decode; wide tiles improve throughput
     # for prefill.
