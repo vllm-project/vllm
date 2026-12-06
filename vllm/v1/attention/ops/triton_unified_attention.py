@@ -1339,6 +1339,11 @@ def unified_attention(
             tuned_large_head = True
     # SM12x uses the 4-warp BLOCK_M=32 launch for full attention over a quantized
     # KV cache; shorter queries and unquantized caches can be slower with it.
+    # BLOCK_M=32 also halves the grid, so SM12x needs enough query rows (tokens x
+    # query heads on this rank) to fill the SMs: a 170-SM RTX 5090 is slower below
+    # ~12k rows (few heads per rank, e.g. under tensor parallelism) and faster from
+    # there on.
+    num_query_rows = q.shape[0] * num_query_heads
     if (
         not tuned_large_head
         and head_size == 256
@@ -1354,6 +1359,7 @@ def unified_attention(
                 and kv_quant_mode != KVQuantMode.NONE
                 and max_seqlen_q >= 512
                 and window_size[0] < 0
+                and num_query_rows >= 72 * current_platform.num_compute_units()
             )
         )
     ):

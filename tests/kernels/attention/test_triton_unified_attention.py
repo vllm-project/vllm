@@ -1121,7 +1121,7 @@ def test_triton_unified_attn_sliding_window_ignores_nan_outside_window(
     [
         [(1, 1328), (5, 18), (129, 463)],
         [(1, 523), (1, 37), (1, 2011)],
-        [(512, 1328)],
+        [(4096, 4608)],
     ],
 )
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
