@@ -109,6 +109,7 @@ from vllm.config.observability import DetailedTraceModules
 from vllm.config.parallel import (
     All2AllBackend,
     DataParallelBackend,
+    DataParallelLBMode,
     DBOSchedule,
     DCPCommBackend,
     DistributedExecutorBackend,
@@ -540,6 +541,7 @@ class EngineArgs:
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
+    data_parallel_lb_mode: DataParallelLBMode = ParallelConfig.data_parallel_lb_mode
     data_parallel_backend: DataParallelBackend = ParallelConfig.data_parallel_backend
     enable_hc_sp: bool = ParallelConfig.enable_hc_sp
     enable_expert_parallel: bool = ParallelConfig.enable_expert_parallel
@@ -1314,6 +1316,10 @@ class EngineArgs:
             help="Run a node-local supervisor that launches one external-LB API "
             "server per local data parallel rank and exposes aggregated health on "
             "a supervisor port.",
+        )
+        parallel_group.add_argument(
+            "--data-parallel-lb-mode",
+            **parallel_kwargs["data_parallel_lb_mode"],
         )
         parallel_group.add_argument("--enable-hc-sp", **parallel_kwargs["enable_hc_sp"])
         parallel_group.add_argument(
@@ -2639,6 +2645,7 @@ class EngineArgs:
             ),
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
+            data_parallel_lb_mode=self.data_parallel_lb_mode,
             is_moe_model=model_config.is_moe,
             enable_hc_sp=self.enable_hc_sp,
             enable_expert_parallel=self.enable_expert_parallel,
