@@ -192,7 +192,7 @@ def hc_down_silu(
         LoRA activations [M, rank] and injection logits [M, hc].
 
     """
-    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] <= 4)
+    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] <= 3)
     output = kernel(x, weight)
     return output[:, :rank], output[:, rank : rank + hc]
 
@@ -213,8 +213,8 @@ def request_hc_down_silu_warmup(
     if not current_platform.has_device_capability(90) or k % 8 != 0:
         return
     m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
-    # M <= 4 dispatches to the weight-prefetching PDL variant.
-    prefetch_ms = {1, 2, 3, 4}
+    # M <= 3 dispatches to the weight-prefetching PDL variant.
+    prefetch_ms = {1, 2, 3}
     _get_kernel(rank, hc, k, True).request_warmup(m_set & prefetch_ms)
     _get_kernel(rank, hc, k).request_warmup(m_set - prefetch_ms)
 
