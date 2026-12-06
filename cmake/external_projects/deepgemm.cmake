@@ -27,14 +27,34 @@ if(DEEPGEMM_SRC_DIR)
   set(deepgemm_SOURCE_DIR "${DEEPGEMM_SRC_DIR}")
   message(STATUS "DeepGEMM using local DEEPGEMM_SRC_DIR: ${deepgemm_SOURCE_DIR}")
 else()
-  # Keep in sync with tools/install_deepgemm.sh
   set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/vllm-project/DeepGEMM.git")
-  # Pinned to the fork's dev branch: upstream 2.8.0 plus the SM120
-  # port, the SM90 paged-MQA kv_block=32/next_n=4 port, configurable SwiGLU
-  # alpha/beta, and SiTU for FP8/FP4 Mega MoE. Also includes the CUDA 12.x
-  # layout header fix from vllm-project/DeepGEMM#12.
-  # TORCH_LIBRARY build with a CPython 3.10 stable-ABI floor.
-  set(_DEEPGEMM_UPSTREAM_TAG "1e1842a833699298f7afc02eefb2ed168fff6938")
+  # Pinned to the fork's dev branch: upstream's 26/09/30 release (2.8.1)
+  # plus the SM120 port, the SM90 paged-MQA kv_block=32/next_n=4 port,
+  # configurable SwiGLU alpha/beta, SiTU for FP8/FP4 Mega MoE, and NVFP4
+  # Mega MoE, plus swiglustep for BF16/FP8/NVFP4 Mega MoE and F8_128x4
+  # SFs for the FP8 einsum output (vllm-project/DeepGEMM#40), plus
+  # fp4_fp4_mega_moe and fused post-expert RMSNorm for Muse Spark Open
+  # (vllm-project/DeepGEMM#39), and the MX MegaMoE alignment fix
+  # (vllm-project/DeepGEMM#43), plus the restored FP32 MQA logits and their
+  # `logits_dtype` switch (vllm-project/DeepGEMM#46) and the mega_mhc
+  # CUDA-graph replay barrier fix (vllm-project/DeepGEMM#48), plus the SM90
+  # FP8 x FP4 Mega MoE kernel (vllm-project/DeepGEMM#44) and the MegaMoE
+  # combine-readiness fix under CUDA graph replay (vllm-project/DeepGEMM#59),
+  # plus the SM90 paged-MQA metadata kernel compiled once for every batch size
+  # (vllm-project/DeepGEMM#63), the SM90 mHC prenorm GEMM WGMMA register
+  # reuse fix (vllm-project/DeepGEMM#64), and the SM90 FP8 Mega MoE kernel
+  # with 128x128 block scales (vllm-project/DeepGEMM#57), plus the SM90 Mega
+  # MoE task-group L1 warmup deadlock fix (vllm-project/DeepGEMM#66),
+  # upstream's 26/11/26 release (2.9.4, vllm-project/DeepGEMM#71), the SM90
+  # `__fmul2_rn` and SM120 epilogue `apply_values` build fixes
+  # (vllm-project/DeepGEMM#72, #73), the fork code moved into
+  # `deep_gemm/mega_moe/` (vllm-project/DeepGEMM#78), SM100 Mega MoE relu2,
+  # per-expert post-expert RMSNorm and BF16 shared experts
+  # (vllm-project/DeepGEMM#79), 2 KiB dispatch pulls for SM90 FP8 Mega MoE
+  # (vllm-project/DeepGEMM#70), and the device-only `fast_exp_ftz` fix for
+  # the nvcc AOT host pass (vllm-project/DeepGEMM#82).
+  # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
+  set(_DEEPGEMM_UPSTREAM_TAG "e9ba7349966c8fb96d89a2d3475d36d7b62feb7c")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)
@@ -65,28 +85,13 @@ endif()
 # DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
 # and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
 # arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
-set(DEEPGEMM_SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
-  list(APPEND DEEPGEMM_SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-      list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.7f")
-    endif()
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "10.0a")
-  endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0f")
-  else()
-    list(APPEND DEEPGEMM_SUPPORT_ARCHS "12.0a" "12.1a")
-  endif()
-endif()
-
-cuda_archs_loose_intersection(DEEPGEMM_ARCHS
-  "${DEEPGEMM_SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
+  12.3: 9.0a
+  12.8: 10.0a 12.0a 12.1a
+  12.9: 10.0f # overrides 10.0a
+  13.0: 12.0f # overrides 12.0a 12.1a
+  13.4: 10.7f
+)
 
 if(DEEPGEMM_ARCHS)
   message(STATUS "DeepGEMM CUDA architectures: ${DEEPGEMM_ARCHS}")
@@ -146,6 +151,7 @@ if(DEEPGEMM_ARCHS)
   #
   install(FILES
     "${deepgemm_SOURCE_DIR}/deep_gemm/__init__.py"
+    "${deepgemm_SOURCE_DIR}/deep_gemm/locality_domain.py"
     DESTINATION vllm/third_party/deep_gemm
     COMPONENT _deep_gemm_C)
 
@@ -166,6 +172,11 @@ if(DEEPGEMM_ARCHS)
 
   install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega/"
     DESTINATION vllm/third_party/deep_gemm/mega
+    COMPONENT _deep_gemm_C
+    FILES_MATCHING PATTERN "*.py")
+
+  install(DIRECTORY "${deepgemm_SOURCE_DIR}/deep_gemm/mega_moe/"
+    DESTINATION vllm/third_party/deep_gemm/mega_moe
     COMPONENT _deep_gemm_C
     FILES_MATCHING PATTERN "*.py")
 

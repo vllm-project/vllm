@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,10 +18,12 @@ from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -32,7 +35,7 @@ BASE_MODEL_PATHS = [
 ]
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
@@ -42,6 +45,7 @@ class MockModelConfig:
     task = "generate"
     runner_type = "generate"
     model = MODEL_NAME
+    served_model_name = MODEL_NAME
     tokenizer = MODEL_NAME
     trust_remote_code = False
     tokenizer_mode = "auto"
@@ -69,12 +73,12 @@ class MockModelConfig:
         return self.diff_sampling_param or {}
 
 
-@dataclass
+@dataclass(slots=True)
 class MockParallelConfig:
     _api_process_rank: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
@@ -87,7 +91,9 @@ def _build_renderer(model_config: MockModelConfig):
     )
 
 
-def _build_serving_chat(engine: AsyncLLM) -> OpenAIServingChat:
+def _build_serving_chat(
+    engine: AsyncLLM, monkeypatch: pytest.MonkeyPatch
+) -> OpenAIServingChat:
     models = OpenAIServingModels(
         engine_client=engine,
         base_model_paths=BASE_MODEL_PATHS,
@@ -96,8 +102,6 @@ def _build_serving_chat(engine: AsyncLLM) -> OpenAIServingChat:
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_chat = OpenAIServingChat(
@@ -106,8 +110,6 @@ def _build_serving_chat(engine: AsyncLLM) -> OpenAIServingChat:
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     async def _fake_preprocess_chat(*args, **kwargs):
@@ -117,14 +119,16 @@ def _build_serving_chat(engine: AsyncLLM) -> OpenAIServingChat:
             [{"prompt_token_ids": [1, 2, 3]}],
         )
 
-    serving_chat.online_renderer.preprocess_chat = AsyncMock(
-        side_effect=_fake_preprocess_chat
+    monkeypatch.setattr(
+        serving_chat.online_renderer,
+        "preprocess_chat",
+        AsyncMock(side_effect=_fake_preprocess_chat),
     )
     return serving_chat
 
 
 @pytest.mark.asyncio
-async def test_chat_error_non_stream():
+async def test_chat_error_non_stream(monkeypatch: pytest.MonkeyPatch):
     """Test finish_reason='error' returns 500 InternalServerError (non-streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -132,7 +136,7 @@ async def test_chat_error_non_stream():
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat = _build_serving_chat(mock_engine, monkeypatch)
 
     completion_output = CompletionOutput(
         index=0,
@@ -173,14 +177,16 @@ async def test_chat_error_non_stream():
 
 
 @pytest.mark.asyncio
-async def test_openai_chat_keeps_mm_cache_for_engine_execution():
+async def test_openai_chat_keeps_mm_cache_for_engine_execution(
+    monkeypatch: pytest.MonkeyPatch,
+):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat = _build_serving_chat(mock_engine, monkeypatch)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -190,13 +196,14 @@ async def test_openai_chat_keeps_mm_cache_for_engine_execution():
     result = await serving_chat.render_chat_request(request)
 
     assert isinstance(result, tuple)
-    assert (
-        serving_chat.online_renderer.preprocess_chat.call_args.kwargs["skip_mm_cache"]
-        is False
-    )
+    preprocess_chat = serving_chat.online_renderer.preprocess_chat
+    assert isinstance(preprocess_chat, AsyncMock)
+    assert preprocess_chat.call_args.kwargs["skip_mm_cache"] is False
 
 
-def _build_serving_render(engine: AsyncLLM) -> ServingRender:
+def _build_serving_render(
+    engine: AsyncLLM, monkeypatch: pytest.MonkeyPatch
+) -> ServingRender:
     models = OpenAIServingModels(
         engine_client=engine,
         base_model_paths=BASE_MODEL_PATHS,
@@ -205,8 +212,6 @@ def _build_serving_render(engine: AsyncLLM) -> ServingRender:
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -218,21 +223,25 @@ def _build_serving_render(engine: AsyncLLM) -> ServingRender:
             [{"prompt_token_ids": [1, 2, 3]}],
         )
 
-    serving_render.online_renderer.preprocess_chat = AsyncMock(
-        side_effect=_fake_preprocess_chat
+    monkeypatch.setattr(
+        serving_render.online_renderer,
+        "preprocess_chat",
+        AsyncMock(side_effect=_fake_preprocess_chat),
     )
     return serving_render
 
 
 @pytest.mark.asyncio
-async def test_renderer_only_chat_request_skips_mm_cache():
+async def test_renderer_only_chat_request_skips_mm_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_render = _build_serving_render(mock_engine)
+    serving_render = _build_serving_render(mock_engine, monkeypatch)
 
     request = ChatCompletionRequest(
         model=MODEL_NAME,
@@ -241,16 +250,16 @@ async def test_renderer_only_chat_request_skips_mm_cache():
 
     result = await serving_render.render_chat_request(request)
 
+    assert not isinstance(result, ErrorResponse)
     assert result.token_ids == [1, 2, 3]
-    assert (
-        serving_render.online_renderer.preprocess_chat.call_args.kwargs["skip_mm_cache"]
-        is True
-    )
+    preprocess_chat = serving_render.online_renderer.preprocess_chat
+    assert isinstance(preprocess_chat, AsyncMock)
+    assert preprocess_chat.call_args.kwargs["skip_mm_cache"] is True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_usage", [False, True])
-async def test_chat_error_stream(include_usage: bool):
+async def test_chat_error_stream(include_usage: bool, monkeypatch: pytest.MonkeyPatch):
     """Test finish_reason='error' returns 500 InternalServerError (streaming)."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -258,7 +267,7 @@ async def test_chat_error_stream(include_usage: bool):
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat = _build_serving_chat(mock_engine, monkeypatch)
 
     completion_output_1 = CompletionOutput(
         index=0,
@@ -320,6 +329,7 @@ async def test_chat_error_stream(include_usage: bool):
 
     response = await serving_chat.create_chat_completion(request)
 
+    assert isinstance(response, AsyncGenerator)
     chunks = []
     async for chunk in response:
         chunks.append(chunk)
@@ -333,7 +343,9 @@ async def test_chat_error_stream(include_usage: bool):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_usage", [False, True])
-async def test_chat_error_stream_first_chunk(include_usage: bool):
+async def test_chat_error_stream_first_chunk(
+    include_usage: bool, monkeypatch: pytest.MonkeyPatch
+):
     """An error before the first token must reach the streaming client."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -341,7 +353,7 @@ async def test_chat_error_stream_first_chunk(include_usage: bool):
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat = _build_serving_chat(mock_engine, monkeypatch)
 
     completion_output = CompletionOutput(
         index=0,
@@ -380,6 +392,7 @@ async def test_chat_error_stream_first_chunk(include_usage: bool):
 
     response = await serving_chat.create_chat_completion(request)
 
+    assert isinstance(response, AsyncGenerator)
     chunks = []
     async for chunk in response:
         chunks.append(chunk)
@@ -540,16 +553,25 @@ def test_json_schema_response_format_missing_schema():
         )
 
 
+@pytest.fixture
+def mm_policy_renderer():
+    renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), MockParallelConfig()), tokenizer=None
+    )
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_mm_processor_kwargs_by_default(
+    mm_policy_renderer,
+):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -568,22 +590,15 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_media_io_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_media_io_kwargs_by_default(mm_policy_renderer):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -599,19 +614,16 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
-def test_trust_request_mm_kwargs_opt_in_allows_overrides():
-    from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
-
-    validate_request_mm_kwargs(
+def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
+    mm_policy_renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+    )
+    mm_policy_renderer.validate_request_mm_kwargs(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
-        trust_request_mm_kwargs=True,
     )
 
 
@@ -693,4 +705,15 @@ def test_non_numeric_logprobs_rejected(field_name):
             model=MODEL_NAME,
             messages=[{"role": "user", "content": "hello"}],
             **{field_name: "2"},
+        )
+
+
+@pytest.mark.parametrize("field_name", ["prompt_logprobs", "top_logprobs"])
+@pytest.mark.parametrize("value", [1.5, -0.5, True, False])
+def test_non_integer_logprobs_rejected(field_name, value):
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            **{field_name: value},
         )

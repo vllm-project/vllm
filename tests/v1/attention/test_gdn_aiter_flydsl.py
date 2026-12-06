@@ -15,6 +15,11 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.platforms import current_platform
 
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="AITER FlyDSL GDN prefill is ROCm-only",
+)
+
 
 def _make_config(
     *,
@@ -35,7 +40,7 @@ def _make_config(
     )
 
 
-def _resolve_on_rocm(config, *, kernels_available: bool = True):
+def _resolve_on_rocm(config, *, kernels_available: bool = True, mi3xx: bool = True):
     with (
         patch.object(
             qwen_gdn_linear_attn.current_platform, "is_rocm", return_value=True
@@ -45,6 +50,8 @@ def _resolve_on_rocm(config, *, kernels_available: bool = True):
             "is_gdn_flydsl_prefill_available",
             return_value=kernels_available,
         ),
+        patch("vllm.platforms.rocm.on_mi3xx", return_value=mi3xx),
+        patch("vllm.platforms.rocm.on_gfx1151", return_value=False),
     ):
         return _resolve_gdn_prefill_backend(config)
 
@@ -72,16 +79,38 @@ def test_resolve_aiter_flydsl_gdn_prefill_backend(
     assert active == expected
 
 
-def test_kda_style_model_cannot_select_flydsl():
+@pytest.mark.parametrize(
+    "mi3xx,kernels_available,head_k_dim,expected",
+    [
+        (True, True, 128, "aiter_flydsl"),
+        (False, True, 128, "triton"),
+        (True, False, 128, "triton"),
+        (True, True, 64, "triton"),
+    ],
+)
+def test_auto_defaults_to_aiter_flydsl(
+    mi3xx: bool, kernels_available: bool, head_k_dim: int, expected: str
+):
+    """Under auto, FlyDSL is the default only where it was validated and the
+    model and build can serve it; everything else stays on Triton."""
+    config = _make_config(backend="auto", head_k_dim=head_k_dim)
+
+    assert _resolve_on_rocm(
+        config, kernels_available=kernels_available, mi3xx=mi3xx
+    ) == ("auto", expected)
+
+
+@pytest.mark.parametrize("backend", ["aiter_flydsl", "auto"])
+def test_kda_style_model_cannot_select_flydsl(backend: str):
     """Kimi K3 KDA reports head dims through linear_attn_config, not these.
 
     Its builder overrides _build_chunk_metadata, which the AITER path skips,
     so this pins the reason the two never meet: the resolver turns the model
     down before the builder is ever constructed.
     """
-    config = _make_config(head_k_dim=None, head_v_dim=None)
+    config = _make_config(backend=backend, head_k_dim=None, head_v_dim=None)
 
-    assert _resolve_on_rocm(config) == ("aiter_flydsl", "triton")
+    assert _resolve_on_rocm(config) == (backend, "triton")
 
 
 @pytest.mark.parametrize("on_rocm", [True, False], ids=["kernels_missing", "not_rocm"])
@@ -109,26 +138,31 @@ def test_explicit_aiter_flydsl_fails_closed(on_rocm: bool):
 
 
 def _flydsl_prefill_unavailable() -> bool:
-    return (
-        not current_platform.is_rocm()
-        or not rocm_aiter_ops.is_gdn_flydsl_prefill_available()
-    )
+    if not current_platform.is_rocm():
+        return True
+    from vllm.platforms.rocm import on_mi3xx
+
+    return not on_mi3xx() or not rocm_aiter_ops.is_gdn_flydsl_prefill_available()
 
 
 @pytest.mark.skipif(
     _flydsl_prefill_unavailable(),
-    reason="needs ROCm with the AITER FlyDSL GDN prefill kernels installed",
+    reason="needs gfx942/gfx950 with the AITER FlyDSL GDN prefill kernels installed",
 )
 @pytest.mark.parametrize(
     "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32_state", "bf16_state"]
 )
-def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype):
+@pytest.mark.parametrize("in_place", [False, True], ids=["alloc", "in_place"])
+def test_aiter_flydsl_prefill_matches_triton_reference(
+    state_dtype: torch.dtype, in_place: bool
+):
     """Run both prefill paths on device and compare.
 
     The reference is the same AITER entry point with the FlyDSL prepare and K5
     kernels switched off, so the only thing that differs between the two calls
     is the kernels this backend exists to select. The state dtype follows
-    --mamba-ssm-cache-dtype, which may be float32 or bfloat16.
+    --mamba-ssm-cache-dtype, which may be float32 or bfloat16. With
+    `in_place`, the output is written into the caller's `core_attn_out`.
     """
     from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
@@ -181,15 +215,30 @@ def test_aiter_flydsl_prefill_matches_triton_reference(state_dtype: torch.dtype)
         use_prepare_flydsl=False,
         **shared,
     )
+    core_attn_out = torch.empty_like(v) if in_place else None
     flydsl_out, flydsl_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
         None,
         initial_state=initial_state.clone(),
         aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
             seq_lens, cu_seqlens=cu_seqlens
         ),
+        core_attn_out=core_attn_out,
         **shared,
     )
 
+    if core_attn_out is not None:
+        assert flydsl_out.data_ptr() == core_attn_out.data_ptr()
+        alloc_out, alloc_state = ChunkGatedDeltaRule.forward_aiter_flydsl(
+            None,
+            initial_state=initial_state.clone(),
+            aiter_prefill_metadata=rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                seq_lens, cu_seqlens=cu_seqlens
+            ),
+            **shared,
+        )
+        # Writing in place changes where the output goes, not a single bit.
+        torch.testing.assert_close(flydsl_out, alloc_out, rtol=0, atol=0)
+        torch.testing.assert_close(flydsl_state, alloc_state, rtol=0, atol=0)
     assert flydsl_state.dtype == state_dtype
     torch.testing.assert_close(
         flydsl_out.float(), reference_out.float(), rtol=2e-2, atol=2e-2

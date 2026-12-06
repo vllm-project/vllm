@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from collections.abc import Iterator
 
 import torch
 
@@ -21,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     backend_to_kernel_cls,
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
+    triton_weight,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
@@ -38,13 +41,22 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+from vllm.model_executor.layers.quantization.online.requantization import (
+    is_requantization_source,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+    dequantize_mxfp4_moe_weights,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    is_layer_skipped,
+)
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
+    move_parameter,
     replace_parameter,
     set_weight_attrs,
 )
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -113,7 +125,7 @@ class Mxfp4Config(QuantizationConfig):
 class GptOssMxfp4Config(Mxfp4Config):
     """MXFP4 config for GPT-OSS checkpoints.
 
-    Checkpoints carry ``"quant_method": "mxfp4"`` in their JSON config.
+    Checkpoints carry `"quant_method": "mxfp4"` in their JSON config.
     override_quantization_method() maps that to the canonical internal name
     so that the rest of the loading path uses "gpt_oss_mxfp4" consistently.
     """
@@ -352,6 +364,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
                 _cache_permute_indices=self._cache_permute_indices,
+                activation=self.moe.activation,
             )
         )
 
@@ -363,8 +376,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w13_weight_scale", w13_scale)
             replace_parameter(layer, "w2_weight_scale", w2_scale)
         else:
-            layer.w13_weight = w13
-            layer.w2_weight = w2
+            layer.w13_weight_triton = w13
+            layer.w2_weight_triton = w2
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
@@ -384,6 +397,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.keep_constants(layer)
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
@@ -426,6 +440,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             gemm1_beta=1.0,
             swiglu_limit=7.0,
             layer=layer,
+            moe_config=self.moe,
         )
 
     def apply(
@@ -441,8 +456,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,
@@ -464,8 +479,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply_monolithic(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             router_logits=router_logits,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
@@ -476,11 +491,13 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
             routing_sink=layer.routing_sink,
+            input_ids=input_ids,
+            hash_indices_table=layer.hash_indices_table,
         )
 
 
 def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
-    """Route Kimi-K3 weight-only MXFP4 SiTU MoE to AITER A16W4 on gfx950."""
+    """Route Kimi-K3 weight-only MXFP4 SiTU MoE to AITER SiTUv2 on gfx950."""
     from vllm.platforms import current_platform
 
     if not current_platform.is_rocm():
@@ -498,68 +515,33 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
     )
 
 
-def _use_k3_situ_int4_gfx942(moe: FusedMoEConfig) -> bool:
-    """Opt-in gfx942 MXFP4-to-int4 requant for Kimi-K3 SiTU experts."""
-    from vllm.platforms import current_platform
-
-    if not current_platform.is_rocm():
-        return False
-    from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.platforms.rocm import on_gfx942
-
-    return (
-        rocm_aiter_ops.is_fused_moe_enabled()
-        and on_gfx942()
-        and moe.activation == MoEActivation.SITU
-        and moe.activation_situ_linear_beta is not None
-        and _moe_weight_override_is_int4()
-    )
-
-
-def _moe_weight_override_is_int4() -> bool:
-    """True when --quantization-config.moe.weight int4_per_group_32 was set."""
-    from vllm.config import get_current_vllm_config
-
-    vllm_config = get_current_vllm_config()
-    if vllm_config is None:
-        return False
-    quant_args = getattr(vllm_config.model_config, "quantization_config", None)
-    moe_spec = getattr(quant_args, "moe", None)
-    weight = getattr(moe_spec, "weight", None)
-    if weight is None:
-        return False
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kInt4Static32,
-    )
-
-    return weight == kInt4Static32
-
-
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
     supports_pre_processed_weights = True
 
-    def __init__(self, moe: FusedMoEConfig):
+    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        self.is_k3_situ_aiter = _use_k3_situ_aiter(moe)
-        self.is_k3_situ_int4_gfx942 = _use_k3_situ_int4_gfx942(moe)
+        # Activation quantization the checkpoint declares or defaults to, with
+        # any user override applied. Only backends that pick their activation
+        # format from the layer (Humming, AITER w4a16) consume it.
+        self.activation_key = activation_key
+        # A requantization source only dequantizes its weights.
+        self.is_k3_situ_aiter = (
+            _use_k3_situ_aiter(moe) and not is_requantization_source()
+        )
         self.experts_cls: type[mk.FusedMoEExperts] | None
-        if self.is_k3_situ_aiter or self.is_k3_situ_int4_gfx942:
+        if self.is_k3_situ_aiter:
+            from vllm._aiter_ops import rocm_aiter_ops
+
             self.mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
             self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
-            if self.is_k3_situ_int4_gfx942:
-                logger.warning_once(
-                    "Requantizing Kimi-K3 MXFP4 experts to groupwise int4 "
-                    "for gfx942. This conversion is lossy and was explicitly "
-                    "enabled by --quantization-config.moe.weight "
-                    "int4_per_group_32."
-                )
-            else:
-                logger.info_once("Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE.")
-            from vllm._aiter_ops import rocm_aiter_ops
+            logger.info_once(
+                "Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 "
+                "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
+                rocm_aiter_ops.get_fused_moe_situv2_activation(),
+            )
 
             if rocm_aiter_ops.is_fused_moe_situv2_enabled():
                 # a16w4 does not read this bound. Force 0 so leftover a8w4
@@ -567,9 +549,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # TODO: Remove once AITER takes this as a kernel argument.
                 os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
         else:
-            self.mxfp4_backend, self.experts_cls = select_deepseek_v4_mxfp4_moe_backend(
-                moe
-            )
+            self.mxfp4_backend, self.experts_cls = self._select_backend()
 
         self.max_capture_size = moe.max_capture_size
 
@@ -579,6 +559,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # Used for triton kernel precision configs
         self.w13_precision_config = None
         self.w2_precision_config = None
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_deepseek_v4_mxfp4_moe_backend(self.moe)
 
     @property
     def supports_eplb(self) -> bool:
@@ -822,28 +807,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 _cache_permute_indices=self._cache_permute_indices,
                 activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+                activation_key=self.activation_key,
             )
         )
 
         # For TRITON backends, weights are wrapped tensors from triton_kernels
         # that don't support .detach(). Manually assign parameters.
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        uses_triton_weight_format = self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        )
-        if not uses_triton_weight_format:
+        if self.mxfp4_backend not in TRITON_BACKENDS:
             replace_parameter(layer, "w13_weight", w13)
             replace_parameter(layer, "w2_weight", w2)
             replace_parameter(layer, "w13_weight_scale", w13_scale)
             replace_parameter(layer, "w2_weight_scale", w2_scale)
         else:
-            layer.w13_weight = w13
-            layer.w2_weight = w2
+            layer.w13_weight_triton = w13
+            layer.w2_weight_triton = w2
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
@@ -865,142 +842,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.keep_constants(layer)
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
-    def _setup_kernel_k3_situ_gfx942(self, layer: RoutedExperts) -> None:
-        import inspect
-
-        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
-            flydsl_a16w4_gemm1,
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield `(experts, w13, w2)` dequantized MXFP4 experts, for online
+        requantization."""
+        return dequantize_mxfp4_moe_weights(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            out_dtype=layer.orig_dtype,
         )
-
-        # Fail closed if this AITER build would silently run SiLU.
-        if "act" not in inspect.signature(flydsl_a16w4_gemm1).parameters:
-            raise RuntimeError(
-                "This AITER build ignores the SiTUv2 activation on the "
-                "replacement packed-int4 MoE path and would silently compute "
-                "SiLU. Rebuild with the replacement A16W4/int4 pipeline."
-            )
-
-        from aiter import dtypes as aiter_dtypes
-        from aiter.ops.quant import per_1x32_i4_quant
-        from aiter.ops.shuffle import (
-            pack_int8_to_packed_int4,
-            shuffle_scale_for_int4,
-            shuffle_weight,
-        )
-        from aiter.utility import fp4_utils
-
-        fp4_dtype = torch.float4_e2m1fn_x2
-        e8m0_dtype = torch.float8_e8m0fnu
-
-        # mxfp4_to_f32 grows the packed weight 8x and peaks above 20 GiB per
-        # rank if all experts convert at once. Convert 8 experts at a time.
-        _CONVERT_CHUNK = 8
-
-        def convert(
-            weight: torch.nn.Parameter,
-            scale: torch.nn.Parameter,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            # Drop the source before returning. Packed int4 is the same size as
-            # packed MXFP4, so holding both doubles the footprint. That fits
-            # under expert parallel (1/ep_size experts per rank) and does not
-            # fit under pure tensor parallel.
-            w_all = weight.data.view(fp4_dtype)
-            s_all = scale.data.view(e8m0_dtype)
-            num_experts = w_all.shape[0]
-
-            # Write chunks into a preallocated output. torch.cat of a list
-            # would hold the full result twice at the join.
-            out_packed: torch.Tensor | None = None
-            out_scale: torch.Tensor | None = None
-            scale_stride = 0
-            for lo in range(0, num_experts, _CONVERT_CHUNK):
-                hi = min(lo + _CONVERT_CHUNK, num_experts)
-                weight_f32 = fp4_utils.mxfp4_to_f32(w_all[lo:hi])
-                scale_f32 = fp4_utils.e8m0_to_f32(s_all[lo:hi])
-                chunk_experts, output_size, input_size = weight_f32.shape
-                weight_bf16 = (
-                    (
-                        weight_f32.view(
-                            chunk_experts, output_size, input_size // 32, 32
-                        )
-                        * scale_f32.view(
-                            chunk_experts, output_size, input_size // 32, 1
-                        )
-                    )
-                    .view(chunk_experts, output_size, input_size)
-                    .to(torch.bfloat16)
-                )
-                del weight_f32, scale_f32
-
-                weight_int4, weight_scale = per_1x32_i4_quant(weight_bf16)
-                del weight_bf16
-                weight_int4 = weight_int4.view(aiter_dtypes.i4x2).view(
-                    chunk_experts, output_size, input_size
-                )
-                weight_packed = pack_int8_to_packed_int4(
-                    shuffle_weight(weight_int4.view(aiter_dtypes.i8), (16, 16))
-                )
-                del weight_int4
-                chunk_packed = weight_packed.view(
-                    chunk_experts, output_size, input_size // 2
-                ).view(aiter_dtypes.i4x2)
-                chunk_scale = (
-                    shuffle_scale_for_int4(weight_scale, group_size=32)
-                    .view(-1)
-                    .contiguous()
-                )
-                if out_packed is None:
-                    out_packed = torch.empty(
-                        (num_experts,) + tuple(chunk_packed.shape[1:]),
-                        dtype=chunk_packed.dtype,
-                        device=chunk_packed.device,
-                    )
-                    scale_stride = chunk_scale.numel() // chunk_experts
-                    out_scale = torch.empty(
-                        num_experts * scale_stride,
-                        dtype=chunk_scale.dtype,
-                        device=chunk_scale.device,
-                    )
-                assert out_packed is not None
-                assert out_scale is not None
-                out_packed[lo:hi].copy_(chunk_packed)
-                out_scale[lo * scale_stride : hi * scale_stride].copy_(chunk_scale)
-                del weight_packed, weight_scale, chunk_packed, chunk_scale
-                torch.accelerator.empty_cache()
-
-            del w_all, s_all
-            assert out_packed is not None
-            assert out_scale is not None
-            weight.data = torch.empty(0, dtype=torch.uint8, device=out_packed.device)
-            scale.data = torch.empty(0, dtype=torch.uint8, device=out_packed.device)
-            torch.accelerator.empty_cache()
-            return out_packed, out_scale
-
-        w13, w13_scale = convert(layer.w13_weight, layer.w13_weight_scale)
-        replace_parameter(layer, "w13_weight", w13)
-        replace_parameter(layer, "w13_weight_scale", w13_scale)
-        del w13, w13_scale
-        torch.accelerator.empty_cache()
-
-        w2, w2_scale = convert(layer.w2_weight, layer.w2_weight_scale)
-        replace_parameter(layer, "w2_weight", w2)
-        replace_parameter(layer, "w2_weight_scale", w2_scale)
-        del w2, w2_scale
-        torch.accelerator.empty_cache()
-        layer.w13_weight.is_shuffled = True
-        layer.w2_weight.is_shuffled = True
-
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
-        if self.moe_quant_config is not None and self.experts_cls is not None:
-            self.moe_kernel = make_mxfp4_moe_kernel(
-                moe_quant_config=self.moe_quant_config,
-                moe_config=self.moe,
-                mxfp4_backend=self.mxfp4_backend,
-                experts_cls=self.experts_cls,
-                routing_tables=layer._expert_routing_tables(),
-            )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if self.mxfp4_backend == Mxfp4MoeBackend.NONE:
@@ -1013,10 +869,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     f"moe backend, got {self.mxfp4_backend}"
                 )
             self._build_moe_kernel(layer)
-            return
-
-        if self.is_k3_situ_int4_gfx942:
-            self._setup_kernel_k3_situ_gfx942(layer)
             return
 
         w13 = layer.w13_weight
@@ -1036,15 +888,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_bias = getattr(layer, "w2_bias", None)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
 
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        if self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        ):
+        if self.mxfp4_backend in TRITON_BACKENDS:
             # TRITON backends free w13/w2_weight_scale after swizzling; the
             # swizzled scales live inside the precision configs instead.
             assert self.w13_precision_config is not None
@@ -1075,6 +919,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w2_bias=w2_bias,
             swiglu_limit=swiglu_limit,
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_key,
         )
 
     def apply(
@@ -1090,8 +936,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,
@@ -1113,8 +959,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply_monolithic(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             router_logits=router_logits,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
@@ -1125,4 +971,45 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
             routing_sink=layer.routing_sink,
+            input_ids=input_ids,
+            hash_indices_table=layer.hash_indices_table,
         )
+
+
+class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+    """MXFP4 MoE checkpoints using `weight_packed` parameter names."""
+
+    # Processed weights no longer match the registered checkpoint names.
+    supports_pre_processed_weights = False
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
+
+    @property
+    def supports_eplb(self) -> bool:
+        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
+
+    def create_weights(self, layer: RoutedExperts, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(layer, name)
+            delattr(layer, name)
+            layer.register_parameter(f"{name}_packed", param)
+
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        return dequantize_mxfp4_moe_weights(
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_packed,
+            layer.w2_weight_scale,
+            out_dtype=layer.orig_dtype,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        for name in ("w13_weight", "w2_weight"):
+            move_parameter(layer, f"{name}_packed", name)
+        super().process_weights_after_loading(layer)

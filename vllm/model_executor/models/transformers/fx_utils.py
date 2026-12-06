@@ -35,6 +35,24 @@ _MODULE_CALL = nn.Module.__call__
 """The unpatched `nn.Module.__call__`. During tracing fx patches it to record
 `call_module` nodes; meta execution must call modules for real."""
 
+_MODULE_GETATTR = nn.Module.__getattr__
+"""The unpatched `nn.Module.__getattr__`. During tracing fx patches it to record
+`get_attr` nodes; reading one while inferring a `get_attr`'s own value would
+recurse until the stack runs out, truncating the graph."""
+
+_ALWAYS_NONE = frozenset({"past_key_values", "cache"})
+"""Cache arguments vLLM never passes, made concrete `None` to simplify tracing."""
+
+
+@contextlib.contextmanager
+def _unpatched_modules():
+    """Restores the module hooks fx patches, so meta execution records nothing."""
+    with (
+        mock.patch.object(nn.Module, "__call__", _MODULE_CALL),
+        mock.patch.object(nn.Module, "__getattr__", _MODULE_GETATTR),
+    ):
+        yield
+
 
 def is_leaf_call(node: object) -> TypeIs[fx.Node]:
     """Is node a call recorded by `_as_leaf_call` (e.g. an attention interface)."""
@@ -94,7 +112,17 @@ class _MetaAttribute(_MetaProxy, fx.proxy.Attribute):
                 self.meta = getattr(root_meta, attr)
 
 
-class _AllLeafTracer(fx.Tracer):
+class _Tracer(fx.Tracer):
+    """Tracer that traces through modules outside the root, which fx can't record
+    (e.g. the `nn.Module` wrappers `kernels` makes of global functions)."""
+
+    def call_module(self, module, forward, args, kwargs):
+        if module not in self.submodule_paths:
+            return forward(*args, **kwargs)
+        return super().call_module(module, forward, args, kwargs)
+
+
+class _AllLeafTracer(_Tracer):
     """Tracer that treats every submodule as a leaf.
 
     Each child stays one `call_module` node, so matching sees the module's own
@@ -106,9 +134,18 @@ class _AllLeafTracer(fx.Tracer):
 
     varkw: str | None = None
     """Name of the traced forward's `**kwargs` parameter, if any."""
+    seq_len: int = 8
+    """Sequence length of the placeholder hidden states."""
 
     def is_leaf_module(self, m: nn.Module, module_qualified_name: str) -> bool:
         return True
+
+    def create_args_for_root(self, root_fn, is_module, concrete_args=None):
+        # Trace the undecorated forward. fx can't trace a `(*args, **kwargs)` wrapper
+        # such as Transformers' `deprecate_kwarg`.
+        return super().create_args_for_root(
+            inspect.unwrap(root_fn), is_module, concrete_args
+        )
 
     def proxy(self, node: fx.Node) -> fx.Proxy:
         return _MetaProxy(node, self)
@@ -127,12 +164,12 @@ class _AllLeafTracer(fx.Tracer):
             # vLLM always feeds the model [1, seq_len, hidden_size] hidden states.
             weight = _reference_weight(self.root)
             if str(target) == "hidden_states" and weight is not None:
-                return torch.empty(
-                    1, 8, weight.shape[-1], dtype=weight.dtype, device="meta"
-                )
+                shape = (1, self.seq_len, weight.shape[-1])
+                return torch.empty(shape, dtype=weight.dtype, device="meta")
             return _UNKNOWN
         if kind == "get_attr":
-            value = operator.attrgetter(str(target))(self.root)
+            with _unpatched_modules():
+                value = operator.attrgetter(str(target))(self.root)
             if isinstance(value, torch.Tensor):
                 value = torch.empty_like(value, device="meta")
             return value
@@ -159,8 +196,6 @@ class _AllLeafTracer(fx.Tracer):
         if kind == "call_module":
             # Run the child's forward with all its state on "meta", without
             # mutating it (at match time params may be meta but buffers real).
-            # fx patches `nn.Module.__call__` while tracing; restore the real
-            # one so this execution is not itself recorded.
             child = self.root.get_submodule(str(target))
             state = {
                 name: torch.empty_like(tensor, device="meta")
@@ -168,7 +203,7 @@ class _AllLeafTracer(fx.Tracer):
                     child.named_parameters(), child.named_buffers()
                 )
             }
-            with mock.patch.object(nn.Module, "__call__", _MODULE_CALL):
+            with _unpatched_modules():
                 return torch.func.functional_call(child, state, meta_args, meta_kwargs)
         return _UNKNOWN
 
@@ -232,16 +267,15 @@ def _leaf_attention_interfaces():
     return mock.patch.object(AttentionInterface, "get_interface", get_interface)
 
 
-def trace(module: nn.Module) -> fx.Graph | None:
-    """Trace `module.forward`, returning the partial graph on failure."""
+def trace(module: nn.Module, seq_len: int = 8) -> fx.Graph | None:
+    """Trace `module.forward` in eval mode, returning the partial graph on failure.
+
+    vLLM only runs inference, so branches on `self.training` take that path."""
     parameters = forward_parameters(type(module))
-    # vLLM never passes `past_key_values` so it is always the default value of `None`.
-    # Make this concrete to simplify tracing.
-    concrete_args = None
-    if "past_key_values" in parameters:
-        concrete_args = {"past_key_values": None}
+    concrete_args = {name: None for name in _ALWAYS_NONE & parameters.keys()} or None
     # Get the name of the kwargs parameter passed to module.forward (usually "kwargs")
     tracer = _AllLeafTracer()
+    tracer.seq_len = seq_len
     tracer.varkw = next(
         (
             p.name
@@ -250,12 +284,101 @@ def trace(module: nn.Module) -> fx.Graph | None:
         ),
         None,
     )
+    training, module.training = module.training, False
     try:
         with _leaf_attention_interfaces():
             return tracer.trace(module, concrete_args=concrete_args)
     except Exception as exc:
         logger.debug("Could not fully trace %s: %s", type(module), exc)
         return getattr(tracer, "graph", None)
+    finally:
+        module.training = training
+
+
+class _HeadTrace(nn.Module):
+    def __init__(self, model: nn.Module, projection: nn.Module):
+        super().__init__()
+        self.head = model
+        self.projection = projection
+
+    def forward(self, x):
+        return self.head(inputs_embeds=x).logits
+
+
+def trace_tokenwise_head(
+    model: nn.Module, projection: nn.Module
+) -> tuple[fx.GraphModule, dict[str, str]]:
+    root = _HeadTrace(model, projection)
+    try:
+        graph = _Tracer().trace(root)
+    except Exception as e:
+        raise ValueError("Could not trace the output head for LoRA") from e
+
+    input_node, *ops, output = graph.nodes
+    if (
+        not ops
+        or (projection_node := ops.pop()).op != "call_module"
+        or projection_node.target != "projection"
+        or output.args != (projection_node,)
+        or not isinstance(hidden := projection_node.args[0], fx.Node)
+    ):
+        raise ValueError(
+            "LoRA requires the output projection to return logits directly"
+        )
+    projection_node.replace_all_uses_with(hidden)
+    graph.erase_node(projection_node)
+
+    modules: dict[str, nn.Module] = {}
+    renames: dict[str, str] = {}
+    for node in ops:
+        if node.op == "call_function" and node.target in (
+            F.gelu,
+            F.relu,
+            F.silu,
+            torch.tanh,
+            torch.sigmoid,
+            operator.mul,
+        ):
+            continue
+        if (
+            is_fn(node, operator.getitem)
+            and node.args[0] is input_node
+            and isinstance(indices := node.args[1], tuple)
+            and all(s in (slice(None), slice(0, None)) for s in indices)
+        ):
+            node.replace_all_uses_with(input_node)
+            graph.erase_node(node)
+            continue
+        if node.op != "call_module":
+            raise ValueError(
+                f"Unsupported operation in token-wise LoRA head: {node.target}"
+            )
+        path = str(node.target)
+        layer = root.get_submodule(path)
+        if isinstance(layer, nn.Linear):
+            kind = "dense"
+        elif isinstance(layer, nn.LayerNorm) and len(layer.normalized_shape) == 1:
+            kind = "norm"
+        else:
+            raise ValueError(f"Unsupported layer in token-wise LoRA head: {path}")
+
+        path = path.removeprefix("head.")
+        if path not in renames:
+            name = path.rsplit(".", 1)[-1]
+            if "lm_head" in name or name in modules:
+                name = f"{kind}_{len(modules)}"
+                while name in modules:
+                    name += "_"
+            modules[name] = layer
+            renames[path] = name
+        node.target = renames[path]
+
+    transform = fx.GraphModule(modules, graph)
+    if set(root.parameters()) != set(transform.parameters()) or set(
+        root.buffers()
+    ) != set(transform.buffers()):
+        raise ValueError("LoRA head has weights outside the token-wise transform")
+    return transform, renames
 
 
 def recover_forward(cls: type[nn.Module]) -> tuple[ast.FunctionDef, Callable]:
@@ -684,6 +807,14 @@ def replace_expr(module: ast.AST, old: ast.expr, new: ast.expr) -> None:
             return super().generic_visit(node)
 
     _Replacer().visit(module)
+
+
+def is_complete(graph: fx.Graph) -> bool:
+    """Did the trace run to completion? A partial graph has no `output` node.
+
+    Only a complete graph can be read for the *absence* of an op; in a partial
+    one the tail is exactly what is missing."""
+    return any(node.op == "output" for node in graph.nodes)
 
 
 def find_node(graph: fx.Graph, predicate: Callable[[fx.Node], bool]) -> fx.Node | None:

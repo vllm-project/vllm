@@ -9,6 +9,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
+from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
@@ -31,9 +32,13 @@ class HummingLinearKernel(MPLinearKernel):
             return False, "Humming is only supported on CUDA"
         if not has_humming():
             return False, "Humming is not installed"
-        if c.act_type.itemsize == 1 and c.act_type not in _ACT_QUANT_KEYS:
+        if c.act_type not in (torch.float16, torch.bfloat16, *_ACT_QUANT_KEYS):
             return False, f"Activation type ({c.act_type}) not supported by Humming"
         return True, None
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils.humming import (
@@ -71,7 +76,7 @@ class HummingLinearKernel(MPLinearKernel):
             input_schema=input_schema,
         )
         self.compute_config = get_humming_linear_compute_config()
-        self.locks = torch.zeros(1024, dtype=torch.int32, device=layer.weight.device)
+        self.locks = create_humming_locks(layer.weight.device)
 
     def apply_weights(
         self,

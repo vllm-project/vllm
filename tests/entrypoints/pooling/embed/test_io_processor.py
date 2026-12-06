@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EmbedIOProcessor."""
 
+from typing import cast, get_args
+
 import pytest
 import torch
+from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 
 from vllm import PoolingParams
@@ -17,11 +20,14 @@ from vllm.entrypoints.pooling.embed.protocol import (
     EmbeddingCompletionRequest,
     EmbeddingRequest,
 )
-from vllm.entrypoints.pooling.typing import (
+from vllm.entrypoints.pooling.types import (
     PoolingEngineInput,
     PoolingServeContext,
 )
-from vllm.inputs import tokens_input
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import mm_input, tokens_input
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 
 
@@ -107,6 +113,65 @@ class TestEmbeddingRequestParsing:
             [{"role": "user", "content": "goodbye"}],
         ]
         assert request.chat_template_kwargs == {"instruction": "Represent the query: "}
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"input": "hello"},
+            {"input": [[1, 2], [3]]},
+            {"input": []},
+            {"input": [{"role": "user", "content": "hi"}]},
+            {"input": [[{"role": "user", "content": "hi"}]]},
+            {"messages": [{"role": "user", "content": "hi"}]},
+            {"messages": [[{"role": "user", "content": "hi"}]]},
+            {"messages": []},
+            {"messages": [{"author": {"role": "user"}, "content": []}]},
+            {"input": "hello", "messages": [{"role": "user", "content": "hi"}]},
+            {
+                "input": [{"role": "user", "content": "hi"}],
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ],
+    )
+    def test_parses_like_plain_union(self, body):
+        """The completion fast path must parse like the plain union."""
+        plain_union = TypeAdapter(get_args(EmbeddingRequest)[0])
+        expected = plain_union.validate_python(body)
+        request: EmbeddingRequest = TypeAdapter(EmbeddingRequest).validate_python(body)
+
+        assert type(request) is type(expected)
+        assert request.model_dump(exclude={"request_id"}) == expected.model_dump(
+            exclude={"request_id"}
+        )
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"input": [1, "a"]},
+            {"input": [[1], "x"]},
+            {"input": "x", "dimensions": "abc"},
+            {
+                "input": "x",
+                "continue_final_message": True,
+                "add_generation_prompt": True,
+            },
+        ],
+    )
+    def test_rejects_like_plain_union(self, body):
+        """Invalid bodies must fail exactly as the plain union fails them."""
+        plain_union = TypeAdapter(get_args(EmbeddingRequest)[0])
+        with pytest.raises(Exception) as expected:
+            plain_union.validate_python(body)
+        with pytest.raises(Exception) as actual:
+            TypeAdapter(EmbeddingRequest).validate_python(body)
+
+        assert type(actual.value) is type(expected.value)
+        if isinstance(expected.value, ValidationError):
+            assert actual.value.errors(include_url=False) == expected.value.errors(
+                include_url=False
+            )
+        else:
+            assert str(actual.value) == str(expected.value)
 
 
 class TestCohereEmbedRequestParsing:
@@ -463,6 +528,33 @@ class TestChunkedEmbeddingProcessing:
             finished=True,
         )
 
+    @pytest.mark.parametrize(
+        ("chunking_enabled", "num_tokens"), [(True, 2), (True, 5), (False, 2)]
+    )
+    def test_multimodal_input_requires_chunking_disabled(
+        self, chunking_enabled, num_tokens
+    ):
+        """Reject images before changing a mixed batch, including short inputs."""
+        handler = self._make_handler()
+        handler.enable_chunked_processing = chunking_enabled
+        ctx = self._make_context()
+        assert ctx.engine_inputs is not None
+        image_prompt = mm_input(
+            prompt_token_ids=list(range(num_tokens)),
+            mm_kwargs=MultiModalKwargsItems({"image": [None]}),
+            mm_hashes={"image": ["cached-image"]},
+            mm_placeholders={"image": [PlaceholderRange(offset=0, length=1)]},
+        )
+        ctx.engine_inputs[1]["prompts"] = image_prompt
+
+        if chunking_enabled:
+            with pytest.raises(VLLMValidationError, match="multimodal inputs"):
+                handler.maybe_pre_process_chunked(ctx)
+        else:
+            handler.maybe_pre_process_chunked(ctx)
+        assert ctx.engine_inputs[1]["prompts"] is image_prompt
+        assert ctx.original_engine_inputs is None
+
     def test_aggregation_uses_metadata_not_request_id_parsing(self):
         handler = self._make_handler()
         ctx = self._make_context()
@@ -505,3 +597,97 @@ class TestChunkedEmbeddingProcessing:
             ctx.final_res_batch[1].outputs.data,
             torch.tensor([9.0, 9.0]),
         )
+
+
+# =============================================================================
+# Multimodal & caching parameters tests for EmbedIOProcessor
+# =============================================================================
+
+
+def _make_embed_serve_context(
+    *,
+    prompt_extras: dict[str, object] | None = None,
+) -> PoolingServeContext[EmbeddingCompletionRequest]:
+    request: EmbeddingRequest = TypeAdapter(EmbeddingRequest).validate_python(
+        {"model": "test", "input": [[1, 2, 3]]}
+    )
+    assert isinstance(request, EmbeddingCompletionRequest)
+    pooling_params = PoolingParams()
+    return PoolingServeContext(
+        request=request,
+        pooling_params=pooling_params,
+        model_name="test",
+        request_id="embd-test-req-1",
+        engine_inputs=[
+            PoolingEngineInput(
+                prompts=tokens_input(prompt_token_ids=[1, 2, 3]),
+                params=pooling_params,
+                lora_requests=None,
+                priorities=0,
+            )
+        ],
+        lora_request=None,
+        priorities=0,
+        prompt_extras=prompt_extras,  # type: ignore[arg-type]
+    )
+
+
+class TestEmbedPromptExtrasAndCache:
+    def test_context_preserves_mm_and_cache_prompt_extras(self):
+        # Verify context holds explicit cache and multimodal extras as passed.
+        extras = {
+            "cache_salt": "embed-salt-01",
+            "mm_processor_kwargs": {"do_rescale": False},
+            "media_io_kwargs": {"image": {"resize": [64, 64]}},
+        }
+        ctx = _make_embed_serve_context(prompt_extras=extras)
+
+        assert ctx.prompt_extras == extras
+
+
+class TestEmbedRequestCacheSaltValidation:
+    """`cache_salt` validation boundaries on embedding requests."""
+
+    @pytest.mark.parametrize("salt", ["a", "s" * 128])
+    def test_valid_cache_salt_accepted(self, salt: str):
+        request = cast(
+            EmbeddingRequest,
+            TypeAdapter(EmbeddingRequest).validate_python(
+                {"model": "test", "input": "hello", "cache_salt": salt}
+            ),
+        )
+        assert request.cache_salt == salt
+
+    @pytest.mark.parametrize(
+        "bad_salt", ["", "s" * 129, "a@b", "a/b", "a\\b", "a\x00b"]
+    )
+    def test_invalid_cache_salt_rejected(self, bad_salt: str):
+        with pytest.raises(VLLMValidationError):
+            TypeAdapter(EmbeddingRequest).validate_python(
+                {"model": "test", "input": "hello", "cache_salt": bad_salt}
+            )
+
+
+class TestChatMediaIOOptions:
+    """Pooling chat requests must preserve media IO options."""
+
+    def test_chat_embedding_preserves_media_io_kwargs(self):
+        rgba = Image.new("RGBA", (8, 8), (255, 0, 0, 128))
+        request = EmbeddingChatRequest(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_url(rgba)},
+                        }
+                    ],
+                }
+            ],
+            media_io_kwargs={"image": {"image_mode": None}},
+        )
+
+        assert request.build_prompt_extras()["media_io_kwargs"] == {
+            "image": {"image_mode": None}
+        }
