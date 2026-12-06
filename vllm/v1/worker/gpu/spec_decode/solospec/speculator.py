@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
 from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+    TREE_HEAD_KEYS,
     SoloSpecSpeculatorConfig,
     unmet_requirements,
 )
@@ -95,9 +96,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             raise ValueError(
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
-        # The `litetree_*` keys are the config of a tree head (`tree.py`).
         extra = self.settings.model_extra or {}
-        if ignored := sorted(k for k in extra if not k.startswith("litetree_")):
+        if ignored := sorted(extra.keys() - TREE_HEAD_KEYS):
             logger.warning(
                 "SoloSpec ignores %s in the adapter's settings: they configure "
                 "draft paths that SoloSpec does not have. MoE layers route each "

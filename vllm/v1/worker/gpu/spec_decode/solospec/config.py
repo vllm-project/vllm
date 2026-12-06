@@ -18,6 +18,17 @@ if TYPE_CHECKING:
 
 # The settings file of an adapter folder: how the adapter was trained.
 SETTINGS_FILE = "solospec_config.json"
+# The settings keys of a tree head's config, besides `litetree_enabled`
+# (`TreeHeadConfig.from_draft_config`).
+TREE_HEAD_KEYS = frozenset(
+    {
+        "litetree_num_drafts",
+        "litetree_num_candidates",
+        "litetree_bigram_entries_per_token",
+        "litetree_nucleus_top_p",
+        "litetree_sampled_token_weight",
+    }
+)
 
 
 class SoloSpecOptions(BaseModel):
