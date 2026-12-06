@@ -7,7 +7,7 @@ import mmap
 import socket
 import time
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -76,6 +76,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
@@ -196,18 +197,17 @@ class _FrameworkPinAdapter:
         try:
             parent.on_new_request(req_context)
             started = True
-            hit_keys = tuple(
-                key
-                for key in offload_keys
-                if parent.lookup(key, req_context) is LookupResult.HIT
-            )
-            if not hit_keys:
+            # KVCR can only use a chunk that is already readable, so it never
+            # promotes; the claim reports secondary-only keys as missing.
+            claim = parent.claim_hits(offload_keys, req_context, promote=False)
+            job = claim.job
+            if job is None:
                 return None
 
-            job = parent.create_store_job(hit_keys, req_context)
             job_keys = tuple(job.keys)
-            if len(job_keys) != len(job.chunk_ids) or (
-                job_keys is not hit_keys and set(job_keys) != set(hit_keys)
+            job_key_set = set(job_keys)
+            if len(job_keys) != len(job.chunk_ids) or not job_key_set.issubset(
+                offload_keys
             ):
                 return None
 
@@ -301,7 +301,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         router_capabilities: Iterable[str] | None = None,
         control_host: str = "0.0.0.0",
@@ -325,11 +325,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     ) -> None:
         super().__init__(
             offloading_spec,
-            primary_kv_view,
+            parent_ctx,
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
         )
+        primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
@@ -509,6 +510,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not job_metadata.materialize():
+            # Materialization / Allocation failed.
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=True)
+            )
+            return
         blocks = {
             self._key_adapter.decode_from_framework(key): [
                 self._make_descriptor(chunk_id)
@@ -579,7 +586,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
-        completed_prefixes: list[tuple[ReqContext, int]] = []
+        completed_prefixes: list[tuple[list[ReqContext], int]] = []
+        last_req_id = None
         for op_handle, entries in self._kvcr.poll_completed():
             job_state = self._jobs_by_op.get(op_handle)
             if job_state is None:
@@ -602,19 +610,25 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 )
                 continue
             self._jobs_by_op.pop(op_handle, None)
+            ctx = job.req_context
             end_token = max(
                 (
-                    position
+                    pos
                     for key in job.keys
-                    if (position := job.req_context.get_offload_key_position(key))
-                    is not None
+                    if (pos := ctx.get_offload_key_position(key)) is not None
                 ),
                 default=-1,
             )
             # Preserve ordering across requests, which may share prefix keys.
-            if completed_prefixes and completed_prefixes[-1][0] is job.req_context:
-                end_token = max(end_token, completed_prefixes.pop()[1])
-            completed_prefixes.append((job.req_context, end_token))
+            if ctx.req_id == last_req_id:
+                contexts, prev_end_token = completed_prefixes.pop()
+                if contexts[-1] is not ctx:
+                    contexts.append(ctx)
+                end_token = max(end_token, prev_end_token)
+            else:
+                contexts = [ctx]
+                last_req_id = ctx.req_id
+            completed_prefixes.append((contexts, end_token))
             results.append(
                 JobResult(
                     job_id=job.job_id,
@@ -622,9 +636,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     successful_keys=successful_keys if not success else None,
                 )
             )
-        for req_context, end_token in completed_prefixes:
+        for contexts, end_token in completed_prefixes:
             # Include earlier resident keys, even when only the tail transferred.
-            self._align_sequence(req_context, end_token)
+            positions = contexts[0].get_offload_key_positions(end_token)
+            for ctx in contexts[1:]:
+                positions.update(ctx.get_offload_key_positions(end_token))
+            self._align_sequence(positions)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
         return results
 
@@ -650,18 +667,16 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _align_sequence(
         self,
-        req_context: ReqContext,
-        end_token: int | None,
+        positions: Mapping[OffloadKey, int],
         use_current_time: bool = False,
     ) -> None:
-        keys = sorted(
-            req_context.iter_offload_keys(end_token), key=lambda item: item[1]
+        if not positions:
+            return
+        ordered_keys = sorted(positions, key=positions.__getitem__)
+        self._kvcr.align_sequence(
+            [self._key_adapter.decode_from_framework(key) for key in ordered_keys],
+            use_current_time=use_current_time,
         )
-        if keys:
-            self._kvcr.align_sequence(
-                [self._key_adapter.decode_from_framework(key) for key, _ in keys],
-                use_current_time=use_current_time,
-            )
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -682,7 +697,10 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 max(0, computed_tokens - in_flight),
                 max(prompt_tokens, num_tokens - 1),
             )
-        self._align_sequence(req_context, processed_tokens, use_current_time=True)
+        self._align_sequence(
+            req_context.get_offload_key_positions(processed_tokens),
+            use_current_time=True,
+        )
         self._kvcr.discard_hint(req_context.req_id)
 
     @override

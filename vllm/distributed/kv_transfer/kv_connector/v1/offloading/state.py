@@ -208,7 +208,12 @@ class SchedulerOffloadConfig(NamedTuple):
             and spec.tokens_per_hash % dcp_world_size == 0
         )
 
-        if retention_interval is not None:
+        if retention_interval is not None and retention_interval != 0:
+            if kv_cache_config.has_mamba_layers:
+                raise ValueError(
+                    f"prefix_cache_retention_interval ({retention_interval}) "
+                    "must be 0 or None for models with Mamba KV cache groups."
+                )
             if retention_interval < 0:
                 raise ValueError(
                     f"prefix_cache_retention_interval "
@@ -253,14 +258,14 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __init__(
         self,
         hashes: Sequence[bytes],
-        suffix: bytes,
+        group_idx: int,
         stride: int,
         indices: range | None = None,
         remember_positions: tuple[ReqContext, int] | None = None,
     ):
         self.remember_positions = remember_positions
         self.hashes = hashes
-        self.suffix = suffix
+        self.group_idx = group_idx
         self.stride = stride
         self.indices = indices
 
@@ -275,7 +280,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __iter__(self) -> Iterator[OffloadKey]:
         indices = self._range()
         if self.remember_positions is None:
-            return (OffloadKey(self.hashes[i] + self.suffix) for i in indices)
+            return (make_offload_key(self.hashes[i], self.group_idx) for i in indices)
         return (self[i] for i in range(len(indices)))
 
     @overload
@@ -287,9 +292,9 @@ class _ChunkKeys(Sequence[OffloadKey]):
         index = self._range()[idx]
         if isinstance(index, range):
             return _ChunkKeys(
-                self.hashes, self.suffix, self.stride, index, self.remember_positions
+                self.hashes, self.group_idx, self.stride, index, self.remember_positions
             )
-        key = OffloadKey(self.hashes[index] + self.suffix)
+        key = make_offload_key(self.hashes[index], self.group_idx)
         if self.remember_positions is not None:
             context, tokens_per_hash = self.remember_positions
             context.set_offload_key_position(key, (index + 1) * tokens_per_hash)
@@ -348,10 +353,6 @@ class RequestOffloadState:
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
         tokens_per_hash = self.config.tokens_per_hash
-        strides = {
-            g.group_idx: g.hashes_per_chunk for g in self.config.kv_group_configs
-        }
-        self.req_context.use_hash_positions(hashes, tokens_per_hash, strides)
         # A streaming turn can replace hashes while managers still hold earlier keys.
         remember_positions = (
             (self.req_context, tokens_per_hash) if self.req.resumable else None
@@ -360,12 +361,12 @@ class RequestOffloadState:
             RequestGroupState(
                 _ChunkKeys(
                     hashes,
-                    group_idx.to_bytes(4, "big"),
-                    stride,
+                    group.group_idx,
+                    group.hashes_per_chunk,
                     remember_positions=remember_positions,
                 )
             )
-            for group_idx, stride in strides.items()
+            for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
 
@@ -418,6 +419,14 @@ class RequestOffloadState:
         num_keyed_chunks = len(group_state.offload_keys)
         return min(num_chunks, num_allocated_chunks, num_keyed_chunks)
 
+    @property
+    def offload_token_limit(self) -> int | None:
+        """Tokens at or past this position are never offloaded."""
+        limits = [self.max_offload_tokens]
+        if self.config.offload_prompt_only:
+            limits.append(self.req.num_prompt_tokens)
+        return min((n for n in limits if n is not None), default=None)
+
     def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
         num = min(
@@ -425,11 +434,8 @@ class RequestOffloadState:
             self.req.num_tokens,
             len(self.req.block_hashes) * self.config.tokens_per_hash,
         )
-        if self.max_offload_tokens is not None:
-            num = min(num, self.max_offload_tokens)
-        if self.config.offload_prompt_only:
-            num = min(num, self.req.num_prompt_tokens)
-        return num
+        limit = self.offload_token_limit
+        return num if limit is None else min(num, limit)
 
     def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1

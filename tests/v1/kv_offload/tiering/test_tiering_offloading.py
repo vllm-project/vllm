@@ -10,10 +10,13 @@ These tests verify:
 5. Eviction coordination between tiers
 """
 
+import mmap
 import os
 import threading
+import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +25,7 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
@@ -29,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _parse_tier_filter,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -37,6 +42,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingCounterMetadata,
     OffloadingEvent,
     OffloadingGaugeMetadata,
+    OffloadingKVEventsConfig,
     OffloadKey,
     OffloadPolicy,
     ReqContext,
@@ -47,7 +53,13 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import (
+    OffloadAccessMode,
+    OffloadingCacheConfig,
+    OffloadingConfig,
+    OffloadingModelConfig,
+    OffloadingParallelConfig,
+)
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.common import (
     CPULoadStoreSpec,
@@ -58,6 +70,7 @@ from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     SecondaryTierManager,
     SecondaryTierRequestContext,
     TieringOffloadingMetrics,
@@ -69,6 +82,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -77,12 +91,278 @@ _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
 
 
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
+
+
 def _mock_mmap_region(num_chunks: int, row_bytes: int = 16):
     """Create a mock SharedOffloadRegion for testing."""
     mock = MagicMock()
     view = memoryview(torch.zeros((num_chunks, row_bytes), dtype=torch.int8).numpy())
     mock.create_kv_memoryview.return_value = view
     return mock
+
+
+@pytest.fixture
+def deferred_tiering_manager(tmp_path, manager_lock):
+    page = region_module.mmap.PAGESIZE
+    spec = TieringOffloadingSpec(make_offloading_config())
+    region = region_module.SharedOffloadRegion(
+        engine_id="deferred-tiering-test",
+        num_chunks=2,
+        rank=None,
+        kv_bytes_per_chunk=page,
+        cpu_page_size=page,
+        populate=False,
+        mmap_path=str(tmp_path / "primary.mmap"),
+    )
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=region)
+    managers = []
+
+    spec.async_init = True
+
+    def create(*tiers):
+        manager = TieringOffloadingManager(
+            lock=manager_lock, primary_tier=primary, secondary_tiers=list(tiers)
+        )
+        managers.append(manager)
+        return manager
+
+    try:
+        yield create, primary, spec, region
+    finally:
+        if managers:
+            for manager in managers:
+                manager.shutdown()
+        else:
+            primary.shutdown()
+
+
+def test_request_only_uses_tiers_ready_at_admission(
+    deferred_tiering_manager,
+    manager_lock,
+    monkeypatch,
+):
+    """CPU stores continue during setup; a late tier only receives new requests."""
+    create, primary, spec, _ = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, agent = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    ready = ExampleSecondaryTierManager(
+        spec,
+        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        "ready",
+        access_mode="write",
+    )
+    manager = create(tier, ready)
+    old = ReqContext(req_id="before-ready")
+    new = ReqContext(req_id="after-ready")
+    old_keys, new_keys = to_keys([100]), to_keys([200])
+    try:
+        assert not started.is_set()
+        with manager.lock:
+            manager.on_new_request(old)
+            manager.on_workers_ready()
+            manager.on_workers_ready()
+        assert started.wait(5)
+        with manager.lock:
+            output = manager.prepare_store(
+                old_keys, old, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert output is not None and tuple(output.keys_to_store) == tuple(old_keys)
+            assert not tier.is_ready()
+        release.set()
+        tier._finish_background_init()
+        assert tier.is_ready()
+        with manager.lock:
+            manager.complete_store(old_keys, old, trigger=StoreTrigger.ON_COMPUTE)
+            assert tier.lookup(old_keys[0], old) is LookupResult.MISS
+            assert ready.lookup(old_keys[0], old) is LookupResult.HIT
+            assert not agent._pending and not agent._stored_obj_keys
+            manager.on_new_request(new)
+            assert tier.lookup(new_keys[0], new) is LookupResult.RETRY
+            output = manager.prepare_store(
+                new_keys, new, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert output is not None and tuple(output.keys_to_store) == tuple(new_keys)
+            manager.complete_store(new_keys, new, trigger=StoreTrigger.ON_COMPUTE)
+            for _ in range(2):
+                manager.on_schedule_end(
+                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                )
+            assert tier.lookup(new_keys[0], new) is LookupResult.HIT
+            evicting_keys = to_keys([300, 400])
+            output = manager.prepare_store(
+                evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert output is not None
+            assert tuple(output.keys_to_store) == tuple(evicting_keys)
+            manager.complete_store(evicting_keys, new, trigger=StoreTrigger.ON_COMPUTE)
+            manager.on_schedule_end(
+                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+            )
+            assert manager.lookup(new_keys[0], old) is LookupResult.MISS
+            assert manager.lookup(new_keys[0], new) is LookupResult.HIT_PENDING
+            for _ in range(2):
+                manager.on_schedule_end(
+                    ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+                )
+            assert manager.lookup(new_keys[0], new) is LookupResult.HIT
+            manager.on_request_finished(old)
+            manager.on_request_finished(new)
+    finally:
+        release.set()
+
+
+def test_failed_deferred_tier_setup_preserves_cpu_stores(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    create, primary, spec, _ = deferred_tiering_manager
+
+    def fail_registration(*args, **kwargs):
+        raise RuntimeError("secondary setup failed")
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", fail_registration)
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    manager = create(tier)
+    with manager.lock:
+        manager.on_workers_ready()
+    tier._finish_background_init()
+    keys = to_keys([100])
+    with manager.lock:
+        manager.on_new_request(_CTX)
+        output = manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert output is not None and tuple(output.keys_to_store) == tuple(keys)
+        manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert manager.lookup(keys[0], _CTX) is LookupResult.HIT
+        assert not tier.is_ready()
+        manager.on_request_finished(_CTX)
+
+
+@pytest.mark.parametrize("ready_before_reset", [False, True])
+def test_deferred_tier_promotion_waits_for_reset_flush(
+    deferred_tiering_manager, manager_lock, ready_before_reset
+):
+    """A late tier cannot overwrite primary slots while old worker DMA drains."""
+    create, primary, spec, _ = deferred_tiering_manager
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    keys = to_keys([100])
+    manager = create(tier)
+    with manager.lock:
+        manager.on_new_request(_CTX)
+        output = manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert output is not None and list(output.keys_to_store) == keys
+        manager.on_request_finished(_CTX)
+        if not ready_before_reset:
+            manager.reset_cache()
+        manager.on_workers_ready()
+    tier._finish_background_init()
+    with manager.lock:
+        seed = ReqContext(req_id="seed-object")
+        assert tier.lookup(keys[0], seed) is LookupResult.RETRY
+        tier.submit_store(
+            TieringTransferJob(
+                0,
+                seed,
+                keys,
+                is_promotion=False,
+                chunk_ids=np.array([0], dtype=np.int32),
+            )
+        )
+        assert list(tier.get_finished_jobs())[0].success
+        if ready_before_reset:
+            manager.reset_cache()
+        assert _CTX.req_id not in manager._req_state
+        new = ReqContext(req_id="after-reset")
+        manager.on_new_request(new)
+        assert manager.lookup(keys[0], new) is LookupResult.MISS
+        assert primary.lookup(keys[0], new) is LookupResult.MISS
+        manager.on_reset_flushed()
+        assert manager.lookup(keys[0], new) is LookupResult.HIT_PENDING
+        for _ in range(2):
+            manager.on_schedule_end(
+                ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+            )
+        assert manager.lookup(keys[0], new) is LookupResult.HIT
+        manager.on_request_finished(new)
+        tier.on_request_finished(seed)
+
+
+def test_shutdown_before_workers_ready_cancels_registration(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    create, primary, spec, region = deferred_tiering_manager
+    started = threading.Event()
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", lambda *args: started.set())
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    manager = create(tier)
+    manager.shutdown()
+    manager.on_workers_ready()
+    assert not started.is_set()
+    assert region.mmap_obj is None
+
+
+def test_shutdown_preserves_primary_until_registration_finishes(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    create, primary, spec, region = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    manager = create(tier)
+    with manager.lock:
+        manager.on_workers_ready()
+    try:
+        assert started.wait(5)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm.v1.kv_offload.tiering.deferred_setup._REGISTRATION_JOIN_TIMEOUT_S",
+                0,
+            )
+            for _ in range(2):
+                with pytest.raises(TimeoutError, match="registration"):
+                    manager.shutdown()
+                assert region.mmap_obj is not None
+    finally:
+        release.set()
+    manager.shutdown()
+    assert region.mmap_obj is None
 
 
 def to_keys(int_ids: Iterable[int]) -> list[OffloadKey]:
@@ -174,6 +454,24 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
+    from vllm.platforms import current_platform
+
+    config = make_offloading_config(
+        extra_config={"async_init": True, "secondary_tiers": [{"type": "fs"}]}
+    )
+    assert TieringOffloadingSpec(config).async_init == (
+        current_platform.is_cuda() or current_platform.is_xpu()
+    )
+    config.extra_config["secondary_tiers"].append(
+        {
+            "type": "MetricsSecondaryTierManager",
+            "module_path": __name__,
+        }
+    )
+    assert not TieringOffloadingSpec(config).async_init
+
+
 def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
     monkeypatch.setitem(
         SecondaryTierFactory._registry,
@@ -209,14 +507,14 @@ def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
         assert metrics[metric_name].labelnames == ("tier",)
 
 
-def test_tiering_manager_aggregates_secondary_stats():
+def test_tiering_manager_aggregates_secondary_stats(manager_lock):
     mock_region = _mock_mmap_region(5)
     primary_tier = CPUPrimaryTierOffloadingManager(
         num_chunks=5, mmap_region=mock_region
     )
     secondary_tier = MetricsSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=mock_region.create_kv_memoryview(),
+        parent_ctx=_parent_ctx(mock_region.create_kv_memoryview(), manager_lock),
         tier_type="test_metrics",
     )
     secondary_stats = OffloadingConnectorStats()
@@ -225,6 +523,7 @@ def test_tiering_manager_aggregates_secondary_stats():
     )
     secondary_tier.stats = secondary_stats
     manager = TieringOffloadingManager(
+        lock=manager_lock,
         primary_tier=primary_tier,
         secondary_tiers=[secondary_tier],
     )
@@ -247,6 +546,90 @@ def test_tiering_manager_aggregates_secondary_stats():
     assert MetricsSecondaryTierManager.MY_TIER_METRIC not in second_stats.data["data"]
 
 
+def _make_deferred_promotion_job(alloc_fn, keys=None):
+    if keys is None:
+        keys = to_keys([1, 2])
+    return TieringTransferJob(
+        is_promotion=True,
+        job_id=1,
+        req_context=_CTX,
+        keys=keys,
+        alloc_fn=alloc_fn,
+    )
+
+
+class TestTieringTransferJobPromotion:
+    def test_materialization_contract(self):
+        """A deferred job is not materialized until materialize(); after a
+        successful materialize() the keys/chunk_ids properties return the
+        acquired claim.
+        """
+        keys = to_keys([1, 2])
+        chunk_ids = np.array([3, 7], dtype=np.int32)
+
+        job = _make_deferred_promotion_job(lambda keys, ctx: (list(keys), chunk_ids))
+        assert not job.is_materialized()
+        with pytest.raises(ValueError):
+            _ = job.keys
+        with pytest.raises(ValueError):
+            _ = job.chunk_ids
+
+        assert job.materialize()
+        assert list(job.keys) == keys
+        assert np.array_equal(job.chunk_ids, chunk_ids)
+        assert job.is_materialized()
+
+    def test_alloc_fn_receives_requested_keys_and_ctx(self):
+        """alloc_fn is called with exactly the requested keys and req_context."""
+        keys = to_keys([10, 20])
+        received = {}
+
+        def capturing_alloc(k, ctx):
+            received["keys"] = list(k)
+            received["ctx"] = ctx
+            return (list(k), np.array([0, 1], dtype=np.int32))
+
+        job = _make_deferred_promotion_job(capturing_alloc, keys=keys)
+        job.materialize()
+
+        assert received["keys"] == keys
+        assert received["ctx"] is _CTX
+
+    def test_materialize_double_call_raises(self):
+        """A second materialize() fails an assert; alloc_fn ran once."""
+        call_count = [0]
+
+        def counting_alloc(keys, ctx):
+            call_count[0] += 1
+            return (list(keys), np.array([0, 1], dtype=np.int32))
+
+        job = _make_deferred_promotion_job(counting_alloc)
+        assert job.materialize()
+        assert job.is_materialized()
+        with pytest.raises(AssertionError, match="more than once"):
+            job.materialize()
+        assert call_count[0] == 1
+
+
+class TestTieringTransferJobCascade:
+    def test_claim_available_immediately(self):
+        """Cascades are materialized at construction; keys/chunk_ids are
+        claim readbacks."""
+        keys = to_keys([1])
+        chunk_ids = np.array([0], dtype=np.int32)
+        job = TieringTransferJob(
+            is_promotion=False,
+            job_id=1,
+            req_context=_CTX,
+            keys=keys,
+            chunk_ids=chunk_ids,
+        )
+
+        assert list(job.keys) == keys
+        assert np.array_equal(job.chunk_ids, chunk_ids)
+        assert job.is_materialized()
+
+
 class TestExampleSecondaryTierManager:
     """Tests for ExampleSecondaryTierManager implementation."""
 
@@ -255,7 +638,7 @@ class TestExampleSecondaryTierManager:
         mock_view = memoryview(torch.zeros((10, 16), dtype=torch.int8).numpy())
         tier = ExampleSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=_parent_ctx(mock_view),
             tier_type="example",
             custom_param=67,
         )
@@ -280,7 +663,7 @@ class TestExampleSecondaryTierManager:
         mock_view = memoryview(torch.zeros((10, 16), dtype=torch.int8).numpy())
         tier = ExampleSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=_parent_ctx(mock_view),
             tier_type="example",
             custom_param=67,
         )
@@ -323,7 +706,7 @@ def test_factory_forwards_access_mode_to_example_tier():
     region = _mock_mmap_region(1)
     tier = SecondaryTierFactory.create_secondary_tier(
         {"type": "example", "access_mode": "read"},
-        region.create_kv_memoryview(),
+        _parent_ctx(region.create_kv_memoryview()),
         _MOCK_OFFLOADING_SPEC,
     )
     try:
@@ -338,7 +721,7 @@ class TestTieringOffloadingManager:
     """Tests for TieringOffloadingManager."""
 
     @pytest.fixture
-    def manager_setup(self):
+    def manager_setup(self, manager_lock):
         # Create primary tier (CPU-based)
         mock_region = _mock_mmap_region(5)
         self.primary_tier = CPUPrimaryTierOffloadingManager(
@@ -348,19 +731,21 @@ class TestTieringOffloadingManager:
         mock_view = mock_region.create_kv_memoryview()
 
         # Create secondary tiers with the primary view
+        parent_ctx = _parent_ctx(mock_view, manager_lock)
         self.secondary_tier1 = ExampleSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=parent_ctx,
             tier_type="example",
         )
         self.secondary_tier2 = ExampleSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=parent_ctx,
             tier_type="example",
         )
 
         # Create tiered manager
         self.manager = TieringOffloadingManager(
+            lock=manager_lock,
             primary_tier=self.primary_tier,
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
@@ -385,16 +770,22 @@ class TestTieringOffloadingManager:
         self._start_request()
         # Register an in-flight promotion job for tier1 by hand.
         job_id = self.manager._next_job_id()
-        self.manager._register_job(
-            TransferJob(
-                job_id=job_id,
-                keys=to_keys([1, 2]),
-                chunk_ids=np.array([0, 1], dtype=np.int64),
-                is_promotion=True,
-                req_context=_CTX,
-            ),
-            0,
+
+        def alloc_fn_impl(keys, ctx):
+            self.manager._metrics.on_promotion_allocated(0, 2)
+            return keys, np.array([0, 1], dtype=np.int32)
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=job_id,
+            req_context=_CTX,
+            keys=to_keys([1, 2]),
+            alloc_fn=alloc_fn_impl,
         )
+        self.manager._register_job(job, 0)
+        # Hand-built job: the tier normally redeems the allocation in
+        # submit_load; do it here so the job is materialized.
+        job.materialize()
         failed = JobResult(job_id=job_id, success=False)
         with (
             patch.object(
@@ -403,7 +794,56 @@ class TestTieringOffloadingManager:
             patch.object(self.primary_tier, "complete_write") as completed,
         ):
             self.manager._process_finished_jobs()
-        completed.assert_called_once_with(to_keys([1, 2]), _CTX, False)
+        completed.assert_called_once_with(set(to_keys([1, 2])), _CTX, False)
+
+    def test_promotion_failure_flags_request_while_live(self, manager_setup):
+        """A promotion that fails while its request is still live marks the
+        request so later lookups do not re-initiate promotions for it."""
+        self._start_request()
+        job = TieringTransferJob(
+            job_id=self.manager._next_job_id(),
+            req_context=_CTX,
+            keys=to_keys([1, 2]),
+            alloc_fn=lambda keys, ctx: None,
+            is_promotion=True,
+        )
+        self.manager._register_job(job, 0)
+        failed = JobResult(job_id=job.job_id, success=False)
+        with patch.object(
+            self.secondary_tier1, "get_finished_jobs", return_value=[failed]
+        ):
+            self.manager._process_finished_jobs()
+        assert _CTX.req_id in self.manager._promotion_failed_requests
+
+    def test_promotion_failure_after_finalize_does_not_leak(self, manager_setup):
+        """A promotion resolving after its request finalized must not re-add
+        the req_id to _promotion_failed_requests: the request state is gone,
+        nothing will discard it, and no future promotion can name it."""
+        self._start_request()
+        job = TieringTransferJob(
+            job_id=self.manager._next_job_id(),
+            req_context=_CTX,
+            keys=to_keys([1, 2]),
+            alloc_fn=lambda keys, ctx: None,
+            is_promotion=True,
+        )
+        self.manager._register_job(job, 0)
+
+        # No pending stores or cascades, so finalization runs immediately --
+        # the in-flight promotion is not part of the finalize gate.
+        self.manager.on_request_finished(_CTX)
+        assert _CTX.req_id not in self.manager._req_state
+        assert _CTX.req_id not in self.manager._promotion_failed_requests
+
+        # The promotion now resolves with allocation failed (e.g. the primary
+        # tier reports the request finalized).
+        failed = JobResult(job_id=job.job_id, success=False)
+        with patch.object(
+            self.secondary_tier1, "get_finished_jobs", return_value=[failed]
+        ):
+            self.manager._process_finished_jobs()
+
+        assert _CTX.req_id not in self.manager._promotion_failed_requests
 
     def test_successful_promotion_finalizes_primary_with_success(self, manager_setup):
         from unittest.mock import patch
@@ -412,16 +852,22 @@ class TestTieringOffloadingManager:
 
         self._start_request()
         job_id = self.manager._next_job_id()
-        self.manager._register_job(
-            TransferJob(
-                job_id=job_id,
-                keys=to_keys([1]),
-                chunk_ids=np.array([0], dtype=np.int64),
-                is_promotion=True,
-                req_context=_CTX,
-            ),
-            0,
+
+        def alloc_fn_impl(keys, ctx):
+            self.manager._metrics.on_promotion_allocated(0, 1)
+            return (keys, np.array([0], dtype=np.int32))
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=job_id,
+            req_context=_CTX,
+            keys=to_keys([1]),
+            alloc_fn=alloc_fn_impl,
         )
+
+        self.manager._register_job(job, 0)
+        job.materialize()
+
         ok = JobResult(job_id=job_id, success=True)
         with (
             patch.object(self.secondary_tier1, "get_finished_jobs", return_value=[ok]),
@@ -655,6 +1101,33 @@ class TestTieringOffloadingManager:
         # Lookup should find all chunks in primary
         assert count_hits(self.manager, chunks) == 3
 
+    def test_promotion_batch_larger_than_primary_capacity(self, manager_setup):
+        """A promotion batch larger than the primary capacity shrinks to the
+        primary capacity: only a capacity-sized prefix is promoted, the rest
+        MISS.
+        """
+        keys = to_keys(range(15))
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+
+        self._start_request()
+        results = [self.manager.lookup(key, _CTX) for key in keys]
+        assert all(r is LookupResult.HIT_PENDING for r in results[:5])
+        assert all(r is LookupResult.MISS for r in results[5:])
+
+        self._simulate_on_schedule_end()
+        # After the promotion lands, the connector walk stops at the first
+        # MISS: a stable capacity-sized prefix hit, no retry loop back to
+        # HIT_PENDING on all 15.
+        walked: list[LookupResult] = []
+        for key in keys:
+            result = self.manager.lookup(key, _CTX)
+            if result is LookupResult.MISS:
+                break
+            walked.append(result)
+        assert len(walked) == 5
+        assert all(r is LookupResult.HIT for r in walked)
+
     @pytest.mark.parametrize(
         "source",
         [CacheHitSource.EXTERNAL_UNSPECIFIED, CacheHitSource.DISK, CacheHitSource.P2P],
@@ -676,6 +1149,8 @@ class TestTieringOffloadingManager:
             original_submit_load(job_metadata)
 
         self.secondary_tier1.submit_load = submit_load  # type: ignore[method-assign]
+
+        self._start_request()
 
         # Lookup each chunk to initiate promotion for all of them
         for chunk in chunks:
@@ -721,6 +1196,43 @@ class TestTieringOffloadingManager:
             chunks, CacheHitSource.HOST
         )
 
+    def test_finished_request_drops_queued_promotion(self, manager_setup):
+        """A finished request's already-submitted promotion runs to
+        completion, while its queued-but-unsubmitted promotion is dropped
+        outright. No promotion book-keeping is left behind."""
+        req1_chunk, req2_chunk = to_keys([1, 2])
+        self.secondary_tier1.chunks[req1_chunk] = True
+        self.secondary_tier1.chunks[req2_chunk] = True
+
+        req1_ctx = ReqContext(req_id="req1")
+        self._start_request(req1_ctx)
+        assert self.manager.lookup(req1_chunk, req1_ctx) is LookupResult.HIT_PENDING
+
+        # Synchronous tier: the flush submits and materializes req1's
+        # promotion; its completion is not reaped yet.
+        self._simulate_on_schedule_end()
+
+        # req2's promotion is still queued when the requests finish: no
+        # schedule end runs between its lookup and finalization.
+        req2_ctx = ReqContext(req_id="req2")
+        self._start_request(req2_ctx)
+        assert self.manager.lookup(req2_chunk, req2_ctx) is LookupResult.HIT_PENDING
+
+        # Both requests finish: req1's promotion is submitted and
+        # materialized, req2's is queued.
+        self.manager.on_request_finished(req1_ctx)
+        self.manager.on_request_finished(req2_ctx)
+
+        # req2's queued promotion is dropped outright.
+        assert not self.manager._pending_load_submissions
+
+        # req1's submitted promotion runs to completion despite the
+        # finalization.
+        self._simulate_on_schedule_end()
+        assert count_hits(self.primary_tier, [req1_chunk]) == 1
+        assert not self.manager._jobs
+        assert not self.manager.has_pending_work()
+
     @pytest.mark.parametrize(
         "source",
         [CacheHitSource.EXTERNAL_UNSPECIFIED, CacheHitSource.DISK, CacheHitSource.P2P],
@@ -749,6 +1261,7 @@ class TestTieringOffloadingManager:
             self.secondary_tier1.chunks[chunk] = True
 
         def submit_partial(job_metadata: TransferJob) -> None:
+            assert job_metadata.materialize()
             successful_keys = (
                 None
                 if successful_indices is None
@@ -764,6 +1277,7 @@ class TestTieringOffloadingManager:
 
         monkeypatch.setattr(self.secondary_tier1, "submit_load", submit_partial)
 
+        self._start_request()
         for chunk in chunks:
             assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
 
@@ -794,6 +1308,7 @@ class TestTieringOffloadingManager:
         events: list[threading.Event] = []
 
         def submit_deferring(job_metadata: TransferJob) -> None:
+            assert job_metadata.materialize()
             event = threading.Event()
             if preset:
                 event.set()
@@ -896,6 +1411,39 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.num_deferred_release_chunks == 2
         self._release(events)
         assert self.primary_tier.num_deferred_release_chunks == 0
+
+    def test_deferred_release_drops_leased_key_from_retained_set(
+        self, manager_setup, monkeypatch
+    ):
+        """A failed promotion of a leased key must leave the retained set, or
+        get_stats() trips `retained <= resident` once its chunk is freed."""
+        leased = to_keys([9])
+        retain = KvHintAction(
+            "a", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}
+        )
+        ctx = ReqContext("leaser", kv_hints=KvHintsEnvelope("0.1", "m1", [retain]))
+        ctx.set_offload_key_position(leased[0], 16)
+        self.manager.on_new_request(ctx)
+        self.manager.prepare_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.complete_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        self.manager.on_request_finished(ctx)
+        self._simulate_on_schedule_end()
+        assert self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] > 0
+
+        # Filling the pool evicts the leased key; the lease still names it.
+        self._start_request()
+        output = self.manager.prepare_store(
+            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None and output.evicted_keys == leased
+        self.manager.complete_store(
+            to_keys(range(5)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        self._simulate_on_schedule_end()
+
+        self._release(self._promote_with_deferred_release(monkeypatch, leased))
+
+        assert self._reduced_stats()[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0
 
     def test_deferred_release_already_set_with_result(self, manager_setup, monkeypatch):
         """An event already set when its result is reported releases in the
@@ -1270,6 +1818,8 @@ class TestTieringOffloadingManager:
 
         ctx_a = ReqContext(req_id="req_a")
         ctx_b = ReqContext(req_id="req_b")
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
 
         # All lookups return HIT_PENDING: secondary hit triggers promotion
         assert self.manager.lookup(chunks[0], ctx_a) is LookupResult.HIT_PENDING
@@ -1309,6 +1859,8 @@ class TestTieringOffloadingManager:
 
         ctx_a = ReqContext(req_id="req_a")
         ctx_b = ReqContext(req_id="req_b")
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
 
         result_a = self.manager.lookup(shared_chunk, ctx_a)
         result_b = self.manager.lookup(shared_chunk, ctx_b)
@@ -1325,6 +1877,99 @@ class TestTieringOffloadingManager:
         job_metadata = tier1_submit_load.call_args.args[0]
         assert list(job_metadata.keys) == [shared_chunk]
         assert job_metadata.req_context is ctx_a
+
+    def test_claim_serves_residents_while_promotions_held(self, manager_setup):
+        resident, secondary = to_keys([40, 41])
+        self._start_request()
+        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        self.primary_tier.complete_write([resident], _CTX, success=True)
+        self.secondary_tier1.chunks[secondary] = True
+        self.manager._promotions_held = True
+
+        claim = self.manager._claim([resident, secondary], _CTX, 0)
+
+        assert claim.job is not None
+        assert list(claim.job.keys) == [resident]
+        assert claim.missing_keys == [secondary]
+        resident_chunk = self.primary_tier._policy.get(resident)
+        assert resident_chunk is not None
+        assert resident_chunk.ref_cnt == 1
+
+    def test_claim_retries_promotion_without_double_queueing(
+        self, manager_setup, monkeypatch
+    ):
+        """A claim queues a promotion without allocating; claiming the key again
+        while it is queued neither queues nor allocates it twice."""
+        chunk = to_keys([42])[0]
+        self._start_request()
+        # _claim excludes the claiming tier; use the second secondary tier.
+        self.secondary_tier2.chunks[chunk] = True
+        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
+        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
+
+        first = self.manager._claim([chunk], _CTX, 0)
+        second = self.manager._claim([chunk], _CTX, 0)
+
+        assert first.pending_keys == [chunk]
+        assert second.pending_keys == [chunk]
+        prepare_write.assert_not_called()
+        [pending] = self.manager._pending_load_submissions.values()
+        assert pending[_CTX.req_id].keys == [chunk]
+
+    def test_claim_rejects_promotions_beyond_the_request_budget(self, manager_setup):
+        """With room for one more chunk, the claim queues the first promotion
+        and rejects the second."""
+        first, second = to_keys([44, 45])
+        self._start_request()
+        self.secondary_tier2.chunks[first] = True
+        self.secondary_tier2.chunks[second] = True
+        # Leave one free primary chunk; in-flight writes cannot be evicted.
+        for key in to_keys(range(70, 74)):
+            assert self.primary_tier.prepare_write([key], _CTX) is not None
+
+        claim = self.manager._claim([first, second], _CTX, 0)
+
+        assert claim.pending_keys == [first]
+        assert claim.rejected_keys == [second]
+
+    def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
+        chunk = to_keys([43])[0]
+        self.secondary_tier1.chunks[chunk] = True
+        prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
+        monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
+
+        claim = self.manager._claim([chunk], _CTX, 0, promote=False)
+
+        assert claim.job is None
+        assert claim.missing_keys == [chunk]
+        prepare_write.assert_not_called()
+
+    def test_claim_does_not_repromote_for_a_failed_request(
+        self, manager_setup, monkeypatch
+    ):
+        """A request whose promotion could not claim primary space gets no more
+        promotions, from a claim either."""
+        from vllm.v1.kv_offload.tiering.base import JobResult
+
+        chunk = to_keys([44])[0]
+        # _claim excludes the claiming tier; use the second secondary tier.
+        self.secondary_tier2.chunks[chunk] = True
+        self._start_request()
+
+        def submit_failing(job_metadata):
+            self.secondary_tier2.completed_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+
+        monkeypatch.setattr(self.secondary_tier2, "submit_load", submit_failing)
+        assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
+
+        claim = self.manager._claim([chunk], _CTX, 0)
+
+        assert claim.rejected_keys == [chunk]
 
     def test_complete_store_forwards_req_context_to_submit_store(
         self, manager_setup, monkeypatch
@@ -1805,10 +2450,9 @@ class TestTieringOffloadingManager:
         # the lookup that staged it).
         promo_chunk = to_keys([99])[0]
         self.secondary_tier1.chunks[promo_chunk] = True
-        assert (
-            self.manager.lookup(promo_chunk, ReqContext(req_id="pending"))
-            is LookupResult.HIT_PENDING
-        )
+        pending_ctx = ReqContext(req_id="pending")
+        self.manager.on_new_request(pending_ctx)
+        assert self.manager.lookup(promo_chunk, pending_ctx) is LookupResult.HIT_PENDING
         assert self.manager._pending_load_submissions
 
         # Request-level tier registration.
@@ -1836,7 +2480,11 @@ class TestTieringOffloadingManager:
         assert self.manager._jobs == {}
         assert self.manager._pending_load_submissions == {}
         assert not any(state.plan_sources for state in self.manager._req_state.values())
-        assert set(self.manager._req_state) == {_CTX.req_id, rl_ctx.req_id}
+        assert set(self.manager._req_state) == {
+            _CTX.req_id,
+            rl_ctx.req_id,
+            pending_ctx.req_id,
+        }
         assert self.manager._processed_jobs_this_step is False
 
         # Primary tier reset to a fresh state.
@@ -1926,6 +2574,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(self.secondary_tier1, "lookup", tier1_lookup)
 
         ctx = ReqContext(req_id="r2", load_tier_filter=load_tier_filter)
+        self.manager.on_new_request(ctx)
         assert self.manager.lookup(chunks[0], ctx) is LookupResult.HIT_PENDING
         tier1_lookup.assert_called()
 
@@ -1938,7 +2587,7 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
         self.secondary_tier1.chunks[secondary] = True
-        # The walk promotes the secondary copy and records its origin.
+        # The walk queues the secondary copy and records its origin.
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
 
         sources = self.manager.commit_hits([resident, secondary], _CTX)
@@ -2008,6 +2657,54 @@ class TestTieringOffloadingManager:
 
         assert self.manager.commit_hits([chunk], _CTX) is None
 
+    def test_promotion_keys_lifecycle(self, manager_setup):
+        """_inflight_promotion_keys tracks in-flight promotions.
+
+        Lifecycle: two keys looked up across two requests → both appear in
+        _inflight_promotion_keys → on_schedule_end flushes and completes → both cleared.
+        Then a third lookup without a flush is followed by reset_cache to verify
+        pending (not-yet-flushed) keys are also cleared.
+        """
+        key1 = to_keys([1])[0]
+        key2 = to_keys([2])[0]
+        key3 = to_keys([3])[0]
+        self.secondary_tier1.chunks[key1] = True
+        self.secondary_tier1.chunks[key2] = True
+
+        # req1 looks up key1
+        ctx1 = ReqContext(req_id="r1")
+        self._start_request(ctx1)
+        assert self.manager.lookup(key1, ctx1) is LookupResult.HIT_PENDING
+        assert key1 in self.manager._inflight_promotion_keys
+
+        # req2 looks up key2 — both keys now in _promoting_keys
+        ctx2 = ReqContext(req_id="r2")
+        self._start_request(ctx2)
+        assert self.manager.lookup(key2, ctx2) is LookupResult.HIT_PENDING
+        assert key1 in self.manager._inflight_promotion_keys
+        assert key2 in self.manager._inflight_promotion_keys
+
+        # Flush submissions; Example tier completes synchronously on next step
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+        # Both cleared after job completion
+        assert key1 not in self.manager._inflight_promotion_keys
+        assert key2 not in self.manager._inflight_promotion_keys
+
+        # Lookup key3 without flushing → pending but not yet a registered job
+        self.secondary_tier1.chunks[key3] = True
+        ctx3 = ReqContext(req_id="r3")
+        self._start_request(ctx3)
+        assert self.manager.lookup(key3, ctx3) is LookupResult.HIT_PENDING
+        assert key3 in self.manager._inflight_promotion_keys
+        assert self.manager._pending_load_submissions
+
+        # reset_cache must clear _promoting_keys even for unflushed pending keys
+        self.manager.reset_cache()
+        assert key3 not in self.manager._inflight_promotion_keys
+        assert not self.manager._pending_load_submissions
+
 
 class TestTieringOffloadingWithoutSecondaryTiers:
     """Test TieringOffloadingManager with no secondary tiers (backward compat)."""
@@ -2020,7 +2717,7 @@ class TestTieringOffloadingWithoutSecondaryTiers:
 
         # Create manager with no secondary tiers
         manager = TieringOffloadingManager(
-            primary_tier=primary_tier, secondary_tiers=[]
+            lock=threading.Lock(), primary_tier=primary_tier, secondary_tiers=[]
         )
 
         chunks = to_keys(range(3))
@@ -2112,11 +2809,82 @@ def test_parse_tier_filter_skips_bad_entries():
     )
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+class TestPromotionAllocation:
+    """Unit tests for TieringOffloadingManager._promotion_allocation."""
+
+    def _make_manager(self, num_chunks: int, manager_lock: threading.Lock):
+        mmap = _mock_mmap_region(num_chunks)
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=num_chunks, mmap_region=mmap
+        )
+
+        parent_ctx = _parent_ctx(mmap.create_kv_memoryview(), manager_lock)
+        secondary_tiers = [
+            ExampleSecondaryTierManager(
+                offloading_spec=_MOCK_OFFLOADING_SPEC,
+                parent_ctx=parent_ctx,
+                tier_type="example",
+            )
+        ]
+
+        return TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=primary,
+            secondary_tiers=secondary_tiers,
+        ), mmap
+
+    def test_returns_none_and_fires_failure_metric_when_primary_full(
+        self, manager_lock
+    ):
+        """When prepare_write returns None (primary full), _promotion_allocation
+        returns None and increments the allocation-failure counter."""
+        num_chunks = 1
+        manager, mmap = self._make_manager(num_chunks, manager_lock)
+
+        req_ctx = ReqContext(req_id="req")
+        key = to_keys([1])[0]
+
+        # Fill the single primary chunk so prepare_write returns None
+        out = manager.primary_tier.prepare_store(
+            [key], req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+
+        failure_key = TieringOffloadingMetrics.PROMOTION_ALLOCATION_FAILURES
+        assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 0
+
+        # Trigger a failure.
+        result = manager._promotion_allocation(0, to_keys([2]), req_ctx)
+        assert result is None
+        assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 1
+
+        # Release blocks by completing the store
+        manager.primary_tier.complete_store(
+            [key], req_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+
+    def test_allocation_records_chunk_count_metric(self, manager_lock):
+        """_promotion_allocation records the chunk count for every promotion:
+        eager tiers call it at initiate, deferred tiers via the job's alloc_fn
+        when materialize() redeems the claim."""
+        num_chunks = 4
+        manager, mmap = self._make_manager(num_chunks, manager_lock)
+        req_ctx = ReqContext(req_id="req")
+        key = to_keys([1])[0]
+
+        tier_state = manager._metrics._tier_states[0]
+        assert tier_state.primary_write_chunk_count == 0
+
+        result = manager._promotion_allocation(0, [key], req_ctx)
+
+        assert result is not None
+        keys_out, chunk_ids_out = result
+        assert key in keys_out
+        assert len(chunk_ids_out) > 0
+        assert tier_state.primary_write_chunk_count == len(chunk_ids_out)
 
 
-def test_tiering_manager_reports_one_config_info_series_for_each_tier():
+def test_tiering_manager_reports_one_config_info_series_for_each_tier(manager_lock):
     """The info metric holds one series for each tier, and the tier label tells
     the series apart. A tier cannot know its own index, so the manager adds the
     label. A tier fills the names it owns only. The primary tier here gets no
@@ -2127,15 +2895,17 @@ def test_tiering_manager_reports_one_config_info_series_for_each_tier():
     primary_tier = CPUPrimaryTierOffloadingManager(
         num_chunks=5, mmap_region=mock_region
     )
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
     secondary_tiers = [
         MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_region.create_kv_memoryview(),
+            parent_ctx=parent_ctx,
             tier_type="test_metrics",
         )
         for _ in range(2)
     ]
     manager = TieringOffloadingManager(
+        lock=manager_lock,
         primary_tier=primary_tier,
         secondary_tiers=secondary_tiers,
     )
@@ -2153,6 +2923,7 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     the frontend publishes one series and not a bare metric."""
     mock_region = _mock_mmap_region(5)
     manager = TieringOffloadingManager(
+        lock=threading.Lock(),
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5, mmap_region=mock_region
         ),
@@ -2174,6 +2945,7 @@ def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
 
     mock_region = _mock_mmap_region(5)
     manager = TieringOffloadingManager(
+        lock=threading.Lock(),
         primary_tier=_TwoMappingPrimary(num_chunks=5, mmap_region=mock_region),
         secondary_tiers=[],
     )
@@ -2182,7 +2954,7 @@ def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
         manager.config_info()
 
 
-def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping():
+def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping(manager_lock):
     """The manager adds the tier label to a copy. A tier that returns a stored
     mapping must not gain a foreign key that outlives the call."""
 
@@ -2195,12 +2967,14 @@ def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping():
             return self.info
 
     mock_region = _mock_mmap_region(5)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
     tier = _StoredInfoTier(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=mock_region.create_kv_memoryview(),
+        parent_ctx=parent_ctx,
         tier_type="test_metrics",
     )
     manager = TieringOffloadingManager(
+        lock=manager_lock,
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5, mmap_region=mock_region
         ),
@@ -2212,7 +2986,7 @@ def test_tiering_manager_keeps_the_tier_label_out_of_the_tier_mapping():
     assert tier.info == {"path": "/mnt/a"}
 
 
-def test_tiering_spec_declares_the_config_info_keys_the_manager_fills():
+def test_tiering_spec_declares_the_config_info_keys_the_manager_fills(manager_lock):
     """The spec declares the info label names in the API-server process, and
     the manager fills the values in the engine process. A drift between the two
     empties every declared label and drops every filled value, so this pins
@@ -2220,7 +2994,9 @@ def test_tiering_spec_declares_the_config_info_keys_the_manager_fills():
     so the order of the names does not have to agree."""
     tier_configs = [{"type": "test_metrics"}, {"type": "test_metrics"}]
     mock_region = _mock_mmap_region(5)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
     manager = TieringOffloadingManager(
+        lock=manager_lock,
         primary_tier=CPUPrimaryTierOffloadingManager(
             num_chunks=5,
             mmap_region=mock_region,
@@ -2233,7 +3009,7 @@ def test_tiering_spec_declares_the_config_info_keys_the_manager_fills():
         secondary_tiers=[
             MetricsSecondaryTierManager(
                 offloading_spec=_MOCK_OFFLOADING_SPEC,
-                primary_kv_view=mock_region.create_kv_memoryview(),
+                parent_ctx=parent_ctx,
                 tier_type=tier_config["type"],
             )
             for tier_config in tier_configs
@@ -2375,7 +3151,9 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
         worker.cleanup()
 
 
-def test_cascade_store_feeds_backpressure_only_written_bytes(tmp_path, monkeypatch):
+def test_cascade_store_feeds_backpressure_only_written_bytes(
+    tmp_path, manager_lock, monkeypatch
+):
     """Stores reaching the fs tier through the TieringOffloadingManager feed the
     backpressure detector the bytes they wrote: a fully new batch counts in
     full, a partially published one only its new blocks, and a batch already
@@ -2393,12 +3171,14 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(tmp_path, monkeypat
     detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
     tier = FileSystemTierManager(
         offloading_spec=spec,
-        primary_kv_view=primary.get_kv_memoryview(),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
         tier_type="fs",
         root_dir=str(tmp_path),
         backpressure_detector=detector,
     )
-    manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
+    manager = TieringOffloadingManager(
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
+    )
     block_size = tier._block_size
 
     update_bytes: list[int] = []
@@ -2440,7 +3220,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(tmp_path, monkeypat
     assert detector._completions == 2
 
 
-def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
+def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager_lock):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
     from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
@@ -2463,11 +3243,11 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     )
     secondary = ExampleSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=primary.get_kv_memoryview(),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
         tier_type="example",
     )
     manager = TieringOffloadingManager(
-        primary_tier=primary, secondary_tiers=[secondary]
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
     )
     k1, k2, k3, k4 = to_keys([1, 2, 3, 4])
     trigger = StoreTrigger.ON_COMPUTE
@@ -2514,7 +3294,7 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     secondary.shutdown()
 
 
-def test_tiering_promotion_restores_lease(monkeypatch):
+def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
 
@@ -2528,11 +3308,11 @@ def test_tiering_promotion_restores_lease(monkeypatch):
         )
         sec = MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=primary.get_kv_memoryview(),
+            parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
             tier_type="test_metrics",
         )
         return TieringOffloadingManager(
-            primary_tier=primary, secondary_tiers=[sec]
+            lock=manager_lock, primary_tier=primary, secondary_tiers=[sec]
         ), sec
 
     def env(msg: str, actions):
@@ -2583,9 +3363,9 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     mgr.on_new_request(promo)
     assert mgr.lookup(k1, promo) is LookupResult.HIT_PENDING
     mgr.on_schedule_end(step)
-    sec.finished_jobs.append(
-        JobResult(job_id=sec.submitted_loads.pop().job_id, success=True)
-    )
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
     mgr.on_schedule_end(step)
     mgr.on_request_finished(promo)
 
@@ -2604,3 +3384,437 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     # k1 is now older than k4, but the promotion restored its lease.
     out = mgr.prepare_store(to_keys([5]), evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
+
+
+# ---------------------------------------------------------------------------
+# FS-tier integration tests
+# ---------------------------------------------------------------------------
+
+
+class TestTieringOffloadingManagerWithFsTier:
+    """Integration tests for TieringOffloadingManager backed by a real FS tier."""
+
+    @staticmethod
+    def _aligned_mock_mmap_region(num_chunks: int):
+        """Mock region of page-aligned whole pages, so the fs tier's O_DIRECT
+        loads work on any filesystem (tmpfs, ext4, overlayfs)."""
+        page = mmap.PAGESIZE
+        tensor = torch.zeros(num_chunks * page + page, dtype=torch.uint8)
+        shift = page - (tensor.data_ptr() % page)
+        view = memoryview(
+            tensor[shift : shift + num_chunks * page].numpy().reshape(num_chunks, page)
+        )
+        mock = MagicMock()
+        mock.create_kv_memoryview.return_value = view
+        return mock
+
+    @staticmethod
+    def _make_fs_tier(
+        mmap_region, root_dir: str, lock: threading.Lock
+    ) -> FileSystemTierManager:
+        """Construct a FileSystemTierManager wired to the given mmap region."""
+        offloading_spec = MagicMock()
+        offloading_spec.blocks_per_chunk = 1
+        offloading_spec.kv_events_config = OffloadingKVEventsConfig(
+            enable_kv_cache_events=False,
+            self_describing_kv_events=False,
+        )
+        offloading_spec.config = OffloadingConfig(
+            groups=(),
+            worker_kv_bytes_per_block=0,
+            enable_kv_cache_events=False,
+            extra_config={},
+            engine_id="test-engine",
+            model=OffloadingModelConfig(name="test-model", dtype="float32"),
+            cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+            parallel=OffloadingParallelConfig(
+                rank=0,
+                world_size=1,
+                local_world_size=1,
+                tp_size=1,
+                pp_size=1,
+                pcp_size=1,
+                dcp_size=1,
+                data_parallel_index=0,
+                data_parallel_size=1,
+                data_parallel_rank_local=None,
+                is_parallelism_agnostic=True,
+            ),
+        )
+        return FileSystemTierManager(
+            offloading_spec=offloading_spec,
+            parent_ctx=ParentContext(lock, mmap_region.create_kv_memoryview()),
+            tier_type="fs",
+            root_dir=root_dir,
+            n_read_threads=4,
+            n_write_threads=4,
+        )
+
+    @pytest.fixture
+    def fs_manager_setup(self, tmp_path, manager_lock):
+        """Real FileSystemTierManager inside TieringOffloadingManager on a tmp disk."""
+        # Whole-page blocks keep the tier's O_DIRECT path usable on any
+        # filesystem (tmpfs, ext4, overlayfs).
+        n_chunks = 8
+        mmap = self._aligned_mock_mmap_region(n_chunks)
+        primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=n_chunks, mmap_region=mmap
+        )
+        fs_tier = self._make_fs_tier(mmap, str(tmp_path), manager_lock)
+        manager = TieringOffloadingManager(
+            primary_tier=primary_tier,
+            secondary_tiers=[fs_tier],
+            lock=manager_lock,
+        )
+        self.exit_on_failure = False
+        yield manager, primary_tier, fs_tier
+        if self.exit_on_failure:
+            fs_tier._lookup_manager.shutdown()
+        else:
+            manager.reset_cache()
+            fs_tier.shutdown()
+
+    @staticmethod
+    def _wait_lookup_workers(
+        *fs_tiers: FileSystemTierManager, timeout: float = 2.0
+    ) -> None:
+        """Block until the lookup worker thread has delivered results for all
+        in-flight probes.
+        """
+        deadline = time.monotonic() + timeout
+        for tier in fs_tiers:
+            while time.monotonic() < deadline:
+                if not tier._lookup_manager._pending_results.empty():
+                    break
+                time.sleep(0.005)
+            else:
+                raise TimeoutError(
+                    f"Lookup worker did not produce results within {timeout}s"
+                )
+
+    def _wait_fs_tier(
+        self, manager: TieringOffloadingManager, *fs_tiers: FileSystemTierManager
+    ) -> None:
+        ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        manager.on_schedule_end(ctx)  # flush pending lookups to thread pool
+        for tier in fs_tiers:
+            pool = tier._pool
+            with pool._idle:
+                if pool._idle.wait_for(lambda: pool._inflight_jobs == 0, timeout=5):  # noqa: B023
+                    continue
+            # Teardown must not join a worker that failed to finish.
+            self.exit_on_failure = True
+            pool.shutdown(wait=False)
+            pytest.fail(
+                f"FS tier {tier.file_mapper.base_path} still had "
+                f" in-flight jobs after 5s"
+            )
+
+    @staticmethod
+    def _write_keys_to_fs(fs_tier: FileSystemTierManager, keys) -> None:
+        """Create key files directly in the FS tier's backing directory, bypassing
+        the store-job mechanism."""
+        for k in keys:
+            path = fs_tier.file_mapper.get_file_name(k)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(bytes(fs_tier.block_size_bytes))
+
+    @staticmethod
+    @contextmanager
+    def _gate_fs_load_materialization(
+        fs_tier, monkeypatch
+    ) -> Iterator[tuple[threading.Event, threading.Event]]:
+        """Hold back every task of the fs tier's next load job: each task
+        waits on the gate before running, so the job is in flight
+        (wait_idle() blocks on it) while load_task has not reached
+        materialize() yet. The second event is set once a worker has entered
+        a gated task. The gate opens on exit or when the first event is set."""
+        load_gate = threading.Event()
+        worker_entered = threading.Event()
+        real_enqueue_load = fs_tier._pool.enqueue_load
+
+        def gated_enqueue_load(job_id, n_tasks, tasks):
+            def with_gate(task):
+                def run() -> None:
+                    worker_entered.set()
+                    load_gate.wait()
+                    task()
+
+                return run
+
+            real_enqueue_load(job_id, n_tasks, [with_gate(t) for t in tasks])
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(fs_tier._pool, "enqueue_load", gated_enqueue_load)
+            try:
+                yield load_gate, worker_entered
+            finally:
+                load_gate.set()
+
+    @staticmethod
+    @contextmanager
+    def _acquire_manager_lock(manager_lock):
+        assert manager_lock.acquire(timeout=5), "Cannot acquire manager_lock"
+        try:
+            yield
+        finally:
+            manager_lock.release()
+
+    @contextmanager
+    def _safe_thread(self, target):
+        error: BaseException | None = None
+
+        def run():
+            nonlocal error
+            try:
+                target()
+            except BaseException as exc:
+                error = exc
+
+        t = threading.Thread(target=run, daemon=True)
+        try:
+            yield t
+        finally:
+            if t.is_alive():
+                t.join(timeout=10)
+                if t.is_alive():
+                    self.exit_on_failure = True
+
+        if error is not None:
+            raise error
+
+    def test_one_fs_tier_promotion(self, fs_manager_setup):
+        """Store keys in FS, verify all lookups return HIT_PENDING, wait for
+        promotion to finish (with a timeout), then verify all keys are loaded."""
+        manager, _, fs_tier = fs_manager_setup
+        keys = to_keys(range(4))
+        self._write_keys_to_fs(fs_tier, keys)
+
+        req_ctx = ReqContext(req_id="r1")
+        manager.on_new_request(req_ctx)
+        for k in keys:
+            r = manager.lookup(k, req_ctx)
+            assert r == LookupResult.RETRY, "Lookups are submit now"
+
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=["r1"], preempted_req_ids=[])
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        for k in keys:
+            r = manager.lookup(k, req_ctx)
+            assert r == LookupResult.HIT_PENDING
+
+        self._wait_fs_tier(manager, fs_tier)
+
+        for k in keys:
+            r = manager.lookup(k, req_ctx)
+            assert r == LookupResult.HIT, (
+                f"key {k!r} expected HIT after promotion, got {r!r}"
+            )
+
+    def test_two_fs_tier_promotions_different_keys(self, tmp_path, manager_lock):
+        """Two FS tiers each hold different keys; promotions go to correct tier."""
+        mmap = self._aligned_mock_mmap_region(8)
+        primary_tier = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=mmap)
+        path0, path1 = tmp_path / "tier0", tmp_path / "tier1"
+        path0.mkdir()
+        path1.mkdir()
+
+        fs_tier0 = self._make_fs_tier(mmap, str(path0), manager_lock)
+        fs_tier1 = self._make_fs_tier(mmap, str(path1), manager_lock)
+        manager = TieringOffloadingManager(
+            primary_tier=primary_tier,
+            secondary_tiers=[fs_tier0, fs_tier1],
+            lock=manager_lock,
+        )
+
+        keys0 = to_keys(range(2))
+        keys1 = to_keys(range(2, 4))
+        self._write_keys_to_fs(fs_tier0, keys0)
+        self._write_keys_to_fs(fs_tier1, keys1)
+
+        req_ctx = ReqContext(req_id="r2")
+        manager.on_new_request(req_ctx)
+        for k in keys0 + keys1:
+            assert manager.lookup(k, req_ctx) == LookupResult.RETRY, (
+                "Lookups submit now"
+            )
+
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=["r2"], preempted_req_ids=[])
+        )
+        self._wait_lookup_workers(fs_tier0)
+        self._wait_lookup_workers(fs_tier1)
+
+        for k in keys0 + keys1:
+            assert manager.lookup(k, req_ctx) == LookupResult.HIT_PENDING, (
+                "Promotions initiate here"
+            )
+
+        self._wait_fs_tier(manager, fs_tier0, fs_tier1)
+
+        for k in keys0 + keys1:
+            assert manager.lookup(k, req_ctx) == LookupResult.HIT
+
+        manager._metrics.assert_idle()
+
+        fs_tier0.shutdown()
+        fs_tier1.shutdown()
+
+    def test_finished_request_cancels_submitted_fs_promotion(
+        self, fs_manager_setup, monkeypatch
+    ):
+        """Test FSTier promotion job cancellation."""
+        manager, primary_tier, fs_tier = fs_manager_setup
+        req1_chunk, req2_chunk = to_keys([1, 2])
+        self._write_keys_to_fs(fs_tier, [req1_chunk, req2_chunk])
+
+        req1_ctx = ReqContext(req_id="req1")
+        manager.on_new_request(req1_ctx)
+        req2_ctx = ReqContext(req_id="req2")
+        manager.on_new_request(req2_ctx)
+        assert manager.lookup(req1_chunk, req1_ctx) is LookupResult.RETRY
+        assert manager.lookup(req2_chunk, req2_ctx) is LookupResult.RETRY
+
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=["req1", "req2"], preempted_req_ids=[])
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with self._gate_fs_load_materialization(fs_tier, monkeypatch):
+            # req1's chunk is submitted for promotion below.
+            assert manager.lookup(req1_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            manager.on_schedule_end(
+                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+            )
+            # req2's chunk enters pending_load_submissions
+            assert manager.lookup(req2_chunk, req2_ctx) is LookupResult.HIT_PENDING
+
+            # finalize both requests
+            manager.on_request_finished(req1_ctx)
+            manager.on_request_finished(req2_ctx)
+
+            # req2's queued promotion is dropped outright.
+            assert not manager._pending_load_submissions
+
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+        )
+
+        assert count_hits(primary_tier, [req1_chunk]) == 0
+        assert not manager._inflight_promotion_keys
+        assert not manager._jobs
+        assert not manager.has_pending_work()
+        manager._metrics.assert_idle()
+
+    def test_reset_cache_with_unmaterialized_fs_promotion(
+        self, fs_manager_setup, monkeypatch
+    ):
+        """A reset arriving while an FS promotion is queued but not yet
+        materialized must complete.
+        """
+        manager, _, fs_tier = fs_manager_setup
+        keys = to_keys(range(2))
+        self._write_keys_to_fs(fs_tier, keys)
+
+        req_ctx = ReqContext(req_id="r1")
+        manager.on_new_request(req_ctx)
+        for k in keys:
+            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=["r1"], preempted_req_ids=[])
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with (
+            self._safe_thread(manager.reset_cache) as reset_thread,
+            self._gate_fs_load_materialization(fs_tier, monkeypatch) as (
+                load_gate,
+                worker_entered,
+            ),
+        ):
+            for k in keys:
+                assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
+            # Flush the pending promotion into the fs tier's thread pool.
+            manager.on_schedule_end(
+                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+            )
+
+            # Wait until at least one fs workers reach the task.
+            assert worker_entered.wait(timeout=10)
+
+            # The connector scheduler holds the manager lock across reset_cache().
+            with self._acquire_manager_lock(fs_tier.manager_lock):
+                reset_thread.start()
+                # Release the gate manually: the promotion should complete and
+                # let the reset_cache finish.
+                load_gate.set()
+                reset_thread.join(timeout=5)
+                assert not reset_thread.is_alive(), (
+                    "reset_cache() deadlocked: drain_jobs() waits for an FS load "
+                    "whose materialize() needs the manager lock the reset holds"
+                )
+
+    def test_shutdown_with_unmaterialized_fs_promotion(
+        self, tmp_path, manager_lock, monkeypatch
+    ):
+        """shutdown() must complete while a load worker is blocked on the
+        manager lock: TieringOffloadingManager.shutdown() holds that lock
+        across tier teardown when the tier-poll thread fails to exit, and the
+        FS pool join would otherwise wait forever on a worker looping in
+        _materialize_under_lock().
+        """
+        mmap = self._aligned_mock_mmap_region(8)
+        primary_tier = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=mmap)
+        fs_tier = self._make_fs_tier(mmap, str(tmp_path), manager_lock)
+        manager = TieringOffloadingManager(
+            primary_tier=primary_tier,
+            secondary_tiers=[fs_tier],
+            lock=manager_lock,
+        )
+
+        keys = to_keys(range(2))
+        self._write_keys_to_fs(fs_tier, keys)
+        req_ctx = ReqContext(req_id="r1")
+        manager.on_new_request(req_ctx)
+        for k in keys:
+            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+        manager.on_schedule_end(
+            ScheduleEndContext(new_req_ids=["r1"], preempted_req_ids=[])
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with (
+            self._safe_thread(fs_tier.shutdown) as shutdown_thread,
+            self._gate_fs_load_materialization(fs_tier, monkeypatch) as (
+                load_gate,
+                worker_entered,
+            ),
+        ):
+            for k in keys:
+                assert manager.lookup(k, req_ctx) is LookupResult.HIT_PENDING
+            # Flush the pending promotion into the fs tier's thread pool.
+            manager.on_schedule_end(
+                ScheduleEndContext(new_req_ids=[], preempted_req_ids=[])
+            )
+
+            # Wait until the fs workers reach the task.
+            assert worker_entered.wait(timeout=10)
+
+            with self._acquire_manager_lock(fs_tier.manager_lock):
+                shutdown_thread.start()
+                # Release the gate manually: the worker proceeds to
+                # finish / abort promotion and lets the shutdown complete.
+                load_gate.set()
+                shutdown_thread.join(timeout=5)
+                assert not shutdown_thread.is_alive(), (
+                    "fs shutdown deadlocked: pool join waits for a load worker "
+                    "looping on the manager lock the shutdown holds"
+                )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
