@@ -216,7 +216,7 @@ def request_hc_down_silu_warmup(
     # M <= 3 dispatches to the weight-prefetching PDL variant.
     prefetch_ms = {1, 2, 3}
     _get_kernel(rank, hc, k, True).request_warmup(m_set & prefetch_ms)
-    _get_kernel(rank, hc, k).request_warmup(m_set - prefetch_ms)
+    _get_kernel(rank, hc, k, False).request_warmup(m_set - prefetch_ms)
 
 
 __all__ = [
