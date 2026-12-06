@@ -429,20 +429,15 @@ class EplbState:
         Background thread handling async transfers.
         """
         self.async_worker_stop = threading.Event()
-        self.async_worker_error: Exception | None = None
+        self.async_worker_fatal_error: Exception | None = None
         """
-        Exception raised by the async worker, if any. Under fault tolerance
-        the thread keeps running and FT recovery clears it, unless the error
-        ended the thread.
+        Exception that stopped the async worker thread, if any.
         """
-        self.async_worker_error_fatal = False
+        self.async_worker_recoverable_error: tuple[Exception, int] | None = None
         """
-        Whether `async_worker_error` ended the worker thread.
-        """
-        self.async_worker_error_lock = threading.Lock()
-        """
-        Guards `async_worker_error` together with `ft_reset_epoch`, so the
-        worker never sets the error of a cycle FT recovery already interrupted.
+        Under fault tolerance, the last exception that the async worker thread
+        survived, with the `ft_reset_epoch` of its cycle. It counts until FT
+        recovery changes the epoch.
         """
         self.device_index: int | None = None
         """
@@ -1247,9 +1242,14 @@ class EplbState:
                 )
 
     def _all_ranks_result_ready(self, model_state: EplbModelState) -> bool:
+        error = self.async_worker_fatal_error
+        if error is None and self.async_worker_recoverable_error is not None:
+            recoverable_error, reset_epoch = self.async_worker_recoverable_error
+            if reset_epoch == self.ft_reset_epoch:
+                error = recoverable_error
         flags = torch.tensor(
             (
-                int(self.async_worker_error is not None),
+                int(error is not None),
                 int(model_state.pending_result is None),
             ),
             dtype=torch.int32,
@@ -1261,7 +1261,7 @@ class EplbState:
         if num_failed:
             raise RuntimeError(
                 "Async EPLB worker failed on at least one rank; see the worker logs."
-            ) from self.async_worker_error
+            ) from error
         return num_pending == 0
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:

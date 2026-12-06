@@ -470,7 +470,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     assert len(errors) == 1, errors
                     assert isinstance(errors[0], EplbPolicyProcessError), errors
                     assert model.rebalanced
-                    state.async_worker_error = errors[0]
+                    state.async_worker_fatal_error = errors[0]
                     state.expert_rearrangement_step_interval = 3000
                     with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
                         state.step(is_dummy=True)
@@ -660,7 +660,7 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     state, model_state = ft_async_eplb
     failure = _fail_next_transfer(model_state)
     state.step()
-    _wait_for(lambda: state.async_worker_error is failure)
+    _wait_for(lambda: state.async_worker_recoverable_error is not None)
     with pytest.raises(RuntimeError) as exc_info:
         state.step()
     assert exc_info.value.__cause__ is failure
@@ -705,7 +705,7 @@ def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
     """
     state, _ = ft_async_eplb
     state.step()
-    _wait_for(lambda: state.async_worker_error is not None)
+    _wait_for(lambda: state.async_worker_fatal_error is not None)
     reset_eplb_async_state(SimpleNamespace(eplb_state=state))
     state.step()
     with pytest.raises(RuntimeError) as exc_info:
