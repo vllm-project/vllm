@@ -20,7 +20,6 @@ steps:
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
   - tests/distributed/test_eplb_utils.py
-  - vllm/v1/worker/sentinel/eplb_redistribute.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
