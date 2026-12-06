@@ -3187,21 +3187,18 @@ class Scheduler(SchedulerInterface):
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
 
-    # In-batch prefix caching: cold requests that share their first
-    # `_PEEK_IN_BATCH_TOKENS` tokens (rounded up to whole hash blocks) defer
-    # behind the first of them.
-    _PEEK_IN_BATCH_TOKENS = 32
-
     def _reorder_waiting_peek_lpm(self) -> None:
         """Reorder the whole waiting queue by longest-prefix-match.
 
-        Deepest cached prefix first, arrival order breaking ties. Cold requests
-        that share a prefix with an earlier cold waiting request defer to the
-        tail, so the first of them caches the shared prefix and the rest then
-        hit it (in-batch prefix caching). Requests that have waited longer than
-        `peek_lpm_max_wait_s` go first, oldest first. Only plain,
-        not-yet-computed WAITING requests move; others keep their exact
-        position. Skipped while KV usage is below the cache-aware threshold.
+        Deepest cached prefix first, queue order breaking ties; a request that
+        has waited longer than `peek_lpm_max_wait_s` goes ahead of the rest,
+        oldest first. Only plain, not-yet-computed WAITING requests move;
+        others keep their exact position. Skipped while KV usage is below the
+        cache-aware threshold.
+
+        Requests that share a cold prefix need no special handling: blocks are
+        cached when scheduled, so once the first of them is admitted the rest
+        hit its prefix, even within the same step.
         """
         waiting = self.waiting
         if len(waiting) < 2:
@@ -3218,35 +3215,15 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
         reqs = [head[i] for i in slots]
-
         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        hits = [get_num_cached(request) for request in reqs]
-
-        # Group cold requests by the block hash ending their shared prefix. A
-        # block hash chains over every earlier block and covers multimodal
-        # inputs, LoRA and cache salt, so equal hashes mean a reusable prefix.
-        num_blocks = -(-self._PEEK_IN_BATCH_TOKENS // self.hash_block_size)
-        cold_below = num_blocks * self.hash_block_size
-        seen: set[object] = set()
-        deferred = [False] * len(reqs)
-        for j, request in enumerate(reqs):
-            if hits[j] >= cold_below or len(request.block_hashes) < num_blocks:
-                continue
-            key = request.block_hashes[num_blocks - 1]
-            if key in seen:
-                deferred[j] = True
-            else:
-                seen.add(key)
-
-        # Overdue requests first (oldest first), then by descending hit, with
-        # deferred siblings at the tail; queue order breaks ties.
         max_wait = self.peek_lpm_max_wait_s
         overdue_before = time.time() - max_wait if max_wait else float("-inf")
 
-        def rank(j: int) -> tuple[float, float, int]:
-            if reqs[j].arrival_time < overdue_before:
-                return (-1, reqs[j].arrival_time, j)
-            return (1, 0, j) if deferred[j] else (0, -hits[j], j)
+        def rank(j: int) -> tuple[int, float, int]:
+            request = reqs[j]
+            if request.arrival_time < overdue_before:
+                return (0, request.arrival_time, j)
+            return (1, -get_num_cached(request), j)
 
         order = sorted(range(len(reqs)), key=rank)
         if order == list(range(len(reqs))):

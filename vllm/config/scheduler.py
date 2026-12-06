@@ -207,8 +207,7 @@ class SchedulerConfig:
       value means earlier handling) and time of arrival deciding any ties).
     - "peek-lpm" means longest-prefix-match: the whole waiting queue is
       reordered each step so requests with the deepest cached prefix are
-      admitted first (ties by arrival), and cold requests that share a prefix
-      defer behind the first of them (in-batch prefix caching). Applies above
+      admitted first (ties by arrival). Applies above
       `cache_aware_admission_threshold` KV usage; a request waiting longer
       than `peek_lpm_max_wait_s` is admitted first. Needs prefix caching;
       without it, runs as fcfs."""

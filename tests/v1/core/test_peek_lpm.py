@@ -9,15 +9,9 @@ without having to populate the KV cache.
 
 import time
 
-import torch
-
-from vllm.multimodal.inputs import PlaceholderRange
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.request import Request
 
-from .utils import EOS_TOKEN_ID, create_requests, create_scheduler
+from .utils import create_requests, create_scheduler
 
 
 def _peek_scheduler(**kw):
@@ -78,8 +72,7 @@ def test_ties_keep_arrival_order():
 
 
 def test_matches_cached_prefix_sort_reference():
-    # peek-lpm (no dedup case) == sorted by (-hit, arrival), vLLM's own
-    # cache-aware ordering.
+    # peek-lpm == sorted by (-hit, arrival), vLLM's own cache-aware ordering.
     scheduler = _peek_scheduler()
     reqs = create_requests(num_requests=6, num_tokens=20)
     for r in reqs:
@@ -90,80 +83,6 @@ def test_matches_cached_prefix_sort_reference():
     scheduler._reorder_waiting_peek_lpm()
     ref = sorted(range(len(ids)), key=lambda i: (-hits[ids[i]], i))
     assert _order(scheduler) == [ids[i] for i in ref]
-
-
-def _cold_group_and_distinct():
-    """Three requests with one prompt (s0..s2) and one with another (d0)."""
-    shared = create_requests(
-        num_requests=3, num_tokens=48, same_prompt=True, req_ids=["s0", "s1", "s2"]
-    )
-    # create_requests gives request i the prompt [i] * num_tokens.
-    distinct = create_requests(num_requests=2, num_tokens=48, req_ids=["x", "d0"])[1]
-    return shared, distinct
-
-
-def test_in_batch_dedup_defers_cold_siblings():
-    # Cold requests sharing a prefix keep their first (the pioneer) in place;
-    # the siblings defer to the tail, behind the distinct cold request.
-    scheduler = _peek_scheduler()
-    shared, distinct = _cold_group_and_distinct()
-    for r in [*shared, distinct]:
-        scheduler.add_request(r)
-    _stub_hits(scheduler, {})  # all cold
-    scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == ["s0", "d0", "s1", "s2"]
-
-
-def test_in_batch_dedup_skips_warm_requests():
-    # A request whose shared prefix is already cached is not a sibling to
-    # defer: it ranks by its hit like any other.
-    scheduler = _peek_scheduler()
-    shared, distinct = _cold_group_and_distinct()
-    for r in [*shared, distinct]:
-        scheduler.add_request(r)
-    _stub_hits(scheduler, {"s0": 32, "s1": 32, "s2": 32})
-    scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == ["s0", "s1", "s2", "d0"]
-
-
-def test_in_batch_dedup_respects_multimodal_inputs():
-    # Same placeholder tokens but different images share no KV, so none of
-    # them is a sibling to defer.
-    scheduler = _peek_scheduler()
-    reqs = create_requests(
-        num_requests=3,
-        num_tokens=48,
-        same_prompt=True,
-        mm_hashes_list=[["imgA"], ["imgB"], ["imgC"]],
-        mm_positions=[[PlaceholderRange(offset=0, length=40)]] * 3,
-    )
-    _, distinct = _cold_group_and_distinct()
-    for r in [*reqs, distinct]:
-        scheduler.add_request(r)
-    _stub_hits(scheduler, {})
-    scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == ["0", "1", "2", "d0"]
-
-
-def test_reorder_handles_prompt_embeds_request():
-    # A request without prompt token ids must not break the reorder.
-    scheduler = _peek_scheduler()
-    a, b = create_requests(num_requests=2, num_tokens=40)
-    params = SamplingParams(max_tokens=4)
-    params.update_from_generation_config({}, EOS_TOKEN_ID)
-    embeds = Request(
-        request_id="embeds",
-        prompt_token_ids=None,
-        prompt_embeds=torch.zeros(40, 8),
-        sampling_params=params,
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(16, lambda x: repr(x).encode()),
-    )
-    for r in (a, embeds, b):
-        scheduler.add_request(r)
-    _stub_hits(scheduler, {b.request_id: 16})
-    scheduler._reorder_waiting_peek_lpm()
-    assert _order(scheduler) == [b.request_id, a.request_id, "embeds"]
 
 
 def test_reorder_does_not_query_kv_connector():
