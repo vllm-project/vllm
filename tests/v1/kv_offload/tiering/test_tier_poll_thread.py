@@ -391,9 +391,13 @@ class _PromotingTier(_FakeTier):
     def _promote(self, parent: ParentManager) -> None:
         # Mirror the p2p server role: open per-request bookkeeping before the
         # first lookup (server.py's _process_inbound_lookup does the same).
+        key = OffloadKey(b"\x07" * 8)
         ctx = ReqContext(req_id="peer")
         parent.on_new_request(ctx)
-        parent.lookup(OffloadKey(b"\x07" * 8), ctx)
+        assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
+        # Lookup already queued the promotion; the claim reports it pending.
+        claim = parent.claim_hits([key], ctx)
+        assert claim.pending_keys == [key]
         self.promoted.set()
 
 
