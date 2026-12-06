@@ -34,8 +34,6 @@ pub struct KvEventsConfig {
     /// Snapshot ROUTER address. When set, live and replay batches carry a
     /// trailing publisher identity.
     pub snapshot_endpoint: Option<String>,
-    pub snapshot_max_blocks: Option<u64>,
-    pub snapshot_max_response_bytes: Option<u64>,
     pub buffer_steps: u32,
     pub hwm: u32,
     pub max_queue_size: u32,

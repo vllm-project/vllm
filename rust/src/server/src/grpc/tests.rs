@@ -2965,8 +2965,6 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
         endpoint: "tcp://*:5559".to_string(),
         replay_endpoint: Some("tcp://*:5560".to_string()),
         snapshot_endpoint: None,
-        snapshot_max_blocks: None,
-        snapshot_max_response_bytes: None,
         buffer_steps: 10_000,
         hwm: 100_000,
         max_queue_size: 100_000,

@@ -181,90 +181,106 @@ class KVCacheSnapshot:
                 event.kv_cache_spec_kind,
                 event.kv_cache_spec_sliding_window,
             )
-        scope = self._scope(event)
         hashes = [self._hash(h) for h in event.block_hashes]
         if self._references + len(hashes) > self.max_blocks:
             raise ValueError("Snapshot reference budget exceeded")
-        size = event.block_size
-        if (
-            not event.token_ids
-            or size <= 0
-            or len(event.token_ids) != size * len(hashes)
+        if event.block_size > 0 and len(event.token_ids) == event.block_size * len(
+            hashes
         ):
+            self._learn_inputs(event, hashes)
+        else:
             # A token-less offload store, or a store that skips null or masked
             # blocks (sliding window, Mamba), does not give each block its own
             # token span. It adds residency to blocks other stores taught.
             for h in hashes:
                 if h not in self._records:
                     self._new_record(h, event.group_idx)
-                self._add_live((scope, h))
-            return
+        scope = self._scope(event)
+        for h in hashes:
+            self._add_live((scope, h))
+
+    def _learn_inputs(
+        self, event: BlockStored, hashes: list[ExternalBlockHash]
+    ) -> None:
+        """Record each block's hash inputs from a store with one span per block.
+
+        A block's first store with tokens sets its inputs. A later store with
+        the same inputs fills in the optional ones and, for a group of another
+        cache spec, adds that spec. A store of an already stated spec with other
+        inputs marks the hash as conflicting; one of another spec names the
+        hash for a span of its own (a sliding window with smaller blocks) and
+        only adds residency.
+        """
         parent = (
             None
             if event.parent_block_hash is None
             else self._hash(event.parent_block_hash)
         )
-        packed = array("I", event.token_ids)
-        width = size * packed.itemsize
-        data = packed.tobytes()
-        extra = event.extra_keys
-        lookahead = event.lookahead_token_ids
+        token_bytes = array("I", event.token_ids).tobytes()
+        span = event.block_size * array("I").itemsize
         for i, h in enumerate(hashes):
-            tokens = data[i * width : (i + 1) * width]
-            extra_key = extra[i] if extra else None
-            ahead = None if lookahead is None else tuple(lookahead[i])
+            tokens = token_bytes[i * span : (i + 1) * span]
+            extra_key = event.extra_keys[i] if event.extra_keys else None
+            lookahead = (
+                None
+                if event.lookahead_token_ids is None
+                else tuple(event.lookahead_token_ids[i])
+            )
             record = self._records.get(h)
             if record is None:
                 record = self._new_record(h, event.group_idx)
-                self._fill(record, parent, tokens, event, extra_key, ahead)
-            elif not record.tokens:
-                self._fill(record, parent, tokens, event, extra_key, ahead)
-            elif (
-                (
-                    record.parent,
-                    record.tokens,
-                    record.block_size,
-                    record.lora_id,
-                    record.lora_name,
-                )
-                != (parent, tokens, size, event.lora_id, event.lora_name)
-                or (
-                    extra is not None
-                    and record.extra_known
-                    and record.extra_key != extra_key
-                )
-                or (
-                    ahead is not None
-                    and record.lookahead is not None
-                    and record.lookahead != ahead
-                )
-            ):
-                # One record per hash cannot hold two sets of inputs. A group
-                # of another cache spec (a sliding window with smaller blocks)
-                # can name the hash for a span of its own, which only adds
-                # residency.
-                if self._stated_spec(record, event.group_idx):
-                    record.conflict = True
-            else:
-                if extra is not None and not record.extra_known:
+            if not record.tokens:
+                self._set_inputs(record, parent, tokens, event, extra_key, lookahead)
+            elif self._same_inputs(record, parent, tokens, event, extra_key, lookahead):
+                if event.extra_keys is not None and not record.extra_known:
                     record.extra_key = extra_key
                     record.extra_known = True
-                if ahead is not None and record.lookahead is None:
-                    record.lookahead = ahead
-                self._add_spec_group(record, event.group_idx)
-            self._add_live((scope, h))
+                if record.lookahead is None:
+                    record.lookahead = lookahead
+                if not self._spec_stated(record, event.group_idx):
+                    record.spec_groups += (event.group_idx,)
+            elif self._spec_stated(record, event.group_idx):
+                record.conflict = True
             parent = h
 
-    def _stated_spec(self, record: _Record, group: int | None) -> bool:
+    @staticmethod
+    def _same_inputs(
+        record: _Record,
+        parent: ExternalBlockHash | None,
+        tokens: bytes,
+        event: BlockStored,
+        extra_key: Any,
+        lookahead: tuple[int, ...] | None,
+    ) -> bool:
+        """Optional inputs (extra keys, lookahead) count once both sides state
+        them, since offload stores omit them."""
+        return (
+            (
+                record.parent,
+                record.tokens,
+                record.block_size,
+                record.lora_id,
+                record.lora_name,
+            )
+            == (parent, tokens, event.block_size, event.lora_id, event.lora_name)
+            and not (
+                event.extra_keys is not None
+                and record.extra_known
+                and record.extra_key != extra_key
+            )
+            and not (
+                lookahead is not None
+                and record.lookahead is not None
+                and record.lookahead != lookahead
+            )
+        )
+
+    def _spec_stated(self, record: _Record, group: int | None) -> bool:
         """Whether a group of this group's cache spec stated the inputs."""
         spec = self._groups.get(group)
         return any(
             spec == self._groups.get(g) for g in (record.group, *record.spec_groups)
         )
-
-    def _add_spec_group(self, record: _Record, group: int | None) -> None:
-        if not self._stated_spec(record, group):
-            record.spec_groups += (group,)
 
     def _new_record(self, h: ExternalBlockHash, group: int | None) -> _Record:
         if len(self._records) >= self.max_blocks:
@@ -272,21 +288,21 @@ class KVCacheSnapshot:
         record = self._records[h] = _Record(group)
         return record
 
-    def _fill(
+    def _set_inputs(
         self,
         record: _Record,
         parent: ExternalBlockHash | None,
         tokens: bytes,
         event: BlockStored,
         extra_key: Any,
-        ahead: tuple[int, ...] | None,
+        lookahead: tuple[int, ...] | None,
     ) -> None:
         record.parent = parent
         record.tokens = tokens
         record.block_size = event.block_size
         record.extra_key = extra_key
         record.extra_known = event.extra_keys is not None
-        record.lookahead = ahead
+        record.lookahead = lookahead
         record.lora_id = event.lora_id
         record.lora_name = event.lora_name
         record.group = event.group_idx
