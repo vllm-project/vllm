@@ -590,15 +590,15 @@ def test_trtllm_fp4_moe_padding_robust(
         short_topk = topk - 2
         topk_ids_tail = topk_ids.clone()
         topk_ids_tail[:, short_topk:] = -1
-        topk_weights_tail = topk_weights.clone()
-        topk_weights_tail[:, short_topk:] = 0
+        # The tail slots keep their weights: only the ids leave them out.
+        assert (topk_weights[:, short_topk:] > 0).all()
         out_tail = _run_fp4_padded(
             kernel,
             hs_unpadded,
             scale_unpadded,
             w1_q,
             w2_q,
-            topk_weights_tail,
+            topk_weights,
             topk_ids_tail,
         )
         short_kernel = _make_trtllm_fp4_moe_kernel(
