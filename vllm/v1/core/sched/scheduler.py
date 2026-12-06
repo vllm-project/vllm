@@ -2313,13 +2313,21 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
-            if (
-                self.is_mm_encoder_only
-                and self.ec_connector is not None
-                and self.ec_connector.reserve_cache_for_publication(request, i)
-            ):
-                mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
-                continue
+            if self.is_mm_encoder_only and self.ec_connector is not None:
+                publication_num_embeds = (
+                    self.ec_connector.reserve_cache_for_publication(request, i)
+                )
+                if publication_num_embeds is not None:
+                    if self._reject_on_encoder_cache_embed_mismatch(
+                        request,
+                        i,
+                        item_identifier,
+                        publication_num_embeds,
+                        num_encoder_embeds,
+                    ):
+                        return [], 0, encoder_compute_budget, [], []
+                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                    continue
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.

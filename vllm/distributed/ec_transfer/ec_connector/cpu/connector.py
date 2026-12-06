@@ -106,7 +106,9 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
 
-    def reserve_cache_for_publication(self, request: "Request", input_id: int) -> bool:
+    def reserve_cache_for_publication(
+        self, request: "Request", input_id: int
+    ) -> int | None:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.reserve_cache_for_publication(request, input_id)
 

@@ -9298,6 +9298,59 @@ def _seed_ec_publication_entry(connector, request):
     _complete_ec_saves(connector, mm_hash)
 
 
+def test_ec_encoder_producer_rejects_cpu_embed_count_mismatch(monkeypatch):
+    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    matching = _create_mm_request_with_embedding_positions(
+        "matching", "reused-uuid", [True, False]
+    )
+    mismatched = _create_mm_request_with_embedding_positions(
+        "mismatched", "reused-uuid", [True, True]
+    )
+    try:
+        _seed_ec_publication_entry(connector, matching)
+        scheduler.add_request(matching)
+        scheduler.add_request(mismatched)
+        output = scheduler.schedule()
+        assert set(output.num_scheduled_tokens) == {matching.request_id}
+        assert not output.scheduled_encoder_inputs
+        assert not output.ec_connector_metadata.saves
+        assert mismatched.request_id in scheduler.encoder_cache_mismatch_reqs
+
+        outputs = scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+        assert mismatched.status == RequestStatus.FINISHED_ERROR
+        results = {
+            result.request_id: result
+            for result in outputs[matching.client_index].outputs
+        }
+        assert results[mismatched.request_id].finish_reason == FinishReason.ERROR
+        assert not results[mismatched.request_id].ec_transfer_params
+        assert results[matching.request_id].ec_transfer_params["reused-uuid"][
+            "shape"
+        ] == [1, 4096]
+    finally:
+        connector.shutdown()
+
+
+def test_ec_encoder_producer_omits_descriptor_for_incompatible_cpu_entry(monkeypatch):
+    _, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
+    matching = _create_mm_request_with_embedding_positions(
+        "matching", "reused-uuid", [True, False]
+    )
+    mismatched = _create_mm_request_with_embedding_positions(
+        "mismatched", "reused-uuid", [True, True]
+    )
+    try:
+        _seed_ec_publication_entry(connector, matching)
+        _, params = connector.request_finished(mismatched)
+        descriptor = params["reused-uuid"]
+        assert descriptor["metadata"] == {}
+        assert not {"peer_host", "peer_port", "size_bytes", "shape"} & descriptor.keys()
+    finally:
+        connector.shutdown()
+
+
 @pytest.mark.parametrize(
     "outcome", ["publish", "abort", "reset", "reset-with-pin", "reset-with-pin-publish"]
 )

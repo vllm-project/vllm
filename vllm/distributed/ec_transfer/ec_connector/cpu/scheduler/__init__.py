@@ -254,21 +254,26 @@ class ECCPUScheduler:
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
 
-    def reserve_cache_for_publication(self, request: "Request", input_id: int) -> bool:
+    def reserve_cache_for_publication(
+        self, request: "Request", input_id: int
+    ) -> int | None:
         if not self._publication_reuse_enabled:
-            return False
+            return None
         feature = request.mm_features[input_id]
         mm_hash = feature.identifier
         entry = self._cache.get(mm_hash)
-        if entry is None or not entry.ready or entry.shape is None:
-            return False
-        if entry.shape[0] != feature.mm_position.get_num_embeds():
-            return False
+        if entry is None or entry.stale or entry.shape is None:
+            return None
+        num_embeds = entry.shape[0]
+        if num_embeds != feature.mm_position.get_num_embeds():
+            return num_embeds
+        if not entry.ready:
+            return None
         pins = self._publication_pins.setdefault(request.request_id, set())
         if mm_hash not in pins:
             self._cache.pin(mm_hash)
             pins.add(mm_hash)
-        return True
+        return num_embeds
 
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
@@ -787,13 +792,20 @@ class ECCPUScheduler:
 
     def _build_transfer_params(self, request: "Request") -> dict[str, Any]:
         items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
-        for feature in request.mm_features:
-            mm_hash = feature.identifier
+        for mm_hash, item in items.items():
             entry = self._cache.get(mm_hash)
-            if entry is None or entry.stale:
-                # Keep the original media when the consumer cannot fetch
-                # the encoding, including if a reset invalidated it.
-                items[mm_hash]["metadata"] = {}
+            if (
+                entry is None
+                or entry.stale
+                or entry.shape is None
+                or any(
+                    entry.shape[0]
+                    != request.mm_features[i].mm_position.get_num_embeds()
+                    for i in item["item_indices"]
+                )
+            ):
+                # Keep the original media when the cached encoding is unusable.
+                item["metadata"] = {}
                 logger.debug(
                     "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
@@ -806,9 +818,8 @@ class ECCPUScheduler:
             # A read arriving before the save lands is NACKed NACK_NOT_READY,
             # which the consumer retries on a later step rather than treating
             # as a miss.
-            assert entry.shape is not None
             size_bytes = len(entry.block_ids) * self._region.block_size_bytes
-            items[mm_hash].update(
+            item.update(
                 peer_host=self._peer_host,
                 peer_port=self._peer_port,
                 size_bytes=size_bytes,

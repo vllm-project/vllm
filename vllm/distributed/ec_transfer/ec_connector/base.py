@@ -287,9 +287,16 @@ class ECConnectorBase(ABC):
         """
         pass
 
-    def reserve_cache_for_publication(self, request: "Request", input_id: int) -> bool:
-        """Reserve a ready entry for publication without loading it."""
-        return False
+    def reserve_cache_for_publication(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        """Return the row count of a reserved or incompatible cache entry.
+
+        A matching, ready entry is reserved without loading it. An incompatible
+        entry is reported without reserving it so the scheduler can reject it.
+        Return None when neither applies.
+        """
+        return None
 
     def ensure_cache_available(
         self,
