@@ -107,6 +107,9 @@ class ReqContext:
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
     kv_hints: KvHintsEnvelope | None = None
+    # Stable session identity the caller set on the request, if any. Keyword
+    # only: a positional field here would shift `load_tier_filter`.
+    session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
     # Per-request scratch space keyed by value type, so a tier can parse
     # kv_transfer_params and kv_hints once (in on_new_request) and read the
@@ -545,6 +548,10 @@ class OffloadingManager(ABC):
         """
         return False
 
+    def on_workers_ready(self) -> None:
+        """Called with `lock` held once all workers can take transfers."""
+        return
+
     def reset_cache(self) -> None:
         """Evict all tracked blocks and reset internal state."""
         return
@@ -805,6 +812,8 @@ class OffloadingWorker(ABC):
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
+    supports_canonical_layout: ClassVar[bool] = False
+
     @classmethod
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
@@ -825,6 +834,12 @@ class OffloadingSpec(ABC):
         return ()
 
     def __init__(self, config: OffloadingConfig):
+        if config.canonical_layout and not self.supports_canonical_layout:
+            raise ValueError(
+                f"canonical_layout is not supported by {type(self).__name__}. "
+                "Remove canonical_layout from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False

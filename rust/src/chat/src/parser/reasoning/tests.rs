@@ -56,6 +56,10 @@ fn factory_distinguishes_qwen_model_families() {
         factory.resolve_name_for_model("Qwen/Qwen2.5-0.5B-Instruct"),
         None
     );
+    assert_eq!(
+        factory.resolve_name_for_model("Qwen/Qwen4-35B-A3B"),
+        Some(names::QWEN4)
+    );
 }
 
 #[test]
@@ -129,7 +133,7 @@ fn factory_distinguishes_glm_reasoning_framing() {
 }
 
 #[test]
-fn step5_preserves_reasoning_and_content_whitespace_across_chunks() {
+fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
     use vllm_tokenizer::Tokenizer as _;
     use vllm_tokenizer::test_utils::decode_chunks;
 
@@ -145,12 +149,15 @@ fn step5_preserves_reasoning_and_content_whitespace_across_chunks() {
         "stepfun-ai/Step-5-Preview",
         "stepfun-ai/Step-5-Preview-BF16",
         "step5",
+        // Qwen4 must not apply Qwen3's newline framing.
+        names::QWEN4,
+        "Qwen/Qwen4-35B-A3B",
     ] {
         for split in wire.char_indices().map(|(index, _)| index).chain(std::iter::once(wire.len()))
         {
             let mut parser = factory
                 .create(
-                    factory.resolve_name_for_model(model).unwrap(),
+                    factory.resolve_name_for_model(model).unwrap_or(model),
                     tokenizer.clone(),
                 )
                 .unwrap();
