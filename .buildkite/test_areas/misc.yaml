@@ -1089,7 +1089,6 @@ steps:
       - pytest -v -s tests/v1/determinism/test_mx_linear_batch_invariant.py
 
 # test_fused_allreduce_rms_norm_batch_invariant.py hardcodes nprocs=2.
-# No AMD mirror: tests CUDA/FlashInfer fused all-reduce + RMSNorm helpers.
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)"
   key: batch-invariance-distributed-2xh100
   automatic_shard: true
@@ -1108,6 +1107,29 @@ steps:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - export VLLM_TEST_CLEAN_GPU_MEMORY=1
     - pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) Batch Invariance (2-GPU AR+RMS)"
+      dind: false
+      device: mi355_2
+      timeout_in_minutes: 20
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/device_communicators/
+      - vllm/model_executor/determinism
+      - vllm/model_executor/layers
+      - vllm/models/common/ops/fused_allreduce_rms_norm.py
+      - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+      - vllm/_aiter_ops.py
+      - vllm/kernels/aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - export VLLM_TEST_CLEAN_GPU_MEMORY=1
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
 
 - label: ":nvidia: (H100) [Nightly] Batch Invariance (Distributed)"
   key: batch-invariance-distributed-4xh100
