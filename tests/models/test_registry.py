@@ -194,6 +194,33 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
         )
 
 
+def test_registry_inspect_survives_broken_boto3(tmp_path):
+    """An installed but broken boto3 must not stop model inspection."""
+    (tmp_path / "boto3.py").write_text('raise AttributeError("broken boto3 import")\n')
+    # accelerate imports boto3 on its own when both are installed, so hide it
+    # from every process to exercise only vLLM's imports.
+    (tmp_path / "sitecustomize.py").write_text(
+        'import sys\nsys.modules["accelerate"] = None\n'
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path]),
+        "VLLM_CACHE_ROOT": str(tmp_path / "cache"),
+    }
+    code = (
+        "import vllm.model_executor.model_loader\n"
+        "import vllm.multimodal.s3_transport\n"
+        "from vllm.model_executor.models.registry import ModelRegistry\n"
+        "assert ModelRegistry._try_inspect_model_cls('LlamaForCausalLM') is not None\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "broken boto3 import" in output
+
+
 @pytest.mark.parametrize(
     "model_arch,supported",
     [

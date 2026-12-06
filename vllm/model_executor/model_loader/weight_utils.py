@@ -62,7 +62,11 @@ from vllm.utils.import_utils import PlaceholderModule
 
 try:
     from runai_model_streamer import SafetensorsStreamer
-except ImportError:
+except Exception as exc:
+    if not isinstance(exc, ImportError):
+        init_logger(__name__).warning(
+            "runai_model_streamer failed to import", exc_info=True
+        )
     runai_model_streamer = PlaceholderModule("runai_model_streamer")  # type: ignore[assignment]
     SafetensorsStreamer = runai_model_streamer.placeholder_attr("SafetensorsStreamer")
 
