@@ -44,7 +44,9 @@ request: 2.11x`. Boot 11:55:13Z → health 200 at 11:59:50Z = **4 min 37 s**; th
 recreate (published, 17:59:52Z) was healthy a little over 8 min later, so a cold boot
 can take twice that — the launcher's readiness default is 600 s. The two 2026-12-06
 recreates were faster: **2 min 39 s** (template) and **2 min 14 s** (middleware), both
-with the embeddings stack's ~2.7 GB released. KV is unchanged at every boot.
+with the embeddings stack's ~2.7 GB released. A plain `docker start` after a
+`docker stop` (2026-12-06 18:51Z) answered `/health` in under 2 min 55 s.
+KV is unchanged at every boot.
 The Docker healthcheck (`curl /health` every 30 s) became active at the published
 recreate: it proves API-server liveness only; the vigilance cycle's real generation
 stays authoritative.
@@ -243,6 +245,50 @@ corpus. Mellum without thinking sits at that level; with thinking it is far abov
 - Tool calling: the call itself is clean, and since 2026-12-06 so is the continuation -
   the answer arrives in `content`, non-streaming and streaming alike.
 
+## llama.cpp against vLLM on the same card (2026-12-06, ai-01:vllm's request)
+
+ai-01:vllm asks every seat for a Q4 GGUF of its model and `llama-bench -p 0 -n 128`
+against its vLLM c1, same card, same day, to explain why llama.cpp is 3 to 3.7×
+faster than vLLM in single-stream on small models (Qwen2.5-1.5B: 123 vs 455 tok/s;
+OLMoE: 202 vs 601).
+
+**On Mellum the gap does not appear: the two are within 4 % on decode.**
+
+| Single stream, RTX 3080 Ti Laptop | vLLM v0.23.0, AWQ-INT4 | llama.cpp b12977, Q4_K_M |
+|---|---|---|
+| Decode (`tg128`) | **174.9 tok/s** | **181.8 ± 1.5 tok/s** (1.04×) |
+| Prefill 512 tokens (`pp512`) | **≈ 5 180 tok/s** | **5 857 ± 144 tok/s** (1.13×) |
+
+- **llama.cpp**: official release binaries `b12977` (build `1579b0254`, Windows CUDA
+  12.4, sha256 checked against the release digests) and the official GGUF
+  `JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF` Q4_K_M (8 071 295 264 B, sha256
+  `ecc4d5b8…2755`, checked). `llama-bench -m <gguf> -p 0 -n 128 -r 5 -ngl 99`, then
+  `-pg 512,128`. Measured inside the process; there is no server.
+- **vLLM**: this service, measured at the API with
+  [`vllm_c1_stream.py`](../../scripts/testing/vllm_c1_stream.py) (greedy, thinking
+  off, streaming, 256 output tokens, median of 5, 18:34Z) and
+  [`vllm_c1_prefill.py`](../../scripts/testing/vllm_c1_prefill.py) (fresh ~516-token
+  prompts, one output token, median of 5, the 3 ms round trip removed, 18:55Z). Both
+  read the key from the env file and never print it. The decode median was 175.9
+  at 18:54Z and 175.3 at 19:09Z on two further series; in every series the first
+  request after an idle period is the slow one (165.6 to 166.6 tok/s, TTFT 0.28 to
+  0.32 s) and the steady state is 174 to 178. GPU at 1800 MHz under load, 22 to
+  34 °C, ~130 W, no throttle reason.
+- **Not the same measuring stick, so read the two deltas with care.** The weights
+  differ (AWQ-INT4 against Q4_K_M); vLLM runs under WSL2/DXG in Docker behind HTTP
+  and SSE, `llama-bench` natively in-process; n = 5 per cell. Nothing was measured
+  under concurrency, which is where a serving engine is supposed to earn its keep.
+- **Reading, supposed and not isolated by this bench**: a 12B-A2.5B spends its decode
+  in memory traffic rather than in per-step overhead, so the launch-overhead gap
+  measured on 1.5B-class models has little to add here. The 13 % prefill delta is of
+  the same order as the differences in method, so it is not a finding on its own.
+
+**The window** (announced on workspace-vllm, DM to po-2025:claudish): the engine
+holds ~14.3 of 16.4 GiB, so nothing else fits beside it. `docker stop` 18:51:16Z,
+GPU back to 683 MiB at once, bench 22 s, `docker start` 18:51:42Z, `/health` 200 at
+18:54:37Z and a real generation at 18:54:46Z (3 runs, median 175.9 tok/s): **under
+3 min 30 s down**. The hub path was called afterwards: HTTP 200 in 0.52 s.
+
 ## Rollback to Inkling
 
 Inkling is **stopped, not removed** (`Exited (137)`, policy `unless-stopped` — a
@@ -289,3 +335,7 @@ one only with `-EnvFile` carrying `VLLM_API_KEY`.
 - 2026-12-05, tool-continuation diagnosis: replays in
   `d:\Dev\vllm\.tmp\mellum91\probe\` (`replay_t01.py`, `replay_sampling.py`,
   `show_prompt.py`, `validate_renderer.py`, `tools_fixed.py`). Read-only on the engine.
+- 2026-12-06, llama.cpp against vLLM: raw rows in `d:\Dev\vllm\.tmp\gguf-bench\results\`
+  (`c1_vllm_20261206T183417.jsonl`, `c1_vllm_prefill_20261206T185531.jsonl`,
+  `llama-bench-20261206T1848Z.txt`); archives, binaries and GGUF in
+  `.tmp\gguf-bench\dl|bin|model\` (not versioned, 9.3 GB).
