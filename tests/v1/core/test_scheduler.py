@@ -2867,6 +2867,43 @@ def test_preemption_re_records_prefix_cache_query():
     assert stats.preempted_requests == 1
 
 
+def test_shared_prefix_miss_is_recorded_before_the_junction_serves_siblings():
+    """On a hybrid model the first sibling recomputes a shared prefix attention
+    had cached, because Mamba has no state inside it; its prefill then stops at
+    the junction so the next sibling hits. The miss must reach the stats at
+    admission, or that first lookup looks like "no shared prefix"."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+        prefix_cache_retention_interval=0,
+    )
+    stats = scheduler.kv_cache_manager.prefix_cache_stats
+    assert stats is not None
+    init_none_hash(sha256)
+    shared = [7] * (2 * block_size)
+
+    def admit(req_id: str, tail: int) -> tuple[int, int]:
+        request = Request(
+            request_id=req_id,
+            prompt_token_ids=shared + [tail] * (2 * block_size),
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(block_size, sha256),
+        )
+        scheduler.add_request(request)
+        scheduler.schedule()
+        return stats.hits, stats.shared_prefix_misses
+
+    assert admit("a", 50) == (0, 0)
+    assert admit("b", 60) == (0, 2 * block_size)
+    assert admit("c", 70) == (2 * block_size, 2 * block_size)
+
+
 def test_preemption_of_aborted_request_is_counted():
     """A request preempted and then aborted is still counted once."""
     # 10 usable blocks: two 80-token requests fill them, so the second request

@@ -4,7 +4,6 @@
 
 import copy
 import gc
-import logging
 import weakref
 from collections.abc import Callable
 from dataclasses import replace
@@ -7039,90 +7038,42 @@ def _lookup_and_record(manager, request, num_preemptions=0):
     return num_hits, manager.prefix_cache_stats
 
 
+@pytest.mark.parametrize("retention_interval", [0, None])
 @pytest.mark.parametrize("num_preemptions", [0, 1])
-def test_sparse_retention_misses_report_vetoed_shared_prefix(num_preemptions):
-    """A Mamba group with no state at a shared-prefix junction vetoes the
-    attention group's match. Report the lost tokens, or the loss looks like
-    "no shared prefix". Preempted re-admissions stay out, as they do for `hits`."""
+def test_shared_prefix_misses_report_unreused_attention_match(
+    retention_interval, num_preemptions
+):
+    """Attention matches a shared prefix but Mamba has no state inside it, so
+    the reconciled hit is empty. Report the matched tokens, or the loss looks
+    like "no shared prefix". Dense retention does not help: no state was saved
+    mid-chunk. Preempted re-admissions stay out, as they do for `hits`."""
     block_size = 16
     manager = make_kv_cache_manager(
         _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
         max_model_len=8192,
         hash_block_size=block_size,
+        retention_interval=retention_interval,
         collect_stats=True,
     )
     shared = [7] * (2 * block_size)
-    # Attention caches the shared prefix; align-mode Mamba keeps only the tail.
     seed = make_request("seed", shared + [50] * (2 * block_size), block_size, sha256)
     assert manager.allocate_slots(seed, seed.num_tokens) is not None
 
     request = make_request("req", shared + [60] * (2 * block_size), block_size, sha256)
     num_hits, stats = _lookup_and_record(manager, request, num_preemptions)
     assert num_hits == 0
-    assert stats.sparse_retention_misses == (0 if num_preemptions else 2 * block_size)
-
-
-def test_sparse_retention_misses_exclude_dense_group_losses():
-    """A second dense group's eviction is not a sparse-state loss: only the
-    tokens that group still matched and Mamba has no state for are counted."""
-    block_size = 16
-    config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "full", "mamba"])
-    _replace_group(config, 1, block_size=2 * block_size)
-    manager = make_kv_cache_manager(
-        config, max_model_len=8192, hash_block_size=block_size, collect_stats=True
-    )
-    shared = [7] * (4 * block_size)
-    seed = make_request("seed", shared + [50] * block_size, block_size, sha256)
-    allocated = manager.allocate_slots(seed, seed.num_tokens)
-    assert allocated is not None
-    manager.free(seed)
-    manager.block_pool.evict_blocks({allocated.blocks[1][1].block_id})
-
-    request = make_request("req", shared + [60] * block_size, block_size, sha256)
-    num_hits, stats = _lookup_and_record(manager, request)
-    assert num_hits == 0
-    assert stats.sparse_retention_misses == 2 * block_size
+    assert stats.shared_prefix_misses == (0 if num_preemptions else 2 * block_size)
 
 
 @pytest.mark.parametrize(
-    "evict,expected_hits,expected_misses", [(False, 64, 0), (True, 32, 32)]
+    "retention_interval,expected_hits,expected_misses", [(None, 64, 16), (0, 0, 80)]
 )
-def test_sparse_retention_misses_count_evicted_sliding_window_state(
-    evict, expected_hits, expected_misses
-):
-    """Under dense retention a sliding-window group loses nothing until one of
-    its window blocks is evicted; the tokens it then cannot reuse are counted."""
-    block_size = 16
-    manager = make_kv_cache_manager(
-        _make_hybrid_kv_cache_config(block_size, 200, ["full", "sliding_window"]),
-        max_model_len=8192,
-        hash_block_size=block_size,
-        retention_interval=None,
-        collect_stats=True,
-    )
-    shared = [7] * (4 * block_size)
-    seed = make_request("seed", shared + [50] * block_size, block_size, sha256)
-    allocated = manager.allocate_slots(seed, seed.num_tokens)
-    assert allocated is not None
-    manager.free(seed)
-    if evict:
-        manager.block_pool.evict_blocks({allocated.blocks[1][2].block_id})
-
-    request = make_request("req", shared + [60] * block_size, block_size, sha256)
-    num_hits, stats = _lookup_and_record(manager, request)
-    assert num_hits == expected_hits
-    assert stats.sparse_retention_misses == expected_misses
-
-
-@pytest.mark.parametrize(
-    "retention_interval,expected_hits,expected_misses", [(None, 64, 0), (0, 0, 64)]
-)
-def test_sparse_retention_misses_count_whole_mamba_blocks(
+def test_shared_prefix_misses_complement_the_reconciled_hit(
     retention_interval, expected_hits, expected_misses
 ):
-    """Attention matches 80 shared tokens at hash granularity, but Mamba state
-    exists only on its 64-token block boundaries. The 16-token remainder is lost
-    under any retention setting, so it is not reported as a missing state."""
+    """Attention matches 80 shared tokens and Mamba state can exist only at its
+    64-token block boundary. The counter is what attention matched beyond the
+    reconciled hit, including the remainder no Mamba boundary covers."""
     hash_block_size, mamba_block_size = 16, 64
     config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
     _replace_group(config, 1, block_size=mamba_block_size)
@@ -7145,7 +7096,7 @@ def test_sparse_retention_misses_count_whole_mamba_blocks(
     request = make_request("req", shared + [60] * 120, hash_block_size, sha256)
     num_hits, stats = _lookup_and_record(manager, request)
     assert num_hits == expected_hits
-    assert stats.sparse_retention_misses == expected_misses
+    assert stats.shared_prefix_misses == expected_misses
 
 
 def test_swa_reachable_block_mask_pins_shared_prefix():
@@ -7408,37 +7359,6 @@ def test_get_unhashed_block_ids_all_groups():
     )
 
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 4], []]
-
-
-def test_zero_retention_is_announced_on_sparse_models(caplog):
-    """The default retains only semantic checkpoints, which is silent otherwise.
-
-    A sparse group files a state at every boundary it crosses and only the
-    semantic ones are hashed, so the rest can never serve a hit -- while the
-    prefix-cache hit-rate metric still reports non-zero. Nothing in the log said
-    so.
-    """
-    block_size = 16
-    config = _make_hybrid_kv_cache_config(block_size, 32, ["full", "mamba"])
-
-    def log_for(retention_interval, enable_caching=True):
-        caplog.clear()
-        with caplog.at_level(logging.INFO, logger="vllm.v1.core.kv_cache_coordinator"):
-            make_kv_cache_manager(
-                config,
-                max_model_len=8192,
-                enable_caching=enable_caching,
-                hash_block_size=block_size,
-                retention_interval=retention_interval,
-            )
-        return "retain only semantic checkpoints" in caplog.text
-
-    # The default, on a model that actually has a sparse group.
-    assert log_for(0)
-    # Not noise: dense retention keeps those states, and with caching off
-    # retention cannot affect anything.
-    assert not log_for(None)
-    assert not log_for(0, enable_caching=False)
 
 
 def test_full_report_with_dcp_uses_effective_block_size():

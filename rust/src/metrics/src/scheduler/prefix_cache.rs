@@ -91,16 +91,16 @@ pub struct PrefixCacheStats {
     /// `hits` split by the cache tier that supplied them (connector stats only).
     #[serde(default)]
     pub hits_by_source: CachedTokensBySource,
-    /// Shared-prefix tokens a Mamba / sliding-window group held no state for.
+    /// Prompt tokens some KV cache group had cached but the hit left out.
     #[serde(default)]
-    pub sparse_retention_misses: u64,
+    pub shared_prefix_misses: u64,
 }
 
 /// Prefix-cache counters, including the connector-backed external cache path.
 pub struct PrefixCacheMetrics {
     pub queries: Family<EngineLabels, U64Counter>,
     pub hits: Family<EngineLabels, U64Counter>,
-    pub sparse_retention_misses: Family<EngineLabels, U64Counter>,
+    pub shared_prefix_misses: Family<EngineLabels, U64Counter>,
     pub external_queries: Family<EngineLabels, U64Counter>,
     pub external_hits: Family<EngineLabels, U64Counter>,
     pub prompt_tokens_cached_by_source: Family<CacheHitSourceLabels, U64Counter>,
@@ -122,11 +122,11 @@ impl PrefixCacheMetrics {
             hits.clone(),
         );
 
-        let sparse_retention_misses = Family::default();
+        let shared_prefix_misses = Family::default();
         registry.register(
-            "vllm:prefix_cache_sparse_retention_misses",
-            "Shared-prefix tokens another KV cache group matched but that were not reused because a Mamba / sliding-window group held no state there (sparse retention or eviction). Whole blocks of the local lookup, new requests only.",
-            sparse_retention_misses.clone(),
+            "vllm:prefix_cache_shared_prefix_misses",
+            "Prompt tokens at least one KV cache group had cached but that were recomputed because another group (e.g. Mamba or sliding window) had no reusable state there. Local lookup, new requests only.",
+            shared_prefix_misses.clone(),
         );
 
         let external_queries = Family::default();
@@ -153,7 +153,7 @@ impl PrefixCacheMetrics {
         Self {
             queries,
             hits,
-            sparse_retention_misses,
+            shared_prefix_misses,
             external_queries,
             external_hits,
             prompt_tokens_cached_by_source,
@@ -164,7 +164,7 @@ impl PrefixCacheMetrics {
         PrefixCacheHandles {
             queries: self.queries.get_or_create_owned(labels),
             hits: self.hits.get_or_create_owned(labels),
-            sparse_retention_misses: self.sparse_retention_misses.get_or_create_owned(labels),
+            shared_prefix_misses: self.shared_prefix_misses.get_or_create_owned(labels),
             external_queries: self.external_queries.get_or_create_owned(labels),
             external_hits: self.external_hits.get_or_create_owned(labels),
             prompt_tokens_cached_by_source: CachedTokensBySource::SOURCES.map(|source| {
@@ -181,7 +181,7 @@ impl PrefixCacheMetrics {
 pub struct PrefixCacheHandles {
     queries: U64Counter,
     hits: U64Counter,
-    sparse_retention_misses: U64Counter,
+    shared_prefix_misses: U64Counter,
     external_queries: U64Counter,
     external_hits: U64Counter,
     /// One handle per `CachedTokensBySource::SOURCES` entry.
@@ -192,7 +192,7 @@ impl PrefixCacheHandles {
     pub fn record(&self, local: &PrefixCacheStats, connector: Option<&PrefixCacheStats>) {
         self.queries.inc_by(local.base.queries);
         self.hits.inc_by(local.base.hits);
-        self.sparse_retention_misses.inc_by(local.sparse_retention_misses);
+        self.shared_prefix_misses.inc_by(local.shared_prefix_misses);
         // Local prefix-cache hits are the `device` tier.
         self.prompt_tokens_cached_by_source[0].inc_by(local.base.hits);
 
@@ -222,18 +222,18 @@ mod tests {
         let stats: PrefixCacheStats = rmp_serde::from_slice(&wire).unwrap();
         assert_eq!(stats.base.hits, 4);
         assert_eq!(stats.hits_by_source, CachedTokensBySource::default());
-        assert_eq!(stats.sparse_retention_misses, 0);
+        assert_eq!(stats.shared_prefix_misses, 0);
 
         let payload = serde_json::json!({
             "reset": false, "requests": 1, "queries": 16, "hits": 12,
             "preempted_requests": 0, "preempted_queries": 0, "preempted_hits": 0,
             "hits_by_source": {"host": 8, "p2p": 4},
-            "sparse_retention_misses": 6
+            "shared_prefix_misses": 6
         });
         let wire = rmp_serde::to_vec_named(&payload).unwrap();
         let stats: PrefixCacheStats = rmp_serde::from_slice(&wire).unwrap();
         assert_eq!(stats.hits_by_source.counts(), [0, 8, 4, 0, 0]);
-        assert_eq!(stats.sparse_retention_misses, 6);
+        assert_eq!(stats.shared_prefix_misses, 6);
         assert_eq!(CachedTokensBySource::SOURCES[1], "host");
 
         let mut registry = prometheus_client::registry::Registry::default();
@@ -246,7 +246,7 @@ mod tests {
         let mut output = String::new();
         prometheus_client::encoding::text::encode(&mut output, &registry).unwrap();
         assert!(output.lines().any(|line| line
-            == r#"vllm:prefix_cache_sparse_retention_misses_total{model_name="test",engine="0"} 6"#));
+            == r#"vllm:prefix_cache_shared_prefix_misses_total{model_name="test",engine="0"} 6"#));
 
         // Serialized as sparsely as Python sends it.
         let encoded: serde_json::Value =
