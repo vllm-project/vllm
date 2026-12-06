@@ -97,6 +97,7 @@ class _RecordingNixl:
         self.dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
+        self.remote_agents: list[bytes] = []
         self._next_handle = 1
 
     def get_reg_descs(self, caches_data, mem_type):
@@ -122,6 +123,7 @@ class _RecordingNixl:
         return handle
 
     def add_remote_agent(self, metadata):
+        self.remote_agents.append(metadata)
         return "remote-agent"
 
     def make_prepped_xfer(
@@ -1121,7 +1123,20 @@ def _row_used(name):
 
 
 def _whole_row_draft_worker(
-    engine_id, num_blocks=6, *, layers=("target", "draft"), pp_stage=None
+    engine_id,
+    num_blocks=6,
+    *,
+    layers=("target", "draft"),
+    pp_stage=None,
+    tp_size=1,
+    tp_rank=0,
+    dcp_size=1,
+    mode="pull",
+    draft_dcp_sharded=True,
+    draft_max_tp_shards=None,
+    draft_num_kv_heads=_ROW_DRAFT_HEADS,
+    draft_manager=None,
+    kernel_block_size=_ROW_KERNEL_BLOCK,
 ):
     """Worker holding `layers`; `pp_stage=(pp_rank, pp_size)` makes it that
     prefill PP stage, which keeps both groups but only its own layers."""
@@ -1130,7 +1145,7 @@ def _whole_row_draft_worker(
         NixlConnectorWorker,
     )
 
-    ratio = _ROW_BLOCK // _ROW_KERNEL_BLOCK
+    ratio = _ROW_BLOCK // kernel_block_size
     target = MLAAttentionSpec(
         block_size=_ROW_BLOCK,
         num_kv_heads=1,
@@ -1139,20 +1154,22 @@ def _whole_row_draft_worker(
     )
     draft = AttentionSpec(
         block_size=_ROW_BLOCK,
-        num_kv_heads=_ROW_DRAFT_HEADS,
+        num_kv_heads=draft_num_kv_heads,
         head_size=3,
         head_size_v=2,
         dtype=torch.uint8,
         page_size_padded=_ROW_PAGE,
+        dcp_sharded=draft_dcp_sharded,
+        max_tp_shards=draft_max_tp_shards,
     )
     raw = {
         name: torch.zeros(num_blocks * _ROW_PAGE, dtype=torch.uint8) for name in layers
     }
     views = {
-        "target": lambda t: t.view(num_blocks * ratio, 1, _ROW_KERNEL_BLOCK, -1),
+        "target": lambda t: t.view(num_blocks * ratio, 1, kernel_block_size, -1),
         "draft": lambda t: t.as_strided(
-            (num_blocks, _ROW_DRAFT_HEADS, _ROW_BLOCK, _ROW_DRAFT_WIDTH),
-            (_ROW_PAGE, _ROW_DRAFT_WIDTH, _ROW_DRAFT_HEADS * _ROW_DRAFT_WIDTH, 1),
+            (num_blocks, draft_num_kv_heads, _ROW_BLOCK, _ROW_DRAFT_WIDTH),
+            (_ROW_PAGE, _ROW_DRAFT_WIDTH, draft_num_kv_heads * _ROW_DRAFT_WIDTH, 1),
         ),
     }
     caches = {name: views[name](t) for name, t in raw.items()}
@@ -1170,17 +1187,24 @@ def _whole_row_draft_worker(
         kv_cache_groups=[
             KVCacheGroup(
                 {name: spec} if name in layers else {},
-                FullAttentionManager.config(),
+                FullAttentionManager.config()
+                if name == "target"
+                else (draft_manager or FullAttentionManager.config()),
                 _ROW_BLOCK,
+                dcp_sharded=spec.dcp_sharded,
                 unprojected_specs=(spec,),
             )
             for name, spec in (("target", target), ("draft", draft))
         ],
     )
     vllm_config = create_vllm_config(
-        block_size=_ROW_BLOCK, kv_role="kv_producer" if pp_stage else "kv_both"
+        block_size=_ROW_BLOCK,
+        kv_connector="NixlPushConnector" if mode == "push" else "NixlConnector",
+        kv_role="kv_producer" if pp_stage else "kv_both",
     )
     vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.parallel_config.tensor_parallel_size = tp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     if pp_stage:
@@ -1191,17 +1215,18 @@ def _whole_row_draft_worker(
     platform = MagicMock()
     platform.device_type = "cuda"
     platform.get_nixl_memory_type.return_value = "VRAM"
+    worker_cls = NixlPushConnectorWorker if mode == "push" else NixlConnectorWorker
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", return_value=_ROW_KERNEL_BLOCK),
+        patch.object(bw, "select_common_block_size", return_value=kernel_block_size),
         patch.object(bw, "current_platform", platform),
         patch("threading.Thread"),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
+        worker = worker_cls(vllm_config, engine_id, kv_cache_config)
         worker.use_mla = True
         worker.register_kv_caches(caches)
     return worker, raw
@@ -1287,6 +1312,132 @@ def test_whole_row_draft_pulls_every_row_byte_from_prefill_pp_stages():
             assert not row[used:].any(), f"{name} block {pos}: padding moved"
             row.zero_()
     assert not any(t.any() for t in d_raw.values()), "bytes outside the rows changed"
+
+
+@pytest.mark.cpu_test
+def test_mla_target_gqa_draft_dcp_validation():
+    """Matched `(TP, DCP, PCP)` (as in Kimi-K3.1-Pro) and context-sharded
+    single-shard layers stay allowed under DCP; mismatched `(TP, DCP, PCP)`
+    with a non-MLA attention cache fails fast without leaking remote state."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
+        validate_push_block_sizes,
+    )
+
+    sw_mgr = SlidingWindowManager.config(sliding_window=32)
+    geo_re = "mismatched TP/DCP/PCP geometry"
+
+    def meta_of(w) -> NixlAgentMetadata:
+        return msgspec.msgpack.decode(
+            w.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+        )
+
+    def assert_rejected(w, eid: str, match: str, fn) -> None:
+        prev = len(w.nixl_wrapper.remote_agents)
+        with pytest.raises(NotImplementedError, match=match):
+            fn()
+        stores = (
+            w._remote_stages,
+            w.remote_group_ids,
+            w.dst_num_blocks,
+            w.kv_caches_base_addr,
+            getattr(w, "_push_senders", {}),
+        )
+        assert all(eid not in s for s in stores)
+        assert all(k[0] != eid for k in w.transfer_topo._engines)
+        assert len(w.nixl_wrapper.remote_agents) == prev
+
+    # Allowed: matched multi-rank Pull (2, 2) -> (2, 2) pairs rank r 1:1.
+    kw = dict(tp_size=2, dcp_size=2, draft_dcp_sharded=False, draft_manager=sw_mgr)
+    p_metas = [
+        meta_of(_whole_row_draft_worker("P", tp_rank=r, **kw)[0]) for r in (0, 1)
+    ]
+    for r in (0, 1):
+        d, _ = _whole_row_draft_worker("D", tp_rank=r, **kw)
+        assert d.transfer_topo.handshake_target_ranks(2, 2) == [r]
+        d.add_remote_agent(p_metas[r], r, 2, 2)
+        assert d.source_ranks["P"] == [(r,), (r,)]
+
+    # Allowed: matched Push (2, 2, PP=2) -> (2, 2) with compatible block sizes.
+    push_kw = dict(kw, mode="push", kernel_block_size=_ROW_BLOCK)
+    p_pp0, _ = _whole_row_draft_worker(
+        "P-pp", layers=("target",), pp_stage=(0, 2), **push_kw
+    )
+    p_pp1, _ = _whole_row_draft_worker(
+        "P-pp", layers=("draft",), pp_stage=(1, 2), **push_kw
+    )
+    d_push, _ = _whole_row_draft_worker("D-push", **push_kw)
+    d_push_meta = meta_of(d_push)
+    for s, p_w in enumerate((p_pp0, p_pp1)):
+        p_meta = meta_of(p_w)
+        validate_push_block_sizes(d_push, p_meta)
+        validate_push_block_sizes(p_w, d_push_meta)
+        p_w.add_remote_agent(d_push_meta, 0, 2, 2)
+        d_push._add_notif_only_remote_agent(p_meta, s, 2, 2)
+    assert d_push._push_senders["P-pp"] == {0: 1, 1: 1}
+
+    # Allowed: context-sharded single-shard non-MLA layer across hetero DCP.
+    s_kw = dict(
+        tp_size=2, draft_dcp_sharded=True, draft_max_tp_shards=1, draft_num_kv_heads=1
+    )
+    p_one, _ = _whole_row_draft_worker("P-one", dcp_size=2, **s_kw)
+    d_one, _ = _whole_row_draft_worker("D-one", dcp_size=1, **s_kw)
+    d_one.add_remote_agent(meta_of(p_one), 0, 2, 2)
+
+    # Rejected: Pull mismatched DCP, TP+DCP, and PCP-only geometry.
+    for d_tp, d_dcp, pm in (
+        (2, 1, p_metas[0]),
+        (4, 4, p_metas[0]),
+        (2, 2, dataclasses.replace(p_metas[0], pcp_size=2)),
+    ):
+        d_bad, _ = _whole_row_draft_worker(
+            "D-bad",
+            tp_size=d_tp,
+            dcp_size=d_dcp,
+            draft_dcp_sharded=d_dcp == 1,
+            draft_num_kv_heads=1 if d_tp == 4 else _ROW_DRAFT_HEADS,
+        )
+        assert_rejected(
+            d_bad,
+            "P",
+            f"{geo_re}.*layer 'draft'",
+            lambda w=d_bad, m=pm: w.add_remote_agent(m, 0, 2, 2),
+        )
+
+    # Rejected: Push mismatched TP on PP stage 0, partially projected group, & D.
+    d_p4, _ = _whole_row_draft_worker(
+        "D-p4",
+        tp_size=4,
+        dcp_size=2,
+        mode="push",
+        draft_dcp_sharded=False,
+        draft_num_kv_heads=1,
+        kernel_block_size=_ROW_BLOCK,
+    )
+    d_p4_meta = meta_of(d_p4)
+    assert_rejected(
+        p_pp0,
+        "D-p4",
+        rf"{geo_re}.*group 1 \(AttentionSpec\)",
+        lambda: p_pp0.add_remote_agent(d_p4_meta, 0, 4, 2),
+    )
+    assert_rejected(
+        d_p4,
+        "P-pp",
+        f"{geo_re}.*layer 'draft'",
+        lambda: d_p4._add_notif_only_remote_agent(meta_of(p_pp0), 0, 2, 2),
+    )
+    g0, g1 = p_pp0.kv_cache_config.kv_cache_groups
+    p_pp0.kv_cache_config.kv_cache_groups = [
+        replace(g0, unprojected_specs=g0.distinct_specs + g1.distinct_specs)
+    ]
+    p_pp0.kv_cache_config.__dict__.pop("transfer_group_ids", None)
+    p_pp0.kv_cache_config.__dict__.pop("transfer_groups", None)
+    assert_rejected(
+        p_pp0,
+        "D-p4",
+        rf"{geo_re}.*group 0 \(AttentionSpec\)",
+        lambda: p_pp0.add_remote_agent(d_p4_meta, 0, 4, 2),
+    )
 
 
 @pytest.mark.cpu_test

@@ -74,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
     validate_csa_linear_tp_layout,
+    validate_non_mla_attention_dcp,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
@@ -1226,6 +1227,7 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        validate_non_mla_attention_dcp(self, metadata, remote_tp_size, remote_dcp_size)
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
@@ -2106,6 +2108,9 @@ class NixlBaseConnectorWorker:
                 )
         if remote_pp_size > 1:
             check_remote_pp_supported(self, nixl_agent_meta)
+        validate_non_mla_attention_dcp(
+            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
+        )
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )

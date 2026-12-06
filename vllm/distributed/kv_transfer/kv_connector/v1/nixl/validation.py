@@ -8,7 +8,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    KVCacheSpec,
+    MLAAttentionSpec,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -104,6 +110,70 @@ def check_remote_pp_supported(
             "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
             "only for attention KV without MLA or CSA-linear caches."
         )
+
+
+def _is_incompatible_non_mla_dcp_spec(spec: KVCacheSpec) -> bool:
+    return (
+        isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+        and not (spec.max_tp_shards == 1 and spec.dcp_sharded)
+    )
+
+
+def validate_non_mla_attention_dcp(
+    worker: "NixlBaseConnectorWorker",
+    nixl_agent_meta: NixlAgentMetadata,
+    remote_tp_size: int,
+    remote_dcp_size: int,
+) -> None:
+    """Reject mismatched `(TP, DCP, PCP)` transfers when an MLA model includes
+    non-MLA attention caches (e.g. a head-sharded GQA draft such as DFlash or
+    EAGLE3).
+
+    Matched `(TP, DCP, PCP)` pairs ranks 1:1 and stays allowed (e.g.
+    Kimi-K3.1-Pro), as do circular-buffer rings and context-sharded
+    single-shard layers.
+    """
+    local_dcp_size = getattr(worker, "dcp_size", 1)
+    if not getattr(worker, "use_mla", False) or (
+        local_dcp_size == 1 and remote_dcp_size == 1
+    ):
+        return
+    assert worker.transfer_topo is not None
+    local_geo = (worker.transfer_topo.tp_size, local_dcp_size, worker.pcp_size)
+    remote_geo = (remote_tp_size, remote_dcp_size, nixl_agent_meta.pcp_size)
+    if local_geo == remote_geo:
+        return
+    for group_idx, group in enumerate(worker.kv_cache_config.transfer_groups):
+        if issubclass(group.manager_cls, CircularBufferManager):
+            continue
+        offending = next(
+            (
+                f"layer {name!r}"
+                for name, spec in group.kv_cache_specs.items()
+                if _is_incompatible_non_mla_dcp_spec(spec)
+            ),
+            None,
+        )
+        if offending is None:
+            offending = next(
+                (
+                    f"group {group_idx} ({type(spec).__name__})"
+                    for spec in group.distinct_specs
+                    if _is_incompatible_non_mla_dcp_spec(spec)
+                ),
+                None,
+            )
+        if offending is not None:
+            raise NotImplementedError(
+                f"NIXL with DCP and mismatched TP/DCP/PCP geometry does not "
+                f"support non-MLA attention {offending} under an MLA target: "
+                f"local (TP={local_geo[0]}, DCP={local_geo[1]}, "
+                f"PCP={local_geo[2]}), "
+                f"remote (TP={remote_geo[0]}, DCP={remote_geo[1]}, "
+                f"PCP={remote_geo[2]}), "
+                f"transfer_mode={worker._TRANSFER_MODE}."
+            )
 
 
 def validate_remote_agent_handshake(
