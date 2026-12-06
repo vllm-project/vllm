@@ -41,6 +41,21 @@ def test_add_generation_prompt_opens_a_new_turn_after_final_assistant():
     )
 
 
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"add_generation_prompt": True}], ids=["omitted", "explicit_true"]
+)
+def test_final_assistant_prefix_stays_open(kwargs):
+    prompt = render(
+        [
+            {"role": "user", "content": "Complete this sentence."},
+            {"role": "assistant", "content": "The answer is ", "prefix": True},
+        ],
+        **kwargs,
+    )
+
+    assert prompt.endswith("<｜Assistant｜></think>The answer is ")
+
+
 def test_continue_final_message_keeps_assistant_message_open():
     prompt = render(
         [
