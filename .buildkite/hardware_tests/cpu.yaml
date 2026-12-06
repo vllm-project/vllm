@@ -22,6 +22,7 @@ steps:
   - vllm/v1/attention/backends/mla/sparse_swa.py
   - tests/kernels/moe/test_cpu_fused_moe.py
   - tests/kernels/moe/test_cpu_quant_fused_moe.py
+  - tests/kernels/moe/test_moe_configs.py
   - tests/kernels/moe/test_zen_cpu_int8_moe.py
   - tests/test_zentorch_version_pin.py
   - vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
@@ -55,6 +56,7 @@ steps:
       tests/kernels/test_deepseek_v4_cpu_kernels.py \
       tests/kernels/moe/test_cpu_fused_moe.py \
       tests/kernels/moe/test_cpu_quant_fused_moe.py \
+      tests/kernels/moe/test_moe_configs.py \
       tests/kernels/moe/test_zen_cpu_int8_moe.py \
       tests/test_zentorch_version_pin.py \
       tests/kernels/mamba/test_cpu_short_conv.py \
