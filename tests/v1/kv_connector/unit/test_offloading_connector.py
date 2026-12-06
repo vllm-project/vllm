@@ -9,7 +9,9 @@ import prometheus_client
 import pytest
 import zmq
 from tqdm import tqdm
+from transformers import Qwen3MoeConfig
 
+from tests.utils import fork_new_process_for_each_test
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
@@ -21,7 +23,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
-from vllm.v1.metrics.reader import Gauge
+from vllm.v1.metrics.reader import Counter, Gauge
 
 # The offloaded block size must stay a whole number of GPU blocks.
 CPU_BLOCK_SIZES: int
@@ -413,6 +415,97 @@ def test_cpu_offloading_sliding_window_partial_chunk() -> None:
         _sliding_window_partial_chunk_test(llm)
     finally:
         del llm
+
+
+def _offload_bytes(llm: LLM, name: str) -> int:
+    return sum(
+        metric.value
+        for metric in llm.get_metrics()
+        if isinstance(metric, Counter) and metric.name == name
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("prompt_start", [0, 1024])
+@fork_new_process_for_each_test
+def test_cpu_offloading_restores_original_routing_records(
+    prompt_start, tmp_path, monkeypatch
+):
+    """A prefix evicted from the GPU is restored from the CPU tier, with its
+    original routed experts when the request returns them (start 0)."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = Qwen3MoeConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=4096,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    config.architectures = ["Qwen3MoeForCausalLM"]
+    config.save_pretrained(tmp_path)
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=1408,
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+        enforce_eager=True,
+        gpu_memory_utilization=0.1,
+        num_gpu_blocks_override=96,
+        block_size=16,
+        disable_log_stats=False,
+        async_scheduling=True,
+        moe_backend="triton",
+        attention_config={"backend": "TRITON_ATTN"},
+        seed=0,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 128 << 20},
+        ),
+    )
+    params = SamplingParams(
+        temperature=0, max_tokens=8, ignore_eos=True, detokenize=False
+    )
+    prompt = TokensPrompt(prompt_token_ids=[16 + i % 32 for i in range(1025)])
+    original = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+    assert original.routed_experts is not None
+    assert original.routed_experts.shape == (1032, 2, 2)
+    # Four unrelated prefixes exceed the 96 GPU blocks but fit in the CPU tier.
+    pressure = [
+        TokensPrompt(prompt_token_ids=[48 + j * 32 + i % 32 for i in range(1025)])
+        for j in range(4)
+    ]
+    llm.generate(pressure, params, use_tqdm=False)
+
+    loaded = _offload_bytes(llm, "vllm:kv_offload_load_bytes")
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=8,
+        ignore_eos=True,
+        detokenize=False,
+        routed_experts_prompt_start=prompt_start,
+    )
+    restored = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+    assert _offload_bytes(llm, "vllm:kv_offload_load_bytes") > loaded
+    assert restored.routed_experts is not None
+    assert (
+        restored.routed_experts[: 1024 - prompt_start].tobytes()
+        == original.routed_experts[prompt_start:1024].tobytes()
+    )
 
 
 class _OlderMetricSpec(CPUOffloadingSpec):
