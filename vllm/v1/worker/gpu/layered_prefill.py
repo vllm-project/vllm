@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import get_pp_group, get_tp_group
+from vllm.distributed import get_pp_group
 from vllm.model_executor.layered_prefill import layer_group_context
 from vllm.sequence import IntermediateTensors
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 if TYPE_CHECKING:
+    from vllm.distributed.pp_transport import PPTransport
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
@@ -68,12 +69,14 @@ class LayeredPrefillRunner:
         num_groups: int,
         execute_full_model: Callable[[SchedulerOutput], object] | None = None,
         max_concurrent_batches: int = 1,
+        pp_transport: "PPTransport | None" = None,
     ) -> None:
         self.model_runner = model_runner
         self.num_groups = num_groups
         self.activations: dict[str, IntermediateTensors] = {}
         self.execute_full_model = execute_full_model
         self.max_concurrent_batches = max_concurrent_batches
+        self.pp_transport = pp_transport
         self._tick_events: deque[torch.cuda.Event] = deque()
 
     def remove_requests(self, output: SchedulerOutput) -> None:
@@ -121,13 +124,12 @@ class LayeredPrefillRunner:
         ):
             result = self.model_runner.execute_model(local, inputs, advance_pp=False)
 
-        send_handles = []
         if isinstance(result, IntermediateTensors):
             state = self.model_runner.execute_model_state
             assert state is not None
             req_ids = state.input_batch.req_ids
             if local.layer_group_idx == self.num_groups - 1:
-                assert not pp.is_last_rank
+                assert not pp.is_last_rank and self.pp_transport is not None
                 # Backends may reorder requests differently on each PP rank.
                 # Transfer in scheduler order, then stage in the receiver's order.
                 parts = self._split_activations(
@@ -139,9 +141,7 @@ class LayeredPrefillRunner:
                     )
                     for key in result.tensors
                 }
-                send_handles = pp.isend_tensor_dict(
-                    outgoing_tensors, all_gather_group=get_tp_group()
-                )
+                self.pp_transport.send(outgoing_tensors, pp)
             else:
                 # Detach from reusable graph buffers and drop graph padding.
                 saved = IntermediateTensors(
@@ -160,23 +160,18 @@ class LayeredPrefillRunner:
         if not pp.is_first_rank:
             previous = stages[pp.rank_in_group - 1]
             if previous.layer_group_idx == self.num_groups - 1:
-                incoming_tensors, handles, postprocess = pp.irecv_tensor_dict(
-                    all_gather_group=get_tp_group()
-                )
-                assert incoming_tensors is not None
-                for handle in handles:
-                    handle.wait()
-                for callback in postprocess:
-                    callback()
+                assert self.pp_transport is not None
+                incoming = self.pp_transport.recv(pp)
                 self.activations.update(
                     self._split_activations(
-                        IntermediateTensors(incoming_tensors),
+                        incoming,
                         list(previous.num_scheduled_tokens),
                         previous.num_scheduled_tokens,
                     )
                 )
-        for handle in send_handles:
-            handle.wait()
+        if self.pp_transport is not None:
+            # Decode may use this same transport for its next send.
+            self.pp_transport.wait_sends()
 
         completed = stages[-1]
         prefill_complete = (

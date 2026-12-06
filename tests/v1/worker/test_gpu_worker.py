@@ -136,8 +136,10 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
     )
 
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
-    # No PP group here; "auto" would set up a PP transport.
-    monkeypatch.setenv("VLLM_PP_TRANSPORT", "nccl")
+    # No PP group here to set up a PP transport over.
+    monkeypatch.setattr(
+        "vllm.distributed.pp_transport.create_pp_transport", lambda *args: None
+    )
     monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
     monkeypatch.setattr(
         gpu_worker, "set_current_vllm_config", lambda config: nullcontext()
@@ -148,11 +150,12 @@ def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
         model_runner=SimpleNamespace(
             load_model=lambda **kwargs: loading_threads.append(torch.get_num_threads()),
             intermediate_tensors=None,
+            pp_handler=None,
         ),
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
-        get_model=torch.nn.Module,
+        _pp_transport=None,
     )
     original_threads = torch.get_num_threads()
     try:
@@ -606,6 +609,8 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     metadata handle is left to the GroupCoordinator's reaper."""
     import torch
 
+    from vllm.distributed import parallel_state
+    from vllm.distributed.pp_transport import IntermediateTensorSpec, NcclTransport
     from vllm.sequence import IntermediateTensors
     from vllm.v1.worker.gpu.layered_prefill import LayeredPrefillRunner
 
@@ -624,7 +629,13 @@ def test_execute_model_waits_previous_pp_send_before_forward(
         isend_tensor_dict=isend_tensor_dict,
     )
     monkeypatch.setattr(gpu_worker, "get_pp_group", lambda: pp_group)
-    monkeypatch.setattr(gpu_worker, "get_tp_group", lambda: SimpleNamespace())
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace())
+    transport = NcclTransport.__new__(NcclTransport)
+    transport.send_specs = {
+        "hidden_states": IntermediateTensorSpec(torch.float32, (), False)
+    }
+    transport.send_all_gather = {}
+    transport.send_work = [previous_tensor_send]
 
     def run_model(scheduler_output, intermediate_tensors):
         log.append("forward")
@@ -636,12 +647,10 @@ def test_execute_model_waits_previous_pp_send_before_forward(
                 pipeline_parallel_size=2, distributed_executor_backend="mp"
             ),
         ),
-        _pp_all_gather_tensors=None,
         model_runner=SimpleNamespace(execute_model=run_model, is_pooling_model=False),
         annotate_profile=lambda scheduler_output: nullcontext(),
         iteration_timer=None,
-        _pp_send_work=[previous_tensor_send],
-        _pp_transport=None,
+        _pp_transport=transport,
     )
 
     worker._layered_prefill_runner = LayeredPrefillRunner(worker.model_runner, 2)
@@ -664,7 +673,7 @@ def test_execute_model_waits_previous_pp_send_before_forward(
     assert gpu_worker.Worker.execute_model(worker, scheduler_output) is None
 
     assert log == ["wait:prev-tensor", "forward", "isend"]
-    assert worker._pp_send_work == [tensor_handle]
+    assert transport.send_work == [tensor_handle]
     assert not worker._layered_prefill_runner.activations
 
 

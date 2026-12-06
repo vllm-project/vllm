@@ -1020,6 +1020,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
+            elif (
+                current_platform.is_cpu()
+                and not self.num_spec
+                and not self.cache_config.use_replayssm
+            ):
+                # The native kernel saves states on its chunk boundaries.
+                self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 
@@ -1027,6 +1034,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             self._checkpoint_alignment is not None
             and self.gdn_prefill_backend != "sycl"
+            and not current_platform.is_cpu()
         ):
             self._max_num_batched_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens

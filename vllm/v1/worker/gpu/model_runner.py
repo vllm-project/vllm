@@ -67,10 +67,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
-from vllm.model_executor.models.interfaces import (
-    pp_tensors_are_sequence_sharded,
-    requires_raw_input_tokens,
-)
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -496,9 +493,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "depend on encoder outputs."
                 )
             self.pp_handler.relay_positions = relay_positions
-            self.pp_handler.sequence_sharded = pp_tensors_are_sequence_sharded(
-                self.model
-            )
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -612,24 +606,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
-        if not self.is_first_pp_rank or self.scheduler_config.num_layer_groups > 1:
-            # PP receives and local layer continuations share persistent inputs
-            # sized for the max capture size so they can be sliced per batch.
-            # Save as persistent member so runtime can copy received data
-            # into the same addresses that the CUDA graphs captured.
+        if not self.is_first_pp_rank:
+            # Copy received inputs into the addresses captured by CUDA graphs.
+            assert self.pp_handler is not None
+            self.intermediate_tensors = self.pp_handler.allocate_intermediate_tensors(
+                self.model,
+                self.model_config.dtype,
+                self.max_num_tokens,
+                self.model_config.mrope_num_dims,
+            )
+        elif self.scheduler_config.num_layer_groups > 1:
+            # The first rank also stages activations between local layer groups.
             self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
                 batch_size=self.max_num_tokens,
                 dtype=self.model_config.dtype,
                 device=self.device,
             )
-        if not self.is_first_pp_rank:
-            assert self.pp_handler is not None
-            # Created by the branch above, which also covers non-first ranks.
-            assert self.intermediate_tensors is not None
-            self.pp_handler.add_positions_buffer(
-                self.intermediate_tensors,
-                self.max_num_tokens,
-                self.model_config.mrope_num_dims,
+
+        if (
+            self.scheduler_config.num_layer_groups > 1
+            and self.intermediate_tensors is not None
+            and any(
+                tensor.shape[0] < self.max_num_tokens
+                for tensor in self.intermediate_tensors.tensors.values()
+            )
+        ):
+            raise ValueError(
+                "Layered prefill requires unsharded intermediate tensor rows."
             )
 
         get_offloader().post_init()
@@ -1245,6 +1248,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        pp_handler=self.pp_handler,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -2207,30 +2211,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = None
 
-            # Prepare the intermediate tensors. CUDA graph padding can differ
-            # between pipeline stages, so copy only the unpadded tokens.
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            if not dummy_run:
-                num_tokens = input_batch.num_tokens
-                received = intermediate_tensors.tensors
-                for k, v in self.intermediate_tensors.tensors.items():
-                    t = received[k][:num_tokens]
-                    # Some PP transports receive into the persistent tensors.
-                    if t.data_ptr() != v.data_ptr():
-                        # A sequence-sharded tensor has fewer rows than tokens.
-                        v[: t.shape[0]].copy_(t)
-                assert self.pp_handler is not None
-                self.pp_handler.check_sequence_shard(
-                    intermediate_tensors,
-                    num_tokens,
-                    input_batch.num_tokens_after_padding,
+            assert self.pp_handler is not None
+            model_inputs["intermediate_tensors"] = (
+                self.pp_handler.prepare_intermediate_tensors(
+                    self.intermediate_tensors,
+                    None if dummy_run else intermediate_tensors,
+                    model_inputs["positions"],
+                    input_batch,
                 )
-                self.pp_handler.receive_positions(
-                    intermediate_tensors, model_inputs["positions"], num_tokens
-                )
-            n = input_batch.num_tokens_after_padding
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
+            )
             del intermediate_tensors
 
         # Update the EPLB meta.
@@ -2347,8 +2338,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # group is this rank's terminal one.
             return output_intermediate_tensors
         if not self.is_last_pp_rank:
-            # Non-last PP rank: return IntermediateTensors for sending. Send only
-            # the unpadded tokens; the next stage pads for its own CUDA graphs.
+            # Non-last PP rank: return IntermediateTensors for sending. The first
+            # num_tokens rows of each tensor hold all its unpadded tokens, also of
+            # a sequence-parallel shard, as PPHandler.copy_received expects; the
+            # next stage pads for its own CUDA graphs.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
@@ -2561,6 +2554,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            async_output.wait_for_stream(self.main_stream)
 
         return async_output
 
