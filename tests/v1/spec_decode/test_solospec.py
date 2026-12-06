@@ -18,7 +18,6 @@ from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     load_settings,
     unmet_requirements,
 )
-from vllm.v1.worker.gpu.spec_decode.solospec.speculator import DraftHeadSlot
 
 MASK = 3
 
@@ -135,24 +134,34 @@ def test_tree_carry_on_a_chain_is_the_chain_carry(num_accepted, carry_last_verif
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("carry_last_verify_row", [True, False])
+@pytest.mark.parametrize(
+    ("path", "chain"),
+    [
+        # Stopped at the root: the chain ends at the leaf 6.
+        ([0], [1, 3, 6]),
+        # Stopped at the inner node 2.
+        ([0, 2], [5, 7]),
+        # Stopped at the leaf 4.
+        ([0, 1, 4], []),
+    ],
+)
 @torch.no_grad()
 def test_tree_carry_follows_the_lowest_child_below_the_stop_node(
-    carry_last_verify_row,
+    carry_last_verify_row, path, chain
 ):
-    """Node 0 has children 1 and 2, node 1 has children 3 and 4. Request 0
-    stopped at the root: its draft rows carry nodes 1, 3, 6, and the chain
-    ends at the leaf 6. Request 1 stopped at node 2 (path 0, 2): it carries
-    nodes 5, 7. Request 2 stopped at the leaf 4 (path 0, 1, 4): nothing.
-    Without carry_last_verify_row, the last node of each chain is left out."""
+    """Node 0 has children 1 and 2, node 1 has children 3 and 4. The draft
+    rows of the one request carry the lowest-child chain below the last node
+    of the accepted `path`. Without carry_last_verify_row, the last node of
+    the chain is left out."""
     num_steps, top_k = 7, 2
     num_nodes = 1 + num_steps
     parent = [-1, 0, 0, 1, 1, 2, 3, 5]
     # Logits row r has its top token at id 100 + r.
-    logits = torch.zeros(3 * num_nodes, 256, device="cuda")
-    rows = torch.arange(3 * num_nodes, device="cuda")
+    logits = torch.zeros(num_nodes, 256, device="cuda")
+    rows = torch.arange(num_nodes, device="cuda")
     logits[rows, 100 + rows] = 10.0
     carry = SoloSpecCarry(
-        top_k, MASK, carry_last_verify_row, 3, num_steps, 3 * num_nodes, 256, "cuda"
+        top_k, MASK, carry_last_verify_row, 1, num_steps, num_nodes, 256, "cuda"
     )
     carry.observe(logits)
 
@@ -160,21 +169,18 @@ def test_tree_carry_follows_the_lowest_child_below_the_stop_node(
         return torch.tensor(values, dtype=torch.int32, device="cuda")
 
     # The accepted node at each depth; entries past the accepted depth are unused.
-    path = [list(range(num_nodes)), [0, 2, *range(2, num_nodes)], [0, 1, 4]]
-    path[2] += list(range(3, num_nodes))
+    padded_path = path + list(range(len(path), num_nodes))
     token_ids, _, is_carry = carry.tree_block_rows(
-        int32([0, num_nodes, 2 * num_nodes, 3 * num_nodes]),
-        int32([parent] * 3),
-        int32(path),
-        int32([0, 1, 2]),
+        int32([0, num_nodes]),
+        int32([parent]),
+        int32([padded_path]),
+        int32([len(path) - 1]),
     )
 
-    chains = [[1, 3, 6], [num_nodes + 5, num_nodes + 7], []]
-    for req, chain in enumerate(chains):
-        carried = chain if carry_last_verify_row else chain[:-1]
-        expected = [step < len(carried) for step in range(num_steps)]
-        assert is_carry[req].tolist() == expected
-        assert (token_ids[req, : len(carried), 0] - 100).tolist() == carried
+    carried = chain if carry_last_verify_row else chain[:-1]
+    expected = [step < len(carried) for step in range(num_steps)]
+    assert is_carry[0].tolist() == expected
+    assert (token_ids[0, : len(carried), 0] - 100).tolist() == carried
 
 
 def test_blend_replaces_the_carry_rows_only():
@@ -236,25 +242,6 @@ def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused)
     config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
     unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
     assert ("the FlashInfer attention backend" in unmet) == refused
-
-
-def test_a_second_draft_head_is_refused():
-    """SoloSpec has one draft-head slot: it refuses a second draft head and
-    keeps the first."""
-
-    def first(hidden_rows: torch.Tensor, num_reqs: int) -> None:
-        """A draft head."""
-
-    def second(hidden_rows: torch.Tensor, num_reqs: int) -> None:
-        """Another draft head."""
-
-    slot = DraftHeadSlot()
-    slot.fill(first)
-    with pytest.raises(
-        ValueError, match="SoloSpec takes one draft head: a correlator or a tree head"
-    ):
-        slot.fill(second)
-    assert slot.head is first
 
 
 # The settings of an adapter folder with a tree head of 7 draft rows.

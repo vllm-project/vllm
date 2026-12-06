@@ -4,7 +4,7 @@
 
 The adapter folder ships the head: its weights in `tree_head/model.safetensors`
 and its config in the `litetree_*` keys of `solospec_config.json`
-(`litetree_enabled` turns it on). The head is the draft head of SoloSpec. It
+(`litetree_enabled` turns it on). The head takes the place of the sampler: it
 reads the hidden states and logits of the draft rows and arranges the pending
 token and the `K` drafts as a tree of `1 + K` nodes: the drafts go to
 `draft_tokens` in node order, and the parent of each node goes to the
@@ -56,9 +56,7 @@ class SoloSpecTreeSpeculator(SoloSpecSpeculator):
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, req_states: "RequestState"
     ):
-        """Checks the server's shape for tree steps, then puts the tree head in
-        the draft-head slot."""
-        # Before any weights load.
+        """Checks the server's shape for tree steps before any weights load."""
         try:
             check_requirements(vllm_config)
         except ValueError as error:
@@ -76,7 +74,6 @@ class SoloSpecTreeSpeculator(SoloSpecSpeculator):
         self._parent = torch.zeros(
             self.num_query_per_req, dtype=torch.int32, device=device
         )
-        self.draft_head_slot.fill(self._draft_tree)
 
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
@@ -176,10 +173,11 @@ class SoloSpecTreeSpeculator(SoloSpecSpeculator):
             if tree is not None:
                 tree.active = active
 
-    def _draft_tree(self, hidden_rows: torch.Tensor, num_reqs: int) -> None:
-        """The draft head: builds the next tree of the one request from its
-        draft rows. The node tokens go to `draft_tokens`, the parents to the
-        target's tree."""
+    def _draft_from_rows(self, hidden_rows: torch.Tensor, num_reqs: int) -> None:
+        """The tree head builds the next tree of the one request from its
+        draft rows, in place of sampling each row. The node tokens go to
+        `draft_tokens`, the parents to the target's tree. The head is greedy
+        and writes no draft logits."""
         assert self.head is not None
         num_drafts = self.num_speculative_steps
         rows = hidden_rows[:num_drafts]
