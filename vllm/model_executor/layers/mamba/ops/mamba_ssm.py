@@ -204,10 +204,16 @@ else:
 if current_platform.is_rocm():
 
     @triton.jit
-    def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
+    def convert_rs_fp16x2(
+        x: tl.tensor, rand: tl.tensor, AFTER_DOT: tl.constexpr = False
+    ) -> tl.tensor:
         # gfx950 only. Rounds with rand[31:19]; cvt.rs.f16x2 uses [12:0] and [28:16].
+        # LLVM inserts no MFMA hazard wait states before inline asm. Pass
+        # AFTER_DOT=True when x comes from tl.dot: it first waits 20 states, the
+        # gfx950 maximum for a VALU read of an MFMA result.
         y = tl.inline_asm_elementwise(
-            asm="v_cvt_sr_f16_f32 $0, $1, $2",
+            asm=("s_nop 15\ns_nop 3\n" if AFTER_DOT else "")
+            + "v_cvt_sr_f16_f32 $0, $1, $2",
             constraints="=v,v,v",
             args=(x, rand),
             dtype=tl.float16,
@@ -218,7 +224,9 @@ if current_platform.is_rocm():
 else:
 
     @triton.jit
-    def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
+    def convert_rs_fp16x2(
+        x: tl.tensor, rand: tl.tensor, AFTER_DOT: tl.constexpr = False
+    ) -> tl.tensor:
         y = tl.inline_asm_elementwise(
             asm="{\ncvt.rs.f16x2.f32 $0, $2, $1, $3;\n}",
             constraints="=r,r,r,r,r",

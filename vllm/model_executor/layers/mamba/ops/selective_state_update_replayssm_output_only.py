@@ -452,7 +452,7 @@ def _replayssm_output_only_kernel(
                     state_ptrs.dtype.element_ty == tl.float16,
                     "stochastic rounding requires an fp16 SSM state cache",
                 )
-                state_store = convert_rs_fp16x2(state_new, rand)
+                state_store = convert_rs_fp16x2(state_new, rand, AFTER_DOT=True)
             else:
                 state_store = state_new.to(st_f.dtype)
             tl.store(state_ptrs, state_store, mask=state_mask)
