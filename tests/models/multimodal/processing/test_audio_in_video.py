@@ -299,3 +299,82 @@ def test_audio_in_video_metadata_only(
     )
     assert raw_delta == remote_delta
     torch.testing.assert_close(raw_positions, remote_positions)
+
+
+@pytest.mark.parametrize("num_videos", [1, 2])
+@pytest.mark.parametrize("audio_len", [8000, 80000])
+def test_qwen2_5_omni_audio_in_video_mrope_matches_hf(
+    num_videos: int, audio_len: int
+) -> None:
+    """Interleaved audio-in-video M-RoPE positions match HF get_rope_index."""
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
+        Qwen2_5OmniPreTrainedModelForConditionalGeneration as HFModel,
+    )
+
+    from vllm.model_executor.models.qwen2_5_omni_thinker import (
+        Qwen2_5OmniThinkerForConditionalGeneration as Model,
+    )
+
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-Omni-3B",
+        limit_mm_per_prompt={"audio": num_videos, "image": 0, "video": num_videos},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    config = processor.info.get_hf_config()
+    rng = np.random.RandomState(0)
+    videos = [random_video(rng, 8, 9, 64, 65) for _ in range(num_videos)]
+    audios = [
+        random_audio(rng, audio_len, audio_len + 1, 16000)[0] for _ in range(num_videos)
+    ]
+    prompt = "".join(
+        f"<|vision_bos|><|VIDEO|><|vision_eos|>Video {i}." for i in range(num_videos)
+    )
+    out = processor(
+        prompt,
+        mm_items=processor.info.parse_mm_data(
+            {"video": videos, "audio": [(audio, 16000) for audio in audios]}
+        ),
+        hf_processor_mm_kwargs={"use_audio_in_video": True},
+    )
+    features = [
+        MultiModalFeatureSpec(
+            data=item,
+            modality=modality,
+            identifier=f"{modality}-{i}",
+            mm_position=position,
+        )
+        for modality in ("video", "audio")
+        for i, (item, position) in enumerate(
+            zip(out["mm_kwargs"][modality], out["mm_placeholders"][modality])
+        )
+    ]
+    model = Model.__new__(Model)  # type: ignore[type-abstract]
+    setattr(model, "config", config)  # noqa: B010
+    positions, delta = model.get_mrope_input_positions(
+        out["prompt_token_ids"], features
+    )
+
+    hf_inputs = processor.info.get_hf_processor()(
+        text=prompt,
+        audio=audios,
+        videos=[torch.from_numpy(video).permute(0, 3, 1, 2) for video in videos],
+        audio_from_video_indices=list(range(num_videos)),
+        use_audio_in_video=True,
+        return_tensors="pt",
+    )
+    assert hf_inputs["input_ids"][0].tolist() == out["prompt_token_ids"]
+    hf_model = HFModel.__new__(HFModel)
+    torch.nn.Module.__init__(hf_model)
+    hf_model.config = config
+    hf_model.spatial_merge_size = config.vision_config.spatial_merge_size
+    expected, expected_delta = hf_model.get_rope_index(
+        hf_inputs["input_ids"],
+        video_grid_thw=hf_inputs["video_grid_thw"],
+        attention_mask=hf_inputs["attention_mask"],
+        use_audio_in_video=True,
+        audio_seqlens=hf_inputs["feature_attention_mask"].sum(-1),
+        second_per_grids=hf_inputs["video_second_per_grid"],
+    )
+
+    torch.testing.assert_close(positions, expected[:, 0])
+    assert delta == expected_delta.item()
