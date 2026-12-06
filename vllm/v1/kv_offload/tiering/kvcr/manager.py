@@ -77,6 +77,7 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.policies.base import order_request_keys
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
@@ -136,6 +137,11 @@ def _kvcr_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
         _vllm_metric_name(TRANSFER_BLOCKS_METRIC): OffloadingCounterMetadata(
             documentation="KV blocks transferred by successful KVCR operations.",
             labelnames=("operation",),
+        ),
+        # Literal name: kvcr 0.2.0 does not export UNSERVED_BLOCKS_METRIC.
+        _vllm_metric_name("kvcr_unserved_blocks"): OffloadingCounterMetadata(
+            documentation="KV blocks a KVCR remote operation could not serve.",
+            labelnames=("scope", "reason"),
         ),
         _vllm_metric_name(STATE_METRIC): OffloadingGaugeMetadata(
             documentation="Current KVCR metadata and operation counts.",
@@ -215,6 +221,8 @@ class _FrameworkPinAdapter:
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)
@@ -295,7 +303,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         router_capabilities: Iterable[str] | None = None,
         control_host: str = "0.0.0.0",
@@ -319,11 +327,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     ) -> None:
         super().__init__(
             offloading_spec,
-            primary_kv_view,
+            parent_ctx,
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
         )
+        primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
@@ -503,6 +512,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not job_metadata.materialize():
+            # Materialization / Allocation failed.
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=True)
+            )
+            return
         blocks = {
             self._key_adapter.decode_from_framework(key): [
                 self._make_descriptor(chunk_id)

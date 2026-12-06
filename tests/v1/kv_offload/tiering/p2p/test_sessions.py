@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.tiering.base import TransferJob
+from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
@@ -289,6 +290,7 @@ class FakeParent:
         self.retry: set[OffloadKey] = set(retry or ())
         self._next_job_id: int = 1000
         self.calls: list[tuple] = []
+        self.demands: list[list[OffloadKey]] = []
 
     def on_new_request(self, ctx: ReqContext) -> RequestOffloadingContext:
         self.calls.append(("on_new_request", ctx.req_id))
@@ -314,7 +316,7 @@ class FakeParent:
         chunk_ids = np.array([self.stored[k] for k in keys_list], dtype=np.int32)
         job_id = self._next_job_id
         self._next_job_id += 1
-        return TransferJob(
+        return TieringTransferJob(
             job_id=job_id,
             keys=keys_list,
             chunk_ids=chunk_ids,
@@ -324,6 +326,9 @@ class FakeParent:
 
     def on_request_finished(self, ctx: ReqContext) -> None:
         self.calls.append(("on_request_finished", ctx.req_id))
+
+    def on_demand(self, keys: Sequence[OffloadKey], at: float) -> None:
+        self.demands.append(list(keys))
 
 
 def _released(result: LoadResult) -> bool:
@@ -642,6 +647,23 @@ class TestClientFlows:
         loads = session.poll().loads
         assert loads == [LoadResult(job_id=1, kv_request_id="req-1", success=True)]
 
+    def test_pd_requests_keep_round_zero(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        for job_id in range(3):
+            req_id = f"pd-{job_id}"
+            session.request_blocks(job_id, req_id, [OffloadKey(b"k")], [job_id])
+            assert conn._sent[-1][FetchMsg.ROUND_SEQ] == 0
+            conn.enqueue(
+                {
+                    TYPE_KEY: TransferDoneMsg.TYPE,
+                    TransferDoneMsg.ROUND_SEQ: 0,
+                    TransferDoneMsg.KV_REQUEST_ID: req_id,
+                    TransferDoneMsg.SUCCESS: True,
+                }
+            )
+            assert session.poll().loads == [LoadResult(job_id, req_id, True)]
+
     def test_transfer_done_failure(self):
         session, conn, _ = _make_session()
         _activate(session, conn)
@@ -715,6 +737,95 @@ class TestClientFlows:
         assert _released(failure)
         assert session._client.has_active_loads is False
         assert "req-1" not in session._client._requests
+
+    @pytest.mark.parametrize("acknowledged", [True, False], ids=["ack", "deadline"])
+    def test_completed_abort_tracks_ack_to_original_deadline(
+        self, lookup_clock, acknowledged
+    ):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(8, "req-1", [OffloadKey(b"k")], [0])
+        session.finish_request("req-1")
+        (failure,) = session.poll().loads
+        assert (failure.job_id, failure.success) == (8, False)
+        assert not _released(failure)
+
+        lookup_clock.now += 1
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.KV_REQUEST_ID: "req-1",
+                TransferDoneMsg.SUCCESS: True,
+            }
+        )
+        assert session.poll().loads == []
+        assert _released(failure)
+        assert session.has_pending_work
+
+        if acknowledged:
+            conn.enqueue(
+                {
+                    TYPE_KEY: AbortAckMsg.TYPE,
+                    AbortAckMsg.ROUND_SEQ: 0,
+                    AbortAckMsg.KV_REQUEST_ID: "req-1",
+                }
+            )
+            assert session.poll().loads == []
+            assert not session.has_pending_work
+
+        lookup_clock.now = _ABORT_ACK_TIMEOUT_S
+        assert session.poll().loads == []
+        assert session.alive is acknowledged
+        assert session.close().failed_jobs == []
+        assert not session.has_pending_work
+
+    @pytest.mark.parametrize("symmetric", [False, True], ids=["pd", "symmetric"])
+    def test_late_abort_ack_after_crossed_transfer_done_and_id_reuse(
+        self, lookup_clock, symmetric
+    ):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        req_id = "req-1"
+        if symmetric:
+            session.register_lookup(req_id, b"old")
+            session.flush_pending_lookups()
+            _answer_lookup(session, conn, {b"old": True})
+        session.request_blocks(8, req_id, [OffloadKey(b"old")], [0])
+        round_seq = conn._sent[-1][FetchMsg.ROUND_SEQ]
+        session.finish_request(req_id)
+        (failure,) = session.poll().loads
+        assert (failure.job_id, failure.success) == (8, False)
+
+        transfer_done = {
+            TYPE_KEY: TransferDoneMsg.TYPE,
+            TransferDoneMsg.KV_REQUEST_ID: req_id,
+            TransferDoneMsg.ROUND_SEQ: round_seq,
+            TransferDoneMsg.SUCCESS: True,
+        }
+        conn.enqueue(transfer_done.copy())
+        assert session.poll().loads == []
+        assert _released(failure)
+
+        if symmetric:
+            session.register_lookup(req_id, b"new")
+            session.flush_pending_lookups()
+            _answer_lookup(session, conn, {b"new": True})
+        session.request_blocks(9, req_id, [OffloadKey(b"new")], [1])
+        assert conn._sent[-1][FetchMsg.ROUND_SEQ] == round_seq
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortAckMsg.TYPE,
+                AbortAckMsg.KV_REQUEST_ID: req_id,
+                AbortAckMsg.ROUND_SEQ: round_seq,
+            }
+        )
+        assert session.poll().loads == []
+        assert session.alive
+
+        conn.enqueue(transfer_done)
+        assert session.poll().loads == [LoadResult(9, req_id, success=True)]
+        assert not session.has_pending_work
 
     def test_finish_abort_timeout_emits_one_failure(self):
         """A missed AbortAck after finish() emits no second result: it ends
@@ -982,6 +1093,38 @@ class TestClientFlows:
 # ---------------------------------------------------------------------------
 # Symmetric-P2P lookup flow (do_p2p_fetch)
 # ---------------------------------------------------------------------------
+
+
+def _answer_lookup(session: P2PSession, conn: FakeConnection, answers: dict) -> None:
+    conn.enqueue(
+        {
+            TYPE_KEY: LookupRespMsg.TYPE,
+            LookupRespMsg.KV_REQUEST_ID: "req-1",
+            LookupRespMsg.KEYS: list(answers),
+            LookupRespMsg.HITS: list(answers.values()),
+        }
+    )
+    session.poll()
+
+
+def _fetch_and_land(session: P2PSession, conn: FakeConnection, key: bytes) -> None:
+    """Fetch `key` for req-1 in round 0 and complete the load."""
+    session.request_blocks(
+        job_id=1, kv_request_id="req-1", keys=[OffloadKey(key)], block_ids=[0]
+    )
+    conn.enqueue(
+        {
+            TYPE_KEY: TransferDoneMsg.TYPE,
+            TransferDoneMsg.ROUND_SEQ: 0,
+            TransferDoneMsg.KV_REQUEST_ID: "req-1",
+            TransferDoneMsg.SUCCESS: True,
+        }
+    )
+    session.poll()
+
+
+def _sent_lookups(conn: FakeConnection, since: int) -> list[dict]:
+    return [m for m in conn._sent[since:] if m[TYPE_KEY] == LookupMsg.TYPE]
 
 
 class TestLookupFlow:
@@ -1285,6 +1428,82 @@ class TestLookupFlow:
         fresh = [m for m in conn._sent[sent_before:] if m[TYPE_KEY] == LookupMsg.TYPE]
         assert len(fresh) == 1
         assert fresh[0][LookupMsg.KEYS] == [b"hA"]
+
+    def test_cached_miss_survives_fetch_and_load(self):
+        """A MISS outlives the round its fetch closes, so a partial hit's
+        next lookup doesn't spend a round re-probing the missing key: the
+        producer pins nothing for a miss."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-1", b"hA")
+        session.register_lookup("req-1", b"hB")
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, {b"hA": True, b"hB": False})
+        _fetch_and_land(session, conn, b"hA")
+
+        assert session.register_lookup("req-1", b"hB") is False
+        sent_before = len(conn._sent)
+        session.flush_pending_lookups()
+        assert _sent_lookups(conn, sent_before) == []
+
+    def test_probe_registered_before_fetch_is_sent_in_next_round(self):
+        """A key registered but not yet flushed when a fetch closes the
+        round (e.g. a partial-tail boundary key) is sent under the next
+        round, and its answer is applied rather than dropped as unknown."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-1", b"hA")
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, {b"hA": True})
+        assert session.register_lookup("req-1", b"hC") is None
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+        )
+
+        sent_before = len(conn._sent)
+        session.flush_pending_lookups()
+        sent = _sent_lookups(conn, sent_before)
+        assert [(m[LookupMsg.KEYS], m[LookupMsg.ROUND_SEQ]) for m in sent] == [
+            ([b"hC"], 1)
+        ]
+        _answer_lookup(session, conn, {b"hC": True})
+        assert session.register_lookup("req-1", b"hC") is True
+
+    def test_probe_sent_under_closed_round_is_reprobed(self):
+        """An unanswered probe sent under the round a fetch closes is
+        re-probed under the next round, since the producer closed its round."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-1", b"hA")
+        session.register_lookup("req-1", b"hB")
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, {b"hA": True})
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+        )
+
+        assert session.register_lookup("req-1", b"hB") is None
+        sent_before = len(conn._sent)
+        session.flush_pending_lookups()
+        sent = _sent_lookups(conn, sent_before)
+        assert [(m[LookupMsg.KEYS], m[LookupMsg.ROUND_SEQ]) for m in sent] == [
+            ([b"hB"], 1)
+        ]
+
+    def test_cached_miss_holds_no_peer_state(self):
+        """A carried-over MISS doesn't hold back the terminal empty fetch,
+        and finishing the request drops it with the rest of its state."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.register_lookup("req-1", b"hA")
+        session.register_lookup("req-1", b"hB")
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, {b"hA": True, b"hB": False})
+        _fetch_and_land(session, conn, b"hA")
+
+        assert session._client.can_send_terminal_fetch("req-1")
+        session.finish_request("req-1")
+        assert "req-1" not in session._client._requests
 
     def test_flush_uses_work_list_not_full_scan(self):
         """Flush drains a work-list rather than scanning every live request.
@@ -2526,6 +2745,39 @@ class TestServerFlows:
 
 
 class TestFinishRequestServerSide:
+    @pytest.mark.parametrize("ready_before_finish", [False, True])
+    def test_unused_pd_finish_releases_only_its_supply(self, ready_before_finish):
+        """A no-load PD finish survives the handshake and leaves other stores."""
+        consumer, consumer_conn, _ = _make_session()
+        producer, producer_conn, _ = _make_session()
+        _activate(producer, producer_conn)
+        producer.add_stored_blocks("unused", [OffloadKey(b"a")], [0], job_id=1)
+        producer.add_stored_blocks("other", [OffloadKey(b"b")], [1], job_id=2)
+        if ready_before_finish:
+            _activate(consumer, consumer_conn)
+
+        consumer.finish_request("unused", notify_peer=True)
+        if not ready_before_finish:
+            assert not any(m[TYPE_KEY] == FetchMsg.TYPE for m in consumer_conn._sent)
+            _activate(consumer, consumer_conn)
+
+        fetches = [m for m in consumer_conn._sent if m[TYPE_KEY] == FetchMsg.TYPE]
+        assert len(fetches) == 1
+        producer_conn.enqueue(fetches[0])
+        assert producer.poll().stores == [StoreResult(1, True)]
+        assert producer.poll().stores == []
+
+        producer_conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.KV_REQUEST_ID: "other",
+                FetchMsg.KEYS: [],
+                FetchMsg.BLOCK_INDEXES: [],
+                FetchMsg.ROUND_SEQ: 0,
+            }
+        )
+        assert producer.poll().stores == [StoreResult(2, True)]
+
     def _last_transfer_done(self, conn: FakeConnection) -> dict | None:
         for msg in reversed(conn._sent):
             if msg[TYPE_KEY] == TransferDoneMsg.TYPE:
@@ -2857,6 +3109,38 @@ class TestFinishRequestServerSide:
         done = next(m for m in conn._sent if m.get(TYPE_KEY) == TransferDoneMsg.TYPE)
         assert done[TransferDoneMsg.KV_REQUEST_ID] == "req-1"
         assert done[TransferDoneMsg.SUCCESS] is True
+
+        # Every round's keys are reported as demand, once.
+        parent = FakeParent()
+        session.report_demand(parent)
+        session.report_demand(parent)
+        assert parent.demands == [
+            [OffloadKey(b"k1")],
+            [OffloadKey(b"k2"), OffloadKey(b"k3")],
+        ]
+
+    def test_only_fetched_keys_are_reported_as_demand(self):
+        """A job stores [k1, k2] and the peer fetches k1 alone. The demand is
+        reported when it is matched, before the transfer finishes."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        k1, k2 = OffloadKey(b"k1"), OffloadKey(b"k2")
+        session.add_stored_blocks("req-1", [k1, k2], [0, 1], job_id=100)
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-1",
+                FetchMsg.KEYS: [b"k1"],
+                FetchMsg.BLOCK_INDEXES: [10],
+            }
+        )
+        session.poll()
+        assert len(session._server._inflight) == 1
+
+        parent = FakeParent()
+        session.report_demand(parent)
+        assert parent.demands == [[k1]]
 
     def test_write_blocks_failure_finalizes_after_last_inflight_completes(
         self, monkeypatch
