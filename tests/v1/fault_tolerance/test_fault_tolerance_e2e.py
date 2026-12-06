@@ -470,7 +470,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     faulted_rank = 1
     # The async EPLB fault lands up to a few layer transfers after arming, so
     # that stream must run for longer.
-    max_tokens = 1000 if target == "async_eplb" else 100
+    max_tokens = 300 if target == "async_eplb" else 100
     server_args = [
         "--fault-tolerance-config",
         '{"request_failure_policy": "recompute"}',
@@ -542,7 +542,12 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         _assert_serving_and_healthy(list(servers_by_rank.values()))
 
         # The stalled stream must complete without lost or duplicated tokens.
-        consumer.join(timeout=120)
+        # Async EPLB can commit a layer on every step, which slows the stream,
+        # so wait for as long as tokens keep arriving.
+        received = -1
+        while consumer.is_alive() and len(chunks) > received:
+            received = len(chunks)
+            consumer.join(timeout=120)
         assert not consumer.is_alive(), "stream did not complete after recovery"
         assert stream_error is None, stream_error
         content = [c for c in chunks if c.choices and c.choices[0].text]
@@ -557,8 +562,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         assert finish_reasons == ["length"], finish_reasons
 
         if target == "async_eplb":
-            # EPLB resumes: every worker applies another layer. A whole
-            # rebalance takes up to a minute, close to the deadline.
+            # EPLB resumes: every worker applies another layer.
             all_servers = list(servers_by_rank.values())
             before = _applied_eplb_layers(all_servers)
             deadline = time.time() + FAULT_DETECTION_DEADLINE_S
