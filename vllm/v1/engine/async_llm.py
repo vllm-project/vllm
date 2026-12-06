@@ -89,6 +89,10 @@ from vllm.v1.metrics.stats import IterationStats
 
 logger = init_logger(__name__)
 
+# How often the output handler releases the streaming generate() tasks while
+# it has engine outputs queued.
+STREAM_RELEASE_INTERVAL_S = 0.1
+
 
 class InputStreamError(Exception):
     """Wrapper for errors from the input stream generator.
@@ -233,6 +237,10 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         self._client_count = client_count
+
+        # Streaming generate() tasks wait here before taking their next output.
+        self._stream_gate = asyncio.Event()
+        self._stream_gate.set()
 
         self.output_handler: asyncio.Task | None = None
         try:
@@ -832,6 +840,10 @@ class AsyncLLM(EngineClient):
                 finished = out.finished
                 if out is not STREAM_FINISHED:
                     yield out
+                if not finished:
+                    # The output handler holds streams back while it has a
+                    # backlog, so that the deltas produced meanwhile merge.
+                    await self._stream_gate.wait()
 
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
@@ -904,8 +916,10 @@ class AsyncLLM(EngineClient):
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        stream_gate = self._stream_gate
 
         async def output_handler():
+            release_at = 0.0
             try:
                 while True:
                     # 1) Pull EngineCoreOutputs from the EngineCore.
@@ -969,8 +983,18 @@ class AsyncLLM(EngineClient):
                         )
 
                     # Getting an already queued output does not suspend, so
-                    # yield once per step to let other asyncio tasks run.
-                    await asyncio.sleep(0)
+                    # yield once per step to let other asyncio tasks run. While
+                    # outputs are queued, release the streaming generate() tasks
+                    # only once per interval, so that their deltas merge.
+                    if engine_core.outputs_queue.empty():
+                        stream_gate.set()
+                    else:
+                        if (now := time.monotonic()) >= release_at:
+                            # Wakes the tasks that are waiting at the gate.
+                            stream_gate.set()
+                            release_at = now + STREAM_RELEASE_INTERVAL_S
+                        stream_gate.clear()
+                        await asyncio.sleep(0)
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")
@@ -985,6 +1009,8 @@ class AsyncLLM(EngineClient):
                 else:
                     logger.exception("AsyncLLM output_handler failed.")
                 output_processor.propagate_error(e)
+            finally:
+                stream_gate.set()
 
         self.output_handler = asyncio.create_task(output_handler())
 

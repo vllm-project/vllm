@@ -30,7 +30,7 @@ from vllm.exceptions import (
     VLLMValidationError,
 )
 from vllm.inputs import PromptType
-from vllm.outputs import RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import (
     _DEFAULT_TORCH_PROFILER_ACTIVITIES,
@@ -38,9 +38,12 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.output_processor import OutputProcessorOutput
+from vllm.v1.engine.output_processor import (
+    OutputProcessorOutput,
+    RequestOutputCollector,
+)
 from vllm.v1.metrics.loggers import (
     AggregatedLoggingStatLogger,
     LoggingStatLogger,
@@ -190,13 +193,15 @@ def test_output_handler_yields_between_queued_engine_outputs(
                 )
             )
         engine_core.get_output_async = backlog.get
+        engine_core.outputs_queue = backlog
 
         async def queued_when_another_task_runs() -> int:
             return backlog.qsize()
 
         # Created inside the event loop, so the output handler starts here.
         engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
-        engine.output_processor.process_outputs.return_value = OutputProcessorOutput(
+        output_processor = cast(MagicMock, engine.output_processor)
+        output_processor.process_outputs.return_value = OutputProcessorOutput(
             request_outputs=[], reqs_to_abort=[]
         )
         other_task = asyncio.create_task(queued_when_another_task_runs())
@@ -207,6 +212,64 @@ def test_output_handler_yields_between_queued_engine_outputs(
 
     # The other task gets its turn after the first engine step, not after all.
     assert asyncio.run(run()) == 2
+
+
+def test_output_handler_backlog_merges_stream_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """While engine outputs are queued, a streaming request gets its first
+    output at once and is then held back, so that the deltas produced
+    meanwhile reach it merged instead of one per engine step."""
+    monkeypatch.setattr(async_llm_module, "STREAM_RELEASE_INTERVAL_S", 3600)
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+    collector = RequestOutputCollector(RequestOutputKind.DELTA, "r")
+
+    def process_outputs(outputs: list[EngineCoreOutput], *args, **kwargs):
+        for output in outputs:
+            completion = CompletionOutput(
+                index=0,
+                text="",
+                token_ids=output.new_token_ids,
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+            collector.put(
+                RequestOutput(
+                    request_id="r",
+                    prompt=None,
+                    prompt_token_ids=None,
+                    prompt_logprobs=None,
+                    outputs=[completion],
+                    finished=output.finish_reason is not None,
+                )
+            )
+        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
+
+    async def run() -> list[list[int]]:
+        backlog: asyncio.Queue[EngineCoreOutputs] = asyncio.Queue()
+        for token_id, finish_reason in enumerate([None, None, FinishReason.LENGTH]):
+            output = EngineCoreOutput(
+                request_id="r", new_token_ids=[token_id], finish_reason=finish_reason
+            )
+            backlog.put_nowait(EngineCoreOutputs(outputs=[output]))
+        engine_core.get_output_async = backlog.get
+        engine_core.outputs_queue = backlog
+
+        engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+        output_processor = cast(MagicMock, engine.output_processor)
+        output_processor.process_outputs.side_effect = process_outputs
+        monkeypatch.setattr(engine, "add_request", AsyncMock(return_value=collector))
+        try:
+            return [
+                list(out.outputs[0].token_ids)
+                async for out in engine.generate(TEXT_PROMPT, SamplingParams(), "r")
+            ]
+        finally:
+            engine.shutdown()
+
+    assert asyncio.run(run()) == [[0], [1, 2]]
 
 
 def test_cuda_profiler_requests_reach_engine_core(monkeypatch: pytest.MonkeyPatch):
