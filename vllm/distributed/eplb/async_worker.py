@@ -111,9 +111,11 @@ def transfer_run_periodically(
             # step() raises this on every rank. FT recovery does not wait for
             # a running cycle, so the error of a cycle it interrupted is stale
             # and is dropped.
-            epoch = state.ft_reset_epoch
-            if reset_epoch in (None, epoch):
-                state.async_worker_recoverable_error = (exc, epoch)
+            if reset_epoch is None:
+                reset_epoch = state.ft_reset_epoch
+            state.async_worker_recoverable_error = (exc, reset_epoch)
+            if state.ft_reset_epoch != reset_epoch:
+                state.async_worker_recoverable_error = None
             # FT keeps the thread alive so EPLB can resume after a retry.
             logger.exception(
                 "async loop error (Rank %d); continuing under fault tolerance",
