@@ -129,7 +129,7 @@ def _hisparse_config(
 def test_flash_fp8_route(use_hisparse, sliding_window, expected):
     """Only host-backed full-attention layers take the separate fp8 route."""
     impl = object.__new__(FlashSparseImpl)
-    impl.pcp_dcp_kv_gather = False
+    impl.dcp_world_size = 1
     # 32 heads: the base rule alone would take the separate route.
     config = _hisparse_config(use_hisparse)
     assert impl._compute_fp8_mixed_batch(32, config, sliding_window) is expected

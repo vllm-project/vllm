@@ -122,7 +122,7 @@ def make_mla_metadata(
     return SimpleNamespace(
         num_decode_tokens=num_decode_tokens,
         prefill=SimpleNamespace(route=route),
-        shardq=None,
+        prefill_rows=None,
     )
 
 
