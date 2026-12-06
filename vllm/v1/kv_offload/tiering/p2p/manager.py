@@ -30,10 +30,11 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
-    SecondaryTierManager,
+    ParentContext,
     SecondaryTierRequestContext,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
 from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
 from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
@@ -230,7 +231,7 @@ class _UnboundStoreBatch:
     submitted_at: float = field(default_factory=time.monotonic)
 
 
-class P2PSecondaryTierManager(SecondaryTierManager):
+class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     """Secondary tier for P2P KV cache sharing.
 
     A single P2PSession per remote peer handles both client-role (loading
@@ -256,7 +257,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     def __init__(
         self,
         offloading_spec: OffloadingSpec,
-        primary_kv_view: memoryview,
+        parent_ctx: ParentContext,
         tier_type: str = "p2p",
         host: str | None = None,
         port: int | None = None,
@@ -268,7 +269,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
     ) -> None:
         """Initialize the P2P secondary tier manager.
 
-        All keyword arguments after `primary_kv_view` come from the
+        All keyword arguments after `parent_ctx` come from the
         `secondary_tiers` entry in `kv_connector_extra_config`. See
         `docs/features/kv_offloading_usage.md` for the user-facing
         configuration reference.
@@ -276,8 +277,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Args:
             offloading_spec: Owning `OffloadingSpec` (provides normalized
                 model, parallel, and cache layout configuration).
-            primary_kv_view: Memoryview over the CPU primary tier; the
-                NIXL agent registers this region for RDMA transfers.
+            parent_ctx: Handles into the composing tiering manager; the NIXL
+                agent registers the primary tier's KV buffer for RDMA.
             tier_type: Tier identifier (defaults to `"p2p"`).
             host: Address the ZMQ control socket binds to, used verbatim
                 as both the bind address and the identity peers dial back
@@ -334,7 +335,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             )
         super().__init__(
             offloading_spec,
-            primary_kv_view,
+            parent_ctx,
             tier_type,
             access_mode=access_mode,
         )
@@ -385,14 +386,23 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
         ).get_run_config()
-        self._data: DataTransport = NixlTransport(
-            self._nixl_agent_name,
-            primary_kv_view,
-            config_fields=config_fields,
-            backends=backends,
-            num_threads=int(num_threads),
-        )
         self._control: ControlTransport = ZmqTransport(self._local_id, host, port)
+        self._data: DataTransport
+
+        def init_data() -> None:
+            try:
+                self._data = NixlTransport(
+                    self._nixl_agent_name,
+                    self._primary_kv_view,
+                    config_fields=config_fields,
+                    backends=backends,
+                    num_threads=int(num_threads),
+                )
+            except Exception:
+                self._control.close()
+                raise
+
+        self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
@@ -412,13 +422,9 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # when the corresponding FetchMsg arrives, or surfaced as failures
         # by _reap_unbound_stores after _unbound_store_timeout_s.
         self._unbound_stores: dict[str, list[_UnboundStoreBatch]] = {}
-        # kv_request_id → time its parked batches were reaped. Nothing under
-        # one of these ids can be served any more, so a FetchMsg for it is
-        # rejected on the spot by _poll_once instead of parking demand until
-        # the consumer's own load timeout, and submit_store fails rather than
-        # re-parking under it — a prefill that outran the timeout would
-        # otherwise keep pinning fresh primary-tier slots, one timeout at a
-        # time. Entries are pruned after _REAPED_ID_RETENTION_S.
+        # Skipped prefills need a full rejection window after registration.
+        self._skipped_prefill_ids: set[str] = set()
+        # Reject fetches and stores for these IDs until _REAPED_ID_RETENTION_S.
         self._reaped_stores: dict[str, float] = {}
 
         self._finished_jobs: list[JobResult] = []
@@ -431,6 +437,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # at the top of the next ``serve_external_requests`` where the
         # handle is valid.
         self._failed_serve_ctxs: list[ReqContext] = []
+        # Reaped sessions whose queued demands are not reported yet.
+        self._reaped_sessions: list[P2PSession] = []
         # transfer_id → (peer_id, store job_ids, retained_at) for transfers
         # of reaped sessions that may still be writing; see _poll_retained.
         self._retained: dict[int, tuple[str, frozenset[int], float]] = {}
@@ -442,6 +450,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if not self._request_is_ready(req_context):
+            return LookupResult.MISS
         source = req_context.get_state(P2PSourceInfo)
         if source is None:
             return LookupResult.MISS
@@ -492,6 +502,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
         """
+        context = super().on_new_request(req_context)
+        if not context.receives_stores:
+            dest = _parse_dest(req_context.kv_transfer_params)
+            if dest is not None and dest.kv_request_id and not self._init_failed:
+                self._skipped_prefill_ids.add(dest.kv_request_id)
+            return context
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
         if source is not None:
@@ -512,6 +528,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         producer's address is what addresses the client-role load to
         cancel; also drops any pending symmetric-P2P lookup state via
         `session.finish_request`.
+        A PD consumer that never fetched sends a terminal empty fetch to
+        release the prefiller's unused stores.
         Prefiller side (`remote_decoder` set): looks up via kv_request_id
         because peer_id is no longer carried on store-time
         kv_transfer_params; if a session has bound the id, finish it. If
@@ -526,6 +544,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         decoder are the same node; that session is then finished once per
         distinct kv_request_id.
         """
+        if not self._finish_request(req_context):
+            return
         source = req_context.get_state(P2PSourceInfo)
         dest = req_context.get_state(P2PDestInfo)
         source_id = source.kv_request_id if source is not None else None
@@ -541,7 +561,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         if source is not None:
             source_session = self._sessions.get(source.peer_id)
             if source_session is not None:
-                source_session.finish_request(source.kv_request_id)
+                # A submitted PD fetch closes its own round; symmetric
+                # consumers send their terminal via ClientRole.finish.
+                source_session.finish_request(
+                    source.kv_request_id,
+                    notify_peer=not source.do_probe and not source.pd_fetch_submitted,
+                )
 
         if dest_id is not None:
             # Prefiller-side finish: identify the session via kv_request_id.
@@ -557,6 +582,11 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         job_id = job_metadata.job_id
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids.tolist()
@@ -632,7 +662,16 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not self._request_is_ready(job_metadata.req_context):
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         job_id = job_metadata.job_id
+        if not job_metadata.materialize():
+            # Allocation / Materialization failed.
+            self._finished_jobs.append(JobResult(job_id=job_id, success=True))
+            return
         keys = list(job_metadata.keys)
         block_ids = job_metadata.chunk_ids
 
@@ -733,6 +772,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         the session and the reap's close() sets the event, so every event
         is set on return.
         """
+        if not self.is_ready():
+            return
         start = time.monotonic()
         self._reap_unbound_stores(force=True)
         self._kv_to_session.clear()
@@ -785,6 +826,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             self._failed_serve_ctxs = []
         for session in self._sessions.values():
             session.serve_external_requests(parent)
+
+    @override
+    def report_demand(self, parent: ParentManager) -> None:
+        for session in (*self._reaped_sessions, *self._sessions.values()):
+            session.report_demand(parent)
+        self._reaped_sessions.clear()
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
@@ -940,6 +987,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in dead:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             # Purge any kv_request_id → session entries pointing at this
             # session so subsequent submit_stores fall back to the unbound
             # path (which will time out into failure if no peer rebinds).
@@ -1145,6 +1193,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in idle:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             stale_kv_ids = [
                 kid for kid, s in self._kv_to_session.items() if s is session
             ]
@@ -1178,6 +1227,15 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Runs under the tiering manager's lock, on the scheduler thread or on
         the tier-poll thread.
         """
+        if not self.is_ready():
+            if self._init_failed:
+                self._skipped_prefill_ids.clear()
+            return
+        if self._skipped_prefill_ids:
+            now = time.monotonic()
+            for kid in self._skipped_prefill_ids:
+                self._reaped_stores[kid] = now
+            self._skipped_prefill_ids.clear()
         new_connections = self._control.poll()
         if new_connections:
             logger.info(
@@ -1216,6 +1274,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             # match that demand and submit transfers immediately.
             for kv_request_id in result.new_fetch_ids:
                 if kv_request_id in result.terminal_fetch_ids:
+                    self._reaped_stores[kv_request_id] = time.monotonic()
                     self._kv_to_session.pop(kv_request_id, None)
                     for batch in self._unbound_stores.pop(kv_request_id, ()):
                         self._finished_jobs.append(
@@ -1257,6 +1316,11 @@ class P2PSecondaryTierManager(SecondaryTierManager):
 
     @override
     def shutdown(self) -> None:
+        super().shutdown()
+        self._skipped_prefill_ids.clear()
+        if not self.is_ready():
+            self._control.close()
+            return
         self._drain_inflight_for_shutdown()
         for session in self._sessions.values():
             # Orphan ctxs from close() are intentionally dropped: the manager

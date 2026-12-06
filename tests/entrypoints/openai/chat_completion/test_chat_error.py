@@ -34,6 +34,7 @@ from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.identity_reasoning_parser import IdentityReasoningParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core_client import BackgroundResources, EngineCoreClient
@@ -114,8 +115,6 @@ def _build_serving_chat(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_chat = OpenAIServingChat(
@@ -124,8 +123,6 @@ def _build_serving_chat(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     async def _fake_preprocess_chat(*args, **kwargs):
@@ -228,8 +225,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -575,16 +570,25 @@ def test_json_schema_response_format_missing_schema():
         )
 
 
+@pytest.fixture
+def mm_policy_renderer():
+    renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), MockParallelConfig()), tokenizer=None
+    )
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_mm_processor_kwargs_by_default(
+    mm_policy_renderer,
+):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -603,22 +607,15 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_media_io_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_media_io_kwargs_by_default(mm_policy_renderer):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -634,19 +631,16 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
-def test_trust_request_mm_kwargs_opt_in_allows_overrides():
-    from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
-
-    validate_request_mm_kwargs(
+def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
+    mm_policy_renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+    )
+    mm_policy_renderer.validate_request_mm_kwargs(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
-        trust_request_mm_kwargs=True,
     )
 
 
@@ -731,6 +725,17 @@ def test_non_numeric_logprobs_rejected(field_name):
         )
 
 
+@pytest.mark.parametrize("field_name", ["prompt_logprobs", "top_logprobs"])
+@pytest.mark.parametrize("value", [1.5, -0.5, True, False])
+def test_non_integer_logprobs_rejected(field_name, value):
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            **{field_name: value},
+        )
+
+
 def test_chat_streaming_admission_rejection_is_http_503(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -775,12 +780,16 @@ def test_chat_streaming_admission_rejection_is_http_503(
 def _chat_http_app(engine: AsyncLLM, serving_cls: type[OpenAIServingChat], **kwargs):
     model = engine.model_config
     template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template=template,
+            chat_template_content_format="string",
+        )
+    )
     renderer = OnlineRenderer(
         model_config=model,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=template,
-        chat_template_content_format="string",
     )
     serving = serving_cls(
         engine,
@@ -788,8 +797,6 @@ def _chat_http_app(engine: AsyncLLM, serving_cls: type[OpenAIServingChat], **kwa
         response_role="assistant",
         online_renderer=renderer,
         request_logger=None,
-        chat_template=template,
-        chat_template_content_format="string",
         **kwargs,
     )
     app = FastAPI()
