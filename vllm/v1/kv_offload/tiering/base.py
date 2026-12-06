@@ -226,6 +226,16 @@ class SecondaryTierManager(ABC):
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # Opt-in tiers must defer primary-memory access until workers finish pinning.
+    allows_deferred_primary: ClassVar[bool] = False
+
+    def start_background_init(self) -> None:
+        """Start deferred registration after all CPU workers finish pinning."""
+        return
+
+    def is_ready(self) -> bool:
+        return True
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "cache_hit_source" not in cls.__dict__ and cls.medium is not None:
