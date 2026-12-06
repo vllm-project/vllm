@@ -159,9 +159,16 @@ def _silu_and_mul_nvfp4_dynamic(
 
 # (activation module type, consumer input quantization key) -> fused producer.
 # Add a row for each supported manual producer.
-_FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {
-    (SiluAndMul, kFp8StaticTensorSym): _silu_and_mul_fp8_static,
-}
+_FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {}
+
+
+def _silu_and_mul_fp8_static_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    """silu_and_mul_quant is only registered for CUDA/ROCm devices."""
+    return x.is_cuda
 
 
 def _relu_squared_static_fp8_quant_supported(
@@ -248,8 +255,11 @@ if current_platform.is_cuda() and current_platform.has_device_capability(90):
         _relu_squared_static_fp8_quant_supported
     )
 
-# Add CUDA-specific entries for dynamic block quantization
+# Add CUDA/ROCm-specific entries for static per-tensor and dynamic block quantization
 if current_platform.is_cuda_alike():
+    _SILU_STATIC_FP8_KEY = (SiluAndMul, kFp8StaticTensorSym)
+    _FUSED_ACT_QUANT[_SILU_STATIC_FP8_KEY] = _silu_and_mul_fp8_static
+    _FUSED_ACT_QUANT_SUPPORT[_SILU_STATIC_FP8_KEY] = _silu_and_mul_fp8_static_supported
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
 
 # Add NVFP4 if supported (requires SM100+)
