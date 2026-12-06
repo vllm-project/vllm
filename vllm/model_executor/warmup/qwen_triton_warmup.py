@@ -362,12 +362,7 @@ def _warm_fused_gdn_decode_post_conv_mtp_kernel(
 def _warm_state_gather_scatter_kernels(
     device: torch.device, config: "_QwenGDNWarmupConfig"
 ) -> None:
-    """Compile the gather/scatter variants serving hits.
-
-    Triton specializes on 16-byte pointer alignment and stride == 1; mixed
-    batches slice the indices/mask at `num_decodes` and spec-decode block
-    tables give stride-2 indices, so warm each combination.
-    """
+    """Compile the gather/scatter dtype variants serving hits."""
     from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
         gather_initial_states,
     )
@@ -378,21 +373,15 @@ def _warm_state_gather_scatter_kernels(
     state = torch.zeros(
         2, config.hv, config.v, config.k, dtype=config.state_dtype, device=device
     )
-    idx_pool = torch.zeros(6, dtype=torch.int32, device=device)
-    has_pool = torch.zeros(2, dtype=torch.bool, device=device)
-    for idx, has in (
-        (idx_pool[:1], has_pool[:1]),  # aligned, contiguous
-        (idx_pool[1:2], has_pool[1:2]),  # unaligned
-        (idx_pool[4:5], has_pool[1:2]),  # aligned indices, unaligned mask
-        (idx_pool[::2][:1], has_pool[:1]),  # strided (spec-decode block table)
-    ):
-        gathered = gather_initial_states(state, idx, has)
-        scatter_states(state, gathered.to(torch.float32), idx)
-        scatter_states(state, gathered, idx)
-        if current_platform.is_rocm():
-            # AITER's fused GDN prefill stages the state rows in bf16.
-            staged = gather_initial_states(state, idx, has, dtype=torch.bfloat16)
-            scatter_states(state, staged, idx)
+    idx = torch.zeros(1, dtype=torch.int32, device=device)
+    has = torch.zeros(1, dtype=torch.bool, device=device)
+    gathered = gather_initial_states(state, idx, has)
+    scatter_states(state, gathered.to(torch.float32), idx)
+    scatter_states(state, gathered, idx)
+    if current_platform.is_rocm():
+        # AITER's fused GDN prefill stages the state rows in bf16.
+        staged = gather_initial_states(state, idx, has, dtype=torch.bfloat16)
+        scatter_states(state, staged, idx)
 
 
 def _synchronize_device(device: torch.device) -> None:
