@@ -122,6 +122,7 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    TierFilter,
     get_offload_block_hash,
     get_offload_group_idx,
     make_offload_key,
@@ -611,6 +612,25 @@ def test_create_req_context_preserves_kv_hints():
     )
 
     assert _create_req_context(request, MagicMock()).kv_hints is kv_hints
+
+
+def test_req_context_keeps_load_tier_filter_positional():
+    load_tier_filter = TierFilter(matchers=())
+    context = ReqContext("req", None, None, load_tier_filter)
+
+    assert context.load_tier_filter is load_tier_filter
+    assert context.session_id is None
+
+
+def test_create_req_context_preserves_session_id():
+    request = MagicMock(
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id="session-1",
+    )
+
+    assert _create_req_context(request, MagicMock()).session_id == "session-1"
 
 
 def _on_compute(scheduler: OffloadingConnectorScheduler) -> OnComputeStoreHandler:
@@ -3702,7 +3722,11 @@ def test_req_context_counts_live_until_request_finished(registered):
         num_tokens=80,
     )
     request = RequestStub(
-        request_id="req", kv_transfer_params=None, kv_hints=None, **counts
+        request_id="req",
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id=None,
+        **counts,
     )
     request_ref = weakref.ref(request)
     scheduler = object.__new__(OffloadingConnectorScheduler)
@@ -5892,6 +5916,114 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
         for key in call.args[0]
     }
     assert len(offered_keys) == num_prompt_blocks
+
+
+class _IndexCountingList(list):
+    def __init__(self, items):
+        super().__init__(items)
+        self.num_index_reads = 0
+
+    def __getitem__(self, idx):
+        if isinstance(idx, int):
+            self.num_index_reads += 1
+        return super().__getitem__(idx)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_stale_block_scan_stops_at_offload_token_limit(
+    request_runner, async_scheduling: bool
+):
+    """With offload_prompt_only, no decode block is ever stored, so the stale
+    sliding-window block scan must not re-read a decoding request's decode
+    blocks on every step, which costs reads quadratic in its decode length.
+    """
+    block_size = 4
+    num_prompt_blocks = 3
+    num_decode_blocks = 64
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=200,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    block_ids: list[_IndexCountingList] = []
+
+    def count_block_id_reads() -> None:
+        if block_ids:
+            return
+        (req_status,) = runner.connector_scheduler._req_status.values()
+        (group_state,) = req_status.group_states
+        group_state.block_ids = _IndexCountingList(group_state.block_ids)
+        block_ids.append(group_state.block_ids)
+
+    runner.new_request(token_ids=[0] * block_size * num_prompt_blocks)
+    runner.run(
+        decoded_tokens=[0] * block_size * num_decode_blocks,
+        expected_stored=(0, 1, 2),
+        post_step_fn=count_block_id_reads,
+    )
+
+    assert block_ids[0].num_index_reads < num_decode_blocks
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_aborted_session_update_stores_no_reallocated_block(
+    request_runner, async_scheduling: bool
+):
+    """A streaming update raises a session's offload_prompt_only limit over its
+    last turn's decode. Aborted before it is scheduled again, the session
+    stores from those positions, so none of them may still name a
+    sliding-window block that was freed and reallocated during the decode.
+    """
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=8,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            ),
+        ],
+        extra_config_overrides={"offload_prompt_only": True},
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+
+    runner.new_request(token_ids=[0] * 3 * block_size, req_id="s", resumable=True)
+    runner.run(decoded_tokens=[0] * block_size, expected_stored=(0, 1, 2))
+    # The 7 usable GPU blocks are reallocated while the window slides.
+    runner.run(decoded_tokens=[0] * 15 * block_size + [EOS_TOKEN_ID])
+
+    runner.new_request(token_ids=[1] * block_size, req_id="s", resumable=True)
+    runner.scheduler.finish_requests(("s",), RequestStatus.FINISHED_ABORTED)
+    # Only blocks the session holds, or freed and never reallocated, are
+    # stored. Async scheduling also reallocates block 12.
+    first_kept = 13 if async_scheduling else 12
+    runner.run(decoded_tokens=[], expected_stored=tuple(range(first_kept, 19)))
 
 
 def _make_access_mode_scheduler(
