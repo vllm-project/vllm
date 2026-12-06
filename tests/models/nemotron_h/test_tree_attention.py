@@ -308,7 +308,6 @@ def fp8_bytes(values: torch.Tensor) -> torch.Tensor:
     return values.to(DEVICE).to(FP8).view(torch.uint8)
 
 
-@trtllm_gen_only
 @pytest.mark.parametrize("prefix_len", SEAM_PREFIX_LENS)
 @pytest.mark.parametrize("parent", list(SEAM_TREES.values()), ids=list(SEAM_TREES))
 @torch.inference_mode()
@@ -334,7 +333,7 @@ def test_every_visible_key_is_counted_once(
     step.kv_cache[PAGES_PER_BLOCK:, :, :, :HEAD_SIZE] = fp8_bytes(
         -torch.ones(HEAD_SIZE)
     )
-    step.query.view(torch.uint8).copy_(hot)
+    step.set_query(hot.view(FP8))
     tokens = [torch.cat([hot, fp8_bytes(unit)]) for unit in torch.eye(HEAD_SIZE)[:2]]
     step.write(torch.tensor([0], device=DEVICE), tokens[0])
     for p in range(max(prefix_len - num_nodes - 1, 1), prefix_len + num_nodes):
@@ -366,11 +365,11 @@ def test_step_without_usable_keys_stores_zeros() -> None:
     assert not step.tree_rows().any()
 
 
-@trtllm_gen_only
 @torch.inference_mode()
 def test_cuda_graph_replay_equals_eager() -> None:
     """One graph of a tree step serves every later step: a replay reads the
-    tree, the lengths, the queries and the cache of its own step."""
+    tree, the lengths, the queries and the cache of its own step. On XQA
+    decode the tree is the row mask of the call."""
     step = VerifyStep(CHAIN, 4000)
     # The first eager call sets the scales that the decode call takes from the
     # host.

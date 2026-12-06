@@ -249,8 +249,11 @@ class VerifyStep:
     """A verify step of one request on the attention layer: `prefix_len`
     committed tokens in the request's blocks, then the rows of the tree
     `parent` in node order. The layer is built under `vllm_config`, by default
-    a server configuration for trees of the size of `parent`. Every tensor a
-    step reads keeps its address."""
+    a server configuration for trees of the size of `parent`. The decode call
+    is the one of this GPU, as the layer selects it: trtllm-gen with fp8
+    queries (compute capability 10.x), or XQA with queries in the model dtype
+    and the stock causal row mask, which a tree step replaces (12.x). Every
+    tensor a step reads keeps its address."""
 
     def __init__(
         self,
@@ -262,6 +265,7 @@ class VerifyStep:
             FlashInferDecodeKernel,
             FlashInferMetadata,
             FlashInferTrtllmAPIDecode,
+            _make_xqa_draft_block_mask,
         )
         from vllm.v1.kv_cache_interface import KVCacheLayout
 
@@ -280,8 +284,13 @@ class VerifyStep:
             blocks[pages // PAGES_PER_BLOCK] * PAGES_PER_BLOCK + pages % PAGES_PER_BLOCK
         )
         self.seq_lens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        self.tree = TreeState(1, DEVICE, num_nodes, CONV_HISTORY)
+        self.impl = make_impl(vllm_config or tree_server_config(num_nodes))
+        self.impl.bind_tree(self.tree)
+        xqa = self.impl.use_xqa
+        query_dtype = torch.bfloat16 if xqa else FP8
         self.query = torch.zeros(
-            (num_nodes, NUM_HEADS, HEAD_SIZE), dtype=FP8, device=DEVICE
+            (num_nodes, NUM_HEADS, HEAD_SIZE), dtype=query_dtype, device=DEVICE
         )
         self.output = torch.zeros_like(self.query, dtype=torch.bfloat16)
         self.layer = SimpleNamespace(
@@ -290,15 +299,12 @@ class VerifyStep:
             _k_scale_float=K_SCALE,
             _v_scale_float=V_SCALE,
         )
-        self.tree = TreeState(1, DEVICE, num_nodes, CONV_HISTORY)
-        self.impl = make_impl(vllm_config or tree_server_config(num_nodes))
-        self.impl.bind_tree(self.tree)
         self.metadata = FlashInferMetadata(
             kv_cache_layout=KVCacheLayout.LBHNC,
             num_actual_tokens=num_nodes,
             slot_mapping=torch.zeros(num_nodes, dtype=torch.int64, device=DEVICE),
-            q_data_type_prefill=FP8,
-            q_data_type_decode=FP8,
+            q_data_type_prefill=query_dtype,
+            q_data_type_decode=query_dtype,
             num_decodes=1,
             num_decode_tokens=num_nodes,
             num_prefills=0,
@@ -306,11 +312,21 @@ class VerifyStep:
             causal=True,
             prefill=None,
             decode=FlashInferTrtllmAPIDecode(
-                kernel=FlashInferDecodeKernel.TRTLLM_GEN,
+                kernel=(
+                    FlashInferDecodeKernel.XQA
+                    if xqa
+                    else FlashInferDecodeKernel.TRTLLM_GEN
+                ),
                 block_tables=self.block_tables,
                 seq_lens=self.seq_lens,
                 max_seq_len=MAX_SEQ_LEN,
                 q_len_per_req=num_nodes,
+                # As the metadata builder: the causal mask of the request.
+                mask=(
+                    _make_xqa_draft_block_mask(num_nodes, True, DEVICE)[None]
+                    if xqa
+                    else None
+                ),
             ),
         )
         self.prepare(parent, prefix_len)
@@ -327,8 +343,7 @@ class VerifyStep:
         self.positions = prefix_len + torch.arange(num_nodes, device=DEVICE)
         pages, offsets = self.slots(self.positions)
         self.metadata.slot_mapping.copy_(pages * PAGE_TOKENS + offsets)
-        query = random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len)
-        self.query.view(torch.uint8).copy_(query.view(torch.uint8))
+        self.set_query(random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len))
         window = torch.arange(
             max(prefix_len - num_nodes + 1, 0), prefix_len + num_nodes, device=DEVICE
         )
@@ -337,6 +352,14 @@ class VerifyStep:
         keys = random_fp8(shape, key_std, seed=prefix_len + 1)
         values = random_fp8(shape, 1.0, seed=prefix_len + 2)
         self.write(window, torch.cat([keys, values], dim=-1).view(torch.uint8))
+
+    def set_query(self, query: torch.Tensor) -> None:
+        """Write the fp8 `query` in place. XQA takes the values that the fp8
+        query stands for, in the model dtype."""
+        if self.query.dtype == FP8:
+            self.query.view(torch.uint8).copy_(query.view(torch.uint8))
+        else:
+            self.query.copy_(query.float() * Q_SCALE)
 
     def slots(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         pages = self.block_tables[0, positions // PAGE_TOKENS].long()
