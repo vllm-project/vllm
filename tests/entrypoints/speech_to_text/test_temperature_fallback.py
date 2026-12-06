@@ -53,6 +53,21 @@ def test_repeated_short_phrase_still_needs_fallback():
     assert needs_fallback(completion, VOCAB_SIZE) is True
 
 
+def test_long_form_keeps_a_repeated_sentence():
+    text = "Mary had a little lamb, its fleece was white as snow. " * 2
+    completion = _completion(
+        list(range(20)) * 2,
+        cumulative_logprob=-100,
+        text=text,
+    )
+    assert needs_fallback(completion, VOCAB_SIZE, long_form=True) is False
+
+
+def test_long_form_retries_a_short_ngram_loop():
+    completion = _completion([7, 8] * 12, cumulative_logprob=-0.1)
+    assert needs_fallback(completion, VOCAB_SIZE, long_form=True) is True
+
+
 @pytest.mark.asyncio
 async def test_retries_until_clean_output():
     calls: list[tuple[float, str]] = []
@@ -98,3 +113,31 @@ async def test_keeps_last_attempt_when_all_fail():
 
     assert temperatures == list(TEMPERATURES)
     assert len(outputs) == 1
+    assert outputs[0].outputs[0].token_ids == LOOPING
+
+
+@pytest.mark.asyncio
+async def test_long_form_keeps_temperature_zero_when_every_attempt_loops():
+    temperatures: list[float] = []
+
+    async def generate(prompt, params, request_id, **kwargs):
+        temperatures.append(params.temperature)
+        token = int(params.temperature * 10) + 7
+        yield SimpleNamespace(
+            outputs=[_completion([token, token + 1, token + 2, token + 3] * 20)]
+        )
+
+    outputs = [
+        out
+        async for out in generate_with_temperature_fallback(
+            generate,
+            {"prompt": "x"},
+            SamplingParams(temperature=0.0),
+            "req",
+            VOCAB_SIZE,
+            long_form=True,
+        )
+    ]
+
+    assert temperatures == list(TEMPERATURES)
+    assert outputs[0].outputs[0].token_ids[0] == 7

@@ -587,6 +587,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         sampling_params,
                         request_id_item,
                         vocab_size=self.model_config.get_vocab_size(),
+                        long_form=len(engine_inputs) > 1,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                     )

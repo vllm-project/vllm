@@ -11,13 +11,16 @@ from typing import Any
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
-# HF long-form temperatures and logprob cutoff. HF's gzip cutoff is 1.35,
-# which also matches a normal sentence said twice inside one 30s chunk.
-# That retry drops the repetition (test_long_audio_request). N-gram loops
-# compress far above 2.4, so this still catches them.
+# HF temperatures and logprob cutoff. The gzip cutoff is 2.4 rather than HF's
+# 1.35: a single clip can repeat a short phrase without being a loop, and n-gram
+# loops compress well above 2.4. Multi-chunk audio does not use this cutoff.
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 COMPRESSION_RATIO_THRESHOLD = 2.4
 LOGPROB_THRESHOLD = -1.0
+# A sentence said twice in one 30s chunk is real audio. A loop is a short
+# n-gram repeated back-to-back.
+_MAX_NGRAM_SIZE = 8
+_MIN_NGRAM_REPEATS = 4
 
 
 def _ratio(raw: bytes) -> float:
@@ -32,11 +35,38 @@ def compression_ratio(token_ids: Sequence[int], vocab_size: int) -> float:
     return _ratio(raw)
 
 
-def needs_fallback(completion: CompletionOutput, vocab_size: int) -> bool:
+def _has_repeated_ngram(token_ids: Sequence[int]) -> bool:
+    """True when a short token n-gram repeats back-to-back several times."""
+    n = len(token_ids)
+    max_size = min(_MAX_NGRAM_SIZE, n // _MIN_NGRAM_REPEATS)
+    for size in range(1, max_size + 1):
+        limit = n - size * _MIN_NGRAM_REPEATS + 1
+        for start in range(limit):
+            piece = token_ids[start : start + size]
+            pos = start + size
+            repeats = 1
+            while pos + size <= n and token_ids[pos : pos + size] == piece:
+                repeats += 1
+                if repeats >= _MIN_NGRAM_REPEATS:
+                    return True
+                pos += size
+    return False
+
+
+def needs_fallback(
+    completion: CompletionOutput,
+    vocab_size: int,
+    *,
+    long_form: bool = False,
+) -> bool:
     token_ids = completion.token_ids
     # Unlike HF, vLLM strips EOS, so an immediate EOS yields no tokens at all.
     if not token_ids:
         return True
+    # A long recording is split into 30s chunks. A sentence that appears twice
+    # in one chunk is the audio, so gzip and logprob must not retry it.
+    if long_form:
+        return _has_repeated_ngram(token_ids)
     # Gzip the decoded text, as HF does. Token bytes are only a stand-in when
     # the completion has not been detokenized.
     text = completion.text
@@ -53,10 +83,18 @@ async def generate_with_temperature_fallback(
     sampling_params: SamplingParams,
     request_id: str,
     vocab_size: int,
+    *,
+    long_form: bool = False,
     **kwargs: Any,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Run `generate` at increasing temperatures until the output passes the
-    compression ratio and logprob checks, then yield the accepted attempt."""
+    checks, then yield the accepted attempt.
+
+    For a single clip, the checks are gzip and average logprob. For a chunk of
+    a longer recording, only an empty decode or a short n-gram loop is retried,
+    and the temperature-0 text is kept when every warmer attempt still fails.
+    """
+    first_outputs: list[RequestOutput] | None = None
     for i, temperature in enumerate(TEMPERATURES):
         params = sampling_params.clone()
         params.temperature = temperature
@@ -65,8 +103,16 @@ async def generate_with_temperature_fallback(
             params.logprobs = 0
         attempt_id = request_id if i == 0 else f"{request_id}-fallback-{i}"
         outputs = [out async for out in generate(prompt, params, attempt_id, **kwargs)]
-        is_last = i == len(TEMPERATURES) - 1
-        if is_last or not needs_fallback(outputs[-1].outputs[0], vocab_size):
+        if i == 0:
+            first_outputs = outputs
+        failed = needs_fallback(outputs[-1].outputs[0], vocab_size, long_form=long_form)
+        if not failed:
             for out in outputs:
+                yield out
+            return
+        if i == len(TEMPERATURES) - 1:
+            kept = first_outputs if long_form else outputs
+            assert kept is not None
+            for out in kept:
                 yield out
             return
