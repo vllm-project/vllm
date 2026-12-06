@@ -124,6 +124,7 @@ def _make_consumer_worker(inbox: _Inbox) -> MoRIIOConnectorWorker:
         pop_failed_write_req_ids=pop_failed_write_req_ids, shutdown=lambda: None
     )
     worker._unmatched_write_failures = OrderedDict()
+    worker._failed_read_block_ids_to_zero = set()
     # Absent on main, where the reproducer runs too.
     timer = getattr(moriio_connector, "_WriteRecvTimerWorker", None)
     if timer is not None:
@@ -164,8 +165,16 @@ class _Engine:
         self.finish(self.scheduler.schedule(), write_done, ranks, write_failed)
 
     def finish(self, out, write_done=frozenset(), ranks=None, write_failed=frozenset()):
-        """Runs one step's workers. `write_done` (request ids) and `write_failed`
-        (transfer ids) reach the TP `ranks` (all)."""
+        self.scheduler.update_from_output(
+            out, self.run_workers(out, write_done, ranks, write_failed)
+        )
+
+    def run_workers(
+        self, out, write_done=frozenset(), ranks=None, write_failed=frozenset()
+    ):
+        """Runs one step's workers and returns their aggregated output.
+        `write_done` (request ids) and `write_failed` (transfer ids) reach the
+        TP `ranks` (all)."""
         scheduled = [self.scheduler.requests[i] for i in out.num_scheduled_tokens]
         outputs = []
         for rank, worker in enumerate(self.workers):
@@ -180,9 +189,10 @@ class _Engine:
                     finished_sending=results.finished_sending,
                     finished_recving=results.finished_recving,
                     failed_recving=results.failed_recving,
+                    kv_connector_worker_meta=worker.build_connector_worker_meta(),
                 )
             )
-        self.scheduler.update_from_output(out, self.aggregator.aggregate(outputs))
+        return self.aggregator.aggregate(outputs)
 
     def add_waiting_request(self):
         request = create_request(
@@ -329,6 +339,23 @@ def test_write_failed_with_the_timeout_frees_the_blocks(engine):
     engine.step()
     assert request.request_id not in engine.scheduler.requests
     assert engine.pool.get_num_free_blocks() == free_before
+
+
+def test_other_connectors_finished_sending_is_kept(engine):
+    """In a MultiConnector, every connector updates the same output: the timer
+    takes only its own releases out of finished_sending."""
+    request = engine.add_waiting_request()
+    engine.clock.now += TIMEOUT_S + 1
+    engine.step()
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+    output = engine.run_workers(
+        engine.scheduler.schedule(), write_done=frozenset({request.request_id})
+    ).kv_connector_output
+    output.finished_sending = (output.finished_sending or set()) | {"other"}
+    _moriio_scheduler(engine.scheduler).update_connector_output(output)
+    assert output.finished_sending == {"other"}
+    assert output.finished_recving == {request.request_id}
 
 
 @pytest.mark.parametrize("role, timed", [("kv_consumer", True), ("kv_both", False)])

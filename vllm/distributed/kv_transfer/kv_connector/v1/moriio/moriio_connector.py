@@ -263,16 +263,24 @@ class _WriteRecvTimerScheduler:
             }
 
         # The workers report a timeout as finished and failed, and a release
-        # (the late write ended) in finished_sending, which a consumer does not
-        # use otherwise.
+        # (the late write ended) in finished_sending, which they also list in
+        # their metadata: in a MultiConnector, other connectors share
+        # finished_sending.
+        meta = output.kv_connector_worker_meta
+        write_recv_released = (
+            meta.write_recv_released
+            if isinstance(meta, MoRIIOConnectorWorkerMetadata)
+            else set()
+        )
         recving = set(output.finished_recving or ())
         failed = set(output.failed_recving or ())
+        sending = set(output.finished_sending or ())
         held = in_phase(recving & failed, _WriteRecvPhase.TIMED_OUT)
         for req_id in held:
             recvs[req_id].phase = _WriteRecvPhase.HELD
-        released = in_phase(output.finished_sending or (), _WriteRecvPhase.HELD)
+        released = in_phase(sending & write_recv_released, _WriteRecvPhase.HELD)
         output.finished_recving = (recving - held) | released
-        output.finished_sending = set()
+        output.finished_sending = (sending - write_recv_released) or None
 
 
 @dataclass(slots=True)
@@ -294,6 +302,8 @@ class _WriteRecvTimerWorker:
     # Reported (done, failed or timed out) while the scheduler maps them; the
     # aggregator counts one finished_recving per worker.
     _reported: set[ReqId] = field(default_factory=set)
+    # Released in finished_sending since the last worker metadata.
+    _released: set[ReqId] = field(default_factory=set)
 
     def note_timed_out(self, req_ids: set[ReqId]) -> None:
         self._timed_out |= req_ids
@@ -320,11 +330,18 @@ class _WriteRecvTimerWorker:
                 # So its late write_done counts as the release.
                 self._reported.add(req_id)
         self._timed_out = set()
+        self._released |= released
         return KVConnectorTransferResults(
             finished_sending=results.finished_sending | released,
             finished_recving=done_recving,
             failed_recving=failed_recving,
         )
+
+    def take_released(self) -> set[ReqId]:
+        """The releases for the worker metadata, so that the scheduler can tell
+        them from other connectors' finished_sending (MultiConnector)."""
+        released, self._released = self._released, set()
+        return released
 
 
 def _describe_memory(memory_desc: Any) -> str:
@@ -3648,11 +3665,12 @@ class MoRIIOConnectorWorker:
         return invalid
 
     def build_connector_worker_meta(self) -> MoRIIOConnectorWorkerMetadata | None:
-        if not self._failed_read_block_ids_to_zero:
+        released = self._write_recv_timer.take_released()
+        if not (self._failed_read_block_ids_to_zero or released):
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, released)
 
     def save_kv_layer(
         self,

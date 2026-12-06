@@ -1367,6 +1367,7 @@ def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
         _invalid_block_ids=set(),
         _unzeroed_read_block_ids=meta.unzeroed_read_block_ids,
         _failed_read_block_ids_to_zero=set(),
+        _write_recv_timer=moriio_connector._WriteRecvTimerWorker(),
     )
     if read_failed:
         worker._record_failed_recv("req")
