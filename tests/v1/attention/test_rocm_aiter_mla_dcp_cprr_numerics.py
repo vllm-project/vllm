@@ -150,13 +150,13 @@ def _install_fake_groups(dcp_size: int, cp_rank: int, tp_size: int = 1) -> None:
 
     dcp = _FakeGroup(dcp_size, cp_rank)
     tp = _FakeGroup(tp_size, cp_rank)
-    ps.get_dcp_group = lambda: dcp
-    ps.get_tp_group = lambda: tp
+    ps.get_dcp_group = lambda parallel_group=None: dcp
+    ps.get_tp_group = lambda parallel_group=None: tp
     # Both of these imported the symbol directly at module import time, so
     # patching parallel_state alone leaves them resolving the real group (and
     # the builder then reports dcp_world_size 1, silently skipping the route).
-    backend.get_dcp_group = lambda: dcp
-    mla_attention.get_dcp_group = lambda: dcp
+    backend.get_dcp_group = lambda parallel_group=None: dcp
+    mla_attention.get_dcp_group = lambda parallel_group=None: dcp
 
 
 @pytest.fixture(autouse=True)
@@ -361,7 +361,6 @@ def _run_shard(
         slot_mapping=torch.arange(nr * qlen, dtype=torch.int64, device=device),
         causal=True,
         dcp_local_seq_lens=local_cpu.to(device),
-        dcp_local_seq_lens_cpu_upper_bound=local_cpu,
     )
 
     _install_fake_groups(dcp, kern_rank)
@@ -682,7 +681,6 @@ def test_adaptive_varlen_shards_match_reference(monkeypatch, asm, expected):
                 slot_mapping=torch.arange(num_tokens, dtype=torch.int64, device=device),
                 causal=True,
                 dcp_local_seq_lens=local.to(device),
-                dcp_local_seq_lens_cpu_upper_bound=local,
             )
             _install_fake_groups(DCP, r)
             builder = AiterMLAMetadataBuilder(spec, [layer_name], vllm_config, device)

@@ -184,14 +184,14 @@ def test_env_override_above_computed_is_respected_without_warning(monkeypatch):
     mock_logger.warning_once.assert_not_called()
 
 
-def test_prims_ts_shardq_reserves_the_rank_slice():
-    """A prims_ts ShardQ step attends cdiv(T, qp) + 2 * max_num_seqs tokens
+def test_prims_ts_attention_pcp_reserves_the_rank_slice():
+    """A prims_ts attention PCP step attends cdiv(T, qp) + 2 * max_num_seqs tokens
     with every head; the profile reservation covers that slice, not all T
     tokens with every head."""
     impl = object.__new__(fi.FlashInferMLASparseImpl)
     impl.__dict__.update(
         use_prims_ts=True,
-        use_shardq=True,
+        use_attention_pcp=True,
         num_heads=12,
         dcp_world_size=1,
         kv_lora_rank=512,
@@ -214,7 +214,7 @@ def test_prims_ts_shardq_reserves_the_rank_slice():
 
     # 96 heads in 4096-row chunks; the step output holds the rank's
     # 4096 + 2 * 64 tokens.
-    shardq_peak = 4096 * 96 * (512 + 64 + 1024 + 4) + 4224 * 96 * 512 * 2
+    rows_peak = 4096 * 96 * (512 + 64 + 1024 + 4) + 4224 * 96 * 512 * 2
     head_sharded_peak = 4096 * 12 * (512 + 64 + 1024 + 4) + 32768 * 12 * 512 * 2
-    assert reserved == [max(shardq_peak, head_sharded_peak)]
+    assert reserved == [max(rows_peak, head_sharded_peak)]
     assert reserved[0] < 4096 * 96 * 1604 + 32768 * 96 * 512 * 2

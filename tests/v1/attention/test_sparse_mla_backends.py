@@ -553,12 +553,13 @@ def test_layer_takes_mha_for_mha_routes(route, uses_mha):
         (2049, {}, _MASKED),
         (2048, {"force_mqa": True}, _MQA),
         (2048, {"hisparse": True}, _MQA),
-        (2048, {"pcp": True, "dcp": 2}, _MQA),
+        # Prefill rows attending as their own batch (PCP+DCP, attention PCP).
+        (2048, {"rows": True}, _MQA),
         (2048, {"dcp": 2}, _DENSE),
         (8192, {}, _MASKED),
         (8192, {"force_mqa": True}, _MQA),
         (8192, {"hisparse": True}, _MQA),
-        (8192, {"shardq": True}, _MQA),
+        (8192, {"rows": True}, _MQA),
         (8192, {"dcp": 2}, _MQA),
         (8192, {"context": True}, _MQA),
         (8192, {"workspace_numel": None}, _MQA),
@@ -580,7 +581,6 @@ def test_prefill_route(seq_len, overrides, expected):
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     builder.topk_tokens = 2048
-    builder.use_pcp = overrides.get("pcp", False)
     builder.dcp_world_size = overrides.get("dcp", 1)
     builder.topk_mask_workspace = (
         None
@@ -607,7 +607,7 @@ def test_prefill_route(seq_len, overrides, expected):
         prefill_max_query_len=64 if chunked_context else seq_len,
         prefill_query_lens_cpu=torch.tensor([64 if chunked_context else seq_len]),
         chunked_context=chunked_context,
-        use_shardq=overrides.get("shardq", False),
+        forward_mqa=overrides.get("rows", False),
     )
 
     assert route is expected
@@ -2122,7 +2122,6 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         index_group=None,
         index_group_index=0,
         dcp_world_size=1,
-        pcp_dcp_kv_gather=False,
         need_to_return_lse_for_decode=False,
     )
 
@@ -3053,10 +3052,10 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
 @pytest.mark.parametrize("mixed", [True, False])
 @pytest.mark.parametrize("return_valid_counts", [False, True])
 @pytest.mark.parametrize("shard_fits", [True, False])
-def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
+def test_sparse_mla_index_group_shares_attention_pcp_rows_after_decode_rows(
     monkeypatch, hisparse, mixed, return_valid_counts, shard_fits
 ):
-    """A ShardQ step converts its token shard after any decode tokens; every
+    """A attention PCP step converts its token shard after any decode tokens; every
     layer of the group must reuse both conversions, and get the shard's rows
     from its own conversion when they don't fit after the decode rows."""
     device = torch.device(DEVICE_TYPE)
@@ -5945,7 +5944,6 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
         device=torch.device(DEVICE_TYPE),
         dummy_block_table=torch.zeros(7, 1, device=DEVICE_TYPE),
         max_model_len_tensor=torch.zeros(7, device=DEVICE_TYPE),
-        pcp_dcp_kv_gather=False,
     )
     query_start_loc_cpu = torch.tensor([0, 110, 220, 330, 440, 550, 660, 660])
     common_metadata = SimpleNamespace(
@@ -5982,10 +5980,10 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
-def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
+def test_bf16_flash_mla_kernel_limits_unsharded_head_width(
     workspace_init, monkeypatch, hy_v4_sinks
 ):
-    """A non-ShardQ HiSparse call pads to its own width even when the q
+    """An unsharded HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
     with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
     wrapper, and require identical results."""
@@ -6056,7 +6054,7 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
-    """The ShardQ-local call reads its output through padded_out[:, :heads].
+    """The rank-local call reads its output through padded_out[:, :heads].
     On the SM90 small-head kernel, the kernel must write that strided layout
     rather than a packed one."""
     from vllm.v1.attention.ops import flashmla
@@ -6172,7 +6170,6 @@ def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: b
         index_group=None,
         index_group_index=0,
         dcp_world_size=1,
-        pcp_dcp_kv_gather=False,
         need_to_return_lse_for_decode=False,
         _fp8_flash_mla_kernel=run_kernel,
         _convert_logical_to_physical_topk=(
@@ -6392,6 +6389,7 @@ def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6460,6 +6458,7 @@ def test_fp8_mixed_batch_dcp_compacts_topk_from_32_tokens(
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -6550,6 +6549,7 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
         num_actual_tokens=num_tokens,
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        kv_gathered=False,
     )
     impl = SimpleNamespace(
         index_group=None,
@@ -7071,7 +7071,7 @@ def test_padding_only_pcp_batch_builds_no_decode_metadata(
             vllm_config,
             torch.device(DEVICE_TYPE),
         )
-        assert builder.pcp_dcp_kv_gather is False
+        assert builder.plan_context is None
 
         def _metadata(common, num_decodes):
             return FlashMLASparseMetadata(

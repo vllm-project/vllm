@@ -296,7 +296,7 @@ def _fp4_indexer(
     if m.num_prefills:
         assert m.prefill is not None
         prefill_q, prefill_weights = q, weights
-        if (indices := m.prefill.shardq_gather_indices) is not None:
+        if (indices := m.query_rows) is not None:
             prefill_q, prefill_weights = q[indices], weights[indices]
         prefill_chunks(
             prefill_q,
@@ -816,10 +816,7 @@ class KimiK3DSAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
-            shardq_eligible=True,
         )
-        if self.mla_attn.mla_attn.use_shardq:
-            self.dsa_indexer.k_cache.use_shardq = True
 
     def get_input_quant_key(self) -> None:
         # The generic MLA wrapper also feeds these activations to the gate.

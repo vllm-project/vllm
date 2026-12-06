@@ -23,6 +23,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
 
 
@@ -57,6 +59,23 @@ def request_row_bounds(req_idx: np.ndarray) -> np.ndarray:
     return bounds
 
 
+def pcp_shard_rows(
+    metadata: CommonAttentionMetadata, dcp_world_size: int, interleave: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Original request and largest DCP shard for each PCP row."""
+    req_idx = metadata.req_idx
+    if req_idx is None:
+        req_idx = np.arange(metadata.num_reqs)
+    # Dummy batches bypass the PCP manager and have one row per request.
+    lengths = metadata.seq_lens_cpu_upper_bound
+    if metadata.request_seq_lens_cpu is not None:
+        lengths = torch.from_numpy(metadata.request_seq_lens_cpu)
+    assert lengths is not None
+    return req_idx, get_dcp_local_seq_lens(
+        lengths, dcp_world_size, 0, interleave
+    ).numpy()
+
+
 def gathered_prefill_shards(
     row_req_idx: np.ndarray, row_shard_rows: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -65,8 +84,7 @@ def gathered_prefill_shards(
 
     PCP gives a rank two adjacent chunk rows of a split prefill; they share
     one context, so the workspace holds it once. `row_shard_rows` is
-    `CommonAttentionMetadata.dcp_local_seq_lens_cpu_upper_bound`: the
-    largest DCP shard of the whole request on every row, identical on every
+    the largest DCP shard of the whole request on every row, identical on every
     PCP rank, so the all-gather is shaped the same everywhere.
 
     Returns the request row bounds and, per request, its shard rows.
@@ -419,10 +437,13 @@ class ConvertReqIndexToGlobalIndexKernel(
             ).prefill_context_parallel_size
             > 1
         ):
-            from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
+            from vllm.v1.attention.ops.gathered_context import (
+                PAGE_TOKENS,
+                TABLE_PAGES_ALIGN,
+            )
 
-            # DCP ShardQ steps remap onto the gathered context's pages, without
-            # DCP (vllm.v1.attention.ops.dcp_shardq).
+            # Prefill rows of rank-local batches remap onto the gathered
+            # context's pages, without DCP (vllm.v1.attention.ops.gathered_context).
             keys.append(
                 self.dispatch(
                     BLOCK_SIZE=PAGE_TOKENS,

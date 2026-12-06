@@ -1298,7 +1298,7 @@ def _merge_rocm_dcp_topk(
             return input_.repeat(1, world)
 
     def run() -> list[torch.Tensor]:
-        monkeypatch.setattr(sparse_indexer, "get_dcp_group", _Group)
+        monkeypatch.setattr(sparse_indexer, "get_dcp_group", lambda group: _Group())
         merged = []
         for rank in range(world):
             indices = local_topks[rank].clone()

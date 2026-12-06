@@ -156,28 +156,30 @@ class AttentionConfig:
     MQA-logits path (`indexer_sparse_logits`) emits BF16 on SM100 and FP32
     on SM90 and ROCm, independently of this setting."""
 
-    sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
-    """ShardQ projection and communication mode. "default" uses head-sharded
-    projections followed by query and output all-to-all exchanges. "fuse_sp"
-    keeps contiguous SP input shards through the projections on the NVIDIA
-    DeepSeek-V3.2 / GLM DSA path with `use_sequence_parallel_moe`, PP=1, and
-    DCP=1: Q weights are replicated, compact KV and indexer K inputs are
-    gathered for complete caches, and only the attention output is exchanged.
-    Mixed steps then shard decode rows by token too. This trades additional
-    Q/UK weight memory and less balanced causal indexer work for eliminating
-    the hidden-state all-gather and query all-to-all. Requires ShardQ
-    (`-pcp.attention` at the TP size); unsupported configurations and
-    ineligible steps retain the default path. HiSparse disables `fuse_sp`."""
+    sparse_mla_attention_pcp_mode: Literal["default", "fuse_sp"] = "default"
+    """Attention PCP (`-pcp.attention`) projection and communication mode.
+    "default" uses head-sharded projections followed by query and output
+    all-to-all exchanges. "fuse_sp" keeps contiguous SP input shards through
+    the projections on the NVIDIA DeepSeek-V3.2 / GLM DSA path with
+    `use_sequence_parallel_moe`, PP=1, and DCP=1: Q weights are replicated,
+    compact KV and indexer K inputs are gathered for complete caches, and only
+    the attention output is exchanged. Mixed steps then shard decode rows by
+    token too. This trades additional Q/UK weight memory and less balanced
+    causal indexer work for eliminating the hidden-state all-gather and query
+    all-to-all. Requires `-pcp.attention` at the TP size; unsupported
+    configurations and ineligible steps retain the default path.
+    HiSparse disables `fuse_sp`."""
 
-    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
+    sparse_mla_attention_pcp_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
-    `max_decode_query_len` tokens) for ShardQ to apply. Below
-    it the all-to-all exchanges can cost more than they save."""
+    `max_decode_query_len` tokens) for attention PCP (`-pcp.attention`)
+    to apply. Below it the all-to-all exchanges can cost more than they
+    save."""
 
-    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    sparse_mla_attention_pcp_min_avg_context: int | None = Field(default=None, ge=1)
     """Threshold the mean context length of a step's tokens after its decodes
     (sequence length, weighted by query tokens) must exceed for
-    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention PCP to apply. Batches of short prefills save too little
     attention work to amortize the all-to-all exchanges. None skips the check.
     Defaults to 4096 on ROCm and None elsewhere."""
 

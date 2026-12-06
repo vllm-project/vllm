@@ -12,7 +12,7 @@ from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -43,8 +43,6 @@ class PCPBatchMetadata:
     # [num_reqs], aligned with local request segments; requests may repeat.
     global_query_lens_np: np.ndarray | None = None
     global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
-    # [num_reqs_after_padding], set only under PCP+DCP.
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
 
@@ -653,26 +651,6 @@ class PCPManager:
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
             local_start_pos_np + local_num_scheduled_tokens
         )
-        dcp_local_seq_lens_cpu_upper_bound = None
-        if self.dcp_world_size > 1:
-            # The largest DCP shard of each row's whole request, identical on
-            # every PCP rank: the sparse backends pad their KV gather to it.
-            request_seq_lens = (num_computed_tokens + num_scheduled_tokens)[
-                local_to_global_batch_req_idx_np
-            ]
-            real_dcp_local_seq_lens_cpu_upper_bound = get_dcp_local_seq_lens(
-                torch.from_numpy(request_seq_lens.astype(np.int32)),
-                self.dcp_world_size,
-                0,
-                self.cp_interleave,
-            )
-            dcp_local_seq_lens_cpu_upper_bound = torch.zeros(
-                num_reqs_after_padding, dtype=torch.int32
-            )
-            dcp_local_seq_lens_cpu_upper_bound[:num_local_reqs].copy_(
-                real_dcp_local_seq_lens_cpu_upper_bound
-            )
-
         # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
@@ -697,7 +675,6 @@ class PCPManager:
                 global_seq_lens_cpu_upper_bound_np=global_batch.seq_lens_cpu_upper_bound.numpy()[
                     local_to_global_batch_req_idx_np
                 ],
-                dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
                 max_num_segments=max(1, max(map(len, segments_by_rank))),
             ),
             num_computed_tokens_np=local_start_pos_np,
