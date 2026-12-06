@@ -224,6 +224,7 @@ steps:
   - vllm/v1/worker/
   - tests/distributed/
   - tests/v1/shutdown
+  - vllm/v1/utils.py
   - tests/v1/worker/test_worker_memory_snapshot.py
   - vllm/entrypoints/rl/
   - vllm/config/weight_transfer.py
@@ -255,6 +256,7 @@ steps:
       - vllm/v1/worker/
       - tests/distributed/
       - tests/v1/shutdown
+      - vllm/v1/utils.py
       - tests/v1/worker/test_worker_memory_snapshot.py
       - vllm/platforms/rocm.py
       - vllm/entrypoints/rl/
