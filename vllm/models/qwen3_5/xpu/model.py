@@ -147,42 +147,12 @@ class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
         return output
 
 
-def _use_residual_sequence_parallel(vllm_config: VllmConfig) -> bool:
-    """Whether dense Qwen3.5 may shard its residual stream; other setups run
-    plain TP."""
-    parallel_config = vllm_config.parallel_config
-    speculative_config = vllm_config.speculative_config
-    hf_config = vllm_config.model_config.hf_text_config
-    return (
-        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-        and parallel_config.tensor_parallel_size > 1
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and vllm_config.model_config.dtype == torch.bfloat16
-        and hf_config.model_type == "qwen3_5_text"
-        and not getattr(hf_config, "layer_scale", False)
-        # LoRA wrappers bypass the projections the SP flow calls directly.
-        and vllm_config.lora_config is None
-        and (
-            speculative_config is None or not speculative_config.uses_aux_hidden_states
-        )
-        and not envs.VLLM_BATCH_INVARIANT
-    )
+def get_full_num_tokens() -> int:
+    return get_forward_context().additional_kwargs["full_num_tokens"]
 
 
-# The modules below own their SP collectives: they gather a sharded input and
-# reduce-scatter the row-parallel output.
-# `Qwen3_5Model.forward` publishes the unpadded token count under SP in the
-# forward context.
-
-
-def get_residual_sp_num_tokens() -> int | None:
-    return get_forward_context().additional_kwargs.get("sp_num_tokens")
-
-
-def update_residual_sp_num_tokens(num_tokens: int) -> None:
-    get_forward_context().additional_kwargs["sp_num_tokens"] = num_tokens
+def is_residual_sp_active() -> bool:
+    return get_forward_context().additional_kwargs.get("residual_sp_active", False)
 
 
 class Qwen3_5NextAttention(Qwen3NextAttention):
@@ -192,10 +162,13 @@ class Qwen3_5NextAttention(Qwen3NextAttention):
         self.gemm_rs = get_gemm_rs(self.o_proj)
 
     def forward(  # type: ignore[override]
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        if (n := get_residual_sp_num_tokens()) is not None:
-            qkv = self.ag_gemm(hidden_states, self.qkv_proj, n)
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
+            qkv = self.ag_gemm(hidden_states, self.qkv_proj, full_num_tokens)
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
             attn_output = self.attn(q, k, v)
             if gate is not None:
@@ -210,15 +183,16 @@ class Qwen3_5GatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self.gemm_rs = get_gemm_rs(self.out_proj)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
-        if (n := get_residual_sp_num_tokens()) is not None:
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
             # Gathered once: both in_proj_qkvz and in_proj_ba read the input.
-            hidden_states = sp_all_gather(hidden_states)[:n]
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         return super().forward(hidden_states)
 
     def _output_projection(
         self, core_attn_out: torch.Tensor, z: torch.Tensor
     ) -> torch.Tensor:
-        if get_residual_sp_num_tokens() is not None:
+        if is_residual_sp_active():
             core_attn_out = self.norm(core_attn_out, z)
             return self.gemm_rs(core_attn_out.flatten(-2), self.out_proj)
         return super()._output_projection(core_attn_out, z)
@@ -231,8 +205,9 @@ class Qwen3_5NextMLP(Qwen3NextMLP):
         self.gemm_rs = get_gemm_rs(self.down_proj)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
-        if (n := get_residual_sp_num_tokens()) is not None:
-            gate_up = self.ag_gemm(x, self.gate_up_proj, n)
+        if is_residual_sp_active():
+            full_num_tokens = get_full_num_tokens()
+            gate_up = self.ag_gemm(x, self.gate_up_proj, full_num_tokens)
             out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
             return self.gemm_rs(out, self.down_proj)
         return super().forward(x)
@@ -376,7 +351,39 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
-        self.init_residual_sequence_parallel(vllm_config)
+        parallel_config = vllm_config.parallel_config
+        speculative_config = vllm_config.speculative_config
+        compilation_config = vllm_config.compilation_config
+        # SP stays off up to the largest graph capture size so captured graphs
+        # never see a sharded stream.
+        max_graph_tokens = (
+            compilation_config.max_cudagraph_capture_size or 0
+            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            else 0
+        )
+        self.residual_sp_min_tokens = max(
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1
+        )
+        self.use_sequence_parallel_moe = getattr(
+            self.layers[self.start_layer], "use_attn_reduce_scatter_for_moe", False
+        )
+        # Dense Qwen3.5 may shard its residual stream; other setups run plain TP.
+        self.use_residual_sequence_parallel = (
+            envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
+            and config.model_type == "qwen3_5_text"
+            # LoRA wrappers bypass the projections the SP flow calls directly.
+            and vllm_config.lora_config is None
+            and vllm_config.attention_config.hisparse_config is None
+            and (
+                speculative_config is None
+                or not speculative_config.uses_aux_hidden_states
+            )
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
         # partial, so the final norm and eagle aux captures must all-reduce.
@@ -423,29 +430,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             aux_hidden_states, layer_idx, hidden_states, residual
         )
 
-    @property
-    def use_sequence_parallel_moe(self) -> bool:
-        return self.layers[self.start_layer].use_attn_reduce_scatter_for_moe
-
-    def use_residual_sequence_parallel(self, num_tokens: int) -> bool:
-        return is_sequence_parallel_active(
-            self.residual_sp_enabled, num_tokens, self.residual_sp_min_tokens
-        )
-
-    def init_residual_sequence_parallel(self, vllm_config: VllmConfig) -> None:
-        self.residual_sp_enabled = _use_residual_sequence_parallel(vllm_config)
-        compilation_config = vllm_config.compilation_config
-        # Graph capture and replay run at sizes up to the largest capture size;
-        # SP stays off there so captured graphs never see a sharded stream.
-        max_graph_tokens = (
-            compilation_config.max_cudagraph_capture_size or 0
-            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            else 0
-        )
-        self.residual_sp_min_tokens = max(
-            envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1
-        )
-
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -453,6 +437,17 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        full_num_tokens = positions.shape[-1]
+        residual_sp_active = is_sequence_parallel_active(
+            self.use_residual_sequence_parallel,
+            full_num_tokens,
+            self.residual_sp_min_tokens,
+        )
+        get_forward_context().additional_kwargs.update(
+            residual_sp_active=residual_sp_active, full_num_tokens=full_num_tokens
+        )
+        use_sequence_parallel = self.use_sequence_parallel_moe or residual_sp_active
+
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -464,11 +459,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        full_num_tokens = positions.shape[-1]
-        use_residual_sp = self.use_residual_sequence_parallel(full_num_tokens)
-        if use_residual_sp:
-            update_residual_sp_num_tokens(full_num_tokens)
-        use_sequence_parallel = self.use_sequence_parallel_moe or use_residual_sp
         if use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
 

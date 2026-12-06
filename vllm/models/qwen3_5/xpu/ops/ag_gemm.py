@@ -34,7 +34,7 @@ class BF16AgGemm(AgGemm):
 
     # Measured on B60 TP4, Qwen3.5-27B (CI runs on B70): the fused all-gather
     # wins from 512 tokens per rank.
-    min_tokens = 512
+    min_tokens_per_rank = 512
 
     def can_run(self, linear: LinearBase) -> bool:
         return (
@@ -45,7 +45,8 @@ class BF16AgGemm(AgGemm):
     def should_run(self, x: torch.Tensor, linear: LinearBase) -> bool:
         weight = linear.weight
         return (
-            x.shape[0] >= self.min_tokens and x.dtype == weight.dtype == torch.bfloat16
+            x.shape[0] >= self.min_tokens_per_rank
+            and x.dtype == weight.dtype == torch.bfloat16
         )
 
     def __call__(
