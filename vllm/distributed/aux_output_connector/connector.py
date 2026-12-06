@@ -19,6 +19,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     aux_salt_dir,
     client_cache_salt,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 def send_listed_abort_outputs(
@@ -334,6 +337,17 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 if block not in self._kv_cached:
                     self._rowless[block] = keys[-1]
         elif num_hit % self._block_size or num_hit > self.max_cache_hit(request):
+            if num_external:
+                logger.warning_once(
+                    "Routed experts: refused a KV connector hit past "
+                    "routed_experts_prompt_start, which needs this engine to "
+                    "hold the routed experts of every block it loads; the "
+                    "request computes those tokens again. Set "
+                    "routed_experts_prompt_start to the number of tokens whose "
+                    "routed experts the client already holds; if their rows "
+                    "were evicted for capacity, a larger --aux-output-config "
+                    "max_bytes also keeps these hits."
+                )
             return 0
         return num_external
 
