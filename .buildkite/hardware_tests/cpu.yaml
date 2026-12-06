@@ -206,6 +206,23 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 10m "
       bash .buildkite/scripts/hardware_ci/run-cpu-distributed-smoke-test.sh dp_tp"
 
+- label: CPU-Distributed Tests (TP parity)
+  key: cpu-distributed-tests-tp-parity
+  depends_on: []
+  device: intel_cpu
+  no_plugin: true
+  source_file_dependencies:
+  - csrc/cpu/
+  - vllm/distributed/
+  - vllm/model_executor/
+  - vllm/platforms/cpu.py
+  - vllm/v1/worker/
+  - tests/distributed/test_cpu_tp_parity.py
+  commands:
+    - |
+      bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 20m "
+      pytest -x -v -s tests/distributed/test_cpu_tp_parity.py"
+
 - label: CPU-Multi-Modal Model Tests %N
   key: cpu-multi-modal-model-tests-n
   depends_on: []
