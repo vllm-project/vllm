@@ -3,7 +3,7 @@
 """Frontend transport for multimodal tensors in Azure Blob Storage."""
 
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -41,31 +41,18 @@ class AzureBlobMMReference(ObjectStorageMMReference):
     """Reference to one processed multimodal tensor bundle in Azure Blob Storage."""
 
 
-class _PooledHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter with a sized connection pool and Azure's 32 KiB read block."""
-
-    def get_connection(  # unref: ignore[unused-method]
-        self, url: str | bytes, proxies: Any = None
-    ) -> Any:
-        conn = cast(Any, super().get_connection(url, proxies))
-        if not conn.conn_kw:
-            conn.conn_kw = {}
-        conn.conn_kw["blocksize"] = 32768
-        return conn
-
-
 def _create_transport(config: MMTensorRefsConfig) -> Any:
     """Build a pooled HTTP transport for the Azure SDK.
 
     azure-core 1.38 silently drops `connection_pool_maxsize`: its
     `ConnectionConfiguration` accepts and ignores unknown keywords, so the
     pool would stay at requests' default of ten connections. Size it through a
-    mounted adapter instead, keeping the retry settings and read block that
-    azure-core applies to its own session.
+    mounted adapter instead, keeping the retry settings azure-core applies to
+    its own session.
     """
     pool_size = max(10, config.max_concurrent_reads)
     retry = Retry(total=False, redirect=False, raise_on_status=False)
-    adapter = _PooledHTTPAdapter(
+    adapter = HTTPAdapter(
         max_retries=retry,
         pool_connections=pool_size,
         pool_maxsize=pool_size,
