@@ -75,11 +75,11 @@ lecture des scores (« retenu si moyenne ≥ (a) − 7 **et** aucun `content` vi
 
 | bras | configuration de la chaîne | passes | moyenne /76 | écart à (a) | vides | verdict |
 | --- | --- | --- | --- | --- | --- | --- |
-| (a) direct aux réglages servis | — | 72 · 70 | 71,0 | — | 1 (f07 coupé) | référence |
-| (b) preset tel quel : prompt résumeur + T 0,70 / pp 1,5 | | 68 · 66 | 67,0 | −4,0 | 1 (f03) | WARN |
-| (c) prompt résumeur + échantillonnage servi (T 1,0 / top_p 0,95 / pp 0) | | 64 · 63 | 63,5 | −7,5 | 0 | WARN |
-| (d) prompt **neutre** + réglages du preset | | 70 · 70 | 70,0 | −1,0 | 3 (runaways) | WARN |
-| (e) prompt **neutre** + réglages servis | | 74 · 66 | **70,0** | −1,0 | **0** | **RETAINED** |
+| (a) | direct aux réglages servis | 72 · 70 | 71,0 | — | 1 (f07 coupé) | référence |
+| (b) | preset tel quel : prompt résumeur + T 0,70 / pp 1,5 | 68 · 66 | 67,0 | −4,0 | 1 (f03) | WARN |
+| (c) | prompt résumeur + échantillonnage servi (T 1,0 / top_p 0,95 / pp 0) | 64 · 63 | 63,5 | −7,5 | 0 | WARN |
+| (d) | prompt **neutre** + réglages du preset | 70 · 70 | 70,0 | −1,0 | 3 (runaways) | WARN |
+| (e) | prompt **neutre** + réglages servis | 74 · 66 | **70,0** | −1,0 | **0** | **RETAINED** |
 
 **Les deux facteurs du preset se paient séparément.** Le **prompt système de résumeur** coûte
 3,0 items à réglages du preset ((b) → (d)) et 6,5 items à réglages servis ((c) → (e)) ; c'est
