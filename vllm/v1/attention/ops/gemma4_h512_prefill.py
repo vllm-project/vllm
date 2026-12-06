@@ -84,7 +84,7 @@ def supports_layer(
 ) -> bool:
     """Whether a FlashInfer layer's static configuration fits the kernel.
 
-    When the switch is off, only checks the GPU capability so default-off
+    When the switch is off, only checks the GPU capability so disabled
     startups do not import `quack` or the vendored CuTe DSL kernel; full
     platform checks run lazily when enabled or queried in dev mode.
     """

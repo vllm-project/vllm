@@ -34,7 +34,7 @@ def switch(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [(None, False), ("0", False), ("1", True)]
+    ("value", "expected"), [(None, True), ("0", False), ("1", True)]
 )
 def test_env_sets_the_switch(monkeypatch, switch, value, expected):
     if value is None:
@@ -82,13 +82,13 @@ def test_layer_eligibility(monkeypatch, switch, change):
     assert h512.supports_layer(**(GEMMA4_FULL | change)) is eligible
 
 
-def test_default_off_skips_platform_import_check(monkeypatch, switch):
+def test_disabled_skips_platform_import_check(monkeypatch, switch):
     monkeypatch.setenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0")
     monkeypatch.setattr(h512, "is_device_supported", lambda: True)
     monkeypatch.setattr(
         h512,
         "is_platform_supported",
-        lambda: pytest.fail("default-off must not import quack/CuTe DSL"),
+        lambda: pytest.fail("disabled switch must not import quack/CuTe DSL"),
     )
     assert h512.supports_layer(**GEMMA4_FULL) is True
 
@@ -256,5 +256,6 @@ def test_worker_rpc_unsupported_without_eligible_layers(monkeypatch, switch):
     )
     worker = _worker([sliding, SimpleNamespace()])
     assert worker.get_h512_2cta_prefill()["supported"] is False
+    h512.set_enabled(False)
     assert worker.set_h512_2cta_prefill(True)["enabled"] is False
     assert not h512.is_enabled()

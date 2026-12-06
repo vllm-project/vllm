@@ -595,3 +595,202 @@ def test_unfused_fallback_refused():
     )
     with pytest.raises(RuntimeError, match="fused QKV kernel"):
         Gemma4Attention._project_qkv(stub, torch.zeros(2, dtype=torch.long), None)
+
+
+def test_gemma4_env_defaults_on_and_opt_out(monkeypatch):
+    from vllm import envs
+
+    for name in (
+        "VLLM_GEMMA4_LAST_LAYER_SKIP",
+        "VLLM_GEMMA4_DRAFT_ROW_SKIP",
+        "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE",
+        "VLLM_GEMMA4_H512_2CTA_PREFILL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        assert getattr(envs, name) is True
+        monkeypatch.setenv(name, "0")
+        assert getattr(envs, name) is False
+        monkeypatch.setenv(name, "1")
+        assert getattr(envs, name) is True
+
+
+def test_expected_layout_and_auto_eligibility(monkeypatch):
+    from vllm.model_executor.models import gemma4 as gemma4_mod
+
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    blhnc_backend = SimpleNamespace(
+        get_name=lambda: "FLASHINFER",
+        supported_kv_cache_layouts=lambda: (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC),
+    )
+    lbhnc_backend = SimpleNamespace(
+        get_name=lambda: "FLASHINFER",
+        supported_kv_cache_layouts=lambda: (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC),
+    )
+    ok_cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="auto"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        lora_config=None,
+        cache_config=SimpleNamespace(kv_cache_layout=None),
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(gemma4_mod, "get_current_vllm_config", lambda: ok_cfg)
+    monkeypatch.setattr(gemma4_mod, "_load_qkv_single_store_launcher", lambda: object())
+
+    # Without VLLM_KV_CACHE_LAYOUT set, a BLHNC-preferring backend auto-enables.
+    stub = _attention_stub(
+        attn=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            attn_backend=blhnc_backend,
+            layer_name="model.layers.5.self_attn.attn",
+        )
+    )
+    assert (
+        Gemma4Attention._init_k_eq_v_single_store(
+            stub, "model.layers.5.self_attn", strict=False
+        )
+        is True
+    )
+    assert stub.attn.k_eq_v_row_bytes == ROW
+
+    # Non-BLHNC preferred backend or explicit non-BLHNC layout skips cleanly.
+    lbhnc_stub = _attention_stub(
+        attn=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            attn_backend=lbhnc_backend,
+            layer_name="model.layers.5.self_attn.attn",
+        )
+    )
+    assert (
+        Gemma4Attention._init_k_eq_v_single_store(
+            lbhnc_stub, "model.layers.5.self_attn", strict=False
+        )
+        is False
+    )
+    assert not hasattr(lbhnc_stub.attn, "k_eq_v_row_bytes")
+
+    # Connector requiring LBHNC prevents auto-enable even when backend prefers BLHNC.
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.utils.get_kv_connector_cache_layout",
+        lambda _cfg: "LBHNC",
+    )
+    conn_cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="auto"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        lora_config=None,
+        cache_config=SimpleNamespace(kv_cache_layout=None),
+        kv_transfer_config=SimpleNamespace(kv_connector="OffloadingConnector"),
+    )
+    monkeypatch.setattr(gemma4_mod, "get_current_vllm_config", lambda: conn_cfg)
+    conn_stub = _attention_stub(
+        attn=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            attn_backend=blhnc_backend,
+            layer_name="model.layers.5.self_attn.attn",
+        )
+    )
+    assert (
+        Gemma4Attention._init_k_eq_v_single_store(
+            conn_stub, "model.layers.5.self_attn", strict=False
+        )
+        is False
+    )
+
+    # Packed o_proj or missing launcher skips cleanly in auto mode.
+    monkeypatch.setattr(gemma4_mod, "get_current_vllm_config", lambda: ok_cfg)
+    packed_o_proj = _FakeRowLinear(4, 6, 1, 0, torch.bfloat16)
+    packed_o_proj.weight.packed_dim = 1
+    packed_stub = _attention_stub(
+        o_proj=packed_o_proj,
+        attn=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            attn_backend=blhnc_backend,
+            layer_name="model.layers.5.self_attn.attn",
+        ),
+    )
+    assert (
+        Gemma4Attention._init_k_eq_v_single_store(
+            packed_stub, "model.layers.5.self_attn", strict=False
+        )
+        is False
+    )
+
+    def missing_launcher():
+        raise RuntimeError("missing launcher")
+
+    monkeypatch.setattr(gemma4_mod, "_load_qkv_single_store_launcher", missing_launcher)
+    no_launcher_stub = _attention_stub(
+        attn=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            attn_backend=blhnc_backend,
+            layer_name="model.layers.5.self_attn.attn",
+        )
+    )
+    assert (
+        Gemma4Attention._init_k_eq_v_single_store(
+            no_launcher_stub, "model.layers.5.self_attn", strict=False
+        )
+        is False
+    )
+
+
+def test_mtp_auto_single_store_mirrors_target(monkeypatch):
+    from vllm.model_executor.models import gemma4_mtp as mtp_mod
+
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    blhnc_backend = SimpleNamespace(
+        get_name=lambda: "FLASHINFER",
+        supported_kv_cache_layouts=lambda: (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC),
+    )
+
+    def make_draft():
+        return SimpleNamespace(
+            head_dim=HEAD_DIM,
+            rotary_emb=SimpleNamespace(rope_angles=ROPE_ANGLES),
+            o_proj=_FakeRowLinear(4, 6, 1, 0, torch.bfloat16),
+            _q_spans_k=(),
+            attn=SimpleNamespace(
+                kv_cache_dtype="fp8",
+                attn_backend=blhnc_backend,
+                impl=SimpleNamespace(supports_quant_query_input=True),
+                k_eq_v_row_bytes=None,
+            ),
+        )
+
+    # Target without single-store: draft auto mode stays disabled.
+    target_off = SimpleNamespace(k_eq_v_row_bytes=None)
+    cfg_off = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout=None),
+        kv_transfer_config=None,
+        compilation_config=SimpleNamespace(
+            static_forward_context={"model.layers.59.self_attn.attn": target_off}
+        ),
+    )
+    monkeypatch.setattr(mtp_mod, "get_current_vllm_config", lambda: cfg_off)
+    draft_off = make_draft()
+    assert (
+        mtp_mod.Gemma4MTPAttention._init_k_eq_v_single_store(
+            draft_off, "model.layers.1.self_attn", strict=False
+        )
+        is False
+    )
+    assert draft_off.attn.k_eq_v_row_bytes is None
+
+    # Target with single-store: draft auto mode enables and matches row bytes.
+    target_on = SimpleNamespace(k_eq_v_row_bytes=ROW)
+    cfg_on = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout=None),
+        kv_transfer_config=None,
+        compilation_config=SimpleNamespace(
+            static_forward_context={"model.layers.59.self_attn.attn": target_on}
+        ),
+    )
+    monkeypatch.setattr(mtp_mod, "get_current_vllm_config", lambda: cfg_on)
+    draft_on = make_draft()
+    assert (
+        mtp_mod.Gemma4MTPAttention._init_k_eq_v_single_store(
+            draft_on, "model.layers.1.self_attn", strict=False
+        )
+        is True
+    )
+    assert draft_on.attn.k_eq_v_row_bytes == ROW
+    assert draft_on._q_spans_k == P_K

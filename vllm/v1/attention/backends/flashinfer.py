@@ -749,8 +749,10 @@ class FlashInferBackend(AttentionBackend):
         capability = current_platform.get_device_capability()
         if capability is not None and capability.major == 10:
             # The trtllm-gen kernels consume head-major block interiors; the L/B
-            # nesting outside the block is immaterial to them.
-            return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+            # nesting outside the block is immaterial to them. Prefer BLHNC so
+            # mixed page sizes (e.g. Gemma 4 single-store full layers) pack
+            # without padding.
+            return (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC)
         # FlashInfer addresses a layer's cache as NHD or HND pages, so it cannot
         # consume LHBNC, which puts the head dim outside the block dim.
         return get_flashinfer_kv_cache_layouts()

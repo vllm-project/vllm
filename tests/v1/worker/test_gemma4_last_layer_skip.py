@@ -718,6 +718,63 @@ def test_uses_last_layer_skip_blocks_unsupported_configs(monkeypatch):
     assert uses_last_layer_skip(pooling_cfg) is False
 
 
+def test_uses_last_layer_skip_default_on_and_quiet_when_unset(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.model_executor.models import gemma4 as gemma4_mod
+
+    monkeypatch.delenv("VLLM_GEMMA4_LAST_LAYER_SKIP", raising=False)
+    warn = MagicMock()
+    monkeypatch.setattr(gemma4_mod.logger, "warning_once", warn)
+
+    cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                num_kv_shared_layers=0,
+                hidden_size_per_layer_input=0,
+                num_experts=None,
+            ),
+            is_diffusion=False,
+            runner_type="generate",
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        lora_config=None,
+        aux_output_config=SimpleNamespace(enabled=False),
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            use_breakable_cudagraph=False,
+            cudagraph_mode=None,
+            splitting_ops=[],
+            custom_ops=[],
+        ),
+        kv_transfer_config=None,
+    )
+    assert gemma4_mod.uses_last_layer_skip(cfg) is True
+
+    # Unsupported config stays quiet when the env var is not explicitly set.
+    cfg.lora_config = object()
+    assert gemma4_mod.uses_last_layer_skip(cfg) is False
+    warn.assert_not_called()
+
+    # Explicitly forcing the env var warns when unsupported.
+    monkeypatch.setenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "1")
+    assert gemma4_mod.uses_last_layer_skip(cfg) is False
+    warn.assert_called_once()
+
+    # Explicitly setting "0" disables even on supported configs.
+    cfg.lora_config = None
+    monkeypatch.setenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "0")
+    assert gemma4_mod.uses_last_layer_skip(cfg) is False
+
+
 def test_prompt_logprobs_worker_reads_prompt_rows():
     import numpy as np
 

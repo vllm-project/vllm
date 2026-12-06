@@ -22,6 +22,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import islice
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -196,14 +197,96 @@ def permute_head_dims(
     return out.flatten(-2)
 
 
-def check_k_eq_v_single_store_layout() -> None:
+def _expected_k_eq_v_single_store_layout(
+    vllm_config: VllmConfig | None = None,
+    attn_backend: Any = None,
+) -> str | None:
+    """Return the KV cache layout expected for a K == V single-store layer.
+
+    Mirrors ``resolve_kv_cache_layout``'s precedence before KV cache
+    allocation: already-resolved ``cache_config.kv_cache_layout``, explicit
+    ``VLLM_KV_CACHE_LAYOUT``, KV connector layout requirement, and finally the
+    attention backend's preferred layout.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if (layout := getattr(cache_config, "kv_cache_layout", None)) is not None:
+        return layout
+    if envs.VLLM_KV_CACHE_LAYOUT is not None:
+        return envs.VLLM_KV_CACHE_LAYOUT
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            get_kv_connector_cache_layout,
+        )
+
+        if (connector_layout := get_kv_connector_cache_layout(vllm_config)) is not None:
+            return connector_layout
+    supported = getattr(attn_backend, "supported_kv_cache_layouts", None)
+    if callable(supported):
+        layouts = supported()
+        if layouts:
+            return layouts[0].name
+    return None
+
+
+def check_k_eq_v_single_store_layout(
+    vllm_config: VllmConfig | None = None,
+    attn_backend: Any = None,
+) -> None:
     """The 640-byte row only saves memory when blocks pack layers of different
     page sizes (BLHNC); LBHNC pads it back to the sliding layers' page."""
-    if envs.VLLM_KV_CACHE_LAYOUT != "BLHNC":
+    layout = _expected_k_eq_v_single_store_layout(vllm_config, attn_backend)
+    if layout != "BLHNC":
         raise ValueError(
             "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=1 needs VLLM_KV_CACHE_LAYOUT=BLHNC, "
-            f"got {envs.VLLM_KV_CACHE_LAYOUT}."
+            f"got {layout}."
         )
+
+
+def _check_o_proj_permutable(
+    o_proj: RowParallelLinear, head_dim: int
+) -> tuple[type[Exception], str] | None:
+    """Return ``(exc_type, message)`` if ``o_proj`` cannot permute input
+    columns on load, or ``None`` when supported."""
+    prefix = o_proj.prefix
+    weight = o_proj.weight
+    load = weight.weight_loader
+    if getattr(getattr(o_proj, "quant_method", None), "uses_meta_device", False) or (
+        getattr(load, "__name__", None) == "online_process_loader"
+    ):
+        return (
+            NotImplementedError,
+            (
+                f"{prefix}: online quantization is not supported with "
+                "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE."
+            ),
+        )
+    for name, param in o_proj.named_parameters():
+        if name != "weight" and getattr(param, "input_dim", None) is not None:
+            return (
+                NotImplementedError,
+                (
+                    f"{prefix}.{name} varies along the input dim; the K == V "
+                    "single store permutes o_proj's input columns only."
+                ),
+            )
+    if getattr(weight, "packed_dim", None) is not None:
+        return (
+            NotImplementedError,
+            (
+                f"{prefix}.weight is packed; the K == V single store "
+                "permutes unpacked input columns only."
+            ),
+        )
+    input_size = o_proj.input_size
+    if input_size % head_dim or o_proj.input_size_per_partition % head_dim:
+        return (
+            ValueError,
+            (
+                f"{prefix}: input size {input_size} is not whole heads of "
+                f"{head_dim} on every TP rank."
+            ),
+        )
+    return None
 
 
 def permute_o_proj_inputs_on_load(
@@ -216,34 +299,14 @@ def permute_o_proj_inputs_on_load(
     processing; each TP rank holds whole heads. Only weights whose scales do
     not vary along the input dim are supported.
     """
+    if (err := _check_o_proj_permutable(o_proj, head_dim)) is not None:
+        exc_type, msg = err
+        raise exc_type(msg)
     p_v, _ = k_eq_v_single_store_spans(head_dim, rope_angles)
     prefix = o_proj.prefix
     weight = o_proj.weight
     load = weight.weight_loader
-    if getattr(getattr(o_proj, "quant_method", None), "uses_meta_device", False) or (
-        getattr(load, "__name__", None) == "online_process_loader"
-    ):
-        raise NotImplementedError(
-            f"{prefix}: online quantization is not supported with "
-            "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE."
-        )
-    for name, param in o_proj.named_parameters():
-        if name != "weight" and getattr(param, "input_dim", None) is not None:
-            raise NotImplementedError(
-                f"{prefix}.{name} varies along the input dim; the K == V "
-                "single store permutes o_proj's input columns only."
-            )
-    if getattr(weight, "packed_dim", None) is not None:
-        raise NotImplementedError(
-            f"{prefix}.weight is packed; the K == V single store "
-            "permutes unpacked input columns only."
-        )
     input_size = o_proj.input_size
-    if input_size % head_dim or o_proj.input_size_per_partition % head_dim:
-        raise ValueError(
-            f"{prefix}: input size {input_size} is not whole heads of "
-            f"{head_dim} on every TP rank."
-        )
 
     def load_permuted(param, loaded_weight: torch.Tensor, *args, **kwargs):
         if loaded_weight.shape[-1] != input_size:
@@ -278,7 +341,7 @@ def fold_k_norm_into_k_scale(
             f"{attn.layer_name}: the K == V single store needs a finite k_norm "
             "weight with one value for every dim (it becomes the layer's "
             f"k_scale); this checkpoint's ranges from {w.min().item()} to "
-            f"{w.max().item()}."
+            f"{w.max().item()}. Set VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=0 to disable."
         )
     prev_folded_g = getattr(attn, "_k_eq_v_folded_g", None)
     allowed_k = (1.0, g) if prev_folded_g is None else (1.0, g, prev_folded_g)
@@ -286,7 +349,8 @@ def fold_k_norm_into_k_scale(
         raise ValueError(
             f"{attn.layer_name}: the K == V single store writes K and V at scale "
             f"1.0, but the checkpoint sets k_scale={attn._k_scale_float} and "
-            f"v_scale={attn._v_scale_float}."
+            f"v_scale={attn._v_scale_float}. Set VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=0 "
+            "to disable."
         )
     attn._k_scale.fill_(g)
     attn._k_scale_float = g
@@ -808,15 +872,30 @@ class Gemma4Attention(nn.Module):
             and getattr(self.attn.impl, "supports_quant_query_input", False)
         )
         self._encoded_attn_layer_name = _encode_layer_name(self.attn.layer_name)
-        self.k_eq_v_single_store = (
-            envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE and not self.is_sliding
-        )
-        if self.k_eq_v_single_store:
-            self._init_k_eq_v_single_store(prefix)
+        self.k_eq_v_single_store = False
+        if envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE and not self.is_sliding:
+            strict = envs.is_set("VLLM_GEMMA4_K_EQ_V_SINGLE_STORE")
+            self.k_eq_v_single_store = self._init_k_eq_v_single_store(
+                prefix, strict=strict
+            )
 
-    def _init_k_eq_v_single_store(self, prefix: str) -> None:
-        check_k_eq_v_single_store_layout()
+    def _init_k_eq_v_single_store(self, prefix: str, *, strict: bool = True) -> bool:
         vllm_config = get_current_vllm_config()
+        layout = _expected_k_eq_v_single_store_layout(
+            vllm_config, self.attn.attn_backend
+        )
+        if layout != "BLHNC":
+            if strict:
+                raise ValueError(
+                    "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=1 needs "
+                    f"VLLM_KV_CACHE_LAYOUT=BLHNC, got {layout}."
+                )
+            logger.debug(
+                "%s: skipping K == V single store (expected layout %s != BLHNC).",
+                prefix,
+                layout,
+            )
+            return False
         load_format = str(vllm_config.load_config.load_format)
         missing = []
         if self.is_kv_shared_layer or not self.is_k_eq_v:
@@ -840,15 +919,40 @@ class Gemma4Attention(nn.Module):
         if load_format == "sharded_state":
             missing.append("a load format other than sharded_state")
         if missing:
-            raise ValueError(
-                f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs "
-                + ", ".join(missing)
-                + "."
+            if strict:
+                raise ValueError(
+                    f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs "
+                    + ", ".join(missing)
+                    + "."
+                )
+            logger.debug(
+                "%s: skipping K == V single store (missing: %s).",
+                prefix,
+                ", ".join(missing),
             )
-        _load_qkv_single_store_launcher()
+            return False
+        if (err := _check_o_proj_permutable(self.o_proj, self.head_dim)) is not None:
+            exc_type, msg = err
+            if strict:
+                raise exc_type(msg)
+            logger.debug("%s: skipping K == V single store (%s).", prefix, msg)
+            return False
+        if strict:
+            _load_qkv_single_store_launcher()
+        else:
+            try:
+                _load_qkv_single_store_launcher()
+            except (RuntimeError, OSError) as exc:
+                logger.debug(
+                    "%s: skipping K == V single store (launcher unavailable: %s).",
+                    prefix,
+                    exc,
+                )
+                return False
         self.attn.k_eq_v_row_bytes = self.head_dim + 2 * self._rope_angles
         permute_o_proj_inputs_on_load(self.o_proj, self.head_dim, self._rope_angles)
         self._k_eq_v_dummy_weights = load_format == "dummy"
+        return True
 
     def process_weights_after_loading(self) -> None:
         if self.k_eq_v_single_store:
@@ -1515,12 +1619,16 @@ def uses_last_layer_skip(vllm_config: VllmConfig) -> bool:
         )
     )
     if not supported:
-        logger.warning_once(
+        msg = (
             "VLLM_GEMMA4_LAST_LAYER_SKIP covers dense Gemma 4 text models on one "
             "GPU without KV-sharing layers, per-layer inputs, LoRA, pooling, aux "
             "hidden states/outputs, breakable CUDA graphs, or layerwise KV "
             "connectors; running the whole last layer."
         )
+        if envs.is_set("VLLM_GEMMA4_LAST_LAYER_SKIP"):
+            logger.warning_once(msg)
+        else:
+            logger.debug(msg)
     return supported
 
 

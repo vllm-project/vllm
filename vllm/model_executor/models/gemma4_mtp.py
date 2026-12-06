@@ -27,7 +27,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -64,8 +64,9 @@ from .gemma4 import (
     K_EQ_V_SINGLE_STORE_HEAD_DIM,
     K_EQ_V_SINGLE_STORE_ROPE_ANGLES,
     Gemma4MLP,
+    _check_o_proj_permutable,
+    _expected_k_eq_v_single_store_layout,
     _get_text_config,
-    check_k_eq_v_single_store_layout,
     k_eq_v_single_store_spans,
     permute_head_dims,
     permute_o_proj_inputs_on_load,
@@ -259,35 +260,72 @@ class Gemma4MTPAttention(nn.Module):
         # The full-attention draft layer reads a target k_eq_v layer's K == V
         # single-store row: q goes in P_K order and the output comes back in
         # P_V order, which o_proj's input columns absorb at load.
-        self.k_eq_v_single_store = (
+        self.k_eq_v_single_store = False
+        self._q_spans_k: tuple[tuple[int, int], ...] = ()
+        if (
             envs.VLLM_GEMMA4_K_EQ_V_SINGLE_STORE
             and self.is_kv_shared_layer
             and not self.is_sliding
+        ):
+            strict = envs.is_set("VLLM_GEMMA4_K_EQ_V_SINGLE_STORE")
+            self.k_eq_v_single_store = self._init_k_eq_v_single_store(
+                prefix, strict=strict
+            )
+
+    def _init_k_eq_v_single_store(self, prefix: str, *, strict: bool = True) -> bool:
+        vllm_config = get_current_vllm_config()
+        static_ctx = getattr(
+            getattr(vllm_config, "compilation_config", None),
+            "static_forward_context",
+            None,
         )
-        self._q_spans_k: tuple[tuple[int, int], ...] = ()
-        if self.k_eq_v_single_store:
-            check_k_eq_v_single_store_layout()
-            rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
-            missing = []
-            if self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM:
-                missing.append(f"head_dim {K_EQ_V_SINGLE_STORE_HEAD_DIM}")
-            if rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES:
-                missing.append(f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims")
-            if self.attn.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
-                missing.append("an FP8 E4M3 KV cache")
-            if self.attn.attn_backend.get_name() != "FLASHINFER":
-                missing.append("the FlashInfer attention backend")
-            if not getattr(self.attn.impl, "supports_quant_query_input", False):
-                missing.append("FP8 query quantization with TRTLLM FlashInfer")
-            if missing:
+        if not strict and static_ctx:
+            has_single_store_target = any(
+                getattr(layer, "k_eq_v_row_bytes", None) is not None
+                for layer in static_ctx.values()
+                if layer is not self.attn
+            )
+            if not has_single_store_target:
+                return False
+        layout = _expected_k_eq_v_single_store_layout(
+            vllm_config, self.attn.attn_backend
+        )
+        if layout != "BLHNC":
+            if strict:
+                raise ValueError(
+                    "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE=1 needs "
+                    f"VLLM_KV_CACHE_LAYOUT=BLHNC, got {layout}."
+                )
+            return False
+        rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
+        missing = []
+        if self.head_dim != K_EQ_V_SINGLE_STORE_HEAD_DIM:
+            missing.append(f"head_dim {K_EQ_V_SINGLE_STORE_HEAD_DIM}")
+        if rope_angles != K_EQ_V_SINGLE_STORE_ROPE_ANGLES:
+            missing.append(f"{2 * K_EQ_V_SINGLE_STORE_ROPE_ANGLES} rotated dims")
+        if self.attn.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+            missing.append("an FP8 E4M3 KV cache")
+        if self.attn.attn_backend.get_name() != "FLASHINFER":
+            missing.append("the FlashInfer attention backend")
+        if not getattr(self.attn.impl, "supports_quant_query_input", False):
+            missing.append("FP8 query quantization with TRTLLM FlashInfer")
+        if missing:
+            if strict:
                 raise ValueError(
                     f"VLLM_GEMMA4_K_EQ_V_SINGLE_STORE on {prefix} needs "
                     + ", ".join(missing)
                     + "."
                 )
-            self.attn.k_eq_v_row_bytes = self.head_dim + 2 * rope_angles
-            _, self._q_spans_k = k_eq_v_single_store_spans(self.head_dim, rope_angles)
-            permute_o_proj_inputs_on_load(self.o_proj, self.head_dim, rope_angles)
+            return False
+        if (err := _check_o_proj_permutable(self.o_proj, self.head_dim)) is not None:
+            exc_type, msg = err
+            if strict:
+                raise exc_type(msg)
+            return False
+        self.attn.k_eq_v_row_bytes = self.head_dim + 2 * rope_angles
+        _, self._q_spans_k = k_eq_v_single_store_spans(self.head_dim, rope_angles)
+        permute_o_proj_inputs_on_load(self.o_proj, self.head_dim, rope_angles)
+        return True
 
     def forward(
         self,

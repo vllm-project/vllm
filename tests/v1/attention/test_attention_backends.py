@@ -810,6 +810,8 @@ def test_flashinfer_declares_only_layouts_it_can_address(monkeypatch, capability
 
     assert layouts, "FlashInfer must declare the KV cache layouts it can address"
     assert KVCacheLayout.LHBNC not in layouts
+    if capability[0] == 10:
+        assert layouts == (KVCacheLayout.BLHNC, KVCacheLayout.LBHNC)
     for layout in layouts:
         get_flashinfer_layout_string(layout)
 

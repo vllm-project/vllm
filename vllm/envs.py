@@ -177,10 +177,10 @@ if TYPE_CHECKING:
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_FLIGHT_RECORDER: bool = False
     VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
-    VLLM_GEMMA4_LAST_LAYER_SKIP: bool = False
-    VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = False
-    VLLM_GEMMA4_K_EQ_V_SINGLE_STORE: bool = False
-    VLLM_GEMMA4_H512_2CTA_PREFILL: bool = False
+    VLLM_GEMMA4_LAST_LAYER_SKIP: bool = True
+    VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = True
+    VLLM_GEMMA4_K_EQ_V_SINGLE_STORE: bool = True
+    VLLM_GEMMA4_H512_2CTA_PREFILL: bool = True
     VLLM_GEMMA4_PDL: bool = True
     VLLM_GEMMA4_FUSE_A8_NVFP4: bool = True
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
@@ -1567,37 +1567,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLIGHT_RECORDER_DIR": lambda: os.getenv(
         "VLLM_FLIGHT_RECORDER_DIR", "/tmp/vllm-flight"
     ),
-    # If set, a dense Gemma 4 text model on one GPU (V2 model runner) runs its
-    # last decoder layer after the KV write only on the rows a step reads:
-    # the logits rows, or none when every request in the step is a zero-output
-    # prefill. Steps with prompt logprobs and FULL CUDA graph steps run the
-    # whole layer. Changes the compiled graph; the dev-mode worker method
-    # `set_last_layer_skip` switches the skip at runtime.
+    # Dense Gemma 4 text models on one GPU (V2 model runner) run their last
+    # decoder layer after the KV write only on the rows a step reads: the
+    # logits rows, or none when every request in the step is a zero-output
+    # prefill (default on; set 0 to disable). Steps with prompt logprobs and
+    # FULL CUDA graph steps run the whole layer. Changes the compiled graph;
+    # the dev-mode worker method `set_last_layer_skip` switches it at runtime.
     "VLLM_GEMMA4_LAST_LAYER_SKIP": lambda: bool(
-        int(os.getenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "0"))
+        int(os.getenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "1"))
     ),
-    # If set, the Q-only Gemma 4 MTP drafter with prompt lookup gives the rows
-    # of a step whose drafts are never read (zero-output prefills, one-token
+    # The Q-only Gemma 4 MTP drafter with prompt lookup gives the rows of a
+    # step whose drafts are never read (zero-output prefills, one-token
     # requests, non-final prefill chunks) a one-token attention context and no
-    # prompt lookup, in the same kernels and CUDA graphs as the other rows. The
-    # dev-mode worker method `set_draft_row_skip` switches it at runtime.
+    # prompt lookup, in the same kernels and CUDA graphs as the other rows
+    # (default on; set 0 to disable). The dev-mode worker method
+    # `set_draft_row_skip` switches it at runtime.
     "VLLM_GEMMA4_DRAFT_ROW_SKIP": lambda: bool(
-        int(os.getenv("VLLM_GEMMA4_DRAFT_ROW_SKIP", "0"))
+        int(os.getenv("VLLM_GEMMA4_DRAFT_ROW_SKIP", "1"))
     ),
-    # If set, Gemma 4's attention_k_eq_v full-attention layers store K and V as
-    # one 640-byte FP8 row per KV head and token instead of two 512-byte rows:
+    # Gemma 4's attention_k_eq_v full-attention layers store K and V as one
+    # 640-byte FP8 row per KV head and token instead of two 512-byte rows:
     # [u_R | u_U | RoPE(u)_R], with R the 128 rotated dims, V = bytes 0..511
     # and K = bytes 128..639 (K's k_norm scale goes to the layer's k_scale).
-    # Needs VLLM_KV_CACHE_LAYOUT=BLHNC, FlashInfer and the fused QKV kernel.
+    # Default on when all preconditions hold (BLHNC layout, FlashInfer, FP8 KV,
+    # SM100 fused QKV kernel, unpacked o_proj); set 1 to require it at startup
+    # or 0 to disable.
     "VLLM_GEMMA4_K_EQ_V_SINGLE_STORE": lambda: bool(
-        int(os.getenv("VLLM_GEMMA4_K_EQ_V_SINGLE_STORE", "0"))
+        int(os.getenv("VLLM_GEMMA4_K_EQ_V_SINGLE_STORE", "1"))
     ),
-    # If set, FlashInfer runs Gemma 4's full-attention prefill (FP8 query and
-    # KV cache, 512-dim heads, 32-token HND pages, BF16 output) with a 2-CTA
-    # CuTe DSL kernel on SM100 instead of trtllm-gen. The dev-mode worker
-    # method `set_h512_2cta_prefill` switches it at runtime.
+    # FlashInfer runs Gemma 4's full-attention prefill (FP8 query and KV
+    # cache, 512-dim heads, 32-token HND pages, BF16 output) with a 2-CTA CuTe
+    # DSL kernel on SM100 instead of trtllm-gen when available (default on;
+    # set 0 to disable). The dev-mode worker method `set_h512_2cta_prefill`
+    # switches it at runtime.
     "VLLM_GEMMA4_H512_2CTA_PREFILL": lambda: bool(
-        int(os.getenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "0"))
+        int(os.getenv("VLLM_GEMMA4_H512_2CTA_PREFILL", "1"))
     ),
     # Enable SM100 Programmatic Dependent Launch (PDL) on Gemma 4 custom
     # fusion kernels (default on; set 0 to disable for A/B debugging).
