@@ -613,6 +613,22 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-mi355.txt
 
+- label: ":nvidia: (B200) [Nightly] LM Eval Qwen4 Models"
+  key: lm-eval-qwen4-models-1xb200
+  timeout_in_minutes: 45
+  device: b200-k8s
+  optional: true
+  source_file_dependencies:
+  - csrc/gdn/
+  - tests/evals/gsm8k/configs/models-qwen4-blackwell.txt
+  - tests/evals/gsm8k/configs/Qwen4-35B-A3B-FP8-MTP.yaml
+  - vllm/model_executor/layers/mamba/
+  - vllm/models/qwen4_exp/
+  - vllm/v1/attention/backends/short_conv_attn.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen4-blackwell.txt
+
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek R1 TP"
   key: lm-eval-deepseek-r1-tp-8xh200
   automatic_shard: true
