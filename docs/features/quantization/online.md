@@ -257,6 +257,13 @@ vllm serve amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
   --quantization-config '{"targets":{"*layers.0.feed_forward.experts*":"mxfp4","*layers.61.feed_forward.experts*":"mxfp4"}}'
 ```
 
+Qwen4 FP8 checkpoints keep the HyperConnection projections in BF16. On DGX Spark (GB10, SM121), whose decode is memory-bandwidth-bound, per-channel FP8 targets for them select FP8 weight-only HyperConnection kernels, which read half the bytes. On other GPUs the FP8 weights are dequantized to BF16 at load, which keeps the faster fused BF16 kernels:
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B-FP8 \
+  --quantization-config '{"targets":{"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$":"fp8_per_channel"}}'
+```
+
 !!! info
     `quantization_config.ignore` is an online-only exclusion: the original `quant_method` relies solely on its own ignore implementation and on the ignored layers specified in `config.json`.
 

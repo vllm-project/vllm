@@ -48,10 +48,14 @@ from .ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    hc_down_silu_fp8,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
+    hc_fp8_warmup_token_counts,
+    hc_fp8_weights_supported,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix_fp8,
     hc_up_gate_mix_small_m_supported,
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_tcgen05_supported,
@@ -184,6 +188,9 @@ class GatedResidual(nn.Module):
         self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
             (self.hidden_size, self.hc_lowrank), 9
         )
+        # Set after loading when both projections hold channel-wise FP8
+        # weights the FP8 HC kernels support (see `process_weights_after_loading`).
+        self._use_hc_fp8 = False
         self._select_bf16_kernels()
 
     def _select_bf16_kernels(self) -> None:
@@ -235,6 +242,21 @@ class GatedResidual(nn.Module):
         if not self.use_combine:
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
+        if (
+            self._use_hc_fp8
+            and not envs.VLLM_BATCH_INVARIANT
+            and isinstance(
+                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+            )
+        ):
+            return hc_down_silu_fp8(
+                xn,
+                self._fp8_down_weight,
+                self._fp8_down_scale,
+                self.hc_lowrank,
+                self.hc_count,
+            )
+
         num_tokens = xn.shape[0]
         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
@@ -271,6 +293,11 @@ class GatedResidual(nn.Module):
         sm120 = current_platform.is_device_capability_family(120)
         sm80 = current_platform.is_device_capability_family(80)
 
+        if self._use_hc_fp8 and not lora and not envs.VLLM_BATCH_INVARIANT:
+            return hc_up_gate_mix_fp8(
+                lowrank, xn, self._fp8_up_weight, self._fp8_up_scale
+            )
+
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
@@ -300,10 +327,12 @@ class GatedResidual(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Runs after the projections' own quant methods. The fused HC kernels
-        read BF16 weights. Channel-wise FP8 projections are dequantized back to
-        BF16, so they keep the fused kernels: at these sizes they are faster
-        than the FP8 linear kernels. Other quantized projections use their
-        Linear modules' quant methods."""
+        read BF16 weights. Channel-wise FP8 projections use the FP8 HC kernels
+        where supported (SM121), and elsewhere are dequantized back to BF16 to
+        keep the fused kernels: at these sizes they are faster than the FP8
+        linear kernels. Other quantized projections use their Linear modules'
+        quant methods."""
+        self._use_hc_fp8 = False
         up = self.input_mix_weight_up
         down = (
             self.input_mix_weight_down_block_inject
@@ -320,6 +349,8 @@ class GatedResidual(nn.Module):
         up_fp8 = _channel_fp8_weight(up) if isinstance(up, linears) else None
         down_fp8 = _channel_fp8_weight(down) if isinstance(down, linears) else None
         if up_fp8 is not None and down_fp8 is not None:
+            if self._select_fp8_kernels(down, up_fp8, down_fp8):
+                return
             _replace_with_unquantized(up, *up_fp8, dtype)
             _replace_with_unquantized(down, *down_fp8, dtype)
             logger.info_once("Dequantized FP8 HyperConnection weights to %s.", dtype)
@@ -330,6 +361,42 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix_small_m = False
         self._use_hc_up_gate_mix_tcgen05 = False
         self._use_hc_up_gate_mix_triton = False
+
+    def _select_fp8_kernels(
+        self,
+        down: nn.Module,
+        up_fp8: tuple[torch.Tensor, torch.Tensor],
+        down_fp8: tuple[torch.Tensor, torch.Tensor],
+    ) -> bool:
+        """Use the FP8 weight-only HC kernels if they support these weights."""
+        if (
+            not self.use_combine
+            or not isinstance(down, MergedColumnParallelLinear)
+            or not hc_fp8_weights_supported(
+                up_fp8[0], down_fp8[0], self.hc_lowrank, self.hc_count
+            )
+        ):
+            return False
+        self._fp8_up_weight, self._fp8_up_scale = up_fp8
+        self._fp8_down_weight, self._fp8_down_scale = down_fp8
+        self._use_hc_fp8 = True
+        self._use_hc_down_silu = False
+        self._use_hc_down_silu_sm100 = False
+        self._use_hc_up_gate_mix_small_m = False
+        self._use_hc_up_gate_mix_tcgen05 = False
+        self._use_hc_up_gate_mix_triton = False
+        logger.info_once("Using FP8 weight-only HyperConnection kernels.")
+        if up_fp8[0].is_cuda:
+            # Compile every launch config now (Triton caches them process-wide),
+            # so the first request of each token-count bucket does not JIT.
+            width = self.hyper_hidden_size
+            for m in hc_fp8_warmup_token_counts():
+                xn = up_fp8[0].new_zeros(m, width, dtype=torch.bfloat16)
+                lowrank, _ = hc_down_silu_fp8(
+                    xn, *down_fp8, self.hc_lowrank, self.hc_count
+                )
+                hc_up_gate_mix_fp8(lowrank, xn, *up_fp8)
+        return True
 
     def mix(
         self, hidden_states: torch.Tensor

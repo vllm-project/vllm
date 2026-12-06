@@ -245,6 +245,7 @@ def hc_down_silu_sm100(
 def _hc_up_gate_mix_triton_kernel(
     lowrank,
     weight,
+    weight_scale,
     xn,
     output,
     num_tokens,
@@ -260,6 +261,7 @@ def _hc_up_gate_mix_triton_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
 ):
     # Each output tile needs matching features from all four HC streams.
     GROUP_M: tl.constexpr = 8
@@ -292,7 +294,12 @@ def _hc_up_gate_mix_triton_kernel(
             + gate_cols[:, None] * stride_weight_n
             + offset[None, :] * stride_weight_k,
         )
+        if HAS_SCALE:
+            # FP8 weight-only: upcast in registers, scale rows after the GEMM.
+            w = w.to(a.dtype)
         acc = tl.dot(a, tl.trans(w), acc)
+    if HAS_SCALE:
+        acc *= tl.load(weight_scale + gate_cols)[None, :]
 
     # Match F.linear's rounded output and the original stream accumulation order.
     gate = tl.sigmoid(acc.to(output.dtype.element_ty).to(tl.float32))
@@ -375,14 +382,28 @@ def hc_up_gate_mix_triton(
 
     Rounds the gate to the input dtype before the sigmoid, as F.linear does.
     """
+    return _launch_up_gate_mix(lowrank, xn, w_up, None, 64, 128, 32, 4, 4)
+
+
+def _launch_up_gate_mix(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    w_scale: torch.Tensor | None,
+    block_m: int,
+    block_n: int,
+    block_k: int,
+    num_warps: int,
+    num_stages: int,
+) -> torch.Tensor:
     hidden = xn.shape[1] // 4
     rank = lowrank.shape[1]
     out = xn.new_empty(xn.shape[0], hidden)
-    block_m, block_n, block_k = 64, 128, 32
     grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
     _hc_up_gate_mix_triton_kernel[grid](
         lowrank,
         w_up,
+        w_scale,
         xn,
         out,
         xn.shape[0],
@@ -395,10 +416,215 @@ def hc_up_gate_mix_triton(
         block_m,
         block_n,
         block_k,
-        num_warps=4,
-        num_stages=4,
+        HAS_SCALE=w_scale is not None,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# FP8 weight-only HC projections (checkpoints with channel-wise FP8 HC weights)
+# ---------------------------------------------------------------------------
+# Decode reads every HC weight once per token while M stays tiny, so these
+# GEMMs are bandwidth-bound: E4M3 weights with one FP32 scale per output row
+# halve the bytes. Activations stay BF16; weights are upcast in registers.
+
+
+def hc_fp8_weights_supported(
+    w_up: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
+) -> bool:
+    """Shapes and platforms the FP8 HC kernels handle.
+
+    Limited to SM121 (GB10, DGX Spark), the bandwidth-bound GPU where they were
+    measured faster than the BF16 HC kernels. On H100 they were slower, so
+    elsewhere FP8 HC weights are dequantized to BF16 at load.
+    """
+    width, up_rank = w_up.shape
+    return (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability((12, 1))
+        and hc_count == 4
+        and up_rank == rank
+        and rank % 64 == 0
+        and width % 128 == 0
+        and w_down.shape[1] == width
+        and w_down.shape[0] >= rank + hc_count
+    )
+
+
+def hc_fp8_warmup_token_counts() -> tuple[int, ...]:
+    """One token count per FP8 HC launch config (up and down buckets)."""
+    bounds = sorted(
+        {m for m, _ in _HC_DOWN_FP8_CONFIGS} | {m for m, _ in _HC_UP_FP8_CONFIGS[:-1]}
+    )
+    return tuple(bounds) + (bounds[-1] + 1,)
+
+
+def hc_up_gate_mix_fp8(
+    lowrank: torch.Tensor,
+    xn: torch.Tensor,
+    w_up: torch.Tensor,
+    w_scale: torch.Tensor,
+) -> torch.Tensor:
+    """`hc_up_gate_mix_triton` with an FP8 weight and per-row FP32 scales."""
+    cfg = next(cfg for max_m, cfg in _HC_UP_FP8_CONFIGS if xn.shape[0] <= max_m)
+    return _launch_up_gate_mix(lowrank, xn, w_up, w_scale, *cfg)
+
+
+# max M -> (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages), tuned on GB10
+# (SM121) for Qwen4-35B-A3B (N=8192, K=256).
+_HC_UP_FP8_CONFIGS: tuple[tuple[int, tuple[int, int, int, int, int]], ...] = (
+    (16, (16, 64, 64, 4, 4)),
+    (32, (32, 64, 64, 4, 4)),
+    (64, (32, 64, 64, 4, 2)),
+    (256, (64, 128, 64, 4, 3)),
+    (1 << 62, (64, 128, 32, 4, 4)),
+)
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_fp8_splitk_kernel(
+    x,
+    weight,
+    partial,
+    num_tokens,
+    stride_x_m: tl.constexpr,
+    stride_w_n: tl.constexpr,
+    N: tl.constexpr,
+    K_PER_SPLIT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """One (M tile, N tile, K split) partial of x @ w.T into FP32 `partial`."""
+    tile_m = tl.program_id(0)
+    tile_n = tl.program_id(1)
+    split = tl.program_id(2)
+    rows = (tile_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    cols = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(split * K_PER_SPLIT, (split + 1) * K_PER_SPLIT, BLOCK_K):
+        a = tl.load(
+            x + rows[:, None] * stride_x_m + (k0 + k)[None, :],
+            rows[:, None] < num_tokens,
+            other=0.0,
+        )
+        w = tl.load(
+            weight + cols[:, None] * stride_w_n + (k0 + k)[None, :],
+            cols[:, None] < N,
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(w.to(a.dtype)), acc)
+    tl.store(
+        partial + (split * num_tokens + rows[:, None]) * N + cols[None, :],
+        acc,
+        (rows[:, None] < num_tokens) & (cols[None, :] < N),
+    )
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_fp8_epilogue_kernel(
+    partial,
+    weight_scale,
+    lowrank,
+    injection,
+    num_tokens,
+    N: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Reduce split-K partials, scale, then `silu(bf16(acc) / HC)` for the
+    low-rank columns and `bf16(acc)` for the injection logits."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < N
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for split in tl.static_range(SPLIT_K):
+        acc += tl.load(partial + (split * num_tokens + row) * N + cols, mask, other=0.0)
+    acc *= tl.load(weight_scale + cols, mask, other=0.0)
+    out = acc.to(lowrank.dtype.element_ty)
+    v = out.to(tl.float32) / HC
+    tl.store(lowrank + row * RANK + cols, v * tl.sigmoid(v), cols < RANK)
+    tl.store(
+        injection + row * HC + (cols - RANK),
+        out,
+        (cols >= RANK) & (cols < RANK + HC),
+    )
+
+
+# max M -> (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), tuned on
+# GB10 (SM121) for Qwen4-35B-A3B (K=8192, N=260). Larger M dequantizes instead.
+_HC_DOWN_FP8_CONFIGS: tuple[tuple[int, tuple[int, int, int, int, int, int]], ...] = (
+    (16, (16, 32, 128, 8, 4, 4)),
+    (64, (64, 32, 64, 16, 4, 4)),
+    (512, (64, 128, 64, 8, 4, 3)),
+    (1024, (64, 128, 64, 2, 4, 3)),
+)
+_HC_DOWN_FP8_MAX_M = _HC_DOWN_FP8_CONFIGS[-1][0]
+
+
+def hc_down_silu_fp8(
+    xn: torch.Tensor,
+    w_down: torch.Tensor,
+    w_scale: torch.Tensor,
+    rank: int,
+    hc_count: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merged down+inject GEMM with an FP8 weight, then the HC SiLU epilogue.
+
+    Only the first `rank + hc_count` weight rows are read; padding rows are
+    skipped. Split-K keeps enough CTAs busy for the narrow (~260-row) output;
+    above `_HC_DOWN_FP8_MAX_M` tokens the weight is dequantized for cuBLAS.
+    """
+    assert xn.stride(1) == 1 and w_down.stride(1) == 1
+    num_tokens, k = xn.shape
+    n = rank + hc_count
+    if num_tokens > _HC_DOWN_FP8_MAX_M:
+        # Compute-bound prefill: one dequantized BF16 GEMM beats split-K.
+        w = (w_down[:n].float() * w_scale[:n, None]).to(xn.dtype)
+        down = torch.nn.functional.linear(xn, w)
+        return hc_silu(down[:, :rank], hc_count), down[:, rank:]
+    block_m, block_n, block_k, split_k, num_warps, num_stages = next(
+        cfg for max_m, cfg in _HC_DOWN_FP8_CONFIGS if num_tokens <= max_m
+    )
+    while split_k > 1 and k % (split_k * block_k):
+        split_k //= 2
+    partial = torch.empty(split_k, num_tokens, n, dtype=torch.float32, device=xn.device)
+    lowrank = xn.new_empty(num_tokens, rank)
+    injection = xn.new_empty(num_tokens, hc_count)
+    grid = (triton.cdiv(num_tokens, block_m), triton.cdiv(n, block_n), split_k)
+    _hc_down_fp8_splitk_kernel[grid](
+        xn,
+        w_down,
+        partial,
+        num_tokens,
+        xn.stride(0),
+        w_down.stride(0),
+        n,
+        k // split_k,
+        block_m,
+        block_n,
+        block_k,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    _hc_down_fp8_epilogue_kernel[(num_tokens,)](
+        partial,
+        w_scale,
+        lowrank,
+        injection,
+        num_tokens,
+        n,
+        rank,
+        hc_count,
+        split_k,
+        triton.next_power_of_2(n),
+    )
+    return lowrank, injection
 
 
 @triton.jit
