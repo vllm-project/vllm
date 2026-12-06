@@ -215,6 +215,18 @@ def backend_to_kernel_cls(
             TritonExperts,
         )
 
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_rdna4
+
+            if on_rdna4():
+                # Decode-size batches use the HIP kernel; everything else the
+                # Triton fallback of the same class.
+                from vllm.model_executor.layers.fused_moe.experts.rdna4_fp8_moe import (  # noqa: E501
+                    Rdna4Fp8BlockDecodeExperts,
+                )
+
+                return [Rdna4Fp8BlockDecodeExperts, TritonExperts]
+
         return [TritonExperts]
 
     elif backend == Fp8MoeBackend.BATCHED_TRITON:

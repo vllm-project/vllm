@@ -38,6 +38,10 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.rdna4_fp8_moe import (
+    Rdna4Fp8BlockDecodeExperts,
+    rdna4_fp8_moe_kernel_available,
+)
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
     TritonWNA16Experts,
@@ -446,6 +450,55 @@ def test_explicit_moe_backend(oracle, unknown, monkeypatch):
     else:
         assert selected_backend is expected_backend
         assert selected_experts_class is not None
+
+
+@pytest.mark.parametrize("on_rdna4", [True, False])
+def test_fp8_triton_backend_prefers_rdna4_decode_experts_on_rdna4(
+    on_rdna4, monkeypatch
+):
+    """On RDNA4 the Triton FP8 backend lists the HIP decode experts (a
+    TritonExperts subclass that falls back to Triton itself) first."""
+    monkeypatch.setattr(fp8_oracle, "current_platform", Mock(is_rocm=lambda: True))
+    monkeypatch.setattr("vllm.platforms.rocm.on_rdna4", lambda: on_rdna4)
+    assert fp8_oracle.backend_to_kernel_cls(Fp8MoeBackend.TRITON) == (
+        [Rdna4Fp8BlockDecodeExperts, TritonExperts] if on_rdna4 else [TritonExperts]
+    )
+    assert fp8_oracle.backend_to_kernel_cls(Fp8MoeBackend.BATCHED_TRITON) != [
+        Rdna4Fp8BlockDecodeExperts
+    ]
+
+
+@pytest.mark.skipif(
+    not rdna4_fp8_moe_kernel_available(),
+    reason="Requires a gfx1200/gfx1201 GPU and the moe_fp8_block_decode_rdna4 op",
+)
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize(
+    ("weight_key", "activation_key", "expected"),
+    [
+        pytest.param(
+            kFp8Static128BlockSym,
+            kFp8Dynamic128Sym,
+            Rdna4Fp8BlockDecodeExperts,
+            id="block-128",
+        ),
+        pytest.param(
+            kFp8StaticTensorSym, kFp8DynamicTokenSym, TritonExperts, id="per-tensor"
+        ),
+    ],
+)
+def test_fp8_selects_rdna4_decode_experts_for_block_fp8(
+    weight_key, activation_key, expected, monkeypatch
+):
+    monkeypatch.setattr(
+        fp8_oracle, "_get_priority_backends", lambda *_: [Fp8MoeBackend.TRITON]
+    )
+    config = make_dummy_moe_config(hidden_dim=2048, intermediate_size=256)
+    backend, experts_cls = select_fp8_moe_backend(
+        config, weight_key, activation_key, allow_vllm_cutlass=True
+    )
+    assert backend is Fp8MoeBackend.TRITON
+    assert experts_cls is expected
 
 
 @pytest.mark.parametrize(
