@@ -41,14 +41,12 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    SparseCacheRole,
     create_kv_cache_views,
 )
 from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-    from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.worker.gpu.block_table import BlockTables
 
 
@@ -57,65 +55,28 @@ def resolve_hisparse_specs(
     layer_configs: dict[str, KVCacheLayerConfig],
     attn_layers: Mapping[str, "AttentionLayerBase"],
 ) -> dict[str, KVCacheLayerConfig]:
-    """Resolve sparse source and indexer block sizes, derive resident and hot
+    """Resolve the sparse source and indexer block size, derive resident and hot
     caches, and fit prefix-caching Mamba blocks to the resulting attention blocks."""
     sparse_layers = get_hisparse_source_layers(layer_configs)
     if not sparse_layers:
         return layer_configs
-    block_sizes = {lc.spec.block_size for lc in sparse_layers.values()}
-    if len(block_sizes) != 1:
-        raise ValueError("HiSparse requires one scheduler block size.")
+    block_size = max(lc.spec.block_size for lc in sparse_layers.values())
     backends = [attn_layers[name].get_attn_backend() for name in sparse_layers]
     specs = [lc.spec for lc in sparse_layers.values()]
     try:
-        block_size = select_common_block_size(block_sizes.pop(), backends, specs)
+        block_size = select_common_block_size(block_size, backends, specs)
     except ValueError as error:
         raise ValueError(
             "HiSparse requires a GPU block size supported by every sparse "
             f"attention and indexer backend: {error}"
         ) from error
-    indexer_specs = {
-        name: lc.spec
-        for name, lc in sparse_layers.items()
-        if isinstance(lc.spec, MLAAttentionSpec)
-        and lc.spec.cache_role is SparseCacheRole.INDEXER
-    }
-    indexer_block_size = _largest_exact_kernel_block_size(
-        block_size,
-        [attn_layers[name].get_attn_backend() for name in indexer_specs],
-        list(indexer_specs.values()),
-    )
     sparse_layers = {
-        name: replace(
-            lc,
-            spec=lc.spec.copy_with_new_block_size(
-                indexer_block_size if name in indexer_specs else block_size
-            ),
-        )
+        name: replace(lc, spec=lc.spec.copy_with_new_block_size(block_size))
         for name, lc in sparse_layers.items()
     }
     page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
     return fit_mamba_blocks_to_attention(
         vllm_config, layer_configs | sparse_layers | page_layer_configs, attn_layers
-    )
-
-
-def _largest_exact_kernel_block_size(
-    block_size: int,
-    backends: list[type["AttentionBackend"]],
-    specs: list[MLAAttentionSpec],
-) -> int:
-    """Largest exact kernel page all backends accept, as a multiple of block_size."""
-    sizes: set[int] | None = None
-    for backend, spec in zip(backends, specs, strict=True):
-        exact = {
-            size
-            for size in backend.get_supported_kernel_block_sizes(spec)
-            if isinstance(size, int)
-        }
-        sizes = exact if sizes is None else sizes & exact
-    return max(
-        (size for size in sizes or () if size % block_size == 0), default=block_size
     )
 
 
@@ -174,7 +135,6 @@ def allocate_hisparse_kv_caches(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
     layout: KVCacheLayout,
-    kernel_block_sizes: list[int],
     host_pool: HiSparseHostPool,
     allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -185,9 +145,7 @@ def allocate_hisparse_kv_caches(
         for tensor in kv_cache_config.kv_cache_tensors
         if not tensor.host_resident
     ]
-    kv_caches = allocate_kv_cache(
-        device_config, device, layout, kernel_block_sizes, allocate=allocate
-    )
+    kv_caches = allocate_kv_cache(device_config, device, layout, allocate=allocate)
     host_tensors = [
         tensor for tensor in kv_cache_config.kv_cache_tensors if tensor.host_resident
     ]
@@ -203,7 +161,6 @@ def allocate_hisparse_kv_caches(
             kv_cache_config.num_blocks_of(tensor),
             layout,
             tensor,
-            kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
     return kv_caches
@@ -212,7 +169,6 @@ def allocate_hisparse_kv_caches(
 def init_hisparse_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    kernel_block_sizes: list[int],
     vllm_config: VllmConfig,
     forward_context: dict[str, Any],
     block_tables: "BlockTables",
@@ -227,7 +183,6 @@ def init_hisparse_kv_cache(
             kv_cache_config,
             device,
             vllm_config.cache_config.get_resolved_kv_cache_layout(),
-            kernel_block_sizes,
             host_pool,
             allocate=allocate,
         )

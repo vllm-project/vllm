@@ -51,6 +51,7 @@ from vllm.v1.worker.utils import (
     bind_kv_cache_to_layers,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     request_memory,
 )
 
@@ -558,10 +559,10 @@ def test_hisparse_registration_chunks_end_between_host_blocks(page_size, split):
 
 
 def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
-    backing = torch.full((10, 2, 3), -1, dtype=torch.float32)
-    cache = backing[1:9]
-    cache[2:4] = 7
-    cache[6:8] = 11
+    backing = torch.full((6, 2, 3), -1, dtype=torch.float32)
+    cache = backing[1:5]
+    cache[1] = 7
+    cache[3] = 11
 
     copy_kv_cache_blocks_inplace(
         [cache],
@@ -572,47 +573,10 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
         ],
     )
 
-    torch.testing.assert_close(cache[0:2], torch.full_like(cache[0:2], 7))
-    torch.testing.assert_close(cache[4:6], torch.full_like(cache[4:6], 11))
+    torch.testing.assert_close(cache[0], torch.full_like(cache[0], 7))
+    torch.testing.assert_close(cache[2], torch.full_like(cache[2], 11))
     assert (backing[0] == -1).all()
-    assert (backing[9] == -1).all()
-
-
-def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
-    """Block copies index scheduler blocks, so the runner keeps the unmapped
-    views while a packed layer is bound with kernel blocks."""
-
-    class _Layer:
-        def bind_kv_cache(self, kv_cache):
-            self.kv_cache = kv_cache
-
-    num_blocks, row = 4, 64
-    storage = torch.zeros(num_blocks * row)
-    # Two layers packed into one block row: an 8x4 page, then a 4x2 page
-    # split into two 2-row kernel blocks.
-    mla = storage.as_strided((num_blocks, 8, 4), (row, 4, 1))
-    indexer = storage.as_strided((num_blocks, 1, 4, 2), (row, 8, 2, 1), 40)
-    # The indexer in 2-row kernel blocks: block b's kernel block j is b * 16 + j.
-    mapped = indexer.as_strided((50, 1, 2, 2), (4, 8, 2, 1))
-    kv_caches = {"layers.0.attn": mla, "layers.1.indexer": indexer}
-    ctx = {name: _Layer() for name in kv_caches}
-    runner_kv_caches: list[torch.Tensor] = []
-
-    bind_kv_cache(
-        kv_caches,
-        ctx,
-        runner_kv_caches,
-        layer_kv_caches={**kv_caches, "layers.1.indexer": mapped},
-    )
-
-    assert ctx["layers.1.indexer"].kv_cache is mapped
-    assert runner_kv_caches == [mla, indexer]
-    copies = [KVCacheBlockCopy(1, 3)]
-    with pytest.raises(AssertionError, match="not divisible"):
-        copy_kv_cache_blocks_inplace([mapped], num_blocks, copies)
-    storage[row : 2 * row] = 7
-    copy_kv_cache_blocks_inplace(runner_kv_caches, num_blocks, copies)
-    assert (mla[3] == 7).all() and (indexer[3] == 7).all()
+    assert (backing[5] == -1).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1581,8 +1545,7 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     assert kv_config.num_blocks == 4
     pages = allocate_kv_cache(kv_config, torch.device("cpu"), layout)
     pages = {name: pages[name] for name in reversed(names)}
-    runner_pages: list[torch.Tensor] = []
-    bind_kv_cache(pages, ctx, runner_pages)
+    bind_kv_cache(pages, ctx, [])
     # ROCm rounds the shared allocation up to a 4 KiB RDMA page.
     expected_storage_size = 4096 if current_platform.is_rocm() else 4 * 256
     assert pages[names[0]].untyped_storage().nbytes() == expected_storage_size
@@ -1601,7 +1564,9 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     # The ring trackers are the last page state, so a plain page copy moves them.
     mixers[0].kv_cache[-1][1] = torch.tensor([7, 8], dtype=torch.int32)
     before = {name: page.clone() for name, page in pages.items()}
-    copy_kv_cache_blocks_inplace(runner_pages, 4, [KVCacheBlockCopy(1, 3)])
+    copy_kv_cache_group_blocks(
+        kv_config, pages, torch.device("cpu"), [KVCacheBlockCopy(1, 3, 0)]
+    )
     for name, page in pages.items():
         assert torch.equal(page[3], before[name][1])
         assert torch.equal(page[:3], before[name][:3])
@@ -1638,6 +1603,31 @@ def test_triton_replayssm_plans_in_first_layer_of_each_group():
     assign_replayssm_decode_planners(config, ctx)
 
     assert [m._plans_replayssm_decode for m in mixers] == [True, True, False]
+
+
+def test_block_copy_of_one_group_leaves_other_groups_untouched():
+    names = ["layers.0.mixer", "layers.1.mixer"]
+    spec = MambaSpec(block_size=16, shapes=((128,),), dtypes=(torch.int8,))
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group([name], spec) for name in names],
+    )
+    pages = {name: torch.zeros((4, 1, 1, 128), dtype=torch.int8) for name in names}
+    for value, page in enumerate(pages.values(), start=1):
+        page[1] = value
+    before = {name: page.clone() for name, page in pages.items()}
+
+    copy_kv_cache_group_blocks(
+        config,
+        pages,
+        torch.device("cpu"),
+        [KVCacheBlockCopy(1, 3, kv_cache_group_id=1)],
+    )
+
+    assert torch.equal(pages[names[0]], before[names[0]])
+    assert torch.equal(pages[names[1]][3], before[names[1]][1])
+    assert torch.equal(pages[names[1]][:3], before[names[1]][:3])
 
 
 def test_bind_kv_cache(default_vllm_config):

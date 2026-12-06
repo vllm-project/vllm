@@ -30,13 +30,11 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineTransferInfo,
     TransferTopology,
     byte_view,
-    check_compressed_kernel_split,
     coalesce_byte_ranges,
     contiguous_byte_ranges,
     deserialize_layer_meta_tensors,
     expand_block_ids,
     get_current_attn_backends,
-    get_current_attn_backends_and_specs,
     kv_postprocess_blksize_and_layout_on_receive,
     kv_postprocess_blksize_on_receive,
     pair_shards,
@@ -111,7 +109,6 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
-from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -217,11 +214,9 @@ class NixlBaseConnectorWorker:
     transfer_tp_rank: int
     _group_spec_types: tuple[type[KVCacheSpec], ...]
     block_len_per_layer: list[int]
-    _physical_blocks_per_group: list[int]
     model_config: Any
     attn_backends: list[Any]
     block_size: int
-    num_blocks: int
     pp_size: int
     _has_mamba: bool
     vllm_config: "VllmConfig"
@@ -229,8 +224,6 @@ class NixlBaseConnectorWorker:
     region_members: list[list[str]]
     _layer_specs: dict[str, KVCacheSpec]
     _remote_block_splits: dict[EngineId, int]
-    _physical_blocks_per_logical_kv_block: int
-    _logical_num_blocks: int
 
     @property
     def transfer_kv_cache_layout(self) -> str:
@@ -242,7 +235,6 @@ class NixlBaseConnectorWorker:
     def _transfer_block(
         self,
         spec: KVCacheSpec,
-        group: int,
         block_len: int,
         layout: Sequence[int],
         block_size_ratio: int = 1,
@@ -253,10 +245,10 @@ class NixlBaseConnectorWorker:
         if not spec.has_layer_views:
             shape: tuple[int, ...] = (1, 1, 1, block_len)
         else:
-            tokens = spec.block_size // (
-                self._physical_blocks_per_group[group] * block_size_ratio
+            block_spec = spec.copy_with_new_block_size(
+                spec.block_size // block_size_ratio
             )
-            shape = (1, *compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:])
+            shape = (1, *compute_layer_kv_cache_shape_bytes(block_spec, 1)[1:])
         block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
         return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
@@ -284,7 +276,7 @@ class NixlBaseConnectorWorker:
             for name, views in nixl_agent_meta.layer_meta_tensors.items()
         }
         all_ranges = []
-        for local, group in regions:
+        for local, _ in regions:
             # A region's layers view the same blocks: any one stands for all.
             name = self.region_members[local][0]
             spec = self._layer_specs[name]
@@ -315,7 +307,7 @@ class NixlBaseConnectorWorker:
                     )
                 order = KVCacheLayout[layout].layer_view_order
                 views = spec.slice_for_tp_transfer(
-                    self._transfer_block(spec, group, block_len, order, ratio)
+                    self._transfer_block(spec, block_len, order, ratio)
                 )
             # Both sides lay out every block alike: pair the first of each.
             views = {component: view[:1] for component, view in views.items()}
@@ -757,7 +749,6 @@ class NixlBaseConnectorWorker:
         # MLA is either fully replicated or fully sharded across transfer ranks.
         self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
-        self.num_blocks = kv_cache_config.num_blocks
         self.enable_permute_local_kv = False
         self.enable_heterogeneous_attn_post_process = False
 
@@ -880,15 +871,12 @@ class NixlBaseConnectorWorker:
         # Push decode side: per engine and PP stage, the ranks pushing here.
         self._push_senders = defaultdict[EngineId, dict[int, int]](dict)
 
-        # Map of engine_id -> num_blocks. All ranks in the same deployment will
-        # have the same number of blocks.
-        self.dst_num_blocks: dict[EngineId, int] = {}
         # engine_id -> pp_rank -> that stage of the engine. A PP=1 remote is
         # a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
-        # Engine -> physical blocks per logical block of each of its cache
-        # groups, and how many smaller blocks each of its token blocks moves as.
-        self._remote_physical_blocks_per_group: dict[EngineId, list[int]] = {}
+        # Engine -> how many smaller blocks each block of each of its cache
+        # groups, and each of its token blocks, moves as (`_split_remote_blocks`).
+        self._remote_group_splits: dict[EngineId, list[int]] = {}
         self._remote_block_splits: dict[EngineId, int] = {}
         self._registered_descs: list[Any] = []
         # Memory type -> (address, length, device, "") ranges to register.
@@ -971,11 +959,6 @@ class NixlBaseConnectorWorker:
         self.expected_consumer_notifications_by_req: dict[ReqId, int] = {}
         self.xfer_stats = NixlKVConnectorStats()
 
-        self._physical_blocks_per_logical_kv_block = 1
-        self._sync_block_size_with_kernel()
-        self._physical_blocks_per_group = [1] * len(kv_cache_config.transfer_groups)
-        self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
-
         self._group_spec_types = tuple(
             get_representative_spec_type(g)
             for g in self.kv_cache_config.transfer_groups
@@ -1021,31 +1004,6 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
-
-    def _sync_block_size_with_kernel(self) -> None:
-        backends, specs, layer_names = get_current_attn_backends_and_specs(
-            self.vllm_config, self.kv_cache_config, self.attn_backends
-        )
-        kernel_block_size = select_common_block_size(
-            self.block_size, backends, specs, layer_names
-        )
-        check_compressed_kernel_split(
-            self.vllm_config, self.kv_cache_config, kernel_block_size
-        )
-        self._logical_num_blocks = self.num_blocks
-        if self.block_size != kernel_block_size:
-            logger.info_once(
-                "User-specified logical block size (%s) does not match"
-                " physical kernel block size (%s). Using the latter.",
-                self.block_size,
-                kernel_block_size,
-            )
-            assert self.block_size > kernel_block_size
-            self._physical_blocks_per_logical_kv_block = (
-                self.block_size // kernel_block_size
-            )
-            self.block_size = kernel_block_size
-            self.num_blocks *= self._physical_blocks_per_logical_kv_block
 
     def _nixl_handshake(
         self,
@@ -1245,9 +1203,6 @@ class NixlBaseConnectorWorker:
                 remote_tp_size=remote_tp_size,
                 remote_block_size=metadata.block_size,
                 remote_block_len=metadata.block_lens[0],
-                remote_physical_blocks_per_logical=max(
-                    metadata.physical_blocks_per_group, default=1
-                ),
                 remote_dcp_size=remote_dcp_size,
             ),
         )
@@ -1460,28 +1415,11 @@ class NixlBaseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data in nixl."""
-        # The allocator views each layer's cache in the blocks its kernels
-        # use, which may split a logical block; read how many per cache group.
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         config = self.kv_cache_config
         group_num_blocks = [
-            (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
-            for group in config.transfer_groups
+            config.num_blocks_per_group()[group_id]
+            for group_id in config.transfer_group_ids
         ]
-        physical_blocks_per_group = [1] * len(group_num_blocks)
-        for name, cache in kv_caches.items():
-            group_id = group_by_layer.get(name)
-            if group_id is not None and name in self._layer_specs and cache.ndim > 1:
-                physical_blocks_per_group[group_id] = max(
-                    1, cache.shape[0] // group_num_blocks[group_id]
-                )
-        # Per-group ratios come from #65232 (needed for hybrid MLA+SSM where
-        # attention is kernel-split and SSM is not). Scalar block_size /
-        # num_blocks / _physical_blocks_per_logical_kv_block are already set
-        # by #61452's _sync_block_size_with_kernel in __init__ — do not
-        # re-divide here (that double-applies and collapses block_size).
-        self._physical_blocks_per_group = physical_blocks_per_group
         self.transfer_topo = TransferTopology(
             tp_rank=self.transfer_tp_rank,
             tp_size=self.transfer_tp_size,
@@ -1550,7 +1488,7 @@ class NixlBaseConnectorWorker:
         ):
             raise NotImplementedError("PP push with packed KV caches requires MLA")
 
-        # Each layer is a region: an array of kernel blocks. P and D may
+        # Each layer is a region: an array of blocks. P and D may
         # allocate equivalent layers in different cache-group orders; model-layer
         # order keeps their region lists aligned.
         layer_names = (
@@ -1560,10 +1498,6 @@ class NixlBaseConnectorWorker:
         )
         for layer_name in layer_names:
             cache = xfer_buffers[layer_name]
-            # NOTE (NickLucche) Hybrid SSM mamba/FA physical page_size may differ when
-            # kernel requires a specific block size. This leads to SSM and FA layers
-            # having different num_blocks.
-            # `_physical_blocks_per_group` ratio is used to adjust for this.
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
@@ -1574,9 +1508,8 @@ class NixlBaseConnectorWorker:
                 continue
             group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
             group = self.kv_cache_config.transfer_groups[group_id]
-            physical_blocks = self._physical_blocks_per_group[group_id]
-            block_len = layer_spec.page_size_bytes // physical_blocks
-            num_blocks = group_num_blocks[group_id] * physical_blocks
+            block_len = layer_spec.page_size_bytes
+            num_blocks = group_num_blocks[group_id]
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
@@ -1603,9 +1536,7 @@ class NixlBaseConnectorWorker:
                 ),
             )
 
-            # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
-            # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
-            if physical_blocks == 1 and cache.shape[0] < num_blocks:
+            if cache.shape[0] < num_blocks:
                 raise AssertionError(
                     "KV cache tensor has too few "
                     f"blocks; layer={layer_name}, "
@@ -1637,7 +1568,7 @@ class NixlBaseConnectorWorker:
                 last_byte = block[0, -1, -1, -1].storage_offset()
                 contiguous = last_byte + 1 == block[0].numel()
             else:
-                block = self._transfer_block(layer_spec, group_id, block_len, layout)
+                block = self._transfer_block(layer_spec, block_len, layout)
                 contiguous = True
             self._layer_views[layer_name] = (
                 layer_spec.slice_for_tp_transfer(block),
@@ -1686,16 +1617,12 @@ class NixlBaseConnectorWorker:
         }
 
         self.device_kv_caches = kv_caches
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
 
         if self._has_mamba:
             logger.info(
-                "Hybrid SSM registration: num_blocks=%s, "
-                "logical_num_blocks=%s, ratio=%s, num_regions=%s, "
-                "block_len_per_layer=%s",
-                self.num_blocks,
-                self._logical_num_blocks,
-                self._physical_blocks_per_logical_kv_block,
+                "Hybrid SSM registration: region_num_blocks=%s, "
+                "num_regions=%s, block_len_per_layer=%s",
+                set(self.region_num_blocks),
                 self.num_regions,
                 set(self.block_len_per_layer),
             )
@@ -1716,13 +1643,11 @@ class NixlBaseConnectorWorker:
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
             device_id=self.device_id,
             kv_caches_base_addr=self.kv_caches_base_addr[self.engine_id][self.tp_rank],
-            num_blocks=self.num_blocks,
             block_lens=self.block_len_per_layer,
             block_strides=self.block_stride_per_layer,
             kv_cache_layout=self.transfer_kv_cache_layout,
             block_size=self.block_size,
             attn_backend_name=self.backend_name,
-            physical_blocks_per_group=self._physical_blocks_per_group,
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
             region_mem_types=self.region_mem_types,
@@ -1953,11 +1878,11 @@ class NixlBaseConnectorWorker:
             stage.xfer_side_handles[remote_tp_rank] = handle
 
     def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
-        """View remote blocks as gcd-sized kernel blocks when the local block
-        size is not a multiple of the remote one.
+        """View remote blocks as gcd-sized blocks when the local block size is
+        not a multiple of the remote one.
 
         Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
-        differ with TP. Backends that accept any kernel block size keep them
+        differ with TP. Backends that accept any block size keep them
         whole, and non-multiples cannot otherwise be paired.
         """
         if self.block_size % meta.block_size == 0:
@@ -1993,18 +1918,13 @@ class NixlBaseConnectorWorker:
             )
             return
         logger.info_once(
-            "Transferring remote %d-token blocks as %d-token kernel blocks to "
+            "Transferring remote %d-token blocks as %d-token blocks to "
             "pair them with local %d-token blocks.",
             meta.block_size,
             unit,
             self.block_size,
         )
         meta.block_size //= split
-        meta.num_blocks *= split
-        meta.physical_blocks_per_group = [
-            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
-            for group, num in enumerate(meta.physical_blocks_per_group)
-        ]
         # An MLA block has one head, so a cut in its tokens is contiguous.
         for name, views in meta.layer_meta_tensors.items():
             if not isinstance(self._layer_specs.get(name), MambaSpec):
@@ -2123,6 +2043,7 @@ class NixlBaseConnectorWorker:
         # The push WRITE path is not validated with split remote blocks.
         if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
             self._split_remote_blocks(nixl_agent_meta)
+        split = self._remote_block_splits.get(engine_id, 1)
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
         )
@@ -2132,36 +2053,24 @@ class NixlBaseConnectorWorker:
             remote_tp_size=remote_tp_size,
             remote_block_size=nixl_agent_meta.block_size,
             remote_block_len=nixl_agent_meta.block_lens[0],
-            remote_physical_blocks_per_logical=max(
-                nixl_agent_meta.physical_blocks_per_group, default=1
-            ),
+            remote_physical_blocks_per_logical=split,
             remote_dcp_size=remote_dcp_size,
         )
         # This list is indexed by *remote* group: readers zip it positionally
-        # against the remote's block ids, so it must never be rewritten in
-        # local-group order. Every PP stage advertises the ratios of the groups
-        # it holds; a stage that holds none of a group advertises 1, so keep
-        # the largest ratio any stage reports.
-        advertised = nixl_agent_meta.physical_blocks_per_group
-        remote_physical = self._remote_physical_blocks_per_group.get(engine_id)
-        if remote_physical is None:
-            self._remote_physical_blocks_per_group[engine_id] = list(advertised)
-        else:
-            for remote_group, num in enumerate(advertised):
-                if remote_group < len(remote_physical):
-                    remote_physical[remote_group] = max(
-                        remote_physical[remote_group], num
-                    )
-                else:
-                    remote_physical.append(num)
+        # against the remote's block ids. Every PP stage adds the groups of
+        # the layers it holds. Only token blocks split; recurrent state blocks
+        # move whole.
+        remote_splits = self._remote_group_splits.setdefault(engine_id, [])
+        for name, remote_group in nixl_agent_meta.layer_group_ids.items():
+            remote_splits += [1] * (remote_group + 1 - len(remote_splits))
+            if not isinstance(self._layer_specs.get(name), MambaSpec):
+                remote_splits[remote_group] = split
         transfer_topo.register_remote_engine(engine_id, transfer_info)
         logger.info("Transfer plan: %s", transfer_topo.describe(engine_id))
 
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
-
-        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
 
         # Keep track of remote agent kv caches base addresses.
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
@@ -2211,7 +2120,6 @@ class NixlBaseConnectorWorker:
         """Register one PP stage of a remote engine (the whole engine when
         `pp_size` is 1) once for all its TP ranks."""
         engine_id = nixl_agent_meta.engine_id
-        num_regions = len(nixl_agent_meta.kv_caches_base_addr)
         stage = _RemoteStage(
             pp_rank=pp_rank,
             pairs=pairs,
@@ -2223,8 +2131,7 @@ class NixlBaseConnectorWorker:
                     if name in self._region_by_layer
                 }
             ),
-            region_num_blocks=nixl_agent_meta.region_num_blocks
-            or [nixl_agent_meta.num_blocks] * num_regions,
+            region_num_blocks=nixl_agent_meta.region_num_blocks,
         )
         stages = self._remote_stages.setdefault(engine_id, {})
         # Another TP rank of the stage may have registered it already.
@@ -2254,7 +2161,7 @@ class NixlBaseConnectorWorker:
         assert self.use_host_buffer
         assert self.copy_blocks is not None
 
-        local_block_ids = meta.local_physical_block_ids
+        local_block_ids = meta.local_block_ids
         # The h2d block copies below are intentionally synchronous.
         with gpu_sync_allowed():
             # NIXL fills each layer's host buffer only at its own group's
@@ -2285,29 +2192,24 @@ class NixlBaseConnectorWorker:
         # The d2h block copies below are intentionally synchronous.
         with gpu_sync_allowed():
             for req_id, meta in metadata.reqs_to_save.items():
-                meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                    meta.local_block_ids, self._physical_blocks_per_group
-                )
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
                         "save_load_kv for request[%s] to host xfer buffer."
                         "local_block_ids: %s. ",
                         req_id,
-                        ",".join(map(str, meta.local_physical_block_ids)),
+                        ",".join(map(str, meta.local_block_ids)),
                     )
-                # blocking
-                block_ids = [
-                    block_id
-                    for group in meta.local_physical_block_ids
-                    for block_id in group
-                ]
-                self.copy_blocks(
-                    self.device_kv_caches,
-                    self.host_xfer_buffers,
-                    block_ids,
-                    block_ids,
-                    "d2h",
-                )
+                # Each group's blocks index only its own layers' caches.
+                for group, block_ids in zip(
+                    self.kv_cache_config.transfer_groups, meta.local_block_ids
+                ):
+                    self.copy_blocks(
+                        {n: self.device_kv_caches[n] for n in group.layer_names},
+                        {n: self.host_xfer_buffers[n] for n in group.layer_names},
+                        block_ids,
+                        block_ids,
+                        "d2h",
+                    )
 
     def post_process_device_kv_on_receive(
         self,
@@ -2542,13 +2444,10 @@ class NixlBaseConnectorWorker:
             block_size_ratio = self.transfer_topo.block_size_ratio(
                 remote_info.remote_block_size
             )
-            hetero_ppl = (
-                remote_info.remote_physical_blocks_per_logical
-                != self._physical_blocks_per_logical_kv_block
-            )
+            hetero_ppl = remote_info.remote_physical_blocks_per_logical != 1
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
-                for g, local_group in enumerate(meta.local_physical_block_ids):
+                for g, local_group in enumerate(meta.local_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
@@ -2569,7 +2468,7 @@ class NixlBaseConnectorWorker:
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
-                    meta.local_physical_block_ids[0]
+                    meta.local_block_ids[0]
                 )
         for (
             block_size_ratio,
@@ -2875,7 +2774,6 @@ class NixlBaseConnectorWorker:
         self,
         engine_id: EngineId,
         remote_rank: int,
-        group: int,
         local_block_ids: Sequence[int],
         remote_group: int,
         remote_block_ids: Sequence[int],
@@ -2885,8 +2783,8 @@ class NixlBaseConnectorWorker:
     ) -> tuple[list[int], list[int], range]:
         """Pair the transfer blocks a cache group holds of a request with
         those a remote rank holds of it: those at the same position in the
-        request. A transfer block is a remote kernel block, and a kernel
-        block of ours is `block_size_ratio` of them.
+        request. A transfer block is a remote block, and a block of ours is
+        `block_size_ratio` of them.
 
         `local_block_ids` start `num_computed_blocks` into this rank's
         blocks of the request. Without that count the lists are not shared
@@ -2907,10 +2805,7 @@ class NixlBaseConnectorWorker:
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
-        per_block = self._physical_blocks_per_group[group] * ratio
-        remote_per_block = self._remote_physical_blocks_per_group[engine_id][
-            remote_group
-        ]
+        remote_per_block = self._remote_group_splits[engine_id][remote_group]
         local = expand_block_ids(local_block_ids, ratio)
         remote = np.asarray(remote_block_ids, dtype=np.int64)
         end = None
@@ -2918,7 +2813,7 @@ class NixlBaseConnectorWorker:
             end = cdiv(num_tokens, remote_info.remote_block_size)
         if num_computed_blocks is None:
             remote_dcp_size, remote_dcp_rank = 1, 0
-            positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
+            positions = np.arange(-len(local), 0) + round_up(end or 0, ratio)
             remote_positions = np.arange(-len(remote), 0) + round_up(
                 end or 0, remote_per_block
             )
@@ -2927,7 +2822,7 @@ class NixlBaseConnectorWorker:
             remote_dcp_rank = remote_rank % remote_dcp_size
             positions = transfer_block_positions(
                 len(local),
-                per_block,
+                ratio,
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
                 num_computed_blocks=num_computed_blocks,
@@ -2939,7 +2834,7 @@ class NixlBaseConnectorWorker:
                 dcp_rank=remote_dcp_rank,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // ratio % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end
@@ -2956,31 +2851,27 @@ class NixlBaseConnectorWorker:
         )
 
     @staticmethod
-    def _logical_to_kernel_block_ids(
-        block_ids: BlockIds, physical_blocks_per_group: Sequence[int]
-    ) -> BlockIds:
-        """Expand each group's block ids to the kernel blocks they span, e.g.
-        `[1, 3]` at 2 kernel blocks per block to `[2, 3, 6, 7]`."""
-        if all(num == 1 for num in physical_blocks_per_group):
+    def _split_block_ids(block_ids: BlockIds, splits: Sequence[int]) -> BlockIds:
+        """Expand each group's ids of split blocks (`_split_remote_blocks`) to
+        the blocks they move as, e.g. `[1, 3]` split in 2 to `[2, 3, 6, 7]`."""
+        if all(num == 1 for num in splits):
             return block_ids
         return [
             expand_block_ids(group, num).tolist()
-            for group, num in zip(block_ids, physical_blocks_per_group)
+            for group, num in zip(block_ids, splits)
         ]
 
     def _apply_prefix_caching(
         self,
         decode_block_ids: BlockIds,
         prefill_block_ids: BlockIds,
-        decode_physical_per_logical: int,
-        prefill_physical_per_logical: int,
+        prefill_physical_per_logical: int = 1,
         prefill_group_ids: Sequence[int] | None = None,
     ) -> tuple[BlockIds, BlockIds]:
         """Trim block ID lists so only the uncomputed suffix is transferred.
 
-        Inputs are *kernel* (physical) block IDs, already expanded from logical IDs
-        with each side's physical-per-logical ratio. Both pull and push call this after
-        that expansion so the trim happens at kernel granularity.
+        `prefill_block_ids` of split blocks (`_split_remote_blocks`) are already
+        expanded, `prefill_physical_per_logical` per prefill block.
 
         The prefix-cache hit is always on the decode (D) side, so `decode`
         holds only its uncomputed blocks while prefill (P) holds the full
@@ -2991,8 +2882,8 @@ class NixlBaseConnectorWorker:
         already-cached prefix blocks are skipped in the transfer.
 
         For Mamba hybrid: SSM groups pair state slots by position and FA
-        groups end-trim to the uncomputed suffix when physical-per-logical
-        matches.
+        groups end-trim to the uncomputed suffix when prefill blocks are not
+        split.
 
         Each decode group `i` pairs with prefill group `prefill_group_ids[i]`,
         the one holding the same layers on that side (`_pair_regions`); the
@@ -3012,19 +2903,11 @@ class NixlBaseConnectorWorker:
                 if num_decode_blocks < len(prefill_group):
                     prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
         else:
-            # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
-            # due to logical block rounding.
-            # Example: 640 prompt tokens, kernel_block_size=64
-            #   prefill physical_per_logical=10, decode physical_per_logical=6
-            #   prefill logical ids from kv_transfer_params = [0]
-            #   decode logical ids allocated = [0, 1]
-            #   prefill kernel blocks: [0..9]  (1*10=10)
-            #   decode kernel blocks:  [0..11] (2*6=12)
-            #   actual data blocks = ceil(640/64) = 10, trim both to 10
-            # Vice versa (prefill physical_per_logical=6, decode=10):
-            #   prefill logical ids = [0, 1], decode logical ids = [0]
-            #   prefill kernel blocks: [0..11] (2*6=12)
-            #   decode kernel blocks:  [0..9]  (1*10=10)
+            # (NOTE: ZhanqiuHu) Split prefill blocks round up to whole
+            # prefill blocks, so the counts can differ.
+            # Example: 640 prompt tokens, 64-token decode blocks and 384-token
+            # prefill blocks split in 6:
+            #   prefill blocks: [0..11] (2*6=12), decode blocks: [0..9]
             #   actual data blocks = ceil(640/64) = 10, trim both to 10
             decode_block_ids = list(decode_block_ids)
             for i, prefill_group in enumerate(prefill_block_ids):
@@ -3049,7 +2932,7 @@ class NixlBaseConnectorWorker:
                     else:
                         decode_block_ids[i] = decode_block_ids[i][:num_blocks]
                 elif (
-                    decode_physical_per_logical == prefill_physical_per_logical
+                    prefill_physical_per_logical == 1
                     and num_decode_blocks < num_prefill_blocks
                 ):
                     # Partial prefix cache hit for FA group.
@@ -3057,13 +2940,11 @@ class NixlBaseConnectorWorker:
                 else:
                     # TODO Handle prefix caching with different block_sizes
                     # Allocation rounding legitimately leaves up to
-                    # ppl - 1 trailing dead kernel blocks per side (plus one
-                    # extra decode block for the recomputed final token), so
-                    # the counts may differ by up to the sum of the two
-                    # ratios; anything larger indicates mismatched lists.
-                    max_padding = (
-                        decode_physical_per_logical + prefill_physical_per_logical
-                    )
+                    # ppl - 1 trailing dead prefill blocks (plus one extra
+                    # decode block for the recomputed final token), so the
+                    # counts may differ by up to ppl + 1; anything larger
+                    # indicates mismatched lists.
+                    max_padding = prefill_physical_per_logical + 1
                     assert abs(num_decode_blocks - num_prefill_blocks) <= max_padding, (
                         f"Group {i}: |{num_decode_blocks} - "
                         f"{num_prefill_blocks}| > {max_padding}"
@@ -3282,10 +3163,9 @@ class NixlBaseConnectorWorker:
         self._invalid_remote_engines.discard(engine_id)
 
         self.kv_caches_base_addr.pop(engine_id, None)
-        self.dst_num_blocks.pop(engine_id, None)
         self.source_ranks.pop(engine_id, None)
         self.remote_group_ids.pop(engine_id, None)
-        self._remote_physical_blocks_per_group.pop(engine_id, None)
+        self._remote_group_splits.pop(engine_id, None)
         self._remote_block_splits.pop(engine_id, None)
         self._push_senders.pop(engine_id, None)
         if self.transfer_topo is not None:
@@ -3366,12 +3246,9 @@ class NixlBaseConnectorWorker:
         self._has_agent = True
         engine_id = self.kv_transfer_config.engine_id
         assert engine_id is not None
-        local_state: tuple[dict[EngineId, Any], ...] = (
-            self.kv_caches_base_addr,
-            self.dst_num_blocks,
+        self.kv_caches_base_addr[engine_id] = self.kv_caches_base_addr.pop(
+            self.engine_id
         )
-        for state in local_state:
-            state[engine_id] = state.pop(self.engine_id)
         if self.transfer_topo is not None:
             self.transfer_topo.engine_id = engine_id
         self.engine_id = engine_id

@@ -3,6 +3,7 @@
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
 import mmap
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,7 +23,7 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
-from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import num_offload_slabs, slab_bytes
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -58,8 +59,11 @@ class SimpleCPUOffloadWorker:
         self.cpu_hugepage_size = cpu_hugepage_size
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
+        # The KV cache group of each region in gpu_kv_caches.
+        self.gpu_kv_cache_group_ids: list[int] = []
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.device: torch.device | None = None
+        # CPU slabs, each holding a GPU slab's blocks of one group.
         self.num_cpu_blocks: int = 0
 
         # CUDA streams for the async transfers
@@ -113,32 +117,46 @@ class SimpleCPUOffloadWorker:
 
         self.device = next(iter(kv_caches.values())).device
 
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
-        assert self.kv_cache_config.kv_cache_tensors
+        kv_cache_config = self.kv_cache_config
+        assert kv_cache_config is not None
+        assert kv_cache_config.kv_cache_tensors
+        group_ids = {
+            name: group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            for name in group.layer_names
+        }
 
-        # The DMA backend copies blocks as base + block_id * stride(0), so every
-        # region is a [num_blocks, block_bytes] view. Block bytes come from each
-        # tensor's placement -- layers in one allocation can differ in page size.
+        # The DMA backend copies a group's block as base + block_id * stride(0)
+        # of each region of the group, so every region is a [num_blocks,
+        # block_bytes] view. The stride comes from each tensor's placement --
+        # layers in one allocation can differ in block size -- and can pad a
+        # block to the overlaid blocks of other groups, which are not viewed.
         unique_gpu_caches: dict[str, torch.Tensor] = {}
-        seen: set[tuple[torch.device, int]] = set()
-        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
+        region_group_ids: list[int] = []
+        seen: set[tuple[int, int]] = set()
+        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
             if name is None:
                 continue
+            group_id = group_ids[name]
+            group = kv_cache_config.kv_cache_groups[group_id]
             num_layers = len(kv_cache_tensor.layers)
-            block_bytes = kv_cache_tensor.block_stride
-            blocks_span = num_blocks * block_bytes
+            num_blocks = kv_cache_config.num_blocks_of(kv_cache_tensor)
+            block_stride = kv_cache_tensor.block_stride
+            blocks_span = num_blocks * block_stride
             layer_outermost = kv_cache_tensor.layer_stride >= blocks_span
             if layer_outermost:
                 # One region per layer, or per KV head group under LHBNC.
                 start = kv_cache_tensor.offset
                 span = num_layers * kv_cache_tensor.layer_stride
                 layer_names = kv_cache_tensor.layers
+                block_bytes = group.kv_cache_specs[name].page_size_bytes
             else:
+                # One region for all of the group's layers.
                 start = 0
                 span = blocks_span
                 layer_names = kv_cache_tensor.layers[:1]
+                block_bytes = group.page_size_bytes
 
             cache = kv_caches[name]
             raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
@@ -148,14 +166,15 @@ class SimpleCPUOffloadWorker:
                 f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
                 f"the {span} bytes it places at offset {start}"
             )
-            regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
+            regions = raw[start : start + span].view(-1, num_blocks, block_stride)
             groups_per_layer, remainder = divmod(len(regions), len(layer_names))
             assert remainder == 0, (
                 f"KV cache {name!r} places {len(layer_names)} layers in "
                 f"{len(regions)} block-strided regions"
             )
+            block_bytes //= groups_per_layer
             for idx, region in enumerate(regions):
-                key = (region.device, region.data_ptr())
+                key = (group_id, region.data_ptr())
                 if key in seen:
                     continue
                 seen.add(key)
@@ -165,18 +184,13 @@ class SimpleCPUOffloadWorker:
                     if groups_per_layer == 1
                     else f"{layer_name}.{idx % groups_per_layer}"
                 )
-                unique_gpu_caches[key_name] = region
+                unique_gpu_caches[key_name] = region[:, :block_bytes]
+                region_group_ids.append(group_id)
 
-        # Compute per-tensor bytes_per_block. Tensors may have different
-        # page_size_bytes (e.g., layers of one group with varying head_size).
-        per_tensor_bpb = [
-            t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
-        ]
-        total_bytes_per_block = sum(per_tensor_bpb)
-
-        self.num_cpu_blocks = self._resolve_num_cpu_blocks(
+        self.num_cpu_blocks = num_offload_slabs(
+            kv_cache_config,
             self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,
-            total_bytes_per_block,
+            self._num_cpu_blocks_override,
         )
 
         # Use lowest priority so KV cache I/O yields to compute streams.
@@ -185,38 +199,24 @@ class SimpleCPUOffloadWorker:
         self.store_stream = torch.cuda.Stream(priority=low_pri)
 
         self.gpu_kv_caches = unique_gpu_caches
+        self.gpu_kv_cache_group_ids = region_group_ids
 
         if self.disk_mode:
-            self._init_disk_mode(unique_gpu_caches, total_bytes_per_block, self.device)
+            self._init_disk_mode(unique_gpu_caches, self.device)
         else:
-            self._init_cpu_mode(unique_gpu_caches, total_bytes_per_block, self.device)
-
-    def _resolve_num_cpu_blocks(self, capacity_bytes: int, bytes_per_block: int) -> int:
-        local_capacity = capacity_bytes // bytes_per_block
-        requested = self._num_cpu_blocks_override
-        if requested is None:
-            assert self.kv_cache_config is not None
-            return num_offload_blocks(
-                self.kv_cache_config, capacity_bytes, bytes_per_block
-            )
-        if type(requested) is not int or not 0 < requested <= local_capacity:
-            raise ValueError(
-                f"num_cpu_blocks={requested!r} must be between 1 and "
-                f"local offload capacity {local_capacity}"
-            )
-        return requested
+            self._init_cpu_mode(unique_gpu_caches, self.device)
 
     def _init_disk_mode(
-        self,
-        unique_gpu_caches: dict[str, torch.Tensor],
-        total_bytes_per_block: int,
-        device: torch.device,
+        self, unique_gpu_caches: dict[str, torch.Tensor], device: torch.device
     ) -> None:
+        kv_cache_config = self.kv_cache_config
+        assert kv_cache_config is not None
+        slab = slab_bytes(kv_cache_config)
         logger.info(
-            "SimpleCPUOffloadWorker [DISK]: %d tensors, %d disk slots (%.2f GB)",
+            "SimpleCPUOffloadWorker [DISK]: %d tensors, %d disk slabs (%.2f GB)",
             len(unique_gpu_caches),
             self.num_cpu_blocks,
-            (self.num_cpu_blocks * total_bytes_per_block) / (1024**3),
+            (self.num_cpu_blocks * slab) / (1024**3),
         )
 
         assert self.disk_path is not None
@@ -224,29 +224,21 @@ class SimpleCPUOffloadWorker:
         self._backend = DiskBackend()
         self._backend.init(
             unique_gpu_caches,
+            self.gpu_kv_cache_group_ids,
             device,
             self.load_stream,
             self.store_stream,
             rank_path,
             self.num_cpu_blocks,
-            total_bytes_per_block,
+            slab,
+            [group.blocks_per_slab for group in kv_cache_config.kv_cache_groups],
             self.disk_buffer_slots,
             self.use_page_cache,
         )
 
     def _init_cpu_mode(
-        self,
-        unique_gpu_caches: dict[str, torch.Tensor],
-        total_bytes_per_block: int,
-        device: torch.device,
+        self, unique_gpu_caches: dict[str, torch.Tensor], device: torch.device
     ) -> None:
-        logger.info(
-            "SimpleCPUOffloadWorker [CPU]: %d tensors, %d CPU blocks (%.2f GB)",
-            len(unique_gpu_caches),
-            self.num_cpu_blocks,
-            (self.num_cpu_blocks * total_bytes_per_block) / (1024**3),
-        )
-
         pin_memory = PIN_MEMORY
         if not pin_memory:
             logger.warning(
@@ -259,6 +251,7 @@ class SimpleCPUOffloadWorker:
         self._backend.init(
             unique_gpu_caches,
             self.cpu_kv_caches,
+            self.gpu_kv_cache_group_ids,
             device,
             self.load_stream,
             self.store_stream,
@@ -267,24 +260,39 @@ class SimpleCPUOffloadWorker:
     def _alloc_cpu_caches(
         self, unique_gpu_caches: dict[str, torch.Tensor], pin_memory: bool
     ) -> dict[str, torch.Tensor]:
-        """Carve per-layer caches out of one mapping, pinned in bounded chunks."""
-        layer_bytes = [
-            self.num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()
-        ]
-        buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
-
-        cpu_kv_caches = {}
-        offset = 0
-        for size, (name, gpu_tensor) in zip(layer_bytes, unique_gpu_caches.items()):
-            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
-            view = buf[offset : offset + size].view(gpu_tensor.dtype)
-            cpu_kv_caches[name] = view.view(cpu_shape)
-            offset += size
+        """Carve a copy of each GPU region with `num_cpu_blocks` slabs out of
+        one mapping, pinned in bounded chunks. Overlaid groups share a region's
+        copy, viewing it with their own block stride as on the GPU."""
+        assert self.kv_cache_config is not None
+        num_gpu_slabs = self.kv_cache_config.num_blocks
+        # Bytes of each region's copy, by the region's GPU address.
+        region_bytes: dict[int, int] = {}
+        for cache in unique_gpu_caches.values():
+            size = len(cache) // num_gpu_slabs * cache.stride(0) * self.num_cpu_blocks
+            ptr = cache.data_ptr()
+            region_bytes[ptr] = max(size, region_bytes.get(ptr, 0))
+        offsets = dict(zip(region_bytes, accumulate(region_bytes.values(), initial=0)))
+        num_bytes = sum(region_bytes.values())
+        logger.info(
+            "SimpleCPUOffloadWorker [CPU]: %d tensors, %d CPU slabs (%.2f GB)",
+            len(unique_gpu_caches),
+            self.num_cpu_blocks,
+            num_bytes / (1024**3),
+        )
+        buf = alloc_host_buffer(num_bytes, self.cpu_hugepage_size)
+        cpu_kv_caches = {
+            name: buf.as_strided(
+                (len(cache) // num_gpu_slabs * self.num_cpu_blocks, cache.shape[1]),
+                cache.stride(),
+                offsets[cache.data_ptr()],
+            )
+            for name, cache in unique_gpu_caches.items()
+        }
         if pin_memory:
             registered = []
             try:
                 for start, end in host_registration_ranges(
-                    layer_bytes,
+                    list(region_bytes.values()),
                     self.num_cpu_blocks,
                     buf.nbytes,
                     page_size=self.cpu_hugepage_size or mmap.PAGESIZE,
@@ -339,6 +347,7 @@ class SimpleCPUOffloadWorker:
             backend.launch_copy(
                 metadata.load_cpu_blocks,
                 metadata.load_gpu_blocks,
+                metadata.load_group_ids,
                 is_store=False,
                 event_idx=metadata.load_event,
                 events_list=self._load_events,
@@ -362,6 +371,7 @@ class SimpleCPUOffloadWorker:
             backend.launch_copy(
                 metadata.store_gpu_blocks,
                 metadata.store_cpu_blocks,
+                metadata.store_group_ids,
                 is_store=True,
                 event_idx=metadata.store_event,
                 events_list=self._store_events,

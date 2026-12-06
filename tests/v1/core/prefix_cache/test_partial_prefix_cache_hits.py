@@ -89,10 +89,7 @@ def drain_boundary_state_offloads(manager):
 
 def _free_block_ids(manager):
     """Block ids the pool would hand out to the next allocation."""
-    return {
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    }
+    return {block.block_id for block in manager.block_pool.iter_free_blocks()}
 
 
 def make_full_mamba_manager(
@@ -190,7 +187,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
     assert manager.coordinator.enable_partial_hash_hits
     scheduler = SimpleNamespace(
         block_size=block_size * dcp_world_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -256,7 +253,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     hash_block_size = 32
     mock = SimpleNamespace(
         block_size=scheduler_block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -306,7 +303,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
     prompt_length = 30000
     mock = SimpleNamespace(
         block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -345,7 +342,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
     prompt_length = 1300
     mock = SimpleNamespace(
         block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(
             long_prefill_token_threshold=long_prefill_threshold
@@ -446,6 +443,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
         KVCacheBlockCopy(
             src_block_id=partial_mamba_block[0].block_id,
             dst_block_id=mamba_new_block_ids[0],
+            kv_cache_group_id=1,
         )
         in copies
     )
@@ -561,7 +559,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     assert realigned_blocks is not None
     mamba_cow_block_id = realigned_blocks.get_block_ids()[1][0]
     copies, retained = manager.take_kv_cache_block_copies()
-    assert KVCacheBlockCopy(partial_block_id, mamba_cow_block_id) in copies
+    assert KVCacheBlockCopy(partial_block_id, mamba_cow_block_id, 1) in copies
     manager.block_pool.free_blocks(retained)
 
     replay.num_computed_tokens = 8
@@ -653,7 +651,7 @@ def _resume_mid_block(retention_interval, prompt_len):
 def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
     scheduler = SimpleNamespace(
         block_size=64,
-        cache_config=SimpleNamespace(block_size=64),
+        mamba_block_size=64,
         hash_block_size=16,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -978,7 +976,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
     manager.coordinator.retention_interval = 0 if case == "local_junction" else None
     scheduler = SimpleNamespace(
         block_size=mamba_block_size,
-        cache_config=SimpleNamespace(block_size=mamba_block_size),
+        mamba_block_size=mamba_block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -1606,6 +1604,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
         KVCacheBlockCopy(
             src_block_id=moved_block_id,
             dst_block_id=mamba_new_block_ids[0],
+            kv_cache_group_id=1,
         )
         in copies
     )
@@ -2060,7 +2059,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
     block_size = 1536
     hash_block_size = 128
     mock = SimpleNamespace(
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
@@ -2324,7 +2323,9 @@ def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
         hash_block_size=hash_block_size,
     ).coordinator
     vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_match_unit=hash_block_size
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
@@ -2504,7 +2505,8 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     copies, retained = manager.take_kv_cache_block_copies()
     assert KVCacheBlockCopy(partial_full_block[0].block_id, full_new_block_id) in copies
     assert (
-        KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id) in copies
+        KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id, 1)
+        in copies
     )
     manager.block_pool.free_blocks(retained)
 

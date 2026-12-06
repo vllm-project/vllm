@@ -274,9 +274,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence[BlockPool]) -> None:
         assert self.connector_scheduler is not None
-        self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        self.connector_scheduler.bind_gpu_block_pools(gpu_block_pools)
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None

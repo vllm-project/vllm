@@ -3,6 +3,7 @@
 
 import itertools
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -295,8 +296,12 @@ class KVCacheManager:
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+        managers = self.coordinator.single_type_managers
+        while num_blocks < max_blocks and all(
+            managers[group_id].block_pool.get_cached_block(
+                block_hashes[num_blocks], [group_id]
+            )
+            for group_id in self.prefix_probe_group_ids
         ):
             num_blocks += 1
         return num_blocks * block_size
@@ -620,75 +625,93 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
-            new_computed_blocks=new_computed_block_list,
-            num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
+        slab_reservations: dict[int, int] | None = (
+            {} if self.block_pool.slab_sharing == "prefer-exclusive" else None
         )
 
-        # Keep `reserved_blocks` free for other in-flight sequences, and an
-        # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
-        deficit = required_blocks - available_blocks
-        if full_sequence_shortfall > 0:
-            deficit = max(deficit, full_sequence_shortfall)
+        def count_blocks() -> int:
+            return self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                slab_reservations=slab_reservations,
+            )
+
+        num_blocks_to_allocate = count_blocks()
+
+        # Keep reserved blocks and the watermark free for other requests.
+        headroom = reserved_blocks + watermark_blocks
+        available_blocks = self.block_pool.get_num_free_blocks() - headroom
+        deficit = max(
+            num_blocks_to_allocate - available_blocks, full_sequence_shortfall
+        )
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None
             or any(new_computed_block_list)
-            or not self.reclaim_blocks(
-                request.request_id,
-                deficit,
-                available_blocks - watermark_blocks,
-            )
+            or not self.reclaim_blocks(request.request_id, deficit, available_blocks)
         ):
             return None
 
-        if (
-            new_computed_block_list is not self.empty_kv_cache_blocks.blocks
-            or num_external_computed_tokens > 0
-        ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            self.coordinator.allocate_new_computed_blocks(
-                request_id=request.request_id,
-                new_computed_blocks=new_computed_block_list,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
+        if slab_reservations is not None and deficit > 0:
+            # Reclaim may have changed which slabs are open.
+            num_blocks_to_allocate = count_blocks()
+            available_blocks = self.block_pool.get_num_free_blocks() - headroom
+            if num_blocks_to_allocate > available_blocks:
+                return None
+
+        budget = (
+            self.block_pool.slab_pool.limit_allocations(
+                slab_reservations, available_blocks - num_blocks_to_allocate
+            )
+            if slab_reservations is not None
+            else nullcontext()
+        )
+        with budget:
+            if (
+                new_computed_block_list is not self.empty_kv_cache_blocks.blocks
+                or num_external_computed_tokens > 0
+            ):
+                # Append the new computed blocks to the request blocks until now to
+                # avoid the case where the new blocks cannot be allocated.
+                self.coordinator.allocate_new_computed_blocks(
+                    request_id=request.request_id,
+                    new_computed_blocks=new_computed_block_list,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_external_computed_tokens=num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
+                )
+
+            new_blocks = self.coordinator.allocate_new_blocks(
+                request.request_id,
+                num_tokens_need_slot,
+                num_tokens_main_model,
+                num_encoder_tokens,
             )
 
-        new_blocks = self.coordinator.allocate_new_blocks(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_encoder_tokens,
-        )
+            # P/D: delay caching blocks if we have to recv from
+            # remote. Update state for locally cached blocks.
+            if delay_cache_blocks:
+                return self.create_kv_cache_blocks(new_blocks)
 
-        # P/D: delay caching blocks if we have to recv from
-        # remote. Update state for locally cached blocks.
-        if delay_cache_blocks:
-            return self.create_kv_cache_blocks(new_blocks)
-
-        for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
-                mgr.prepare_prefill_checkpoint(
-                    request=request,
-                    total_computed_tokens=num_local_computed_tokens
-                    + num_external_computed_tokens,
-                    num_tokens_main_model=num_tokens_main_model,
-                    prefill_end=prefill_end,
-                    retention_interval=self.coordinator.retention_interval,
-                )
+            for mgr in self.coordinator.single_type_managers:
+                if isinstance(mgr, MambaManager):
+                    mgr.prepare_prefill_checkpoint(
+                        request=request,
+                        total_computed_tokens=num_local_computed_tokens
+                        + num_external_computed_tokens,
+                        num_tokens_main_model=num_tokens_main_model,
+                        prefill_end=prefill_end,
+                        retention_interval=self.coordinator.retention_interval,
+                    )
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -801,9 +824,22 @@ class KVCacheManager:
             event.kv_cache_spec_sliding_window = sliding_window
         return events
 
-    def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        """Get the blocks of a request."""
-        return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+    def get_blocks(
+        self, request_id: str, num_tokens: int | None = None
+    ) -> KVCacheBlocks:
+        """Get the blocks of a request, only those that hold its first
+        `num_tokens` tokens if given: the rest of its last slab is left out."""
+        blocks = self.coordinator.get_blocks(request_id)
+        if num_tokens is not None:
+            blocks = tuple(
+                group_blocks[: cdiv(num_tokens, manager.block_size)]
+                if manager.kv_cache_group.blocks_per_slab > 1
+                else group_blocks
+                for group_blocks, manager in zip(
+                    blocks, self.coordinator.single_type_managers
+                )
+            )
+        return self.create_kv_cache_blocks(blocks)
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
@@ -902,12 +938,11 @@ class KVCacheManager:
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
-    def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
-        ids: list[int] = []
-        for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
-        return ids
+    def take_new_block_ids(self) -> tuple[list[int], ...]:
+        """Drain and return new attention block IDs for zeroing, per group."""
+        return tuple(
+            mgr.take_new_block_ids() for mgr in self.coordinator.single_type_managers
+        )
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
         """Re-record the request's blocks from start_token onwards for
@@ -927,17 +962,16 @@ class KVCacheManager:
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
-        for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
-            )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            for source_block, cow_block in mgr.take_pending_cow_copies():
+                copies.append(
+                    KVCacheBlockCopy(
+                        source_block.block_id, cow_block.block_id, group_id
+                    )
+                )
+                retained_blocks += (source_block, cow_block)
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:

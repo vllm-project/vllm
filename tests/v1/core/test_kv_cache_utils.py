@@ -298,13 +298,13 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == 2048
+    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (64, 32)
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_layout", "indexer_block_size"), [(None, 4096), ("BLHNC", 2304)]
+    ("kv_cache_layout", "blocks_per_slab"), [(None, 64), ("BLHNC", 36)]
 )
-def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block_size):
+def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, blocks_per_slab):
     """A block-outer pool block is whole hot rows, and indexer kernel pages
     spread out to divide it when growing it to whole pages costs more."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
@@ -337,7 +337,10 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == indexer_block_size
+    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (
+        64,
+        blocks_per_slab,
+    )
     if kv_cache_layout is not None:
         assert _pool_bytes_per_block(config, groups) == 1_049_472
 
@@ -1684,8 +1687,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert layout == KVCacheLayout.BLHNC
     groups = get_kv_cache_groups(config, specs)
     assert [group.layer_names for group in groups] == [["target"], ["draft"]]
-    widths = [g.max_num_blocks_per_req(config, 1024) for g in groups]
-    assert widths == [16, 64]
+    assert [g.max_num_blocks_per_req(config, 1024) for g in groups] == [16, 64]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=128
@@ -1719,7 +1721,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
 
 def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     """A hybrid target keeps a layer-compact layout next to a replicated draft:
-    the draft's pages are padded to the target's instead of packing blocks."""
+    the draft's blocks take the target's stride instead of packing blocks."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     config.parallel_config.decode_context_parallel_size = 4
@@ -1745,9 +1747,12 @@ def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     layout = resolve_kv_cache_layout(config, [["LBHNC", "BLHNC"]], specs.values())
     assert layout == KVCacheLayout.LBHNC
     groups = get_kv_cache_groups(config, specs)
-    assert {
-        spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
-    } == {target.page_size_bytes}
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        config, groups, num_blocks=4
+    )
+    assert {tensor.block_stride for tensor in kv_cache_config.kv_cache_tensors} == {
+        target.page_size_bytes
+    }
 
 
 def test_dcp_replicated_kpool_tail_keeps_block_interior_layout(monkeypatch):

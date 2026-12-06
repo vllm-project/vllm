@@ -176,9 +176,12 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
     max_model_len = vllm_config.model_config.max_model_len
     assert vllm_config.kv_transfer_config is not None
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    # A hybrid model's hits land on its Mamba blocks.
+    cache_config = vllm_config.cache_config
     cpu_block_size = extra_config.get(
         "block_size",
-        vllm_config.cache_config.block_size * extra_config.get("blocks_per_chunk", 1),
+        (cache_config.mamba_block_size or cache_config.block_size)
+        * extra_config.get("blocks_per_chunk", 1),
     )
     # Leave only the final token to recompute so partial-tail prefill cannot
     # dominate the cache-hit timings.
@@ -243,9 +246,10 @@ def _accuracy_test(llm: LLM, subscriber: MockSubscriber | None):
     )
     cpu_block_size = extra_config.get("block_size")
     if cpu_block_size is None:
-        # No custom offloaded block_size: offloaded blocks match GPU blocks.
-        # Use the hash block_size (cache_config.block_size) for alignment.
-        cpu_block_size = llm.llm_engine.vllm_config.cache_config.block_size
+        # No custom offloaded block_size: align to the GPU's cache hits, which
+        # land on a hybrid model's Mamba blocks.
+        cache_config = llm.llm_engine.vllm_config.cache_config
+        cpu_block_size = cache_config.mamba_block_size or cache_config.block_size
 
     if subscriber is not None:
         subscriber.get_new_cpu_stored_events()

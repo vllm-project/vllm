@@ -205,6 +205,7 @@ def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
         max_model_len=4096,
         max_num_seqs=1,
         num_gpu_blocks_override=32,
+        block_size=2 * unit,
         enable_prefix_caching=True,
         prefix_match_unit=unit,
         enforce_eager=True,

@@ -502,9 +502,15 @@ def test_pcp_query_tokens(rank):
     assert buffers.input_ids[9:].tolist() == [-1, -1, -1]
 
 
-def _group(block_size: int, replay: int = 0, dcp_sharded: bool = False):
+def _group(
+    block_size: int,
+    replay: int = 0,
+    dcp_sharded: bool = False,
+    blocks_per_slab: int = 1,
+):
     return SimpleNamespace(
         block_size=block_size,
+        blocks_per_slab=blocks_per_slab,
         prefix_replay_tokens=replay,
         dcp_sharded=dcp_sharded,
         manager_config=FullAttentionManager.config(),
@@ -559,6 +565,13 @@ def test_build_batch_layout():
     assert with_drafts.group_block_ranges == [[(1, 12)], [(12, 53)]]
     assert with_drafts.expected == batch.expected
 
+    # Each group's blocks come from slabs of their own: ten slabs of four here.
+    groups = [_group(16, blocks_per_slab=4), _group(16)]
+    batch = build_batch(
+        parse_case("c=1@640"), groups, 1000, 1000, np.random.default_rng(0)
+    )
+    assert batch.group_block_ranges == [[(4, 44)], [(11, 51)]]
+
 
 def test_jitter_kv_lens():
     """Prefixes vary, capped at the max length; queries and fresh prefills don't.
@@ -590,10 +603,8 @@ def test_bench_packed_kv_blocks():
         dtype=torch.float32,
         tokens_per_state=4,
     )
-    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
+    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0)
     storage = torch.ones(16, 2, 1, 4, 8)
-    manager_view = storage[:, 0]
-    kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
     batch = build_batch(
         parse_case("decode=1@129"),
         [new_kv_cache_group(["cache"], spec)],
@@ -601,7 +612,7 @@ def test_bench_packed_kv_blocks():
         1000,
         np.random.default_rng(0),
     )
-    caches = {"cache": kernel_view}
+    caches = {"cache": storage[:, 0]}
     zero_kv_blocks(caches, [group], batch, 16)
     allocated = torch.zeros(storage.shape[0], dtype=torch.bool)
     for begin, end in batch.group_block_ranges[0]:
@@ -609,27 +620,6 @@ def test_bench_packed_kv_blocks():
     assert not storage[allocated, 0].count_nonzero()
     assert (storage[~allocated, 0] == 1).all()
     assert (storage[:, 1] == 1).all()
-
-
-def test_padded_page_spreads_kernel_blocks():
-    """A padded page's kernel blocks sit evenly spaced, and its manager block
-    spans all of them."""
-    spec = MLAAttentionSpec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.float32,
-        tokens_per_state=4,
-        page_size_padded=4 * 48,
-    )
-    group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
-    storage = torch.arange(4 * 60.0).view(4, 60)
-    manager_view = storage.as_strided((4, 1, 4, 8), (60, 32, 8, 1))
-    kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
-    assert kernel_view[:, 0, 0, 0].tolist() == list(range(0, 4 * 60 - 12, 12))
-    manager_view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
-    assert manager_view[:, 0, 0, 0].tolist() == [0, 60, 120, 180]
-    assert manager_view[0].numel() >= 3 * 12 + 8
 
 
 def test_bench_speculative_mamba_blocks():

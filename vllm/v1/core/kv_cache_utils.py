@@ -25,6 +25,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -243,6 +244,7 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 class KVCacheBlockCopy(NamedTuple):
     src_block_id: int
     dst_block_id: int
+    kv_cache_group_id: int = 0
 
 
 class FreeKVCacheBlockQueue:
@@ -938,7 +940,9 @@ def resolve_kv_cache_block_sizes(
             f"Got group block sizes={group_block_sizes}, "
             f"prefix-cacheable={hashing_sizes}."
         )
-    has_mamba_partial_hits = partial_hash_hits_enabled(groups, hash_block_size, dcp)
+    has_mamba_partial_hits = requested is not None and partial_hash_hits_enabled(
+        groups, hash_block_size, dcp
+    )
     unsupported_managers = (
         _unsupported_fine_grained_managers(groups, hash_block_size, dcp)
         if has_mamba_partial_hits
@@ -1000,11 +1004,14 @@ def resolve_cache_hit_alignment_tokens(
     if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
         return scheduler_block_size
     manager_classes = [group.manager_cls for group in groups]
-    if partial_hash_hits_enabled(
-        groups,
-        hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
-        manager_classes,
+    if (
+        vllm_config.cache_config.prefix_match_unit is not None
+        and partial_hash_hits_enabled(
+            groups,
+            hash_block_size,
+            vllm_config.parallel_config.decode_context_parallel_size,
+            manager_classes,
+        )
     ):
         return hash_block_size
     return scheduler_block_size
@@ -1148,8 +1155,8 @@ def get_max_concurrency_for_kv_cache_config(
 ) -> float:
     """Get the maximum concurrency for the given KV cache configuration.
 
-    A request at max_model_len consumes whole blocks from each group's block
-    table, and all device groups draw those block ids from one shared pool, so
+    A request at max_model_len consumes whole slabs for each group's block
+    table, and all device groups draw those slabs from one shared pool, so
     the per-request total is the sum over groups.
 
     Host groups use a separate pool; the smaller concurrency limit applies.
@@ -1157,7 +1164,9 @@ def get_max_concurrency_for_kv_cache_config(
     num_blocks_per_request = 0
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
+        required = cdiv(
+            group.max_allocated_blocks_per_request(vllm_config), group.blocks_per_slab
+        )
         if group.host_resident:
             host_blocks_per_request += required
         else:

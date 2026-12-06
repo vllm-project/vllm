@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    GroupBlock,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -50,8 +51,8 @@ class StoreJobSink(Protocol):
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
-        fenced_block_ids: list[int] | None = None,
-        deferred_fence_block_ids: list[int] | None = None,
+        fenced_block_ids: list[GroupBlock] | None = None,
+        deferred_fence_block_ids: list[GroupBlock] | None = None,
     ) -> None:
         """Make a store job, and let the scheduler track it."""
         ...

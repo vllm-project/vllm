@@ -66,7 +66,7 @@ from vllm.v1.request import Request, RequestStatus
 
 
 class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
-    _gpu_block_pool: BlockPool
+    _gpu_block_pools: tuple[BlockPool, ...]
     _store_coord: MooncakeStoreCoordinator
 
 
@@ -98,9 +98,10 @@ def _make_bare_scheduler(
     scheduler._request_trackers = {}
     scheduler._finished_partial_tail_metas = {}
     scheduler._finished_lookahead_metas = {}
-    scheduler._gpu_block_pool = BlockPool(
+    pool = BlockPool(
         num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
     )
+    scheduler._gpu_block_pools = (pool, pool)
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
@@ -1413,9 +1414,9 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert req_meta.block_ids == ([0],)
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
-    assert scheduler._gpu_block_pool.blocks[0].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 7)]
+    assert scheduler._gpu_block_pools[0].blocks[0].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 1
     tracker = scheduler._request_trackers["req-0"]
     assert tracker.num_saved_tokens == 0
     assert tracker.has_pending_offload is True
@@ -1461,7 +1462,7 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         token_ids=list(range(prompt_tokens)),
         prefill_end_tokens=prompt_tokens,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     owned_ids = attention_ids + [50]
     pool.touch([pool.blocks[i] for i in owned_ids])
 
@@ -1514,7 +1515,10 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         )
     ] + [(1, 50, 44)]
     assert req_meta.store_job_id is not None
-    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {50, *expected}
+    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {
+        (1, 50),
+        *((0, i) for i in expected),
+    }
     assert all(pool.blocks[i].ref_cnt == 1 for i in expected + [50])
     assert scheduler._finished_partial_tail_metas == {}
 
@@ -1691,7 +1695,7 @@ def test_decode_boundary_state_offload_dropped_unclaimed():
 
     assert meta.requests == []
     assert scheduler._pinned_saves == {}
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
     assert scheduler._request_trackers["req-0"].has_pending_offload is False
 
 
@@ -1762,7 +1766,7 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert meta.requests[0].boundary_puts == [(1, 7, 16), (1, 9, 32)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 9]
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 7), (1, 9)]
 
 
 def test_boundary_state_job_pins_exact_blocks_once():
@@ -1784,24 +1788,30 @@ def test_boundary_state_job_pins_exact_blocks_once():
     ]
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 8, 9]
-    assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 7), (1, 8), (1, 9)]
+    assert [scheduler._gpu_block_pools[0].blocks[i].ref_cnt for i in (7, 8, 9)] == [
         1,
         1,
         1,
     ]
 
     scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
-    assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
+    assert [scheduler._gpu_block_pools[0].blocks[i].ref_cnt for i in (7, 8, 9)] == [
         0,
         0,
         0,
     ]
 
 
-def test_store_job_pins_current_non_null_non_mamba_blocks():
+@pytest.mark.parametrize("attention_blocks_per_slab", [1, 2])
+def test_store_job_pins_current_non_null_non_mamba_blocks(attention_blocks_per_slab):
+    """Each block is pinned and freed in its own store group's pool, also when
+    the groups' slabs hold different numbers of blocks."""
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    mamba = scheduler._gpu_block_pools[1]
+    attention = mamba.slab_pool.get_block_pool(attention_blocks_per_slab)
     scheduler._store_group_ids = (0, 1)
+    scheduler.bind_gpu_block_pools((attention, mamba))
     request = SimpleNamespace(
         all_token_ids=list(range(48)),
         block_hashes=[bytes([i]) for i in range(12)],
@@ -1835,7 +1845,6 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
             offloads=[(1, 8, 16)],
         ),
     )
-    pool = scheduler._gpu_block_pool
 
     meta = scheduler.build_connector_meta(out)
 
@@ -1844,22 +1853,15 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
     assert req_meta.block_ids == current_block_ids
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [8, 7, 2, 6]
-    assert pool.blocks[0].ref_cnt == 0
-    assert pool.blocks[5].ref_cnt == 0
-    assert [pool.blocks[i].ref_cnt for i in (21, 22, 23, 24, 25, 26)] == [
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ]
-    assert [pool.blocks[i].ref_cnt for i in (8, 7, 2, 6)] == [1, 1, 1, 1]
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 8), (0, 7), (0, 2), (0, 6)]
+    assert attention.blocks[5].ref_cnt == 0
+    assert [mamba.blocks[i].ref_cnt for i in (21, 22, 23, 24, 25, 26)] == [0] * 6
+    pinned = [mamba.blocks[8], *(attention.blocks[i] for i in (7, 2, 6))]
+    assert [block.ref_cnt for block in pinned] == [1, 1, 1, 1]
 
     scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
 
-    assert [pool.blocks[i].ref_cnt for i in (8, 7, 2, 6)] == [0, 0, 0, 0]
+    assert [block.ref_cnt for block in pinned] == [0, 0, 0, 0]
 
 
 def test_boundary_state_release_is_per_store_job():
@@ -1874,8 +1876,8 @@ def test_boundary_state_release_is_per_store_job():
 
     scheduler.update_connector_output(_make_worker_output({first_job_id: 1}))
 
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[8].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[8].ref_cnt == 1
     assert first_job_id not in scheduler._pinned_saves
     assert second_job_id in scheduler._pinned_saves
 
@@ -1888,7 +1890,7 @@ def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     assert first_job_id is not None
 
     _preempt(scheduler)
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 1
     assert first_job_id in scheduler._pinned_saves
 
     _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
@@ -1898,8 +1900,8 @@ def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     assert second.requests[0].boundary_puts == [(1, 8, 32)]
 
     scheduler.update_connector_output(_make_worker_output({first_job_id: 1}))
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
-    assert scheduler._gpu_block_pool.blocks[8].ref_cnt == 1
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[8].ref_cnt == 1
     assert second_job_id in scheduler._pinned_saves
 
 
@@ -1912,7 +1914,7 @@ def test_boundary_state_never_claimed_without_a_send_thread():
 
     assert scheduler.build_connector_meta(out).requests == []
     assert scheduler._pinned_saves == {}
-    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
+    assert scheduler._gpu_block_pools[0].blocks[7].ref_cnt == 0
 
 
 def test_decode_consumer_claims_only_decode_boundary_state():
@@ -1930,7 +1932,7 @@ def test_decode_consumer_claims_only_decode_boundary_state():
     assert meta.requests[0].boundary_puts == [(1, 9, 16)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [9]
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 9)]
 
 
 def test_resumed_partial_tail_uses_exact_boundary():
@@ -2011,7 +2013,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
         block_hashes=[b"h0", b"h1", b"h2"],
         block_ids=([0],),
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
 
     meta = scheduler.build_connector_meta(out)
 
@@ -2019,7 +2021,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
     assert store_job_id is not None
     # It leads the list, as in `pop_blocks_for_free`, so that the reversed free
     # puts it last in eviction priority.
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    assert scheduler._pinned_saves[store_job_id][0] == [(1, 7)]
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[7].ref_cnt == 1
 
@@ -2040,7 +2042,7 @@ def test_store_job_blocks_are_released_once_every_rank_reports():
         block_hashes=[b"h0", b"h1", b"h2"],
         prefill_end_tokens=48,
     )
-    pool = scheduler._gpu_block_pool
+    pool = scheduler._gpu_block_pools[0]
     assert scheduler.has_pending_push_work() is False
 
     meta = scheduler.build_connector_meta(
@@ -2088,9 +2090,8 @@ def store_scheduler() -> MooncakeStoreScheduler:
         return_value=_StubLookupClient(hit_tokens=16),
     ):
         scheduler = MooncakeStoreScheduler(config, cache)
-    scheduler.bind_gpu_block_pool(
-        BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
-    )
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    scheduler.bind_gpu_block_pools((pool,) * len(cache.kv_cache_groups))
     return scheduler
 
 
@@ -2295,7 +2296,7 @@ def _scheduled_save_case() -> tuple[
     ):
         scheduler = MooncakeStoreScheduler(config, kv_config)
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=16)
-    scheduler.bind_gpu_block_pool(pool)
+    scheduler.bind_gpu_block_pools((pool,))
     tokens = list(range(32))
     request = Request(
         "admission",

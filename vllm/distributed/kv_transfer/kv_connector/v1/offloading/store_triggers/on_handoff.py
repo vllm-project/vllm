@@ -124,7 +124,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                         block_indices=block_indices,
                     ),
                     store_output.store_spec,
-                    fenced_block_ids=[block_id],
+                    fenced_block_ids=[(group_idx, block_id)],
                 )
                 self._events_tracker.record_store(
                     req,
@@ -239,5 +239,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     block_indices=block_indices,
                 ),
                 store_output.store_spec,
-                fenced_block_ids=source_blocks,
+                fenced_block_ids=[
+                    (self._config.kv_group_configs[i].group_idx, block_ids[i])
+                    for i in accepted_groups
+                ],
             )

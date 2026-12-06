@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import heapq
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
@@ -175,6 +175,9 @@ class RetentionLeases:
         sees the resident retained set shrink.
         """
         self._retained_resident.discard(key)
+
+    def retained_keys(self) -> Set[OffloadKey]:
+        return self._retained_resident
 
     @property
     def resident_retained(self) -> int:

@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, ClassVar, NamedTuple
 
@@ -129,6 +129,11 @@ class FlexAttentionBackend(AttentionBackend):
         # Flex flattens the (B, N) block/token axes into a single token dim, which
         # only LBNHC's strides allow as a zero-copy view of the layer cache.
         return (KVCacheLayout.LBNHC,)
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        # Padding between blocks would break the flat token view too.
+        return replace(spec, block_stride_alignment=spec.page_size_bytes)
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
@@ -852,7 +857,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
-        self.cache_config = vllm_config.cache_config
 
         self.num_heads_q = self.model_config.get_num_attention_heads(
             self.parallel_config
@@ -862,6 +866,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.block_size = kv_cache_spec.block_size
         self.kv_cache_spec = kv_cache_spec
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        self.kv_cache_layer = layers[layer_names[0]]
         self.uses_paged_kv = (
             get_attn_type_from_layers(vllm_config, layer_names)
             != AttentionType.ENCODER_ONLY
@@ -1043,21 +1048,15 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks
+        # Without a KV cache there are no blocks to map.
+        num_blocks = self.kv_cache_layer.kv_cache.shape[0] if self.uses_paged_kv else 0
+        total_cache_tokens = num_blocks * block_size
 
-        assert num_gpu_blocks is not None, (
-            "FlexAttention requires num_gpu_blocks to be set"
-        )
-        total_cache_tokens = num_gpu_blocks * block_size
-
-        inverse_block_table = physical_to_logical_mapping(
-            block_table_tensor, seq_lens, block_size, num_gpu_blocks
-        )
         if self.persistent_physical_to_logical is None:
             max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
             self.persistent_physical_to_logical = torch.empty(
                 max_num_seqs,
-                num_gpu_blocks,
+                num_blocks,
                 dtype=torch.long,
                 device=self.device,
             )
@@ -1090,7 +1089,13 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             else self.persistent_kv_num_blocks
         )
 
-        copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
+        if self.uses_paged_kv:
+            copy_to_persistent(
+                self.persistent_physical_to_logical,
+                physical_to_logical_mapping(
+                    block_table_tensor, seq_lens, block_size, num_blocks
+                ),
+            )
 
         offset_tensor = common_attn_metadata.compute_num_computed_tokens()
         copy_to_persistent(self.persistent_offset_tensor, offset_tensor)

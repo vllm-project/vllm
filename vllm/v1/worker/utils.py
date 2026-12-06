@@ -18,7 +18,6 @@ from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -27,7 +26,9 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy, resolve_dcp_kv_block_size
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -36,10 +37,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
-    MambaSpec,
     create_kv_cache_views,
     get_block_table_width,
 )
+from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -114,12 +115,12 @@ class KVBlockZeroer:
         self,
         device: torch.device,
         attn_groups_iter: Iterable["AttentionGroup"],
-        kernel_block_sizes: list[int],
         static_forward_context: dict[str, Any],
-        num_blocks: int,
+        num_blocks: Sequence[int],
         runner_only_attn_layers: set[str] | None = None,
     ) -> None:
-        """Precompute the absolute-address table for the Triton zeroing kernel.
+        """Precompute the absolute-address tables for the Triton zeroing kernel,
+        one per KV cache group (`num_blocks` holds each group's block count).
 
         Each entry is the absolute byte address of a segment start on the
         GPU, so segments in different CUDA allocations work correctly.
@@ -127,62 +128,50 @@ class KVBlockZeroer:
         Per-layer views are standardized `[B, H, N, C]` with blocks at dim 0; dims
         physically outside B (separate head groups under LHBNC) each get their own
         segment. A segment's page spans everything inside its block, so under BHLNC it
-        also covers the block's other layers -- safe, since block IDs are global pool
-        indices and a newly allocated block owns its whole tile.
-
-        Block IDs from the scheduler reference logical blocks whose size
-        may differ from the kernel block size (virtual block splitting).
-        Each virtual block is represented as an independent segment so its
-        physical block stride and zeroed page span remain independent.
+        also covers the block's other layers -- safe, since a newly allocated block
+        owns its whole tile.
 
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
         self.device = device
-        self._meta: (
+        self.num_blocks = num_blocks
+        self._meta: list[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
-        ) = None
+        ] = [None] * len(num_blocks)
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
+        # Segments per KV cache group, whose block ids address only its layers.
         # Overlaid layers (packed layouts) share a base address but may have
         # different page sizes; keep the widest span per address so newly
-        # allocated blocks are fully zeroed for every overlaying group.
-        seen_ptrs: dict[int, int] = {}
-        seg_addrs: list[int] = []
-        seg_block_strides: list[int] = []
-        seg_page_sizes: list[int] = []
+        # allocated blocks are fully zeroed for every overlaying layer.
+        segments: defaultdict[
+            int, tuple[dict[int, int], list[int], list[int], list[int]]
+        ] = defaultdict(lambda: ({}, [], [], []))
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
             if not isinstance(spec, AttentionSpec):
                 continue
-            if group.kv_cache_group_id >= len(kernel_block_sizes):
+            if group.kv_cache_group_id >= len(num_blocks):
                 continue
-            kernel_bs = kernel_block_sizes[group.kv_cache_group_id]
-            assert spec.block_size % kernel_bs == 0
+            seen_ptrs, seg_addrs, seg_block_strides, seg_page_sizes = segments[
+                group.kv_cache_group_id
+            ]
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
                 kv = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv, torch.Tensor):
                     continue
-                if group.kernel_block_stride:
-                    # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
-
-                assert kv.shape[0] % num_blocks == 0, (
-                    f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
-                )
-                ratio = kv.shape[0] // num_blocks
+                assert kv.shape[0] == num_blocks[group.kv_cache_group_id], layer_name
 
                 el = kv.element_size()
                 block_stride_bytes = kv.stride(0) * el
                 assert block_stride_bytes % 4 == 0
-                assert kv.shape[0] % ratio == 0
                 outer_dims = [
                     d
                     for d in range(1, kv.ndim)
@@ -190,72 +179,68 @@ class KVBlockZeroer:
                 ]
                 outer_strides = [kv.stride(d) * el for d in outer_dims]
                 inner_dims = [d for d in range(1, kv.ndim) if d not in outer_dims]
-                kernel_page_bytes = el + sum(
+                page_bytes = el + sum(
                     (kv.shape[d] - 1) * kv.stride(d) * el for d in inner_dims
                 )
-                assert kernel_page_bytes % 4 == 0
-                logical_block_stride_bytes = block_stride_bytes * ratio
+                assert page_bytes % 4 == 0
                 for outer in iprod(*(range(kv.shape[d]) for d in outer_dims)):
-                    off_bytes = sum(i * s for i, s in zip(outer, outer_strides))
-                    assert (dp + off_bytes) % 4 == 0
-                    for virtual_index in range(ratio):
-                        addr = dp + off_bytes + virtual_index * block_stride_bytes
-                        if (idx := seen_ptrs.get(addr)) is not None:
-                            assert (
-                                seg_block_strides[idx]
-                                == logical_block_stride_bytes // 4
-                            )
-                            seg_page_sizes[idx] = max(
-                                seg_page_sizes[idx], kernel_page_bytes // 4
-                            )
-                            continue
-                        seen_ptrs[addr] = len(seg_addrs)
-                        seg_addrs.append(addr)
-                        seg_block_strides.append(logical_block_stride_bytes // 4)
-                        seg_page_sizes.append(kernel_page_bytes // 4)
+                    addr = dp + sum(i * s for i, s in zip(outer, outer_strides))
+                    assert addr % 4 == 0
+                    if (idx := seen_ptrs.get(addr)) is not None:
+                        assert seg_block_strides[idx] == block_stride_bytes // 4
+                        seg_page_sizes[idx] = max(seg_page_sizes[idx], page_bytes // 4)
+                        continue
+                    seen_ptrs[addr] = len(seg_addrs)
+                    seg_addrs.append(addr)
+                    seg_block_strides.append(block_stride_bytes // 4)
+                    seg_page_sizes.append(page_bytes // 4)
 
-        if not seg_addrs:
-            self._meta = None
-            return
-
-        max_page_size_el = max(seg_page_sizes)
-        blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
-        self._meta = (
-            torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
-            torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
-            torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
-            (max_page_size_el + blk_size - 1) // blk_size,
-            blk_size,
-            len(seg_addrs),
-        )
-
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
-            return
-        (
+        for group_id, (
+            _,
             seg_addrs,
             seg_block_strides,
             seg_page_sizes,
-            max_chunks,
-            blk_size,
-            n_segs,
-        ) = self._meta
-        n_blocks = len(block_ids)
-        idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
-        grid = (n_blocks, n_segs, max_chunks)
-        _zero_kv_blocks_kernel[grid](
-            seg_addrs,
-            seg_block_strides,
-            seg_page_sizes,
-            idx,
-            BLOCK_SIZE=blk_size,
-        )
+        ) in segments.items():
+            if not seg_addrs:
+                continue
+            max_page_size_el = max(seg_page_sizes)
+            blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
+            self._meta[group_id] = (
+                torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
+                torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
+                torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
+                (max_page_size_el + blk_size - 1) // blk_size,
+                blk_size,
+                len(seg_addrs),
+            )
+
+    def zero_block_ids(self, block_ids: Sequence[list[int]]) -> None:
+        """Zero the KV cache memory for the given block IDs of each group."""
+        for ids, meta in zip(block_ids, self._meta, strict=True):
+            if not ids or meta is None:
+                continue
+            (
+                seg_addrs,
+                seg_block_strides,
+                seg_page_sizes,
+                max_chunks,
+                blk_size,
+                n_segs,
+            ) = meta
+            idx = async_tensor_h2d(ids, device=self.device, dtype=torch.int64)
+            grid = (len(ids), n_segs, max_chunks)
+            _zero_kv_blocks_kernel[grid](
+                seg_addrs,
+                seg_block_strides,
+                seg_page_sizes,
+                idx,
+                BLOCK_SIZE=blk_size,
+            )
 
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
         if num_kv_blocks > 0:
-            self.zero_block_ids([0])
+            self.zero_block_ids([[0]] * len(self.num_blocks))
 
 
 @dataclass(eq=False, slots=True)
@@ -264,16 +249,6 @@ class AttentionGroup:
     layer_names: list[str]
     kv_cache_spec: KVCacheSpec
     kv_cache_group_id: int
-    # Set when the backend needs blocks smaller than the KV cache manager's: its
-    # block tables and KV cache views then address kernel blocks, kernel block j
-    # of block b being b * kernel_block_stride + j. The stride is set when a
-    # packed KV cache is bound (other layers' pages sit between its blocks);
-    # otherwise it stays 0 and the kernel blocks per block are used.
-    kernel_block_size: int | None = None
-    kernel_block_stride: int = 0
-    # Persistent per ubatch: CUDA graphs capture the mapped block table.
-    kernel_block_table: torch.Tensor | None = None
-    kernel_block_offsets: torch.Tensor | None = None
     # When ubatching is enabled we will have a metadata builder for each ubatch
     # so that if they use internal persistent buffers for cudagraphs, and they
     # won't have to worry about conflicting with the other ubatches.
@@ -285,51 +260,29 @@ class AttentionGroup:
         self,
         vllm_config,
         device,
-        kernel_block_size: int | None = None,
         num_metadata_builders: int = 1,
         kv_cache_group: KVCacheGroup | None = None,
     ):
         spec = self.kv_cache_spec
-        if kernel_block_size is not None and isinstance(spec, AttentionSpec):
-            # A backend in a packed KV cache group may need smaller blocks than
-            # the group is split into.
-            kernel_block_size = select_common_block_size(
-                kernel_block_size, [self.backend], [spec], [self.layer_names]
+        if isinstance(spec, AttentionSpec):
+            sizes = self.backend.get_supported_kernel_block_sizes_for_layers(
+                spec, self.layer_names
             )
-            if kernel_block_size != spec.block_size:
-                self.kernel_block_size = kernel_block_size
-        if kernel_block_size is None:
-            kv_cache_spec_builder = self.kv_cache_spec
-        else:
-            kv_cache_spec_builder = self.kv_cache_spec.copy_with_new_block_size(
-                kernel_block_size
-            )
+            if not _block_size_is_supported([sizes], spec.block_size):
+                raise ValueError(
+                    f"{self.backend.get_name()} does not support KV cache blocks "
+                    f"of {spec.block_size} tokens (supported: {sizes})."
+                )
         builder_cls = self.backend.get_builder_cls()
         builder_kwargs = {}
-        if builder_cls.requires_block_table_width or self.kernel_block_size is not None:
+        if builder_cls.requires_block_table_width:
             assert kv_cache_group is not None
-            max_num_blocks = kv_cache_group.max_num_blocks_per_req(vllm_config)
-            width = get_block_table_width(max_num_blocks, self.kv_cache_spec.block_size)
-            if kernel_block_size is not None:
-                width *= self.kv_cache_spec.block_size // kernel_block_size
-            if builder_cls.requires_block_table_width:
-                builder_kwargs["block_table_width"] = width
-        if self.kernel_block_size is not None:
-            self.kernel_block_table = torch.zeros(
-                num_metadata_builders,
-                vllm_config.scheduler_config.max_num_seqs,
-                width,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.kernel_block_offsets = torch.arange(
-                spec.block_size // self.kernel_block_size,
-                dtype=torch.int32,
-                device=device,
+            builder_kwargs["block_table_width"] = get_block_table_width(
+                kv_cache_group.max_num_blocks_per_req(vllm_config), spec.block_size
             )
         self.metadata_builders = [
             builder_cls(
-                kv_cache_spec_builder,
+                spec,
                 self.layer_names,
                 vllm_config,
                 device,
@@ -346,101 +299,14 @@ class AttentionGroup:
         **kwargs,
     ) -> Any:
         return self.get_metadata_builder(ubatch_idx).build(
-            common_prefix_len,
-            self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
-            **kwargs,
+            common_prefix_len, common_attn_metadata, **kwargs
         )
 
     def build_metadata_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
     ) -> Any:
         return self.get_metadata_builder(ubatch_idx).build_for_cudagraph_capture(
-            self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
-        )
-
-    def _with_kernel_block_table(
-        self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
-    ) -> CommonAttentionMetadata:
-        if self.kernel_block_size is None:
-            return common_attn_metadata
-        return replace(
-            common_attn_metadata,
-            block_table_tensor=self.map_to_kernel_block_table(
-                common_attn_metadata.block_table_tensor, ubatch_idx
-            ),
-        )
-
-    def map_to_kernel_block_table(
-        self, block_table: torch.Tensor, ubatch_idx: int = 0
-    ) -> torch.Tensor:
-        if self.kernel_block_size is None:
-            return block_table
-        assert self.kernel_block_table is not None
-        blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
-        rows, cols = block_table.shape
-        out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
-        torch.add(
-            self.kernel_block_offsets,
-            block_table.unsqueeze(-1),
-            alpha=self.kernel_block_stride or blocks_per_kv_block,
-            out=out.unflatten(1, (cols, -1)),
-        )
-        return out
-
-    def map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
-        """Views a packed cache in manager blocks as kernel blocks."""
-        assert self.kernel_block_size is not None
-        spec = self.kv_cache_spec
-        kernel_rows = spec.get_num_kernel_states(self.kernel_block_size)
-        if kv_cache.shape[-2] == kernel_rows:
-            return kv_cache
-        # A padded page spreads its kernel blocks evenly.
-        row_bytes = spec.num_heads * spec.state_content_size_bytes
-        page_stride = (
-            kernel_rows
-            * kv_cache.stride(-2)
-            * spec.page_size_bytes
-            // (spec.num_states * row_bytes)
-        )
-        # Token and pooled caches are written through manager-block slot
-        # mappings unless self-addressed, so only those and compressed caches
-        # (written from their block table) can be mapped.
-        if (
-            (spec.tokens_per_state <= 1 and spec.uses_slot_mapping)
-            or kv_cache.shape[1] != 1
-            or kv_cache.stride(0) % page_stride
-        ):
-            raise ValueError(
-                f"{self.backend.get_name()} needs {self.kernel_block_size}-token "
-                f"kernel blocks, which packed {spec.block_size}-token KV cache "
-                f"blocks cannot be split into. Reduce --block-size to "
-                f"{self.kernel_block_size} or set VLLM_KV_CACHE_LAYOUT to a "
-                "layer-compact layout (e.g. LBNHC)."
-            )
-        # Kernel block j of block b is b * kernel_block_stride + j. The view
-        # spans the other layers' pages between blocks (never addressing them),
-        # which ``view`` cannot express.
-        self.kernel_block_stride = kv_cache.stride(0) // page_stride
-        num_pages = (kv_cache.shape[0] - 1) * self.kernel_block_stride + (
-            kv_cache.shape[-2] // kernel_rows
-        )
-        return kv_cache.as_strided(
-            (num_pages, *kv_cache.shape[1:-2], kernel_rows, kv_cache.shape[-1]),
-            (page_stride, *kv_cache.stride()[1:]),
-        )
-
-    def map_kv_cache_to_manager_blocks(
-        self, kv_cache: torch.Tensor, num_blocks: int
-    ) -> torch.Tensor:
-        """Views a packed cache in kernel blocks as manager blocks."""
-        assert self.kernel_block_stride
-        spec = self.kv_cache_spec
-        rows = cdiv(
-            spec.page_size_bytes, spec.num_heads * spec.state_content_size_bytes
-        )
-        return kv_cache.as_strided(
-            (num_blocks, *kv_cache.shape[1:-2], rows, kv_cache.shape[-1]),
-            (kv_cache.stride(0) * self.kernel_block_stride, *kv_cache.stride()[1:]),
+            common_attn_metadata
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
@@ -467,33 +333,15 @@ def groups_with_metadata_builders(
     return [group for group in groups if group.metadata_builders]
 
 
-def map_kv_caches_to_kernel_blocks(
-    kv_caches: dict[str, torch.Tensor], attn_groups: Iterable[AttentionGroup]
-) -> dict[str, torch.Tensor]:
-    """The views to bind to layers. The manager views in `kv_caches` stay for
-    KV connectors."""
-    mapped = dict(kv_caches)
-    for group in attn_groups:
-        if group.kernel_block_size is not None:
-            mapped.update(
-                (name, group.map_kv_cache_to_kernel_blocks(kv_caches[name]))
-                for name in group.layer_names
-                if name in kv_caches
-            )
-    return mapped
-
-
 def customize_attention_spec(
     backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
 ) -> AttentionSpec:
-    """The backend's spec. Blocks larger than every kernel block size a backend
-    takes are split into kernel blocks, which packed blocks must keep whole."""
+    """The backend's spec, with the largest block size the backend supports
+    that divides the spec's."""
     spec = backend.customize_spec(spec)
-    sizes = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
-    fixed_sizes = [s for s in sizes if isinstance(s, int)]
-    if spec.block_stride_alignment is None and sizes and fixed_sizes == sizes:
-        spec = replace(spec, block_stride_alignment=MultipleOf(max(fixed_sizes)))
-    return spec
+    return spec.copy_with_new_block_size(
+        select_common_block_size(spec.block_size, [backend], [spec], [[layer_name]])
+    )
 
 
 def customize_layer_config(
@@ -597,7 +445,6 @@ def allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
     layout: KVCacheLayout,
-    kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
@@ -625,18 +472,13 @@ def allocate_kv_cache(
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
-        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
             continue
 
         views = create_kv_cache_views(
-            buf,
-            spec,
-            kv_cache_config.num_blocks_of(tensor),
-            layout,
-            tensor,
-            kernel_block_size=layer_kernel_block_size(group_id, kernel_block_sizes),
+            buf, spec, kv_cache_config.num_blocks_of(tensor), layout, tensor
         )
         kv_caches.update(zip(tensor.layers, views))
     return kv_caches
@@ -644,25 +486,14 @@ def allocate_kv_cache(
 
 def layer_spec_for_tensor(
     kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
-) -> tuple[int, KVCacheSpec]:
-    """Cache group index and per-layer spec of the layers tensor places."""
+) -> KVCacheSpec:
+    """Per-layer spec of the layers tensor places."""
     layer_name = tensor.layers[0]
-    group_id, group = next(
-        (group_id, group)
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    return next(
+        group.kv_cache_specs[layer_name]
+        for group in kv_cache_config.kv_cache_groups
         if layer_name in group.layer_names
     )
-    return group_id, group.kv_cache_specs[layer_name]
-
-
-def layer_kernel_block_size(
-    group_id: int, kernel_block_sizes: list[int] | None
-) -> int | None:
-    """Kernel block size to view the group's pages with, if it differs."""
-    kernel_block_size = None
-    if kernel_block_sizes is not None and group_id < len(kernel_block_sizes):
-        kernel_block_size = kernel_block_sizes[group_id]
-    return kernel_block_size
 
 
 def _allocate_kv_cache_buffer(raw_size: int, device: torch.device) -> torch.Tensor:
@@ -676,64 +507,6 @@ def _allocate_kv_cache_buffer(raw_size: int, device: torch.device) -> torch.Tens
     else:
         buf_size = raw_size
     return torch.zeros(buf_size, dtype=torch.int8, device=device)
-
-
-def prepare_kernel_block_sizes(
-    kv_cache_config: KVCacheConfig, attn_groups: list[list[AttentionGroup]]
-) -> list[int]:
-    """Generate kernel_block_sizes that matches each block_size.
-
-    For attention backends that support virtual block splitting,
-    use the supported block sizes from the backend.
-    For other backends (like Mamba), use the same block size (no splitting).
-
-    Args:
-        kv_cache_config: The KV cache configuration.
-        attn_groups: Attention groups indexed by KV cache group id.
-
-    Returns:
-        List of kernel block sizes for each cache group.
-
-    """
-    kernel_block_sizes = []
-    for kv_cache_gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-        if not kv_cache_group.kv_cache_specs:
-            # A PP stage holding none of the group's layers splits no blocks.
-            kernel_block_sizes.append(kv_cache_group.block_size)
-            continue
-        # All layers of a group have the same kind of spec; pick any to dispatch.
-        kv_cache_spec = next(iter(kv_cache_group.kv_cache_specs.values()))
-        if not kv_cache_spec.has_layer_views:
-            kernel_block_sizes.append(kv_cache_spec.block_size)
-        elif isinstance(kv_cache_spec, AttentionSpec):
-            # This is an attention backend that supports virtual block splitting.
-            kv_manager_block_size = kv_cache_group.block_size
-            group_backends = [g.backend for g in attn_groups[kv_cache_gid]]
-            group_specs = [g.kv_cache_spec for g in attn_groups[kv_cache_gid]]
-            group_layer_names = [g.layer_names for g in attn_groups[kv_cache_gid]]
-            # Block-outermost packing puts other layers' pages between the
-            # blocks, so they are never split group-wide.
-            selected_kernel_size = (
-                kv_manager_block_size
-                if any(
-                    t.block_stride > t.layer_stride
-                    for t in kv_cache_config.kv_cache_tensors
-                    if not set(t.layers).isdisjoint(kv_cache_group.layer_names)
-                )
-                else select_common_block_size(
-                    kv_manager_block_size,
-                    group_backends,
-                    group_specs,
-                    group_layer_names,
-                )
-            )
-            kernel_block_sizes.append(selected_kernel_size)
-        elif isinstance(kv_cache_spec, MambaSpec):
-            # This is likely Mamba or other non-attention cache, no splitting.
-            kernel_block_sizes.append(kv_cache_spec.block_size)
-        else:
-            raise NotImplementedError(f"unknown kv cache spec {kv_cache_spec}")
-    return kernel_block_sizes
 
 
 def sanity_check_mm_encoder_outputs(
@@ -899,7 +672,6 @@ def bind_kv_cache(
     forward_context: dict[str, Attention],
     runner_kv_caches: list[torch.Tensor],
     num_attn_module: int = 1,
-    layer_kv_caches: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Bind the allocated KV cache to both ModelRunner and forward context so
     that the KV cache can be used in the forward pass.
@@ -916,9 +688,6 @@ def bind_kv_cache(
         forward_context: The global forward context containing all Attention
             layers with layer names as keys.
         runner_kv_caches: The kv_cache declared by ModelRunner.
-        layer_kv_caches: The views to bind to layers when they differ from
-            kv_caches (e.g. kernel-block views). The runner keeps kv_caches,
-            which are addressed by scheduler block IDs.
 
     """
     # Bind kv_caches to ModelRunner
@@ -943,7 +712,7 @@ def bind_kv_cache(
         for layer_name in layer_names:
             runner_kv_caches.append(kv_caches[layer_name])
 
-    bind_kv_cache_to_layers(layer_kv_caches or kv_caches, forward_context)
+    bind_kv_cache_to_layers(kv_caches, forward_context)
 
 
 def bind_kv_cache_to_layers(
@@ -1017,6 +786,25 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+def copy_kv_cache_group_blocks(
+    kv_cache_config: KVCacheConfig,
+    kv_caches: Mapping[str, torch.Tensor],
+    device: torch.device,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+) -> None:
+    """Apply each KV cache group's block copies to its layer caches on `device`."""
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        copy_kv_cache_blocks_inplace(
+            [
+                kv_caches[name]
+                for name in group.layer_names
+                if name in kv_caches and kv_caches[name].device == device
+            ],
+            kv_cache_config.num_blocks_per_group()[group_id],
+            [c for c in kv_cache_block_copies if c.kv_cache_group_id == group_id],
+        )
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -1025,7 +813,7 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)[:, :2]
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -1047,28 +835,17 @@ def copy_kv_cache_blocks_inplace(
             continue
         seen.add(key)
 
-        kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
-        assert remainder == 0, (
-            f"{cache.shape[0]} kernel blocks not divisible by "
-            f"{num_blocks} scheduler blocks"
-        )
+        assert cache.shape[0] == num_blocks
         storage = cache.untyped_storage()
         storage_key = (cache.device, storage.data_ptr())
-        scheduler_block_stride = (
-            cache.stride(0) * cache.element_size() * kernel_blocks_per_block
-        )
-        if storage.nbytes() == num_blocks * scheduler_block_stride:
+        if storage.nbytes() == num_blocks * cache.stride(0) * cache.element_size():
             if storage_key in copied_storages:
                 continue
             copied_storages.add(storage_key)
-            blocks = torch.empty(0, dtype=torch.uint8, device=cache.device)
-            blocks.set_(storage)
-            blocks = blocks.view(num_blocks, -1)
-        else:
-            # Fold virtual block splitting into the shape so that dim 0 counts
-            # scheduler blocks; unflatten of dim 0 is always a view.
-            blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
-        block_views.append(blocks)
+            cache = torch.empty(0, dtype=torch.uint8, device=cache.device)
+            cache.set_(storage)
+            cache = cache.view(num_blocks, -1)
+        block_views.append(cache)
 
     if not block_views:
         return
@@ -1098,6 +875,48 @@ def copy_kv_cache_blocks_inplace(
     src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
     for blocks in block_views:
         blocks[dst] = blocks[src]
+
+
+def warmup_kv_cache_manager(runner: Any, num_blocks: int) -> KVCacheManager:
+    """The scheduler's block allocator over the first `num_blocks` blocks, for
+    hand-built scheduler outputs to hold the blocks that serving would."""
+    vllm_config = runner.vllm_config
+    kv_cache_config = replace(runner.kv_cache_config, num_blocks=num_blocks)
+    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+    block_size = math.lcm(
+        *(
+            resolve_dcp_kv_block_size(group, dcp_world_size)
+            for group in kv_cache_config.kv_cache_groups
+        )
+    )
+    kv_cache_manager = KVCacheManager(
+        kv_cache_config,
+        runner.max_model_len,
+        block_size,
+        block_size,
+        max_in_flight_tokens=vllm_config.max_in_flight_tokens,
+        enable_caching=False,
+        dcp_world_size=dcp_world_size,
+    )
+    if kv_cache_config.hisparse_host_num_blocks is not None:
+        get_hisparse_coordinator(kv_cache_manager)
+    return kv_cache_manager
+
+
+def allocate_warmup_blocks(
+    runner: Any, kv_cache_manager: KVCacheManager, request: Request, num_tokens: int
+) -> KVCacheBlocks | None:
+    """The blocks the scheduler would newly give `request` to compute `num_tokens`
+    more, or None if they do not fit. The caller advances the request."""
+    return kv_cache_manager.allocate_slots(
+        request,
+        num_tokens,
+        num_lookahead_tokens=runner.vllm_config.num_lookahead_tokens,
+        # Cross-attention blocks come with the request's first step.
+        num_encoder_tokens=0
+        if request.num_computed_tokens
+        else getattr(runner.model_state, "max_encoder_len", 0),
+    )
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

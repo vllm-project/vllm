@@ -201,7 +201,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
-    copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -741,11 +741,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 no_attn_metadata_layer_names = draft_attn_layer_names
         # Metadata builders select attention kernels that need JIT warmup.
         with self.jit_warmup_registry.activate():
-            (
-                self.attn_groups,
-                attn_cg_support,
-                self.kernel_block_sizes,
-            ) = init_attn_backend(
+            self.attn_groups, attn_cg_support = init_attn_backend(
                 self.kv_cache_config,
                 self.vllm_config,
                 self.device,
@@ -843,7 +839,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.block_tables,
                 self.input_buffers,
                 self.attn_groups,
-                self.kernel_block_sizes,
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
@@ -860,22 +855,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.compilation_config.static_forward_context,
                 self.kv_cache_config,
                 self.device,
-                self.kernel_block_sizes,
                 self.vllm_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
                 block_tables=self.block_tables,
-                # Draft groups build their own metadata, so they map the views too.
-                attn_groups=(
-                    g
-                    for groups in self.attn_groups
-                    + getattr(self.speculator, "attn_groups", [])
-                    for g in groups
-                ),
                 allocate=allocate_fn,
             )
-        self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
-        ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -897,9 +881,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
-            kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
+            num_blocks=self.kv_cache_config.num_blocks_per_group(),
         )
 
     @torch.inference_mode()
@@ -1400,9 +1383,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
+            copy_kv_cache_group_blocks(
+                self.kv_cache_config,
+                self.kv_caches_by_layer,
+                self.device,
                 scheduler_output.kv_cache_block_copies,
             )
 
@@ -2578,8 +2562,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
-        if hasattr(self, "kv_caches"):
-            self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):
             self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):

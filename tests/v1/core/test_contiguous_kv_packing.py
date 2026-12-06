@@ -25,7 +25,6 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _get_kv_cache_bytes_per_block,
-    _get_packed_kv_cache_groups,
     _pool_bytes_per_block,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
@@ -213,6 +212,44 @@ def test_replayssm_low_head_packed_alignment(layout):
         assert torch.all(state[1] == index)
 
 
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
+def test_mamba_page_holds_whole_elements_of_every_state(layout):
+    # The 2-byte state leaves the states two bytes short of a float32.
+    spec = MambaSpec(
+        block_size=16, shapes=((3,), (5,)), dtypes=(torch.float32, torch.bfloat16)
+    )
+    assert spec.page_size_bytes == 24
+    config = get_kv_cache_config_from_groups(
+        _mock_vllm_config(layout.name),
+        [new_kv_cache_group(["a0", "a1"], spec)],
+        num_blocks=4,
+    )
+    pages = allocate_kv_cache(config, torch.device("cpu"), layout)
+    for name in ("a0", "a1"):
+        states = _mamba_states(pages[name], spec)
+        assert [tuple(state.shape[1:]) for state in states] == list(spec.shapes)
+
+
+def test_padded_block_stride_stays_aligned():
+    # Nine attention blocks tile the slab of a wider, less aligned block.
+    attention = _full()
+    other = MambaSpec(
+        block_size=16,
+        shapes=((9 * attention.page_size_bytes + 4,),),
+        dtypes=(torch.int8,),
+    )
+    groups = [
+        new_kv_cache_group(["attention"], attention, blocks_per_slab=9),
+        new_kv_cache_group(["other"], other),
+    ]
+    config = get_kv_cache_config_from_groups(
+        _mock_vllm_config("LBNHC"), groups, num_blocks=4
+    )
+    attention_tensor, other_tensor = config.kv_cache_tensors
+    assert attention_tensor.block_stride % 16 == 0
+    assert attention_tensor.block_stride * 9 == other_tensor.block_stride
+
+
 def test_generic_mamba_keeps_unaligned_packed_layout():
     spec = MambaSpec(
         block_size=16,
@@ -323,6 +360,7 @@ def _shared_layout_config():
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.speculative_config = None
     config.model_config.max_model_len = 16
+    config.max_in_flight_tokens = 16
     config.model_config.get_total_num_hidden_layers.return_value = 64
     config.model_config.get_total_num_kv_heads.return_value = 2
     config.model_config.get_num_kv_heads.return_value = 2
@@ -500,115 +538,6 @@ class TestCSALinearGrouping:
         # group cache hits remain on the 256-token scheduler boundary.
         assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (256, 4)
 
-    @pytest.mark.parametrize("wide", ["unbalanced_attention", "unsplittable_state"])
-    def test_mamba_split_measures_the_block_the_other_groups_already_force(self, wide):
-        """Whatever fixes the block stride -- a bucket with unequal layer counts
-        per page size, which is emitted whole, or a single-layer state that
-        cannot be split at all -- the mamba layers must be sized against it.
-        Sizing them against a narrower bucket splits them past what the block
-        already fits, spending a pool block per extra group for no saving."""
-        config = _mock_vllm_config("BLNHC")
-        config.speculative_config = None
-        specs = {}
-        if wide == "unbalanced_attention":
-            for i in range(3):
-                specs[f"wide.{i}"] = full_layer(_mla(1024))
-            specs["wide.odd"] = full_layer(_mla(800))
-        else:
-            specs["wide.state"] = MambaManager.layer_config(
-                MambaSpec(
-                    block_size=16,
-                    shapes=((51_200,),),
-                    dtypes=(torch.bfloat16,),
-                    tp_replicated=True,
-                )
-            )
-        # Mixed and balanced, but far narrower than the bucket above.
-        for i in range(10):
-            specs[f"narrow.a.{i}"] = full_layer(
-                AttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=8, dtype=torch.uint8
-                )
-            )
-            specs[f"narrow.b.{i}"] = full_layer(
-                AttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=16, dtype=torch.uint8
-                )
-            )
-        for i in range(100):
-            specs[f"gdn.{i}"] = MambaManager.layer_config(
-                MambaSpec(block_size=16, shapes=((512,),), dtypes=(torch.bfloat16,))
-            )
-
-        groups = _get_packed_kv_cache_groups(config, specs)
-        assert groups is not None
-        gdn = [g for g in groups if g.layer_names[0].startswith("gdn.")]
-
-        assert _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) == sum(
-            specs[name].spec.page_size_bytes
-            for name in specs
-            if name.startswith("wide.")
-        )
-        # That block holds every GDN state at once, so the repeat pattern alone
-        # decides the split; the cap must not add groups on top of it.
-        assert len(gdn) == 10
-
-
-class TestSlidingWindowBucketCap:
-    def test_sliding_window_bucket_is_capped_at_the_main_page(self):
-        """DeepSeek-V4.1 shape: 43 sliding-window MLA caches beside an
-        unbalanced 8-layer paged MLA bucket. Left whole, the SWA bucket would
-        set the block width and the MLA group would fill under a third of
-        every block; capped, it splits into groups no wider than the MLA
-        page."""
-        config = _shared_layout_config()
-        specs: dict[str, KVCacheLayerConfig] = {}
-        for layer, ratio in ((2, 2), (8, 2), (14, 2), (20, 1)):
-            specs[f"layers.{layer}.attn"] = full_layer(
-                MLAAttentionSpec(
-                    block_size=128,
-                    num_kv_heads=1,
-                    head_size=584,
-                    dtype=torch.uint8,
-                    tokens_per_state=ratio,
-                    alignment=576,
-                )
-            )
-            specs[f"layers.{layer}.idx"] = full_layer(
-                MLAAttentionSpec(
-                    block_size=128,
-                    num_kv_heads=1,
-                    head_size=132,
-                    dtype=torch.uint8,
-                    tokens_per_state=ratio,
-                    alignment=576,
-                )
-            )
-        for layer in range(43):
-            specs[f"layers.{layer}.swa"] = sliding_window_layer(
-                MLAAttentionSpec(
-                    block_size=64,
-                    num_kv_heads=1,
-                    head_size=584,
-                    dtype=torch.uint8,
-                    alignment=576,
-                ),
-                sliding_window=128,
-            )
-        groups = get_kv_cache_groups(config, specs)
-        pages = _pages(groups)
-        main = next(g for g in groups if "layers.2.attn" in g.layer_names)
-        main_bytes = sum(pages[n] for n in main.layer_names)
-        assert _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) == main_bytes
-        swa_groups = [g for g in groups if g.layer_names[0].endswith(".swa")]
-        per_group = main_bytes // pages["layers.0.swa"]
-        assert len(swa_groups) == -(-43 // per_group)
-        for g in swa_groups:
-            assert sum(pages[n] for n in g.layer_names) <= main_bytes
-        assert sorted(n for g in swa_groups for n in g.layer_names) == sorted(
-            f"layers.{i}.swa" for i in range(43)
-        )
-
 
 class TestDensePacking:
     def test_bytes_per_block_is_largest_group(self):
@@ -750,16 +679,20 @@ class TestDensePacking:
         for i, name in enumerate(list(g1)[1:], start=1):
             assert (views[name][0].to(torch.int32) == i + 1).all()
 
-    def test_layer_compact_layout_rejected_for_overlaid_groups(self):
-        # swa.3 and swa.4 would share the regions of the idx layers, whose block
-        # stride differs, so a layer-compact layout is refused.
-        groups, _, _ = _mixed_page_groups(n_swa=5)
-        with pytest.raises(
-            ValueError, match="cannot express this model's mixed page sizes"
-        ):
-            get_kv_cache_config_from_groups(
-                _mock_vllm_config("LBNHC"), groups, NUM_BLOCKS
-            )
+    def test_layer_compact_overlay_widens_the_narrower_layers(self):
+        # swa.3 and swa.4 share the regions of the idx layers, whose page is
+        # smaller, so the idx layers take the swa block stride.
+        groups, g1, g2 = _mixed_page_groups(n_swa=5)
+        config = get_kv_cache_config_from_groups(
+            _mock_vllm_config("LBNHC"), groups, NUM_BLOCKS
+        )
+        strides = {
+            name: tensor.block_stride
+            for tensor in config.kv_cache_tensors
+            for name in tensor.layers
+        }
+        assert len({strides[name] for name in g2}) == 1
+        assert all(strides[name] == strides["swa.0"] for name in g1)
 
     def test_layer_compact_overlay_follows_the_placement_order(self):
         # Layers with the same spec are placed together, so mla.0, idx.0, mla.1,
@@ -901,8 +834,9 @@ class TestSWABoundedReplayGrouping:
         # The worker reads the replay window off the (packed) group specs to
         # arm the window clamp; the wrapper must forward it like cacheability.
         assert sorted((g.prefix_cacheable, g.prefix_replay_tokens) for g in groups) == [
-            (False, 128)
-        ] * 4 + [(True, 0)]
+            (False, 128),
+            (True, 0),
+        ]
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         manager = KVCacheManager(
             generate_scheduler_kv_cache_config([kv_cache_config]),

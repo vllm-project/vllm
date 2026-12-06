@@ -844,10 +844,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     continue
                 copy = replace(group, metadata_builders=[])
                 copy.create_metadata_builders(
-                    self.vllm_config,
-                    self.device,
-                    group.kernel_block_size,
-                    kv_cache_group=kv_cache_group,
+                    self.vllm_config, self.device, kv_cache_group=kv_cache_group
                 )
                 copies.append(copy)
             own_groups.append(copies)
