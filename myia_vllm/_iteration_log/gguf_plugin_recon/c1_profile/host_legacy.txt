@@ -1,0 +1,22 @@
+span 1155.4 ms
+  cudaGraphLaunch                 149.9 ms     156x   13.0% of span
+  cudaLaunchKernel                 66.4 ms    1467x    5.7% of span
+  cuLaunchKernelEx                 40.1 ms    1159x    3.5% of span
+  cudaMemcpyAsync                  29.9 ms     676x    2.6% of span
+  cudaEventRecordWithFlags          2.8 ms     508x    0.2% of span
+  cudaStreamIsCapturing             1.9 ms    1312x    0.2% of span
+  cudaEventQuery                    1.2 ms     256x    0.1% of span
+  cudaEventSynchronize              1.0 ms     126x    0.1% of span
+  graph launches 156, median gap between launches 7.63 ms
+  top host ops (inclusive, may nest):
+       581.2 ms  execute_context_0(0)_generation_1(1)
+        57.2 ms  aten::copy_
+        55.3 ms  aten::index
+        54.6 ms  vllm::_fused_mul_mat_gguf
+        41.6 ms  aten::to
+        40.0 ms  aten::fill_
+        39.2 ms  aten::_to_copy
+        37.3 ms  _C_gguf::ggml_mul_mat_vec_a8
+        29.6 ms  aten::arange
+        26.3 ms  aten::slice
+exit=0
