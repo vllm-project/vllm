@@ -9,13 +9,16 @@ runs such a layer itself (`_MoEDraftLayer` in `solospec_draft.py`): the
 layer's norm and gate, then `SharedRoutingMoE`, which selects the set and runs
 the layer's routed experts on it (`RoutedExperts.forward_modular`) and the
 layer's shared expert, or both in the fused kernels of
-`nvidia/solospec_fused_moe.py`. The target's layers and its passes are
-unchanged.
+`nvidia/solospec_fused_moe.py`. The target's layers are unchanged.
 
 `forward_modular` needs an expert kernel that takes the selected experts, so
 with shared routing Nemotron-H builds its MoE layers with
 `SoloSpecGroupedTopKRouter`, which asks the layer for such a kernel. The
-target's own passes then use that kernel too.
+target's own passes, verification included, then use that kernel too. A layer
+that would otherwise get a kernel that selects the experts itself
+(Nemotron-3.5-Super on SM100) thus verifies with another expert kernel than
+without shared routing, also when its draft pass falls back to per-token
+routing (`shared_routing_moe`).
 """
 
 from typing import TYPE_CHECKING
