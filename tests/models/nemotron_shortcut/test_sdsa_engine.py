@@ -35,12 +35,12 @@ rng = random.Random(0)
 # Two prompts of at most K tokens, and one of 3K tokens, prefilled in chunks.
 # The last token id is the image token, so the prompts do not use it.
 PROMPTS = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (300, K - 8, 3000)]
-# Decode context parallelism: two long prompts and a short one, two that share
-# the first one's prefix, and more past K tokens.
+# Decode context parallelism: two long prompts and a short one, two that extend
+# the first one (as a next turn does), and more past K tokens. By default the
+# prefix cache keeps the GDP layers' state only where a request is expected to
+# resume, such as the last block boundary of a prompt, not at every block.
 LONG = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (3000, 2500, 300)]
-SHARED = [
-    LONG[0][:2560] + [rng.randrange(VOCAB - 1) for _ in range(n)] for n in (99, 120)
-]
+SHARED = [LONG[0] + [rng.randrange(VOCAB - 1) for _ in range(n)] for n in (99, 120)]
 MORE = [
     [rng.randrange(VOCAB - 1) for _ in range(rng.randrange(K, 3 * K))]
     for _ in range(12)
@@ -186,8 +186,8 @@ def long_then_shared(llm) -> list:
     """LONG[1] alone for one token, for its prompt logprobs (prefill rows:
     alone, its chunks are the same in every run); then 8 greedy tokens of each
     of LONG[0], LONG[2] and MORE (chunked prefill, decode); then of SHARED,
-    which hit LONG[0]'s cached prefix and prefill in one step past the prefill
-    gather's capacity under DCP (so in two gather rounds)."""
+    which both hit LONG[0]'s cached prompt and prefill side by side past the
+    prefill gather's capacity under DCP (so in two gather rounds)."""
     alone = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
     outputs = llm.generate([{"prompt_token_ids": LONG[1]}], alone)
     greedy = SamplingParams(temperature=0, max_tokens=8, logprobs=1)
