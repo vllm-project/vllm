@@ -207,7 +207,12 @@ class SchedulerOffloadConfig(NamedTuple):
             and spec.tokens_per_hash % dcp_world_size == 0
         )
 
-        if retention_interval is not None:
+        if retention_interval is not None and retention_interval != 0:
+            if kv_cache_config.has_mamba_layers:
+                raise ValueError(
+                    f"prefix_cache_retention_interval ({retention_interval}) "
+                    "must be 0 or None for models with Mamba KV cache groups."
+                )
             if retention_interval < 0:
                 raise ValueError(
                     f"prefix_cache_retention_interval "
