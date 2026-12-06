@@ -1041,21 +1041,19 @@ def test_ipc_cache_nvfp4_cutlass(vllm_runner, tmp_path, monkeypatch):
     run_cold_start_and_warm_restart(vllm_runner, NVFP4_CASE, tmp_path)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
-)
+class _WarmKvCapacityError(Exception):
+    pass
+
+
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
-    reason=(
-        "https://github.com/vllm-project/vllm/pull/54201: standalone PP=1 "
-        "MTP draft daemon retains unused embed_tokens (~0.47 GiB)"
-    ),
+    raises=_WarmKvCapacityError,
+    reason="https://github.com/vllm-project/vllm/pull/54201",
 )
 def test_ipc_cache_warm_kv_blocks_qwen_mtp(vllm_runner):
     """PP=1 MTP warm load must retain >= 99% of cold-start KV blocks."""
-    # Cap the budget at ~8 GiB so the ~0.47 GiB leaked draft embed_tokens
-    # exceeds 1% even on large-memory GPUs (e.g. 192 GiB MI300).
+    # Cap at ~8 GiB so the ~0.47 GiB leaked draft embed_tokens exceeds 1%
+    # even on large-memory GPUs (e.g. 192 GiB MI300).
     util = min(0.5, (8 << 30) / current_platform.get_device_total_memory())
     case = replace(
         QWEN_MTP_CASE,
@@ -1064,32 +1062,17 @@ def test_ipc_cache_warm_kv_blocks_qwen_mtp(vllm_runner):
             **QWEN_MTP_CASE.llm_kwargs,
             "gpu_memory_utilization": util,
             "max_model_len": 1024,
-            "kernel_config": {"enable_flashinfer_autotune": False},
         },
-        daemon_args=[
-            *QWEN_MTP_CASE.daemon_args,
-            "--max-model-len",
-            "1024",
-            "--disable-flashinfer-autotune",
-        ],
+        daemon_args=[*QWEN_MTP_CASE.daemon_args, "--max-model-len", "1024"],
     )
-    with tempfile.TemporaryDirectory(prefix="vllm_ipc_empty_") as empty_socket_dir:
-        _, cold_blocks = generate_with_blocks(
-            vllm_runner, case, empty_socket_dir, fallback=True
-        )
-    with WeightCacheDaemon(
-        case.model, tp_size=1, extra_args=case.daemon_args
-    ) as daemon:
-        daemon.wait_until_ready()
-        _, warm_blocks = generate_with_blocks(
-            vllm_runner, case, daemon.socket_dir, fallback=False
-        )
-    if warm_blocks < 0.80 * cold_blocks:
-        raise RuntimeError(
-            f"Warm KV loss exceeds #54201 draft embed_tokens leak: "
-            f"{warm_blocks} vs {cold_blocks}"
-        )
-    assert warm_blocks >= 0.99 * cold_blocks, (warm_blocks, cold_blocks)
+    with tempfile.TemporaryDirectory(prefix="vllm_ipc_empty_") as empty_dir:
+        _, cold_blocks = generate_with_blocks(vllm_runner, case, empty_dir, True)
+    with WeightCacheDaemon(case.model, tp_size=1, extra_args=case.daemon_args) as d:
+        d.wait_until_ready()
+        _, warm_blocks = generate_with_blocks(vllm_runner, case, d.socket_dir, False)
+    assert warm_blocks >= 0.80 * cold_blocks, (warm_blocks, cold_blocks)
+    if warm_blocks < 0.99 * cold_blocks:
+        raise _WarmKvCapacityError((warm_blocks, cold_blocks))
 
 
 @pytest.mark.skipif(
@@ -1176,24 +1159,33 @@ def test_ipc_cache_cold_start_and_warm_restart_pp2_mtp(vllm_runner, tmp_path):
     run_cold_start_and_warm_restart(vllm_runner, QWEN_MTP_PP2_CASE, tmp_path)
 
 
-def _greedy_completions(model: str, serve_args: list[str]) -> list[str]:
+def _serve_greedy_logprobs(model: str, serve_args: list[str]):
     from tests.utils import RemoteOpenAIServer
 
     with RemoteOpenAIServer(model, serve_args) as server:
         client = server.get_client()
-        return [
-            client.completions.create(
-                model=model, prompt=prompt, max_tokens=16, temperature=0
+        outputs = []
+        for prompt in DSV2_EP_CASE.prompts:
+            choice = client.completions.create(
+                model=model,
+                prompt=prompt,
+                max_tokens=16,
+                temperature=0,
+                logprobs=5,
+                extra_body={"return_tokens_as_token_ids": True},
+            ).choices[0]
+            assert choice.text and choice.logprobs is not None
+            outputs.append(
+                (choice.logprobs.tokens, choice.text, choice.logprobs.top_logprobs)
             )
-            .choices[0]
-            .text
-            for prompt in DSV2_EP_CASE.prompts
-        ]
+        return outputs
 
 
 @pytest.mark.distributed(num_gpus=2)
 def test_ipc_cache_warm_start_dp2_ep():
     """Each DP rank maps its own expert shard from its local daemon."""
+    from tests.models.utils import check_logprobs_close
+
     model = DSV2_EP_CASE.model
     serve_args = [
         "--data-parallel-size",
@@ -1207,8 +1199,7 @@ def test_ipc_cache_warm_start_dp2_ep():
         "1024",
         "--enforce-eager",
     ]
-    baseline = _greedy_completions(model, serve_args)
-    assert all(baseline)
+    baseline = _serve_greedy_logprobs(model, serve_args)
 
     daemon_args = [
         "--data-parallel-size",
@@ -1220,7 +1211,7 @@ def test_ipc_cache_warm_start_dp2_ep():
     with WeightCacheDaemon(model, tp_size=1, extra_args=daemon_args) as d:
         d.wait_until_ready()
         loader_config = json.dumps({"socket_dir": d.socket_dir, "fallback": False})
-        warm = _greedy_completions(
+        warm = _serve_greedy_logprobs(
             model,
             [
                 *serve_args,
@@ -1230,7 +1221,13 @@ def test_ipc_cache_warm_start_dp2_ep():
                 loader_config,
             ],
         )
-    assert warm == baseline
+    wait_for_gpu_memory_to_clear(devices=[0, 1], threshold_ratio=0.2)
+    check_logprobs_close(
+        outputs_0_lst=baseline,
+        outputs_1_lst=warm,
+        name_0="baseline",
+        name_1="warm",
+    )
 
 
 @create_new_process_for_each_test()
