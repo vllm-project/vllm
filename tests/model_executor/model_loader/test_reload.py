@@ -1825,6 +1825,78 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
 
 
+def test_hadamard_transform_normalizes_again_after_reload(dist_init):
+    """Reloading weights in place keeps data_ptr(), so scaled_data_ptrs must
+    be cleared per load/reload pass without double-scaling shared tensors."""
+    import vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors  # noqa: F401, E501
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear import (  # noqa: E501
+        CompressedTensorsLinearTransformMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.module import (  # noqa: E501
+        HadamardTransform,
+    )
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        record_metadata_for_reloading,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.parameter import SharedWeightParameter
+
+    shared_key = object()
+
+    def _make_transform_linear() -> tuple[torch.nn.Module, HadamardTransform]:
+        transform = HadamardTransform.__new__(HadamardTransform)
+        torch.nn.Module.__init__(transform)
+        transform.weight = SharedWeightParameter(weight_loader=default_weight_loader)
+        transform.weight.add_partition(0, shared_key, (4, 4))
+        transform.weight.partitions[0].data.fill_(1.0)
+        method = CompressedTensorsLinearTransformMethod.__new__(
+            CompressedTensorsLinearTransformMethod
+        )
+        method.quant_method = SimpleNamespace(
+            requires_device_loading=False,
+            supports_pre_processed_weights=True,
+            process_weights_after_loading=lambda _: None,
+        )
+        linear = torch.nn.Module()
+        linear.quant_method = method
+        linear.transform = transform
+        return linear, transform
+
+    class _TwoTransformModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin0, self.t0 = _make_transform_linear()
+            self.lin1, self.t1 = _make_transform_linear()
+
+        def load_weights(self, value: float) -> None:
+            self.t0.weight.partitions[0].data.fill_(value)
+
+    model = _TwoTransformModel()
+    assert model.t0.weight.partitions[0].data.data_ptr() == (
+        model.t1.weight.partitions[0].data.data_ptr()
+    )
+    ptr_before = model.t0.weight.partitions[0].data.data_ptr()
+    config = SimpleNamespace(
+        dtype=torch.float32,
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
+        hf_config=SimpleNamespace(tie_word_embeddings=False),
+    )
+
+    record_metadata_for_reloading(model)
+    model.load_weights(1.0)
+    process_weights_after_loading(model, config, torch.device("cpu"))
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 0.5
+
+    start_reload(model)
+    model.load_weights(2.0)
+    finish_reload(model, config, torch.device("cpu"))
+    assert model.t0.weight.partitions[0].data.data_ptr() == ptr_before
+    assert model.t0.weight.partitions[0].data[0, 0].item() == 1.0
+
+
 def _loaded_model() -> _TwoLayerModel:
     model = _TwoLayerModel()
     model.load_weights([("a.weight", _full(1.0)), ("b.weight", _full(2.0))])

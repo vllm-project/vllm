@@ -26,10 +26,15 @@ def weight_update_active() -> bool:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.module import (  # noqa: E501
+        HadamardTransform,
+    )
+
     if reloads_directly(model):
         begin_direct_reload(model)
     else:
         initialize_layerwise_reload(model)
+    HadamardTransform.scaled_data_ptrs.clear()
     _weight_update_active = True
 
 
