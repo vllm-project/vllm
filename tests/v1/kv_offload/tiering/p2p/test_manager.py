@@ -18,7 +18,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import (
+    elapse_p2p_retention_window,
+    make_offloading_config,
+)
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
@@ -159,6 +162,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._data_plane_faults = {}
     mgr._kv_to_session = {}
     mgr._unbound_stores = {}
+    mgr._skipped_prefill_ids = set()
     mgr._reaped_stores = {}
     mgr._unbound_store_timeout_s = _UNBOUND_STORE_TIMEOUT_S
     mgr._failed_serve_ctxs = []
@@ -203,6 +207,7 @@ def _init_offloading_spec() -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
         config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
+        async_init=False,
         blocks_per_chunk=1,
     )
 
@@ -2701,6 +2706,7 @@ class TestBindHostPortDefaults:
             ),
         )
         spec = SimpleNamespace(
+            async_init=False,
             blocks_per_chunk=1,
             config=SimpleNamespace(
                 parallel=SimpleNamespace(data_parallel_index=dp_index)
@@ -3721,7 +3727,7 @@ def drain_transports():
 
 
 @pytest.fixture
-def drain_peers(monkeypatch, drain_transports, manager_lock):
+def drain_peers(monkeypatch, drain_transports, manager_lock, request):
     """Real managers and sessions; only the wire transports are in memory."""
     init_none_hash(sha256)
     a = _LoopbackControl("A:1")
@@ -3736,20 +3742,90 @@ def drain_peers(monkeypatch, drain_transports, manager_lock):
         manager_module, "NixlTransport", lambda *_, **__: next(transports)
     )
     spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec = CPUOffloadingSpec(make_offloading_config())
+    second_spec.async_init = getattr(request, "param", False)
     peers = [
         P2PSecondaryTierManager(
-            spec,
+            peer_spec,
             _parent_ctx(memoryview(bytearray(65536)), manager_lock),
             host=host,
             port=port,
         )
-        for host, port in [("A", 1), ("B", 2)]
+        for peer_spec, host, port in [(spec, "A", 1), (second_spec, "B", 2)]
     ]
     try:
         yield peers
     finally:
         for peer in peers:
             peer.shutdown()
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch):
+    decoder, prefiller = drain_peers
+    prefill = ReqContext(
+        req_id="prefill", kv_transfer_params=_remote_decoder_kv_params()
+    )
+    assert not prefiller.on_new_request(prefill).receives_stores
+    prefiller.on_request_finished(prefill)
+    elapse_p2p_retention_window(monkeypatch)
+    list(prefiller.get_finished_jobs())
+
+    decode = ReqContext(
+        req_id="decode", kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+    )
+    decoder.on_new_request(decode)
+    prefiller.start_background_init()
+    prefiller._finish_background_init()
+    for _ in range(3):
+        list(decoder.get_finished_jobs())
+        list(prefiller.get_finished_jobs())
+    decoder.submit_load(
+        TieringTransferJob(
+            1,
+            decode,
+            [OffloadKey(b"key")],
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: (list(keys), np.array([0])),
+        )
+    )
+    list(prefiller.get_finished_jobs())
+    assert list(decoder.get_finished_jobs()) == [JobResult(1, False)]
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_p2p_registration_only_enables_new_requests(drain_peers):
+    ready, warming = drain_peers
+    old = ReqContext(
+        req_id="old",
+        kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+        | _remote_decoder_kv_params(),
+    )
+    new = ReqContext(
+        req_id="new",
+        kv_transfer_params=_remote_prefiller_kv_params("A", 1)
+        | _remote_decoder_kv_params(),
+    )
+    key = OffloadKey(b"key")
+
+    # A ready sibling can populate routing metadata on the same request.
+    assert ready.on_new_request(old).receives_stores
+    assert not warming.on_new_request(old).receives_stores
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.start_background_init()
+    warming._finish_background_init()
+    assert warming.is_ready()
+    assert warming.lookup(key, old) is LookupResult.MISS
+    warming.submit_store(
+        TieringTransferJob(1, old, [key], is_promotion=False, chunk_ids=np.array([0]))
+    )
+    assert list(warming.get_finished_jobs()) == [JobResult(1, False)]
+    assert warming.on_new_request(new).policy is OffloadPolicy.REQUEST_LEVEL
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(old)
+    assert warming.lookup(key, new) is LookupResult.HIT
+    warming.on_request_finished(new)
+    ready.on_request_finished(old)
 
 
 @pytest.mark.parametrize("bound", [False, True])

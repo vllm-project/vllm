@@ -325,6 +325,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
                 f"defer_write_release: key {key!r} is not a pending write"
             )
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._deferred_release_chunk_ids.add(chunk.chunk_id)
             chunk_ids.append(chunk.chunk_id)
         if chunk_ids and self.events is not None:
@@ -514,6 +515,11 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+
+    @override
+    def on_workers_ready(self) -> None:
+        for tier in self.secondary_tiers:
+            tier.start_background_init()
 
     @property
     @override
