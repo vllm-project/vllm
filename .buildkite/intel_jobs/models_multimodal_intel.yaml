@@ -114,9 +114,8 @@ steps:
   - vllm/
   - tests/models/multimodal
   commands:
-    - cd tests
     - >-
-      pytest -v -s models/multimodal/generation/test_vit_cudagraph.py -m core_model
+      pytest -v -s tests/models/multimodal/generation/test_vit_cudagraph.py -m core_model
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[kimi_k3]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[kimi_k3]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[minimax_m3]"
