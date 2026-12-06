@@ -423,6 +423,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._recving_transfers = defaultdict(list)
         w._is_hma_required = False
         w.remote_group_ids = {}
+        w._remote_dcp_replicated_groups = {}
+        w._remote_dcp_sharding_signatures = {}
         w.xfer_stats = NixlKVConnectorStats()
         w._has_packed_cache = False
         w._reqs_to_process = set()

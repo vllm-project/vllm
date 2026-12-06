@@ -306,6 +306,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
             num_tokens = meta.remote.num_tokens if not dcp_active else None
+            replicated_groups = (
+                getattr(self, "_remote_dcp_replicated_groups", {}).get(
+                    engine_id, self._dcp_replicated_groups
+                )
+                if dcp_active
+                else ()
+            )
 
             def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
                 """Our blocks of a cache group and the remote rank's blocks
@@ -316,7 +323,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 ranks = source_ranks[group]
                 # Every remote rank holds a DCP-replicated group whole: read
                 # it from one.
-                replicated = dcp_active and group in self._dcp_replicated_groups
+                replicated = dcp_active and group in replicated_groups
                 if rank not in ranks or (
                     replicated and rank != ranks[self.tp_rank % len(ranks)]
                 ):

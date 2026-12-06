@@ -97,6 +97,8 @@ class _RecordingNixl:
         self.dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
+        self.remote_agents_added: list[bytes] = []
+        self.remote_agents_removed: list[str] = []
         self._next_handle = 1
 
     def get_reg_descs(self, caches_data, mem_type):
@@ -122,7 +124,8 @@ class _RecordingNixl:
         return handle
 
     def add_remote_agent(self, metadata):
-        return "remote-agent"
+        self.remote_agents_added.append(metadata)
+        return f"remote-agent-{len(self.remote_agents_added)}"
 
     def make_prepped_xfer(
         self, op, local_handle, local_ids, remote_handle, remote_ids, notif_msg=None
@@ -166,7 +169,7 @@ class _RecordingNixl:
         return {}
 
     def remove_remote_agent(self, agent):
-        pass
+        self.remote_agents_removed.append(agent)
 
 
 def _make_packed_mla_view_worker(
@@ -1367,6 +1370,9 @@ def _make_remote_meta(
         region_members=worker.region_members,
         region_group_ids=region_group_ids,
         layer_group_ids=layer_group_ids,
+        group_dcp_sharded=[
+            g.dcp_sharded for g in worker.kv_cache_config.transfer_groups
+        ],
     )
 
 
@@ -1927,6 +1933,486 @@ def test_dcp_rejects_different_logical_block_sizes():
         worker.add_remote_agent(
             meta_r, remote_tp_rank=0, remote_tp_size=2, remote_dcp_size=2
         )
+
+
+def _make_dcp_draft_worker(
+    engine_id: str,
+    *,
+    tp_size: int = 2,
+    tp_rank: int = 0,
+    dcp_size: int = 1,
+    draft_dcp_sharded: bool = True,
+    draft_mla: bool = True,
+    draft_manager=None,
+    layers: tuple[str, ...] = ("target", "draft"),
+    group_order: tuple[str, ...] = ("target", "draft"),
+    pp_size: int = 1,
+    worker_cls: type[NixlPullConnectorWorker] | type[NixlPushConnectorWorker] = (
+        NixlPullConnectorWorker
+    ),
+    num_blocks: int = 6,
+):
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+    block_size, head_size = 4, 8
+    page = block_size * head_size
+    specs: dict[str, AttentionSpec] = {
+        "target": MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=head_size,
+            dtype=torch.uint8,
+        ),
+        "draft": (
+            MLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=head_size,
+                dtype=torch.uint8,
+                dcp_sharded=draft_dcp_sharded,
+            )
+            if draft_mla
+            else AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=head_size,
+                head_size_v=0,
+                dtype=torch.uint8,
+                dcp_sharded=draft_dcp_sharded,
+            )
+        ),
+    }
+    draft_mgr = (
+        draft_manager
+        if draft_manager is not None
+        else SlidingWindowManager.config(sliding_window=8)
+    )
+    mgr_by_name = {"target": FullAttentionManager.config(), "draft": draft_mgr}
+    vllm_config = create_vllm_config(block_size=block_size, kv_role="kv_both")
+    vllm_config.cache_config.enable_prefix_caching = False
+    vllm_config.parallel_config.tensor_parallel_size = tp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+
+    raw = {n: torch.zeros(num_blocks * page, dtype=torch.uint8) for n in layers}
+    caches = {n: t.view(num_blocks, 1, block_size, head_size) for n, t in raw.items()}
+    if pp_size == 1 and set(layers) == set(group_order):
+        groups = get_kv_cache_groups(
+            vllm_config,
+            {n: KVCacheLayerConfig(mgr_by_name[n], specs[n]) for n in group_order},
+        )
+        for g in groups:
+            g.manager_cls.max_allocated_blocks_per_request(
+                g.manager_config, g.block_size, g.dcp_sharded, vllm_config
+            )
+    else:
+        groups = [
+            KVCacheGroup(
+                {n: specs[n]} if n in layers else {},
+                mgr_by_name[n],
+                block_size,
+                dcp_sharded=specs[n].dcp_sharded,
+                unprojected_specs=(specs[n],),
+            )
+            for n in group_order
+        ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=t.nbytes, layers=[n], layer_stride=t.nbytes, block_stride=page
+            )
+            for n, t in raw.items()
+        ],
+        kv_cache_groups=groups,
+    )
+    backend = MagicMock()
+    backend.get_name.return_value = "FLASHMLA"
+    platform = MagicMock()
+    platform.device_type = "cuda"
+    platform.get_nixl_memory_type.return_value = "VRAM"
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
+        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
+        patch.object(bw, "select_common_block_size", return_value=block_size),
+        patch.object(bw, "current_platform", platform),
+        patch("threading.Thread"),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = worker_cls(vllm_config, engine_id, kv_cache_config)
+        worker.use_mla = True
+        worker.register_kv_caches(caches)
+    meta = msgspec.msgpack.decode(
+        worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    return worker, raw, meta, page
+
+
+@pytest.mark.cpu_test
+def test_dcp_pull_mla_draft_uses_remote_group_dcp_sharded():
+    """D(DCP=1) keeps `dcp_sharded=True` locally, so it must learn per-engine
+    replicated MLA draft groups from P's `group_dcp_sharded` metadata."""
+    # P_rep: windowed MLA draft with draft_dcp=1 (dcp_sharded=False, 2 groups);
+    # P_sharded: full-attention sharded MLA draft (dcp_sharded=True, 1 group)
+    # because SlidingWindowManager rejects dcp_sharded=True at DCP>1.
+    p_rep = [
+        _make_dcp_draft_worker("P_rep", tp_rank=r, dcp_size=2, draft_dcp_sharded=False)
+        for r in range(2)
+    ]
+    p_sharded = [
+        _make_dcp_draft_worker(
+            "P_sharded",
+            tp_rank=r,
+            dcp_size=2,
+            draft_dcp_sharded=True,
+            draft_manager=FullAttentionManager.config(),
+        )
+        for r in range(2)
+    ]
+    d, d_raw, _, page = _make_dcp_draft_worker(
+        "D", tp_rank=1, dcp_size=1, draft_dcp_sharded=True
+    )
+    assert d._dcp_replicated_groups == set()
+    assert len(d.kv_cache_config.transfer_groups) == 2
+
+    for r in range(2):
+        for tag, pos in enumerate((r, r + 2)):
+            sl = slice((tag + 1) * page, (tag + 2) * page)
+            p_rep[r][1]["target"][sl].copy_(_tag(p_rep[r][1]["target"][sl], "rt", pos))
+            p_sharded[r][1]["target"][sl].copy_(
+                _tag(p_sharded[r][1]["target"][sl], "st", pos)
+            )
+            p_sharded[r][1]["draft"][sl].copy_(
+                _tag(p_sharded[r][1]["draft"][sl], "sd", pos)
+            )
+        for pos in range(4):
+            sl = slice((pos + 1) * page, (pos + 2) * page)
+            p_rep[r][1]["draft"][sl].copy_(_tag(p_rep[r][1]["draft"][sl], "rd", pos))
+
+    for port, (eid, peers) in enumerate(
+        (("P_rep", p_rep), ("P_sharded", p_sharded)), start=1234
+    ):
+        d._remote_agents[eid] = {
+            (0, r): d.add_remote_agent(
+                peers[r][2], remote_tp_rank=r, remote_tp_size=2, remote_dcp_size=2
+            )
+            for r in range(2)
+        }
+        d._engine_by_address[("127.0.0.1", port)] = eid
+
+    def pull(
+        eid: str, port: int, local_ids: list[list[int]], remote_ids: list[list[int]]
+    ) -> None:
+        for t in d_raw.values():
+            t.zero_()
+        d.nixl_wrapper.xfers.clear()
+        cm = NixlConnectorMetadata()
+        cm.add_new_req_to_recv(
+            request_id=f"req-{eid}",
+            local_block_ids=tuple(local_ids),
+            kv_transfer_params={
+                "remote_block_ids": remote_ids,
+                "remote_engine_id": eid,
+                "remote_request_id": f"p-{eid}",
+                "remote_host": "127.0.0.1",
+                "remote_port": port,
+                "tp_size": 2,
+                "dcp_size": 2,
+            },
+            local_num_computed_blocks=(0, 0),
+        )
+        d.start_load_kv(cm)
+        _run_recorded_copies(d.nixl_wrapper)
+
+    # P_rep: target is interleaved (4 blocks across 2 ranks); draft keeps 4
+    # replicated blocks on each rank, and D reads its 3 trailing window blocks
+    # [1, 2, 3] from rank `tp_rank % 2 == 1` only.
+    pull("P_rep", 1234, [[1, 2, 3, 4], [1, 2, 3]], [[1, 2], [1, 2, 3, 4]])
+    for pos, blk in enumerate((1, 2, 3, 4)):
+        got = d_raw["target"][blk * page : (blk + 1) * page]
+        assert torch.equal(got, _tag(got, "rt", pos))
+    for pos, blk in zip((1, 2, 3), (1, 2, 3)):
+        got = d_raw["draft"][blk * page : (blk + 1) * page]
+        assert torch.equal(got, _tag(got, "rd", pos))
+    # Rank 0 transfers only 2 target blocks; rank 1 transfers 2 target + 3 draft.
+    stage = remote_stage(d, "P_rep")
+    count_by_rank = {
+        next(r for r, h in stage.xfer_side_handles.items() if h == x[3]): len(x[2])
+        for x in d.nixl_wrapper.xfers
+    }
+    assert count_by_rank == {0: 2, 1: 5}
+
+    # Same D worker pulling from P_sharded must still interleave draft blocks
+    # (P_sharded merges both full-attention layers into one sharded group).
+    pull("P_sharded", 1235, [[1, 2, 3, 4], [1, 2, 3, 4]], [[1, 2]])
+    for name, prefix in (("target", "st"), ("draft", "sd")):
+        for pos, blk in enumerate((1, 2, 3, 4)):
+            got = d_raw[name][blk * page : (blk + 1) * page]
+            assert torch.equal(got, _tag(got, prefix, pos))
+
+    assert p_rep[0][2].group_dcp_sharded == [True, False]
+    assert p_sharded[0][2].group_dcp_sharded == [True]
+    d._cleanup_remote_engine("P_rep")
+    assert "P_rep" not in d._remote_dcp_replicated_groups
+    assert "P_rep" not in d._remote_dcp_sharding_signatures
+    assert d._remote_dcp_replicated_groups["P_sharded"] == set()
+
+
+@pytest.mark.cpu_test
+def test_dcp_handshake_validates_remote_group_dcp_sharded():
+    """Verify fail-closed handshake checks on `group_dcp_sharded` leave no
+    leaked remote state while keeping matched non-MLA draft DCP allowed."""
+
+    def reject(worker, eid, match, fn, exc=NotImplementedError):
+        before = len(worker.nixl_wrapper.remote_agents_added)
+        with pytest.raises(exc, match=match):
+            fn()
+        assert len(worker.nixl_wrapper.remote_agents_added) == before
+        assert eid not in worker.remote_group_ids
+        assert eid not in worker._remote_stages
+        assert eid not in worker._remote_dcp_replicated_groups
+        assert eid not in worker._remote_dcp_sharding_signatures
+        assert eid not in worker._push_senders
+        assert (eid, 0) not in worker.transfer_topo._engines
+
+    def add(worker, meta, rank=0):
+        return worker.add_remote_agent(
+            meta, remote_tp_rank=rank, remote_tp_size=2, remote_dcp_size=2
+        )
+
+    d_pull = _make_dcp_draft_worker("D", dcp_size=1)[0]
+    p_rep = _make_dcp_draft_worker("P", dcp_size=2, draft_dcp_sharded=False)[2]
+    p_swap = _make_dcp_draft_worker(
+        "P_swap", dcp_size=2, draft_dcp_sharded=False, group_order=("draft", "target")
+    )[2]
+    d_pp0 = _make_dcp_draft_worker("D_pp0", dcp_size=1, layers=("target",), pp_size=2)[
+        0
+    ]
+    d_gqa = _make_dcp_draft_worker("D_gqa", dcp_size=1, draft_mla=False)[0]
+    p_gqa = _make_dcp_draft_worker(
+        "P_gqa", dcp_size=2, draft_dcp_sharded=False, draft_mla=False
+    )[2]
+    from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
+
+    rswa_mgr = RSWAManager.config(rswa_window=8)
+    d_dcp2 = _make_dcp_draft_worker(
+        "D2", dcp_size=2, draft_dcp_sharded=True, draft_manager=rswa_mgr
+    )[0]
+    p_rep_rswa = _make_dcp_draft_worker(
+        "P_rswa", dcp_size=2, draft_dcp_sharded=False, draft_manager=rswa_mgr
+    )[2]
+    p_pp0, _, p_pp0_meta, _ = _make_dcp_draft_worker(
+        "P_pp0",
+        dcp_size=2,
+        draft_dcp_sharded=False,
+        draft_mla=False,
+        draft_manager=rswa_mgr,
+        layers=("target",),
+        pp_size=2,
+        worker_cls=NixlPushConnectorWorker,
+    )
+    d_bad, _, d_bad_meta, _ = _make_dcp_draft_worker(
+        "D_bad",
+        dcp_size=2,
+        draft_dcp_sharded=True,
+        draft_mla=False,
+        draft_manager=rswa_mgr,
+        worker_cls=NixlPushConnectorWorker,
+    )
+    d_ok, _, d_ok_meta, _ = _make_dcp_draft_worker(
+        "D_ok",
+        dcp_size=2,
+        draft_dcp_sharded=False,
+        draft_mla=False,
+        draft_manager=rswa_mgr,
+        worker_cls=NixlPushConnectorWorker,
+    )
+
+    # Check worker-generated mismatches before `group_dcp_sharded` wire edits so
+    # base commits fail by accepting the handshake rather than on TypeError.
+    for worker, meta, match, exc in (
+        (d_dcp2, p_rep_rswa, "mismatched DCP sharding", NotImplementedError),
+        (p_pp0, d_bad_meta, "mismatched DCP sharding", NotImplementedError),
+        (d_gqa, p_gqa, "non-MLA attention cache", NotImplementedError),
+        (d_pull, p_swap, "Different NIXL cache-group layouts", NotImplementedError),
+        (d_pp0, p_swap, "Cannot map", NotImplementedError),
+    ):
+        reject(worker, meta.engine_id, match, lambda w=worker, m=meta: add(w, m), exc)
+
+    reject(
+        d_bad,
+        "P_pp0",
+        "mismatched DCP sharding",
+        lambda: d_bad._add_notif_only_remote_agent(p_pp0_meta, 0, 2, 2),
+    )
+
+    for worker, meta, match, exc in (
+        (
+            d_pull,
+            dataclasses.replace(p_rep, group_dcp_sharded=None),
+            "group_dcp",
+            NotImplementedError,
+        ),
+        (
+            d_pull,
+            dataclasses.replace(p_rep, group_dcp_sharded=[True, False, True]),
+            "physical_blocks_per_group",
+            RuntimeError,
+        ),
+        (
+            d_pull,
+            dataclasses.replace(
+                p_rep, group_dcp_sharded=[True], physical_blocks_per_group=[1]
+            ),
+            "out-of-range",
+            NotImplementedError,
+        ),
+        (
+            d_pull,
+            dataclasses.replace(
+                p_rep,
+                group_dcp_sharded=[False, True],
+                layer_group_ids={},
+                region_group_ids=None,
+            ),
+            "omitted explicit group id",
+            NotImplementedError,
+        ),
+    ):
+        reject(worker, meta.engine_id, match, lambda w=worker, m=meta: add(w, m), exc)
+    # Matched non-MLA draft DCP (e.g. Kimi-K3.1-Pro PP stage 0) stays allowed,
+    # while opposite remote group numbering across TP ranks (at local DCP > 1,
+    # where both ranks pass per-group matching individually) is rejected.
+    add(p_pp0, d_ok_meta, rank=0)
+    d_ok._add_notif_only_remote_agent(p_pp0_meta, 0, 2, 2)
+    p_gqa_dcp2 = _make_dcp_draft_worker(
+        "P_gqa2", dcp_size=2, draft_dcp_sharded=False, draft_mla=False
+    )[0]
+    p_gqa_swap = _make_dcp_draft_worker(
+        "D_ok",
+        dcp_size=2,
+        draft_dcp_sharded=False,
+        draft_mla=False,
+        group_order=("draft", "target"),
+    )[2]
+    add(p_gqa_dcp2, d_ok_meta, rank=0)
+    with pytest.raises(RuntimeError, match="conflicting per-group DCP sharding"):
+        add(p_gqa_dcp2, p_gqa_swap, rank=1)
+
+    # Multi-rank _nixl_handshake failure on rank 1 rolls back rank 0 so a
+    # corrected retry under the same engine_id succeeds.
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlHandshakePayload,
+    )
+
+    def _reply(meta: NixlAgentMetadata) -> list[bytes]:
+        payload = NixlHandshakePayload(
+            compatibility_hash=d_pull.compat_hash,
+            agent_metadata_bytes=msgspec.msgpack.encode(meta),
+        )
+        return [msgspec.msgpack.encode(payload), msgspec.msgpack.encode(0.0)]
+
+    # Local engine_id is rejected before arming rollback so local addresses stay intact.
+    with pytest.raises(ValueError, match="Cannot register local engine"):
+        d_pull._nixl_handshake(
+            "127.0.0.1", 1234, 2, d_pull.engine_id, remote_dcp_size=2
+        )
+    assert d_pull.engine_id in d_pull.kv_caches_base_addr
+    assert d_pull.engine_id in d_pull.dst_num_blocks
+
+    p_sharded = dataclasses.replace(p_rep, group_dcp_sharded=[True, True])
+    sock = MagicMock()
+    sock.recv_multipart.side_effect = [_reply(p_rep), _reply(p_sharded)]
+    ctx = MagicMock()
+    ctx.__enter__.return_value = sock
+    with patch.object(bw, "zmq_ctx", return_value=ctx):
+        with pytest.raises(RuntimeError, match="conflicting per-group DCP sharding"):
+            d_pull._nixl_handshake("127.0.0.1", 1234, 2, "P", remote_dcp_size=2)
+        assert "P" not in d_pull._remote_dcp_replicated_groups
+        assert "P" not in d_pull._remote_dcp_sharding_signatures
+        assert "P" not in d_pull._remote_stages
+        assert ("P", 0) not in d_pull.transfer_topo._engines
+        assert len(d_pull.nixl_wrapper.remote_agents_removed) == 1
+
+        # Post-registration failure on rank 1 removes rank 1's agent immediately,
+        # and native cleanup errors during rollback must not mask the failure or
+        # leave stale state blocking a retry.
+        orig_prep = d_pull._prep_descs
+        prep_calls = 0
+        rank0_handles: list[int] = []
+
+        def fail_second_prep(*args, **kwargs):
+            nonlocal prep_calls
+            prep_calls += 1
+            if prep_calls == 2:
+                raise RuntimeError("prep_descs boom")
+            orig_prep(*args, **kwargs)
+            rank0_handles.append(d_pull._remote_stages["P"][0].xfer_side_handles[0])
+
+        added_before = len(d_pull.nixl_wrapper.remote_agents_added)
+        removed_before = len(d_pull.nixl_wrapper.remote_agents_removed)
+        sock.recv_multipart.side_effect = [_reply(p_rep), _reply(p_rep)]
+        orig_remove = d_pull.nixl_wrapper.remove_remote_agent
+
+        def flaky_remove(agent: str) -> None:
+            orig_remove(agent)
+            raise RuntimeError("nixl teardown error")
+
+        with (
+            patch.object(d_pull, "_prep_descs", side_effect=fail_second_prep),
+            patch.object(
+                d_pull.nixl_wrapper,
+                "release_dlist_handle",
+                side_effect=RuntimeError("nixl dlist error"),
+            ) as mock_release,
+            patch.object(
+                d_pull.nixl_wrapper, "remove_remote_agent", side_effect=flaky_remove
+            ),
+            pytest.raises(RuntimeError, match="prep_descs boom"),
+        ):
+            d_pull._nixl_handshake("127.0.0.1", 1234, 2, "P", remote_dcp_size=2)
+        expected_agents = [
+            f"remote-agent-{i}"
+            for i in range(
+                added_before + 1, len(d_pull.nixl_wrapper.remote_agents_added) + 1
+            )
+        ]
+        assert len(expected_agents) == 2
+        assert d_pull.nixl_wrapper.remote_agents_removed[removed_before:] == list(
+            reversed(expected_agents)
+        )
+        mock_release.assert_called_once_with(rank0_handles[0])
+        assert "P" not in d_pull._remote_dcp_replicated_groups
+        assert "P" not in d_pull._remote_dcp_sharding_signatures
+        assert "P" not in d_pull._remote_stages
+        assert ("P", 0) not in d_pull.transfer_topo._engines
+
+        # Rollback must also stay armed until zmq_ctx finishes closing.
+        added_before = len(d_pull.nixl_wrapper.remote_agents_added)
+        removed_before = len(d_pull.nixl_wrapper.remote_agents_removed)
+        sock.recv_multipart.side_effect = [_reply(p_rep), _reply(p_rep)]
+        ctx.__exit__.side_effect = RuntimeError("zmq close boom")
+        with pytest.raises(RuntimeError, match="zmq close boom"):
+            d_pull._nixl_handshake("127.0.0.1", 1234, 2, "P", remote_dcp_size=2)
+        assert d_pull.nixl_wrapper.remote_agents_removed[removed_before:] == [
+            f"remote-agent-{i}"
+            for i in range(
+                added_before + 1, len(d_pull.nixl_wrapper.remote_agents_added) + 1
+            )
+        ]
+        assert "P" not in d_pull._remote_dcp_sharding_signatures
+        ctx.__exit__.side_effect = None
+
+        sock.recv_multipart.side_effect = [_reply(p_sharded), _reply(p_sharded)]
+        agents, _ = d_pull._nixl_handshake("127.0.0.1", 1234, 2, "P", remote_dcp_size=2)
+    assert sorted(agents) == [(0, 0), (0, 1)]
+    assert d_pull._remote_dcp_replicated_groups["P"] == set()
 
 
 def _make_csa_linear_ple_worker(

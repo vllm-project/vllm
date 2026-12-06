@@ -8,7 +8,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    MLAAttentionSpec,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -106,11 +111,141 @@ def check_remote_pp_supported(
         )
 
 
+DcpShardingSignature = tuple[tuple[bool, ...], tuple[tuple[int, int], ...]]
+
+
+def _map_remote_groups(
+    worker: "NixlBaseConnectorWorker",
+    nixl_agent_meta: NixlAgentMetadata,
+) -> dict[int, int]:
+    """Map local -> remote transfer group indices from explicit peer metadata."""
+    region_members = nixl_agent_meta.region_members
+    region_group_ids = nixl_agent_meta.region_group_ids
+    if region_group_ids is not None and len(region_group_ids) != len(region_members):
+        raise RuntimeError(
+            f"Engine {nixl_agent_meta.engine_id} advertised KV region metadata "
+            "of different lengths."
+        )
+    layer_group_ids = nixl_agent_meta.layer_group_ids
+    group_by_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    mapped: dict[int, int] = {}
+    for remote, names in enumerate(region_members):
+        for name in names:
+            if name not in worker._region_by_layer:
+                continue
+            local_group = group_by_layer[name]
+            remote_group = layer_group_ids.get(name)
+            if remote_group is None and region_group_ids is not None:
+                remote_group = region_group_ids[remote]
+            if remote_group is None:
+                raise NotImplementedError(
+                    f"Remote DCP peer {nixl_agent_meta.engine_id} omitted explicit "
+                    f"group id for layer {name!r}."
+                )
+            prev = mapped.setdefault(local_group, remote_group)
+            if prev != remote_group:
+                raise NotImplementedError(
+                    f"Engine {nixl_agent_meta.engine_id} splits the layers of a "
+                    "local KV cache group across several of its cache groups."
+                )
+    return mapped
+
+
+def resolve_remote_dcp_replicated_groups(
+    worker: "NixlBaseConnectorWorker",
+    nixl_agent_meta: NixlAgentMetadata,
+    remote_dcp_size: int,
+) -> tuple[set[int], DcpShardingSignature | None]:
+    """Validate a DCP peer's per-group `dcp_sharded` flags and return local
+    MLA transfer-group indices held replicated across remote DCP ranks plus a
+    remote-index-space signature for cross-rank consistency checks.
+    """
+    if remote_dcp_size <= 1:
+        return set(), None
+    local_dcp_size = getattr(worker, "dcp_size", 1)
+    if worker._TRANSFER_MODE == "push" and local_dcp_size != remote_dcp_size:
+        raise NotImplementedError(
+            "NIXL push mode requires the same DCP size on both sides: "
+            f"local={local_dcp_size}, remote={remote_dcp_size}."
+        )
+    remote_sharded_flags = nixl_agent_meta.group_dcp_sharded
+    if remote_sharded_flags is None:
+        raise NotImplementedError(
+            f"Remote DCP peer {nixl_agent_meta.engine_id} (DCP={remote_dcp_size}) "
+            "did not advertise per-group `group_dcp_sharded` metadata; upgrade the "
+            "peer to a compatible NIXL connector version."
+        )
+    if len(remote_sharded_flags) != len(nixl_agent_meta.physical_blocks_per_group):
+        raise RuntimeError(
+            f"Engine {nixl_agent_meta.engine_id} advertised `group_dcp_sharded` "
+            f"of length {len(remote_sharded_flags)} but "
+            "`physical_blocks_per_group` of length "
+            f"{len(nixl_agent_meta.physical_blocks_per_group)}."
+        )
+    local_groups = worker.kv_cache_config.transfer_groups
+    mapped = _map_remote_groups(worker, nixl_agent_meta)
+    # Visible layers require explicit group IDs above; positional fallback only
+    # covers groups omitted from this PP stage when lengths and order match.
+    can_fallback_by_index = len(remote_sharded_flags) == len(local_groups) and all(
+        g == rg for g, rg in mapped.items()
+    )
+    replicated: set[int] = set()
+    for group_idx, group in enumerate(local_groups):
+        remote_group = mapped.get(group_idx)
+        if remote_group is None:
+            if not can_fallback_by_index:
+                raise NotImplementedError(
+                    f"Cannot map local transfer group {group_idx} to remote "
+                    f"`group_dcp_sharded` on engine {nixl_agent_meta.engine_id}."
+                )
+            remote_group = group_idx
+        if not 0 <= remote_group < len(remote_sharded_flags):
+            raise NotImplementedError(
+                f"Remote engine {nixl_agent_meta.engine_id} advertised "
+                f"out-of-range group index {remote_group} for "
+                f"`group_dcp_sharded` (len={len(remote_sharded_flags)})."
+            )
+        remote_sharded = remote_sharded_flags[remote_group]
+        if local_dcp_size > 1:
+            if group.dcp_sharded != remote_sharded:
+                raise NotImplementedError(
+                    f"Transfer group {group_idx} has mismatched DCP sharding "
+                    f"with engine {nixl_agent_meta.engine_id}: "
+                    f"local dcp_sharded={group.dcp_sharded}, "
+                    f"remote dcp_sharded={remote_sharded} "
+                    f"(local DCP={local_dcp_size}, remote DCP={remote_dcp_size})."
+                )
+        elif not remote_sharded:
+            specs = group.distinct_specs
+            if specs and all(isinstance(s, MLAAttentionSpec) for s in specs):
+                replicated.add(group_idx)
+            elif not issubclass(group.manager_cls, CircularBufferManager) and any(
+                isinstance(s, AttentionSpec) for s in specs
+            ):
+                raise NotImplementedError(
+                    "NIXL only supports pulling DCP-replicated MLA caches from "
+                    f"a DCP prefill; transfer group {group_idx} on engine "
+                    f"{nixl_agent_meta.engine_id} is a non-MLA attention cache "
+                    "with dcp_sharded=False."
+                )
+    if replicated and any(g != rg for g, rg in mapped.items()):
+        raise NotImplementedError(
+            "Different NIXL cache-group layouts with DCP do not support "
+            "DCP-replicated MLA draft groups"
+        )
+    signature: DcpShardingSignature = (
+        tuple(remote_sharded_flags),
+        tuple(sorted(mapped.items())),
+    )
+    return replicated, signature
+
+
 def validate_remote_agent_handshake(
     worker: "NixlBaseConnectorWorker",
     nixl_agent_meta: NixlAgentMetadata,
     remote_tp_size: int,
     remote_dcp_size: int = 1,
+    remote_dcp_replicated_groups: set[int] | None = None,
 ):
     """Validate the remote agent handshake metadata ensuring the
     invariants hold true."""
@@ -150,7 +285,10 @@ def validate_remote_agent_handshake(
             "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
             f"got local={worker.dcp_size}, remote={remote_dcp_size}."
         )
-    if worker._dcp_replicated_groups and (
+    replicated_groups = worker._dcp_replicated_groups | (
+        remote_dcp_replicated_groups or set()
+    )
+    if replicated_groups and (
         worker.dcp_size > 1 or (remote_dcp_size > 1 and worker._TRANSFER_MODE != "pull")
     ):
         raise NotImplementedError(
@@ -170,9 +308,7 @@ def validate_remote_agent_handshake(
                 "Different NIXL cache-group layouts require matching physical "
                 "block sizes"
             )
-        if (
-            worker.dcp_size > 1 or remote_dcp_size > 1
-        ) and worker._dcp_replicated_groups:
+        if (worker.dcp_size > 1 or remote_dcp_size > 1) and replicated_groups:
             raise NotImplementedError(
                 "Different NIXL cache-group layouts with DCP do not support "
                 "DCP-replicated MLA draft groups"

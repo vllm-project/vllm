@@ -827,9 +827,11 @@ class TransferTopology:
         return self._engines[(remote_engine_id, remote_pp_rank)]
 
     def unregister_remote_engine(self, remote_engine_id: EngineId) -> None:
-        # Remove all pp_rank entries for the remote engine.
-        for key in [k for k in self._engines if k[0] == remote_engine_id]:
-            del self._engines[key]
+        # Snapshot keys before deleting so concurrent eviction/rollback on
+        # another peer cannot raise RuntimeError during dict iteration.
+        for key in list(self._engines):
+            if key[0] == remote_engine_id:
+                self._engines.pop(key, None)
 
     @property
     def dcp_rank(self) -> int:

@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -72,7 +72,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
+    DcpShardingSignature,
     check_remote_pp_supported,
+    resolve_remote_dcp_replicated_groups,
     validate_csa_linear_tp_layout,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
@@ -1017,6 +1019,14 @@ class NixlBaseConnectorWorker:
         # Per engine and cache group, the remote cache group its blocks pair
         # with (`_pair_regions`).
         self.remote_group_ids: dict[EngineId, list[int]] = {}
+        # Per DCP remote engine, local MLA transfer groups held replicated on
+        # every remote DCP rank (learned from peer's `group_dcp_sharded`).
+        self._remote_dcp_replicated_groups: dict[EngineId, set[int]] = {}
+        # Per DCP remote engine and PP rank, `(group_dcp_sharded, mapped_groups)`
+        # so TP ranks of a stage agree in remote group index space.
+        self._remote_dcp_sharding_signatures: dict[
+            EngineId, dict[int, DcpShardingSignature]
+        ] = {}
 
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
@@ -1093,7 +1103,26 @@ class NixlBaseConnectorWorker:
         best_rtt = float("inf")
         best_offset: float | None = None
 
-        with zmq_ctx(zmq.REQ, path) as sock:
+        if expected_engine_id == self.engine_id:
+            raise ValueError(
+                f"Cannot register local engine {self.engine_id} as remote."
+            )
+
+        def _rollback_on_error(
+            exc_type: type[BaseException] | None,
+            _exc: BaseException | None,
+            _tb: Any,
+        ) -> None:
+            if exc_type is not None:
+                self._rollback_incomplete_handshake(
+                    expected_engine_id, remote_rank_to_agent_name
+                )
+
+        with (
+            contextlib.ExitStack() as cleanup,
+            zmq_ctx(zmq.REQ, path) as sock,
+        ):
+            cleanup.push(_rollback_on_error)
             for remote_pp_rank, remote_rank in itertools.product(
                 range(remote_pp_size), p_remote_ranks
             ):
@@ -1213,6 +1242,41 @@ class NixlBaseConnectorWorker:
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
 
+    def _check_dcp_sharding_consistent(
+        self,
+        engine_id: EngineId,
+        remote_pp_rank: int,
+        sharding_sig: DcpShardingSignature | None,
+    ) -> None:
+        if sharding_sig is None:
+            return
+        stage_sigs = self._remote_dcp_sharding_signatures.get(engine_id)
+        if not stage_sigs:
+            return
+        prev_sig = stage_sigs.get(remote_pp_rank)
+        if (prev_sig is not None and prev_sig != sharding_sig) or any(
+            flags != sharding_sig[0] for flags, _ in stage_sigs.values()
+        ):
+            raise RuntimeError(
+                f"The TP ranks of engine {engine_id} advertised conflicting "
+                "per-group DCP sharding."
+            )
+
+    def _rollback_incomplete_handshake(
+        self,
+        engine_id: EngineId,
+        remote_rank_to_agent_name: dict[tuple[int, int], str],
+    ) -> None:
+        """Undo earlier ranks' registrations if a multi-rank handshake fails."""
+        if engine_id == self.engine_id:
+            return
+        with self._handshake_lock:
+            if engine_id in self._remote_agents:
+                return
+        self._release_remote_engine_state(
+            engine_id, remote_rank_to_agent_name.values(), ignore_errors=True
+        )
+
     def _add_notif_only_remote_agent(
         self,
         metadata: NixlAgentMetadata,
@@ -1226,6 +1290,12 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        _, sharding_sig = resolve_remote_dcp_replicated_groups(
+            self, metadata, remote_dcp_size
+        )
+        self._check_dcp_sharding_consistent(
+            metadata.engine_id, remote_pp_rank, sharding_sig
+        )
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
@@ -1251,7 +1321,12 @@ class NixlBaseConnectorWorker:
                 remote_dcp_size=remote_dcp_size,
             ),
         )
-        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        agent_name = self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        if sharding_sig is not None:
+            self._remote_dcp_sharding_signatures.setdefault(metadata.engine_id, {})[
+                remote_pp_rank
+            ] = sharding_sig
+        return agent_name
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators
@@ -1738,6 +1813,9 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            group_dcp_sharded=[
+                g.dcp_sharded for g in self.kv_cache_config.transfer_groups
+            ],
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2109,6 +2187,10 @@ class NixlBaseConnectorWorker:
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
+        remote_dcp_replicated, sharding_sig = resolve_remote_dcp_replicated_groups(
+            self, nixl_agent_meta, remote_dcp_size
+        )
+        self._check_dcp_sharding_consistent(engine_id, remote_pp_rank, sharding_sig)
         # Every stage adds the remote cache group its groups pair with.
         remote_group_ids = self.remote_group_ids.setdefault(
             engine_id, list(range(len(self._group_spec_types)))
@@ -2160,45 +2242,69 @@ class NixlBaseConnectorWorker:
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
+        try:
+            self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
 
-        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
-
-        # Keep track of remote agent kv caches base addresses.
-        self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
-            nixl_agent_meta.kv_caches_base_addr
-        )
-        validate_remote_agent_handshake(
-            self, nixl_agent_meta, remote_tp_size, remote_dcp_size
-        )
-
-        # The byte ranges of each block moved with each remote rank, per the
-        # specs. block_size_ratio > 1 moves each local token block as that
-        # many remote ones; recurrent state blocks move whole:
-        # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
-        # local origin:|          0|          1|          8|         12|
-        # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
-        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-        if not stage.byte_ranges:
-            stage.byte_ranges = self._tp_byte_ranges(
+            # Keep track of remote agent kv caches base addresses.
+            self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+                nixl_agent_meta.kv_caches_base_addr
+            )
+            validate_remote_agent_handshake(
+                self,
                 nixl_agent_meta,
-                [(local, group) for _, local, group in pairs],
                 remote_tp_size,
                 remote_dcp_size,
-                receiving=self._TRANSFER_MODE == "pull",
+                remote_dcp_replicated_groups=remote_dcp_replicated,
             )
-            # Every stage adds the ranks its cache groups move with.
-            source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
-            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
-            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-                source_ranks[group].update(ranges_by_rank)
-            self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
-        self._prep_descs(
-            nixl_agent_meta,
-            remote_tp_rank,
-            remote_agent_name,
-            block_size_ratio,
-            stage,
-        )
+            self._remote_dcp_replicated_groups[engine_id] = remote_dcp_replicated
+            if sharding_sig is not None:
+                self._remote_dcp_sharding_signatures.setdefault(engine_id, {})[
+                    remote_pp_rank
+                ] = sharding_sig
+
+            # The byte ranges of each block moved with each remote rank, per the
+            # specs. block_size_ratio > 1 moves each local token block as that
+            # many remote ones; recurrent state blocks move whole:
+            # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
+            # local origin:|          0|          1|          8|         12|
+            # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
+            block_size_ratio = transfer_topo.block_size_ratio(
+                nixl_agent_meta.block_size
+            )
+            if not stage.byte_ranges:
+                stage.byte_ranges = self._tp_byte_ranges(
+                    nixl_agent_meta,
+                    [(local, group) for _, local, group in pairs],
+                    remote_tp_size,
+                    remote_dcp_size,
+                    receiving=self._TRANSFER_MODE == "pull",
+                )
+                # Every stage adds the ranks its cache groups move with.
+                source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
+                source_ranks += [
+                    set() for _ in self._group_spec_types[len(source_ranks) :]
+                ]
+                for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                    source_ranks[group].update(ranges_by_rank)
+                self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+            self._prep_descs(
+                nixl_agent_meta,
+                remote_tp_rank,
+                remote_agent_name,
+                block_size_ratio,
+                stage,
+            )
+        except BaseException:
+            try:
+                self.nixl_wrapper.remove_remote_agent(remote_agent_name)
+            except Exception:
+                logger.warning(
+                    "Failed to remove remote NIXL agent %s for engine %s.",
+                    remote_agent_name,
+                    engine_id,
+                    exc_info=True,
+                )
+            raise
         return remote_agent_name
 
     def _add_remote_stage(
@@ -3253,6 +3359,52 @@ class NixlBaseConnectorWorker:
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )
 
+    def _release_remote_engine_state(
+        self,
+        engine_id: EngineId,
+        agent_names: Iterable[str],
+        *,
+        ignore_errors: bool = False,
+    ) -> None:
+        try:
+            # Notif-only engines (push-mode D side) have no stages.
+            for stage in self._remote_stages.pop(engine_id, {}).values():
+                for handle in stage.xfer_side_handles.values():
+                    try:
+                        self.nixl_wrapper.release_dlist_handle(handle)
+                    except Exception:
+                        if not ignore_errors:
+                            raise
+                        logger.warning(
+                            "Failed to release remote NIXL dlist handle for engine %s.",
+                            engine_id,
+                            exc_info=True,
+                        )
+            for agent_name in agent_names:
+                try:
+                    self.nixl_wrapper.remove_remote_agent(agent_name)
+                except Exception:
+                    if not ignore_errors:
+                        raise
+                    logger.warning(
+                        "Failed to remove remote NIXL agent %s for engine %s.",
+                        agent_name,
+                        engine_id,
+                        exc_info=True,
+                    )
+        finally:
+            self.kv_caches_base_addr.pop(engine_id, None)
+            self.dst_num_blocks.pop(engine_id, None)
+            self.source_ranks.pop(engine_id, None)
+            self.remote_group_ids.pop(engine_id, None)
+            self._remote_dcp_replicated_groups.pop(engine_id, None)
+            self._remote_dcp_sharding_signatures.pop(engine_id, None)
+            self._remote_physical_blocks_per_group.pop(engine_id, None)
+            self._remote_block_splits.pop(engine_id, None)
+            self._push_senders.pop(engine_id, None)
+            if self.transfer_topo is not None:
+                self.transfer_topo.unregister_remote_engine(engine_id)
+
     def _cleanup_remote_engine(
         self, engine_id: EngineId, *, log_eviction: bool = True
     ) -> None:
@@ -3274,22 +3426,11 @@ class NixlBaseConnectorWorker:
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
                     del self._engine_by_address[address]
-        for agent_name in agents.values():
-            self.nixl_wrapper.remove_remote_agent(agent_name)
 
         self._failed_remote_engines.discard(engine_id)
         self._disconnected_remote_engines.discard(engine_id)
         self._invalid_remote_engines.discard(engine_id)
-
-        self.kv_caches_base_addr.pop(engine_id, None)
-        self.dst_num_blocks.pop(engine_id, None)
-        self.source_ranks.pop(engine_id, None)
-        self.remote_group_ids.pop(engine_id, None)
-        self._remote_physical_blocks_per_group.pop(engine_id, None)
-        self._remote_block_splits.pop(engine_id, None)
-        self._push_senders.pop(engine_id, None)
-        if self.transfer_topo is not None:
-            self.transfer_topo.unregister_remote_engine(engine_id)
+        self._release_remote_engine_state(engine_id, agents.values())
 
         # Drop the cached clock offset; it is re-measured on the next handshake.
         self._engine_clock_offset.pop(engine_id, None)
