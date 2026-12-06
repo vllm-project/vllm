@@ -147,7 +147,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self._has_fault_gpu: torch.Tensor | None = None
         self._outlier_detector = outlier_detector
         self._outlier_vocab_size = outlier_vocab_size
-        self._outlier_snapshot: torch.Tensor | None = None
+        self._outlier_snapshot: np.ndarray | None = None
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()

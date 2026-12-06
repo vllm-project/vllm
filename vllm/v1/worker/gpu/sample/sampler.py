@@ -19,7 +19,6 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
-from vllm.v1.worker.gpu.metrics.outlier import OutlierDetector
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
@@ -57,12 +56,6 @@ class Sampler:
     ):
         self.logprobs_mode = logprobs_mode
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
-        outlier_max_abs = envs.VLLM_DETECT_LOGIT_OUTLIER_MAX_ABS
-        self.outlier_detector: OutlierDetector | None = (
-            OutlierDetector(device=device, max_abs=outlier_max_abs)
-            if outlier_max_abs > 0.0
-            else None
-        )
         self.use_fp64_gumbel = use_fp64_gumbel
 
         self.req_states = req_states
@@ -152,8 +145,6 @@ class Sampler:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.compute_nans else None
-        if self.outlier_detector is not None:
-            self.outlier_detector.check(logits)
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 

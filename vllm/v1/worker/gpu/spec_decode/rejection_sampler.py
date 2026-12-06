@@ -438,8 +438,6 @@ class RejectionSampler:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
-        if self.sampler.outlier_detector is not None:
-            self.sampler.outlier_detector.check(logits)
 
         draft_sampled, pos = gather_draft_sampled(
             input_batch.input_ids,
