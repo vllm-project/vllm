@@ -24,17 +24,13 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     if qsa_module is None or attn_module is None:
         return
     indexer = None
-    owner = None
-    # `--kv-cache-dtype-skip-layers` can mix NVFP4 and BF16 QSA layers.
-    nvfp4_owner = None
+    # First owner per KV dtype: `--kv-cache-dtype-skip-layers` can mix them.
+    owners: dict[bool, torch.nn.Module] = {}
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
         elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
-            if not layer.impl.is_nvfp4:
-                owner = owner or layer
-            elif current_platform.has_device_capability(110):
-                nvfp4_owner = nvfp4_owner or layer
+            owners.setdefault(layer.impl.is_nvfp4, layer)
     if indexer is None:
         return
 
@@ -95,7 +91,8 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
-    if nvfp4_owner is not None:
+    nvfp4_owner = owners.get(True)
+    if nvfp4_owner is not None and current_platform.has_device_capability(110):
         from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
             warmup_qsa_nvfp4_triton,
         )
@@ -110,6 +107,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         )
         logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
 
+    owner = owners.get(False)
     if owner is None:
         return
 
