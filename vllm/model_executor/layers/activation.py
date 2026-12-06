@@ -226,11 +226,20 @@ class SiluAndMul(CustomOp):
         out_fp8 = torch.empty(
             (num_tokens, d), dtype=torch.float8_e4m3fn, device=x.device
         )
-        scale = torch.empty((num_tokens, 1), dtype=torch.float32, device=x.device)
-        self.fused_fp8_op(out_fp8, scale, x)
+        # Allocate scales as flat (num_tokens,) to match the CUDA kernel's
+        # write pattern (scales[token_idx]).  Reshape to (..., 1) afterwards
+        # so callers receive the per-token-column layout expected by
+        # downstream quantized GEMMs.
+        scale_flat = torch.empty(
+            (num_tokens,), dtype=torch.float32, device=x.device
+        )
+        self.fused_fp8_op(out_fp8, scale_flat, x)
+        # Reshape to (..., 1) for caller compatibility
         if len(orig_shape) != 2:
             out_fp8 = out_fp8.view(orig_shape[:-1] + (d,))
-            scale = scale.view(orig_shape[:-1] + (1,))
+            scale = scale_flat.view(orig_shape[:-1] + (1,))
+        else:
+            scale = scale_flat.unsqueeze(1)  # (num_tokens,) -> (num_tokens, 1)
         return out_fp8, scale
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:

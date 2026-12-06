@@ -39,6 +39,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -109,6 +110,41 @@ def _silu_and_mul_fp8_dynamic_128(
 ) -> QuantizedActivation:
     """SiluAndMul + FP8 dynamic per-group (group=128) quantization."""
     return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym)
+
+
+def _silu_and_mul_fp8_dynamic_token(
+    x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    """SiluAndMul + FP8 dynamic per-token quantization (fused kernel).
+
+    Replaces the two-kernel sequence::
+
+        act = silu_and_mul(gate_up)        # kernel 1
+        act_fp8, sc = dynamic_scaled_fp8_quant(act)  # kernel 2
+
+    with a single CUDA kernel that derives each token's scale from its own
+    activation absmax at runtime -- higher accuracy for W8A8-FP8 inference
+    on batches with variable dynamic ranges.
+    """
+    from vllm._custom_ops import silu_and_mul_dynamic_per_token_quant
+
+    assert x.ndim in (2, 3), f"Input must be 2D or 3D, got {{x.shape}}"
+    d = x.shape[-1] // 2
+    out_shape = x.shape[:-1] + (d,)
+    x2d = x.reshape(-1, x.shape[-1])
+    num_tokens = x2d.shape[0]
+
+    out_fp8, scales_flat = silu_and_mul_dynamic_per_token_quant(x2d, FP8_DTYPE)
+    # Reshape scales to (..., 1) for downstream quantized GEMMs
+    scales = scales_flat.view(out_shape[:-1] + (1,))
+
+    return QuantizedActivation(
+        data=out_fp8.view(out_shape),
+        scale=scales,
+        orig_dtype=x.dtype,
+        orig_shape=out_shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
 
 
 def _silu_and_mul_nvfp4_dynamic(
@@ -251,6 +287,16 @@ if current_platform.is_cuda() and current_platform.has_device_capability(90):
 # Add CUDA-specific entries for dynamic block quantization
 if current_platform.is_cuda_alike():
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
+
+# Register fused per-token dynamic FP8 producer (CUDA only; falls back to
+# two-step path on ROCm/CPU via the silu_and_mul_dynamic_per_token_quant
+# Python wrapper's own fallback).
+if current_platform.is_cuda() and hasattr(
+    torch.ops._C, "silu_and_mul_dynamic_per_token_quant"
+):
+    _FUSED_ACT_QUANT[(SiluAndMul, kFp8DynamicTokenSym)] = (
+        _silu_and_mul_fp8_dynamic_token
+    )
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):

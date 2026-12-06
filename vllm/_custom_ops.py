@@ -497,15 +497,22 @@ def silu_and_mul_dynamic_per_token_quant(
     Computes silu(gate) * up for each token and simultaneously derives
     a per-token FP8 scale from the activation's own absmax.  Unlike
     silu_and_mul_quant, no pre-calibrated global scale is required, and
-    each token is quantized independently — matching the accuracy of
+    each token is quantized independently -- matching the accuracy of
     dynamic_per_token_scaled_fp8_quant but fused with the SiLU gate.
 
+    On CUDA, uses the fused single-kernel path that reads gate+up once and
+    writes FP8 output + per-token scales in a single pass.  On ROCm and
+    other platforms without the compiled kernel, falls back to the
+    equivalent two-step path (silu_and_mul -> dynamic_scaled_fp8_quant)
+    so callers work correctly on all platforms.
+
     Args:
-        input:      [..., 2*d] BF16 or FP16 tensor in gate || up layout.
+        input:       [..., 2*d] BF16 or FP16 tensor in gate || up layout.
         quant_dtype: FP8 output dtype (float8_e4m3fn or float8_e4m3fnuz).
-        scale_ub:   Optional scalar float32 tensor; per-token scales are
-                    clamped to at most this value (prevents very large
-                    scales from causing underflow in subsequent GEMMs).
+        scale_ub:    Optional scalar float32 tensor; per-token scales are
+                     clamped to at most this value (prevents very large
+                     scales from causing underflow in subsequent GEMMs).
+                     Ignored on the ROCm fallback path.
 
     Returns:
         out:    [..., d] quantized to quant_dtype.
@@ -516,10 +523,23 @@ def silu_and_mul_dynamic_per_token_quant(
     )
     num_tokens = input.numel() // input.shape[-1]
     d = input.shape[-1] // 2
-    out = torch.empty((num_tokens, d), device=input.device, dtype=quant_dtype)
-    scales = torch.empty((num_tokens,), device=input.device, dtype=torch.float32)
-    torch.ops._C.silu_and_mul_dynamic_per_token_quant(out, scales, input, scale_ub)
-    return out, scales
+
+    if hasattr(torch.ops._C, "silu_and_mul_dynamic_per_token_quant"):
+        # Fast path: fused CUDA kernel (CUDA builds only).
+        out = torch.empty((num_tokens, d), device=input.device, dtype=quant_dtype)
+        scales = torch.empty(
+            (num_tokens,), device=input.device, dtype=torch.float32
+        )
+        torch.ops._C.silu_and_mul_dynamic_per_token_quant(
+            out, scales, input, scale_ub
+        )
+        return out, scales
+
+    # Fallback: two-step path for ROCm / CPU / builds without the kernel.
+    # Semantically equivalent; slightly higher memory traffic.
+    act = torch.ops._C.silu_and_mul(input)          # [..., d] BF16/FP16
+    out_fp8, scales = torch.ops._C.dynamic_scaled_fp8_quant(act)
+    return out_fp8, scales
 
 
 # fused silu_and_mul + block quant
