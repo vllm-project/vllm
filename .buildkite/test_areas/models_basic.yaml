@@ -99,6 +99,7 @@ steps:
   - tests/models/test_muse_spark_rocm_drafter.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
+  - tests/models/hy_v4_flash/
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -126,6 +127,8 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
+      tests/models/hy_v4_flash/test_sm120_sink.py
+      tests/models/hy_v4_flash/test_sm120_sink_gpu.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -153,6 +156,7 @@ steps:
       - tests/models/test_deepseek_v41_amd_replay_forward.py
       - tests/models/test_deepseek_v4_dspark_rocm.py
       - tests/models/test_deepseek_dspark_packed_mapping.py
+      - tests/models/test_dspark_mla.py
       - tests/models/test_deepseek_v4_rocm_wo_a.py
       - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
       - tests/models/test_dsv41_mono_decode.py
@@ -196,6 +200,7 @@ steps:
       - tests/kernels/models/amd/test_muse_spark_fused_markov.py
       - tests/models/test_muse_spark_rocm_drafter.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
       commands:
       - >-
@@ -213,6 +218,7 @@ steps:
         tests/models/test_deepseek_v41_amd_replay_forward.py
         tests/models/test_deepseek_v4_dspark_rocm.py
         tests/models/test_deepseek_dspark_packed_mapping.py
+        tests/models/test_dspark_mla.py
         tests/models/test_deepseek_v4_rocm_wo_a.py
         tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
         tests/models/test_dsv41_mono_decode.py
@@ -226,6 +232,7 @@ steps:
         tests/kernels/models/amd/test_muse_spark_fused_markov.py
         tests/models/test_muse_spark_rocm_drafter.py
         tests/models/test_muse_spark_rocm_ulysses_sp.py
+        tests/models/test_muse_spark_rocm_fp8_dense.py
         tests/models/test_muse_spark_rocm_draft_fp8.py
         tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
@@ -299,6 +306,40 @@ steps:
       tests/models/inkling2/test_moe.py
       tests/models/inkling2/test_model.py
       -k 'humming or sm12x or loop_norm or conv_mix'
+
+- label: ":amd: (MI355) Inkling 2"
+  key: inkling2-unit-tests-mi355
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi355_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
+
+- label: ":amd: (MI300) Inkling 2"
+  key: inkling2-unit-tests-mi300
+  automatic_shard: true
+  timeout_in_minutes: 40
+  dind: false
+  device: mi300_1
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/platforms/rocm.py
+  - tests/models/inkling2/
+  commands:
+  - pytest -v -s tests/models/inkling2
 
 # Disabled until the gguf installation is locked.
 # - label: ":nvidia: (B200) Flint"
@@ -553,6 +594,24 @@ steps:
       commands:
       - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
 
+- label: ":nvidia: (DGX Spark) Qwen4 Exp NVFP4 KV SM12"
+  key: qwen4-exp-nvfp4-sm12
+  timeout_in_minutes: 20
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+  - vllm/models/qwen4_exp/nvidia/qsa.py
+  - tests/models/qwen4_exp/test_qsa_reference.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py -k nvfp4_triton
+
 - label: ":amd: (MI300) Qwen4 Exp"
   key: qwen4-exp-unit-tests-mi300
   automatic_shard: true
@@ -669,6 +728,7 @@ steps:
   - tests/models/test_alice_ai_config.py
   - tests/models/test_indexer_logits_dtype_config.py
   - tests/models/test_qwen3_5_slot.py
+  - tests/models/test_gemma4_slot.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_beam_numerics.py
   - tests/models/transformers/fusers/
@@ -707,6 +767,7 @@ steps:
       tests/models/test_alice_ai_config.py
       tests/models/test_indexer_logits_dtype_config.py
       tests/models/test_qwen3_5_slot.py
+      tests/models/test_gemma4_slot.py
       tests/models/test_beam_weight_mapping.py
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe_parallel_block.py
