@@ -51,19 +51,28 @@
     healthcheck can be attached to a running container with `docker update` (the
     flag does not exist on Docker 29.9.3): it takes effect at the next recreate.
 
-    TOOL-CONTINUATION TURNS (2026-12-05): with the model's stock chat template, thinking
-    enabled (the default) and a tool result as the last message, Mellum answers without
-    opening a think block - no <think>, no </think>. Qwen3ReasoningParser reads a missing
-    </think> as a truncated output and files the whole answer under `reasoning`, so the
-    response carries an EMPTY `content` (measured: 56 of 56 runs at temperature 0, 0.6 and
-    1.0; on po-2025's 91-item bench, 39 of the 60 tool items end this way). The fix is one
-    condition in the template: close the think block when the last message is a tool
-    response. -ChatTemplate defaults to scripts/deploy/mellum/chat_template.jinja, a copy
-    of the snapshot's template with that single line changed, and the tool-turn prompt it
-    produces is byte-identical to the stock prompt with `enable_thinking: false` on that
-    turn. -ChatTemplate '' starts the stock template. Measured on the tools section, seeds
-    42-45: mean 4.0/15 stock, 11.5/15 fixed; the remaining failures are capability, not
-    empty content.
+    TOOL-CONTINUATION TURNS (2026-12-05, corrected 2026-12-06): with the model's stock chat
+    template, thinking enabled (the default) and a tool result as the last message, Mellum
+    answers without opening a think block - no <think>, no </think>. Qwen3ReasoningParser
+    reads a missing </think> as a truncated output and files the whole answer under
+    `reasoning`, so the response carries an EMPTY `content` (measured: 56 of 56 runs at
+    temperature 0, 0.6 and 1.0; on po-2025's 91-item bench, 39 of the 60 tool items end this
+    way). TWO layers are needed, and the second is the one clients feel:
+
+    - the TEMPLATE (one added condition) makes the model answer plainly instead of leaving
+      the think block open: -ChatTemplate defaults to scripts/deploy/mellum/chat_template.jinja,
+      a copy of the snapshot's template with that single line changed, and the tool-turn
+      prompt it produces is byte-identical to the stock prompt with `enable_thinking: false`.
+    - the MIDDLEWARE (myia_vllm/middleware/mellum_tool_turn.py, `--middleware` + PYTHONPATH)
+      sends `enable_thinking: false` on a tool turn, which is the parser's documented
+      "everything is content" signal. Without it the non-streaming path still files the whole
+      answer under `reasoning` - the template alone leaves `content` empty (measured 2026-12-06:
+      same prompt, same seed, same 24-token answer, empty `content` with the flag on). The
+      streaming path is unaffected either way (it detects `prompt_is_reasoning_end` from the
+      prompt's last tokens). -Middleware '' starts without it.
+
+    Measured on the tools section, seeds 42-45: mean 4.0/15 stock, 11.5/15 with the flag forced
+    on tool turns; the remaining failures are capability, not empty content.
 
     SECURITY: defaults to 127.0.0.1 (loopback only). Publishing for the fleet
     (Claudish hub / sk-agent harnesses on other seats) is an explicit, guarded
@@ -92,6 +101,8 @@ param(
     [string]$EnvFile = '',
     [string]$ModelPathInContainer = '/model',
     [string]$ChatTemplate = (Join-Path $PSScriptRoot 'mellum\chat_template.jinja'),
+    [string]$Middleware = 'mellum_tool_turn.ToolTurnThinkingOff',
+    [string]$MiddlewareDir = (Join-Path $PSScriptRoot '..\..\middleware'),
     [int]$MaxModelLen = 131072,
     [int]$MaxNumSeqs = 4,
     [int]$MaxNumBatchedTokens = 8192,
@@ -113,6 +124,11 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker not
 # only surface as a boot failure, so it is refused here.
 if ($ChatTemplate -and -not (Test-Path $ChatTemplate)) {
     throw "ChatTemplate not found: $ChatTemplate (pass -ChatTemplate '' to start the model's stock template)"
+}
+# The tool-turn middleware is a startup argument too (vLLM imports it while building the
+# app): a wrong path is a boot failure, so it is refused here.
+if ($Middleware -and -not (Test-Path (Join-Path $MiddlewareDir 'mellum_tool_turn.py'))) {
+    throw "middleware file not found under ${MiddlewareDir} (pass -Middleware '' to start without it)"
 }
 
 # SECURITY GUARD (2026-12-03): an interface other than loopback is only allowed
@@ -178,6 +194,7 @@ $vllmArgs = @(
     '--tool-call-parser', 'hermes'
 )
 if ($ChatTemplate) { $vllmArgs += @('--chat-template', '/chat_template.jinja') }
+if ($Middleware) { $vllmArgs += @('--middleware', $Middleware) }
 
 # Assembled as one array: `--env-file` is only appended when an EnvFile is given, so
 # no empty/null argument can reach `docker run` (a $null splat element would be passed
@@ -193,6 +210,7 @@ $dockerArgs = @(
     '-v', "${ModelDir}:/model:ro"
 )
 if ($ChatTemplate) { $dockerArgs += @('-v', "${ChatTemplate}:/chat_template.jinja:ro") }
+if ($Middleware) { $dockerArgs += @('-v', "${MiddlewareDir}:/middleware:ro", '-e', 'PYTHONPATH=/middleware') }
 if ($EnvFile) { $dockerArgs += @('--env-file', $EnvFile) }
 $dockerArgs += @($Image) + $vllmArgs
 
