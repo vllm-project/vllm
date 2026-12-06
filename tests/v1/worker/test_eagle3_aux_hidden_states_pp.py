@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
+from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
@@ -13,10 +14,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.eagle import eagle3_utils
 from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-    reserve_aux_intermediate_tensor_slots,
     verify_supports_aux_hidden_states_over_pp,
 )
 from vllm.v1.worker.gpu.spec_decode.extract_hidden_states_config import (
@@ -172,13 +171,8 @@ def test_aux_buffers_follow_hidden_states_dtype(
 ):
     """Aux hidden-state PP buffers take the dtype of the hidden_states buffer."""
     keys = ("aux_hidden_states_0", "aux_hidden_states_1")
-    decoder = SimpleNamespace(
-        supports_aux_hidden_states_over_pp=True,
-        config=SimpleNamespace(hidden_size=16),
-        aux_hidden_state_slot_keys=lambda: (keys, ()),
-    )
-    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
-    monkeypatch.setattr(eagle3_utils, "get_eagle_decoder", lambda model: decoder)
+    decoder = SimpleNamespace(config=SimpleNamespace(hidden_size=16))
+    monkeypatch.setattr(interfaces, "get_eagle_decoder", lambda model: decoder)
 
     def make_empty(batch_size, dtype, device):
         if hidden_states_dtype is None:
@@ -187,9 +181,12 @@ def test_aux_buffers_follow_hidden_states_dtype(
             {"hidden_states": torch.zeros(batch_size, 16, dtype=hidden_states_dtype)}
         )
 
+    handler = PPHandler.__new__(PPHandler)
+    handler.device = torch.device("cpu")
+    handler.relay_positions = False
+    handler.upstream_aux_keys = keys
     target = SimpleNamespace(make_empty_intermediate_tensors=make_empty)
-    reserve_aux_intermediate_tensor_slots(target)
-    tensors = target.make_empty_intermediate_tensors(4, torch.bfloat16, "cpu")
+    tensors = handler.allocate_intermediate_tensors(target, torch.bfloat16, 4, 0)
     for key in keys:
         assert tensors[key].dtype == expected
         assert tensors[key].shape == (4, 16)
@@ -312,7 +309,6 @@ def minimax_pp_stage(monkeypatch):
             model=model,
             make_empty_intermediate_tensors=model.make_empty_intermediate_tensors,
         )
-        reserve_aux_intermediate_tensor_slots(target)
         return model, target
 
     return make_stage
@@ -330,6 +326,8 @@ def _pp_aux_state(value):
 def _pp_handler(target):
     """The runner's aux relay for the stage that was built last."""
     handler = PPHandler.__new__(PPHandler)
+    handler.device = torch.device("cpu")
+    handler.relay_positions = False
     handler.configure_aux_hidden_state_relay(target)
     return handler
 
@@ -341,7 +339,9 @@ def test_minimax_pp2_preserves_ordered_global_aux_taps(minimax_pp_stage, taps):
         None, first(None, None, None, _pp_aux_state(7))
     )
     last, target = minimax_pp_stage(3, 6, taps)
-    reserved = target.make_empty_intermediate_tensors(2, torch.float32, "cpu")
+    reserved = _pp_handler(target).allocate_intermediate_tensors(
+        target, torch.float32, 2, 0
+    )
     assert set(sent.tensors) == set(reserved.tensors)
     output, aux = _pp_handler(target).add_upstream_aux_hidden_states(
         sent, last(None, None, sent)
