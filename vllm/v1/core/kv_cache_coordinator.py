@@ -249,6 +249,7 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        external_extends_local_hit: bool = False,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -262,6 +263,10 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            external_extends_local_hit: The external tokens are computed on top
+                of the local hit rather than loaded with their state. Mamba
+                groups then keep the hit's state, as for a local prefill, and
+                allocate the rest with the new blocks.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -277,15 +282,21 @@ class KVCacheCoordinator(ABC):
         # cache-hit blocks, then allocate external blocks for every group. This
         # ensures an earlier group's external `get_new_blocks` cannot evict a
         # later group's not-yet-touched cache-hit blocks.
+        keeps_hit_state = [
+            external_extends_local_hit and isinstance(manager, MambaManager)
+            for manager in self.single_type_managers
+        ]
         for i, manager in enumerate(self.single_type_managers):
             manager.add_local_computed_blocks(
                 request_id,
                 new_computed_blocks[i],
                 num_local_computed_tokens,
-                num_external_computed_tokens,
+                0 if keeps_hit_state[i] else num_external_computed_tokens,
             )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
+                if keeps_hit_state[i]:
+                    continue
                 manager.allocate_external_computed_blocks(
                     request_id,
                     num_local_computed_tokens,

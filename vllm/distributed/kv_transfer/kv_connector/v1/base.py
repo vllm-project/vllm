@@ -225,6 +225,20 @@ class KVConnectorBase_V1(ABC):
         return KVCacheAccess.IN_PROCESS
 
     @property
+    def extends_local_hits(self) -> bool:
+        """Whether the connector computes its external tokens on top of the
+        local hit instead of loading them.
+
+        Recurrent (Mamba) groups then keep the local hit's state for it, and the
+        hit may end inside a block: the connector writes past it into the
+        request's private copy-on-write block, so it must order its writes
+        after the step's KV cache block copies. Otherwise the scheduler floors
+        the local hit to a block boundary before asking the connector. Defaults
+        to False.
+        """
+        return False
+
+    @property
     def requires_kv_delivery(self) -> bool:
         """Whether this connector hands off KV that must be reliably delivered.
 
