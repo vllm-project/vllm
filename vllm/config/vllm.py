@@ -444,6 +444,58 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+def _validate_event_endpoints(
+    config: KVEventsConfig | ECEventsConfig,
+    num_local_ranks: int,
+    config_name: str,
+) -> None:
+    """Fail fast if an event stream's pub/replay ports collide across ranks.
+
+    ZmqEventPublisher shifts both endpoints up by the data parallel rank, so
+    the ranks on one host bind {pub..pub+N-1} and {replay..replay+N-1}. The
+    ranges overlap unless the two ports are at least N apart, in which case a
+    rank dies at startup with "Address already in use".
+    """
+    if config.replay_endpoint is None:
+        return
+
+    def tcp_port(endpoint: str | None) -> int | None:
+        if not endpoint or not endpoint.startswith("tcp://"):
+            return None
+        try:
+            port = int(endpoint.rsplit(":", 1)[1])
+        except ValueError:
+            return None
+        return port if port > 0 else None
+
+    pub_port = tcp_port(config.endpoint)
+    replay_port = tcp_port(config.replay_endpoint)
+    if pub_port is None or replay_port is None:
+        return
+    gap = abs(replay_port - pub_port)
+    if gap >= num_local_ranks:
+        return
+    if gap == 0:
+        detail = f"endpoint and replay_endpoint both use port {pub_port}"
+    elif replay_port > pub_port:
+        detail = (
+            f"rank {gap}'s publish port ({pub_port + gap}) collides with "
+            f"rank 0's replay port ({replay_port})"
+        )
+    else:
+        detail = (
+            f"rank 0's publish port ({pub_port}) collides with rank {gap}'s "
+            f"replay port ({replay_port + gap})"
+        )
+    raise ValueError(
+        f"{config_name}: {detail}, because {num_local_ranks} data parallel "
+        f"ranks share this host and each rank shifts both ports by its rank. "
+        f"Set replay_endpoint at least {num_local_ranks} ports away from "
+        f"endpoint (e.g. "
+        f"{config.replay_endpoint.rsplit(':', 1)[0]}:{pub_port + num_local_ranks})."
+    )
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -2241,6 +2293,31 @@ class VllmConfig:
                 "but the scheduler is configured to publish them. "
                 "Modify ECEventsConfig.enable_ec_cache_events "
                 "to True to enable."
+            )
+        # Each DP rank shifts both event ports by its rank, so the pub and
+        # replay ports must be at least as far apart as the number of ranks
+        # sharing this host, or two ranks bind the same port. A local size
+        # of 0 means the DP layout was specified externally, so fall back to
+        # the global size.
+        num_local_ranks = (
+            self.parallel_config.data_parallel_size_local
+            or self.parallel_config.data_parallel_size
+        )
+        if (
+            self.kv_events_config is not None
+            and self.kv_events_config.enable_kv_cache_events
+            and self.kv_events_config.publisher != "null"
+        ):
+            _validate_event_endpoints(
+                self.kv_events_config, num_local_ranks, "KVEventsConfig"
+            )
+        if (
+            self.ec_events_config is not None
+            and self.ec_events_config.enable_ec_cache_events
+            and self.ec_events_config.publisher != "null"
+        ):
+            _validate_event_endpoints(
+                self.ec_events_config, num_local_ranks, "ECEventsConfig"
             )
         current_platform.check_and_update_config(self)
 
