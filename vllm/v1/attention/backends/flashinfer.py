@@ -210,11 +210,15 @@ class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
-        plain = {f.name: getattr(self, f.name) for f in fields(AttentionSpec) if f.init}
+        plain = {
+            f.name: getattr(self, f.name)
+            for f in fields(AttentionSpec)
+            if f.init and f.name != "state_content_bytes"
+        }
         plain |= {"num_head_slots": None, "page_size_padded": None}
         # Packed fp4 data and one fp8 scale per 16 elements.
         return {
-            f"{side}_{part}": AttentionSpec(**plain | {"state_content_bytes": size})
+            f"{side}_{part}": AttentionSpec(**plain, state_content_bytes=size)
             for side, head_size in (("k", self.head_size), ("v", self.head_size_v))
             for part, size in (("data", head_size // 2), ("scale", head_size // 16))
         }
