@@ -138,7 +138,6 @@ steps:
       - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-large-rocm-tp4.txt --tp-size=4
 
 # 30B FP8 Hopper models fit on 1x H100 (80GB) instead of reserving 4x H100.
-# No AMD mirror: ROCm LM eval uses its own model lists (e.g. models-large-rocm-tp4.txt on lm-eval-large-models-4xh100).
 - label: ":nvidia: (H100) [Nightly] LM Eval Medium Models"
   key: lm-eval-medium-models-1xh100
   automatic_shard: true
@@ -153,6 +152,29 @@ steps:
   commands:
     - export VLLM_USE_DEEP_GEMM=0  # We found Triton is faster than DeepGEMM for H100
     - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-medium-hopper.txt --tp-size=1
+  mirror:
+    amd:
+      label: ":amd: (MI355) LM Eval Medium Models FP8"
+      automatic_shard: true
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 60
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - csrc/
+      - vllm/model_executor/layers/quantization
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/mamba/
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - .buildkite/lm-eval-harness/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      commands:
+      - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-medium-rocm.txt --tp-size=1
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models"
   key: lm-eval-small-models-1xb200
