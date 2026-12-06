@@ -373,8 +373,8 @@ impl TextLlm {
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
-        self.llm.abort(external_ids).await?;
         self.beam_searches.abort(external_ids);
+        self.llm.abort(external_ids).await?;
         Ok(())
     }
 

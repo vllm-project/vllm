@@ -17727,6 +17727,8 @@ mod beam_search {
         requests: AtomicUsize,
         entered: Arc<Notify>,
         release: Arc<Semaphore>,
+        /// Fail every engine abort.
+        fail_abort: bool,
     }
 
     #[async_trait::async_trait]
@@ -17761,6 +17763,11 @@ mod beam_search {
         }
 
         async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+            if self.fail_abort {
+                return Err(vllm_llm::Error::Unavailable {
+                    message: "engine abort failed".to_string(),
+                });
+            }
             self.llm.abort(external_ids).await
         }
 
@@ -17770,10 +17777,17 @@ mod beam_search {
     }
 
     /// An abort by the request ID that arrives between two steps, when no step
-    /// request is in flight, still ends the search.
+    /// request is in flight, still ends the search, even when the engine abort
+    /// fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn abort_by_request_id_between_beam_steps_ends_the_search() {
+        for fail_abort in [false, true] {
+            abort_between_beam_steps(fail_abort).await;
+        }
+    }
+
+    async fn abort_between_beam_steps(fail_abort: bool) {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Semaphore::new(0));
         let gate = |llm| SecondStepGate {
@@ -17781,6 +17795,7 @@ mod beam_search {
             requests: AtomicUsize::new(0),
             entered: entered.clone(),
             release: release.clone(),
+            fail_abort,
         };
         let (app, engine_task, mut events) =
             beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
@@ -17802,7 +17817,7 @@ mod beam_search {
             json!({"request_ids": ["cmpl-beam-1"]}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status.is_success(), !fail_abort, "{body}");
         release.add_permits(1);
 
         let (status, body) = request.await.expect("request task");
