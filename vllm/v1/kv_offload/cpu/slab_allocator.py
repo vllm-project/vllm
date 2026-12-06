@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 
+from vllm.v1.core.block_pool import SlabPool
 from vllm.v1.kv_offload.base import OffloadKey, get_offload_group_idx
 
 
@@ -21,8 +22,8 @@ class CPUSlabAllocator:
         self.reset()
 
     def reset(self) -> None:
-        self._next_slab = 0
-        self._free_slabs: list[int] = []
+        # SlabPool reserves ID 0. CPU slots address the backing buffer from 0.
+        self._pool = SlabPool(self.num_slabs + 1)
         self._open: dict[int, dict[int, list[int]]] = {
             n: {} for n in self.slots_per_slab.values()
         }
@@ -38,7 +39,7 @@ class CPUSlabAllocator:
 
     @property
     def num_free_slabs(self) -> int:
-        return self.num_slabs - self._next_slab + len(self._free_slabs)
+        return self._pool.free_slab_queue.num_free_blocks
 
     def keys_in_slab(self, slab: int) -> Iterable[OffloadKey]:
         return self._keys[slab]
@@ -87,12 +88,9 @@ class CPUSlabAllocator:
         if open_slabs:
             slab = next(iter(open_slabs))
         else:
-            if self._free_slabs:
-                slab = self._free_slabs.pop()
-            else:
-                assert self._next_slab < self.num_slabs
-                slab = self._next_slab
-                self._next_slab += 1
+            # Hold one pool reference until the last resident key is removed.
+            (backing,) = self._pool.take([1])
+            slab = backing.block_id - 1
             open_slabs[slab] = list(range(n - 1, -1, -1))
             self._keys[slab] = {}
         slots = open_slabs[slab]
@@ -116,4 +114,4 @@ class CPUSlabAllocator:
             assert slab not in self._pins
             del self._keys[slab]
             self._open[n].pop(slab, None)
-            self._free_slabs.append(slab)
+            self._pool.release((slab + 1,))

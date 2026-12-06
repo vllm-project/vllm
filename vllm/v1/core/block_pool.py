@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from vllm.config.cache import SlabSharing
@@ -106,6 +108,17 @@ class BlockHashToBlockMap:
         self._dup_ids.clear()
 
 
+@dataclass
+class SlabAllocationBudget:
+    reserved: dict[int, int]
+    extra: int
+
+    def spend(self, blocks_per_slab: int, count: int) -> None:
+        reserved = self.reserved.get(blocks_per_slab, 0)
+        self.reserved[blocks_per_slab] = max(reserved - count, 0)
+        self.extra -= max(count - reserved, 0)
+
+
 class SlabPool:
     """Equal slabs of KV cache memory. A block pool takes slabs whole and cuts
     them into its own number of blocks.
@@ -125,6 +138,17 @@ class SlabPool:
         self.free_slab_queue.popleft()
         self.block_pools: dict[int, BlockPool] = {}
         self.kv_event_queue: list[KVCacheEvent] = []
+        self.allocation_budget: SlabAllocationBudget | None = None
+
+    @contextmanager
+    def limit_allocations(self, reserved: dict[int, int], extra: int) -> Iterator[None]:
+        """Reserve each pool's minimum and let all pools use the remainder."""
+        assert self.allocation_budget is None
+        self.allocation_budget = SlabAllocationBudget(reserved, extra)
+        try:
+            yield
+        finally:
+            self.allocation_budget = None
 
     def take(self, refs: list[int]) -> list[KVCacheBlock]:
         """Take free slabs, the i-th with `refs[i]` of its blocks referenced."""
@@ -799,7 +823,11 @@ class BlockPool:
             if num_first >= num_blocks:
                 return self._take_open_blocks(first, num_blocks)
         needed = num_blocks - num_first
-        num_slabs = min(cdiv(needed, k), self.get_num_free_blocks())
+        free_slabs = self.get_num_free_blocks()
+        budget = self.slab_pool.allocation_budget
+        if budget is not None:
+            free_slabs = min(free_slabs, budget.reserved.get(k, 0) + budget.extra)
+        num_slabs = min(cdiv(needed, k), free_slabs)
         num_last = needed - num_slabs * k
         last: list[int] = []
         if num_last > 0 and sharing == "prefer-exclusive":
@@ -810,6 +838,8 @@ class BlockPool:
         ret = self._take_open_blocks(first, num_blocks)
         num_new = min(num_blocks - len(ret), num_slabs * k)
         refs = [min(k, num_new - i) for i in range(0, num_new, k)]
+        if budget is not None:
+            budget.spend(k, num_slabs)
         for slab, num_refs in zip(self.slab_pool.take(refs), refs):
             start = slab.block_id * k
             for block in self.blocks[start : start + num_refs]:
@@ -996,40 +1026,43 @@ class BlockPool:
         self,
         demand: Sequence[tuple[int, KVCacheBlock | None]],
         hit_blocks: Iterable[KVCacheBlock],
-        sole_pool: bool = True,
     ) -> int:
-        """The free slabs `touch(hit_blocks)` and then `get_new_blocks(n, near)`
-        for each `(n, near)` of `demand`, in order, take. "prefer-exclusive"
-        counts other open slabs when there is no competition for free slabs."""
+        fresh, hits = self.get_slab_demand(demand, hit_blocks)
+        return fresh + hits
+
+    def get_slab_demand(
+        self,
+        demand: Sequence[tuple[int, KVCacheBlock | None]],
+        hit_blocks: Iterable[KVCacheBlock],
+    ) -> tuple[int, int]:
+        """Fresh slabs needed and free slabs consumed by prefix hits."""
         k, ref_counts = self.blocks_per_slab, self.slab_pool.ref_counts
-        shared = self.slab_sharing == "shared" or (
-            self.slab_sharing == "prefer-exclusive"
-            and (sole_pool or self.get_num_free_blocks() == 0)
-        )
+        free_hits = {b.block_id for b in hit_blocks if not (b.is_null or b.ref_cnt)}
+        hit_free_slabs = {bid // k for bid in free_hits if ref_counts[bid // k] == 0}
+        if self.slab_sharing != "exclusive":
+            # Pinning a hit also opens any wholly free slab that contains it.
+            spares = (
+                sum(map(len, self.open_slabs.values()))
+                + len(hit_free_slabs) * k
+                - len(free_hits)
+            )
+            needed = sum(n for n, _ in demand) - spares
+            return cdiv(max(needed, 0), k), len(hit_free_slabs)
+
         near_slabs = [self._open_slab_of(near) for _, near in demand]
-        # The usable free blocks of each open slab, none without one.
-        free = {
-            s: 0 if s is None else len(self.open_slabs[s])
-            for s in (None, *(self.open_slabs if shared else near_slabs))
-        }
-        hit_free_slabs: set[int] = set()
-        for block_id in {
-            b.block_id for b in hit_blocks if not (b.is_null or b.ref_cnt)
-        }:
+        free = {s: len(self.open_slabs[s]) for s in near_slabs if s is not None}
+        for block_id in free_hits:
             slab_id = block_id // k
-            if ref_counts[slab_id] == 0:
-                hit_free_slabs.add(slab_id)
-            elif slab_id in free:
+            if slab_id in free:
                 free[slab_id] -= 1
-        num_slabs = len(hit_free_slabs)
-        if shared:
-            num_blocks = sum(n for n, _ in demand) - sum(free.values())
-            return num_slabs + cdiv(max(num_blocks, 0), k)
+        num_slabs = 0
         for (num_blocks, _), near_slab in zip(demand, near_slabs):
-            num_near = min(num_blocks, free[near_slab])
-            free[near_slab] -= num_near
+            num_near = 0
+            if near_slab is not None:
+                num_near = min(num_blocks, free[near_slab])
+                free[near_slab] -= num_near
             num_slabs += cdiv(num_blocks - num_near, k)
-        return num_slabs
+        return num_slabs, len(hit_free_slabs)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""

@@ -167,6 +167,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        slab_reservations: dict[int, int] | None = None,
     ) -> int:
         """Get the number of free slabs allocating for the request takes.
 
@@ -192,6 +193,8 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            slab_reservations: If supplied, collect the fresh slab minimum
+                for each device pool, keyed by its blocks per slab.
 
         Returns:
             The number of free slabs to take.
@@ -255,11 +258,16 @@ class KVCacheCoordinator(ABC):
             near = manager.last_block(request_id)
             demand.setdefault(pool, []).append((num_blocks, near))
             hit_blocks.setdefault(pool, []).extend(hits)
-        sole_pool = sum(any(n for n, _ in d) for d in demand.values()) <= 1
-        return sum(
-            pool.get_num_slabs_to_allocate(demand[pool], hit_blocks[pool], sole_pool)
-            for pool in demand
-        )
+        total = 0
+        for pool, pool_demand in demand.items():
+            fresh, hit_slabs = pool.get_slab_demand(pool_demand, hit_blocks[pool])
+            total += fresh + hit_slabs
+            if (
+                slab_reservations is not None
+                and pool.slab_pool is self.block_pool.slab_pool
+            ):
+                slab_reservations[pool.blocks_per_slab] = fresh
+        return total
 
     def allocate_new_computed_blocks(
         self,
