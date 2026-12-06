@@ -253,9 +253,7 @@ async def weight_checker(
     """
     client = engine_client(raw_request)
     if action == "reset":
-        await client.collective_rpc(
-            "reset_weights", kwargs={"randomize": randomize}
-        )
+        await client.collective_rpc("reset_weights", kwargs={"randomize": randomize})
         return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(

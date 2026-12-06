@@ -43,20 +43,32 @@ def zero_weights(model: nn.Module) -> None:
         weight.data.zero_()
 
 
+def _perturb_bytes(weight: torch.Tensor) -> None:
+    """Add a random nonzero offset to every raw byte of ``weight``, in place.
+
+    Byte arithmetic needs no dtype kernel (FP8 storage included), cannot
+    round away at any magnitude, and adds a scalar, so no per-element
+    temporaries are allocated. The offset is nonzero mod 256, so every
+    byte changes and the parameter's digest is guaranteed to change.
+    """
+    offset = int(torch.randint(1, 256, ()).item())
+    # A strided view cannot be reinterpreted as bytes in place, so perturb a
+    # contiguous copy and write it back. Only the view's own elements change.
+    data = weight if weight.is_contiguous() else weight.contiguous()
+    data.view(-1).view(torch.uint8).add_(offset)
+    if data is not weight:
+        weight.copy_(data)
+
+
 def randomize_weights(model: nn.Module) -> None:
-    """Perturb every parameter away from its current value.
+    """Perturb every parameter so its digest no longer matches a baseline.
 
     ``zero_weights`` is reset-invariant for parameters that are already
     all-zero, so a weight update that omits such a parameter can still
-    match the baseline. Randomized reset guarantees every supported
-    parameter (scalars and small tensors included) moves, so a later
-    compare catches the omission. Buffers are left alone, and the
-    default ``zero_weights`` behavior is unchanged.
+    match the baseline. Randomized reset moves every supported parameter
+    (scalars and small tensors included), so a later compare catches the
+    omission. Buffers are left alone, and the default ``zero_weights``
+    behavior is unchanged.
     """
     for _, weight in _weights(model):
-        delta = torch.randn(weight.shape, dtype=torch.float32, device=weight.device)
-        # Keep |delta| >= 1 before the cast so every parameter moves,
-        # even scalars, small tensors, and low-precision or integer
-        # storage where a sub-1 delta could vanish.
-        delta = torch.where(delta >= 0, delta + 1.0, delta - 1.0)
-        weight.data.add_(delta.to(weight.dtype))
+        _perturb_bytes(weight.data)

@@ -104,12 +104,23 @@ def test_zero_reset_misses_an_omitted_all_zero_parameter():
     assert compute_tensor_digests(model)["zeros"] == baseline["zeros"]
 
 
-def test_randomized_reset_moves_scalars_and_all_zero_parameters():
+def test_randomized_reset_moves_every_parameter_dtype_and_layout():
     model = nn.Module()
     model.zeros = nn.Parameter(torch.zeros(4))
     model.scalar = nn.Parameter(torch.tensor(0.0))
     model.small = nn.Parameter(torch.zeros(1))
     model.dense = nn.Parameter(torch.ones(8, 8))
+    model.bf16_large = nn.Parameter(
+        torch.full((4,), 4096.0, dtype=torch.bfloat16), requires_grad=False
+    )
+    model.fp16 = nn.Parameter(torch.ones(4, dtype=torch.float16), requires_grad=False)
+    model.int8 = nn.Parameter(torch.zeros(4, dtype=torch.int8), requires_grad=False)
+    model.fp8 = nn.Parameter(
+        torch.zeros(4, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    # A strided view, which cannot be reinterpreted as bytes in place.
+    model.strided = nn.Parameter(torch.zeros(6)[::2], requires_grad=False)
+    model.transposed = nn.Parameter(torch.zeros(2, 3).t(), requires_grad=False)
     model.register_buffer("k_scale", torch.tensor(2.0))
 
     before = compute_tensor_digests(model)
@@ -118,6 +129,16 @@ def test_randomized_reset_moves_scalars_and_all_zero_parameters():
     assert set(after) == set(before)
     assert all(before[name] != after[name] for name in before)
     assert model.k_scale.item() == 2.0
+
+
+def test_randomized_reset_leaves_memory_outside_a_strided_view_alone():
+    base = torch.zeros(6)
+    model = nn.Module()
+    model.strided = nn.Parameter(base[::2], requires_grad=False)
+
+    randomize_weights(model)
+    assert torch.equal(base[1::2], torch.zeros(3))
+    assert not torch.equal(base[::2], torch.zeros(3))
 
 
 def test_randomized_reset_catches_an_omitted_all_zero_parameter():
