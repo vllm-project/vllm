@@ -76,6 +76,23 @@ class HunyuanA13BReasoningParser(ReasoningParser):
         self.sequence_index = 0
         self.token_buffer: list[int] = []
         self.text_buffer = ""
+        # enable_thinking=False ends the prompt with "<think>\n\n</think>\n",
+        # so the output starts with the rest of the marker, "<answer>\n".
+        self.prompt_think_end_ids = self.response_start_ids_fast[:3]
+        self.prompt_closes_think = False
+
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        self.prompt_closes_think = (
+            list(prompt_token_ids[-3:]) == self.prompt_think_end_ids
+        )
+
+    def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
+        if self.prompt_closes_think:
+            # Resume the think-end marker after the part the prompt holds.
+            self.current_state = "think"
+            self.expected_sequence = self.response_start_ids_fast
+            self.expected_sequence_side = self.response_start_ids_fast
+            self.sequence_index = len(self.prompt_think_end_ids)
 
     # Detect the end from token ids rather than `current_state`: the
     # structured-output manager never calls `extract_reasoning_streaming`.
@@ -97,7 +114,11 @@ class HunyuanA13BReasoningParser(ReasoningParser):
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
         end_ids = self.response_start_ids_fast
-        tail = list(input_ids[-(len(list(delta_ids)) + len(end_ids) - 1) :])
+        window = len(list(delta_ids)) + len(end_ids) - 1
+        tail = list(input_ids[-window:])
+        if self.prompt_closes_think and len(tail) < window:
+            # `input_ids` is the output only; the prompt holds the marker start.
+            tail = (self.prompt_think_end_ids + tail)[-window:]
         return any(
             tail[i : i + len(end_ids)] == end_ids
             for i in range(len(tail) - len(end_ids) + 1)
@@ -126,6 +147,8 @@ class HunyuanA13BReasoningParser(ReasoningParser):
             reasoning content and non-reasoning content.
 
         """
+        if self.prompt_closes_think:
+            model_output = model_output.removeprefix("<answer>\n")
         re_match = self.full_match_reasoning_regex.findall(model_output)
         if re_match:
             reasoning, response_content = re_match[0]
@@ -224,6 +247,12 @@ class HunyuanA13BReasoningParser(ReasoningParser):
                 self.text_buffer = ""
                 # Do not send content for state transition texts.
         else:
+            if self.prompt_closes_think and self.current_state == "think":
+                # No "<answer>\n" after a prompt that closed thinking: the
+                # reply is all answer, as in `extract_reasoning`.
+                self.current_state = "response"
+                self.expected_sequence = response_end_sequence
+                self.sequence_index = 0
             # Sequence broken - handle buffered content
             if self.token_buffer and len(self.token_buffer) > 0:
                 # Send buffered tokens
