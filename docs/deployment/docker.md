@@ -6,6 +6,13 @@ toc_depth: 2
 
 ## Pre-built images
 
+!!! warning "Restrict access to the published port"
+
+    The examples below publish the vLLM HTTP port on the host. The `--api-key`
+    option protects only some endpoints. Configure network access controls before
+    making the port reachable from an untrusted network. See
+    [API Key Authentication Limitations](../usage/security.md#api-key-authentication-limitations).
+
 --8<-- "docs/getting_started/installation/gpu.md:pre-built-images"
 
 ### Short image names
