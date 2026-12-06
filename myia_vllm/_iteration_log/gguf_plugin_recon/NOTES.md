@@ -315,6 +315,23 @@ llama.cpp b12977, native + API:
 | OLMoE-1B-7B Q4_K_M | 27 372 ± 5 131 | 28 311 ± 2 379 | 601.0 ± 6.3 | 411.8 tok/s | 235 ms | 934.7 | 1 055.2 |
 | Qwen2.5-1.5B Q4_K_M | 25 523 ± 5 782 | 28 142 ± 2 787 | 454.6 ± 1.9 | 319.6 tok/s | 136 ms | 830.8 | 966.1 |
 | **Qwen4-35B-A3B UD-IQ2_XXS** | 3 346 ± 369 | 3 238 ± 65 | **138.8 ± 0.5** | 124.0 tok/s | 887 ms | 291.9 | 314.4 |
+| Qwen4-35B-A3B ISTA GSQ-RCO IQ3_XXS, `--n-cpu-moe 2` (2026-12-06, see below) | 1 678 ± 32 | 1 809 ± 41 | 93.7 ± 7.2 | 55.0 tok/s | 1 411 ms | 161.9 | 162.8 |
+
+The ISTA row was measured on 2026-12-06, 16:20→16:27Z, with
+[`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
+IQ3_XXS (3.06 bpw). Same build, same harness and same `-ot per_layer_token_embd=CPU` as the UD row.
+The model answers the six control prompts correctly. **The row is not a fair comparison with UD-IQ2_XXS**,
+for three reasons:
+
+- **Two expert layers ran on the CPU.** GPU 2 was shared with a co-tenant service (8 763 MiB), which left
+  15 376 MiB free against about 15 500 needed with every layer on the GPU. Hence `--n-cpu-moe 2`.
+- **More bytes per token**: 3.06 bpw against the lighter IQ2_XXS.
+- **A noisy decode**: tg128 is ±7.7 % against ±0.4 % for UD, with host commit at 84 % during the run.
+
+mixed_c16 equals mixed_c8 (162.8 vs 161.9), so the run saturates by c8. The CPU-resident expert layers
+are the likely bottleneck; this is supposed, not measured. **No quality figure yet**, and quality at a
+given bit width is what GSQ-RCO claims, which this table cannot show. Next: a run without the
+co-tenant at `--n-cpu-moe 0`, plus a paired quality bench. The files are kept on D: until then.
 
 Reading it:
 
