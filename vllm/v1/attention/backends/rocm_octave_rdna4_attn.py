@@ -56,7 +56,7 @@ class RocmOctaveRdna4MetadataBuilder(RocmOctaveMetadataBuilder):
         fast_build: bool = False,
     ) -> RocmOctaveMetadata:
         md = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        requests = md.query_start_loc.numel() - 1
+        requests = md.num_reqs
         prefills = requests - md.num_decodes
         if (
             md.max_query_len > _DECODE_MAX_QUERY_LEN
@@ -312,8 +312,7 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
             )
         if ndt < n:
             nd = md.num_decodes
-            # seq_lens is sliced to the served count. query_start_loc is padded.
-            reqs = min(md.query_start_loc.numel() - 1, md.seq_lens.numel())
+            reqs = md.num_reqs
             self._run(
                 out[ndt:],
                 q[ndt:],

@@ -182,6 +182,9 @@ class RocmOctaveAttentionBackend(AttentionBackend):
 @dataclass
 class RocmOctaveMetadata:
     num_actual_tokens: int
+    # The count the runner served. query_start_loc is preallocated for graph
+    # slots, so its length is not this number outside FULL mode.
+    num_reqs: int
     max_query_len: int
     query_start_loc: torch.Tensor
     seq_lens: torch.Tensor
@@ -240,6 +243,7 @@ class RocmOctaveMetadataBuilder(AttentionMetadataBuilder[RocmOctaveMetadata]):
         num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(cm)
         md = RocmOctaveMetadata(
             num_actual_tokens=n,
+            num_reqs=cm.num_reqs,
             max_query_len=cm.max_query_len,
             query_start_loc=cm.query_start_loc,
             seq_lens=cm.seq_lens,
@@ -263,7 +267,7 @@ class RocmOctaveMetadataBuilder(AttentionMetadataBuilder[RocmOctaveMetadata]):
         """On the device, without host syncs (also inside graph capture).
         Queries past the last request (cudagraph padding) get K length 0."""
         n = md.num_actual_tokens
-        num_reqs = md.query_start_loc.shape[0] - 1
+        num_reqs = md.num_reqs
         if n == 0 or num_reqs == 0:
             return
         idx = torch.arange(n, dtype=torch.int32, device=md.q_to_req.device)
@@ -492,7 +496,7 @@ class RocmOctaveAttentionImpl(AttentionImpl):
         from the packed cache and the chunks' own K/V unquantized."""
         nd, ndt, n = md.num_decodes, md.num_decode_tokens, md.num_actual_tokens
         # The count seq_lens has: query_start_loc is padded for graph slots.
-        num_reqs = min(md.query_start_loc.shape[0] - 1, md.seq_lens.numel())
+        num_reqs = md.num_reqs
         if num_reqs - nd <= 0 or ndt >= n:
             return
         k_signs, v_signs = self._signs(q.device)
