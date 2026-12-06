@@ -47,6 +47,15 @@ class BatchDescriptor:
     """
     Whether this batch has active LoRA adapters.
     """
+    concept_phase: int | None = None
+    """
+    Phase of the concept clock this batch is in, for a model that implements
+    SupportsConceptClock. A chunk of concept_stride positions produces one
+    concept, so only the phase that closes a chunk runs the slow layers at all;
+    separate CUDA graphs are captured per phase because the phases differ in
+    which layers they launch, not merely in a grid size. None for a model with
+    one clock.
+    """
     num_active_loras: int = 0
     """
     Number of distinct active LoRA adapters in this batch.
@@ -159,6 +168,15 @@ class ForwardContext:
 
     ubatch_slices: UBatchSlices | None = None
 
+    # The phase of the concept clock this step runs in, for a model that
+    # implements SupportsConceptClock. It is here as well as on the descriptor
+    # because the two uses are different: the model reads this to know which of
+    # its layers run, while the descriptor is the key a graph is stored under.
+    # A piecewise graph is keyed by shape alone -- one set of pieces serves
+    # every phase -- so a phase on its key would be a key no step presents, and
+    # the wrapper would capture mid-step, where capturing fails.
+    concept_phase: int | None = None
+
     # Boolean mask over the token axis: True for padding rows that are not real
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
@@ -238,6 +256,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    concept_phase: int | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -256,6 +275,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
+        concept_phase=concept_phase,
     )
 
 
@@ -286,6 +306,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    concept_phase: int | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -353,6 +374,7 @@ def set_forward_context(
         additional_kwargs,
         skip_compiled,
         is_padding=is_padding,
+        concept_phase=concept_phase,
     )
 
     try:

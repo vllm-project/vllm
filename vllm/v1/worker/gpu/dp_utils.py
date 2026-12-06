@@ -218,6 +218,7 @@ def dispatch_cg_and_sync_dp(
     max_query_len: int | None = None,
     need_eager: bool = False,
     num_active_loras: int = 0,
+    concept_phase: int | None = None,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
@@ -287,6 +288,7 @@ def dispatch_cg_and_sync_dp(
             dp_sync_state.uniform_token_count if dp_sync_state else uniform_token_count,
             num_active_loras=num_active_loras,
             max_query_len=max_query_len,
+            concept_phase=concept_phase,
         )
 
     if dp_size == 1:

@@ -2049,6 +2049,23 @@ class ModelConfig:
         )
 
     @property
+    def concept_stride(self) -> int | None:
+        """Text positions per concept, or None when every layer advances per token.
+
+        A concept model runs part of itself once per chunk of this many
+        positions, so a decode step has work for those layers only when a chunk
+        closes. The scheduler reads this to keep a batch in one phase; the
+        worker asks the model itself, which also implements
+        `SupportsConceptClock`.
+        """
+        stride = getattr(self.hf_config, "concept_stride", None)
+        if stride is None:
+            return None
+        if stride < 1:
+            raise ValueError(f"concept_stride must be positive, got {stride}")
+        return int(stride)
+
+    @property
     def has_noops(self) -> bool:
         return self._model_info.has_noops
 

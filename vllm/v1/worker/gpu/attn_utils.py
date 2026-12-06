@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.worker.gpu.concept_clock_utils import begin_step
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
 from vllm.v1.worker.utils import (
@@ -491,6 +492,10 @@ def build_attn_metadata(
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
+    # A model whose layers do not all advance once per token describes a step
+    # once and hands that description to every group below; this is where it
+    # learns that the step it is being asked about is a new one.
+    begin_step()
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state

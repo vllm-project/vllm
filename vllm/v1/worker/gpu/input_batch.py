@@ -139,6 +139,7 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        context_phase: int = 0,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
@@ -161,9 +162,16 @@ class InputBatch:
             num_scheduled_tokens[-num_extra:] += 1
         assert int(num_scheduled_tokens.sum()) == num_tokens
 
-        # seq_len equals to query_len
-        input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
+        # seq_len equals to query_len, plus `context_phase` positions of
+        # context. A model whose layers do not all advance once per token has a
+        # graph per phase of its slower clock, and the phase is read off the
+        # context length: a dummy batch whose contexts are as long as its
+        # queries is always in phase zero, so a graph captured for another
+        # phase would be captured against a step that is not in it.
+        input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens + context_phase
+        input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = (
+            base_tokens + 1 + context_phase
+        )
         # Pad for full CUDA graph mode.
         input_buffers.seq_lens[num_reqs:] = 0
         seq_lens = input_buffers.seq_lens[:num_reqs]
@@ -188,9 +196,15 @@ class InputBatch:
         logits_indices = query_start_loc[1:] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-        # Copy so set_dummy_context can add context in place without touching
-        # num_scheduled_tokens.
-        seq_lens_cpu_upper_bound = torch.from_numpy(num_scheduled_tokens.copy())
+        # The host's copy of the same lengths, so it carries the phase's
+        # context too: a model that reads the phase on the host would otherwise
+        # see every dummy batch in phase zero while the device saw the phase
+        # the capture asked for. Adding builds a new array, which is what
+        # set_dummy_context needs to add context in place later without
+        # touching num_scheduled_tokens.
+        seq_lens_cpu_upper_bound = torch.from_numpy(
+            num_scheduled_tokens + np.int32(context_phase)
+        )
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,

@@ -134,6 +134,10 @@ from vllm.v1.worker.gpu.kv_connector import (
     KVConnector,
     get_kv_connector,
 )
+from vllm.v1.worker.gpu.concept_clock_utils import (
+    get_concept_phase_for_dispatch,
+    one_phase,
+)
 from vllm.v1.worker.gpu.lora_utils import (
     LoraState,
     create_lora_capture_hook,
@@ -348,6 +352,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # LoRA-related workers.
         self.lora_state = LoraState(max_num_reqs=self.max_num_reqs)
+        # A concept model needs a graph per phase of its concept clock: the
+        # phases differ in which layers they launch, not in a grid size.
+        self.concept_stride = self.model_config.concept_stride
         self.lora_capture_cases = [0]
         if self.lora_config:
             self.lora_capture_cases = get_lora_capture_cases(
@@ -836,6 +843,165 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
+    def _dispatch_phase(
+        self, scheduler_output: "SchedulerOutput", dummy_run: bool
+    ) -> int | None:
+        """The phase of the concept clock this step is in, for choosing a graph.
+
+        Any request of the step will do: a step that a decode graph can serve
+        has one position of each request and the scheduler keeps those in one
+        phase, and a step that mixes a prompt in cannot match a decode graph at
+        all. The slot a request holds is not where it sits in the step, so the
+        count is looked up by request id.
+        """
+        if self.concept_stride is None:
+            return None
+        counts = []
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is not None:
+                counts.append(
+                    (tokens, int(self.req_states.num_computed_tokens_np[index]))
+                )
+        # The step's decoding requests have to stand in one phase, and here is
+        # where saying so is free: the counts are already on the host. What
+        # depends on it is the running sum each request keeps over its chunk,
+        # which the model clears and divides for the whole batch at once from
+        # the phase the step was dispatched in -- so a request in another phase
+        # would have its sum cleared mid-chunk, and nothing downstream would
+        # look wrong.
+        shared = one_phase(
+            (count for tokens, count in counts if tokens == 1),
+            self.concept_stride,
+        )
+        if shared is not None:
+            return shared
+        # A step with no decoding request carries prompts, which no graph
+        # matches and whose rows the model divides per request, so the phase is
+        # the first request's and decides nothing.
+        return get_concept_phase_for_dispatch(
+            self.concept_stride, counts[0][1] if counts else None, dummy_run
+        )
+
+    def _carries_both_kinds(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether this step holds a prompt and a decoding request at once.
+
+        Such a step runs without graphs, for a model whose layers do not all
+        advance once per token. A piecewise graph is selected by the step's
+        token count, and this model's concept rows are not a function of it: a
+        thousand positions are two hundred and fifty chunks as one prompt, and
+        two hundred and fifty one as a prompt beside a decoded position whose
+        chunk closes. A graph captured for one of those would be replayed for
+        the other, and a graph the capture phase never saw is one the wrapper
+        can only capture mid-step, where the capture itself fails.
+
+        The two kinds alone keep their graphs: a step of prompts, whose rows
+        the token count does determine, and a step of decodes, which is what
+        the full graphs were captured for.
+        """
+        if self.concept_stride is None:
+            return False
+        prompts = decodes = False
+        for req_id, tokens in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            # A prompt of one position is still a prompt: what separates the
+            # two is whether anything of this request has been computed, which
+            # is how the metadata builder separates them too.
+            if tokens == 1 and self.req_states.num_computed_tokens_np[index] > 0:
+                decodes = True
+            else:
+                prompts = True
+            if prompts and decodes:
+                return True
+        return False
+
+    def _prompt_rows_follow_tokens(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a step of prompts closes as many chunks as its width implies.
+
+        A piecewise graph is captured on a dummy step whose requests each get
+        a whole number of chunks (`CudaGraphManager._capture_reqs`), so the
+        capture closes `num_tokens // stride` chunks. A real step of prompts
+        closes `carried // stride` per request, because the scheduler ends a
+        piece on a multiple of the stride -- so one prompt of a thousand and
+        twenty-four positions closes two hundred and fifty-six every time, and
+        the graph fits. Two things make it not fit: a prompt's last piece,
+        which may end anywhere and loses its remainder, and a step padded up
+        to the next captured width, which the graph expects to be full. Those
+        run eager.
+
+        Only a step of prompts is asked. A step of decodes is served by the
+        full graphs, which are captured per phase, and a step of both already
+        runs eager.
+        """
+        stride = self.concept_stride
+        if stride is None:
+            return True
+        rows = 0
+        tokens = 0
+        for req_id, carried in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            computed = int(self.req_states.num_computed_tokens_np[index])
+            if carried == 1 and computed > 0:
+                # A decoding request: not this condition's business.
+                return True
+            rows += (computed + carried) // stride - computed // stride
+            tokens += carried
+        if not tokens:
+            return True
+        # The width the step will be padded to, which is the width the graph
+        # was captured at: the engine dispatches a step to the narrowest graph
+        # at least as wide as it is.
+        width = tokens
+        sizes = self.compilation_config.cudagraph_capture_sizes or []
+        wider = [n for n in sizes if n >= tokens]
+        if wider:
+            width = min(wider)
+        # The dummy step pools every chunk its width holds, and a step may
+        # replay that piece only if it closes as many.
+        return rows == width // stride
+
+    def _decode_pads_past_its_graphs(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> bool:
+        """Whether a step of one position per request would be padded unsafely.
+
+        The engine pads a step's tokens up to a width it captured. A full graph
+        pads the requests with them, so the step this model's slower clock
+        describes and the step the model is handed agree; a piecewise graph
+        pads no requests, and the clock then makes a row per position it is
+        handed while the builder described one per request. That is the
+        disagreement `latent_mla.attend` refuses -- "the step has 24 rows and
+        20 slots" on twenty requests padded to twenty-four.
+
+        A full decode graph is only captured while its implied request count
+        fits `max_num_seqs`, so the case to avoid is a width above that: there
+        the dispatch falls to a piecewise graph. Those steps run eager, which
+        is a cost at the top of the batch range and correct everywhere.
+        """
+        stride = self.concept_stride
+        if stride is None:
+            return False
+        tokens = 0
+        for req_id, carried in scheduler_output.num_scheduled_tokens.items():
+            index = self.req_states.req_id_to_index.get(req_id)
+            if index is None:
+                continue
+            if carried != 1 or self.req_states.num_computed_tokens_np[index] == 0:
+                # Not a step of one position per request: the mixed and prompt
+                # steps have conditions of their own.
+                return False
+            tokens += carried
+        if not tokens:
+            return False
+        sizes = self.compilation_config.cudagraph_capture_sizes or []
+        wider = [n for n in sizes if n >= tokens]
+        width = min(wider) if wider else tokens
+        return width != tokens and width > self.max_num_reqs
+
     def _dummy_run(
         self,
         num_tokens: int,
@@ -1829,6 +1995,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # The phase of the concept clock this step is in, for a model whose
+        # layers do not all advance once per token. Derived once: it decides
+        # which graph the step gets and, further down, what the model is told
+        # it is running, and two derivations of one number drift apart.
+        concept_phase = self._dispatch_phase(scheduler_output, dummy_run)
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1837,8 +2009,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=(
+                is_profile
+                or skip_compiled
+                or self._carries_both_kinds(scheduler_output)
+                or not self._prompt_rows_follow_tokens(scheduler_output)
+                or self._decode_pads_past_its_graphs(scheduler_output)
+            ),
             num_active_loras=num_active_loras,
+            # Which graph a step gets depends on its phase: the phases differ
+            # in which layers they launch, so a graph serves one of them.
+            concept_phase=concept_phase,
             parallel_config=self.parallel_config,
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
@@ -2059,12 +2240,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
+            # The key a piecewise graph is stored under, which is the shape
+            # alone. The phase goes on the forward context below instead: one
+            # set of pieces serves every phase, so a phase in the key would be
+            # a key the capture never stored, and the wrapper would capture
+            # mid-step -- which fails, on the default stream.
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 has_lora=self.lora_config is not None,
                 num_active_loras=batch_desc.num_active_loras,
             )
-
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -2073,6 +2258,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_tokens_across_dp=dp_sync_state
                 and dp_sync_state.num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,
+                concept_phase=concept_phase,
                 ubatch_slices=ubatch_slices,
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
