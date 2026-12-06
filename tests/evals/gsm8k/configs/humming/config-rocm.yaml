@@ -1,4 +1,5 @@
 # Humming checkpoints on native ROCm kernels: humming itself is CUDA-only.
 common:
+- Qwen2-1.5B-Instruct-FP8W8-ROCm.yaml
 - Qwen3-0.6B-MXFP8-ROCm.yaml
 - Qwen3.5-4B-quantized.w4a16-ROCm.yaml

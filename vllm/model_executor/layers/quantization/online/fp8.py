@@ -30,6 +30,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
 from vllm.model_executor.kernels.linear.scaled_mm.humming import (
     HummingFP8ScaledMMLinearKernel,
 )
+from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
+    TorchW8A16FP8LinearKernel,
+)
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
@@ -512,6 +515,12 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                 out_dtype=self.out_dtype,
                 module_name=self.__class__.__name__,
             )
+            # It would dequantize the fresh FP8 weight back to 16 bits.
+            if isinstance(self.fp8_linear, TorchW8A16FP8LinearKernel):
+                raise ValueError(
+                    "FP8 PTPC online weight-only quant is not supported on this "
+                    "platform; use fp8_per_channel with FP8 activations (W8A8)."
+                )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if is_weights_pre_processed():
