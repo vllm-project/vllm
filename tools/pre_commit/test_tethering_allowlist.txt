@@ -22,7 +22,6 @@ tests/distributed/test_dcp_a2a.py  # multi-GPU DCP all-to-all; no dir-level pyte
 tests/distributed/test_eplb_events.py  # multi-GPU EPLB; no dir-level pytest job
 tests/distributed/test_eplb_fused_moe_layer.py  # multi-GPU EPLB; no dir-level pytest job
 tests/distributed/test_eplb_fused_moe_layer_dep_nvfp4.py  # multi-GPU EPLB nvfp4; no dir-level pytest job
-tests/distributed/test_eplb_pclb.py  # requires 8x SM100 (B200); no 8-GPU B200 job exists
 tests/distributed/test_eplb_quant_scale_consistency.py  # multi-GPU EPLB; no dir-level pytest job
 tests/distributed/test_expert_parallel.py  # multi-GPU expert parallel; no dir-level pytest job
 tests/distributed/test_expert_placement.py  # multi-GPU expert placement; no dir-level pytest job
