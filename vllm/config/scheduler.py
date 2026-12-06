@@ -208,8 +208,10 @@ class SchedulerConfig:
     - "peek-lpm" means longest-prefix-match: the whole waiting queue is
       reordered each step so requests with the deepest cached prefix are
       admitted first (ties by arrival), and cold requests that share a prefix
-      defer behind the first of them (in-batch prefix caching). Needs prefix
-      caching; without it, runs as fcfs."""
+      defer behind the first of them (in-batch prefix caching). Applies above
+      `cache_aware_admission_threshold` KV usage; a request waiting longer
+      than `peek_lpm_max_wait_s` is admitted first. Needs prefix caching;
+      without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -294,13 +296,21 @@ class SchedulerConfig:
     the usual queue depth."""
 
     cache_aware_admission_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
-    """KV cache usage below which `cache_aware_admission_window` is not applied.
+    """KV cache usage below which `cache_aware_admission_window` and the
+    "peek-lpm" reorder are not applied.
 
     Defaults to 0.5, so the window engages only once the cache is at least half
     used. Below that there is room for both prompts and reordering would change
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
+
+    peek_lpm_max_wait_s: float = Field(default=10.0, ge=0.0)
+    """Longest a request may wait before "peek-lpm" stops reordering past it.
+
+    A request that has waited longer is admitted ahead of the reorder, oldest
+    first, so a cold request cannot be passed over indefinitely by requests
+    with cached prefixes. 0 disables the bound. Only used by "peek-lpm"."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to

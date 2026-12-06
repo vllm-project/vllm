@@ -7,6 +7,8 @@ the tests stub it with known values so they assert ordering deterministically
 without having to populate the KV cache.
 """
 
+import time
+
 import torch
 
 from vllm.multimodal.inputs import PlaceholderRange
@@ -19,6 +21,8 @@ from .utils import EOS_TOKEN_ID, create_requests, create_scheduler
 
 
 def _peek_scheduler(**kw):
+    # Reorder at any KV usage: these tests start from an empty cache.
+    kw.setdefault("cache_aware_admission_threshold", 0.0)
     return create_scheduler(
         scheduling_policy="peek-lpm", enable_prefix_caching=True, **kw
     )
@@ -178,3 +182,47 @@ def test_reorder_does_not_query_kv_connector():
         scheduler.add_request(r)
     scheduler._reorder_waiting_peek_lpm()
     assert calls == []
+
+
+def test_skipped_below_usage_threshold():
+    # Below the cache-aware usage threshold the reorder (and its per-request
+    # cache probe) is skipped and arrival order stands.
+    scheduler = _peek_scheduler(cache_aware_admission_threshold=0.5)
+    reqs = create_requests(num_requests=3, num_tokens=40)
+    for r in reqs:
+        scheduler.add_request(r)
+    ids = [r.request_id for r in reqs]
+    probed = []
+    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r)
+    scheduler._reorder_waiting_peek_lpm()
+    assert probed == []
+    assert _order(scheduler) == ids
+
+
+def test_overdue_requests_go_first_oldest_first():
+    # A request past peek_lpm_max_wait_s is not passed over by warmer ones.
+    scheduler = _peek_scheduler()
+    scheduler.peek_lpm_max_wait_s = 5.0
+    reqs = create_requests(num_requests=4, num_tokens=40)
+    now = time.time()
+    for r, age in zip(reqs, [1.0, 9.0, 0.5, 6.0]):
+        r.arrival_time = now - age
+        scheduler.add_request(r)
+    ids = [r.request_id for r in reqs]
+    _stub_hits(scheduler, {ids[0]: 16, ids[2]: 32})
+    scheduler._reorder_waiting_peek_lpm()
+    # Overdue: ids[1] (9 s) then ids[3] (6 s); then by hit: ids[2], ids[0].
+    assert _order(scheduler) == [ids[1], ids[3], ids[2], ids[0]]
+
+
+def test_max_wait_zero_disables_bound():
+    scheduler = _peek_scheduler()
+    scheduler.peek_lpm_max_wait_s = 0.0
+    reqs = create_requests(num_requests=2, num_tokens=40)
+    reqs[0].arrival_time = time.time() - 3600
+    for r in reqs:
+        scheduler.add_request(r)
+    ids = [r.request_id for r in reqs]
+    _stub_hits(scheduler, {ids[1]: 16})
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == [ids[1], ids[0]]

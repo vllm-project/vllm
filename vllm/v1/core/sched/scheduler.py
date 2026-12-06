@@ -468,6 +468,7 @@ class Scheduler(SchedulerInterface):
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
         )
+        self.peek_lpm_max_wait_s = self.scheduler_config.peek_lpm_max_wait_s
         if self.policy == SchedulingPolicy.PEEK_LPM:
             if not self.peek_lpm:
                 logger.warning(
@@ -3197,11 +3198,15 @@ class Scheduler(SchedulerInterface):
         Deepest cached prefix first, arrival order breaking ties. Cold requests
         that share a prefix with an earlier cold waiting request defer to the
         tail, so the first of them caches the shared prefix and the rest then
-        hit it (in-batch prefix caching). Only plain, not-yet-computed WAITING
-        requests move; others keep their exact position.
+        hit it (in-batch prefix caching). Requests that have waited longer than
+        `peek_lpm_max_wait_s` go first, oldest first. Only plain,
+        not-yet-computed WAITING requests move; others keep their exact
+        position. Skipped while KV usage is below the cache-aware threshold.
         """
         waiting = self.waiting
         if len(waiting) < 2:
+            return
+        if self.kv_cache_manager.usage < self.cache_aware_threshold:
             return
         head = list(waiting)
         slots = [
@@ -3233,12 +3238,17 @@ class Scheduler(SchedulerInterface):
             else:
                 seen.add(key)
 
-        # Non-deferred first by descending hit, deferred at the tail; arrival
-        # order (stable) breaks ties within each.
-        order = sorted(
-            range(len(reqs)),
-            key=lambda j: (1, 0, j) if deferred[j] else (0, -hits[j], j),
-        )
+        # Overdue requests first (oldest first), then by descending hit, with
+        # deferred siblings at the tail; queue order breaks ties.
+        max_wait = self.peek_lpm_max_wait_s
+        overdue_before = time.time() - max_wait if max_wait else float("-inf")
+
+        def rank(j: int) -> tuple[float, float, int]:
+            if reqs[j].arrival_time < overdue_before:
+                return (-1, reqs[j].arrival_time, j)
+            return (1, 0, j) if deferred[j] else (0, -hits[j], j)
+
+        order = sorted(range(len(reqs)), key=rank)
         if order == list(range(len(reqs))):
             return
         reordered = list(head)

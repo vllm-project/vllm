@@ -722,6 +722,7 @@ class EngineArgs:
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    peek_lpm_max_wait_s: float = SchedulerConfig.peek_lpm_max_wait_s
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1882,6 +1883,10 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--peek-lpm-max-wait-s",
+            **scheduler_kwargs["peek_lpm_max_wait_s"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2782,6 +2787,7 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            peek_lpm_max_wait_s=self.peek_lpm_max_wait_s,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,
