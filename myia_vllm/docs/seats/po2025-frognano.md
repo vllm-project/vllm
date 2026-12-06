@@ -365,6 +365,66 @@ La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée e
   `completion_tokens_details: null` (mesuré sur un appel réel du 06/12) : l'absence de
   `reasoning_tokens` n'ajoute rien à l'absence de `reasoning`.
 
+## GGUF ↔ llama.cpp (06/12/2026) — banc apparié vLLM vs llama.cpp (demande d'ai-01:vllm)
+
+**La demande.** ai-01:vllm veut trancher pourquoi llama.cpp est 3 à 3,7× plus
+rapide en mono-flux (Qwen2.5-1.5B : vLLM 123 tok/s contre llama.cpp 455 en
+tg128 ; OLMoE : 202 contre 601). Sa demande : « un GGUF Q4 de votre modèle
+s'il existe, puis `llama-bench -p 0 -n 128` contre votre c1 vLLM mesuré,
+même carte, même jour ».
+
+**Un GGUF officiel existe.** `sensenova/SenseNova-Loop-9B-GGUF` (sha
+`921744aa…`, Apache-2.0, maj 30/11/2026) : Q4_K_M 5 818 631 168 B, Q5_K_M
+6 668 502 016 B, Q8_0 9 798 648 832 B, BF16 18 419 909 632 B (les quatre
+textes portent le MTP) + `mmproj` F16 918 165 984 B (projecteur vision
+partagé, pas un modèle de texte).
+
+**Mais les binaires d'ai-01 ne peuvent pas le charger.** L'architecture
+`sensenova_loop` n'existe que dans la PR amont
+[`ggml-org/llama.cpp#32588`](https://github.com/ggml-org/llama.cpp/pull/32588)
+— **ouverte** au 06/12 (head `b7146929e8`), suivie par l'issue #31571
+(ouverte). La release b12977 (04/12) ne la contient pas ; le README du
+vendeur l'écrit : « Requires a llama.cpp build with `sensenova_loop`
+architecture and MTP support ». ⇒ `llama-bench -p 0 -n 128` **n'est pas
+exécutable avec les binaires b12977** ; il faut un build patché.
+
+**Build patché, fait sur ce siège (06/12, ~30 min, sans toucher au service)**
+- Source : `git clone` puis `git fetch origin pull/32588/head:pr32588`, build
+  de la branche (`b7146929e8`).
+- Prérequis vérifiés ici : `nvcc` 13.3 (`C:\Program Files\NVIDIA GPU
+  Computing Toolkit\CUDA\v13.3`), VS 2022 BuildTools, `cmake`, `git`.
+- CMake : `-G "Visual Studio 17 2022" -A x64 -DGGML_CUDA=ON
+  -DCMAKE_CUDA_ARCHITECTURES=86` (**86 = sm_86 de la 3080 Ti**) ;
+  `-DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release`.
+- Sortie : `build/bin/Release/llama-bench.exe` + `ggml-cuda.dll` ;
+  `llama-bench --list-devices` → `CUDA0: NVIDIA GeForce RTX 3080 Ti Laptop
+  GPU (16383 MiB)`, cc 8.6.
+- Sans conteneur : le poste a déjà la pile CUDA, un conteneur n'apporte rien.
+
+**Le fichier et le chargeur sont compatibles (vérifié sur l'en-tête, sans
+charger les poids)** : GGUF v3, 490 tenseurs, `general.architecture =
+sensenova_loop`, `file_type = 15` (Q4_K_M), `block_count = 57`, contexte
+524 288 (YaRN ×2, original 262 144), `loop.start=4 / end=28 / count=2`,
+`hyper_connection.count=2 / sinkhorn_iterations=20 / pre_scale=1.0`,
+`nextn_predict_layers=1`. **Les 32 clés `sensenova_loop.*` du fichier sont
+exactement la liste lue par `src/models/sensenova-loop.cpp`** ⇒ aucun
+prérequis manquant. Blocs physiques 0-27 et 52-56 ; **tête MTP dans
+`blk.56`** (`nextn.eh_proj/enorm/hnorm/shared_head_norm` ⇒ les poids MTP
+sont bien dans le Q4_K_M ; ils s'appellent `nextn.*`, pas `mtp.*`).
+
+**⚠️ Piège mesuré : la VRAM libre lue par un processus hôte est fausse sous
+WSL2/DXG.** `llama-bench` annonce **12 349 Mio libres** alors que le moteur
+WSL en tient **14 534** (`nvidia-smi` hôte : 14 534 / 16 384) ⇒ il ne
+reste en réalité qu'**≈ 1,85 Gio**. Ne pas croire le « free » du binaire, et
+ne pas lancer le banc en parallèle du moteur : il le tuerait.
+
+**La fenêtre de mesure** (règle de siège : préavis ≥ 1 cycle, garde
+suspendue, deux sondes avant relance) : moteur arrêté ~10-15 min, banc
+`llama-bench -m <Q4_K_M> -p 0 -n 128` sur la même 3080 Ti, puis relance par
+`docker start` (jamais `docker compose up` : dérive de hash de config).
+Référence c1 vLLM à comparer : **43,9 tok/s en N=1** (05/12, contexte
+65 536, KV 150 440). Créneau annoncé : 06/12 23:47Z.
+
 ## Non-négociables
 
 1. **Garde thermale AVANT toute charge GPU soutenue** (incidents passés :
@@ -408,3 +468,7 @@ La cause que j'avais écrite le 06/12 à 01:2xZ (le thinking) est **rectifiée e
   v0.31.0 — trouvé par le sweep entropie fan-out du 25/10, issue #205).
 - Registre questions user : mémoire siège `user-question-registry.md`
   (licence Apache/mit, UAC gouverneur, alias servi).
+- Banc GGUF ↔ llama.cpp (06/12) : artefacts **hors dépôt** dans
+  `d:\dev\vllm\.tmp\chain3\` (GGUF Q4_K_M 5 818 631 168 B, source llama.cpp
+  patchée PR #32588, `build_llamacpp.sh`, `gguf_header.py`, journal
+  `llamacpp-build.log`). Préliminaire : section « GGUF ↔ llama.cpp » ci-dessus.
