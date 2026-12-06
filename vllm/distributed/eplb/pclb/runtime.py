@@ -418,7 +418,6 @@ class PclbRuntime:
                 settings.planner_whole_expert,
                 settings.min_move_tokens,
                 settings.swap_cost,
-                settings.swap_cost_floor,
             )
             should_poll = self._prefill_steps == 1 or (
                 self._prefill_steps % self._stats_poll_interval == 0
