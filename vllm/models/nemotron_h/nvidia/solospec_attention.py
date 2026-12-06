@@ -54,6 +54,9 @@ class SoloSpecFlashInferMetadataBuilder(FlashInferMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Only `build` copies the rows' block tables and sequence lengths, so
+        # no caller may skip it and update the metadata in place.
+        self.supports_draft_decode_metadata_update = False
         self.runs_rows_as_requests = (
             self.flashinfer_trtllm_api_decode_kernel
             == FlashInferDecodeKernel.TRTLLM_GEN
