@@ -296,7 +296,7 @@ class PPTransportWorker:
                 sent_rows = cdiv(sent_padded, tp_size)
                 batch = torch.arange(sent_rows * tp_size, device="cuda").float()
                 batch[num_tokens:] = -1
-                batch = batch[:, None].expand(-1, 8)
+                batch = batch[:, None].repeat(1, 8)
                 # It sends its TP rank's rows, cut to the tokens.
                 received = {
                     "hidden_states": batch[tp_rank * sent_rows :][:sent_rows][
