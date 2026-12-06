@@ -2685,3 +2685,49 @@ class TestWatermarking:
         params = _convert(request).to_sampling_params(16, {})
 
         assert params.watermarking is watermarking
+
+
+class TestAssistantPrefill:
+    @pytest.mark.parametrize(
+        ("last", "prefill"),
+        [
+            ({"role": "assistant", "content": "{"}, True),
+            (
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "t", "signature": "s"},
+                        {"type": "text", "text": "{"},
+                    ],
+                },
+                True,
+            ),
+            ({"role": "assistant", "content": ""}, False),
+            (
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "call_1",
+                            "name": "lookup",
+                            "input": {},
+                        }
+                    ],
+                },
+                False,
+            ),
+            ({"role": "user", "content": "Again"}, False),
+        ],
+    )
+    def test_final_assistant_text_is_continued(self, last, prefill):
+        messages = [{"role": "user", "content": "Write JSON"}, last]
+        requests = [
+            _make_request(messages),
+            AnthropicCountTokensRequest(model="test-model", messages=messages),
+        ]
+
+        for request in requests:
+            converted = _convert(request)
+            assert converted.continue_final_message is prefill
+            assert converted.add_generation_prompt is not prefill
