@@ -25,7 +25,7 @@ from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
     ToolParser,
 )
-from vllm.tool_parsers.utils import consume_space
+from vllm.tool_parsers.utils import consume_space, partial_tag_overlap
 from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
@@ -63,6 +63,8 @@ class HunyuanA13BToolParser(ToolParser):
         )
 
         self.bot_string = "<tool_calls>"
+        # How much of the streamed text has been sent as content.
+        self._sent_content_idx = 0
 
         # Define streaming state type to be initialized later
         self.streaming_state: dict[str, Any] = {
@@ -176,15 +178,65 @@ class HunyuanA13BToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
         """Extract tool calls for streaming mode."""
+        search_start = self._tool_tag_search_start(current_text)
+        block_start = self._find_tool_block_start(current_text, search_start)
+        if block_start == -1:
+            # Hold back a trailing partial "<tool_calls>" until we know
+            # whether it is the tag.
+            held = partial_tag_overlap(current_text[search_start:], self.bot_string)
+            content = self._take_content(current_text, len(current_text) - held)
+            return DeltaMessage(content=content) if content else None
+
+        content = self._take_content(current_text, block_start)
+        delta = self._extract_tool_block_streaming(current_text[block_start:])
+        if content:
+            if delta is None:
+                return DeltaMessage(content=content)
+            delta.content = content
+        return delta
+
+    def _tool_tag_search_start(self, text: str) -> int:
+        """Return the index from which a "<tool_calls>" tag counts.
+
+        Like preprocess_model_output, ignore tags inside <think>: search
+        after the last </think>, and nowhere while a <think> is still open.
+        """
+        think_end = text.rfind("</think>")
+        start = 0 if think_end == -1 else think_end + len("</think>")
+        return len(text) if "<think>" in text[start:] else start
+
+    def _find_tool_block_start(self, text: str, search_start: int) -> int:
+        """Return where the tool-call block starts in text, or -1.
+
+        The block is a "<tool_calls>" tag followed by a JSON array, as in
+        preprocess_model_output. A reply that starts with "[" also opens one.
+        """
+        pos = search_start
+        while (tag_idx := text.find(self.bot_string, pos)) != -1:
+            after = consume_space(tag_idx + len(self.bot_string), text)
+            if after == len(text) or text[after] == "[":
+                return tag_idx
+            pos = tag_idx + len(self.bot_string)
+        start_idx = consume_space(0, text)
+        if start_idx < len(text) and text[start_idx] == "[":
+            return start_idx
+        return -1
+
+    def _take_content(self, text: str, end: int) -> str | None:
+        """Return text[:end] that has not been sent yet, and mark it sent."""
+        if end <= self._sent_content_idx:
+            return None
+        content = text[self._sent_content_idx : end]
+        self._sent_content_idx = end
+        return content
+
+    def _extract_tool_block_streaming(self, current_text: str) -> DeltaMessage | None:
+        """Stream the tool calls in text that starts with the tool block."""
         start_idx = consume_space(0, current_text)
         if current_text[start_idx:].startswith(self.bot_string):
             start_idx = consume_space(start_idx + len(self.bot_string), current_text)
-        if (
-            not current_text
-            or start_idx >= len(current_text)
-            or current_text[start_idx] != "["
-        ):
-            return DeltaMessage(content=delta_text)
+        if start_idx >= len(current_text):
+            return None
 
         self._try_parse_json_tools(current_text[start_idx:])
 

@@ -12,6 +12,7 @@ from tests.tool_parsers.utils import (
     run_tool_extraction_streaming,
 )
 from vllm.entrypoints.generate.base.protocol import FunctionCall, ToolCall
+from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers import ToolParser, ToolParserManager
 
 
@@ -189,3 +190,48 @@ def test_hunyuan_a13b_tool_parser_non_ascii():
     args = tool_calls[0].function.arguments
     assert "北京" in args
     assert "\\u" not in args
+
+
+WEATHER_CALL = (
+    '<tool_calls>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]</tool_calls>'
+)
+
+
+@pytest.fixture(scope="module")
+def hunyuan_tokenizer():
+    return get_tokenizer("tencent/Hunyuan-A13B-Instruct")
+
+
+# "<tool_calls>" is plain text to this tokenizer, so a stream sends it as
+# "<", "tool", "_calls", ">[{"..., and it may follow other text.
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    "model_output,expected_content,expected_calls",
+    [
+        (WEATHER_CALL, None, [("get_weather", {"city": "Tokyo"})]),
+        (
+            f"Let me check. {WEATHER_CALL}",
+            "Let me check. ",
+            [("get_weather", {"city": "Tokyo"})],
+        ),
+        # With enable_thinking=False the prompt ends with </think>, so the
+        # reply starts with <answer>.
+        (
+            f"<answer>\n{WEATHER_CALL}\n</answer>",
+            "<answer>\n",
+            [("get_weather", {"city": "Tokyo"})],
+        ),
+        ("Use the <b> tag, not <i>.", "Use the <b> tag, not <i>.", []),
+    ],
+)
+def test_hunyuan_a13b_tool_calls_tag_split_into_tokens(
+    hunyuan_tokenizer, model_output, expected_content, expected_calls, streaming
+):
+    tool_parser = ToolParserManager.get_tool_parser("hunyuan_a13b")(hunyuan_tokenizer)
+    content, tool_calls = run_tool_extraction(
+        tool_parser, model_output, streaming=streaming, assert_one_tool_per_delta=False
+    )
+    assert content == expected_content
+    assert [
+        (call.function.name, json.loads(call.function.arguments)) for call in tool_calls
+    ] == expected_calls
