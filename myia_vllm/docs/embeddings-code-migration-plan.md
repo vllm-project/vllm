@@ -23,15 +23,32 @@ dims 2560 (`configs/docker/profiles/embeddings-qwen3-4b-awq-po2026.yml`, en-têt
 | 2 | `scripts\embedding-proxy-logger.py` (5 417 o) | `scripts/embedding-proxy-logger.py` (7 669 o) | **la cible est EN AVANCE** : ajoute `TCPConnector` et la reprise sur `ServerDisconnectedError` ; le fix wedge du 06/10 est des deux côtés | P2 : adopter la version du fork sur le dépôt prod au prochain recreate du sidecar |
 | 3 | `scripts\gpu-thermal-governor.ps1` (4 454 o) | `scripts/gpu-thermal-governor.ps1` (4 802 o) | écart = **3 lignes de commentaire** (hôte-dépendance po-2026/po-2023) | clos : le fork est la référence |
 | 4 | `.claude\skills\surveillance-embeddings\SKILL.md` (11 450 o) | `.claude/skills/surveillance-embeddings/SKILL.md` (10 130 o) | **divergence 109/107 lignes** : la copie prod est la vigie historique 12 h, la copie fork est la spec du siège | P1 : garder la spec du fork, vérifier que la copie prod n'a rien d'unique, puis la remplacer par un pointeur |
-| 5 | `scripts\embedding-batching-proxy.py` (11 352 o) | `scripts/embeddings/embedding-batching-proxy.py` | pas d'équivalent dans le fork ; **consommateurs à vérifier avant de porter** (aucun conteneur ne le monte aujourd'hui dans le compose) | P1 : porter si un consommateur existe, sinon archiver avec la preuve |
-| 6 | `scripts\embeddings-monitor.ps1`, `embeddings-service.ps1`, `embeddings-test.ps1`, `embeddings-utils.ps1` | `scripts/embeddings/` | pas d'équivalent | P1 : porter tel quel, vérifier les chemins codés en dur |
-| 7 | `scripts\benchmark_embeddings.py`, `benchmark-escalated.py`, `benchmark-proxy-compare.py`, `test_qwen3_4b_qdrant.py` | `scripts/testing/embeddings/` | pas d'équivalent | P1 : porter, aligner sur les runners existants |
-| 8 | `scripts\README.md` (11 333 o) | `scripts/embeddings/README.md` | pas d'équivalent | P1 : porter après 5-7, corriger les chemins |
+| 5 | `scripts\embedding-batching-proxy.py` (11 352 o) | `scripts/embeddings/embedding-batching-proxy.py` | aucun conteneur ne le monte sur po-2026 (compose lu le 06/12) ; porté quand même, octet pour octet (sha256 `3ceb6cc83ccc`) — rien à perdre à le garder dans le foyer unique | **P1 fait 06/12** |
+| 6 | `scripts\embeddings-monitor.ps1`, `embeddings-service.ps1`, `embeddings-test.ps1`, `embeddings-utils.ps1` | `scripts/embeddings/` | portés. Trois écarts volontaires, pas un de plus : défaut `QdrantApiKey` vidé (utils l.26), racine d'exécution `$SCRIPT:ExecRoot` lue de `EMBEDDINGS_ROOT` à la place des chemins `..` (utils, service ×3, monitor). Vérifié : 0 erreur d'analyse en PowerShell 5.1 et 7, `status` / `snapshot` / `qdrant` joués à blanc depuis le fork, 4 tests | **P1 fait 06/12** |
+| 7 | `scripts\benchmark_embeddings.py`, `benchmark-escalated.py`, `benchmark-proxy-compare.py`, `test_qwen3_4b_qdrant.py` | `scripts/testing/embeddings/` | portés octet pour octet (aucun chemin codé en dur, clés par variable d'environnement) | **P1 fait 06/12** |
+| 8 | `scripts\README.md` (11 333 o) | `scripts/embeddings/README.md` | réécrit court (ce qui diffère, comment lancer depuis le fork, pièges) ; l'original reste dans le dépôt source jusqu'à P4 | **P1 fait 06/12** |
 | 9 | roo-extensions `scripts/monitoring/check-embeddings.ps1`, `embeddings-alert.ps1`, `embeddings-verdict.ps1` + 3 tests unitaires | `scripts/monitoring/embeddings-alert/` | vivent dans le harnais flotte, pas dans le dépôt embeddings | P3 : porter avec les tests, laisser un pointeur dans roo-extensions (dépôt d'un autre workspace : geste annoncé, jamais appliqué sans accord) |
 
 **Hors périmètre (mesuré, ne migre pas)** : `.env` et `.env.bak*` (secrets ; restent hors
 dépôt), `models/`, `logs/`, `outputs/`, `docker-archives/` (29,8 Go d'images), `.shared-state/`,
 `ArcticInference/` (clone vendor), `embedding_requests.jsonl` (données de production).
+
+**Inventaire complété le 06/12 (mesuré, HEAD `e1749334a678`)** — le tableau ci-dessus ne
+couvrait que les scripts vivants. Reste à destinationner, lignes 10 à 13 :
+`scripts/_archives/` (17 ps1) et `_archives/` (4 ps1 + 3 md) ; `docker-archives/`
+(20 sauvegardes yml suivies par git) ; `Documentation/`, `MIGRATION_GUIDE.md`,
+`MIGRATION_ROO_QWEN3_4B.md`, `README.md`, `CLAUDE.md`, `.claude/skills/` ; `models/config.json`
+et les fichiers de tokenizer. Les archives iraient sous `myia_vllm/archives/embeddings/`,
+après passage du balayage de secrets.
+
+**Secret trouvé pendant l'inventaire (06/12).** Une clé Qdrant (empreinte
+`822964295691`) est en clair dans quatre fichiers suivis du dépôt source :
+`scripts/embeddings-utils.ps1:26`, `scripts/_archives/check-qdrant-production.ps1:11`,
+`scripts/_archives/consolidated-setup.ps1:17` et neuf lignes d'une note de
+`Documentation/`. Dépôt privé. **Valeur morte** : 401 sur les deux routes, alors que la clé en
+service (empreinte `2f8fb08673e9`) rend 200 — et elle n'est dans aucun fichier suivi des
+dépôts `Embeddings`, `vllm`, `roo-extensions`. La copie dans le fork ne la porte pas ; toute
+archive copiée doit être nettoyée avant.
 
 ## Méthode (règle de consolidation)
 
