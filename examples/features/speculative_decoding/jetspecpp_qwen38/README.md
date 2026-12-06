@@ -1,8 +1,8 @@
 # JetSpec++ for Qwen3.8-27B
 
-This experimental plugin uses vLLM for target verification and a third GPU for
-JetSpec++ drafting. It uses the published adapter, drafter, and calibration
-artifacts. [JetSpec++ paper](https://arxiv.org/abs/2610.19792) ·
+This experimental plugin uses vLLM for target verification and supports a
+dedicated GPU for JetSpec++ drafting. It uses the published adapter, drafter,
+and calibration artifacts. [JetSpec++ paper](https://arxiv.org/abs/2610.19792) ·
 [JetSpec source and MIT license](https://github.com/hao-ai-lab/JetSpec)
 
 The example uses one text request at a time, greedy sampling, Qwen3.8-27B
@@ -141,3 +141,26 @@ With a dedicated draft GPU, set `"overlap": false` and omit `batch_rows` and
 Warm up the draft weights and inspect `vllm:spec_decode_num_draft_tokens` and
 `vllm:spec_decode_num_accepted_tokens` to confirm the draft path ran. Compare
 output token IDs before interpreting timing.
+
+### Run native J3-R3 with a dedicated drafter
+
+On SM89, the plugin can use the pinned JetSpec CUDA Graphs to rank four outcome
+keys and run three draft refinement passes. Use the FP8 TP1 setup above with
+CUDA Graphs enabled. In `speculator_options`, set `"native_j3": true`,
+`"schedule": "J3-R3"`, `"batch_rows": false`, and `"publish_first": false`.
+Keep `"overlap": true`. This graph uses the MATH-500 calibration. Pin
+`fla-core==0.5.2` and `flash-linear-attention==0.5.2` for the reference graph.
+
+With a TP1 verifier and BF16 KV cache, set `"transfer_target_tail": true` to
+send the accepted recurrent state, convolution history, and attention KV rows
+to the draft GPU. Use the FlashAttention backend and disable prefix caching
+and ReplaySSM. The verifier may use BF16 or FP8 weights. Choose the model
+length to fit GPU memory.
+The native graph handles up to 2,560 committed tokens. The runtime uses its
+Torch path beyond that limit or when a native forecast is unavailable.
+
+This mode joins the matching draft round at verification so it can use that
+round's finalized candidates. A missed candidate key triggers the original
+one-row J0 graph on the verified prefix. Inspect `exact_native_j3_joins`,
+`target_tail_accepted`, `forecast_hits`, and `native_j0_redrafts` in the draft
+telemetry to verify which paths ran.

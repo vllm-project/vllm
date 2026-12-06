@@ -186,7 +186,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
 )
-from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator import (
+    DeferredVerifierContext,
+    DraftModelSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -2359,6 +2362,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        deferred_callback = None
+        prepare_early = (
+            self.defer_proposal
+            and self.speculator is not None
+            and self.speculator.needs_deferred_verifier_context
+            and not kernel_warmup_active.get()
+        )
+        if prepare_early:
+            assert self.speculator is not None
+            deferred_callback = (
+                self.speculator.prepare_deferred_proposal_from_verification(
+                    input_batch,
+                    aux_hidden_states,
+                    num_spec_tokens,
+                    DeferredVerifierContext(
+                        attn_metadata, slot_mappings_by_layer, num_sampled
+                    ),
+                )
+            )
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2455,11 +2478,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.defer_proposal:
             if not kernel_warmup_active.get():
                 assert self.speculator is not None
-                async_output.on_sampled_tokens = (
-                    self.speculator.prepare_deferred_proposal(
+                if not prepare_early:
+                    deferred_callback = self.speculator.prepare_deferred_proposal(
                         input_batch, aux_hidden_states, num_spec_tokens
                     )
-                )
+                async_output.on_sampled_tokens = deferred_callback
                 self._deferred_proposal_width = num_spec_tokens
         elif self.speculator is not None:
             assert self.sampler is not None

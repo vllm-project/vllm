@@ -19,10 +19,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
+
+from .target_tail_consumer import TargetTailPrefix, accept, discard_if_missing
+
+if TYPE_CHECKING:
+    from .native_forecast import ForecastNativeA1
+    from .native_graph import NativeJ3Graph
+    from .native_redraft import NativeMissRedraft
 
 TAP_IDS = (5, 19, 33, 47, 61)
 BLOCK_SIZE = 16
@@ -75,6 +82,10 @@ class DraftSequence:
     after_miss: bool = False
     closed: bool = False
     decoder_view: SimpleNamespace = field(default_factory=SimpleNamespace)
+    target_tail: TargetTailPrefix | None = field(default=None, repr=False)
+    target_tail_disabled: bool = False
+    last_accepted_drafts: int | None = None
+    native_redrafts: int = 0
 
 
 def _verify_file(root: Path, name: str, digest: str) -> None:
@@ -201,11 +212,14 @@ class DraftRuntime:
         schedule: str = "J1-R1",
         dataset: str = "math500",
         rows: int = 4,
+        rows_min: int = 0,
         seed: int = 9504,
         batch_rows: bool = False,
     ) -> None:
         if not 1 <= rows <= BLOCK_SIZE:
             raise ValueError(f"Outcome cache size must be in 1..{BLOCK_SIZE}")
+        if not 0 <= rows_min <= rows:
+            raise ValueError("The minimum number of outcomes must fit the cache")
         reference_root = Path(reference_root).resolve(strict=True)
         target_root = Path(target_root).resolve(strict=True)
         release_root = Path(release_root).resolve(strict=True)
@@ -262,10 +276,14 @@ class DraftRuntime:
             self.device = torch.device("cuda", torch.accelerator.current_device_index())
         self._generations = itertools.count()
         self._forecast_lock = Lock()
+        self._native_j3: NativeJ3Graph | None = None
+        self._native_forecast: ForecastNativeA1 | None = None
+        self._native_redraft: NativeMissRedraft | None = None
+        self.native_forecasts = 0
         self.config = JetSpecPPConfig(
             schedule=schedule,
             seed=seed,
-            rows_min=0,
+            rows_min=rows_min,
             rows_cap=rows,
             pin_agreed=False,
         )
@@ -402,11 +420,35 @@ class DraftRuntime:
         self._decoder_taps(sequence)
         return sequence
 
+    def accept_target_tail(
+        self,
+        sequence: DraftSequence,
+        *,
+        committed: int,
+        recurrent: torch.Tensor,
+        conv_history: torch.Tensor,
+        key_delta: torch.Tensor,
+        value_delta: torch.Tensor,
+    ) -> bool:
+        if self._native_j3 is None:
+            return False
+        return accept(
+            self,
+            sequence,
+            self._native_j3.max_context,
+            committed=committed,
+            recurrent=recurrent,
+            conv_history=conv_history,
+            key_delta=key_delta,
+            value_delta=value_delta,
+        )
+
     @torch.inference_mode()
     def propose(self, sequence: DraftSequence) -> DraftBlock:
         """Consume a forecast hit or draft from the current verified prefix."""
         if sequence.closed:
             raise ValueError("Cannot propose for a closed sequence")
+        discard_if_missing(self, sequence)
         if sequence.active is not None:
             return sequence.active
         if sequence.selected is not None:
@@ -435,6 +477,11 @@ class DraftRuntime:
 
     def _draft_on_miss(self, sequence: DraftSequence):
         """Run a single J0 on verified taps; defer its adapter work to forecasting."""
+        if self._native_redraft is not None:
+            native = self._native_redraft.propose(sequence)
+            if native is not None:
+                sequence.native_redrafts += 1
+                return native
         driver = self._driver
         ids = self._noise_ids(
             sequence.context_ids,
@@ -538,6 +585,11 @@ class DraftRuntime:
         publish: Callable[[dict[tuple[int, int], DraftBlock]], None] | None = None,
         should_refine: Callable[[], bool] | None = None,
     ) -> dict[tuple[int, int], DraftBlock]:
+        if self._native_forecast is not None:
+            native = self._native_forecast.forecast(snapshot)
+            if native is not None:
+                self.native_forecasts += 1
+                return native
         driver = self._forecast_driver
         exact = snapshot.true_taps
         view = SimpleNamespace(
@@ -572,7 +624,10 @@ class DraftRuntime:
                 offers.valid.sum(-1),
                 coefficients=self._blend_coefficients,
             )
-            tau = self._resolve_tau(self._row_tau, result.label)
+            label = result.label
+            if self._native_forecast is not None and label == "J3":
+                label = "J2"
+            tau = self._resolve_tau(self._row_tau, label)
             score, passing = self._joint_rule(
                 tau,
                 self._row_temperature,
@@ -672,6 +727,7 @@ class DraftRuntime:
         sequence.after_miss = selected is None and (
             forecast_attempted or candidates is not None
         )
+        sequence.last_accepted_drafts = accepted_count
         sequence.round_index += 1
         self._decoder_taps(sequence)
         return selected is not None
@@ -679,6 +735,7 @@ class DraftRuntime:
     def close(self, sequence: DraftSequence) -> None:
         """Drop the serial decoder cache after the request has finished."""
         self._driver.decoder.drop_sequence(sequence.decoder_view)
+        sequence.target_tail = None
         sequence.active = None
         sequence.selected = None
         sequence.closed = True

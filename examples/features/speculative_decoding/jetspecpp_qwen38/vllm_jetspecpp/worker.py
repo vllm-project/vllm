@@ -16,9 +16,13 @@ import torch
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.gpu_sync_debug import with_gpu_sync_check
-from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+from vllm.v1.worker.gpu.spec_decode.speculator import (
+    BaseSpeculator,
+    DeferredVerifierContext,
+)
 
 from .config import SPEC_TOKENS, TAP_LAYERS, DraftOptions
+from .target_tail import TargetTailPacket, produce_target_tail
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -100,12 +104,13 @@ class JetSpecPPSpeculator(BaseSpeculator):
         scheduler = vllm_config.scheduler_config
         tp_size = parallel.tensor_parallel_size
         fp8 = model.quantization == "fp8"
+        self.options = DraftOptions.parse(spec.speculator_options)
         if (
             device.type != "cuda"
             or parallel.distributed_executor_backend != "mp"
             or parallel.nnodes != 1
             or scheduler.async_scheduling
-            or tp_size not in ((1, 2) if fp8 else (2,))
+            or tp_size not in ((1, 2) if fp8 or self.options.native_j3 else (2,))
             or parallel.data_parallel_size != 1
             or parallel.pipeline_parallel_size != 1
             or parallel.prefill_context_parallel_size != 1
@@ -116,7 +121,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         ):
             raise ValueError(
                 "JetSpec++ requires single-node multiprocessing with CUDA "
-                "TP2 (or FP8 TP1), "
+                "TP2, FP8 TP1 or native BF16 TP1, "
                 "synchronous scheduling, DP1, PP1, context parallel sizes of 1, "
                 "max_num_seqs=1, disabled prefix caching and no LoRA"
             )
@@ -130,7 +135,17 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 "JetSpec++ requires BF16 or FP8 Qwen3.8-27B with BF16 activations"
             )
         self.hidden_size = model.hf_text_config.hidden_size
-        self.options = DraftOptions.parse(spec.speculator_options)
+        if self.options.native_j3 and model.enforce_eager:
+            raise ValueError("Native JetSpec++ requires CUDA Graphs")
+        if self.options.transfer_target_tail and (
+            tp_size != 1 or vllm_config.cache_config.use_replayssm
+        ):
+            raise ValueError("Target-tail transfer requires TP1 without ReplaySSM")
+        self.needs_deferred_verifier_context = self.options.transfer_target_tail
+        self._target_tail_config = (
+            vllm_config if self.needs_deferred_verifier_context else None
+        )
+        self._target_tail_refs: tuple[str, Any, str, Any] | None
         self.decoder_root = self.options.resolve_decoder_root(model.model, fp8=fp8)
         self.req_states = req_states
         self.tp = get_tp_group()
@@ -184,10 +199,20 @@ class JetSpecPPSpeculator(BaseSpeculator):
             self.draft_control = ThreadPoolExecutor(max_workers=1)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        pass
+        if self.options.native_j3 and cudagraph_mode.name == "NONE":
+            raise ValueError("Native JetSpec++ requires CUDA Graph capture")
 
     def capture(self) -> None:
-        pass
+        if not self.options.native_j3 or self.tp.rank_in_group != 0:
+            return
+        if self.runtime is not None:
+            return
+        verifier_stream = torch.cuda.current_stream(self.device)
+        try:
+            self._start_runtime()
+            self._capture_native_forecast()
+        finally:
+            torch.cuda.set_stream(verifier_stream)
 
     def _start_runtime(self) -> None:
         from .draft_runtime import DraftRuntime
@@ -202,12 +227,56 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 schedule=self.options.schedule,
                 dataset=self.options.dataset,
                 rows=self.options.rows,
+                rows_min=self.options.rows_min,
                 seed=self.options.seed,
                 batch_rows=self.options.batch_rows,
             )
         if self.options.overlap:
             self.forecast_stream = torch.cuda.Stream(device=self.draft_device)
             self.executor = ThreadPoolExecutor(max_workers=1)
+
+    def _capture_native_forecast(self) -> None:
+        from .native_forecast import ForecastNativeA1
+        from .native_graph import NativeJ3Graph
+        from .native_redraft import NativeMissRedraft
+
+        assert self.runtime is not None
+        assert self.forecast_stream is not None and self.control_stream is not None
+        self.forecast_stream.wait_stream(self.control_stream)
+        assert self.draft_device.index is not None
+        with (
+            torch.accelerator.device_index(self.draft_device.index),
+            torch.cuda.stream(self.forecast_stream),
+        ):
+            bridge = NativeJ3Graph(
+                self.runtime._forecast_driver,
+                self.options.reference_root,
+                self.draft_device,
+                min(max(self.req_states.max_model_len, 512), 2560),
+                self.forecast_stream,
+                target_root=self.decoder_root,
+                release_root=self.options.release_root,
+            )
+            if not bridge.prepare():
+                raise RuntimeError(bridge.disabled_reason)
+            forecast = ForecastNativeA1(self.runtime, bridge)
+            if not forecast.prepare():
+                raise RuntimeError("Native JetSpec++ A1 capture is unavailable")
+            self.runtime._native_j3 = bridge
+            self.runtime._native_forecast = forecast
+        redraft = NativeMissRedraft(
+            self.runtime,
+            self.options.reference_root,
+            self.draft_device,
+            bridge.max_context,
+            self.control_stream,
+        )
+        if redraft.prepare():
+            self.runtime._native_redraft = redraft
+        else:
+            LOGGER.warning(
+                "Native JetSpec++ redraft unavailable: %s", redraft.disabled_reason
+            )
 
     def _profile_colocated_runtime(self) -> None:
         """Charge the draft weights and serial proposal workspace to rank zero."""
@@ -303,7 +372,10 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 if rows is first:
                     stage = "j0"
             else:
+                native_forecasts = self.runtime.native_forecasts
                 rows = self.runtime.forecast(pending.snapshot, pending.block)
+                if self.runtime.native_forecasts != native_forecasts:
+                    stage = "native-j3"
             return ForecastPublication(rows, stream.record_event(), stage)
 
     def _poll_forecast(self, block: DraftBlock | None) -> ForecastPublication | None:
@@ -343,6 +415,28 @@ class JetSpecPPSpeculator(BaseSpeculator):
         input_batch: InputBatch,
         aux_hidden_states: list[torch.Tensor] | None,
         num_speculative_tokens: int,
+    ) -> Callable[[list[list[int]]], None] | None:
+        return self._prepare_deferred_proposal(
+            input_batch, aux_hidden_states, num_speculative_tokens, None
+        )
+
+    def prepare_deferred_proposal_from_verification(
+        self,
+        input_batch: InputBatch,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_speculative_tokens: int,
+        context: DeferredVerifierContext,
+    ) -> Callable[[list[list[int]]], None] | None:
+        return self._prepare_deferred_proposal(
+            input_batch, aux_hidden_states, num_speculative_tokens, context
+        )
+
+    def _prepare_deferred_proposal(
+        self,
+        input_batch: InputBatch,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_speculative_tokens: int,
+        context: DeferredVerifierContext | None,
     ) -> Callable[[list[list[int]]], None] | None:
         if self.deferred_step is not None:
             raise RuntimeError("The previous JetSpec++ step has not been collected")
@@ -385,6 +479,11 @@ class JetSpecPPSpeculator(BaseSpeculator):
             self._forget(index)
             return None
 
+        tail_packet = (
+            produce_target_tail(self, input_batch, context)
+            if context is not None
+            else None
+        )
         current = torch.cuda.current_stream(self.device)
         assert self.tap_send is not None
         with torch.cuda.stream(self.tap_send):
@@ -416,6 +515,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 ready,
                 prefill,
                 limit,
+                tail_packet,
             )
 
         return on_sampled
@@ -430,6 +530,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         inputs_ready: torch.cuda.Event,
         prefill: bool,
         limit: int,
+        tail_packet: TargetTailPacket | None,
     ) -> tuple[torch.Tensor, torch.cuda.Event] | None:
         sampled = len(sampled_ids)
         if prefill:
@@ -455,6 +556,8 @@ class JetSpecPPSpeculator(BaseSpeculator):
         assert self.control_stream is not None
         with torch.cuda.stream(self.control_stream):
             self.control_stream.wait_event(inputs_ready)
+            if self.options.native_j3 and ready is not None:
+                self.control_stream.wait_event(ready.ready)
             draft_taps.record_stream(self.control_stream)
             tokens = self._advance_request(
                 request,
@@ -464,6 +567,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 committed,
                 ready,
                 attempted or self.options.overlap,
+                tail_packet,
             )
             if self.proposal_receive is None:
                 return tokens, self.control_stream.record_event()
@@ -490,6 +594,23 @@ class JetSpecPPSpeculator(BaseSpeculator):
         self, request: DraftRequest
     ) -> tuple[ForecastPublication | None, bool]:
         pending = self.pending
+        native = self.runtime._native_j3 if self.runtime is not None else None
+        if (
+            native is not None
+            and pending is not None
+            and pending.block is request.block
+            and (prefix := pending.snapshot.prefix) is not None
+            and prefix.length <= native.max_context
+        ):
+            publication = pending.result.result()
+            if publication.forecast.source is not request.block:
+                raise RuntimeError("Native forecast belongs to another request round")
+            pending.retire()
+            self.pending = None
+            request.stats["exact_j3_joins"] += 1
+            if publication.stage == "native-j3":
+                request.stats["exact_native_j3_joins"] += 1
+            return publication, True
         ready = self._poll_forecast(request.block)
         attempted = pending is not None and pending.block is request.block
         if ready is not None:
@@ -509,6 +630,7 @@ class JetSpecPPSpeculator(BaseSpeculator):
         committed: int,
         ready: ForecastPublication | None,
         attempted: bool,
+        tail_packet: TargetTailPacket | None,
     ) -> torch.Tensor:
         assert self.runtime is not None and self.control_stream is not None
         if request.sequence is None:
@@ -533,8 +655,23 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 request.stats["forecast_hits"] += 1
                 if self.options.publish_first and ready is not None:
                     request.stats[f"forecast_{ready.stage}_hits"] += 1
+        if self.needs_deferred_verifier_context:
+            request.stats["target_tail_steps"] += 1
+            if tail_packet is not None:
+                request.stats["target_tail_packets"] += 1
+                if tail_packet.offer(
+                    self.runtime,
+                    request.sequence,
+                    self.control_stream,
+                    committed,
+                    true_taps.shape[0],
+                ):
+                    request.stats["target_tail_accepted"] += 1
+                    request.stats["target_tail_rows"] += true_taps.shape[0]
         request.committed = committed
         request.block = self.runtime.propose(request.sequence)
+        if request.sequence.native_redrafts:
+            request.stats["native_j0_redrafts"] = request.sequence.native_redrafts
         tokens = request.block.token_ids
         if tokens.shape != (SPEC_TOKENS,) or tokens.dtype != torch.int64:
             raise RuntimeError("JetSpec++ expected 15 int64 draft token IDs")
@@ -589,6 +726,10 @@ class JetSpecPPSpeculator(BaseSpeculator):
                 self.pending.retire()
             if self.executor is not None:
                 self.executor.shutdown(wait=True, cancel_futures=True)
+            if self.runtime is not None and self.runtime._native_j3 is not None:
+                self.runtime._native_j3.close()
+                self.runtime._native_forecast = None
+                LOGGER.info("Native J3 A1 forecasts=%d", self.runtime.native_forecasts)
             for stream in (
                 self.forecast_stream,
                 self.control_stream,

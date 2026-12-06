@@ -3,7 +3,7 @@
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -71,6 +71,15 @@ def _target_feeds_hc_residual(vllm_config: VllmConfig) -> bool:
     return hasattr(target_cls, "get_mtp_target_hidden_states")
 
 
+@dataclass(frozen=True)
+class DeferredVerifierContext:
+    """Borrowed verifier inputs for preparing the current deferred proposal."""
+
+    attn_metadata: Mapping[str, Any] | None
+    slot_mappings: Mapping[str, torch.Tensor] | None
+    num_sampled: torch.Tensor
+
+
 class BaseSpeculator(ABC):
     """Base class for V2 model runner speculators.
 
@@ -85,6 +94,7 @@ class BaseSpeculator(ABC):
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
     defer_proposal: bool = False
+    needs_deferred_verifier_context: bool = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -144,6 +154,21 @@ class BaseSpeculator(ABC):
 
         Called on every worker. The callback runs only where the model runner
         output is consumed.
+        """
+        raise NotImplementedError
+
+    def prepare_deferred_proposal_from_verification(
+        self,
+        input_batch: InputBatch,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_speculative_tokens: int,
+        context: DeferredVerifierContext,
+    ) -> Callable[[list[list[int]]], None] | None:
+        """Prepare the callback before the sampled-output copy and postprocess.
+
+        Deferred speculators opt in with `needs_deferred_verifier_context`.
+        Enqueue reads of borrowed verifier state on the calling stream before
+        returning. The callback may retain owned copies of that state.
         """
         raise NotImplementedError
 

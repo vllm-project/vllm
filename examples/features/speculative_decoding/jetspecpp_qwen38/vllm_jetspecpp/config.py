@@ -33,15 +33,21 @@ class DraftOptions:
     schedule: str = "J1-R1"
     dataset: str = "math500"
     rows: int = 4
+    rows_min: int = 0
     seed: int = 9504
     batch_rows: bool = True
     publish_first: bool = True
     draft_decoder_root: str | None = None
+    native_j3: bool = False
+    transfer_target_tail: bool = False
 
     @classmethod
     def parse(cls, options: dict[str, Any] | None) -> DraftOptions:
         try:
             values = dict(options or {})
+            if values.get("native_j3") is True:
+                values.setdefault("schedule", "J3-R3")
+                values.setdefault("rows_min", 4)
             values.setdefault("batch_rows", values.get("schedule", "J1-R1") == "J1-R1")
             values.setdefault(
                 "publish_first",
@@ -65,10 +71,14 @@ class DraftOptions:
             or not result.dataset
             or type(result.rows) is not int
             or not 1 <= result.rows <= SPEC_TOKENS + 1
+            or type(result.rows_min) is not int
+            or not 0 <= result.rows_min <= result.rows
             or type(result.seed) is not int
             or result.seed < 0
             or type(result.batch_rows) is not bool
             or type(result.publish_first) is not bool
+            or type(result.native_j3) is not bool
+            or type(result.transfer_target_tail) is not bool
             or (result.batch_rows and result.schedule != "J1-R1")
         ):
             raise ValueError("invalid JetSpec++ device, schedule or forecast options")
@@ -78,6 +88,20 @@ class DraftOptions:
             raise ValueError(
                 "JetSpec++ publish_first requires overlap and batched J1-R1"
             )
+        if result.native_j3 and (
+            result.device == "cuda:0"
+            or result.schedule != "J3-R3"
+            or not result.overlap
+            or result.rows != 4
+            or result.rows_min != 4
+            or result.dataset != "math500"
+        ):
+            raise ValueError(
+                "Native JetSpec++ requires dedicated J3-R3 drafting with 4 rows "
+                "and MATH-500 calibration"
+            )
+        if result.transfer_target_tail and not result.native_j3:
+            raise ValueError("Target-tail transfer requires native JetSpec++")
         return result
 
     def resolve_decoder_root(self, model_path: str, *, fp8: bool) -> Path:
