@@ -526,9 +526,21 @@ def _build_qsa_metadata_torch(
     logical_positions = logical_positions_buffer[:num_tokens]
     visible_blocks = visible_blocks_buffer[:num_tokens]
 
-    token_to_req = common_attn_metadata.token_to_req_indices(token_to_req_buffer)[
-        :num_tokens
-    ]
+    if not HAS_TRITON or token_to_req_buffer.device.type == "cpu":
+        query_lens = torch.diff(common_attn_metadata.query_start_loc_cpu)
+        token_to_req = token_to_req_buffer[:num_tokens]
+        if num_mapped_tokens > 0:
+            req_ids = torch.repeat_interleave(
+                torch.arange(query_lens.shape[0], dtype=torch.int32),
+                query_lens,
+            )
+            token_to_req[:num_mapped_tokens].copy_(req_ids)
+        if num_mapped_tokens < num_tokens:
+            token_to_req[num_mapped_tokens:].zero_()
+    else:
+        token_to_req = common_attn_metadata.token_to_req_indices(token_to_req_buffer)[
+            :num_tokens
+        ]
     logical_positions[:num_mapped_tokens].copy_(
         _logical_positions(
             common_attn_metadata.query_start_loc,
@@ -609,9 +621,11 @@ def _build_qsa_metadata_torch(
     return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
+_USE_TRITON_METADATA = HAS_TRITON and not current_platform.is_cpu()
+
 # Resolve the fallback outside the per-step metadata hot path.
 build_qsa_metadata = (
-    build_qsa_metadata_triton if HAS_TRITON else _build_qsa_metadata_torch
+    build_qsa_metadata_triton if _USE_TRITON_METADATA else _build_qsa_metadata_torch
 )
 
 
@@ -650,7 +664,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    supports_draft_decode_metadata_update = HAS_TRITON
+    supports_draft_decode_metadata_update = _USE_TRITON_METADATA
 
     def __init__(
         self,
