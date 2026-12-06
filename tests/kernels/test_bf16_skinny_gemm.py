@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for BF16 skinny GEMMs and model-specific selectors."""
 
+import gc
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,11 +20,13 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
 )
 from vllm.model_executor.layers.utils import maybe_use_skinny_gemm
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.models.deepseek_v32.nvidia import glm52_low_latency_gemm as glm52_gemm
 from vllm.models.kimi_k3.nvidia import low_latency_gemm as k3_gemm
 from vllm.models.kimi_k3.nvidia.low_latency_gemm import KIMI_K3_PROJECTIONS
 from vllm.models.qwen4_exp.nvidia import low_latency_gemm as qwen4_exp_gemm
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 
 # Keyed by local (N, K): (cute token counts, dsv3 token counts). 1536x7168 is
 # the unified shared_gate_up_proj/mla_g_proj entry (dsv3 M1..16).
@@ -1242,6 +1246,172 @@ def test_qwen4_exp_sm120_selected_shapes(
         output.float().flatten(), reference.float().flatten(), dim=0
     ).item()
     assert cosine > 0.999
+
+
+def test_qwen4_exp_sm120_lm_head_zero_bias_cudagraph_shared_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM120 lm_head bias fallback must not cache graph-pool tensors across graphs."""
+    if not (torch.cuda.is_available() and current_platform.is_cuda()):
+        pytest.skip("NVIDIA CUDA is required")
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda *args, **kwargs: DeviceCapability(12, 0),
+    )
+
+    device = torch.device("cuda")
+    n, k = 248320, 2048
+    torch.manual_seed(0)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device=device) * 0.02
+    x24 = torch.randn(24, k, dtype=torch.bfloat16, device=device)
+    x32 = torch.randn(32, k, dtype=torch.bfloat16, device=device)
+    ref24 = torch.nn.functional.linear(x24, weight)
+    ref32 = torch.nn.functional.linear(x32, weight)
+    torch.accelerator.synchronize()
+
+    pool = torch.cuda.graph_pool_handle()
+
+    # Populate and free a non-zero scratch buffer in the shared graph pool.
+    g0 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g0, pool=pool):
+        scratch = torch.empty((n,), dtype=torch.bfloat16, device=device)
+        scratch.fill_(100.0)
+        _ = scratch.sum()
+        del scratch
+    g0.replay()
+    torch.accelerator.synchronize()
+
+    # Capture M=24 in the shared pool without replaying it yet.
+    g_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a, pool=pool):
+        out24_graph = torch.ops.vllm.qwen4_exp_low_latency_gemm(x24, weight)
+    torch.accelerator.synchronize()
+
+    # Eager call and a second graph (M=32) run before g_a replays must stay exact.
+    eager24 = torch.ops.vllm.qwen4_exp_low_latency_gemm(x24, weight)
+    torch.testing.assert_close(eager24, ref24, rtol=2e-2, atol=2e-1)
+
+    g_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_b, pool=pool):
+        out32_graph = torch.ops.vllm.qwen4_exp_low_latency_gemm(x32, weight)
+    g_b.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out32_graph, ref32, rtol=2e-2, atol=2e-1)
+
+    g_a.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out24_graph, ref24, rtol=2e-2, atol=2e-1)
+
+    # Replaying g0 must not alias or clobber the bias read by g_b or eager calls.
+    g0.replay()
+    g_b.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out32_graph, ref32, rtol=2e-2, atol=2e-1)
+    eager24_after = torch.ops.vllm.qwen4_exp_low_latency_gemm(x24, weight)
+    torch.testing.assert_close(eager24_after, ref24, rtol=2e-2, atol=2e-1)
+
+
+def test_qwen4_exp_sm120_lm_head_non_persistent_zero_bias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM120 TP1 ParallelLMHead owns a non-persistent zero bias buffer."""
+    if not (torch.cuda.is_available() and current_platform.is_cuda()):
+        pytest.skip("NVIDIA CUDA is required")
+    if not qwen4_exp_gemm.shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CuTe DSL is not available")
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda *args, **kwargs: DeviceCapability(12, 0),
+    )
+
+    device = torch.device("cuda")
+    n, k = 248320, 2048
+    torch.manual_seed(1)
+    x24 = torch.randn(24, k, dtype=torch.bfloat16, device=device)
+    x32 = torch.randn(32, k, dtype=torch.bfloat16, device=device)
+
+    head = ParallelLMHead(n, k, params_dtype=torch.bfloat16, disable_tp=True).to(device)
+    head.weight.data.copy_(
+        torch.randn(n, k, dtype=torch.bfloat16, device=device) * 0.02
+    )
+    qwen4_exp_gemm.enable_qwen4_exp_low_latency_gemm(head, torch.bfloat16)
+
+    assert isinstance(
+        head.quant_method, qwen4_exp_gemm.Qwen4ExpLowLatencyEmbeddingMethod
+    )
+    buffers = dict(head.named_buffers())
+    assert "_qwen4_exp_zero_bias" in buffers
+    assert "_qwen4_exp_zero_bias" not in head.state_dict()
+    bias_ref = weakref.ref(buffers["_qwen4_exp_zero_bias"])
+    assert buffers["_qwen4_exp_zero_bias"].shape == (n,)
+    assert buffers["_qwen4_exp_zero_bias"].dtype == torch.bfloat16
+    assert buffers["_qwen4_exp_zero_bias"].device == head.weight.device
+    assert torch.count_nonzero(buffers["_qwen4_exp_zero_bias"]).item() == 0
+
+    ref24 = torch.nn.functional.linear(x24, head.weight)
+    ref32 = torch.nn.functional.linear(x32, head.weight)
+
+    # Verify fullgraph torch.compile compatibility with the lifted buffer.
+    compiled_apply = torch.compile(
+        lambda layer, inp: layer.quant_method.apply(layer, inp),
+        backend="eager",
+        fullgraph=True,
+    )
+    torch.testing.assert_close(compiled_apply(head, x24), ref24, rtol=2e-2, atol=2e-1)
+
+    # Shared-pool CUDA graph capture and cross-graph replay remain accurate.
+    pool = torch.cuda.graph_pool_handle()
+    g0 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g0, pool=pool):
+        scratch = torch.empty((n,), dtype=torch.bfloat16, device=device)
+        scratch.fill_(100.0)
+        _ = scratch.sum()
+        del scratch
+    g0.replay()
+
+    g_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a, pool=pool):
+        out24 = head.quant_method.apply(head, x24)
+    g_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_b, pool=pool):
+        out32 = head.quant_method.apply(head, x32)
+    g_b.replay()
+    g_a.replay()
+    g0.replay()
+    g_b.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out24, ref24, rtol=2e-2, atol=2e-1)
+    torch.testing.assert_close(out32, ref32, rtol=2e-2, atol=2e-1)
+
+    # Batch-invariant bypass keeps matching linear reference.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    torch.testing.assert_close(
+        torch.ops.vllm.qwen4_exp_low_latency_gemm(
+            x24, head.weight, head._qwen4_exp_zero_bias
+        ),
+        ref24,
+        rtol=2e-2,
+        atol=2e-1,
+    )
+
+    # Destroying the layer releases the bias tensor (no module-level cache leak).
+    del (
+        head,
+        buffers,
+        compiled_apply,
+        g0,
+        g_a,
+        g_b,
+        out24,
+        out32,
+        ref24,
+        ref32,
+    )
+    torch.compiler.reset()
+    gc.collect()
+    assert bias_ref() is None
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM121_CASES)
