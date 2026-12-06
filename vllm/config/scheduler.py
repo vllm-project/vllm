@@ -207,10 +207,12 @@ class SchedulerConfig:
       value means earlier handling) and time of arrival deciding any ties).
     - "peek-lpm" means longest-prefix-match: on each step that can admit a
       request while KV cache usage is at least
-      `cache_aware_admission_threshold`, the whole waiting queue is reordered
-      so requests with the deepest cached prefix are admitted first (ties by
+      `cache_aware_admission_threshold`, the waiting queue is reordered so
+      requests with the deepest cached prefix are admitted first (ties by
       arrival), except that requests older than `peek_lpm_max_wait_s` go
-      first, oldest first. Needs prefix caching; without it, runs as fcfs."""
+      first, oldest first. Requests that hold KV blocks or may load KV
+      asynchronously are queued separately and not reordered. Needs prefix
+      caching; without it, runs as fcfs."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -302,7 +304,7 @@ class SchedulerConfig:
     used. Below that there is room for both prompts and reordering would change
     admission order without an eviction to avoid, which is a fairness cost for
     no benefit. It also means the per-request cache probe is skipped entirely
-    while the cache is roomy. Set to 0.0 to reorder on every step."""
+    while the cache is roomy. Set to 0.0 to always apply them."""
 
     peek_lpm_max_wait_s: float = Field(default=10.0, ge=0.0)
     """Age, in seconds since arrival, after which "peek-lpm" stops reordering

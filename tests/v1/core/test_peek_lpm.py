@@ -9,6 +9,7 @@ without having to populate the KV cache.
 
 import time
 
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.request import RequestStatus
 
@@ -72,18 +73,32 @@ def test_ties_keep_arrival_order():
     assert _order(scheduler) == ids  # stable: unchanged
 
 
-def test_matches_cached_prefix_sort_reference():
-    # peek-lpm == sorted by (-hit, arrival), vLLM's own cache-aware ordering.
-    scheduler = _peek_scheduler()
-    reqs = create_requests(num_requests=6, num_tokens=20)
-    for r in reqs:
-        scheduler.add_request(r)
-    ids = [r.request_id for r in reqs]
-    hits = {ids[0]: 3, ids[1]: 19, ids[2]: 0, ids[3]: 19, ids[4]: 7, ids[5]: 0}
-    _stub_hits(scheduler, hits)
-    scheduler._reorder_waiting_peek_lpm()
-    ref = sorted(range(len(ids)), key=lambda i: (-hits[ids[i]], i))
-    assert _order(scheduler) == [ids[i] for i in ref]
+def test_matches_windowed_cache_aware_reorder():
+    # On a fresh queue, peek-lpm orders like vLLM's windowed cache-aware
+    # reorder with the window spanning the whole queue.
+    hits_by_index = [3, 19, 0, 19, 7, 0]
+    orders = []
+    for policy, extra in [
+        ("peek-lpm", {}),
+        ("fcfs", {"cache_aware_admission_window": len(hits_by_index)}),
+    ]:
+        scheduler = create_scheduler(
+            scheduling_policy=policy,
+            enable_prefix_caching=True,
+            cache_aware_admission_threshold=0.0,
+            **extra,
+        )
+        reqs = create_requests(num_requests=len(hits_by_index), num_tokens=20)
+        for r in reqs:
+            scheduler.add_request(r)
+        _stub_hits(scheduler, {r.request_id: h for r, h in zip(reqs, hits_by_index)})
+        if policy == "peek-lpm":
+            scheduler._reorder_waiting_peek_lpm()
+        else:
+            scheduler._reorder_waiting_by_cached_prefix()
+        orders.append(_order(scheduler))
+    assert orders[0] == orders[1]
+    assert orders[0] == ["1", "3", "4", "0", "2", "5"]
 
 
 def test_reorder_does_not_query_kv_connector():
@@ -196,6 +211,19 @@ def test_schedule_skips_reorder_when_nothing_can_be_admitted():
     scheduler.schedule()  # first now runs and fills the only slot
     for r in rest:
         scheduler.add_request(r)
+    probed = []
+    scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
+    scheduler.schedule()
+    assert probed == []
+
+
+def test_schedule_skips_reorder_while_paused_for_new_requests():
+    # Under PAUSED_NEW only block-holding requests are admitted, so the plain
+    # waiting queue is not ranked.
+    scheduler = _peek_scheduler()
+    for r in create_requests(num_requests=3, num_tokens=40):
+        scheduler.add_request(r)
+    scheduler._pause_state = PauseState.PAUSED_NEW
     probed = []
     scheduler.kv_cache_manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
     scheduler.schedule()

@@ -461,9 +461,8 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
-        # peek-lpm reorders the whole waiting queue by cached-prefix depth each
-        # step, so it needs a prefix cache to consult; without one it runs as
-        # fcfs.
+        # peek-lpm reorders the waiting queue by cached-prefix depth, so it
+        # needs a prefix cache to consult; without one it runs as fcfs.
         self.peek_lpm = (
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
@@ -1140,10 +1139,11 @@ class Scheduler(SchedulerInterface):
                 and not defer_prefills
                 and self._pause_state == PauseState.UNPAUSED
                 and token_budget > 0
+                and input_budget > draft_slots
                 and len(self.running) + self.num_waiting_for_streaming_input
                 < self.max_num_active_reqs
             ):
-                # Only when a waiting request can be admitted this step.
+                # Only when a waiting request may be admitted this step.
                 self._reorder_waiting_peek_lpm()
             elif self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
@@ -3203,10 +3203,6 @@ class Scheduler(SchedulerInterface):
         rest, oldest first. Only plain, not-yet-computed WAITING requests move;
         others keep their exact position. Skipped while KV usage is below the
         cache-aware threshold.
-
-        Requests that share a cold prefix need no special handling: blocks are
-        cached when scheduled, so once the first of them is admitted the rest
-        hit its prefix, even within the same step.
         """
         waiting = self.waiting
         if len(waiting) < 2:
