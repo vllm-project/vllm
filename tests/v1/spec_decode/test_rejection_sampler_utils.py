@@ -93,17 +93,19 @@ def _build_rejection_sample_inputs(
     num_logits = num_trials * (K + 1)
 
     target_logits = target_logits_1d.unsqueeze(0).expand(num_logits, -1).contiguous()
-    draft_logits = (
-        draft_logits_1d.view(1, 1, vocab_size).expand(num_trials, K, -1).contiguous()
-    )
-
     scaled_draft_logits_1d = draft_logits_1d.float()
     draft_temp = temperature if draft_temperature is None else draft_temperature
     if draft_temp > 0:
         scaled_draft_logits_1d = scaled_draft_logits_1d / draft_temp
     if draft_temperature == 0.0:
+        draft_logits = None
         draft_tokens = draft_logits_1d.argmax().expand(num_trials, K)
     else:
+        draft_logits = (
+            draft_logits_1d.view(1, 1, vocab_size)
+            .expand(num_trials, K, -1)
+            .contiguous()
+        )
         draft_probs = torch.softmax(scaled_draft_logits_1d, dim=0)
         draft_tokens = torch.multinomial(
             draft_probs.expand(num_trials, -1), K, replacement=True
@@ -724,7 +726,7 @@ def test_draft_temperature_matches_rescaled_proposals(
     inputs["temperature"] = temperatures
     target_scales = torch.where(temperatures > 0, temperatures, 1.0)
     inputs["target_logits"] /= target_scales.repeat_interleave(K + 1).unsqueeze(1)
-    inputs["draft_temperature"] = torch.full_like(temperatures, draft_temperature)
+    inputs["draft_temperature"] = torch.where(temperatures > 0, draft_temperature, 0.0)
     inputs["draft_sampled"] = _gumbel_drafted_tokens(inputs, draft, num_trials, K)
 
     sampled, num_sampled = _rejection_sample(
@@ -747,25 +749,25 @@ def test_draft_temperature_matches_rescaled_proposals(
 def test_mixed_draft_temperatures_match_individual_proposal_distributions(
     use_block_verification: bool,
 ):
-    """Cached zero-temperature rows must use the uncached one-hot distribution."""
+    """Mixed batches use scaled proposals and ignore draft logits for greedy targets."""
     torch.manual_seed(42)
     k, num_reqs = 3, 4
     target = torch.randn(NARROW_VOCAB_SIZE, device=DEVICE)
     draft = -target
     inputs = _build_rejection_sample_inputs(target, draft, k, 1.0, num_reqs)
     temperatures = torch.tensor([0.0, 0.5, 1.0, 2.0], device=DEVICE)
-    draft_temperatures = torch.tensor([99.0, 0.0, 0.0, 0.5, 1.0], device=DEVICE)[1:]
+    draft_temperatures = torch.tensor([99.0, 0.0, 0.25, 0.5, 1.0], device=DEVICE)[1:]
     inputs["temperature"] = temperatures
     inputs["draft_temperature"] = draft_temperatures
     scales = torch.where(temperatures > 0, temperatures, 1.0)
     inputs["target_logits"] /= scales.repeat_interleave(k + 1).unsqueeze(1)
     inputs["draft_sampled"] = _gumbel_drafted_tokens(inputs, draft, num_reqs, k)
-    inputs["draft_logits"][:2] = float("nan")
+    inputs["draft_logits"][0] = float("nan")
     sampled, lengths = _rejection_sample(
         **inputs, num_speculative_steps=k, use_block_verification=use_block_verification
     )
 
-    for row, draft_temp in enumerate((0.0, 0.0, 0.5, 1.0)):
+    for row, draft_temp in enumerate((0.0, 0.25, 0.5, 1.0)):
         lo, hi = row * (k + 1), (row + 1) * (k + 1)
         reference = inputs.copy()
         reference.pop("draft_temperature")

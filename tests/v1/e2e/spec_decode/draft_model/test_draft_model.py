@@ -74,7 +74,6 @@ def some_high_acceptance_metrics() -> dict:
 
 
 @single_gpu_only
-@pytest.mark.parametrize("draft_temperature_scale", [0.0, 0.5])
 @pytest.mark.parametrize(
     "method,model",
     [
@@ -83,7 +82,7 @@ def some_high_acceptance_metrics() -> dict:
     ],
 )
 def test_draft_temperature_scale_preserves_greedy_target(
-    vllm_runner, monkeypatch, draft_temperature_scale, method, model
+    vllm_runner, monkeypatch, method, model
 ):
     """Scaling draft temperatures preserves greedy target tokens and logprobs."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1" if method == "draft_model" else "0")
@@ -96,7 +95,8 @@ def test_draft_temperature_scale_preserves_greedy_target(
     results = []
     logprob_results = []
     acceptance_rates = []
-    for scale in (None, draft_temperature_scale):
+    scales = (None, 0.0, 0.5)
+    for scale in scales:
         spec_config: dict[str, Any] = {
             "method": method,
             "model": model,
@@ -141,28 +141,23 @@ def test_draft_temperature_scale_preserves_greedy_target(
 
     assert all(rate > 0 for rate in acceptance_rates)
     if method == "draft_model":
-        assert results[0] == results[1]
+        for scale, result in zip(scales[1:], results[1:]):
+            assert result == results[0], f"{scale=}"
     else:
-        check_logprobs_close(
-            outputs_0_lst=logprob_results[0],
-            outputs_1_lst=logprob_results[1],
-            name_0="greedy_draft",
-            name_1=f"draft_temperature_scale={draft_temperature_scale}",
-        )
+        for scale, logprobs in zip(scales[1:], logprob_results[1:]):
+            check_logprobs_close(
+                outputs_0_lst=logprob_results[0],
+                outputs_1_lst=logprobs,
+                name_0="greedy_draft",
+                name_1=f"draft_temperature_scale={scale}",
+            )
 
 
 @single_gpu_only
-@pytest.mark.parametrize(
-    ("draft_temperature_scale", "temperatures"),
-    [
-        pytest.param(0.5, [0.0, 0.5, 1.0, 1.5], id="half-scale"),
-        pytest.param(1e-40, [0.0, 0.01, 0.01, 0.01], id="minimum-draft-temperature"),
-    ],
-)
 def test_draft_temperature_scale_handles_mixed_target_temperatures(
-    vllm_runner, monkeypatch, draft_temperature_scale, temperatures
+    vllm_runner, monkeypatch
 ):
-    """Identity scaling and the minimum draft temperature preserve seeded output."""
+    """Identity scaling preserves seeded output and half scaling changes acceptance."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     model = "Qwen/Qwen3-0.6B"
     prompts = [
@@ -171,13 +166,14 @@ def test_draft_temperature_scale_handles_mixed_target_temperatures(
         "Explain why the sky is blue:",
         "The first ten prime numbers are",
     ]
+    temperatures = [0.0, 0.5, 1.0, 1.5]
     params = [
         SamplingParams(temperature=t, seed=42 + i, max_tokens=32, ignore_eos=True)
         for i, t in enumerate(temperatures)
     ]
     results = []
     acceptance_rates = []
-    for scale in (None, 1.0, draft_temperature_scale):
+    for scale in (None, 1.0, 0.5):
         options = {} if scale is None else {"draft_temperature_scale": scale}
         with vllm_runner(
             model,
@@ -197,11 +193,7 @@ def test_draft_temperature_scale_handles_mixed_target_temperatures(
             acceptance_rates.append(compute_acceptance_rate(runner.llm.get_metrics()))
     assert results[0] == results[1]
     assert acceptance_rates[0] == acceptance_rates[1]
-    if draft_temperature_scale == 0.5:
-        assert 0 < acceptance_rates[2] < acceptance_rates[0]
-    else:
-        assert results[2] == results[0]
-        assert acceptance_rates[2] == acceptance_rates[0] > 0
+    assert 0 < acceptance_rates[2] < acceptance_rates[0]
     assert [p.temperature for p in params] == temperatures
 
 

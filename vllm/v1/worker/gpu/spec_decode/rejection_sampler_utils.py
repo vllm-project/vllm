@@ -70,9 +70,8 @@ def _compute_global_residual_mass(
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
-    draft_temp,
 ):
-    if HAS_DRAFT_LOGITS and draft_temp != 0.0:
+    if HAS_DRAFT_LOGITS:
         blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
         mask = blocks < vocab_num_blocks
         partials = tl.load(
@@ -172,7 +171,7 @@ def _compute_global_logprobs_and_logsumexp(
         PADDED_VOCAB_NUM_BLOCKS,
     )
     target_log_prob = target_logit - target_lse
-    if HAS_DRAFT_LOGITS and draft_temp != 0.0:
+    if HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
         draft_logit = (
             tl.load(
@@ -200,7 +199,7 @@ def _compute_global_logprobs_and_logsumexp(
         draft_log_prob = draft_logit - draft_lse
     else:
         # One-hot draft: q(token) = 1, log_q = 0.
-        draft_log_prob = tl.full(target_log_prob.shape, 0.0, tl.float32)
+        draft_log_prob = 0.0
         draft_lse = 0.0
     return target_log_prob, draft_log_prob, target_lse, draft_lse
 
@@ -307,7 +306,7 @@ def _compute_local_logits_stats_kernel(
             + block_idx,
             target_sumexp,
         )
-        if HAS_DRAFT_LOGITS and draft_temp != 0.0:
+        if HAS_DRAFT_LOGITS:
             # Get local draft max and summed exponentials. draft_logits is
             # stored pre-temperature, so apply scale first.
             draft_logits = (
@@ -485,9 +484,9 @@ def _compute_local_residual_mass_kernel(
 
     req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
-    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
-    if temp == 0.0 or draft_temp == 0.0:
+    if temp == 0.0:
         return
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     block_idx = tl.program_id(1)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -685,7 +684,6 @@ def _rejection_kernel(
                         vocab_num_blocks,
                         PADDED_VOCAB_NUM_BLOCKS,
                         HAS_DRAFT_LOGITS,
-                        draft_temp,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
                     h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
@@ -792,7 +790,7 @@ def _rejection_kernel(
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS,
         )
-        if HAS_DRAFT_LOGITS and draft_temp != 0.0:
+        if HAS_DRAFT_LOGITS:
             draft_lse = _compute_global_logsumexp(
                 draft_local_max_ptr,
                 draft_local_max_stride,
@@ -969,7 +967,7 @@ def _resample_kernel(
         # Bonus token (no rejections) or -1 placeholder token. In either case,
         # directly use the target logits.
         residual_logits = target_logits
-    elif HAS_DRAFT_LOGITS and draft_temp != 0.0:
+    elif HAS_DRAFT_LOGITS:
         # draft_logits is stored pre-temperature, so apply scale first.
         draft_logits = (
             tl.load(
