@@ -90,6 +90,10 @@ steps:
     source_file_dependencies:
       - vllm/
       - .buildkite/intel_jobs/test-intel.yaml
+      - tests/v1/structured_output/
+      - tests/v1/test_serial_utils.py
+      - tests/v1/e2e/general/test_correctness_sliding_window.py
+      - tests/v1/spec_decode/
     commands:
       - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB"
       - pytest -v -s tests/v1/structured_output
