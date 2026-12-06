@@ -103,12 +103,19 @@ def test_processor_override(
     assert len(mm_data["pixel_values"]) == sum(mm_data["patches_per_image"])
 
 
+@pytest.mark.parametrize("override_max_patches", [False, True])
 @pytest.mark.parametrize("with_embeddings", [False, True])
 def test_image_metadata_only_roundtrip(
-    image_assets: ImageTestAssets, with_embeddings: bool
+    image_assets: ImageTestAssets, with_embeddings: bool, override_max_patches: bool
 ):
-    """EC metadata reproduces the raw-image prompt without the pixels."""
-    ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 4})
+    """EC metadata reproduces the raw-image prompt without the pixels, also
+    when the request raises the tile limit."""
+    ctx = build_model_context(
+        _MODEL_ID,
+        mm_processor_kwargs={"max_patches": 4} if override_max_patches else None,
+        limit_mm_per_prompt={"image": 4},
+    )
+    hf_kwargs = {"max_patches": 8} if override_max_patches else {}
     mm_config = ctx.model_config.multimodal_config
     mm_config.enable_mm_embeds = True
     mm_config.allow_missing_mm_embeddings = True
@@ -117,7 +124,11 @@ def test_image_metadata_only_roundtrip(
     # Multi-tile, wide, single-tile, and a repeat of the first image.
     images = [image, image.resize((2000, 100)), image.resize((100, 100)), image]
     prompt = processor.dummy_inputs.get_dummy_text({"image": len(images)})
-    raw = processor(prompt, mm_items=processor.info.parse_mm_data({"image": images}))
+    raw = processor(
+        prompt,
+        mm_items=processor.info.parse_mm_data({"image": images}),
+        hf_processor_mm_kwargs=hf_kwargs,
+    )
     features = [
         MultiModalFeatureSpec(
             data=item, modality="image", identifier=str(i), mm_position=position
@@ -138,6 +149,8 @@ def test_image_metadata_only_roundtrip(
     assert metadata == [{"aspect_ratios": ratio} for ratio in raw_ratios]
     # Cover both the single-tile and the global-tile branches.
     assert [1, 1] in raw_ratios and any(r != [1, 1] for r in raw_ratios)
+    if override_max_patches:
+        assert max(rows * cols for rows, cols in raw_ratios) > 4
 
     if with_embeddings:
         hidden_size = ctx.model_config.get_hidden_size()
@@ -150,9 +163,8 @@ def test_image_metadata_only_roundtrip(
             for item, embedding in zip(metadata, embeddings)
         ]
     remote_data = _get_embeds_data("image", metadata, processor)
-    remote = processor(
-        prompt, mm_items=processor.info.parse_mm_data({"image": remote_data})
-    )
+    remote_items = processor.info.parse_mm_data({"image": remote_data})
+    remote = processor(prompt, mm_items=remote_items, hf_processor_mm_kwargs=hf_kwargs)
     assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
     assert remote["mm_placeholders"] == raw["mm_placeholders"]
     assert "pixel_values" not in remote["mm_kwargs"].get_data()
@@ -161,10 +173,15 @@ def test_image_metadata_only_roundtrip(
             assert item is not None
             torch.testing.assert_close(item["image_embeds"].data, embedding)
 
+    if override_max_patches:
+        # Without the request override, the startup limit of 4 tiles applies.
+        with pytest.raises(ValueError, match="exceed 4 tiles"):
+            processor(prompt, mm_items=remote_items)
 
-@pytest.mark.parametrize("aspect_ratios", [[[0, 1]], [[17, 1]], [[2, 2, 2]]])
+
+@pytest.mark.parametrize("aspect_ratios", [[[0, 1]], [[2, 2, 2]]])
 def test_image_metadata_only_rejects_invalid_aspect_ratios(aspect_ratios):
-    """Metadata cannot request more tiles than the processor would produce."""
+    """Metadata must be positive integer [rows, cols] pairs."""
     ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 1})
     ctx.model_config.multimodal_config.allow_missing_mm_embeddings = True
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -172,3 +189,20 @@ def test_image_metadata_only_rejects_invalid_aspect_ratios(aspect_ratios):
         processor.info.parse_mm_data(
             {"image": {"aspect_ratios": torch.tensor(aspect_ratios)}}
         )
+
+
+def test_image_metadata_only_rejects_misshaped_embeds():
+    """Packed embedding rows must match the total size of the tile grids."""
+    ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 2})
+    ctx.model_config.multimodal_config.enable_mm_embeds = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    num_rows = processor.info.get_patch_per_chunk(
+        processor.info.get_hf_config().vision_config
+    )
+    hidden_size = ctx.model_config.get_hidden_size()
+    packed = {
+        "aspect_ratios": torch.tensor([[1, 1], [1, 1]]),
+        "image_embeds": torch.zeros(2 * num_rows + 1, hidden_size),
+    }
+    with pytest.raises(ValueError, match="image_embeds must have shape"):
+        processor.info.parse_mm_data({"image": packed})

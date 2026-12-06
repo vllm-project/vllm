@@ -565,10 +565,9 @@ class Mllama4MultiModalDataParser(MultiModalDataParser):
         "image": {"image_embeds": "values", "aspect_ratios": "metadata"},
     }
 
-    def __init__(self, patches_per_chunk: int, max_num_tiles: int, **kwargs) -> None:
+    def __init__(self, patches_per_chunk: int, **kwargs) -> None:
         super().__init__(**kwargs)
         self.patches_per_chunk = patches_per_chunk
-        self.max_num_tiles = max_num_tiles
 
     def _parse_image_data(self, data):
         if isinstance(data, dict):
@@ -579,13 +578,18 @@ class Mllama4MultiModalDataParser(MultiModalDataParser):
                     or ratios.ndim != 2
                     or ratios.shape[1] != 2
                     or not torch.all(ratios > 0)
-                    or not torch.all(ratios.prod(-1) <= self.max_num_tiles)
                 ):
                     raise ValueError(
-                        "aspect_ratios must contain positive integer [rows, cols] "
-                        f"pairs with at most {self.max_num_tiles} tiles"
+                        "aspect_ratios must contain positive integer [rows, cols] pairs"
                     )
                 data = {**data, "patches_per_image": _get_patches_per_image(ratios)}
+                rows = int(data["patches_per_image"].sum()) * self.patches_per_chunk
+                embeds = data.get("image_embeds")
+                if embeds is not None and embeds.shape != (
+                    rows,
+                    self.expected_hidden_size or embeds.shape[-1],
+                ):
+                    raise ValueError(f"image_embeds must have shape ({rows}, hidden)")
             required, optional = self.embedding_field_sets("image")
             return DictEmbeddingItems(
                 data,
@@ -644,7 +648,6 @@ class Mllama4ProcessingInfo(BaseProcessingInfo):
             patches_per_chunk=self.get_patch_per_chunk(
                 self.get_hf_config().vision_config
             ),
-            max_num_tiles=self.get_max_num_tiles(),
             expected_hidden_size=self._get_expected_hidden_size(),
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
@@ -666,10 +669,16 @@ class Mllama4MultiModalProcessor(BaseMultiModalProcessor[Mllama4ProcessingInfo])
         hf_processor_mm_kwargs: Mapping[str, object],
         processed_data: BatchFeature,
     ) -> BatchFeature:
+        images_kwargs = self.info.get_images_kwargs(hf_processor_mm_kwargs)
+        # Metadata-only inputs must stay within this request's tile limit.
+        if (ratios := processed_data.get("aspect_ratios")) is not None:
+            max_num_tiles = images_kwargs["max_patches"]
+            if not torch.all(ratios.prod(-1) <= max_num_tiles):
+                raise ValueError(f"aspect_ratios exceed {max_num_tiles} tiles")
+
         if not mm_data:
             return processed_data
 
-        images_kwargs = self.info.get_images_kwargs(hf_processor_mm_kwargs)
         vision_config = self.info.get_hf_config().vision_config
 
         if processed_data.get("pixel_values") is not None:
