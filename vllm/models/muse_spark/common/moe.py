@@ -6,7 +6,6 @@ from collections.abc import Iterable
 
 import torch
 
-from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     RoutingMethodType,
@@ -174,7 +173,7 @@ class MuseSparkConsolidatedRoutedExperts(RoutedExperts):
         """Each logical expert's initial physical slots; [[0], [1], ...] without
         redundant experts."""
         num_logical = self.moe_config.num_logical_experts
-        placement = EplbState.build_initial_global_physical_to_logical_map(
+        placement = self._initial_physical_to_logical_map(
             num_logical, self.moe_config.num_experts - num_logical
         )
         slots: list[list[int]] = [[] for _ in range(num_logical)]
