@@ -462,9 +462,9 @@ class Scheduler(SchedulerInterface):
             self.scheduler_config.cache_aware_admission_threshold
         )
         # peek-lpm: reorder the whole waiting queue each step by cached-prefix
-        # depth, from a radix tree of the waiting queue (PEEK). Needs a prefix
-        # cache to consult and the optional peek-kv package; without either it
-        # stays in arrival (fcfs) order. Only a FCFS-style deque is reorderable.
+        # depth (PEEK). Pure Python, no native dependency. Needs a prefix cache
+        # to consult; without it, it stays in arrival (fcfs) order. Only a
+        # FCFS-style deque is reorderable.
         self.peek_lpm = (
             self.policy == SchedulingPolicy.PEEK_LPM
             and self.cache_config.enable_prefix_caching
