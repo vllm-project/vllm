@@ -6,8 +6,38 @@ import weakref
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
+from vllm.exceptions import VLLMValidationError
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
+from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
+
+from ...models.utils import build_model_context
+
+
+@pytest.mark.parametrize("rows", [(4, 4), (5, 3)])
+def test_get_embeds_data_checks_rows_per_item(rows):
+    """Rows moved between items cannot pass a check on the concatenated total."""
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct", limit_mm_per_prompt={"image": 2}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hidden_size = ctx.model_config.get_inputs_embeds_size()
+    # A 4x4 patch grid merges 2x2 into 4 embedding rows.
+    items = [
+        {
+            "image_grid_thw": torch.tensor([1, 4, 4]),
+            "image_embeds": torch.zeros(num_rows, hidden_size),
+        }
+        for num_rows in rows
+    ]
+    if rows == (4, 4):
+        merged = _get_embeds_data("image", items, processor)
+        assert merged["image_embeds"].shape == (8, hidden_size)
+    else:
+        with pytest.raises(VLLMValidationError, match="image_embeds"):
+            _get_embeds_data("image", items, processor)
 
 
 @pytest.mark.asyncio
